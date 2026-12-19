@@ -138,6 +138,13 @@
               doCheck = false;
             }
           );
+          pgbouncer = pkgs.pgbouncer.overrideAttrs (final: {
+            version = "1.26.2";
+            src = pkgs.fetchurl {
+              url = "https://www.pgbouncer.org/downloads/files/${final.version}/pgbouncer-${final.version}.tar.gz";
+              hash = "sha256-vDxyQRYM2hZI00qJvqMXsqC+XbCidrQjK0qIDWA5Vtc=";
+            };
+          });
           pgbackrest = pkgs.pgbackrest.overrideAttrs (
             final: previous: {
               version = "2.60.1";
@@ -179,7 +186,7 @@
                     lib.makeBinPath [
                       (server spatial)
                       pgschema
-                      pkgs.pgbouncer
+                      pgbouncer
                       pgbackrest
                       pkgs.bash
                       pkgs.coreutils
