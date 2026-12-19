@@ -138,7 +138,7 @@
               doCheck = false;
             }
           );
-          pgbouncer = pkgs.pgbouncer.overrideAttrs (final: {
+          pgbouncer = pkgs.pgbouncer.overrideAttrs (final: _: {
             version = "1.26.2";
             src = pkgs.fetchurl {
               url = "https://www.pgbouncer.org/downloads/files/${final.version}/pgbouncer-${final.version}.tar.gz";
