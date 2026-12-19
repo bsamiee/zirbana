@@ -24,7 +24,6 @@
         "**/__pycache__/**": true,
         "**/dist/**": true,
         "**/node_modules/**": true,
-        "docs/research/**": true,
         "tests/host/fixtures/**/bin/**": true,
         "tests/host/fixtures/**/obj/**": true,
         "target/**": true
@@ -33,9 +32,7 @@
     // --- [SEARCH]
 
     "search.exclude": {
-        "**/*.snap": true,
         "Cargo.lock": true,
-        "docs/research": true,
         "packages/javascript/zirbana/generated": true,
         "packages/python/zirbana/python/zirbana/_generated": true,
         "pnpm-lock.yaml": true,
