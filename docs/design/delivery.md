@@ -6,6 +6,8 @@ The declaration describes the requested deployment. State identifies native reso
 
 A local file store uses file locking. A named deployment can also use a bucket with conditional writes, encrypted state and history. A compatible storage endpoint must honor the write preconditions. Permission to list the bucket or a successful unconditional request cannot establish that property. Keep the root identity available independently of the stored objects.
 
+The current bucket layout stores the active record at `<backend>/<unit>/state`. When it is missing, the engine looks for other objects under that unit and its former history prefix. Finding an earlier `state.age`, `credentials.age`, lock or history entry stops initialization. This release has no automatic import. Keep the original objects and the engine that wrote them together until their ownership, credentials and history can be transferred.
+
 An environment record holds server requests and IDs, SSH host identities, volume placements, service credentials, published ports and pending and applied deployment identities. A pending request describes an operation that might already have reached the provider. After an ambiguous response, discover the existing resource before attempting another creation. A record for an initialized cluster must survive a failed attempt to finish configuration.
 
 ## Where execution can stop

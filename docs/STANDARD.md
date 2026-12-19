@@ -24,7 +24,7 @@ Own scratch space for the whole run. Keep ordinary files in the runner's tempora
 
 ## Pay for work once
 
-The CLI package owns both integration targets. They use Cargo's binary path for that package. The portable target runs independently of host services. The host target uses native execution profiles for service, machine and account prerequisites. The separately consumable worker keeps its own suite. CI builds and ships artifacts and provides real remote hosts when required.
+The CLI package owns both integration targets. They use Cargo's binary path for that package. The Python editable install can relink that same executable. Let the install finish before running CLI consumers from the same target directory. The portable target runs independently of host services. The host target uses native execution profiles for service, machine and account prerequisites. The separately consumable worker keeps its own suite. CI builds and ships artifacts and provides real remote hosts when required.
 
 Use one dependency graph where features agree. Keep large generated SDKs out of downstream debug information, retain useful engine backtraces and assign code generation settings in native profiles. Diagnose duplicate compilation from Cargo units, versions, features and targets. Distinguish bytes produced by a clean build from retained artifacts of earlier source or profile combinations.
 

@@ -44,4 +44,6 @@ The process listens on the remote machine's loopback address. It keeps serving a
 
 The current engine operates on individual machines. It can use direct SSH, attach to selected cloud instances, or request a DigitalOcean Droplet. Provider planning covers more targets than provisioning. Named apply rejects unsupported public routes, virtual network provisioning, hosted services, backup plans and cluster scheduling.
 
+An existing remote state bucket that still uses separate `state.age`, `credentials.age` and lock objects needs an explicit import. This version refuses to initialize over that layout. Keep using the previous release for those deployments until an importer is available.
+
 A replacement can interrupt traffic when two versions need the same listener or writable volume. Restoring a previous container cannot undo committed database changes. The guestbook demonstrates the deployment path. Production data still needs an independent recovery strategy.
