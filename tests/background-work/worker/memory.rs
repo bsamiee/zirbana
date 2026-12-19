@@ -7,7 +7,7 @@ use tokio::runtime::Builder;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
 use zirbana_worker::{Answer, Cancel, Code, Lease, Opened, Operation, OperationKind, Outcome, Poll, PositiveDuration, Reason, Reply, Worker, WorkerError};
-use zirbana_worker_tests::{Failed, Memory, ONE, Opening as _, called, completed, decoded, memory, work};
+use zirbana_worker_tests::{Failed, Memory, ONE, Opening, called, completed, decoded, memory, work};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -79,7 +79,10 @@ async fn replay_meeting_another_step_names_both_operations_by_kind_and_name() ->
     let replay = work(&worker).await?;
     let renamed = called(&worker, &replay, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"refund"}}"#).await;
     let (charge, refund) = (Operation { kind: OperationKind::Step, name: "charge".to_owned() }, Operation { kind: OperationKind::Step, name: "refund".to_owned() });
-    assert_matches!(renamed, Err(Failed::Worker(WorkerError::Diverged { id: _, recorded, met })) if (&recorded, &met) == (&charge, &refund), "a replay meeting `refund` where its run recorded `charge`");
+    assert_matches!(
+        renamed, Err(Failed::Worker(WorkerError::Diverged { id: _, recorded, met })) if (&recorded, &met) == (&charge, &refund),
+        "a replay meeting `refund` where its run recorded `charge`"
+    );
     Ok(())
 }
 

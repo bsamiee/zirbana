@@ -12,11 +12,13 @@ doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
 
 [dependencies]
+backon.workspace = true
+age.workspace = true
 atomic-write-file.workspace = true
 bollard.workspace = true
 bytesize.workspace = true
 cargo_metadata.workspace = true
-derive_more = { workspace = true, features = ["display", "from_str"] }
+derive_more = { workspace = true, features = ["add", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
@@ -27,8 +29,9 @@ jsonrpsee-types.workspace = true
 nonempty-collections.workspace = true
 oci-spec.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
-rustix = { workspace = true, features = ["param", "pty", "termios"] }
+rustix = { workspace = true, features = ["param", "pty", "system", "termios"] }
 secrecy.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_jcs.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -44,10 +47,14 @@ zirbana-codegen.workspace = true
 zirbana-docker.workspace = true
 zirbana-document.workspace = true
 zirbana-image.workspace = true
+zirbana-machine.workspace = true
+zirbana-metrics.workspace = true
 zirbana-plan.workspace = true
 zirbana-shares.workspace = true
+zirbana-ssh.workspace = true
 zirbana-state.workspace = true
 zirbana-supervisor.workspace = true
+zirbana-terminal.workspace = true
 zirbana-vendors.workspace = true
 
 [lints]

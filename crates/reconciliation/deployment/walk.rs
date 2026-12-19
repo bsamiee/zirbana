@@ -1,10 +1,11 @@
-use core::iter;
 use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use bollard::models::MountType;
 use futures::future::OptionFuture;
-use futures::{StreamExt as _, TryStreamExt as _, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use nonempty_collections::NEVec;
-use zirbana_docker::{Change, Guest, Steps};
+use zirbana_docker::{Change, DIGEST, Guest, ImageSelector, PIN, Resource, Steps};
 use zirbana_document::Scope;
 use zirbana_image::Image;
 use zirbana_supervisor::{Act, Install};
@@ -34,35 +35,97 @@ pub async fn applied<A, C, F>(
 where
     F: From<A> + From<C>,
 {
-    async fn fanned<T, E, F>(carry: impl AsyncFn(T) -> Result<(), NEVec<E>>, bound: NonZero<usize>, items: Vec<T>) -> Result<(), NEVec<F>>
-    where F: From<E> {
-        let failed = stream::iter(items).map(|item| carry(item)).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.err()).flat_map(stream::iter).map(F::from).collect().await;
-        NEVec::try_from_vec(failed).map_or(Ok(()), Err)
-    }
     let images = acquisitions.len();
-    fanned(acquired, bound, acquisitions).await?;
-    tracing::info!(images, "acquired the containers' images");
-    let Steps { prepared, waves, cleared } = steps;
-    let stages = iter::once(prepared).chain(waves).chain([cleared]).map(|mut changes| {
-        changes.retain(|change| match change {
-            Change::Unchanged { name: _ } => false,
-            Change::CreateNetwork(_)
-            | Change::RemoveNetwork { name: _ }
-            | Change::CreateVolume { name: _, body: _ }
-            | Change::Create(_)
-            | Change::Recreate(_)
-            | Change::Update { name: _, body: _ }
-            | Change::Remove { name: _ } => true,
+    let acquired = fanned(acquired, bound, acquisitions, Image::selector).await;
+    tracing::info!(images = images - acquired.len(), "acquired the containers' images");
+    let (missing, errors) = acquired.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+    let mut errors = errors.into_iter().flatten().map(F::from).collect::<Vec<_>>();
+    let mut unavailable = BTreeSet::new();
+    let Steps { prepared, waves, cleared, dependencies } = steps;
+    let releasing = dependencies.ports.values().flatten().map(String::as_str).collect::<BTreeSet<_>>();
+    let (deferred, prepared): (Vec<_>, Vec<_>) = prepared.into_iter().partition(|change| matches!(change, Change::Remove { name, .. } if releasing.contains(name.as_str())));
+    let mut deferred = deferred.into_iter().map(|change| (change.resource(), change)).collect::<BTreeMap<_, _>>();
+    let stage = async |changes: Vec<Change>| {
+        let changes = changes.into_iter().filter(|change| !matches!(change, Change::Unchanged { .. })).collect::<Vec<_>>();
+        let count = changes.len();
+        let failed = fanned(&contained, bound, changes, Change::resource).await;
+        if count > failed.len() {
+            tracing::info!(changes = count - failed.len(), "carried out the containers' changes");
+        }
+        failed
+    };
+    let mut record = |failures: Vec<(Resource, NEVec<C>)>, blocked: &mut BTreeSet<Resource>| {
+        for (resource, faults) in failures {
+            blocked.insert(resource);
+            errors.extend(faults.into_iter().map(F::from));
+        }
+    };
+    record(stage(prepared).await, &mut unavailable);
+    for wave in waves {
+        let (waiting, ready): (Vec<_>, Vec<_>) = wave.into_iter().partition(|change| {
+            let previous = match change.resource() {
+                Resource::Container(name) => dependencies.previous.get(&name),
+                _ => None,
+            };
+            previous.is_some_and(|name| unavailable.contains(&Resource::Container(name.clone()))) || change.units().iter().any(|unit| blocked(unit, &missing, &unavailable))
         });
-        changes
-    });
-    stream::iter(stages.enumerate().filter(|(_, changes)| !changes.is_empty()))
-        .map(Ok)
-        .try_for_each(async |(stage, changes)| {
-            let count = changes.len();
-            fanned(&contained, bound, changes).await.inspect(|()| tracing::info!(stage, changes = count, "carried out a stage of the containers' changes"))
+        unavailable.extend(waiting.iter().map(Change::resource));
+        let releases = ready
+            .iter()
+            .filter_map(|change| match change.resource() {
+                Resource::Container(name) => dependencies.ports.get(&name),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|holder| deferred.remove(&Resource::Container(holder.clone())))
+            .collect();
+        record(stage(releases).await, &mut unavailable);
+        let (held, ready): (Vec<_>, Vec<_>) = ready.into_iter().partition(|change| match change.resource() {
+            Resource::Container(name) => dependencies.ports.get(&name).is_some_and(|holders| holders.iter().any(|holder| unavailable.contains(&Resource::Container(holder.clone())))),
+            _ => false,
+        });
+        unavailable.extend(held.iter().map(Change::resource));
+        record(stage(ready).await, &mut unavailable);
+    }
+    unavailable.extend(deferred.into_keys());
+    let cleared = cleared
+        .into_iter()
+        .filter(|change| match change {
+            Change::RemoveNetwork { name, .. } if let Some(members) = dependencies.cleanup.get(name) => members.iter().all(|member| !unavailable.contains(&Resource::Container(member.clone()))),
+            _ => errors.is_empty() && unavailable.is_empty(),
         })
+        .collect();
+    let cleanup = stage(cleared).await;
+    errors.extend(cleanup.into_iter().flat_map(|(_, faults)| faults).map(F::from));
+    NEVec::try_from_vec(errors).map_or(Ok(()), Err)
+}
+
+async fn fanned<T, E, K>(carry: impl AsyncFn(T) -> Result<(), NEVec<E>>, bound: NonZero<usize>, items: Vec<T>, keyed: impl Fn(&T) -> K) -> Vec<(K, NEVec<E>)> {
+    stream::iter(items)
+        .map(async |item| {
+            let key = keyed(&item);
+            carry(item).await.err().map(|faults| (key, faults))
+        })
+        .buffer_unordered(bound.get())
+        .filter_map(async |outcome| outcome)
+        .collect()
         .await
+}
+
+fn blocked(change: &Change, missing: &[ImageSelector], unavailable: &BTreeSet<Resource>) -> bool {
+    let helper = || missing.iter().any(|image| image.name == PIN && image.digest.as_ref() == DIGEST);
+    let wanted = match change {
+        Change::Create(wanted) | Change::Recreate { wanted, .. } | Change::Start { wanted, .. } => Some(wanted),
+        _ => None,
+    };
+    change.needs_helper() && helper()
+        || wanted.is_some_and(|wanted| {
+            let mut bridges = wanted.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flat_map(HashMap::keys));
+            let volumes = wanted.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).filter(|mount| mount.typ == Some(MountType::VOLUME));
+            (!matches!(change, Change::Start { .. }) && missing.contains(&wanted.image))
+                || bridges.any(|name| unavailable.contains(&Resource::Network(name.clone())))
+                || volumes.filter_map(|mount| mount.source.as_ref()).any(|name| unavailable.contains(&Resource::Volume(name.clone())))
+        })
 }
 
 async fn supervised<'stage, D, S>(drivers: &D, stage: S) -> Result<(), NEVec<D::Fault>>
@@ -106,11 +169,12 @@ where
             supervised(drivers, [&timer]).await.map_err(D::Error::from)
         })
         .await?;
-    OptionFuture::from(
+    let containers = OptionFuture::from(
         containers
             .map(async |(docker, acquisitions, steps)| applied(async |image| D::acquired(docker, image).await, async |change| D::contained(docker, change).await, bound, acquisitions, steps).await),
     )
-    .await
-    .transpose()?;
-    stream::iter(daemons).map(Ok).try_for_each(|stage| supervised(drivers, stage)).await.map_err(D::Error::from)
+    .await;
+    let daemons = stream::iter(daemons).map(Ok).try_for_each(|stage| supervised(drivers, stage)).await;
+    let failed = containers.into_iter().chain([daemons]).filter_map(Result::err).flatten().collect();
+    NEVec::try_from_vec(failed).map_or(Ok(()), |faults| Err(D::Error::from(faults)))
 }

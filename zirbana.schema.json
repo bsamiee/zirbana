@@ -24,7 +24,7 @@
       }
     },
     "forms": {
-      "description": "Form values, one per category or slot at most, each serving every environment with machines whose own `forms` states no other.\n\nIts object storage form holds stored state and each environment's first backup target, so a backend with machines states one.",
+      "description": "Default hosted services for environments. Each environment may override a category or slot.",
       "type": "array",
       "default": [],
       "items": {
@@ -36,7 +36,7 @@
       "$ref": "#/$defs/Local"
     },
     "network": {
-      "description": "The private network every machine and CI join, which a backend with machines states with its first machine.",
+      "description": "Private connectivity shared across machines and CI.",
       "anyOf": [
         {
           "$ref": "#/$defs/Network"
@@ -52,6 +52,17 @@
       "x-zirbana": {
         "fill": "version"
       }
+    },
+    "state": {
+      "description": "An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Bucket"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "timeout": {
       "description": "How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.\n\nUnstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.",
@@ -157,6 +168,166 @@
           "format": "uint32",
           "minimum": 1
         }
+      ]
+    },
+    "AwsEc2": {
+      "description": "An EC2 instance type in an AWS region.",
+      "type": "object",
+      "properties": {
+        "instanceType": {
+          "description": "The EC2 instance type, such as `c8g.large`.",
+          "type": "string"
+        },
+        "region": {
+          "description": "The AWS region to query.",
+          "type": "string"
+        },
+        "zone": {
+          "description": "An Availability Zone in that region. Omit it to discover all zone offerings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instanceType",
+        "region"
+      ]
+    },
+    "AwsObjectStorage": {
+      "description": "Amazon S3 for app object storage in an AWS region.",
+      "type": "object",
+      "properties": {
+        "region": {
+          "description": "The AWS region.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "region"
+      ]
+    },
+    "AwsRds": {
+      "description": "Amazon RDS for PostgreSQL in an AWS region.",
+      "type": "object",
+      "properties": {
+        "class": {
+          "description": "The RDS database instance class.",
+          "type": "string"
+        },
+        "region": {
+          "description": "The AWS region.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "region",
+        "class"
+      ]
+    },
+    "AwsS3": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "region": {
+          "description": "AWS region. When omitted the AWS SDK resolves the region.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bucket"
+      ]
+    },
+    "AzureDnsZone": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The identity of the zone, including its domain.",
+          "$ref": "#/$defs/ZoneId",
+          "x-zirbana": "identity"
+        },
+        "resourceGroup": {
+          "type": "string"
+        },
+        "subscription": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "subscription",
+        "resourceGroup"
+      ]
+    },
+    "AzureFlexibleServer": {
+      "description": "Azure Database for PostgreSQL Flexible Server in a subscription and region.",
+      "type": "object",
+      "properties": {
+        "region": {
+          "description": "The Azure location name.",
+          "type": "string"
+        },
+        "size": {
+          "description": "The Flexible Server SKU name.",
+          "type": "string"
+        },
+        "subscription": {
+          "description": "The Azure subscription ID.",
+          "type": "string"
+        },
+        "tier": {
+          "description": "The Flexible Server SKU tier.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "subscription",
+        "region",
+        "tier",
+        "size"
+      ]
+    },
+    "AzureVirtualMachine": {
+      "description": "An Azure virtual machine size in a subscription and location.",
+      "type": "object",
+      "properties": {
+        "region": {
+          "description": "The Azure location name to query.",
+          "type": "string"
+        },
+        "size": {
+          "description": "The virtual machine SKU name.",
+          "type": "string"
+        },
+        "subscription": {
+          "description": "The Azure subscription ID whose restrictions apply.",
+          "type": "string"
+        },
+        "zone": {
+          "description": "A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "subscription",
+        "region",
+        "size"
       ]
     },
     "BackblazeB2": {
@@ -299,7 +470,7 @@
       ]
     },
     "Bucket": {
-      "description": "A bucket a person named at a vendor, as `backup` holds it.",
+      "description": "An existing bucket at the named provider.",
       "oneOf": [
         {
           "description": "A bucket of Backblaze B2, which holds a backup alone and serves no app's object storage.",
@@ -339,6 +510,50 @@
             "builder": {
               "module": "zirbana/cloudflare",
               "name": "r2",
+              "positional": [
+                "bucket"
+              ]
+            }
+          }
+        },
+        {
+          "description": "An existing Amazon S3 bucket.",
+          "type": "object",
+          "properties": {
+            "aws.s3": {
+              "$ref": "#/$defs/AwsS3"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "aws.s3"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/aws",
+              "name": "s3",
+              "positional": [
+                "bucket"
+              ]
+            }
+          }
+        },
+        {
+          "description": "An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match.",
+          "type": "object",
+          "properties": {
+            "s3.compatible": {
+              "$ref": "#/$defs/S3Compatible"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "s3.compatible"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "s3Compatible",
               "positional": [
                 "bucket"
               ]
@@ -389,11 +604,87 @@
               "positional": []
             }
           }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "aws.ec2": {
+              "$ref": "#/$defs/AwsEc2"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "aws.ec2"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/aws",
+              "name": "ec2",
+              "positional": []
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "azure.virtualMachine": {
+              "$ref": "#/$defs/AzureVirtualMachine"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "azure.virtualMachine"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/azure",
+              "name": "virtualMachine",
+              "positional": []
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "google.compute": {
+              "$ref": "#/$defs/GoogleCompute"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "google.compute"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/google",
+              "name": "compute",
+              "positional": []
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hostinger.vps": {
+              "$ref": "#/$defs/HostingerVps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "hostinger.vps"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/hostinger",
+              "name": "vps",
+              "positional": []
+            }
+          }
         }
       ]
     },
     "CloudflareR2": {
-      "description": "A bucket of Cloudflare R2 a person named, in the one account its token reaches, held as written for Cloudflare to refuse.",
+      "description": "A Cloudflare R2 bucket reached with native S3 credentials.",
       "type": "object",
       "properties": {
         "bucket": {
@@ -407,11 +698,17 @@
       ]
     },
     "CloudflareZone": {
-      "description": "A zone of Cloudflare by its domain, in the one account its token reaches, refused at planning where Cloudflare's grammar refuses that domain.",
       "type": "object",
       "properties": {
+        "account": {
+          "description": "The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
-          "description": "Identity of this zone: `zone:` and its domain.",
+          "description": "The identity of the zone, including its domain.",
           "$ref": "#/$defs/ZoneId",
           "x-zirbana": "identity"
         }
@@ -535,7 +832,9 @@
           },
           "default": {},
           "x-zirbana": {
-            "key": "settings"
+            "key": {
+              "field": "settings"
+            }
           }
         },
         "folder": {
@@ -555,6 +854,7 @@
         "after": {
           "description": "Daemons it starts after.",
           "type": "array",
+          "default": [],
           "items": {
             "$ref": "#/$defs/Id_daemon"
           },
@@ -653,52 +953,39 @@
       "description": "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it.",
       "type": "string"
     },
-    "DigitaloceanRegion": {
-      "anyOf": [
-        {
-          "enum": [
-            "nyc1",
-            "nyc2",
-            "sgp1",
-            "lon1",
-            "nyc3",
-            "ams3",
-            "fra1",
-            "tor1",
-            "sfo2",
-            "blr1",
-            "sfo3",
-            "syd1",
-            "atl1",
-            "ric1",
-            "mkc1",
-            "mem1"
-          ]
-        },
-        {
-          "type": "string"
-        }
-      ]
-    },
-    "DigitaloceanServer": {
-      "description": "A Droplet DigitalOcean rents by its size and region, each a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning.",
+    "DigitaloceanPostgres": {
+      "description": "DigitalOcean Managed PostgreSQL in a DigitalOcean region.",
       "type": "object",
       "properties": {
         "region": {
-          "description": "Region of the Droplet, its machine's location, which DigitalOcean picks where it is left out.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/DigitaloceanRegion"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
+          "description": "The DigitalOcean region slug.",
+          "type": "string"
         },
         "size": {
-          "description": "Size of the Droplet, its plan, whose memory and CPUs less the machine's baseline are what placement fills, every size x86-64.",
-          "$ref": "#/$defs/DigitaloceanSize"
+          "description": "The database plan size slug.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "region",
+        "size"
+      ]
+    },
+    "DigitaloceanServer": {
+      "description": "A Droplet size and its optional region, resolved from DigitalOcean's current offerings.",
+      "type": "object",
+      "properties": {
+        "region": {
+          "description": "A region slug. Omit it to discover the size in every offered region.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "The size slug of the Droplet.",
+          "type": "string"
         }
       },
       "additionalProperties": false,
@@ -706,312 +993,18 @@
         "size"
       ]
     },
-    "DigitaloceanSize": {
-      "anyOf": [
-        {
-          "enum": [
-            "s-1vcpu-512mb-10gb",
-            "s-1vcpu-1gb",
-            "s-1vcpu-1gb-amd",
-            "s-1vcpu-1gb-intel",
-            "s-1vcpu-1gb-35gb-intel",
-            "s-1vcpu-2gb",
-            "s-1vcpu-2gb-amd",
-            "s-1vcpu-2gb-intel",
-            "s-1vcpu-2gb-70gb-intel",
-            "s5-1vcpu-1gb-30gb",
-            "s-2vcpu-2gb",
-            "s5-1vcpu-1gb-50gb",
-            "s5-1vcpu-2gb-30gb",
-            "s-2vcpu-2gb-amd",
-            "s-2vcpu-2gb-intel",
-            "s5-1vcpu-2gb-50gb",
-            "s5-1vcpu-1gb-80gb",
-            "s5-1vcpu-3gb-30gb",
-            "s-2vcpu-2gb-90gb-intel",
-            "s-2vcpu-4gb",
-            "s5-1vcpu-3gb-50gb",
-            "s5-1vcpu-2gb-80gb",
-            "s-2vcpu-4gb-amd",
-            "s-2vcpu-4gb-intel",
-            "s5-1vcpu-3gb-80gb",
-            "s-2vcpu-4gb-120gb-intel",
-            "s5-2vcpu-2gb-30gb",
-            "s5-2vcpu-2gb-50gb",
-            "s5-2vcpu-2gb-80gb",
-            "s5-2vcpu-4gb-30gb",
-            "s5-2vcpu-4gb-50gb",
-            "s-2vcpu-8gb-amd",
-            "c-2",
-            "s5-2vcpu-4gb-80gb",
-            "s5-2vcpu-6gb-30gb",
-            "s5-2vcpu-6gb-50gb",
-            "c2-2vcpu-4gb",
-            "s-2vcpu-8gb-160gb-intel",
-            "s-4vcpu-8gb",
-            "s5-2vcpu-6gb-80gb",
-            "s-4vcpu-8gb-amd",
-            "s-4vcpu-8gb-intel",
-            "g5-2vcpu-4gb-30gb",
-            "g5-2vcpu-4gb-50gb",
-            "g5-2vcpu-4gb-80gb",
-            "c5-2vcpu-4gb",
-            "s5-4vcpu-4gb-30gb",
-            "g-2vcpu-8gb",
-            "s-4vcpu-8gb-240gb-intel",
-            "s5-4vcpu-4gb-50gb",
-            "s5-4vcpu-4gb-80gb",
-            "gd-2vcpu-8gb",
-            "g5-2vcpu-8gb-30gb",
-            "g5-2vcpu-8gb-50gb",
-            "g5-2vcpu-8gb-80gb",
-            "s5-4vcpu-8gb-30gb",
-            "g-2vcpu-8gb-intel",
-            "s5-4vcpu-8gb-50gb",
-            "gd-2vcpu-8gb-intel",
-            "s5-4vcpu-8gb-80gb",
-            "g5-2vcpu-12gb-30gb",
-            "g5-2vcpu-12gb-50gb",
-            "s-4vcpu-16gb-amd",
-            "m-2vcpu-16gb",
-            "c-4",
-            "g5-2vcpu-12gb-80gb",
-            "s5-4vcpu-12gb-30gb",
-            "s5-4vcpu-12gb-50gb",
-            "g6_5-2vcpu-8gb",
-            "s5-4vcpu-12gb-80gb",
-            "s5-6vcpu-6gb-30gb",
-            "g5_5-2vcpu-8gb-intel",
-            "g5-2vcpu-16gb-30gb",
-            "s5-6vcpu-6gb-50gb",
-            "c2-4vcpu-8gb",
-            "g5-2vcpu-16gb-50gb",
-            "s-4vcpu-16gb-320gb-intel",
-            "s-8vcpu-16gb",
-            "s5-6vcpu-6gb-80gb",
-            "g5-2vcpu-16gb-80gb",
-            "m-2vcpu-16gb-intel",
-            "m3-2vcpu-16gb",
-            "c-4-intel",
-            "s5-6vcpu-12gb-30gb",
-            "m3-2vcpu-16gb-intel",
-            "g5-4vcpu-8gb-30gb",
-            "s5-6vcpu-12gb-50gb",
-            "s-8vcpu-16gb-amd",
-            "s-8vcpu-16gb-intel",
-            "g5-4vcpu-8gb-50gb",
-            "s5-6vcpu-12gb-80gb",
-            "g5-4vcpu-8gb-80gb",
-            "s5-8vcpu-8gb-30gb",
-            "c2-4vcpu-8gb-intel",
-            "s5-8vcpu-8gb-50gb",
-            "c5-4vcpu-8gb",
-            "g-4vcpu-16gb",
-            "s5-8vcpu-8gb-80gb",
-            "s5-6vcpu-18gb-30gb",
-            "s-8vcpu-16gb-480gb-intel",
-            "s5-6vcpu-18gb-50gb",
-            "so-2vcpu-16gb-intel",
-            "so-2vcpu-16gb",
-            "m6-2vcpu-16gb",
-            "s5-6vcpu-18gb-80gb",
-            "g5-4vcpu-16gb-30gb",
-            "gd-4vcpu-16gb",
-            "g5-4vcpu-16gb-50gb",
-            "so1_5-2vcpu-16gb-intel",
-            "g5-4vcpu-16gb-80gb",
-            "s5-8vcpu-16gb-30gb",
-            "s5-8vcpu-16gb-50gb",
-            "s5-8vcpu-16gb-80gb",
-            "g-4vcpu-16gb-intel",
-            "gd-4vcpu-16gb-intel",
-            "g5-4vcpu-24gb-30gb",
-            "g5-4vcpu-24gb-50gb",
-            "c5-4vcpu-8gb-intel",
-            "so1_5-2vcpu-16gb",
-            "g5-4vcpu-24gb-80gb",
-            "s-8vcpu-32gb-amd",
-            "m-4vcpu-32gb",
-            "c-8",
-            "s5-8vcpu-24gb-30gb",
-            "s5-8vcpu-24gb-50gb",
-            "s5-8vcpu-24gb-80gb",
-            "g6_5-4vcpu-16gb",
-            "g5-4vcpu-32gb-30gb",
-            "g5_5-4vcpu-16gb-intel",
-            "g5-4vcpu-32gb-50gb",
-            "g5-4vcpu-32gb-80gb",
-            "c2-8vcpu-16gb",
-            "s-8vcpu-32gb-640gb-intel",
-            "m-4vcpu-32gb-intel",
-            "m3-4vcpu-32gb",
-            "g5-8vcpu-16gb-30gb",
-            "c-8-intel",
-            "g5-8vcpu-16gb-50gb",
-            "m3-4vcpu-32gb-intel",
-            "g5-8vcpu-16gb-80gb",
-            "c2-8vcpu-16gb-intel",
-            "c5-8vcpu-16gb",
-            "g-8vcpu-32gb",
-            "so-4vcpu-32gb-intel",
-            "so-4vcpu-32gb",
-            "m6-4vcpu-32gb",
-            "g5-8vcpu-32gb-30gb",
-            "g5-8vcpu-32gb-50gb",
-            "g5-8vcpu-32gb-80gb",
-            "gd-8vcpu-32gb",
-            "so1_5-4vcpu-32gb-intel",
-            "g-8vcpu-32gb-intel",
-            "g5-8vcpu-48gb-30gb",
-            "g5-8vcpu-48gb-50gb",
-            "gd-8vcpu-32gb-intel",
-            "g5-8vcpu-48gb-80gb",
-            "c5-8vcpu-16gb-intel",
-            "so1_5-4vcpu-32gb",
-            "m-8vcpu-64gb",
-            "c-16",
-            "g6_5-8vcpu-32gb",
-            "g5-8vcpu-64gb-30gb",
-            "g5-8vcpu-64gb-50gb",
-            "g5_5-8vcpu-32gb-intel",
-            "g5-8vcpu-64gb-80gb",
-            "c2-16vcpu-32gb",
-            "m-8vcpu-64gb-intel",
-            "m3-8vcpu-64gb",
-            "g5-16vcpu-32gb-30gb",
-            "g5-16vcpu-32gb-50gb",
-            "c-16-intel",
-            "g5-16vcpu-32gb-80gb",
-            "m3-8vcpu-64gb-intel",
-            "c2-16vcpu-32gb-intel",
-            "c5-16vcpu-32gb",
-            "g-16vcpu-64gb",
-            "so-8vcpu-64gb-intel",
-            "so-8vcpu-64gb",
-            "m6-8vcpu-64gb",
-            "g5-16vcpu-64gb-30gb",
-            "g5-16vcpu-64gb-50gb",
-            "g5-16vcpu-64gb-80gb",
-            "gd-16vcpu-64gb",
-            "so1_5-8vcpu-64gb-intel",
-            "g-16vcpu-64gb-intel",
-            "g5-16vcpu-96gb-30gb",
-            "g5-16vcpu-96gb-50gb",
-            "g5-16vcpu-96gb-80gb",
-            "gd-16vcpu-64gb-intel",
-            "c5-16vcpu-32gb-intel",
-            "so1_5-8vcpu-64gb",
-            "m-16vcpu-128gb",
-            "c-32",
-            "g5-16vcpu-128gb-30gb",
-            "g5-16vcpu-128gb-50gb",
-            "g6_5-16vcpu-64gb",
-            "g5-16vcpu-128gb-80gb",
-            "g5_5-16vcpu-64gb-intel",
-            "c2-32vcpu-64gb",
-            "m-16vcpu-128gb-intel",
-            "m3-16vcpu-128gb",
-            "g5-32vcpu-64gb-30gb",
-            "g5-32vcpu-64gb-50gb",
-            "g5-32vcpu-64gb-80gb",
-            "c-32-intel",
-            "m3-16vcpu-128gb-intel",
-            "c2-32vcpu-64gb-intel",
-            "c5-32vcpu-64gb",
-            "c-48",
-            "m-24vcpu-192gb",
-            "g-32vcpu-128gb",
-            "so-16vcpu-128gb-intel",
-            "so-16vcpu-128gb",
-            "m6-16vcpu-128gb",
-            "g5-32vcpu-128gb-30gb",
-            "g5-32vcpu-128gb-50gb",
-            "g5-32vcpu-128gb-80gb",
-            "gd-32vcpu-128gb",
-            "so1_5-16vcpu-128gb-intel",
-            "c2-48vcpu-96gb",
-            "gpu-6000adax1-48gb",
-            "m-24vcpu-192gb-intel",
-            "g-32vcpu-128gb-intel",
-            "g5-32vcpu-192gb-30gb",
-            "m3-24vcpu-192gb",
-            "g5-32vcpu-192gb-50gb",
-            "g5-32vcpu-192gb-80gb",
-            "g-40vcpu-160gb",
-            "gd-32vcpu-128gb-intel",
-            "c5-32vcpu-64gb-intel",
-            "g5-48vcpu-96gb-30gb",
-            "g5-48vcpu-96gb-50gb",
-            "g5-48vcpu-96gb-80gb",
-            "so1_5-16vcpu-128gb",
-            "c-48-intel",
-            "m3-24vcpu-192gb-intel",
-            "m-32vcpu-256gb",
-            "gd-40vcpu-160gb",
-            "g5-32vcpu-256gb-30gb",
-            "g5-32vcpu-256gb-50gb",
-            "g5-32vcpu-256gb-80gb",
-            "g6_5-32vcpu-128gb",
-            "c2-48vcpu-96gb-intel",
-            "g5_5-32vcpu-128gb-intel",
-            "c5-48vcpu-96gb",
-            "so-24vcpu-192gb-intel",
-            "so-24vcpu-192gb",
-            "m6-24vcpu-192gb",
-            "g5-48vcpu-192gb-30gb",
-            "g5-48vcpu-192gb-50gb",
-            "m-32vcpu-256gb-intel",
-            "g5-48vcpu-192gb-80gb",
-            "c-60-intel",
-            "m3-32vcpu-256gb",
-            "so1_5-24vcpu-192gb-intel",
-            "g5-64vcpu-128gb-30gb",
-            "g5-64vcpu-128gb-50gb",
-            "g5-64vcpu-128gb-80gb",
-            "m3-32vcpu-256gb-intel",
-            "g6_5-40vcpu-160gb",
-            "g-48vcpu-192gb-intel",
-            "c2-60vcpu-120gb-intel",
-            "g5-48vcpu-288gb-30gb",
-            "g5-48vcpu-288gb-50gb",
-            "g5-48vcpu-288gb-80gb",
-            "gd-48vcpu-192gb-intel",
-            "c5-48vcpu-96gb-intel",
-            "so1_5-24vcpu-192gb",
-            "so-32vcpu-256gb-intel",
-            "so-32vcpu-256gb",
-            "m6-32vcpu-256gb",
-            "g5-64vcpu-256gb-30gb",
-            "g5-64vcpu-256gb-50gb",
-            "g5-64vcpu-256gb-80gb",
-            "g5-48vcpu-384gb-30gb",
-            "g5-48vcpu-384gb-50gb",
-            "g5-48vcpu-384gb-80gb",
-            "g5_5-48vcpu-192gb-intel",
-            "so1_5-32vcpu-256gb-intel",
-            "g-60vcpu-240gb-intel",
-            "m-48vcpu-384gb-intel",
-            "gd-60vcpu-240gb-intel",
-            "c5-60vcpu-120gb-intel",
-            "g5-64vcpu-384gb-30gb",
-            "g5-64vcpu-384gb-50gb",
-            "g5-64vcpu-384gb-80gb",
-            "so1_5-32vcpu-256gb",
-            "m3-48vcpu-384gb-intel",
-            "g5_5-60vcpu-240gb-intel",
-            "g5-64vcpu-512gb-30gb",
-            "g5-64vcpu-512gb-50gb",
-            "g5-64vcpu-512gb-80gb",
-            "so-48vcpu-384gb-intel",
-            "gpu-h100x1-80gb",
-            "gpu-h200x1-141gb",
-            "gpu-mi355x1-288gb-spot",
-            "gpu-b300x1-288gb-lc-spot"
-          ]
-        },
-        {
+    "DigitaloceanSpaces": {
+      "description": "DigitalOcean Spaces for app object storage in a DigitalOcean region.",
+      "type": "object",
+      "properties": {
+        "region": {
+          "description": "The Spaces region slug.",
           "type": "string"
         }
+      },
+      "additionalProperties": false,
+      "required": [
+        "region"
       ]
     },
     "Docker": {
@@ -1063,6 +1056,20 @@
         }
       ]
     },
+    "DomainZone": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The identity of the zone, including its domain.",
+          "$ref": "#/$defs/ZoneId",
+          "x-zirbana": "identity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
     "Dotnet": {
       "description": "A .NET project file, and how its build departs from `dotnet publish`.",
       "type": "object",
@@ -1095,7 +1102,9 @@
           },
           "default": {},
           "x-zirbana": {
-            "key": "settings"
+            "key": {
+              "field": "settings"
+            }
           }
         },
         "project": {
@@ -1194,12 +1203,28 @@
             "$ref": "#/$defs/Member"
           }
         },
+        "networks": {
+          "description": "Private address spaces, subnet membership and static routes. Each network has its own routing table.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/VirtualNetwork"
+          }
+        },
         "place": {
           "description": "Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Place"
           }
+        },
+        "postgres": {
+          "description": "Server-start settings for PostgreSQL instances on machines in this environment.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/PostgresSetting"
+          },
+          "default": {}
         },
         "routes": {
           "description": "Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.",
@@ -1257,63 +1282,27 @@
       }
     },
     "Extension": {
-      "description": "An extension a database creates, from those the member's image holds.",
-      "type": "string",
-      "enum": [
-        "amcheck",
-        "autoinc",
-        "bloom",
-        "btree_gin",
-        "btree_gist",
-        "citext",
-        "cube",
-        "dblink",
-        "dict_int",
-        "dict_xsyn",
-        "earthdistance",
-        "file_fdw",
-        "fuzzystrmatch",
-        "hstore",
-        "insert_username",
-        "intagg",
-        "intarray",
-        "isn",
-        "lo",
-        "ltree",
-        "moddatetime",
-        "pageinspect",
-        "pg_buffercache",
-        "pg_freespacemap",
-        "pg_logicalinspect",
-        "pg_partman",
-        "pg_prewarm",
-        "pg_stash_advice",
-        "pg_stat_statements",
-        "pg_surgery",
-        "pg_textsearch",
-        "pg_trgm",
-        "pg_visibility",
-        "pg_walinspect",
-        "pgcrypto",
-        "pgrowlocks",
-        "pgstattuple",
-        "plpgsql",
-        "postgis",
-        "postgis_raster",
-        "postgis_sfcgal",
-        "postgis_topology",
-        "postgres_fdw",
-        "refint",
-        "seg",
-        "sslinfo",
-        "tablefunc",
-        "tcn",
-        "tsm_system_rows",
-        "tsm_system_time",
-        "unaccent",
-        "uuid-ossp",
-        "vector",
-        "xml2"
+      "description": "An extension name from the server catalog, optionally pinned to a PostgreSQL extension version.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version"
+          ]
+        }
       ]
     },
     "Files": {
@@ -1342,10 +1331,124 @@
       ]
     },
     "Form": {
-      "description": "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form after the backend.",
+      "description": "A hosted service selected for an app resource or backend slot. Each regional service names the scope of its own provider.",
       "oneOf": [
         {
-          "description": "Cloudflare R2, for object storage.",
+          "type": "object",
+          "properties": {
+            "aws.rds": {
+              "$ref": "#/$defs/AwsRds"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "aws.rds"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/aws",
+              "name": "rds",
+              "positional": []
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "azure.flexibleServer": {
+              "$ref": "#/$defs/AzureFlexibleServer"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "azure.flexibleServer"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/azure",
+              "name": "flexibleServer",
+              "positional": []
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "google.cloudSql": {
+              "$ref": "#/$defs/GoogleCloudSql"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "google.cloudSql"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/google",
+              "name": "cloudSql",
+              "positional": []
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "digitalocean.postgres": {
+              "$ref": "#/$defs/DigitaloceanPostgres"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "digitalocean.postgres"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/digitalocean",
+              "name": "postgres",
+              "positional": []
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "aws.objectStorage": {
+              "$ref": "#/$defs/AwsObjectStorage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "aws.objectStorage"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/aws",
+              "name": "objectStorage",
+              "positional": []
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "digitalocean.spaces": {
+              "$ref": "#/$defs/DigitaloceanSpaces"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "digitalocean.spaces"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/digitalocean",
+              "name": "spaces",
+              "positional": []
+            }
+          }
+        },
+        {
+          "description": "Cloudflare R2 for app object storage.",
           "type": "string",
           "const": "cloudflare.r2",
           "x-zirbana": {
@@ -1357,7 +1460,7 @@
           }
         },
         {
-          "description": "A Doppler project named for the backend, for the secret store, whose config each environment's name names.",
+          "description": "A Doppler project named for the backend with one config per environment.",
           "type": "string",
           "const": "doppler.project",
           "x-zirbana": {
@@ -1368,6 +1471,100 @@
             }
           }
         }
+      ]
+    },
+    "GoogleCloudSql": {
+      "description": "Cloud SQL for PostgreSQL in a Google Cloud project and region.",
+      "type": "object",
+      "properties": {
+        "project": {
+          "description": "The Google Cloud project ID.",
+          "type": "string"
+        },
+        "region": {
+          "description": "The Google Cloud region.",
+          "type": "string"
+        },
+        "tier": {
+          "description": "The Cloud SQL instance tier.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "region",
+        "tier"
+      ]
+    },
+    "GoogleCompute": {
+      "description": "A Compute Engine machine type in a Google Cloud project and zone.",
+      "type": "object",
+      "properties": {
+        "machineType": {
+          "description": "The Compute Engine machine type name.",
+          "type": "string"
+        },
+        "project": {
+          "description": "The Google Cloud project ID.",
+          "type": "string"
+        },
+        "zone": {
+          "description": "The Compute Engine zone to query.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "zone",
+        "machineType"
+      ]
+    },
+    "GoogleDnsZone": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The identity of the zone, including its domain.",
+          "$ref": "#/$defs/ZoneId",
+          "x-zirbana": "identity"
+        },
+        "managedZone": {
+          "description": "The managed zone name or ID inside the project.",
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "project",
+        "managedZone"
+      ]
+    },
+    "HostingerVps": {
+      "description": "A VPS plan in the Hostinger billing catalog.",
+      "type": "object",
+      "properties": {
+        "dataCenter": {
+          "description": "The VPS data center ID. Omit it to discover every VPS data center the account can see.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
+        "plan": {
+          "description": "The billing catalog item ID of the VPS plan.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "plan"
       ]
     },
     "Http": {
@@ -1562,6 +1759,44 @@
         }
       }
     },
+    "IpNet": {
+      "title": "IP network",
+      "description": "An IPv4 or IPv6 address with prefix length",
+      "examples": [
+        "192.168.0.0/24",
+        "fd00::/32"
+      ],
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Ipv4Net"
+        },
+        {
+          "$ref": "#/$defs/Ipv6Net"
+        }
+      ]
+    },
+    "Ipv4Net": {
+      "title": "IPv4 network",
+      "description": "An IPv4 address with prefix length",
+      "type": "string",
+      "examples": [
+        "0.0.0.0/0",
+        "192.168.0.0/24"
+      ],
+      "maxLength": 18,
+      "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\/(?:3[0-2]|[1-2][0-9]|[0-9])$"
+    },
+    "Ipv6Net": {
+      "title": "IPv6 network",
+      "description": "An IPv6 address with prefix length",
+      "type": "string",
+      "examples": [
+        "::/0",
+        "fd00::/32"
+      ],
+      "maxLength": 43,
+      "pattern": "^[0-9A-Fa-f]*:[0-9A-Fa-f:\\.]+\\/(?:[0-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8])$"
+    },
     "Keep": {
       "description": "How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts as ready, and how it stops.",
       "type": "object",
@@ -1740,6 +1975,14 @@
         "docker": {
           "description": "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.",
           "$ref": "#/$defs/Docker"
+        },
+        "postgres": {
+          "description": "Server-start settings for PostgreSQL instances on this computer.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/PostgresSetting"
+          },
+          "default": {}
         }
       },
       "additionalProperties": false
@@ -1774,6 +2017,17 @@
           "description": "Identity of this machine: `machine:` and the name its writer chose.",
           "$ref": "#/$defs/Id_machine",
           "x-zirbana": "identity"
+        },
+        "server": {
+          "description": "An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Server"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -1835,17 +2089,66 @@
       ]
     },
     "Network": {
-      "description": "The private network every machine of the backend and its CI join.",
+      "description": "Private access over an existing overlay. Independent of cloud and container networking.",
       "oneOf": [
         {
-          "description": "The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates.",
-          "type": "string",
-          "const": "tailscale.tailnet",
+          "type": "object",
+          "properties": {
+            "tailscale.tailnet": {
+              "type": "object",
+              "properties": {
+                "tailnet": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "tailnet"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "tailscale.tailnet"
+          ],
           "x-zirbana": {
             "builder": {
               "module": "zirbana/tailscale",
               "name": "tailnet",
-              "positional": []
+              "positional": [
+                "tailnet"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "netbird.network": {
+              "type": "object",
+              "properties": {
+                "endpoint": {
+                  "description": "Management API root, including its API path. Hosted and self-managed endpoints use the same contract.",
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "endpoint"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "netbird.network"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/netbird",
+              "name": "network",
+              "positional": [
+                "endpoint"
+              ]
             }
           }
         }
@@ -1864,21 +2167,11 @@
             {
               "type": "null"
             }
-          ],
-          "x-zirbana": {
-            "forms": [
-              "cloudflare.r2"
-            ]
-          }
+          ]
         },
         "lock": {
           "description": "Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.",
-          "type": "boolean",
-          "x-zirbana": {
-            "forms": [
-              "cloudflare.r2"
-            ]
-          }
+          "type": "boolean"
         },
         "name": {
           "description": "Name of the bucket, under which the backend owns it.",
@@ -1887,12 +2180,7 @@
         },
         "public": {
           "description": "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.",
-          "type": "boolean",
-          "x-zirbana": {
-            "forms": [
-              "cloudflare.r2"
-            ]
-          }
+          "type": "boolean"
         }
       },
       "additionalProperties": false
@@ -1929,7 +2217,9 @@
           },
           "default": {},
           "x-zirbana": {
-            "key": "settings"
+            "key": {
+              "field": "settings"
+            }
           }
         },
         "folder": {
@@ -2066,6 +2356,13 @@
           },
           "uniqueItems": true
         },
+        "settings": {
+          "description": "Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/PostgresSetting"
+          }
+        },
         "structure": {
           "description": "Wanted structure of the database, written as its folder alone or with the hazards a change may carry.",
           "anyOf": [
@@ -2082,6 +2379,21 @@
         }
       },
       "additionalProperties": false
+    },
+    "PostgresSetting": {
+      "description": "A PostgreSQL setting. Use text for units, lists, decimal values and other PostgreSQL syntax.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "boolean"
+        }
+      ]
     },
     "Process": {
       "description": "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits.",
@@ -2184,7 +2496,10 @@
           "type": "string",
           "pattern": "^[A-Za-z][A-Za-z0-9]*$",
           "x-zirbana": {
-            "key": "needs"
+            "key": {
+              "field": "needs",
+              "tag": "postgres"
+            }
           }
         },
         "name": {
@@ -2289,7 +2604,10 @@
           ],
           "pattern": "^[A-Za-z][A-Za-z0-9]*$",
           "x-zirbana": {
-            "key": "needs"
+            "key": {
+              "field": "needs",
+              "tag": "postgres"
+            }
           }
         },
         "queue": {
@@ -2582,6 +2900,52 @@
         }
       }
     },
+    "Route53Zone": {
+      "type": "object",
+      "properties": {
+        "hostedZone": {
+          "description": "The Route 53 hosted zone ID, which distinguishes zones with the same domain.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The identity of the zone, including its domain.",
+          "$ref": "#/$defs/ZoneId",
+          "x-zirbana": "identity"
+        },
+        "region": {
+          "description": "The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "hostedZone"
+      ]
+    },
+    "S3Compatible": {
+      "type": "object",
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "bucket",
+        "endpoint",
+        "region"
+      ]
+    },
     "Scheduling": {
       "description": "How an environment places what runs on its machines.",
       "oneOf": [
@@ -2609,6 +2973,99 @@
           "description": "The system's.",
           "type": "string",
           "const": "system"
+        }
+      ]
+    },
+    "Server": {
+      "description": "A server that supplies a machine's declared provider capacity.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "existing": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "description": "The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID.",
+                  "type": "string"
+                },
+                "port": {
+                  "type": "integer",
+                  "format": "uint16",
+                  "default": 22,
+                  "maximum": 65535,
+                  "minimum": 1
+                },
+                "private": {
+                  "description": "Use a private address reachable from the engine.",
+                  "type": "boolean",
+                  "default": false
+                },
+                "user": {
+                  "$ref": "#/$defs/UserName"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "existing"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "existing",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "digitalocean.droplet": {
+              "type": "object",
+              "properties": {
+                "image": {
+                  "description": "An image slug or numeric ID in the declared region.",
+                  "type": "string"
+                },
+                "ipv6": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "vpc": {
+                  "description": "VPC UUID. Omit to use the regional default VPC.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "image"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "digitalocean.droplet"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/digitalocean",
+              "name": "droplet",
+              "positional": [
+                "image"
+              ]
+            }
+          }
         }
       ]
     },
@@ -2766,6 +3223,14 @@
           "description": "Its IP address or host name.",
           "type": "string"
         },
+        "port": {
+          "description": "TCP port of its SSH server: 22 unless stated.",
+          "type": "integer",
+          "format": "uint16",
+          "default": 22,
+          "maximum": 65535,
+          "minimum": 1
+        },
         "user": {
           "description": "User it is reached as: `root` unless stated.",
           "$ref": "#/$defs/UserName"
@@ -2795,6 +3260,33 @@
           "const": "manual"
         }
       ]
+    },
+    "StaticRoute": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "$ref": "#/$defs/IpNet"
+        },
+        "via": {
+          "description": "The next hop, a machine attached to this subnet.",
+          "$ref": "#/$defs/Id_machine"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "to",
+        "via"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "staticRoute",
+          "positional": [
+            "to",
+            "via"
+          ]
+        }
+      }
     },
     "Steady": {
       "description": "How an app process is kept, as its writer departs from no probe and a stop's own defaults.\n\nIt states when a copy counts as ready and how it stops, since a process restarts whenever it exits under every scheduling.",
@@ -2875,9 +3367,83 @@
         "folder"
       ]
     },
+    "Subnet": {
+      "type": "object",
+      "properties": {
+        "cidr": {
+          "$ref": "#/$defs/IpNet"
+        },
+        "machines": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Id_machine"
+          }
+        },
+        "routes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/StaticRoute"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cidr"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "subnet",
+          "positional": [
+            "cidr"
+          ]
+        }
+      }
+    },
     "UserName": {
       "description": "Name of a user of a host: one a daemon runs as, or one a machine is reached as.",
       "type": "string"
+    },
+    "VirtualNetwork": {
+      "type": "object",
+      "properties": {
+        "blocks": {
+          "description": "Disjoint IPv4 or IPv6 CIDR blocks in this routing domain.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IpNet"
+          },
+          "minItems": 1
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+        },
+        "subnets": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Subnet"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "blocks"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "vpc",
+          "positional": [
+            "name",
+            "blocks"
+          ]
+        }
+      }
     },
     "Weekday": {
       "description": "A day of the week, by its first three letters.",
@@ -2959,10 +3525,10 @@
       "type": "string"
     },
     "Zone": {
-      "description": "A zone an environment and its routes answer under, at the vendor that serves its names.",
+      "description": "An existing DNS zone named by its domain and the provider locator that owns it.",
       "oneOf": [
         {
-          "description": "A zone of Cloudflare, by its domain.",
+          "description": "A Cloudflare zone, resolved by exact domain and optional account.",
           "type": "object",
           "properties": {
             "cloudflare.zone": {
@@ -2977,6 +3543,116 @@
             "builder": {
               "module": "zirbana/cloudflare",
               "name": "zone",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A DNS domain in the DigitalOcean account authorized by the credential.",
+          "type": "object",
+          "properties": {
+            "digitalocean.zone": {
+              "$ref": "#/$defs/DomainZone"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "digitalocean.zone"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/digitalocean",
+              "name": "zone",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A Route 53 hosted zone, read by hosted zone ID with the AWS credential.",
+          "type": "object",
+          "properties": {
+            "aws.route53": {
+              "$ref": "#/$defs/Route53Zone"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "aws.route53"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/aws",
+              "name": "route53",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A Cloud DNS managed zone in its Google Cloud project.",
+          "type": "object",
+          "properties": {
+            "google.dns": {
+              "$ref": "#/$defs/GoogleDnsZone"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "google.dns"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/google",
+              "name": "dns",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A public Azure DNS zone in its subscription and resource group.",
+          "type": "object",
+          "properties": {
+            "azure.dns": {
+              "$ref": "#/$defs/AzureDnsZone"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "azure.dns"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/azure",
+              "name": "dns",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        },
+        {
+          "description": "An externally managed domain, observed through DNS without a provider credential.",
+          "type": "object",
+          "properties": {
+            "externalZone": {
+              "$ref": "#/$defs/DomainZone"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "externalZone"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "externalZone",
               "positional": [
                 "id"
               ]

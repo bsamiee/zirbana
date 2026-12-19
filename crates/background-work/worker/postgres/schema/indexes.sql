@@ -1,0 +1,10 @@
+create index job_ready on zirbana.job (queue, visible_at) where state = 'waiting';
+create unique index job_key on zirbana.job (queue, key) where state = 'waiting' and key is not null;
+create index job_finished on zirbana.job (finished_at) where state <> 'waiting';
+create index settlement_recorded on zirbana.settlement (recorded_at);
+create index outbox_open on zirbana.outbox (position) where acked_at is null and parked_at is null;
+create index outbox_acked on zirbana.outbox (acked_at) where acked_at is not null;
+create index received_origin on zirbana.received (origin, sequence);
+create index op_waiting on zirbana.op (name) where kind = 'wait' and phase = 'pending';
+create index event_at on zirbana.event (at);
+create index intake_order on zirbana.intake (stream, at, id);

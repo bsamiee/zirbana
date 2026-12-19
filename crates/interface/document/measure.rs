@@ -37,7 +37,7 @@ impl From<Duration> for core::time::Duration {
     fn from(value: Duration) -> Self { value.0.unsigned_abs() }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it.")]
 #[schemars(with = "String")]
 #[display("{_0}d")]

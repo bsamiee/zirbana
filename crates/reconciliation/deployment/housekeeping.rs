@@ -5,15 +5,15 @@ use std::error::Report;
 use std::ffi::OsStr;
 use std::fs::FileType;
 use std::io;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use futures::{FutureExt as _, StreamExt as _, future, stream};
-use itertools::Itertools as _;
+use futures::{FutureExt, StreamExt, future, stream};
+use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use tokio::task;
-use zirbana_docker::{Docker, DockerError, cleared, endpoint, local, observe_expiry, renewed, renewing, swept};
+use zirbana_docker::{Docker, cleared, endpoint, local, observe_expiry, renewed, renewing, swept};
 use zirbana_document::{SYSTEM, Scope};
 use zirbana_image::{Entry, ImageError, read_entries, read_snapshots, remove_snapshots};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
@@ -85,7 +85,7 @@ async fn tidy(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usiz
             if staging { Ok(None) } else { Ok(Some(fs_err::exists(OsStr::from_bytes(&fs_err::read(record)?))?)) }
         };
         let ended = |entries: BTreeMap<String, Entry>| entries.into_iter().filter(|(_, entry)| entry.ended(now)).map(|(key, _)| key).collect::<BTreeSet<_>>();
-        let trim = trimmed(SYSTEM, home, &held(SYSTEM, home).await.map_err(DriverError::from)?);
+        let trim = trimmed(SYSTEM, home, &held(SYSTEM, home).await.map_err(|errors| errors.into_nonempty_iter().map(DriverError::from).collect::<NEVec<_>>())?);
         let snapshots = ended(read_snapshots(home).await.map_err(DriverError::from)?);
         let roots = ended(read_entries(kept(home, Own::In(Subfolder::Roots)), FileType::is_file, rooted).await.map_err(DriverError::from)?);
         let Trim { copies, rotated, removed } = &trim;
@@ -101,17 +101,22 @@ async fn tidy(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usiz
     let sweeping = future::OptionFuture::from(docker.map(async |client| {
         let (mut seen, unread) = observe_expiry(client, home, bound).await?;
         let renewals = stream::iter(renewing(&seen.containers))
-            .map(async |(container, id)| Ok::<_, NEVec<DockerError>>(renewed(client, &kept(home, Own::Deadline { id }), container, now).await?.map(|record| (id.to_owned(), record))))
+            .map(async |(container, id)| {
+                renewed(client, &kept(home, Own::Deadline { id }), container, now).await.map(|record| record.map(|record| (id.to_owned(), record))).map_err(|failure| (id, failure))
+            })
             .buffer_unordered(bound.get())
             .collect::<Vec<_>>()
             .await;
         let (records, unrenewed): (Vec<_>, Vec<_>) = renewals.into_iter().partition_result();
         seen.deadlines.extend(records.into_iter().flatten());
         tracing::info!(deadlines = seen.deadlines.len(), unrenewed = unrenewed.len(), "renewed expiring containers by their traffic");
-        let removing = swept(&seen, now);
-        tracing::info!(containers = removing.containers.len(), networks = removing.networks.len(), volumes = removing.volumes.len(), deadlines = removing.deadlines.len(), "sweeping");
+        let mut removing = swept(&seen, now);
+        let pending = unrenewed.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>();
+        removing.containers.retain(|id| !pending.contains(id.as_str()));
+        removing.deadlines.retain(|id| !pending.contains(id.as_str()));
+        tracing::info!(containers = removing.containers.len(), sessions = removing.sessions.len(), deadlines = removing.deadlines.len(), "sweeping");
         let removals = cleared(client, home, removing, bound).await;
-        let failed = iter::chain(unread, unrenewed.into_iter().flatten()).chain(removals.err().into_iter().flatten()).collect::<Vec<_>>();
+        let failed = iter::chain(unread, unrenewed.into_iter().flat_map(|(_, errors)| errors)).chain(removals.err().into_iter().flatten()).collect::<Vec<_>>();
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)
     }))
     .map(|result| {

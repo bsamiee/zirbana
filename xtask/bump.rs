@@ -18,7 +18,7 @@ use crate::XtaskError;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-pub enum PlatformMatch {
+pub(crate) enum PlatformMatch {
     Missing,
     Ambiguous,
 }
@@ -35,7 +35,7 @@ impl PlatformMatch {
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Platform {
+pub(crate) struct Platform {
     os: String,
     architecture: String,
 }
@@ -70,7 +70,7 @@ impl<'ast> Visit<'ast> for Found {
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
-pub enum Unbumped {
+pub(crate) enum Unbumped {
     #[error("`{path}` is no Rust source `syn` reads", path = path.display())]
     Source { path: PathBuf, source: syn::Error },
     #[error("`regctl` could not start to read `{reference}`")]

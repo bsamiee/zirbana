@@ -7,7 +7,7 @@ use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use zirbana_document::{App, Category, Need, given};
 
-use crate::property::{PropertyBinding, PropertyType, SettingBinding, form, header, malformed, record, records, request, settings, unread, unset, valued};
+use crate::property::{PropertyBinding, PropertyType, RESOURCES_HEADING, SettingBinding, form, malformed, record, records, request, settings, unread, unset, valued};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -93,10 +93,17 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         fields.extend(addressed);
         let names = valued(need).map(|valued| quoted(valued.property.to_string()));
         let count = readings.len().to_string();
+        let role = need.request.queue_role().map(|role| quoted(role.to_string()));
         quote! {
             $(structure(&format!("/// What a key of `needs` requesting a share of `{}` gives.", need.category), name, &fields))
 
             impl $name {
+                $(if let Some(role) = role =>
+                    pub const fn role(&self) -> &'static str {
+                        $role
+                    }
+                    $['\n']
+                )
                 $("/// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.")
                 $("///")
                 $("/// # Errors")
@@ -119,7 +126,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     let ((mut entries, mut readings), fixtures): ((Vec<_>, Vec<_>), Vec<_>) = given
         .iter()
         .map(|(key, need)| {
-            let typed = record(need.category, need.client_type);
+            let typed = record(need);
             let field = AsSnakeCase(key.as_ref()).to_string();
             let read = quote!($(&typed)::of(read, [$(for valued in valued(need) join (, ) => $(quoted(valued.variable.to_string())))]));
             let doc = format!("/// Key `{key}` of `needs`.");
@@ -147,7 +154,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     let words = words.collect::<BTreeSet<_>>();
     let shown = |read: PropertyType| malformed("{name}", "{text:?}", form(read).unwrap_or("\"{word}\""));
     let tokens: rust::Tokens = quote! {
-        $(format!("// {}", header(app)))
+        $(format!("// {RESOURCES_HEADING}"))
         $(format!("//! What app `{name}` requested in its declaration, read from the variables the engine sets."))
         #![allow(dead_code, reason = "an app reads the part of its requests it uses")]
 

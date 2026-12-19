@@ -1,8 +1,13 @@
+mod executor;
+mod launchd;
+mod machine;
+mod systemd;
+
 use core::num::NonZero;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use nonempty_collections::NEVec;
@@ -256,7 +261,7 @@ fn load_carries_the_upload_of_its_daemon_and_the_probe_its_supervisor_leaves_and
     let load = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Load(files.clone()), upload: Some(upload), ready };
     let unchanged = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Unchanged, upload: None, ready: None };
     let running = BTreeMap::from([((SYNC.to_owned(), Scope::User), Shown { status: RUNNING, reload: false, drop_ins: Vec::new() })]);
-    let current = Observed { held: bytes(&files), loaded: running, digests: copied, nofile: None };
+    let current = Observed { held: bytes(&files), loaded: running, digests: copied, ..Observed::default() };
     let first = plan(os, &wanted, &BTreeMap::new(), &[])?;
     let again = planned(os, &prefix()?, home(os), &wanted, &current, &Subject::Local).map_err(Failure::Planned)?.into_iter().flatten().collect::<Vec<_>>();
     assert_eq!((first, again), (vec![load], vec![unchanged]), "{os:?}: `binary: file('./bin/syncd')` with `ready: {{ tcp: 9100, within: '30s' }}`, then its files and its copy as written");
@@ -368,7 +373,10 @@ fn each_user_daemon_past_its_manager_s_open_files_limit_is_refused() -> Result<(
     let want = [refused("net")?, refused("sync")?];
     let observed = Observed { nofile: Some(524_288), ..Observed::default() };
     let got = planned(Os::Linux, &prefix()?, home(Os::Linux), &daemons(&document, Os::Linux)?, &observed, &Subject::Local);
-    assert_matches!(&got, Err(failures) if matches!(failures.split_first(), (SupervisorError::Refused(refusals), []) if refusals.iter().eq(&want)), "a user manager whose hard limit is 524288 open files");
+    assert_matches!(
+        &got, Err(failures) if matches!(failures.split_first(), (SupervisorError::Refused(refusals), []) if refusals.iter().eq(&want)),
+        "a user manager whose hard limit is 524288 open files"
+    );
     Ok(())
 }
 

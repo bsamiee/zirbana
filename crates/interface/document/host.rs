@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
     Macos,
     Linux,

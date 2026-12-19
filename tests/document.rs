@@ -1,3 +1,11 @@
+mod apps;
+mod catalog;
+mod environments;
+mod identity;
+mod keep;
+mod local;
+mod vendors;
+
 use core::assert_matches;
 use core::fmt::Debug;
 
@@ -142,8 +150,6 @@ fn check_prints_every_refusal_of_one_pass_once_a_line_each() {
         "`container:proxy` is stated more than once, by `local`",
         "`daemon:loop` starts after itself, through `after`",
         "`daemon:sync` names `daemon:vpn`, which `local` does not hold",
-        "`environment:production` holds `machines`, with no `network` of the backend to join them",
-        "`environment:production` holds `machines`, with no object storage form in the backend's `forms` to hold its state",
     ];
-    assert_eq!(printed, Some(want.map(str::to_owned).to_vec()), "refusals of `local`, `apps`, and `environments`, in any order");
+    assert_eq!(printed, Some(want.map(str::to_owned).to_vec()), "all independent refusals of the backend");
 }

@@ -2,13 +2,13 @@ use core::marker::ConstParamTy;
 use core::str::FromStr;
 use std::borrow::Cow;
 
-use itertools::Itertools as _;
-use schemars::transform::Transform as _;
+use itertools::Itertools;
+use schemars::transform::Transform;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, IntoDeserializer as _, MapAccess, Unexpected};
-use serde_with::DeserializeFromStr;
+use serde::de::{self, IntoDeserializer, MapAccess, Unexpected};
+use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::names::{domain_pattern, name_pattern};
 use crate::{Domain, Key, Name, Part, Refusal, Request, Role, Rule, Tagged};
@@ -40,7 +40,7 @@ macro_rules! field {
     }};
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never \
     stands where a container's is wanted.")]
 #[schemars(with = "String", rename = "Id_{KIND}", transform = Role::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
@@ -115,7 +115,8 @@ pub struct ProcessReference {
     pub process: Name,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Owner {
     #[display("{}.{key}", app.name)]
     App { app: Id<{ Kind::App }>, key: Key },

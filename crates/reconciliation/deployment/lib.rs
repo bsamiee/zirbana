@@ -1,17 +1,17 @@
-#![feature(deref_patterns, error_reporter, try_blocks)]
+#![feature(default_field_values, deref_patterns, error_reporter, try_blocks, type_changing_struct_update)]
 
 use core::{fmt, iter};
 use std::error::Report;
 use std::io;
 use std::path::PathBuf;
 
-use itertools::Itertools as _;
+use itertools::Itertools;
 use jsonrpsee_types::ErrorObjectOwned;
-use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use zirbana_docker::{DockerError, GROUP};
-use zirbana_document::{Category, Duration, Form, Generated, Kind, Label, Member, Name, Owner, Refusal, Signal, cloudflare, doppler, reserved};
+use zirbana_document::{Category, Duration, Generated, Kind, Label, Member, Name, Owner, Refusal, Signal, reserved};
 use zirbana_image::ImageError;
 use zirbana_plan::PlanError;
 use zirbana_shares::SharesError;
@@ -20,16 +20,12 @@ use zirbana_supervisor::SupervisorError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub enum Unbucketed {
-    Tokenless,
-    Filed,
-}
-
 #[derive(Debug, Clone, Copy, derive_more::Display)]
 pub enum Printed {
     #[display("the document")]
     Document,
+    #[display("the metrics")]
+    Metrics,
     #[display("the plan")]
     Plan,
     #[display("the lock")]
@@ -84,12 +80,16 @@ pub enum Cancel {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
+    #[error("{owner} requests a {category} without a provisioning driver")]
+    Unshared { owner: Owner, category: Category },
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
     Image(#[from] ImageError),
     #[error(transparent)]
     Supervisor(#[from] SupervisorError),
+    #[error(transparent)]
+    Machine(#[from] zirbana_machine::MachineError),
     #[error(transparent)]
     Shares(#[from] SharesError),
     #[error(transparent)]
@@ -122,14 +122,32 @@ pub enum DeploymentError {
     #[error("the definition holds no environment `{environment}`, where it holds {}",
         iter::chain(reserved(Kind::Environment), held.iter().map(AsRef::<str>::as_ref)).format_with(", ", |name, out| out(&format_args!("`{name}`"))))]
     Absent { environment: Name, held: Vec<Name> },
-    #[error("`apply` of `{environment}` needs the driver of its machines, which this engine does not hold yet: `plan {environment}` prints where each thing runs")]
+    #[error("cannot resolve a deployment machine for `{environment}`")]
     Unplaced { environment: Name },
+    #[error("cannot select `{name}`: {reason}")]
+    Destination { name: String, reason: String },
+    #[error("Docker is unavailable for project `{backend}`")]
+    NoDocker { backend: Name },
+    #[error(transparent)]
+    Metrics(#[from] zirbana_metrics::MetricsError),
+    #[error("one or more machines or containers could not be sampled")]
+    PartialMetrics,
+    #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
+    PartialPlan,
     #[error("could not read the session process's answer to its {exchange}")]
     Decode { exchange: Exchange, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Driver(NEVec<DriverError>),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
+    #[error("app `{app}` {reason}")]
+    AppOption { app: Name, reason: String },
+    #[error("{target}: {reason}")]
+    Unsupported { target: Name, reason: String },
+    #[error("{}", .0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
+    Applications(NEVec<ApplicationFailure>),
+    #[error("{}", _0.iter().format_with("\n", |(machine, error), line| line(&format_args!("machine {machine}: {}", Report::new(error)))))]
+    Machines(NEVec<(Name, Self)>),
     #[error("could not write the file app `{app}` reads its resources through")]
     Resources { app: Name, source: zirbana_codegen::CodegenError },
     #[error("could not place the module app `{app}` reads its resources through")]
@@ -145,15 +163,13 @@ pub enum DeploymentError {
     #[error(transparent)]
     Store(#[from] StateError),
     #[error(transparent)]
+    Ssh(#[from] zirbana_ssh::SshError),
+    #[error(transparent)]
     Vendors(#[from] zirbana_vendors::VendorsError),
-    #[error(fmt = bucket)]
-    Bucket { backend: Name, fault: Unbucketed },
-    #[error("`{}` is unset, where it reads the config `{config}` of Doppler project `{project}`", doppler::TOKEN)]
-    Secretless { project: Name, config: Name },
+    #[error("backend `{backend}` has no remote state bucket")]
+    FileState { backend: Name },
     #[error("this engine makes no fixture of a {category} yet")]
     Unfixed { category: Category },
-    #[error("`{owner}` requests a {category}, whose share this engine does not make yet")]
-    Unshared { owner: Owner, category: Category },
     #[error(fmt = stranger)]
     Stranger { app: Name, held: Option<NEVec<Name>> },
     #[error("{}", _0.iter().format("\n"))]
@@ -201,17 +217,16 @@ where DriverError: From<E>
 impl From<DeploymentError> for ExitCode {
     fn from(value: DeploymentError) -> Self {
         let driver = |error: &DriverError| match error {
-            DriverError::Plan(
-                PlanError::Refused(_)
-                | PlanError::Unported { ports: _ }
-                | PlanError::Unrecorded { instance: _ }
-                | PlanError::Unlogged { instance: _, spelling: _ }
-                | PlanError::Unvalued { instance: _, category: _ }
-                | PlanError::Unhomed { queue: _ },
-            ) => Self::DataErr,
+            DriverError::Unshared { .. } => Self::Unavailable,
+            DriverError::Plan(_) => Self::DataErr,
             DriverError::Docker(source) => source.into(),
             DriverError::Image(source) => source.into(),
             DriverError::Supervisor(source) => source.into(),
+            DriverError::Machine(error) => match error {
+                zirbana_machine::MachineError::Uid { .. } => Self::Protocol,
+                zirbana_machine::MachineError::Docker(docker) => docker.into(),
+                zirbana_machine::MachineError::Ssh(ssh) => ssh.into(),
+            },
             DriverError::Shares(source) => source.into(),
             DriverError::Io(source) => source.kind().into(),
         };
@@ -222,24 +237,38 @@ impl From<DeploymentError> for ExitCode {
             }
             | DeploymentError::File(source) => source.into(),
             DeploymentError::Io { operation: Operation::Start, source: _ }
+            | DeploymentError::NoDocker { backend: _ }
+            | DeploymentError::Metrics(_)
+            | DeploymentError::PartialMetrics
+            | DeploymentError::PartialPlan
             | DeploymentError::Unplaced { environment: _ }
-            | DeploymentError::Unshared { owner: _, category: _ }
             | DeploymentError::Unfixed { category: _ }
+            | DeploymentError::Applications(_)
             | DeploymentError::Formless { category: _, member: _ } => Self::Unavailable,
             DeploymentError::Io { operation: Operation::Count, source: _ } => Self::OsErr,
             DeploymentError::Resources { app: _, source } => source.into(),
             DeploymentError::Encode(_) | DeploymentError::Undrawn { instance: _, secrets: _ } => Self::Software,
-            DeploymentError::Absent { environment: _, held: _ } | DeploymentError::Stranger { app: _, held: _ } | DeploymentError::Bucket { backend: _, fault: Unbucketed::Filed } => Self::Usage,
-            DeploymentError::Unset(_) | DeploymentError::Bucket { backend: _, fault: Unbucketed::Tokenless } | DeploymentError::Secretless { project: _, config: _ } => Self::Config,
-            DeploymentError::Refused { refusals: _, environment: _ } | DeploymentError::Unexposed { instance: _, secret: _ } => Self::DataErr,
+            DeploymentError::Destination { .. } | DeploymentError::Absent { environment: _, held: _ } | DeploymentError::Stranger { app: _, held: _ } | DeploymentError::FileState { backend: _ } =>
+                Self::Usage,
+            DeploymentError::Unset(_) => Self::Config,
+            DeploymentError::AppOption { .. }
+            | DeploymentError::Unsupported { .. }
+            | DeploymentError::Refused { refusals: _, environment: _ }
+            | DeploymentError::Unexposed { instance: _, secret: _ } => Self::DataErr,
             DeploymentError::Decode { exchange: _, source: _ }
             | DeploymentError::Line(_)
             | DeploymentError::Unserved { exchange: _, answer: _ }
             | DeploymentError::Unheld { label: _ }
             | DeploymentError::Closed { exchange: _ } => Self::Protocol,
             DeploymentError::Driver(errors) => driver(errors.first()),
+            DeploymentError::Machines(errors) => {
+                let ((_, first), _) = errors.into_nonempty_iter().next();
+                Self::from(first)
+            }
             DeploymentError::Vendors(source) => Self::from(&source),
             DeploymentError::Store(error) => Self::from(&error),
+            DeploymentError::Ssh(error) => Self::from(&error),
+
             DeploymentError::Ended { command: _, cancel: _ } => Self::TempFail,
             DeploymentError::Module { app: _, source } => match source {
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Io(source) } | Unrooted::File(source) => source.into(),
@@ -257,19 +286,6 @@ impl From<DeploymentError> for ExitCode {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
-fn bucket(backend: &Name, fault: &Unbucketed, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match fault {
-        Unbucketed::Tokenless => write!(out, "`{}` is unset, where it reaches `{}`, the bucket of the backend's stored state", cloudflare::TOKEN, zirbana_state::bucket(backend)),
-        Unbucketed::Filed => write!(
-            out,
-            "backend `{backend}` keeps its stored state in files under this home, which hold no lock of a unit, since a bucket holds it only where \
-             `forms` hold `{}` and an environment holds machines",
-            Form::CloudflareR2
-        ),
-    }
-}
-
 #[expect(clippy::ref_option, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
 fn stranger(app: &Name, held: &Option<NEVec<Name>>, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     match held {
@@ -280,29 +296,41 @@ fn stranger(app: &Name, held: &Option<NEVec<Name>>, out: &mut fmt::Formatter<'_>
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
+mod access;
 mod app_file;
+mod application;
 mod apply;
 mod exec;
 mod fixture;
 mod host;
 mod housekeeping;
+mod inventory;
+mod metrics;
 mod plan;
+mod remote;
 mod report;
+mod services;
 mod session;
 mod shares;
+mod structure;
 mod unlock;
 mod up;
 mod walk;
+mod work;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
+pub use access::{connect, logs};
 pub use app_file::cargo::{Holder, Unrooted};
-pub use app_file::kept;
+pub use app_file::generate;
+pub use application::{ApplicationFailure, public_configuration};
 pub use apply::apply;
 pub use exec::{exec, local_telemetry};
 pub use fixture::{FixtureLease, release_fixture, start_fixture};
 pub use host::{Host, Run, STARTED, locked, printed, processors, tried, unread};
 pub use housekeeping::sweep;
+pub use inventory::{Demand, Inventory, Machine};
+pub use metrics::metrics;
 pub use plan::{Target, plan};
 pub use report::{Local, Plan};
 pub use session::{VERSION, codec, held};
@@ -310,3 +338,4 @@ pub use shares::{apply_shares, plan_shares};
 pub use unlock::unlock;
 pub use up::up;
 pub use walk::{Drivers, applied, carried, guested};
+pub use work::move_work;

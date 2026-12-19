@@ -26,7 +26,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sysexits.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
 zirbana-deployment.workspace = true

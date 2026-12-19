@@ -1,11 +1,11 @@
 use core::iter;
 use std::ffi::{OsStr, OsString};
-use std::io::{ErrorKind, IsTerminal as _};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::io::{ErrorKind, IsTerminal};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::{env, io, process};
 
-use futures::{TryStreamExt as _, stream};
+use futures::{TryStreamExt, stream};
 use nonempty_collections::{NEVec, nev};
 use rustix::process::{Gid, getegid, getgroups, getuid};
 use semver::Version;
@@ -33,7 +33,7 @@ pub const SCRIPT: &str = "https://raw.githubusercontent.com/docker/docker-instal
 
 pub const SCRIPT_SHA256: [u8; 32] = hex_literal::hex!("77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d");
 
-pub const RELEASE: Version = Version::new(29, 10, 1);
+pub const RELEASE: Version = Version::new(29, 10, 2);
 
 pub const GROUP: &str = "docker";
 

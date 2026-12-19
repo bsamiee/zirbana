@@ -3,23 +3,22 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{Metadata, Permissions};
-use std::io::{self, IsTerminal as _, Read};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::io::{self, IsTerminal, Read};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::{env, path};
 
-use atomic_write_file::AtomicWriteFile;
-use atomic_write_file::unix::OpenOptionsExt as _;
+use atomic_write_file::{AtomicWriteFile, unix};
 use futures::future::OptionFuture;
-use futures::{StreamExt as _, TryStreamExt as _, future, stream};
-use hex::FromHex as _;
+use futures::{StreamExt, TryStreamExt, future, stream};
+use hex::FromHex;
 use hmac_sha256::Hash;
-use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rustix::fs::Access;
 use rustix::io::Errno;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::task;
 use validated::Validated;
@@ -47,17 +46,17 @@ pub async fn observed<K>(on: Endpoint<'_>, home: &Path, backend: &Name, environm
     let digests = digests.map(|pairs| pairs.into_iter().flatten().filter_map(|(path, digest)| Some((path, digest?))).collect::<BTreeMap<_, _>>());
     let listing = async {
         let held = filed.into_iter().collect::<Validated<Vec<_>, _>>().ok()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
-        let (loaded, nofile) = match on {
-            Endpoint::Here(Os::Macos) => (launchd::observed(&prefix, bound).await?, None),
+        let (loaded, nofile, offline) = match on {
+            Endpoint::Here(Os::Macos) => (launchd::observed(&prefix, bound).await?, None, BTreeSet::new()),
             Endpoint::Here(Os::Linux) | Endpoint::Machine(_) => systemd::observed(on, home, &prefix, &held, bound).await?,
         };
-        Ok::<_, NEVec<SupervisorError>>((held, loaded, nofile))
+        Ok::<_, NEVec<SupervisorError>>((held, loaded, nofile, offline))
     };
     let read = match listing.await {
         Ok(read) => Validated::Good(read),
         Err(errors) => Validated::Fail(errors),
     };
-    read.map2(digests, |(held, loaded, nofile), digests| Observed { held, loaded, digests, nofile }).ok()
+    read.map2(digests, |(held, loaded, nofile, offline), digests| Observed { held, loaded, digests, nofile, offline }).ok()
 }
 
 pub async fn changes(
@@ -328,7 +327,7 @@ where R: Read {
     let missing = folder.ancestors().map(fs_err::exists).take_while(|held| !matches!(held, Ok(true))).try_fold(0, |count, held| held.map(|_| count + 1))?;
     fs_err::create_dir_all(folder)?;
     folder.ancestors().skip(1).take(missing).try_for_each(|parent| fs_err::File::open(parent)?.sync_all())?;
-    let mut staged = AtomicWriteFile::options().preserve_mode(false).mode(mode).open(&file)?;
+    let mut staged = unix::OpenOptionsExt::preserve_mode(&mut AtomicWriteFile::options(), false).mode(mode).open(&file)?;
     io::copy(&mut source, &mut staged)?;
     staged.set_permissions(Permissions::from_mode(mode))?;
     staged.commit()

@@ -1,11 +1,10 @@
-use core::iter;
+use core::str::{self, Utf8Error};
 
-use futures::{TryStreamExt as _, future, stream};
+use futures::{TryStreamExt, stream};
 use nonempty_collections::NEVec;
 use semver::Version;
-use validated::Validated;
 use zirbana_docker::{GROUP, Provision, RELEASE, provisioned};
-use zirbana_ssh::{CommandOutput, Connection};
+use zirbana_ssh::{Connection, SshError};
 
 use crate::MachineError;
 
@@ -42,62 +41,60 @@ pub struct Held {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn read(machine: &Connection) -> Result<Held, NEVec<MachineError>> {
-    let (uid, groups, cli, systemd, command) = Box::pin(future::join5(
-        zirbana_ssh::succeeded(machine, ["id", "-u"], b""),
-        zirbana_ssh::succeeded(machine, ["id", "-nG"], b""),
-        zirbana_ssh::ran(machine, ["docker", "version", "--format", "{{.Client.Version}}"], b""),
-        zirbana_ssh::ran(machine, ["systemctl", "is-active", "--quiet", "docker.service", "docker.socket"], b""),
-        zirbana_ssh::ran(machine, ["sh", "-c", "command -v git"], b""),
-    ))
-    .await;
-    let uid = uid.map_err(MachineError::from).and_then(|printed| {
-        let printed = String::from_utf8_lossy_owned(printed);
-        printed.trim_ascii().parse::<u32>().map_err(|source| MachineError::Uid { host: machine.host().to_owned(), printed, source })
-    });
-    let login = Validated::from(uid).map2(Validated::from(groups.map_err(MachineError::from)), |uid, groups| match uid {
-        0 => Login::Root,
-        _ if groups.split(u8::is_ascii_whitespace).any(|group| group == GROUP.as_bytes()) => Login::Grouped,
-        _ => Login::Ungrouped,
-    });
-    let release = cli.map_err(MachineError::from).map(|CommandOutput { stdout, stderr: _, status: _ }| Version::parse(String::from_utf8_lossy(&stdout).trim_ascii()));
-    let running = Validated::from(systemd.map_err(MachineError::from));
-    let found = Validated::from(command.map_err(MachineError::from));
-    let held = login.map4(Validated::from(release), running, found, |login, release, running, git| Held {
-        docker: match release {
-            Ok(release) => Some(Installed { release, running: running.status == 0 }),
-            Err(semver::Error { .. }) => None,
+    const PROBE: &str = concat!(
+        r#"u=$(id -u) || exit $?; g=; [ "$u" = 0 ] || g=$(id -nG) || exit $?; "#,
+        r#"v=; command -v docker >/dev/null 2>&1 && v=$(docker version --format "{{if .Server}}{{.Server.Version}}{{else}}{{.Client.Version}}{{end}}" 2>/dev/null); "#,
+        r#"[ -n "$v" ] && systemctl is-active --quiet docker.service docker.socket 2>/dev/null && r=1 || r=0; "#,
+        r#"command -v git >/dev/null 2>&1 && k=1 || k=0; printf "%s\0%s\0%s\0%s%s" "$u" "$g" "$v" "$r" "$k""#,
+    );
+    fn field(bytes: &[u8]) -> (&[u8], &[u8]) { bytes.split_once(|&byte| byte == 0).unwrap_or((bytes, &[])) }
+    let output = zirbana_ssh::succeeded(machine, ["sh", "-c", PROBE].as_slice(), b"").await.map_err(|source| NEVec::new(source.into()))?;
+    let (user, rest) = field(&output);
+    let (groups, rest) = field(rest);
+    let (release, flags) = field(rest);
+    let printed = String::from_utf8_lossy(user);
+    let uid = printed.trim_ascii().parse::<u32>().map_err(|source| NEVec::new(MachineError::Uid { host: machine.host().to_owned(), printed: printed.into_owned(), source }))?;
+    Ok(Held {
+        docker: match str::from_utf8(release.trim_ascii()).map(Version::parse) {
+            Ok(Ok(release)) => Some(Installed { release, running: matches!(flags, [b'1', _]) }),
+            Ok(Err(semver::Error { .. })) | Err(Utf8Error { .. }) => None,
         },
-        login,
-        git: git.status == 0,
-    });
-    held.ok()
+        login: match uid {
+            0 => Login::Root,
+            _ if groups.split(u8::is_ascii_whitespace).any(|group| group == GROUP.as_bytes()) => Login::Grouped,
+            _ => Login::Ungrouped,
+        },
+        git: matches!(flags, [_, b'1']),
+    })
 }
 
 #[must_use]
 pub fn plan(held: &Held) -> Vec<Step> {
     let docker = match &held.docker {
-        None => Some(Provision::Install),
-        Some(Installed { release, running: _ }) if release.cmp_precedence(&RELEASE).is_lt() => Some(Provision::Install),
-        Some(Installed { release: _, running: false }) => Some(Provision::Start),
-        Some(Installed { release: _, running: true }) => None,
+        Some(Installed { release, running }) if release.cmp_precedence(&RELEASE).is_ge() => (!running).then_some(Step::Docker(Provision::Start)),
+        None | Some(Installed { release: _, running: _ }) => Some(Step::Docker(Provision::Install)),
     };
     let join = match held.login {
-        Login::Ungrouped => Some(Provision::Join),
+        Login::Ungrouped => Some(Step::Docker(Provision::Join)),
         Login::Root | Login::Grouped => None,
     };
-    let git = (!held.git).then_some(Step::Git);
-    iter::chain([docker, join].into_iter().flatten().map(Step::Docker), git).collect()
+    [docker, join, (!held.git).then_some(Step::Git)].into_iter().flatten().collect()
+}
+
+pub async fn install_git(machine: &Connection) -> Result<(), SshError> {
+    const GIT: &[&str] = &{
+        let [bin, flag, body, arg] = zirbana_ssh::RAISED;
+        let install = "if command -v apt-get >/dev/null; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git; else exec dnf install -y -q git; fi";
+        ["sh", "-c", r#"command -v git >/dev/null 2>&1 || exec "$@""#, "sh", bin, flag, body, arg, "sh", "-c", install]
+    };
+    zirbana_ssh::succeeded(machine, GIT, b"").await.map(drop)
 }
 
 pub async fn converge(machine: Connection, steps: &[Step]) -> Result<Connection, MachineError> {
-    const GIT: &str = "if command -v apt-get > /dev/null; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git; else dnf install -y -q git; fi";
-    stream::iter(steps.iter().map(Ok))
+    stream::iter(steps.iter().copied().map(Ok))
         .try_fold(machine, async |reached, step| match step {
-            Step::Docker(provision) => Ok(provisioned(reached, *provision).await?),
-            Step::Git => {
-                zirbana_ssh::succeeded(&reached, iter::chain(zirbana_ssh::RAISED, ["sh", "-c", GIT]), b"").await?;
-                Ok(reached)
-            }
+            Step::Docker(provision) => provisioned(reached, provision).await.map_err(MachineError::from),
+            Step::Git => install_git(&reached).await.map(|()| reached).map_err(MachineError::from),
         })
         .await
 }

@@ -17,7 +17,7 @@ pub(crate) const REPO: &str = "repo";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Build<'build> {
-    Base { base: &'build Base, closure: &'build Closure, file: (&'build str, &'build str), served: Option<&'build Path> },
+    Base { base: &'build Base, closure: &'build Closure, file: Option<(&'build str, &'build str)>, served: Option<&'build Path> },
     Files { folder: &'build Path },
 }
 
@@ -30,7 +30,6 @@ pub struct Dockerfile {
 struct Recipe {
     platform: Option<&'static str> = None,
     prelude: Option<String> = None,
-    fetch: Option<String> = None,
     install: Option<String> = None,
     mounts: &'static [&'static str] = &[],
     build: Option<String> = None,
@@ -40,6 +39,24 @@ struct Recipe {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Build<'_> {
+    #[must_use]
+    pub fn inputs(&self) -> BTreeSet<PathBuf> {
+        match self {
+            Self::Files { folder } => BTreeSet::from([PathBuf::from(spell_path(folder))]),
+            Self::Base { base, closure, .. } => {
+                let custom = match base {
+                    Base::Node(Package { build, .. }) | Base::Python(Package { build, .. }) | Base::Rust(Crate { build, .. }) | Base::Dotnet(Dotnet { build, .. }) => build,
+                };
+                match custom {
+                    Some(_) => BTreeSet::from([PathBuf::new()]),
+                    None => closure.files.iter().chain(&closure.manifests).chain(&closure.sources).map(PathBuf::from).collect(),
+                }
+            }
+        }
+    }
+}
 
 impl From<&Build<'_>> for Dockerfile {
     fn from(value: &Build<'_>) -> Self {
@@ -64,7 +81,7 @@ impl From<&Build<'_>> for Dockerfile {
                 let text = assembled(Vec::new(), FILE_SERVER, copy("src", &spell_path(folder), "/public"));
                 Self { text, bases: BTreeSet::from([FILE_SERVER]) }
             }
-            Build::Base { base, closure, file: (file, text), served } => {
+            Build::Base { base, closure, file, served } => {
                 let (path, own, cache, env) = match base {
                     Base::Node(Package { folder, build, cache, env }) | Base::Python(Package { folder, build, cache, env }) | Base::Rust(Crate { folder, bin: _, build, cache, env }) =>
                         (folder, build, cache, env),
@@ -80,19 +97,19 @@ impl From<&Build<'_>> for Dockerfile {
                     Base::Node(_) => {
                         const STORE: &str = "/store";
                         const PNPM: &str = "/usr/local/lib/pnpm";
-                        let filter = quote(&format!("./{app}")).into_owned();
-                        let package = if app.is_empty() { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
+                        let filter = if app.is_empty() { ".".to_owned() } else { quote(&format!("./{app}")).into_owned() };
+                        let standalone = app.is_empty() && !closure.files.contains(&Path::new(&closure.root).join("pnpm-workspace.yaml").display().to_string());
+                        let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
                         Recipe {
                             prelude: closure.images.manager.as_ref().map(|manager| {
                                 let release = format!("https://github.com/pnpm/pnpm/releases/download/v{manager}/pnpm-linux-${{TARGETARCH/amd64/x64}}.tar.gz");
-                                format!("ARG TARGETARCH\nADD --unpack=true {release} {PNPM}/\nRUN ln -s {PNPM}/pnpm /usr/local/bin/pnpm")
+                                format!("ARG TARGETARCH\nENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nADD --unpack=true {release} {PNPM}/\nRUN ln -s {PNPM}/pnpm /usr/local/bin/pnpm")
                             }),
-                            fetch: Some(cached(&[STORE], format!("pnpm fetch --store-dir {STORE}"))),
-                            install: Some(cached(&[STORE], format!("pnpm install --offline --frozen-lockfile --store-dir {STORE}"))),
+                            install: Some(cached(&[STORE], format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}"))),
                             build: Some(format!("pnpm --filter {filter} run --if-present build")),
-                            package: Some(cached(&[STORE], format!("{package} --offline --store-dir {STORE}"))),
+                            package: Some(cached(&[STORE], format!("{package} --prefer-offline --store-dir {STORE}"))),
                             output: in_repo(&folder),
-                            run: packaged(if app.is_empty() { workdir } else { OUT }),
+                            run: packaged(if standalone { workdir } else { OUT }),
                             ..
                         }
                     }
@@ -122,7 +139,7 @@ impl From<&Build<'_>> for Dockerfile {
                         Recipe {
                             platform: Some("$BUILDPLATFORM"),
                             prelude: Some("ARG TARGETARCH".to_owned()),
-                            install: Some(cached(PACKAGES, format!("dotnet restore {app} -a $TARGETARCH"))),
+                            install: build.is_some().then(|| cached(PACKAGES, format!("dotnet restore {app} -a $TARGETARCH"))),
                             mounts: PACKAGES,
                             build: Some(format!("dotnet publish {app} -a $TARGETARCH --self-contained -o {OUT}")),
                             output,
@@ -132,16 +149,12 @@ impl From<&Build<'_>> for Dockerfile {
                     }
                     Base::Rust(Crate { folder: _, bin, build, cache: _, env: _ }) => {
                         const BUILD_DIR: &str = "/target";
-                        let selected = match bin {
-                            Some(named) => format!("--bin {}", quote(named)),
-                            None => "--bins".to_owned(),
-                        };
-                        let manifest = quote(&Path::new(app).join("Cargo.toml").display().to_string()).into_owned();
+                        let selected = bin.as_ref().map_or_else(String::new, |named| format!(" --bin {}", quote(named)));
+                        let package = quote(if app.is_empty() { "." } else { app });
                         Recipe {
                             prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={BUILD_DIR}")),
                             mounts: &["/usr/local/cargo/registry", "/usr/local/cargo/git", BUILD_DIR],
-                            build: Some(format!("cargo build --release --locked --manifest-path {manifest} --target-dir {OUT} {selected}")),
-                            package: build.is_none().then(|| format!("RUN find {OUT} -maxdepth 3 -path '*/release/*' -type f -perm -u+x -exec install -D -t {OUT}/bin {{}} +")),
+                            build: Some(format!("cargo install --locked --no-track --path {package} --root {OUT} --target-dir {OUT}/target{selected}")),
                             output: in_repo(&folder),
                             run: if build.is_some() { packaged(&in_repo(&folder)) } else { copy("build", &format!("{OUT}/bin/"), "/usr/local/bin/") },
                             ..
@@ -153,7 +166,16 @@ impl From<&Build<'_>> for Dockerfile {
                 let mounts = recipe.mounts.iter().copied().map(str::to_owned).chain(cache.iter().map(|cache| in_repo(&spell_path(cache))));
                 let mounts = mounts.map(|mount| format!("--mount=type=cache,target={}", quote(&mount)));
                 let stubs = closure.stubs.iter().map(|stub| written(&in_repo(stub), ""));
-                let command = own.as_ref().map(|own| Value::from(own.iter().map(String::as_str).collect::<Vec<_>>()).to_string()).or(recipe.build);
+                let refreshed = format!("find /{REPO} -type f -exec touch -- {{}} +");
+                let command = match (base, own.as_ref()) {
+                    (Base::Rust(_), Some(args)) => {
+                        let script = format!(r#"{refreshed} && exec "$@""#);
+                        Some(Value::from(iter::chain(["sh", "-c", &script, "sh"], args.iter().map(String::as_str)).collect::<Vec<_>>()).to_string())
+                    }
+                    (Base::Rust(_), None) => recipe.build.map(|command| format!("{refreshed} && {command}")),
+                    (_, Some(args)) => Some(Value::from(args.iter().map(String::as_str).collect::<Vec<_>>()).to_string()),
+                    (_, None) => recipe.build,
+                };
                 let (run, last) = match served {
                     Some(served) => (FILE_SERVER, copy("build", &spell_path(&Path::new(&recipe.output).join(served)), "/public")),
                     None => (images.run, recipe.run),
@@ -166,12 +188,11 @@ impl From<&Build<'_>> for Dockerfile {
                     .chain(recipe.prelude)
                     .chain([format!("WORKDIR {workdir}")])
                     .chain(listed(&closure.files))
-                    .chain(recipe.fetch)
                     .chain(listed(&closure.manifests))
                     .chain(stubs)
                     .chain(recipe.install)
                     .chain(sources)
-                    .chain([written(&in_repo(&spell_path(Path::new(file))), text)])
+                    .chain(file.map(|(generated, text)| written(&in_repo(&spell_path(Path::new(generated))), text)))
                     .chain(env.keys().map(|name| format!("ARG {name}")))
                     .chain(command.map(|command| iter::once("RUN".to_owned()).chain(mounts).chain([command]).collect::<Vec<_>>().join(" ")))
                     .chain(recipe.package.filter(|_| served.is_none()));

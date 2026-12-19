@@ -172,26 +172,35 @@ pub struct Description<'description> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn valued<'read, 'description>(read: &'read Description<'description>, node: &Node<'_>) -> Option<&'read Node<'description>> {
+pub(crate) fn keyed_builder<'read, 'description>(read: &'read Description<'description>, node: &Node<'_>) -> Option<&'read Builder<'description>> {
     match node.role.as_ref()? {
-        Role::Key(by) => read.keys.get(*by),
-        Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_) => None,
+        Role::Key { field, tag: Some(tag) } => {
+            let (shape, _) = read.keys.get(*field)?.shape.named()?;
+            let (module, index) = read.makers.get(&(shape, tag))?;
+            read.modules.get(module)?.get(*index)
+        }
+        _ => None,
     }
 }
 
-pub(crate) fn lines<'node>(node: &'node Node<'_>) -> Vec<Cow<'node, str>> {
-    let doc = node.doc.into_iter().flat_map(str::lines).map(Cow::Borrowed);
-    let extra = match &node.role {
-        Some(Role::Forms(forms)) => {
-            let held = forms.iter().map(|form| format!("`{form}`")).collect::<Vec<_>>();
-            let line = if held.is_empty() { "Held by every self-hosted form alone.".to_owned() } else { format!("Held by every self-hosted form, and by {}.", held.join(", ")) };
-            Some(Cow::Owned(line))
-        }
-        Some(Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_)) | None =>
-            None,
-    };
-    doc.chain(extra).collect()
+pub(crate) fn exclusive<'description>(read: &Description<'description>, builder: &Builder<'_>, argument: &str) -> Option<&'description str> {
+    let (_, node) = read.shapes.get(builder.owner?)?;
+    match node.exclusive? {
+        [first, second] if first == argument => Some(second),
+        [first, second] if second == argument => Some(first),
+        _ => None,
+    }
 }
+
+pub(crate) fn valued<'read, 'description>(read: &'read Description<'description>, node: &Node<'_>) -> Option<&'read Node<'description>> {
+    match node.role.as_ref()? {
+        Role::Key { field, tag: None } => read.keys.get(*field),
+        Role::Key { field: _, tag: Some(_) } => keyed_builder(read, node)?.form.as_ref(),
+        Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Attach(_) | Role::Uncalled(_) => None,
+    }
+}
+
+pub(crate) fn lines<'node>(node: &'node Node<'_>) -> Vec<Cow<'node, str>> { node.doc.into_iter().flat_map(str::lines).map(Cow::Borrowed).collect() }
 
 pub(crate) fn step<'read, 'description>(read: &'read Description<'description>, node: &'read Node<'description>) -> Option<Step<'read, 'description>> {
     let stand = |shape: &Shape<'description>| match shape {
@@ -275,7 +284,7 @@ pub(crate) fn words<'description>(read: &Description<'description>, node: &Node<
 pub(crate) fn uncalled<'read, 'description>(read: &'read Description<'description>, node: &Node<'description>) -> Option<Vec<Uncalled<'read, 'description>>> {
     let shape = match node.role.as_ref()? {
         Role::Uncalled(shape) => Some(*shape),
-        Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Forms(_) => None,
+        Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Key { .. } | Role::Attach(_) => None,
     }?;
     let made = |word: &'description str| {
         let (module, index) = read.makers.get(&(shape, word))?;

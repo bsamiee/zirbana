@@ -2,14 +2,15 @@ use core::iter;
 use core::num::{NonZero, ParseIntError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use futures::{StreamExt as _, stream};
-use itertools::{Either, Itertools as _};
+use futures::{StreamExt, future, stream};
+use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use tokio::task;
+use validated::Validated;
 use zirbana_document::{Logs, Os, Size};
 use zirbana_plan::{EngineHome, OWN, Own, SESSION, Subfolder, kept};
 
@@ -77,21 +78,18 @@ pub fn trimmed(os: Os, home: EngineHome<'_>, held: &Held) -> Trim {
         iter::chain(rotate, expired)
     });
     let (rotated, removed) = actions.partition_map(core::convert::identity);
-    Trim {
-        copies: copies.iter().filter(|(_, copy)| copy.to_str().is_some_and(|program| !named.contains(program))).map(|(version, _)| version.clone()).collect(),
-        rotated,
-        removed,
-    }
+    Trim { copies: copies.iter().filter(|(_, copy)| copy.to_str().is_some_and(|program| !named.contains(program))).map(|(version, _)| version.clone()).collect(), rotated, removed }
 }
 
-pub async fn held(os: Os, home: EngineHome<'_>) -> Result<Held, SupervisorError> {
-    let engines = entries(&kept(home, Own::In(Subfolder::Engine))).await?;
+pub async fn held(os: Os, home: EngineHome<'_>) -> Result<Held, NEVec<SupervisorError>> {
+    let (engine, supervisor, daemons, log_folder) = (kept(home, Own::In(Subfolder::Engine)), folder(os, home), kept(home, Own::In(Subfolder::Daemons)), kept(home, Own::In(Subfolder::Logs)));
+    let (versions, definitions, stored, sizes) = future::join4(entries(&engine), named(Endpoint::Here(os), &supervisor, OWN), named(Endpoint::Here(os), &daemons, OWN), entries(&log_folder)).await;
+    let (engines, jobs, logged) = Validated::from(versions)
+        .map4(Validated::from(definitions), Validated::from(stored), Validated::from(sizes), |engines, listed, local, logged| (engines, iter::chain(listed, local).collect(), logged))
+        .ok()?;
     let copies = engines.into_iter().filter(|(path, metadata)| metadata.is_dir() && path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")));
     let copies = copies.filter_map(|(path, _)| path.file_name()?.to_str().map(|version| (version.to_owned(), kept(home, Own::Engine { version })))).collect();
-    let mut jobs = named(Endpoint::Here(os), &folder(os, home), OWN).await?;
-    jobs.append(&mut named(Endpoint::Here(os), &kept(home, Own::In(Subfolder::Daemons)), OWN).await?);
-    let logged = entries(&kept(home, Own::In(Subfolder::Logs))).await?.into_iter().filter(|(_, metadata)| metadata.is_file());
-    let logs = logged.filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), metadata.len()))).collect();
+    let logs = logged.into_iter().filter(|(_, metadata)| metadata.is_file()).filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), metadata.len()))).collect();
     Ok(Held { copies, jobs, logs })
 }
 

@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::{NEVec, NonEmptyArrayExt as _};
+use nonempty_collections::{NEVec, NonEmptyArrayExt};
 use secrecy::SecretString;
 
 use crate::{Generated, Http, HttpPath, Name, Probe, Ready, Service, ServiceMode, Stop};
@@ -18,17 +18,26 @@ pub const REGION: &str = "us-east-1";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn services(_: &Name, _: ServiceMode, secrets: &BTreeMap<Generated, SecretString>) -> NEVec<Service> {
+pub(super) const fn ready(port: NonZero<u16>) -> Ready<NonZero<u16>> {
     const HEALTHZ: HttpPath = HttpPath::from_static("/healthz");
+    Ready::Probe { probe: Probe::Http(Http { port, path: HEALTHZ }), .. }
+}
+
+pub(crate) fn services(_: &Name, _: ServiceMode, secrets: &BTreeMap<Generated, SecretString>) -> NEVec<Service> {
     let port = format!("-s3.port={PORT}");
     let command = [
-        "server",
+        "mini",
         "-s3",
         "-ip=127.0.0.1",
         "-ip.bind=0.0.0.0",
         port.as_str(),
-        "-volume.preStopSeconds=1",
+        "-master.volumeSizeLimitMB=1024",
         "-master.telemetry=false",
+        "-webdav=false",
+        "-admin.ui=false",
+        "-admin.port.legacy=0",
+        "-s3.port.iceberg=0",
+        "-s3.port.lance=0",
         "-s3.autoCreateBucket=false",
         "-s3.iam.readOnly=false",
         "-metricsPort=9327",
@@ -40,7 +49,7 @@ pub(crate) fn services(_: &Name, _: ServiceMode, secrets: &BTreeMap<Generated, S
         variables: &[("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1")],
         port: PORT,
         volume: Some(VOLUME),
-        ready: Ready::Probe { probe: Probe::Http(Http { port: PORT, path: HEALTHZ }), .. },
+        ready: ready(PORT),
         stop: Stop { .. },
         ..
     })

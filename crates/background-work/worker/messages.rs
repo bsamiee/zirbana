@@ -3,13 +3,11 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
-use serde::de::Error as _;
-use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_with::{MapPreventDuplicates, serde_as};
 
-use crate::decisions::Cron;
+use crate::Cron;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,7 +56,7 @@ impl PositiveDuration {
 impl Serialize for PositiveDuration {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
-        SignedDuration::try_from(self.0).map_err(S::Error::custom)?.serialize(serializer)
+        SignedDuration::try_from(self.0).map_err(serde::ser::Error::custom)?.serialize(serializer)
     }
 }
 
@@ -67,9 +65,9 @@ impl<'de> Deserialize<'de> for PositiveDuration {
     where D: Deserializer<'de> {
         let span = Span::deserialize(deserializer)?;
         match span.to_duration(SpanRelativeTo::days_are_24_hours()) {
-            Ok(length) if length.is_positive() => Self::new(length.unsigned_abs()).ok_or_else(|| D::Error::custom(format_args!("`{span:#}` holds a part of a microsecond"))),
-            Ok(_) => Err(D::Error::custom(format_args!("`{span:#}` is not above zero"))),
-            Err(source) => Err(D::Error::custom(format_args!("`{span:#}` has no fixed length: {source}"))),
+            Ok(length) if length.is_positive() => Self::new(length.unsigned_abs()).ok_or_else(|| serde::de::Error::custom(format_args!("`{span:#}` holds a part of a microsecond"))),
+            Ok(_) => Err(serde::de::Error::custom(format_args!("`{span:#}` is not above zero"))),
+            Err(source) => Err(serde::de::Error::custom(format_args!("`{span:#}` has no fixed length: {source}"))),
         }
     }
 }
@@ -98,7 +96,7 @@ impl<'de> Deserialize<'de> for Attempts {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
         let count = u32::deserialize(deserializer)?;
-        Self::new(count).ok_or_else(|| D::Error::custom(format_args!("{count} attempts lie outside 1 to {}", Self::MOST)))
+        Self::new(count).ok_or_else(|| serde::de::Error::custom(format_args!("{count} attempts lie outside 1 to {}", Self::MOST)))
     }
 }
 

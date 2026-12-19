@@ -1,26 +1,25 @@
-#![feature(deref_patterns)]
-
 use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
 use http::StatusCode;
-use itertools::Itertools as _;
+use itertools::Itertools;
+use jiff::fmt::StdFmtWrite;
 use jiff::fmt::friendly::SpanPrinter;
 use nonempty_collections::NEVec;
 use sysexits::ExitCode;
-use zirbana_document::{Refusal, Supervisor};
-use zirbana_ssh::Connection;
+use zirbana_document::{Os, Refusal, Supervisor};
+use zirbana_ssh::{Connection, SshError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub enum Endpoint<'machine> {
-    Here(zirbana_document::Os),
+    Here(Os),
     Machine(&'machine Connection),
 }
 
@@ -36,11 +35,11 @@ pub enum Call {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SupervisorError {
-    #[error("daemon `{name}` passed no probe within {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
+    #[error("daemon `{name}` passed no probe within {}", duration(.within))]
     Missed { name: String, within: Duration, source: Box<Self> },
     #[error("`{command}` could not run")]
     Unrun { command: String, source: io::Error },
-    #[error("`{command}` exited {status}{}", fmt::from_fn(|line| if said.is_empty() { Ok(()) } else { write!(line, ": {said}") }))]
+    #[error("`{command}` exited {status}{}", detail(.said))]
     Exited { command: String, status: i32, said: String },
     #[error("`{command}` ended by the signal {signal}")]
     Signalled { command: String, signal: String },
@@ -54,9 +53,9 @@ pub enum SupervisorError {
     Request { call: Call, source: http::Error },
     #[error("{call} broke off before its answer ended")]
     Exchange { call: Call, source: hyper::Error },
-    #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
+    #[error("{call} answered {status}{}", detail(.body))]
     Answered { call: Call, status: StatusCode, body: String },
-    #[error("{call} gave no answer within {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
+    #[error("{call} gave no answer within {}", duration(.within))]
     Stalled { call: Call, within: Duration },
     #[error("{call} answered JSON this engine cannot read")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
@@ -71,16 +70,16 @@ pub enum SupervisorError {
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
-    Ssh(#[from] zirbana_ssh::SshError),
+    Ssh(#[from] SshError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
 impl SupervisorError {
     pub(crate) fn ended(command: String, status: ExitStatus, said: &[u8]) -> Self {
-        match (status.code(), status.signal()) {
-            (Some(status), _) => Self::Exited { command, status, said: String::from_utf8_lossy(said).into_owned() },
-            (None, signal) => Self::Signalled { command, signal: signal.map_or_else(|| status.to_string(), |number| number.to_string()) },
+        match status.code() {
+            Some(status) => Self::Exited { command, status, said: String::from_utf8_lossy(said).into_owned() },
+            None => Self::Signalled { command, signal: status.signal().as_ref().map_or_else(|| status.to_string(), ToString::to_string) },
         }
     }
 }
@@ -110,6 +109,20 @@ impl From<&SupervisorError> for ExitCode {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn detail(text: &str) -> impl fmt::Display {
+    fmt::from_fn(move |formatter| match text {
+        "" => Ok(()),
+        rest => formatter.write_str(": ").and_then(|()| formatter.write_str(rest)),
+    })
+}
+
+fn duration(within: &Duration) -> impl fmt::Display {
+    const PRINTER: SpanPrinter = SpanPrinter::new();
+    fmt::from_fn(move |formatter| PRINTER.print_unsigned_duration(within, StdFmtWrite(formatter)).map_err(|_| fmt::Error))
+}
+
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod control;
@@ -125,5 +138,6 @@ mod trim;
 pub use control::{changed, changes, contents, digested, found, observed, placed, read_status, timed};
 pub use daemon::{Act, Change, File, Kind, Observed, Shown, State, Status, decode_status, disabled, filed, files, folder, labels, located, own, planned, prefixed, uploaded};
 pub use probe::answered;
+pub use systemd::recovery::reconcile;
 pub use timer::{Install, housekeeping, install, installed, timer};
 pub use trim::{Held, Trim, held, tidied, trimmed};

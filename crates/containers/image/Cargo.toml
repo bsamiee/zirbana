@@ -13,7 +13,7 @@ bench   = false # No benchmark exists, so no harness builds
 
 [dependencies]
 base64.workspace = true
-bollard-buildkit-proto.workspace = true
+bollard-buildkit-proto = { workspace = true, features = ["grpc"] }
 bollard-stubs.workspace = true
 bollard.workspace = true
 cargo-util-schemas.workspace = true
@@ -23,16 +23,15 @@ futures = { workspace = true, features = ["alloc"] }
 gix.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
-http-auth.workspace = true
-http-body-util.workspace = true
 http.workspace = true
 hyper = { workspace = true, features = ["http2"] }
-hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+hyper-util.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 jsonc-parser.workspace = true
 nodejs-semver.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
+oci-client.workspace = true
 oci-spec.workspace = true
 prost.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
@@ -53,7 +52,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt"] }
 tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
-tonic-prost.workspace = true
 tonic.workspace = true
 tower-service.workspace = true
 tracing.workspace = true

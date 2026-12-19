@@ -4,7 +4,7 @@ use core::fmt;
 use core::num::ParseIntError;
 use core::str::Utf8Error;
 use std::io;
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
@@ -12,10 +12,10 @@ use bollard::errors::Error;
 use gix::ObjectId;
 use gix::bstr::BString;
 use http::StatusCode;
-use http::header::HeaderName;
-use itertools::Itertools as _;
+use itertools::Itertools;
 use nodejs_semver::Range;
 use nonempty_collections::NEVec;
+use oci_client::errors::OciDistributionError;
 use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
 use sysexits::ExitCode;
@@ -31,6 +31,8 @@ pub enum Call {
     Registry { path: String },
     #[display("the registry's read of `{reference}`")]
     Manifest { reference: String },
+    #[display("the image configuration {digest} of `{reference}`")]
+    Configuration { reference: String, digest: String },
     #[display("BuildKit's build of `{name}`")]
     Solve { name: String },
 }
@@ -63,8 +65,8 @@ pub enum ImageError {
     Moved { image: String, digest: Digest },
     #[error("{call} answered the digest `{found}`, which this engine cannot read")]
     Misdigested { call: Call, found: String, source: oci_spec::OciSpecError },
-    #[error("BuildKit failed the build of `{name}`")]
-    Unsolved { name: String, source: Box<tonic::Status> },
+    #[error("BuildKit failed to build `{name}`{}", fmt::from_fn(|formatter| match output.as_ref() { "" => Ok(()), text => write!(formatter, "\n{text}") }))]
+    Unsolved { name: String, output: Box<str>, source: Box<tonic::Status> },
     #[error("{}", refused.iter().format_with("; ", |(path, reason), line| line(&format_args!("`{path}` {reason}"))))]
     Unsnapped { refused: NEVec<(BString, SnapshotRefusal)> },
     #[error(transparent)]
@@ -79,17 +81,14 @@ pub enum ImageError {
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("Docker names image `{image}` by `{found}`, which reads as no digest")]
     Undigested { image: String, found: String, source: Undigest },
-    #[error(
-        "{}, where the credentials held to sign each do not decode",
-        pulls.iter().format_with(", ", |(reference, host), line| line(&format_args!("image `{reference}` is signed by registry `{host}`")))
-    )]
-    Unsigned { pulls: NEVec<(Reference, Registry)>, source: Box<AuthConfigError> },
+    #[error("image `{reference}` is signed by registry `{host}`, where the held credential does not decode")]
+    Unsigned { reference: String, host: Registry, source: Box<AuthConfigError> },
     #[error("Docker lists `insecure-registries` without `127.0.0.0/8`, so it pulls no image from the tunnelled registry on its loopback: add `127.0.0.0/8` to that list and reload Docker")]
     Untunnelled,
     #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
     Answered { call: Call, status: StatusCode, body: String },
-    #[error("{call} answered with no `{header}` this engine reads")]
-    Headerless { call: Call, header: HeaderName },
+    #[error("{call} failed: {source}")]
+    Manifest { call: Call, source: Box<OciDistributionError> },
     #[error("{call} got no whole answer")]
     Sent { call: Call, source: reqwest::Error },
     #[error("`{command}` {at} exited {status}{}", fmt::from_fn(|line| if said.is_empty() { Ok(()) } else { write!(line, ": {said}") }))]
@@ -143,6 +142,14 @@ pub enum ImageError {
 }
 
 impl ImageError {
+    pub(crate) fn manifest(reference: &Reference, source: OciDistributionError) -> Self {
+        let call = Call::Manifest { reference: reference.whole() };
+        match source {
+            OciDistributionError::RequestError(source) => Self::Sent { call, source },
+            source => Self::Manifest { call, source: Box::new(source) },
+        }
+    }
+
     pub(crate) fn from_registry(image: String, source: Error) -> Self {
         match classified(source, DockerError::Docker) {
             DockerError::Docker(unread) => Self::Registry { image, source: unread },
@@ -170,15 +177,22 @@ impl From<&ImageError> for ExitCode {
     fn from(value: &ImageError) -> Self {
         match value {
             ImageError::Sent { call: _, source } if source.is_builder() => Self::Software,
-            ImageError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
-            ImageError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
-            | ImageError::Exited { at: At::Container(_), command: _, status: _, said: _ }
-            | ImageError::Unsolved { name: _, source: _ }
+            ImageError::Manifest { call: _, source } if registry::manifest::refused(source) => Self::NoPerm,
+            ImageError::Manifest { call: _, source } if matches!(source.as_ref(), OciDistributionError::RegistryError { code: 404, .. } | OciDistributionError::ServerError { code: 404, .. }) =>
+                Self::DataErr,
+            ImageError::Manifest { call: _, source }
+                if matches!(
+                    source.as_ref(),
+                    OciDistributionError::DigestError(_) | OciDistributionError::JsonError(_) | OciDistributionError::ManifestParsingError(_) | OciDistributionError::ManifestEncodingError(_)
+                ) =>
+                Self::Protocol,
+            ImageError::Exited { at: At::Container(_), command: _, status: _, said: _ }
+            | ImageError::Unsolved { .. }
             | ImageError::Unsnapped { refused: _ }
             | ImageError::Git(_)
             | ImageError::Dated { commit: _, source: _ }
             | ImageError::Modified { file: _, source: _ }
-            | ImageError::Unsigned { pulls: _, source: _ }
+            | ImageError::Unsigned { reference: _, host: _, source: _ }
             | ImageError::Refused(_)
             | ImageError::Unlocked { folder: _, lockfile: _ }
             | ImageError::Unlisted { folder: _, root: _ }
@@ -194,15 +208,15 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Unmanaged { path: _, field: _ }
             | ImageError::Unrolled { path: _, version: _, roll: _ } => Self::DataErr,
             ImageError::Registry { image: _, source: _ }
+            | ImageError::Manifest { call: _, source: _ }
             | ImageError::Exited { at: At::Here, command: _, status: _, said: _ }
             | ImageError::Signalled { at: _, command: _, signal: _ }
             | ImageError::Sent { call: _, source: _ }
             | ImageError::Exchange { call: _, source: _ }
-            | ImageError::Answered { call: Call::Registry { path: _ } | Call::Manifest { reference: _ } | Call::Solve { name: _ }, status: _, body: _ } => Self::Unavailable,
+            | ImageError::Answered { .. } => Self::Unavailable,
             ImageError::Moved { image: _, digest: _ } => Self::TempFail,
             ImageError::Misdigested { call: _, found: _, source: _ }
             | ImageError::Undecoded { call: _, source: _ }
-            | ImageError::Headerless { call: _, header: _ }
             | ImageError::Unanswered { subject: _ }
             | ImageError::Ported { container: _, source: _ }
             | ImageError::Undigested { image: _, found: _, source: _ } => Self::Protocol,
@@ -221,17 +235,18 @@ mod acquisition;
 mod closure;
 mod recipe;
 mod registry;
+mod repository;
 mod snapshot;
 mod solve;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use acquisition::{Authenticated, Image, ImageSource, RegistryAuth, Undigest, acquire, resolve_images, select_acquisitions};
+pub use acquisition::{Image, ImageSource, RegistryAuth, Undigest, acquire, select_acquisitions};
 pub use closure::dotnet::RollForward;
 pub use closure::{Closure, Evaluation, Images, Input, PackageManagerField, Tool, evaluate, read_closure};
 pub use recipe::{Build, Dockerfile, hash_build};
-pub use registry::authentication::{Ask, Authorization, Next, Unparsed, Unread, read_answer};
-pub use registry::manifest::read_manifests;
+pub use registry::manifest::{InspectedImage, inspect_images};
 pub use registry::{AuthConfig, AuthConfigError, Credential, Unpaired, push, serve_registry, want_registry};
-pub use snapshot::{ChangedPath, Entry, RepositoryServer, SNAPSHOTS, Snapshot, read_entries, read_snapshots, remove_snapshots, serve_repository, snapshot};
+pub use repository::{RepositoryServer, serve_repository};
+pub use snapshot::{ChangedPath, Entry, SNAPSHOTS, Snapshot, WorkingTree, read_entries, read_snapshots, remove_snapshots, snapshot};
 pub use solve::{App, build, solve};

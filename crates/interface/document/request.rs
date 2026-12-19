@@ -3,30 +3,30 @@ use std::borrow::Cow;
 
 use nutype::nutype;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
+use serde::de::{Error, IntoDeserializer, MapAccess, Unexpected};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use serde_with::{DeserializeFromStr, SerializeDisplay, serde_as};
-use strum::VariantArray as _;
 use url::{Host, Url};
 
 use crate::decode::{described, unhonored};
 use crate::postgres::Postgres;
 use crate::tagged::ExternallyTagged;
-use crate::{By, Category, Days, Duration, Field, Form, HttpPath, Key, Name, Owner, Refusal, Role, Rule, Subject, Tagged, hosted};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
-pub enum BucketOption {
-    Public,
-    Expire,
-    Lock,
-}
+use crate::{By, Category, Days, Duration, Field, HttpPath, Key, Name, Owner, Refusal, Role, Rule, Subject, Tagged};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const RETENTION: Duration = Duration::from_secs(NonZero::new(7 * 86_400).unwrap());
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub enum QueueRole {
+    Private,
+    Sender,
+    Receiver,
+}
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -35,7 +35,7 @@ const RETENTION: Duration = Duration::from_secs(NonZero::new(7 * 86_400).unwrap(
     backend.")]
 #[schemars(rename_all = "lowercase", transform = worded)]
 #[strum_discriminants(name(RequestTag), vis(pub(crate)), derive(Deserialize, strum::IntoStaticStr))]
-#[strum_discriminants(serde(rename_all = "lowercase", variant_identifier), strum(serialize_all = "lowercase"))]
+#[strum_discriminants(serde(rename_all = "lowercase", variant_identifier), strum(serialize_all = "lowercase", const_into_str))]
 pub enum Request {
     #[schemars(description = "A PostgreSQL database.")]
     #[schemars(transform = Role::Builder { name: "postgres", module: "zirbana", positional: vec![] })]
@@ -66,11 +66,23 @@ pub enum Request {
     Identity(Identity),
 }
 
+impl Request {
+    #[must_use]
+    pub const fn queue_role(&self) -> Option<QueueRole> {
+        match self {
+            Self::Queue(Queue { name: None, .. }) => Some(QueueRole::Private),
+            Self::Queue(Queue { name: Some(_), .. }) => Some(QueueRole::Sender),
+            Self::Receive(_) => Some(QueueRole::Receiver),
+            _ => None,
+        }
+    }
+}
+
 impl<'de> Tagged<'de> for Request {
     const EXPECTED: &'static str = "a request: `cache`, `kv`, or `queue`, or one key of `postgres`, `bucket`, `stream`, `queue`, `receive`, or `identity` holding its fields";
 
     fn word<E>(word: &str) -> Result<Self, E>
-    where E: de::Error {
+    where E: Error {
         match RequestTag::deserialize(word.into_deserializer())? {
             RequestTag::Cache => Ok(Self::Cache),
             RequestTag::Kv => Ok(Self::Kv),
@@ -134,16 +146,13 @@ pub struct Objects {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<Name> = None,
     #[schemars(description = "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.")]
-    #[schemars(transform = holding(BucketOption::Public))]
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub public: bool = false,
     #[schemars(description = "Time in whole days after which an object expires: never unless stated.")]
-    #[schemars(transform = holding(BucketOption::Expire))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire: Option<Days> = None,
     #[schemars(description = "Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: \
         `false` unless stated.")]
-    #[schemars(transform = holding(BucketOption::Lock))]
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub lock: bool = false,
 }
@@ -155,6 +164,11 @@ pub struct Stream {
     #[schemars(description = "How long an entry no group read is kept: 7 days unless stated.")]
     #[serde(skip_serializing_if = "retained")]
     pub retention: Duration = RETENTION,
+}
+
+const fn database_reference() -> Role<'static> {
+    _ = core::mem::offset_of!(crate::App, needs);
+    Role::Key { field: stringify!(needs), tag: Some(RequestTag::Postgres.into_str()) }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]
@@ -171,7 +185,7 @@ pub struct Queue {
     pub retention: Duration = RETENTION,
     #[schemars(description = "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that \
         request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own.")]
-    #[schemars(with = "Key", transform = Role::Key("needs"))]
+    #[schemars(with = "Key", transform = database_reference())]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<Key> = None,
 }
@@ -200,7 +214,7 @@ pub struct Receive {
     pub queue: Named,
     #[schemars(description = "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that \
         request's value and prints as its key.")]
-    #[schemars(transform = Role::Key("needs"))]
+    #[schemars(transform = database_reference())]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub database: Option<Key> = None,
 }
@@ -310,11 +324,6 @@ fn worded(schema: &mut Schema) {
 }
 
 fn retained(retention: &Duration) -> bool { *retention == RETENTION }
-
-fn holding(option: BucketOption) -> Role<'static> {
-    let held = Form::VARIANTS.iter().copied().filter(|&form| hosted(form).options.contains(&option));
-    Role::Forms(held.collect())
-}
 
 fn redirected(uri: &str) -> Result<(), Refusal> {
     let refused = |rule| Refusal::Value { rule, found: uri.to_owned() };

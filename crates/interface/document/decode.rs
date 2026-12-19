@@ -1,12 +1,12 @@
 use core::str::FromStr;
 
-use itertools::Itertools as _;
+use itertools::Itertools;
 use nonempty_collections::{NEBTreeSet, NEVec};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::DeserializeFromStr;
 
-use crate::{App, By, DocumentError, Duration, Environment, Field, Fill, Form, Local, Name, Network, Refusal, Role, Rule, Subject, app, environment, read, slots};
+use crate::{App, Bucket, By, DocumentError, Duration, Environment, Field, Fill, Form, Local, Name, Network, Refusal, Role, Rule, Subject, app, environment, read};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -29,10 +29,11 @@ pub struct Document {
     pub schema: Schema,
     #[schemars(description = "Name of the backend, which marks everything made for it.")]
     pub backend: Name,
-    #[schemars(description = "The private network every machine and CI join, which a backend with machines states with its first machine.")]
+    #[schemars(description = "Private connectivity shared across machines and CI.")]
     pub network: Option<Network> = None,
-    #[schemars(description = "Form values, one per category or slot at most, each serving every environment with machines whose own `forms` states \
-        no other.\n\nIts object storage form holds stored state and each environment's first backup target, so a backend with machines states one.")]
+    #[schemars(description = "An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host.")]
+    pub state: Option<Bucket> = None,
+    #[schemars(description = "Default hosted services for environments. Each environment may override a category or slot.")]
     #[serde(default)]
     pub forms: Vec<Form> = Vec::new(),
     #[schemars(description = "This computer, an environment every backend has whether or not it is stated.")]
@@ -53,9 +54,6 @@ pub struct Document {
 impl Document {
     #[must_use]
     pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().find(|held| held.id.name() == name) }
-
-    #[must_use]
-    pub fn bucketed(&self) -> bool { slots::stored(&self.forms) && self.environments.iter().any(|held| !held.machines.is_empty()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -64,8 +62,15 @@ pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
     let document = read::<Document>(text)?;
     let scope = Subject::Local;
     let local = environment::kept(&scope, &document.local.containers, &document.local.daemons);
-    let vendors = slots::broken(document.network, &document.forms, &document.environments);
-    let refusals = local.chain(app::broken(&document.apps)).chain(vendors).chain(environment::broken(&document)).collect();
+    let unsupported = matches!(document.state, Some(Bucket::Backblaze(_))).then(|| unhonored(Subject::Backend, Field::State, By::Conditional, &Subject::Backend));
+    let shared = document.state.iter().flat_map(|state| {
+        document
+            .environments
+            .iter()
+            .filter(|environment| environment.backup.as_ref().is_some_and(|backup| state.same_bucket(backup)))
+            .map(|environment| unhonored(Subject::from(&environment.id), Field::Backup, By::Backup, &Subject::Backend))
+    });
+    let refusals = local.chain(app::broken(&document.apps)).chain(unsupported).chain(shared).chain(environment::broken(&document)).collect();
     match NEVec::try_from_vec(refusals) {
         Some(refusals) => Err(DocumentError::Rules { document: Box::new(document), refusals }),
         None => Ok(document),

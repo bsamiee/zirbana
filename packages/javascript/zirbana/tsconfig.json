@@ -3,7 +3,7 @@
     "composite": true,
     "isolatedDeclarations": true,
     "outDir": "dist",
-    "tsBuildInfoFile": "tsconfig.tsbuildinfo",
+    "tsBuildInfoFile": "../../../.cache/.build/typescript/zirbana.tsbuildinfo",
     "module": "nodenext",
     "types": ["node"],
     "rewriteRelativeImportExtensions": true,

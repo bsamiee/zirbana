@@ -2,7 +2,6 @@
 cache-dir = ".cache/.build/ruff"
 
 [tool.tombi.files]
-exclude = ["live-tests/tests/engine_binary_arrives/uv/pyproject.toml"]  # A template the trial fills, holding `{version}` where a version stands
 
 [tool.ty]
 analysis = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true }  # ty reads no shared baseline, so each ty project states it

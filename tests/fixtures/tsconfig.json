@@ -1,6 +1,7 @@
 {
   "compilerOptions": {
     "strict": true,
+    "tsBuildInfoFile": "../../.cache/.build/typescript/fixtures.tsbuildinfo",
     "exactOptionalPropertyTypes": true,
     "noEmit": true,
     "module": "nodenext",

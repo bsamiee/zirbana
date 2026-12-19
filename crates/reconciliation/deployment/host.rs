@@ -1,23 +1,21 @@
 use core::num::NonZero;
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
-use std::io::{self, ErrorKind, Write as _};
-use std::os::fd::AsFd as _;
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use futures::future::OptionFuture;
-use hmac_sha256::Hash;
 use jiff::{SignedDuration, Timestamp};
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::SecretString;
 use tokio::signal::unix::{self, SignalKind, signal};
 use tokio::task;
 use tokio::time::{self, Instant};
-use zirbana_document::{Duration, Name, Signal};
-use zirbana_state::{Store, bucket};
-use zirbana_vendors::cloudflare;
+use zirbana_document::{Bucket, Duration, Name, Signal, cloudflare};
+use zirbana_state::{BucketCredentials, StateError, Store};
 
-use crate::{Cancel, DeploymentError, Operation, Printed, Unbucketed};
+use crate::{Cancel, DeploymentError, Operation, Printed};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -31,14 +29,7 @@ pub struct Host {
     pub path: OsString,
     pub auth_config: Option<SecretString>,
     pub doppler_token: Option<SecretString>,
-    pub cloudflare_token: Option<SecretString>,
     pub started: Timestamp,
-}
-
-impl Host {
-    pub(crate) fn cloudflare(&self, backend: &Name) -> Result<&SecretString, DeploymentError> {
-        self.cloudflare_token.as_ref().ok_or_else(|| DeploymentError::Bucket { backend: backend.clone(), fault: Unbucketed::Tokenless })
-    }
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -78,6 +69,11 @@ impl Run {
 
     pub const fn bound(&mut self, timeout: Option<Duration>) { self.timeout = timeout; }
 
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        let allowance = core::time::Duration::from(self.timeout?).saturating_sub(self.before);
+        self.began.into_std().checked_add(allowance)
+    }
+
     pub async fn bounded<T, E>(&mut self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
         let Self { command, signals, began, before, timeout } = self;
@@ -111,10 +107,31 @@ impl Run {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn store(backend: &Name, token: &SecretString) -> Result<Store, DeploymentError> {
-    let verified = cloudflare::verify_token(token).await?;
-    let secret = SecretString::from(hex::encode(Hash::hash(token.expose_secret().as_bytes())));
-    Ok(Store::new(backend.clone(), bucket(backend), cloudflare::endpoint(&verified.account), cloudflare::REGION.to_owned(), verified.id, &secret))
+pub(crate) async fn store(backend: &Name, bucket: &Bucket) -> Result<Store, StateError> {
+    match bucket {
+        Bucket::Aws(bucket) => Store::aws(backend.clone(), bucket.bucket.clone(), bucket.region.clone()).await,
+        Bucket::Cloudflare(bucket) => {
+            let endpoint = state_setting(&bucket.bucket, cloudflare::ENDPOINT)?;
+            let credentials = state_credentials(&bucket.bucket, cloudflare::ACCESS_KEY_ID, cloudflare::SECRET_ACCESS_KEY, cloudflare::SESSION_TOKEN)?;
+            Ok(Store::compatible(backend.clone(), bucket.bucket.clone(), endpoint, cloudflare::REGION.to_owned(), &credentials))
+        }
+        Bucket::Compatible(bucket) => {
+            let credentials = state_credentials(&bucket.bucket, "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_SESSION_TOKEN")?;
+            Ok(Store::compatible(backend.clone(), bucket.bucket.clone(), bucket.endpoint.clone(), bucket.region.clone(), &credentials))
+        }
+        Bucket::Backblaze(bucket) => Err(StateError::Unconditional { bucket: bucket.bucket.clone() }),
+    }
+}
+
+fn state_setting(bucket: &str, variable: &'static str) -> Result<String, StateError> {
+    std::env::var(variable).ok().filter(|value| !value.is_empty()).ok_or_else(|| StateError::Setting { bucket: bucket.to_owned(), variable })
+}
+
+fn state_credentials(bucket: &str, access_key: &'static str, secret_key: &'static str, token: &'static str) -> Result<BucketCredentials, StateError> {
+    let id = state_setting(bucket, access_key)?;
+    let secret = SecretString::from(state_setting(bucket, secret_key)?);
+    let session = std::env::var(token).ok().filter(|value| !value.is_empty()).map(SecretString::from);
+    Ok(BucketCredentials { id, secret, session })
 }
 
 pub fn processors() -> Result<NonZero<usize>, DeploymentError> { thread::available_parallelism().map_err(|source| DeploymentError::Io { operation: Operation::Count, source }) }

@@ -1,30 +1,30 @@
-use core::net::{AddrParseError, IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr};
 use core::num::{NonZero, ParseIntError};
-use std::io;
-use std::io::ErrorKind;
+use core::pin::Pin;
+use core::task::{Context, Poll, ready};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE};
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
 use bollard_stubs::models::{NetworkInspect, SystemInfo, SystemVersion};
-use futures::channel::oneshot;
-use futures::channel::oneshot::Canceled;
+use futures::channel::oneshot::Receiver;
 use futures::future;
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderValue};
-use hyper::http::uri::PathAndQuery;
 use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
+use ipnet::Ipv4Net;
 use oci_spec::image::{Platform, PlatformBuilder};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio_util::either::Either;
+use tokio_util::task::AbortOnDropHandle;
 use zirbana_document::Os;
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
-use zirbana_ssh::Connection;
+use zirbana_ssh::{Connection, SshError};
 
 use crate::DockerError;
 use crate::convergence::gone;
@@ -56,8 +56,8 @@ pub enum Reach {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gateway {
-    Bridge(Ipv4Addr),
-    Lima,
+    Bridge(IpAddr),
+    Native,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,66 +82,118 @@ impl Docker {
     pub const fn reach(&self) -> &Reach { &self.reach }
 }
 
+struct Dial<S> {
+    stream: S,
+    ended: Option<Receiver<SshError>>,
+    input_closed: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Dial<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let read = ready!(Pin::new(&mut self.stream).poll_read(cx, buffer));
+        match (&self.ended, &read) {
+            (None, _) => Poll::Ready(read),
+            (Some(_), Ok(())) if buffer.filled().len() != before || before == buffer.capacity() => Poll::Ready(read),
+            (Some(_), _) => {
+                if read.is_ok() {
+                    drop(ready!(self.as_mut().poll_shutdown(cx)));
+                }
+                let ended = match self.ended.as_mut() {
+                    Some(ended) => ready!(Pin::new(ended).poll(cx)).map_or(read, |error| Err(io::Error::other(error))),
+                    None => read,
+                };
+                self.ended = None;
+                Poll::Ready(ended)
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Dial<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        if self.input_closed { Poll::Ready(Err(ErrorKind::BrokenPipe.into())) } else { Pin::new(&mut self.stream).poll_write(cx, bytes) }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.stream).poll_flush(cx) }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.input_closed {
+            ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
+            self.input_closed = true;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn reached(socket: &Path) -> Result<Docker, DockerError> { transported(Reach::Socket(socket.into())) }
 
 pub fn dialed(machine: &Connection) -> Result<Docker, DockerError> { transported(Reach::Machine(machine.clone())) }
 
+pub fn configured(os: Os, home: EngineHome<'_>) -> Result<Option<PathBuf>, DockerError> {
+    let host = bollard::context::resolve_host("")?;
+    let path = Path::new(host.strip_prefix("unix://").unwrap_or(&host));
+    match host.as_str() {
+        "" if os == Os::Macos && !fs_err::exists(kept(home, Own::Guest))? => match fs_err::metadata(SOCKET) {
+            Ok(file) => Ok(file.file_type().is_socket().then(|| PathBuf::from(SOCKET))),
+            Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(source.into()),
+        },
+        "" => Ok(None),
+        _ if path.is_absolute() => Ok(Some(path.to_owned())),
+        _ => Err(io::Error::new(ErrorKind::Unsupported, "local Docker requires a Unix socket. Select a unix:// Docker host or context").into()),
+    }
+}
+
+#[must_use]
+pub fn stopped(os: Os, home: EngineHome<'_>) -> DockerError {
+    match configured(os, home) {
+        Ok(socket) => DockerError::Stopped { socket: socket.unwrap_or_else(|| endpoint(os, home)) },
+        Err(error) => error,
+    }
+}
+
 pub async fn local(os: Os, home: EngineHome<'_>) -> Result<Option<Docker>, DockerError> {
-    let socket = Arc::<Path>::from(endpoint(os, home));
-    let reach = match os {
-        Os::Macos => Reach::Guest { socket: socket.clone(), lima: kept(home, Own::In(Subfolder::Lima)).into(), limactl: kept(home, Own::Limactl).into() },
-        Os::Linux => Reach::Socket(socket.clone()),
-    };
+    let selected = configured(os, home)?;
+    let guest = os == Os::Macos && selected.is_none();
+    let socket = Arc::<Path>::from(selected.unwrap_or_else(|| endpoint(os, home)));
     match UnixStream::connect(&socket).await {
-        Ok(_) => Ok(Some(transported(reach)?)),
+        Ok(_) if guest => transported(Reach::Guest { socket, lima: kept(home, Own::In(Subfolder::Lima)).into(), limactl: kept(home, Own::Limactl).into() }).map(Some),
+        Ok(_) => transported(Reach::Socket(socket)).map(Some),
         Err(stopped) if matches!(stopped.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
         Err(source) => Err(DockerError::Unreached { socket: socket.to_path_buf(), source }),
     }
 }
 
-pub async fn opened(reach: &Reach) -> Result<(impl AsyncRead + AsyncWrite + Unpin + Send + use<>, Option<oneshot::Receiver<zirbana_ssh::SshError>>), DockerError> {
+pub async fn opened(reach: &Reach) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> {
     match reach {
         Reach::Socket(socket) | Reach::Guest { socket, lima: _, limactl: _ } => {
             let stream = UnixStream::connect(socket).await.map_err(|source| DockerError::Unreached { socket: socket.to_path_buf(), source })?;
-            Ok((Either::Left(stream), None))
+            Ok(Either::Left(stream))
         }
         Reach::Machine(machine) => {
             let (stream, ended) = zirbana_ssh::exec_stdio(machine, ["docker", "system", "dial-stdio"]).await?;
-            Ok((Either::Right(stream), Some(ended)))
+            Ok(Either::Right(Dial { stream, ended: Some(ended), input_closed: false }))
         }
     }
 }
 
 fn transported(reach: Reach) -> Result<Docker, DockerError> {
-    const AUTH: &str = "X-Registry-Auth";
     let dialing = reach.clone();
     let transport = move |request: BollardRequest| {
         let dialed = dialing.clone();
         async move {
             let (mut head, body) = request.into_parts();
-            head.uri = Uri::try_from(format!("/v{API_DEFAULT_VERSION}{}", head.uri.path_and_query().map_or("/", PathAndQuery::as_str)))?;
+            head.uri = head.uri.into_parts().path_and_query.map_or_else(|| Uri::from_static("/"), Uri::from);
             head.headers.insert(HOST, HeaderValue::from_static(HOST_NAME));
-            let auth = head.headers.get(AUTH).map(|sent| BASE64_STANDARD.decode(sent.as_bytes())).transpose()?;
-            let encoded = auth.map(|bytes| HeaderValue::try_from(BASE64_URL_SAFE.encode(bytes))).transpose().map_err(http::Error::from)?;
-            encoded.into_iter().for_each(|value| {
-                head.headers.insert(AUTH, value);
-            });
-            let (stream, mut ended) = opened(&dialed).await.map_err(io::Error::other)?;
-            let sent = async {
-                let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-                #[cfg_attr(dylint_lib = "taraz", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop, and hyper hands its failure to that request or body"))]
-                tokio::spawn(connection.with_upgrades());
-                sender.send_request(Request::from_parts(head, body)).await
-            };
-            let sent = sent.await;
-            let stated = ended.as_mut().map(oneshot::Receiver::try_recv);
-            match (sent, stated) {
-                (Ok(answer), _) => Ok(answer),
-                (Err(hyper::Error { .. }), Some(Ok(Some(failed)))) => Err(Error::from(io::Error::other(failed))),
-                (Err(failure), Some(Ok(None) | Err(Canceled)) | None) => Err(Error::from(failure)),
-            }
+            let stream = opened(&dialed).await.map_err(io::Error::other)?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            let driver = AbortOnDropHandle::new(tokio::spawn(connection.with_upgrades()));
+            let response = sender.send_request(Request::from_parts(head, body)).await?;
+            drop(driver.detach());
+            Ok::<_, Error>(response)
         }
     };
     let api = bollard::Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), u64::MAX, API_DEFAULT_VERSION)?;
@@ -151,12 +203,14 @@ fn transported(reach: Reach) -> Result<Docker, DockerError> {
 pub async fn observe_daemon(docker: &Docker) -> Result<Daemon, DockerError> {
     let bridging = async {
         match &docker.reach {
-            Reach::Guest { socket: _, lima: _, limactl: _ } => Ok(Gateway::Lima),
+            Reach::Guest { socket: _, lima: _, limactl: _ } => Ok(Gateway::Native),
             Reach::Socket(_) | Reach::Machine(_) => Ok::<_, DockerError>(gateway(gone(docker.inspect_network("bridge", None).await)?)?),
         }
     };
-    let (version, info, gateway) = future::join3(docker.version(), docker.info(), bridging).await;
-    daemon(version?, info?, gateway?)
+    let (version, surveyed, bridge) = future::join3(docker.version(), docker.info(), bridging).await;
+    let info = surveyed?;
+    let gateway = if info.operating_system.as_deref() == Some("Docker Desktop") { Gateway::Native } else { bridge? };
+    daemon(version?, info, gateway)
 }
 
 #[must_use]
@@ -183,12 +237,8 @@ pub fn outdated(status: u16, message: &str) -> bool { status == 400 && message.s
 
 pub fn gateway(bridge: Option<NetworkInspect>) -> Result<Gateway, DockerError> {
     let configs = bridge.and_then(|network| network.ipam?.config).into_iter().flatten();
-    let address = configs.filter_map(|config| config.gateway).find_map(|stated| match stated.parse::<IpAddr>() {
-        Ok(IpAddr::V4(address)) => Some(Ok(address)),
-        Ok(IpAddr::V6(_)) => None,
-        Err(source) => Some(Err(DockerError::Gateway(source))),
-    });
-    Ok(Gateway::Bridge(address.transpose()?.ok_or(DockerError::Bridgeless)?))
+    let addresses = configs.filter_map(|config| config.gateway).map(|stated| stated.parse::<IpAddr>().map_err(DockerError::Gateway)).collect::<Result<Vec<_>, _>>()?;
+    Ok(addresses.into_iter().min_by_key(IpAddr::is_ipv6).map_or(Gateway::Native, Gateway::Bridge))
 }
 
 pub fn daemon(version: SystemVersion, info: SystemInfo, gateway: Gateway) -> Result<Daemon, DockerError> {
@@ -198,10 +248,6 @@ pub fn daemon(version: SystemVersion, info: SystemInfo, gateway: Gateway) -> Res
     let platform = PlatformBuilder::default().os(system.as_str()).architecture(architecture.as_str()).build().expect("a platform of both fields");
     let store = if info.driver_status.iter().flatten().any(|pair| *pair == SNAPSHOTTER) { Store::Containerd } else { Store::Graph };
     let insecure = info.registry_config.and_then(|config| config.insecure_registry_cidrs).unwrap_or_default();
-    let covers = |(block, length): (&str, &str)| match (block.parse::<Ipv4Addr>(), length.parse::<u32>()) {
-        (Ok(start), Ok(prefix @ 0..=32)) => (u32::from(start) ^ u32::from(Ipv4Addr::LOCALHOST)).checked_shr(32 - prefix).is_none_or(|rest| rest == 0),
-        (Ok(_), Ok(33..)) | (Err(AddrParseError { .. }), _) | (_, Err(ParseIntError { .. })) => false,
-    };
-    let loopback = insecure.iter().filter_map(|cidr| cidr.split_once('/')).any(covers);
+    let loopback = insecure.iter().filter_map(|cidr| cidr.parse::<Ipv4Net>().ok()).any(|network| network.contains(&Ipv4Addr::LOCALHOST));
     Ok(Daemon { platform, store, loopback, gateway })
 }

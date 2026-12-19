@@ -1,0 +1,41 @@
+# --- [PACKAGE] --------------------------------------------------------------------------
+
+[package]
+name = "zirbana-metrics"
+version.workspace = true
+edition.workspace = true
+description = "Project container measurements and OpenTelemetry export"
+publish = false
+
+# --- [TARGETS] --------------------------------------------------------------------------
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+# --- [DEPENDENCIES] ---------------------------------------------------------------------
+
+[dependencies]
+bollard.workspace = true
+bollard-stubs.workspace = true
+futures = { workspace = true, features = ["alloc"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+opentelemetry.workspace = true
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"] }
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
+opentelemetry_sdk.workspace = true
+percent-encoding.workspace = true
+prost.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zirbana-docker.workspace = true
+zirbana-document.workspace = true
+
+# --- [LINTS] ----------------------------------------------------------------------------
+
+[lints]
+workspace = true

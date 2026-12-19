@@ -14,13 +14,13 @@ bench   = false # No benchmark exists, so no harness builds
 [dependencies]
 age.workspace = true
 atomic-write-file.workspace = true
+aws-config.workspace = true
 aws-sdk-s3 = { workspace = true, features = ["http-1x"] }
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
-bytes.workspace = true
+base64.workspace = true
 derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
-futures.workspace = true
 hex.workspace = true
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
@@ -37,7 +37,8 @@ serde_with.workspace = true
 strum.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana-document.workspace = true
 zirbana-plan.workspace = true
 

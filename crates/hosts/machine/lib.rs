@@ -18,4 +18,4 @@ mod baseline;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use baseline::{Held, Installed, Login, Step, converge, plan, read};
+pub use baseline::{Held, Installed, Login, Step, converge, install_git, plan, read};

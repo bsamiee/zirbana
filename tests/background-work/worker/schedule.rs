@@ -4,7 +4,7 @@ use croner::CronError;
 use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::Offset;
 use jiff::{Span, Timestamp};
-use proptest::prelude::{Strategy as _, prop, prop_assert_eq, prop_assert_ne, proptest};
+use proptest::prelude::{Strategy, prop, prop_assert_eq, prop_assert_ne, proptest};
 use rstest::rstest;
 use zirbana_worker::{Cron, WorkerError};
 

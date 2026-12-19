@@ -1,7 +1,6 @@
 {
     "schema": "<version>",
     "backend": "studio",
-    "network": "tailscale.tailnet",
     "forms": ["cloudflare.r2"],
     "environments": [
         {

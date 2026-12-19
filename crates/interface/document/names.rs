@@ -7,7 +7,7 @@ use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use nutype::nutype;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use strum::VariantArray as _;
+use strum::VariantArray;
 
 use crate::{Category, Refusal, Rule};
 
@@ -25,7 +25,7 @@ pub const PYTHON_KEYWORDS: &[&str] = &[
 
 #[nutype(
     validate(with = named, error = Refusal),
-    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Borrow, Display, FromStr),
     derive_unchecked(DeserializeFromStr, SerializeDisplay)
 )]
 pub struct Name(String);
@@ -60,7 +60,7 @@ impl Domain {
 
 fn domained(domain: &str) -> Result<(), Refusal> { Domain::holds(domain).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
 
-#[nutype(validate(with = hosted, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
+#[nutype(validate(with = hosted, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Host(String);
 
 fn hosted(host: &str) -> Result<(), Refusal> {

@@ -1,46 +1,12 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::decode::unhonored;
-use crate::{By, Category, Environment, Field, Form, Refusal, Role, Served, Ssh, Subject, backblaze, cloudflare, digitalocean, hosted};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "The private network every machine of the backend and its CI join.")]
-pub enum Network {
-    #[serde(rename = "tailscale.tailnet")]
-    #[schemars(description = "The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates.")]
-    #[schemars(transform = Role::Builder { name: "tailnet", module: "zirbana/tailscale", positional: vec![] })]
-    Tailscale,
-}
+use crate::{Role, aws, backblaze, cloudflare};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "What a machine runs on: a server a vendor rents, or a machine a project owns.")]
-pub enum Capacity {
-    #[serde(rename = "ssh")]
-    #[schemars(description = "A machine a project owns, reached over SSH.")]
-    #[schemars(transform = Role::Builder { name: "ssh", module: "zirbana", positional: vec![] })]
-    Ssh(Ssh),
-    #[serde(rename = "digitalocean.server")]
-    #[schemars(description = "A Droplet DigitalOcean rents, by its size and an optional region.")]
-    #[schemars(transform = Role::Builder { name: "server", module: "zirbana/digitalocean", positional: vec![] })]
-    Digitalocean(digitalocean::Server),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "A zone an environment and its routes answer under, at the vendor that serves its names.")]
-pub enum Zone {
-    #[serde(rename = "cloudflare.zone")]
-    #[schemars(description = "A zone of Cloudflare, by its domain.")]
-    #[schemars(transform = Role::Builder { name: "zone", module: "zirbana/cloudflare", positional: vec!["id"] })]
-    Cloudflare(cloudflare::Zone),
-}
-
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "A bucket a person named at a vendor, as `backup` holds it.")]
+#[schemars(description = "An existing bucket at the named provider.")]
 pub enum Bucket {
     #[serde(rename = "backblaze.b2")]
     #[schemars(description = "A bucket of Backblaze B2, which holds a backup alone and serves no app's object storage.")]
@@ -50,16 +16,54 @@ pub enum Bucket {
     #[schemars(description = "A bucket of Cloudflare R2.")]
     #[schemars(transform = Role::Builder { name: "r2", module: "zirbana/cloudflare", positional: vec!["bucket"] })]
     Cloudflare(cloudflare::R2),
+    #[serde(rename = "aws.s3")]
+    #[schemars(description = "An existing Amazon S3 bucket.")]
+    #[schemars(transform = Role::Builder { name: "s3", module: "zirbana/aws", positional: vec!["bucket"] })]
+    Aws(AwsBucket),
+    #[serde(rename = "s3.compatible")]
+    #[schemars(description = "An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match.")]
+    #[schemars(transform = Role::Builder { name: "s3Compatible", module: "zirbana", positional: vec!["bucket"] })]
+    Compatible(CompatibleBucket),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+impl Bucket {
+    pub const S3_CREDENTIAL: &'static [&'static [&'static str]] = &[&["S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"]];
 
-pub(crate) fn stored(forms: &[Form]) -> bool { forms.iter().any(|&form| hosted(form).serves == Served::Category(Category::ObjectStorage)) }
+    #[must_use]
+    pub const fn credential(&self) -> &'static [&'static [&'static str]] {
+        match self {
+            Self::Backblaze(_) => backblaze::CREDENTIAL,
+            Self::Cloudflare(_) => cloudflare::R2_CREDENTIAL,
+            Self::Aws(_) => aws::CREDENTIAL,
+            Self::Compatible(_) => Self::S3_CREDENTIAL,
+        }
+    }
 
-pub(crate) fn broken<'document>(network: Option<Network>, forms: &[Form], environments: &'document [Environment]) -> impl Iterator<Item = Refusal> + use<'document> {
-    let unmet = [network.is_none().then_some(By::NoNetwork), (!stored(forms)).then_some(By::NoStore)];
-    environments.iter().filter(|environment| !environment.machines.is_empty()).flat_map(move |environment| {
-        let subject = Subject::from(&environment.id);
-        unmet.into_iter().flatten().map(move |by| unhonored(subject.clone(), Field::Machines, by, &Subject::Backend))
-    })
+    pub(crate) fn same_bucket(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Backblaze(left), Self::Backblaze(right)) => left.bucket == right.bucket,
+            (Self::Cloudflare(left), Self::Cloudflare(right)) => left.bucket == right.bucket,
+            (Self::Aws(left), Self::Aws(right)) => left.bucket == right.bucket,
+            (Self::Compatible(left), Self::Compatible(right)) => left.bucket == right.bucket && left.endpoint.trim_end_matches('/') == right.endpoint.trim_end_matches('/'),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "AwsS3")]
+pub struct AwsBucket {
+    pub bucket: String,
+    #[schemars(description = "AWS region. When omitted the AWS SDK resolves the region.")]
+    pub region: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "S3Compatible")]
+pub struct CompatibleBucket {
+    pub bucket: String,
+    pub endpoint: String,
+    pub region: String,
 }

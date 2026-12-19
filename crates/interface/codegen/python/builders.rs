@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use genco::lang::python;
 use genco::quote;
 use genco::tokens::quoted;
-use itertools::Itertools as _;
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana_document::Role;
 
+use super::shapes::shapes;
 use super::types::{child, docstring, dotted, home, identity, named, narrowed, returned, spelled, spoken, typed, variant};
 use crate::description::{self, Builder, Count, Description, KERNEL, Made, Module, Naming, ParameterKind, Step, Tag, Taken};
 use crate::schema::{Field, Node, Shape};
@@ -88,8 +88,7 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
             };
             let at = quote!($(quoted(&scope.qualified)), $(quoted(spelled(field))));
             let (cast, typed) = (python::import("typing", "cast"), accepted(scope, &placed.node, false, field));
-            let referred = quote!($cast($typed, $(kernel(scope, "refer"))($parameter, $accepts, $at)));
-            Some(if placed.required { referred } else { quote!(None if $parameter is None else $referred) })
+            Some(quote!($cast($typed, $(kernel(scope, "refer"))($parameter, $accepts, $at))))
         }
 
         let built = scope.built;
@@ -103,8 +102,7 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
                 let own = description::naming(&built.made).map(|naming| named_call(scope, naming));
                 let reference = quote!(lambda key: {$(quoted(attach.identity)): $own, $(quoted(attach.name)): key});
                 let attached = quote!($(kernel(scope, "attach"))($through, $reference, $(quoted(&scope.qualified)), $(quoted(spelled(field)))));
-                let attached = quote!($(python::import("typing", "cast"))($(accepted(scope, &placed.node, false, field)), $attached));
-                if placed.required { attached } else { quote!(None if $parameter is None else $attached) }
+                quote!($(python::import("typing", "cast"))($(accepted(scope, &placed.node, false, field)), $attached))
             }
         }
     }
@@ -112,13 +110,14 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
     match &scope.built.made {
         Made::Word(word) => quote!($(kernel(scope, "written"))($(quoted(*word)))),
         Made::Record { tag, fields } => {
-            let entries = fields.iter().map(|entry| {
-                let value = match entry.kind {
-                    ParameterKind::Name { word, part } => named_call(scope, Naming { entry, word, part }),
-                    ParameterKind::Argument | ParameterKind::Option => printed(scope, entry.key, &entry.field, &spelled(entry.key)),
-                    ParameterKind::Kernel(fill) => quote!($(python::import(format!("{}._generated", scope.module.package), "_version")).$(fill.to_string())),
-                };
-                quote!($(quoted(entry.key)): $value)
+            let entries = fields.iter().map(|entry| match entry.kind {
+                ParameterKind::Name { word, part } => quote!($(quoted(entry.key)): $(named_call(scope, Naming { entry, word, part }))),
+                ParameterKind::Argument | ParameterKind::Option => {
+                    let parameter = spelled(entry.key);
+                    let field = quote!($(quoted(entry.key)): $(printed(scope, entry.key, &entry.field, &parameter)));
+                    if entry.field.required { field } else { quote!(**({$field} if $parameter is not None else {})) }
+                }
+                ParameterKind::Kernel(fill) => quote!($(quoted(entry.key)): $(python::import(format!("{}._generated", scope.module.package), "_version")).$(fill.to_string())),
             });
             let record = quote!({$(for entry in entries join (, ) => $entry)});
             let tagged = match (tag, positional.first()) {
@@ -136,12 +135,12 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
 
 // --- [SIGNATURES]
 
-fn signature(positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>], present: &[String]) -> Vec<python::Tokens> {
-    fn stated(parameter: &Parameter<'_, '_>, present: bool) -> python::Tokens {
-        let Parameter { field: _, spelled, lines: _, required, ty } = parameter;
-        if *required || present { quote!($spelled: $ty) } else { quote!($spelled: $ty | None = None) }
-    }
+fn stated(parameter: &Parameter<'_, '_>, present: bool) -> python::Tokens {
+    let Parameter { field: _, spelled, lines: _, required, ty } = parameter;
+    if *required || present { quote!($spelled: $ty) } else { quote!($spelled: $ty | None = None) }
+}
 
+fn signature(positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>], present: &[String]) -> Vec<python::Tokens> {
     let last = positional.iter().rposition(|parameter| present.contains(&parameter.spelled));
     let fixed = positional.iter().enumerate().map(|(index, parameter)| stated(parameter, last.is_some_and(|last| index <= last)));
     let keywords = options.iter().map(|parameter| stated(parameter, present.contains(&parameter.spelled)));
@@ -171,14 +170,13 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
         let fields = description::placing(&built.made);
         let optional = built.attached.iter().filter_map(|attach| fields.iter().find(|entry| entry.key == attach.field && !entry.field.required));
         let optional = optional.collect::<Vec<_>>();
-        let chosen = |set: usize| optional.iter().enumerate().filter(move |(index, _)| set & (1 << index) != 0).map(|(_, field)| *field);
-        let subsets = (1..1_usize << optional.len()).rev().map(|set| chosen(set).collect::<Vec<_>>());
-        let overloads = subsets.map(|given| {
+        let all = (optional.len() > 1).then_some(optional.as_slice());
+        let overloads = iter::chain(all, optional.iter().map(slice::from_ref)).map(|given| {
             let class = narrowed(context, given.iter().map(|entry| entry.key));
             let present = given.iter().map(|entry| spelled(entry.key)).collect::<Vec<_>>();
             let declared = quote! {
                 class $(&class)($(named(module, *owner, context.clone()))):
-                    $(for entry in &given join ($['\r']) =>
+                    $(for entry in given join ($['\r']) =>
                         $(entry.key): $(python::import("typing", "ReadOnly"))[$(typed(read, module, *owner, &entry.field.node, false, &child(context, false, entry.key)))]
                     )
                 $['\n']
@@ -227,6 +225,8 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
         });
         let taking = narrowing.as_ref().map_or_else(|| returns.clone(), |(class, _)| quote!($class));
         let keywords = signature(positional, options, &[]).into_iter().skip(2).collect::<Vec<_>>();
+        let excluded = description::exclusive(read, built, first.field);
+        let named_options = options.iter().filter(|parameter| Some(parameter.field) != excluded).map(|parameter| stated(parameter, false)).collect::<Vec<_>>();
         let alone = options.iter().map(|option| {
             let given = signature(positional, options, slice::from_ref(&option.spelled)).into_iter().skip(2);
             quote! {
@@ -249,7 +249,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
             def $called() -> $(&literal):
                 $(body(said.iter().flat_map(|text| text.lines()).map(Cow::Borrowed).collect()))
             @$(&overload)
-            def $called($(&first.spelled): $(&first.ty), /$(for keyword in &keywords => , $keyword)) -> $(&taking):
+            def $called($(&first.spelled): $(&first.ty), /$(if !named_options.is_empty() => , *$(for option in named_options => , $option))) -> $(&taking):
                 ...
             $(for declared in alone => $declared$['\r'])
             $widened
@@ -335,95 +335,11 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
 
 // --- [MODULES]
 
-fn shapes<'read>(read: &'read Description<'_>, module: &'read Module<'_>) -> impl Iterator<Item = (Vec<String>, Vec<String>, python::Tokens)> + 'read {
-    fn classes(read: &Description<'_>, module: &Module<'_>, node: &Node<'_>, name: &str, form: bool) -> Vec<(Vec<String>, Vec<String>, python::Tokens)> {
-        match &node.shape {
-            Shape::Record(fields) => {
-                let placed = fields.iter().map(|(&key, field)| (key, field, child(name, form && fields.len() == 1 && matches!(field.node.shape, Shape::Record(_)), key))).collect::<Vec<_>>();
-                let narrowed = read.narrowed.get(name);
-                let frozen = |key: &str, field: &Field<'_>| {
-                    let listed = narrowed.into_iter().flatten().any(|set| set.contains(key));
-                    let narrows = matches!(&field.node.shape, Shape::Named { name: target, required: _ } if read.narrowed.contains_key(target));
-                    listed || narrows || matches!(field.node.role, Some(Role::Attach(_)))
-                };
-                let stated = |key: &str, field: &Field<'_>, ty| match (field.required, frozen(key, field)) {
-                    (true, false) => ty,
-                    (true, true) => quote!($(python::import("typing", "ReadOnly"))[$ty]),
-                    (false, false) => quote!($(python::import("typing", "NotRequired"))[$ty | None]),
-                    (false, true) => quote!($(python::import("typing", "NotRequired"))[$(python::import("typing", "ReadOnly"))[$ty | None]]),
-                };
-                let summary = description::lines(node);
-                let (aliases, class) = if fields.keys().all(|key| spoken(key)) {
-                    let class = quote! {
-                        class $name($(python::import("typing", "TypedDict"))):
-                            $(docstring(&summary))
-                            $(if !summary.is_empty() && !fields.is_empty() { $['\n'] })
-                            $(for (key, field, held) in &placed join ($['\r']) =>
-                                $(*key): $(stated(key, field, typed(read, module, Some(module), &field.node, false, held)))
-                                $(docstring(description::lines(&field.node)))
-                            )
-                            $(if summary.is_empty() && fields.is_empty() { pass })
-                    };
-                    (Vec::new(), class)
-                } else {
-                    let aliases = placed.iter().map(|(_, _, held)| format!("_{held}")).collect::<Vec<_>>();
-                    let entries = iter::zip(&placed, &aliases).map(|((key, field, _), alias)| quote!($(quoted(*key)): $(stated(key, field, quote!($alias)))));
-                    let class = quote! {
-                        $(for ((_, field, held), alias) in iter::zip(&placed, &aliases) join ($['\r']) => type $alias = $(typed(read, module, Some(module), &field.node, false, held)))
-                        $name = $(python::import("typing", "TypedDict"))($(quoted(name)), {$(for entry in entries join (, ) => $entry)})
-                        $(docstring(&summary))
-                    };
-                    (aliases, class)
-                };
-                iter::once((vec![name.to_owned()], aliases, class)).chain(placed.iter().flat_map(|(_, field, held)| classes(read, module, &field.node, held, false))).collect()
-            }
-            Shape::Union(members) => members.iter().flat_map(|member| classes(read, module, member, &variant(name, member), true)).collect(),
-            Shape::List { item, non_empty: _ } => classes(read, module, item, &format!("{name}Item"), false),
-            Shape::Map(item) => classes(read, module, item, &format!("{name}Value"), false),
-            Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Named { name: _, required: _ } => Vec::new(),
-        }
-    }
-
-    let held = read.shapes.iter().filter(move |(_, (home, _))| home == module);
-    held.flat_map(move |(&name, (_, node))| {
-        let (alias, record) = match &node.shape {
-            Shape::Record(fields) => (None, read.narrowed.get(name).map(|listed| (fields, listed))),
-            Shape::Null
-            | Shape::String
-            | Shape::Integer
-            | Shape::Boolean
-            | Shape::Word(_)
-            | Shape::List { item: _, non_empty: _ }
-            | Shape::Map(_)
-            | Shape::Union(_)
-            | Shape::Named { name: _, required: _ } => {
-                let declared = quote! {
-                    type $name = $(typed(read, module, Some(module), node, false, name))
-                    $(docstring(description::lines(node)))
-                };
-                (Some((vec![name.to_owned()], Vec::new(), declared)), None)
-            }
-        };
-        let narrowings = record.into_iter().flat_map(|(fields, listed)| listed.iter().map(move |set| (fields, set))).map(move |(fields, set)| {
-            let class = narrowed(name, set.iter().copied());
-            let kept = set.iter().filter_map(|key| fields.get_key_value(key));
-            let declared = quote! {
-                class $(&class)($name):
-                    $(for (key, field) in kept join ($['\r']) =>
-                        $(*key): $(python::import("typing", "ReadOnly"))[$(typed(read, module, Some(module), &field.node, false, &child(name, false, key)))]
-                    )
-            };
-            (vec![class], Vec::new(), declared)
-        });
-        iter::chain(alias, classes(read, module, node, name, false)).chain(narrowings)
-    })
-}
-
 pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<CodegenError>> {
-    fn file(read: &Description<'_>, module: &Module<'_>, builders: &[Builder<'_>]) -> Result<(PathBuf, String), NEVec<CodegenError>> {
-        const HEADER: &str = "# Generated by `cargo xtask write` from `zirbana.schema.json`: change the Rust types, never this file.\n\n";
-        let identities = read.identities.values().filter(|kind| home(read, kind.shape) == Some(module)).map(|kind| {
-            let name = identity(kind.word);
+    fn file(read: &Description<'_>, module: &Module<'_>, builders: &[Builder<'_>]) -> Result<Vec<(PathBuf, String)>, NEVec<CodegenError>> {
+        const HEADER: &str = "# --- [DECLARATIONS] --------------------------------------------------------------------\n\n";
+        let identity_names = || read.identities.values().filter(|kind| home(read, kind.shape) == Some(module)).map(|kind| identity(kind.word));
+        let identities = identity_names().map(|name| {
             let declared = quote!($(&name) = $(python::import("typing", "NewType"))($(quoted(&name)), str));
             (vec![name], Vec::new(), declared)
         });
@@ -433,8 +349,8 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
         });
         let functions = functions.collect::<Validated<Vec<_>, _>>().ok()?;
         let declared = identities.chain(shapes(read, module)).chain(functions).collect::<Vec<_>>();
-        let nested = |vendor: &&Module<'_>| vendor.package == module.package && vendor.segments.split_last().is_some_and(|(_, within)| within == module.segments);
-        let vendors = read.modules.keys().filter(nested).map(|vendor| {
+        let submodules = || read.modules.keys().filter(|vendor| vendor.package == module.package && vendor.segments.split_last().is_some_and(|(_, within)| within == module.segments));
+        let vendors = submodules().map(|vendor| {
             let (path, last) = dotted(vendor);
             (last.to_owned(), quote!($(python::import(path, last))))
         });
@@ -446,22 +362,44 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
         let kernel = bound.into_iter().find(|name| name.as_str() == KERNEL).map(|name| CodegenError::Name { name: name.clone(), fault: NameFault::Kernel });
         NEVec::try_from_vec(iter::chain(twice, kernel).collect()).map_or(Ok(()), Err)?;
         let exported = exported.into_iter().collect::<BTreeMap<_, _>>();
-        let file = match &module.segments {
+        let generated_path = match &module.segments {
             [] => Path::new("python").join(module.package).join("_generated/__init__.py"),
             segments => iter::chain(["python", module.package, "_generated"], segments.iter().copied()).collect::<PathBuf>().with_extension("py"),
         };
-        let tokens: python::Tokens = quote! {
-            __all__ = [$(for name in exported.values() join (, ) => $(quoted(name)))]
-            $['\n']
+        let declarations: python::Tokens = quote! {
+            $(if !module.segments.is_empty() =>
+                __all__ = [$(for name in exported.values() join (, ) => $(quoted(name)))]
+                $['\n']
+            )
             $(for (_, _, item) in &declared join ($['\n']) => $item)
         };
-        let source = tokens.to_file_string().map_err(|fmt::Error| NEVec::new(CodegenError::Format { file: file.clone() }))?;
-        Ok((file, [HEADER, &source].concat()))
+        let public = module.segments.is_empty().then(|| {
+            let path = Path::new("python").join(module.package).join("__init__.py");
+            let shapes = read.shapes.iter().filter_map(|(&name, (owner, _))| (owner == module).then_some(name.to_owned()));
+            let builder_names = builders.iter().map(|builder| spelled(builder.name));
+            let modules = submodules().map(|vendor| dotted(vendor).1.to_owned());
+            let names = shapes.chain(identity_names()).chain(builder_names).chain(modules).sorted().collect::<Vec<_>>();
+            let exports = quote! {
+                from ._generated import (
+                    $(for name in &names => $name,$['\r'])
+                )
+                $['\n']
+                __all__ = [$(for name in &names join (, ) => $(quoted(name)))]
+            };
+            (path, exports)
+        });
+        iter::once((generated_path, declarations))
+            .chain(public)
+            .map(|(file, tokens)| match tokens.to_file_string() {
+                Ok(source) => Ok((file, [HEADER, &source].concat())),
+                Err(fmt::Error) => Err(NEVec::new(CodegenError::Format { file })),
+            })
+            .collect()
     }
 
     let files = read.modules.iter().map(|(module, builders)| match file(read, module, builders) {
         Ok(written) => Validated::Good(written),
         Err(refused) => Validated::Fail(refused),
     });
-    files.collect::<Validated<Vec<_>, _>>().ok()
+    files.collect::<Validated<Vec<_>, _>>().ok().map(|files| files.into_iter().flatten().collect())
 }

@@ -4,14 +4,14 @@ use std::io;
 use std::path::Path;
 
 use bollard::container::{AttachContainerResults, LogOutput};
-use bollard::query_parameters::{AttachContainerOptions, CreateImageOptions};
+use bollard::query_parameters::{AttachContainerOptions, CreateImageOptions, InspectImageOptions};
 use bollard_stubs::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig};
 use futures::future::OptionFuture;
-use futures::{TryStreamExt as _, future};
+use futures::{TryStreamExt, future};
 use ipnet::IpNet;
-use itertools::Itertools as _;
+use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde::de::IgnoredAny;
 use tokio::task;
 use validated::Validated;
@@ -118,7 +118,7 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             let counted = "tcp flags & (syn | ack) == syn | ack counter name accepted";
             Ok(to.chain(inside).sorted().map(|(at, not, set)| format!("add rule netdev zirbana egress {at} daddr {not}{{ {set} }} {counted}")).join("\n"))
         }
-        let missing = gone(docker.inspect_image(COUNTER).await)?.is_none();
+        let missing = gone(docker.inspect_image(COUNTER, None::<InspectImageOptions>).await)?.is_none();
         let pull = missing.then(|| docker.create_image(Some(CreateImageOptions { from_image: Some(COUNTER.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())));
         OptionFuture::from(pull).await.transpose()?;
         let networks = inspect_container(docker, id).await?.and_then(|held| held.network_settings?.networks).unwrap_or_default();

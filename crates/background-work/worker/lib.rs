@@ -94,25 +94,11 @@ pub enum WorkerError {
     #[error("the core's task ended before it answered")]
     Ended { source: Option<Arc<JoinError>> },
     #[cfg(feature = "postgres")]
-    #[error(
-        "the database holds {} of the work schema, where this core reads versions {} to {}",
-        core::fmt::from_fn(|formatter| match installed {
-            Some(held) => write!(formatter, "version {held}"),
-            None => formatter.write_str("no version"),
-        }),
-        crate::postgres::MINIMUM,
-        crate::postgres::version()
-    )]
-    Version { installed: Option<i64> },
+    #[error("the work schema cannot reconcile {object} in place")]
+    Structure { object: String },
     #[cfg(feature = "postgres")]
     #[error("the store answered {code}")]
     Store { code: Code, source: Arc<sqlx::Error> },
-    #[cfg(feature = "postgres")]
-    #[error("the store answered no renewal before the earliest deadline of its leases")]
-    Unrenewed,
-    #[cfg(feature = "postgres")]
-    #[error("the work schema did not install")]
-    Install { source: Arc<sqlx::migrate::MigrateError> },
 }
 
 impl WorkerError {
@@ -124,9 +110,7 @@ impl WorkerError {
             #[cfg(feature = "postgres")]
             Self::Store { code, source: _ } => Some(*code),
             #[cfg(feature = "postgres")]
-            Self::Unrenewed => Some(Code::Unreachable),
-            #[cfg(feature = "postgres")]
-            Self::Version { installed: _ } | Self::Install { source: _ } => None,
+            Self::Structure { object: _ } => None,
             Self::EmptyElement { expression: _ } | Self::Cron { expression: _, source: _ } | Self::Unbuilt | Self::Runtime { source: _ } | Self::Ended { source: _ } => None,
         }
     }
@@ -140,11 +124,6 @@ impl From<sqlx::Error> for WorkerError {
     fn from(value: sqlx::Error) -> Self { Self::Store { code: Code::from(&value), source: Arc::new(value) } }
 }
 
-#[cfg(feature = "postgres")]
-impl From<sqlx::migrate::MigrateError> for WorkerError {
-    fn from(value: sqlx::migrate::MigrateError) -> Self { Self::Install { source: Arc::new(value) } }
-}
-
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod decisions;
@@ -156,10 +135,17 @@ mod task;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use decisions::{Channel, Cron};
+pub use decisions::Channel;
+pub use decisions::schedule::Cron;
 pub use messages::{
     Answer, Attempts, Call, Cancel, Complete, Envelope, InitialPosition, Lease, Open, Outcome, Poll, PositiveDuration, Queue, Reason, Reply, Retry, Send, Source, Stop, Stream, Waited,
 };
 #[cfg(feature = "postgres")]
-pub use postgres::{Disposition, Home, MINIMUM, Sender, Swept, append, complete, install, journal, lift, reopen, retire, send, sweep, transfer, trim, version};
+pub use postgres::maintenance::{Disposition, Mover, Swept, append, lift, reopen, retire, sweep, transfer, trim};
+#[cfg(feature = "postgres")]
+pub use postgres::schema::{Home, install, schema_current};
+#[cfg(feature = "postgres")]
+pub use postgres::sender::{Sender, send};
+#[cfg(feature = "postgres")]
+pub use postgres::{POSTGRES_POOL_CONNECTIONS, complete, journal};
 pub use task::{MemoryQueue, Opened, Worker};

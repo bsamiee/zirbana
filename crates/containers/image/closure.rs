@@ -8,11 +8,11 @@ use bollard::body_full;
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerWaitResponse, HostConfig, HostConfigLogConfig};
-use bollard::query_parameters::{AttachContainerOptions, UploadToContainerOptions};
-use futures::TryStreamExt as _;
+use bollard::query_parameters::{AttachContainerOptions, InspectImageOptions, UploadToContainerOptions};
+use futures::TryStreamExt;
 use futures::future::OptionFuture;
 use hmac_sha256::Hash;
-use itertools::Itertools as _;
+use itertools::Itertools;
 use nodejs_semver::Version;
 use nonempty_collections::NEVec;
 use tokio::task;
@@ -112,6 +112,19 @@ where E: From<ImageError> {
     }
 }
 
+pub(crate) fn reads(path: &Path, directory: bool) -> bool {
+    path.file_name().and_then(std::ffi::OsStr::to_str).is_some_and(|name| {
+        name == node::PATCHES
+            || (!directory
+                && (node::FILES.contains(&name)
+                    || python::FILES.contains(&name)
+                    || python::VERSIONS.contains(&name)
+                    || rust::LOCKED.contains(&name)
+                    || rust::ABOVE.iter().any(|file| path.ends_with(file))
+                    || path.to_str().is_some_and(dotnet::msbuild)))
+    })
+}
+
 pub(crate) fn spell_path(path: &Path) -> String { path.components().filter(|&part| part != Component::CurDir).collect::<PathBuf>().display().to_string() }
 
 pub(crate) fn join_within(from: &str, relative: &str) -> Result<String, ImageError> {
@@ -163,7 +176,7 @@ pub async fn evaluate(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluat
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => {
             let Evaluation { image, files, workdir, command } = evaluation;
             let archive = archived(files.into_iter().map(|(path, bytes)| (Path::new(REPO).join(path), 0o644, 0, 0, bytes))).map_err(ImageError::from)?;
-            let missing = gone(docker.inspect_image(image).await).map_err(ImageError::from)?.is_none();
+            let missing = gone(docker.inspect_image(image, None::<InspectImageOptions>).await).map_err(ImageError::from)?.is_none();
             OptionFuture::from(missing.then(|| pull(docker, image, None, None))).await.transpose()?;
             let host_config = HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }), ..HostConfig::default() };
             let body = ContainerCreateBody {

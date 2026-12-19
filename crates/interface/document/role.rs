@@ -2,8 +2,6 @@ use schemars::Schema;
 use schemars::transform::Transform;
 use serde::{Deserialize, Serialize};
 
-use crate::Form;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -30,10 +28,13 @@ pub enum Role<'text> {
         word: &'text str,
         part: &'text str,
     },
-    Key(&'text str),
+    Key {
+        field: &'text str,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<&'text str>,
+    },
     Attach(&'text str),
     Uncalled(&'text str),
-    Forms(Vec<Form>),
 }
 
 impl Transform for Role<'_> {

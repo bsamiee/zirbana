@@ -12,8 +12,8 @@
         "**/*.tsbuildinfo": true,
         "**/dist": true,
         "**/node_modules": true,
-        "live-tests/tests/**/bin": true,
-        "live-tests/tests/**/obj": true,
+        "tests/host/fixtures/**/bin": true,
+        "tests/host/fixtures/**/obj": true,
         "target": true
     },
     "files.watcherExclude": {
@@ -25,8 +25,8 @@
         "**/dist/**": true,
         "**/node_modules/**": true,
         "docs/research/**": true,
-        "live-tests/tests/**/bin/**": true,
-        "live-tests/tests/**/obj/**": true,
+        "tests/host/fixtures/**/bin/**": true,
+        "tests/host/fixtures/**/obj/**": true,
         "target/**": true
     },
 

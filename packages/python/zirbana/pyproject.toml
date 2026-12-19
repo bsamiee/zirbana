@@ -20,6 +20,7 @@ cache-keys = [
     { file = "../../../rust-toolchain.toml" },
     { file = "../../../.cargo/config.toml" },
     { file = "../../../crates/**/*" },
+    { file = "../../../cli/**/*.rs" },
 ]
 
 [tool.maturin]
@@ -27,7 +28,7 @@ bindings = "bin"
 profile = "dist"
 editable-profile = "dev"
 locked = true
-manifest-path = "../../../crates/interface/cli/Cargo.toml"
+manifest-path = "../../../Cargo.toml"
 python-source = "python"
 
 [tool.pytest]
@@ -41,6 +42,5 @@ extend-exclude = ["python/zirbana/_generated"] # genco writes these builders
 no-lines-before = ["third-party", "first-party"] # Imports form one block, as genco writes the generated builders' imports
 
 [tool.ruff.lint.extend-per-file-ignores]
-"python/zirbana/__init__.py" = ["star-import"] # The package re-exports every generated builder by the generated module's `__all__`, defining no name of its own
 "python/zirbana/_kernel.py" = ["subclass-builtin"] # Records and words a builder returns stay `dict` and `str`, which `json.dumps` writes and a user's own code reads as such
 "python/zirbana/definition.py" = ["catch-exception-or-base-exception", "exec"] # The runner executes the definition's source and reports any throw of it as `python backend.py` reports it

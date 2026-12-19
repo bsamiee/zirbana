@@ -1,65 +1,107 @@
 use std::io;
-use std::io::Read as _;
 use std::path::Path;
 
 use bollard::body_full;
-use bollard::exec::{CreateExecResults, StartExecResults};
+use bollard::errors::Error;
 use bollard::models::ExecConfig;
 use bollard::query_parameters::{DownloadFromContainerOptions, UploadToContainerOptions};
-use futures::TryStreamExt as _;
+use camino::Utf8Path;
+use futures::{StreamExt, TryStreamExt, stream};
+use smol_tar::{TarEntry, TarReader};
+use tar::{Builder, Header};
+use tokio::io::AsyncReadExt;
+use tokio_util::io::StreamReader;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
+use crate::DockerError;
 use crate::convergence::gone;
 use crate::endpoint::Docker;
-use crate::{At, DockerError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn archived<'bytes, P>(entries: impl IntoIterator<Item = (P, u32, u32, u32, &'bytes [u8])>) -> io::Result<Vec<u8>>
 where P: AsRef<Path> {
-    let archive = entries.into_iter().try_fold(tar::Builder::new(Vec::new()), |mut archive, (path, mode, uid, gid, bytes)| {
-        let mut header = tar::Header::new_gnu();
+    let mut archive = Builder::new(Vec::new());
+    for (path, mode, uid, gid, bytes) in entries {
+        let mut header = Header::new_gnu();
+        let block = header.as_bytes().len();
         header.set_size(u64::try_from(bytes.len()).map_err(io::Error::other)?);
         header.set_mode(mode);
         header.set_uid(uid.into());
         header.set_gid(gid.into());
+        archive.get_mut().try_reserve(bytes.len().next_multiple_of(block) + 3 * block).map_err(io::Error::other)?;
         archive.append_data(&mut header, path, bytes)?;
-        Ok::<_, io::Error>(archive)
-    })?;
+    }
     archive.into_inner()
 }
 
 pub async fn read(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> {
     let options = DownloadFromContainerOptions { path: path.to_owned() };
-    gone(docker.download_from_container(container, Some(options)).map_ok(|chunk| chunk.to_vec()).try_concat().await)?
-        .map(|archive| {
-            let mut archive = tar::Archive::new(archive.as_slice());
-            let mut entry = archive.entries()?.next().ok_or_else(|| DockerError::Unarchived { container: container.to_owned(), path: path.to_owned() })??;
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            Ok(bytes)
-        })
-        .transpose()
+    let mut download = docker.download_from_container(container, Some(options));
+    let unarchived = || DockerError::Unarchived { container: container.to_owned(), path: path.to_owned() };
+    match gone(download.try_next().await)? {
+        None => Ok(None),
+        Some(None) => Err(unarchived()),
+        Some(Some(first)) => {
+            let mut input = StreamReader::new(stream::iter([Ok(first)]).chain(download).map_err(io::Error::other));
+            let parsed = async {
+                let mut archive = TarReader::new(&mut input);
+                match archive.try_next().await? {
+                    Some(TarEntry::File(mut file)) => {
+                        let mut bytes = Vec::new();
+                        file.read_to_end(&mut bytes).await?;
+                        Ok(Some(bytes))
+                    }
+                    Some(_) => Ok(Some(Vec::new())),
+                    None => Ok(None),
+                }
+            }
+            .await;
+            let drained = tokio::io::copy(&mut input, &mut tokio::io::sink()).await;
+            match drained.and(parsed).map_err(io::Error::downcast::<Error>) {
+                Ok(Some(bytes)) => Ok(Some(bytes)),
+                Ok(None) => Err(unarchived()),
+                Err(error) => Err(error.map_or_else(DockerError::from, DockerError::from)),
+            }
+        }
+    }
 }
 
 pub async fn written(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), bytes: &[u8]) -> Result<(), DockerError> {
-    async fn executed(docker: &Docker, container: &str, command: &[&str]) -> Result<(), DockerError> {
-        let config = ExecConfig { attach_stderr: Some(true), user: Some("0".to_owned()), cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), ..ExecConfig::default() };
-        let CreateExecResults { id } = docker.create_exec(container, config).await?;
-        let output = match docker.start_exec(&id, None).await? {
-            StartExecResults::Attached { output, input: _ } => Ok(output),
-            StartExecResults::Detached => Err(DockerError::Unanswered { subject: id.clone() }),
-        }?;
-        let said = output.map_ok(|logged| logged.into_bytes().to_vec()).try_concat().await?;
-        let line = || format!("{command:?}");
-        match docker.inspect_exec(&id).await?.exit_code {
-            Some(0) => Ok(()),
-            Some(status) => Err(DockerError::Exited { at: At::Container(container.to_owned()), command: line(), status, said: String::from_utf8_lossy_owned(said) }),
-            None => Err(DockerError::Unanswered { subject: id }),
+    let destination = Utf8Path::new("/").join(path);
+    let staged = destination.with_file_name(format!(".{}.staged", Uuid::new_v4().simple()));
+    let archive = archived([(staged.strip_prefix("/").unwrap_or(&staged), 0o600, uid, gid, bytes)])?;
+    let (docker, container) = (docker.clone(), container.to_owned());
+    let canceled = CancellationToken::new();
+    let _cancel = canceled.clone().drop_guard();
+    tokio::spawn(async move {
+        if canceled.is_cancelled() {
+            return Ok(());
         }
-    }
-    let staged = format!("{path}.staged");
-    let archive = archived([(staged.trim_start_matches('/'), 0o600, uid, gid, bytes)])?;
-    let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
-    docker.upload_to_container(container, Some(root), body_full(archive.into())).await?;
-    executed(docker, container, &["mv", "-f", &staged, path]).await
+        let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
+        let exec = |cmd| ExecConfig { user: Some("0".to_owned()), cmd: Some(cmd), ..ExecConfig::default() };
+        let uploaded = docker.upload_to_container(&container, Some(root), body_full(archive.into())).await;
+        let staged = staged.as_str();
+        let moved = match uploaded {
+            Ok(()) if !canceled.is_cancelled() => {
+                let command = exec(vec!["mv".to_owned(), "-fT".to_owned(), "--".to_owned(), staged.to_owned(), destination.into_string()]);
+                docker.output(&container, command).await.map(|_| Some(()))
+            }
+            Ok(()) => Ok(None),
+            Err(error) => Err(error.into()),
+        };
+        match moved {
+            Ok(Some(())) => Ok(()),
+            outcome => {
+                let command = exec(["rm", "-f", "--", staged].map(str::to_owned).into());
+                let cleanup = docker.output(&container, command).await.map(drop).inspect_err(|failure| {
+                    tracing::warn!(%container, %staged, error = %failure, "could not remove the staged container file");
+                });
+                outcome.map(drop).and(cleanup)
+            }
+        }
+    })
+    .await
+    .map_err(io::Error::from)?
 }

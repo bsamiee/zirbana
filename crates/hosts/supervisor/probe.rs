@@ -3,10 +3,10 @@ use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 
-use futures::{TryStreamExt as _, future, stream};
+use futures::{TryStreamExt, future, stream};
 use http::header::HOST;
 use http::{Request, Response, StatusCode};
-use http_body_util::BodyExt as _;
+use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
@@ -16,7 +16,7 @@ use tokio_util::either::Either;
 use zirbana_document::{Http, HttpPath, Probe, Ready, Scope};
 use zirbana_ssh::SshError;
 
-use crate::control::{command, os, ran, succeeded};
+use crate::control::{command, ran, succeeded};
 use crate::{Call, Endpoint, SupervisorError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -34,17 +34,7 @@ pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<
             Endpoint::Machine(machine) => {
                 let opened = match zirbana_ssh::direct(machine, v4).await {
                     Err(SshError::ChannelOpen { host: _, address: _ }) => zirbana_ssh::direct(machine, v6).await.map(|stream| (stream, v6)),
-                    opened @ (Ok(_)
-                    | Err(
-                        SshError::HostKey { host: _, kept: _, presented: _ }
-                        | SshError::Login { host: _, user: _ }
-                        | SshError::Unreached { host: _, source: _ }
-                        | SshError::Forward { host: _, port: _, reason: _ }
-                        | SshError::Exited { host: _, command: _, status: _, said: _ }
-                        | SshError::Signalled { host: _, command: _, signal: _ }
-                        | SshError::Unended { host: _, command: _, reason: _ }
-                        | SshError::Ssh(_),
-                    )) => opened.map(|stream| (stream, v4)),
+                    opened => opened.map(|stream| (stream, v4)),
                 };
                 let (stream, at) = opened?;
                 (Either::Right(stream), at)
@@ -72,21 +62,21 @@ pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<
         Ready::Notify => Ok(()),
         Ready::Probe { probe, within } => {
             let within = Duration::from(*within);
-            let checking = || {
-                let mut checking = command(on, scope, "env");
-                checking.arg(format!("PATH={}", os(on).default_path()));
-                checking
+            let executable = |exec: &nonempty_collections::NEVec<String>| {
+                let mut called = command(on, scope, exec.first());
+                called.args(exec.iter().skip(1));
+                called
             };
             let call = match probe {
                 Probe::Tcp(port) | Probe::Http(Http { port, path: _ }) => Call::Probe { port: *port },
-                Probe::Exec(exec) => Call::Command { command: format!("{:?}", checking().args(exec.iter()).as_std()) },
+                Probe::Exec(exec) => Call::Command { command: format!("{:?}", executable(exec).as_std()) },
             };
             let started = Instant::now();
             let ends = started + within;
             let attempt = async || match probe {
                 Probe::Tcp(port) => reached(on, *port, None).await,
                 Probe::Http(Http { port, path }) => reached(on, *port, Some(path)).await,
-                Probe::Exec(exec) => succeeded(on, ran(on, checking().args(exec.iter()), &[]).await?).map(drop),
+                Probe::Exec(exec) => succeeded(on, ran(on, &mut executable(exec), &[]).await?).map(drop),
             };
             let stalled = || SupervisorError::Stalled { call: call.clone(), within };
             stream::try_unfold(None, async |finished: Option<SupervisorError>| {

@@ -4,9 +4,9 @@ use genco::lang::python;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::{AsSnakeCase, AsUpperCamelCase};
-use zirbana_document::PYTHON_KEYWORDS;
+use zirbana_document::{PYTHON_KEYWORDS, Role};
 
-use crate::description::{self, Builder, Description, Made, Module};
+use crate::description::{self, Builder, Description, KERNEL, Made, Module};
 use crate::schema::{Node, Shape};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -62,11 +62,17 @@ fn literal<'word>(words: impl IntoIterator<Item = &'word str>) -> python::Tokens
 
 pub(super) fn typed(read: &Description<'_>, module: &Module<'_>, owner: Option<&Module<'_>>, node: &Node<'_>, referred: bool, name: &str) -> python::Tokens {
     let inner = |item, referring, suffix| typed(read, module, owner, item, referring, &format!("{name}{suffix}"));
+    let row = |reference: &str| quote!($(python::import(module.package, KERNEL)).Row[$(named(module, home(read, reference), reference.to_owned()))]);
     match (&node.shape, description::valued(read, node)) {
         _ if referred && let Some(builders) = description::uncalled(read, node) => {
             let callable = python::import("collections.abc", "Callable");
             quote!($(for uncalled in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(read, module, uncalled.builder))]))
         }
+        _ if let Some(builder) = description::keyed_builder(read, node) => {
+            let narrowed = returned(read, module, builder);
+            if referred { narrowed } else { quote!($(typed(read, module, owner, &Node { role: None, ..node.clone() }, false, name)) | $narrowed) }
+        }
+        (Shape::Map(_), _) if !referred && let Some(Role::Attach(reference)) = node.role => quote!($(python::import("collections.abc", "Mapping"))[str, $(row(reference))]),
         (Shape::Map(item), passed) => {
             let values = match (passed, referred) {
                 (Some(passed), true) => inner(passed, false, "Value"),
@@ -132,7 +138,7 @@ pub(super) fn typed(read: &Description<'_>, module: &Module<'_>, owner: Option<&
             quote!($(for member in printed join ($[' ']|$[' ']) => $member))
         }
         (Shape::Named { name: shape, required }, None) => match (read.attached.get(*shape), read.identities.get(*shape)) {
-            (Some(row), _) if referred => named(module, home(read, row), (*row).to_owned()),
+            (Some(_), _) if referred => row(shape),
             (_, Some(kind)) if referred => named(module, home(read, kind.shape), kind.shape.to_owned()),
             (_, Some(kind)) => named(module, home(read, kind.shape), identity(kind.word)),
             (_, None) => named(module, home(read, shape), narrowed(shape, required.iter().copied())),

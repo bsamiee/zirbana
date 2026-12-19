@@ -1,16 +1,16 @@
-#![feature(default_field_values, deref_patterns, iter_next_chunk, try_blocks)]
+#![feature(default_field_values, deref_patterns, iter_next_chunk, once_cell_try)]
 use core::fmt;
 use core::net::AddrParseError;
 use core::num::{NonZero, ParseIntError};
 use std::io;
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
 use bollard::errors::Error;
 use http::StatusCode;
 use http::header::HeaderName;
-use itertools::Itertools as _;
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use shlex::QuoteError;
 use sysexits::ExitCode;
@@ -22,11 +22,13 @@ use zirbana_document::Refusal;
 pub enum Unready {
     #[display("it exited before its probe passed")]
     Exited,
-    #[display("no try of its probe ended within its `within`")]
+    #[display("Docker reports it is paused")]
+    Paused,
+    #[display("no readiness probe completed before the deadline")]
     Unprobed,
-    #[display("its probe `{command}` last exited {status}{}", fmt::from_fn(|formatter| said.iter().filter(|said| !said.is_empty()).try_for_each(|said| write!(formatter, ": {said}"))))]
+    #[display("`{command}` last exited {status}{}", fmt::from_fn(|formatter| said.iter().filter(|said| !said.is_empty()).try_for_each(|said| write!(formatter, ": {said}"))))]
     Failed { command: String, status: i64, said: Option<String> },
-    #[display("not every port it publishes answered on this computer within its `within`")]
+    #[display("one or more published ports did not answer before the deadline")]
     Unforwarded,
 }
 
@@ -67,6 +69,9 @@ pub struct Held {
 pub enum Holder {
     Container(Option<String>),
     Network(Option<String>),
+    Endpoint(String),
+    ForeignAttachment(String),
+    Bridge(Vec<&'static str>),
     Volume,
 }
 
@@ -99,6 +104,8 @@ pub enum DockerError {
     Allocated { port: NonZero<u16>, source: Error },
     #[error("Docker answered of `{subject}` with no value its API requires")]
     Unanswered { subject: String },
+    #[error("`{name}` removes itself on stop, so Docker cannot retain it during a service cutover")]
+    Unretainable { name: String },
     #[error("Docker's archive of `{path}` in `{container}` holds no file")]
     Unarchived { container: String, path: String },
     #[error("Docker's start time of `{container}` is no timestamp")]
@@ -151,8 +158,6 @@ pub enum DockerError {
     Platformless,
     #[error("Docker names a gateway of its network `bridge` that is no IP address")]
     Gateway(#[source] AddrParseError),
-    #[error("Docker holds no network `bridge` with an IPv4 gateway, the address each container names as `host.docker.internal`")]
-    Bridgeless,
     #[error("Docker names `{address}` among the networks of `{container}`, which is no IP address and prefix")]
     Addressed { container: String, address: String, source: ipnet::AddrParseError },
     #[error("the connection counter of `{container}`'s network namespace answered no nftables listing this engine reads: {said}")]
@@ -224,7 +229,7 @@ impl From<&DockerError> for ExitCode {
             | DockerError::Addressed { container: _, address: _, source: _ }
             | DockerError::Counted { container: _, said: _, source: _ }
             | DockerError::Gateway(_) => Self::Protocol,
-            DockerError::Home { home: _, bytes: _, longest: _ } | DockerError::Bridgeless | DockerError::InvalidSearchPath { path: _, source: _ } => Self::Config,
+            DockerError::Home { home: _, bytes: _, longest: _ } | DockerError::InvalidSearchPath { path: _, source: _ } | DockerError::Unretainable { name: _ } => Self::Config,
             DockerError::Nameless { uid: _ } => Self::NoUser,
             DockerError::Denied { socket: _, source: GroupRefusal::Unlisted { user: _ } | GroupRefusal::Grouped } => Self::NoPerm,
             DockerError::Denied { socket: _, source: GroupRefusal::Group(_) } => Self::OsFile,
@@ -263,18 +268,19 @@ fn exited(at: &At, command: &str, status: &i64, said: &str, formatter: &mut fmt:
 
 fn holders(names: &NEVec<Held>, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     let lines = names.iter().format_with("\n", |Held { name, holder }, line| {
-        let by = fmt::from_fn(|by| match holder {
-            Holder::Container(Some(id)) => write!(by, "the container `{id}`"),
-            Holder::Network(Some(id)) => write!(by, "the network `{id}`"),
-            Holder::Container(None) => by.write_str("a container Docker gives no id"),
-            Holder::Network(None) => by.write_str("a network Docker gives no id"),
-            Holder::Volume => by.write_str("a volume"),
-        });
-        let remedy = match holder {
-            Holder::Container(_) | Holder::Network(_) => "remove or rename it",
-            Holder::Volume => "remove it",
+        let (kind, id) = match holder {
+            Holder::Container(id) => ("container", id),
+            Holder::Network(id) => ("network", id),
+            Holder::Endpoint(id) => return line(&format_args!("the network `{name}` has an endpoint held by container `{id}` outside this change")),
+            Holder::ForeignAttachment(container) => return line(&format_args!("`{container}` is attached to network `{name}`, which this project does not own")),
+            Holder::Bridge(fields) => return line(&format_args!("the project bridge `{name}` has incompatible settings for {}", fields.iter().format(", "))),
+            Holder::Volume => return line(&format_args!("the name `{name}` is held by a volume, which the engine did not make: remove it, and run again")),
         };
-        line(&format_args!("the name `{name}` is held by {by}, which the engine did not make: {remedy}, and run again"))
+        let by = fmt::from_fn(|by| match id {
+            Some(id) => write!(by, "the {kind} `{id}`"),
+            None => write!(by, "a {kind} Docker gives no id"),
+        });
+        line(&format_args!("the name `{name}` is held by {by}, which the engine did not make: remove or rename it, and run again"))
     });
     write!(formatter, "{lines}")
 }
@@ -282,27 +288,35 @@ fn holders(names: &NEVec<Held>, formatter: &mut fmt::Formatter<'_>) -> fmt::Resu
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod access;
+mod command;
 mod container;
 mod convergence;
 mod deadline;
 mod download;
 mod endpoint;
 mod file;
+mod group;
 mod guest;
+mod networking;
 mod probe;
 mod project;
+mod replacement;
+mod resources;
 mod sweep;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use access::{Account, GROUP, Provision, RELEASE, SCRIPT, SCRIPT_SHA256, accessed, installing, login, provisioned, regrouped};
-pub use container::{Formed, Gate, ImageSelector, Wanted, created, fronts, helper, parts, published, wanted};
-pub use convergence::{Change, ProjectObservation, Steps, changed, discarded, gone, inspect_container, observe_project, planned, warned};
+pub use container::{Formed, Gate, ImageSelector, PartLifetime, Wanted, created, fronts, helper, parts, published, wanted};
+pub use convergence::{Change, Dependencies, ProjectObservation, Resource, Steps, changed, create, discarded, gone, inspect_container, observe_project, planned, same_revision, upload, warned};
 pub use deadline::{Record, due, held, renewal, renewed, timed};
 pub use download::{Packed, client, exchanged, fetched, installed, staged};
-pub use endpoint::{Daemon, Docker, Gateway, HOST_NAME, Reach, Store, allocated, daemon, dialed, endpoint, gateway, local, observe_daemon, opened, outdated, reached};
+pub use endpoint::{Daemon, Docker, Gateway, HOST_NAME, Reach, Store, allocated, configured, daemon, dialed, endpoint, gateway, local, observe_daemon, opened, outdated, reached, stopped};
 pub use file::{archived, read, written};
+pub use group::{ReplacementGroup, recover_groups};
 pub use guest::{Guest, LISTED, agent, carried, file, guest, observe_guest, prepared, running, steps};
-pub use probe::{DIGEST, PIN, ready, tried};
-pub use project::{HELPER, Label, Project, belongs, config_hash, containers, labelled, labels, name, network, project, unit};
-pub use sweep::{Sweep, SweepObservation, cleared, expiring_labels, observe_expiry, removed, renewing, swept};
+pub use networking::clear_network;
+pub use probe::{DIGEST, PIN, ready, ready_at, tried};
+pub use project::{HELPER, Label, Project, SessionHome, belongs, config_hash, containers, labelled, labels, name, network, project, session_labels, unit};
+pub use replacement::replacement_body;
+pub use sweep::{SessionObjects, Sweep, SweepObservation, cleared, expiring_labels, observe_expiry, removed, renewing, swept, unlink_socket};

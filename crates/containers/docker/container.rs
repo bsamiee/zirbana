@@ -4,25 +4,27 @@ use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard_stubs::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount, MountType, NetworkingConfig, PortBinding,
-    RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerInspectResponse, ContainerState, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, ImageConfig, Mount, MountType, NetworkingConfig, PortBinding,
+    PortMap, RestartPolicy, RestartPolicyNameEnum,
 };
 use hmac_sha256::Hash;
-use itertools::Itertools as _;
+use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::{IntoNonEmptyIterator as _, NEBTreeSet, NEVec, NonEmptyIterator as _, nebts, nev};
+use nonempty_collections::{IntoNonEmptyIterator, NEBTreeSet, NEVec, NonEmptyIterator, nebts, nev};
 use oci_spec::image::Digest;
-use secrecy::ExposeSecret as _;
+use secrecy::ExposeSecret;
 use zirbana_document::{
     Attempts, Category, Container, Duration, Id, Keep, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Probe, Ready, Refusal, Restart, Routing, Service, Size, Start, Stop, Subject, Upload,
     interface,
 };
-use zirbana_plan::{Front, InstancePort};
+use zirbana_plan::{EngineHome, Front, InstancePort};
 
 use crate::DockerError;
 use crate::convergence::named;
 use crate::endpoint::{Daemon, Gateway};
-use crate::project::{Label, Project, config_hash, labels, name, network};
+use crate::project::{Label, Project, config_hash, labels, name, network, session_labels};
+
+pub(crate) const HOST_ALIAS: &str = "host.docker.internal";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -67,16 +69,34 @@ pub struct Formed<'record> {
     pub ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum PartLifetime<'home> {
+    Session(EngineHome<'home>),
+    Development { home: EngineHome<'home>, durable: &'home BTreeSet<String> },
+    Durable,
+}
+
+impl<'home> PartLifetime<'home> {
+    #[must_use]
+    pub const fn session(self) -> Option<EngineHome<'home>> {
+        match self {
+            Self::Session(home) | Self::Development { home, .. } => Some(home),
+            Self::Durable => None,
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 pub fn helper(probed: &str, left: core::time::Duration) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(crate::probe::PIN.to_owned()),
-        cmd: Some(vec!["sleep".to_owned(), crate::probe::seconds(left)]),
+        entrypoint: Some(vec!["sleep".to_owned()]),
+        cmd: Some(vec![crate::probe::seconds(left)]),
         healthcheck: Some(unchecked()),
         labels: Some(labels(&Project::Helper)),
-        host_config: Some(HostConfig { network_mode: Some(format!("container:{probed}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
+        host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(format!("container:{probed}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
 }
@@ -108,11 +128,16 @@ pub fn wanted(
     created(project, container, ContainerCreateBody::default(), gateway, image, deadline, &nev![network(project).name])
 }
 
-pub fn fronts(formed: &[Formed<'_>]) -> Result<Vec<(Name, NonZero<u16>)>, DockerError> {
-    let proxied = formed.iter().filter(|held| !matches!(held.category, Category::ReverseProxy) && matches!(interface(held.category).routing, Routing::Proxied));
-    let named = proxied.flat_map(|held| held.services.iter().map(|unit| suffixed(&held.instance, unit.name).map(|alias| (alias, unit.port))));
-    let (named, refused): (Vec<_>, Vec<_>) = named.partition_result();
-    NEVec::try_from_vec(refused).map_or(Ok(named), |refused| Err(DockerError::Refused(refused)))
+pub fn fronts(formed: &[Formed<'_>]) -> Result<Vec<Front>, DockerError> {
+    let proxied = formed.iter().filter(|held| matches!(interface(held.category).routing, Routing::Proxied));
+    let routes = proxied.flat_map(|held| {
+        held.services.iter().filter_map(|unit| {
+            let listen = *held.ports.get(&unit.port)?;
+            Some(suffixed(&held.instance, unit.name).map(|name| Front { name, listen, upstream: unit.port }))
+        })
+    });
+    let (routes, refused): (Vec<_>, Vec<_>) = routes.partition_result();
+    NEVec::try_from_vec(refused).map_or(Ok(routes), |refused| Err(DockerError::Refused(refused)))
 }
 
 pub fn parts(
@@ -122,44 +147,56 @@ pub fn parts(
     daemon: &Daemon,
     flags: &[String],
     fronted: &Upload,
+    lifetime: PartLifetime<'_>,
 ) -> Result<Vec<NEVec<Wanted>>, NEVec<DockerError>> {
     let shared = network(project).name;
     let session = match project {
-        Project::Fixture { label, own: _ } => label.to_string(),
+        Project::Fixture { label, .. } => label.to_string(),
         Project::Backend { backend: _, environment: _ } | Project::Helper | Project::Registry => project.to_string(),
     };
+    let marks = lifetime.session().map(|home| session_labels(home, &session)).transpose()?;
     let declared = containers.iter().map(|container| (container.id.name(), Subject::from(&container.id))).collect::<BTreeMap<_, _>>();
-    let ported = formed.into_iter().map(|Formed { instance, image, category, member: _, services, ports }| {
+    let ported = formed.into_iter().map(|Formed { instance, image, category, member, services, ports }| {
         let role = (matches!(category, Category::ReverseProxy), interface(category).routing);
         let units = services.into_nonempty_iter().map(|unit| {
             let loopback = (!role.0).then(|| ports.get(&unit.port).copied().ok_or(unit.port)).transpose();
             suffixed(&instance, unit.name).map(|alias| (alias, unit, loopback))
         });
         let units = units.collect::<NEVec<_>>();
-        (instance, role, image, units)
+        (instance, role, member, image, units)
     });
     let ported = ported.collect::<Vec<_>>();
-    let aliased = ported.iter().flat_map(|(instance, role, _, units)| units.iter().map(move |unit| (instance, *role, unit)));
+    let aliased = ported.iter().flat_map(|(instance, role, _, _, units)| units.iter().map(move |unit| (instance, *role, unit)));
     let (aliased, unaliased): (Vec<_>, Vec<_>) = aliased.map(|(instance, role, unit)| unit.as_ref().map(|(alias, held, loopback)| (instance, role, alias, held, loopback))).partition_result();
     let clashed = aliased.iter().filter_map(|&(instance, _, alias, _, _)| Some((instance, declared.get(alias)?)));
     let clashed = clashed.map(|(instance, held)| Refusal::Duplicate { subject: held.clone(), by: nebts![held.clone(), Subject::Thing { kind: Kind::Instance, name: instance.clone() }] });
     let unported = aliased.iter().filter_map(|&(_, _, alias, _, loopback)| loopback.as_ref().err().map(|&port| InstancePort { instance: alias.clone(), port }));
-    let fronts = aliased.iter().filter_map(|(_, role, alias, unit, loopback)| match (role, loopback) {
-        ((false, Routing::Proxied), Ok(Some(held))) => Some((Front { name: alias, port: unit.port }, *held)),
+    let fronts = aliased.iter().filter_map(|(instance, role, alias, _, loopback)| match (role, loopback) {
+        ((false, Routing::Proxied), Ok(Some(held))) => Some((*instance, *alias, *held)),
         ((false, Routing::Proxied), Ok(None) | Err(_)) | ((false, Routing::Direct) | (true, Routing::Direct | Routing::Proxied), _) => None,
     });
     let fronts = fronts.collect::<Vec<_>>();
-    let doubled = fronts.iter().into_group_map_by(|(front, _)| front.port).into_iter().filter_map(|(port, sharing)| {
-        let by = sharing.into_iter().map(|(front, _)| Subject::Thing { kind: Kind::Instance, name: front.name.clone() }).collect::<BTreeSet<_>>();
+    let doubled = fronts.iter().into_group_map_by(|(_, _, listen)| *listen).into_iter().filter_map(|(port, sharing)| {
+        let by = sharing.into_iter().map(|(_, front, _)| Subject::Thing { kind: Kind::Instance, name: (*front).clone() }).collect::<BTreeSet<_>>();
         Some(Refusal::Duplicate { subject: Subject::Port(port), by: NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1)? })
     });
     let refused = unaliased.into_iter().cloned().chain(clashed).chain(doubled).collect::<Vec<_>>();
     let failed = iter::chain(NEVec::try_from_vec(refused).map(DockerError::Refused), NEVec::try_from_vec(unported.collect()).map(|ports| DockerError::Unported { ports }));
     NEVec::try_from_vec(failed.collect()).map_or(Ok(()), Err)?;
-    let joined = NEVec::from((shared.clone(), fronts.iter().map(|(front, _)| name(project, front.name)).unique().collect()));
-    let published = fronts.iter().map(|&(front, held)| (front.port, held)).collect::<Vec<_>>();
-    let made = |instance: &Name, role: (bool, Routing), image: &ImageSelector, (alias, unit, loopback): (Name, Service, Result<Option<NonZero<u16>>, NonZero<u16>>)| -> Result<Wanted, DockerError> {
-        let Service { name: _, mut command, env, variables, user, port, volume, ready, stop, mut uploads } = unit;
+    let joined = NEVec::from((shared.clone(), fronts.iter().map(|(instance, _, _)| name(project, instance)).unique().collect()));
+    let published = fronts.iter().map(|&(_, _, held)| (held, held)).collect::<Vec<_>>();
+    let made = |instance: &Name,
+                role: (bool, Routing),
+                member: Member,
+                image: &ImageSelector,
+                (alias, unit, loopback): (Name, Service, Result<Option<NonZero<u16>>, NonZero<u16>>)|
+     -> Result<Wanted, DockerError> {
+        let (lifetime, restart, marks) = match lifetime {
+            PartLifetime::Development { durable, .. } if durable.contains(&name(project, instance)) => (Lifetime::Stable, Restart::Always, None),
+            PartLifetime::Session(_) | PartLifetime::Development { .. } => (Lifetime::Ephemeral, Restart::Never, marks.as_ref()),
+            PartLifetime::Durable => (Lifetime::Stable, Restart::Always, None),
+        };
+        let Service { name: suffix, mut command, env, variables, user, port, volume, ready, stop, mut uploads } = unit;
         let held = loopback.map_err(|unheld| DockerError::Unported { ports: nev![InstancePort { instance: alias.clone(), port: unheld }] })?;
         let (networks, bindings) = match role {
             (true, Routing::Direct | Routing::Proxied) => {
@@ -177,7 +214,9 @@ pub fn parts(
         let port_bindings = bindings.iter().map(|(inside, outside)| (format!("{inside}/tcp"), binding(*outside))).collect::<HashMap<_, _>>();
         let files = uploads.iter().map(|Upload { path, uid, gid, bytes }| (path, uid, gid, hex::encode(bytes.expose_secret()))).collect::<Vec<_>>();
         let uploaded = (!files.is_empty()).then(|| serde_jcs::to_vec(&files).map(|bytes| (Label::Uploads, hex::encode(Hash::hash(&bytes))))).transpose()?;
-        let labels = iter::chain([(Label::Session, session.clone()), (Label::Engine, env!("CARGO_PKG_VERSION").to_owned())], uploaded).map(|(key, value)| (key.to_string(), value));
+        let primary = suffix.is_none().then(|| (Label::Member.to_string(), member.to_string()));
+        let probe = matches!(lifetime, Lifetime::Stable).then(|| serde_json::to_string(&ready).map(|value| (Label::Probe.to_string(), value))).transpose()?;
+        let labels = marks.into_iter().flatten().map(|(key, value)| (key.clone(), value.clone())).chain(primary).chain(probe).chain(uploaded.map(|(key, value)| (key.to_string(), value)));
         let stated = env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret()));
         let base = ContainerCreateBody {
             env: Some(stated.chain(variables.iter().map(|(variable, value)| format!("{variable}={value}"))).collect()),
@@ -187,13 +226,13 @@ pub fn parts(
             host_config: Some(HostConfig { mounts, port_bindings: (!port_bindings.is_empty()).then_some(port_bindings), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let keep = Keep { start: Start::Manual, restart: Restart::Never, ready: Some(ready), stop, .. };
+        let keep = Keep { start: Start::Manual, restart, ready: Some(ready), stop, .. };
         let id = Id::try_from(alias).map_err(|refusal| DockerError::Refused(nev![refusal]))?;
-        let row = Container { id, image: (), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: (), .. };
+        let row = Container { id, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
         Ok(Wanted { started: true, uploads, ..created(project, &row, base, daemon.gateway, image, None, &networks)? })
     };
-    let machines = ported.into_iter().map(|(instance, role, image, units)| {
-        let units = units.into_nonempty_iter().map(|unit| unit.map_err(|refusal| DockerError::Refused(nev![refusal])).and_then(|unit| made(&instance, role, &image, unit)));
+    let machines = ported.into_iter().map(|(instance, role, member, image, units)| {
+        let units = units.into_nonempty_iter().map(|unit| unit.map_err(|refusal| DockerError::Refused(nev![refusal])).and_then(|unit| made(&instance, role, member, &image, unit)));
         units.collect::<Result<NEVec<_>, _>>().map_err(NEVec::new)
     });
     machines.collect()
@@ -210,6 +249,98 @@ pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<NonZero<u16>
             None | Some(Err(ParseIntError { .. })) => None,
         })
         .collect()
+}
+
+pub(crate) fn matches_runtime(wanted: &ContainerCreateBody, held: &ContainerInspectResponse, image: Option<&ImageConfig>) -> bool {
+    fn environment_key(entry: &str) -> &str { entry.split_once('=').map_or(entry, |(key, _)| key) }
+
+    fn sockets(bindings: Option<&PortMap>) -> BTreeSet<(&str, &str, &str)> {
+        bindings
+            .into_iter()
+            .flatten()
+            .flat_map(|(port, bindings_for_port)| {
+                bindings_for_port.iter().flatten().map(move |binding| {
+                    let address = binding.host_ip.as_deref().unwrap_or_default();
+                    let fixed = binding.host_port.as_deref().filter(|held| *held != "0").unwrap_or_default();
+                    (port.as_str(), address, fixed)
+                })
+            })
+            .collect()
+    }
+
+    let Some(actual) = &held.config else { return false };
+    let requested = wanted.env.as_deref().unwrap_or_default();
+    let observed = actual.env.as_deref().unwrap_or_default();
+    let environment = if let Some(defaults) = image {
+        let overridden = requested.iter().map(|entry| environment_key(entry)).collect::<BTreeSet<_>>();
+        let inherited = defaults.env.iter().flatten().filter(|entry| !overridden.contains(environment_key(entry)));
+        requested.iter().chain(inherited).eq(observed)
+    } else {
+        requested.iter().all(|entry| observed.contains(entry))
+    };
+    let entry = wanted.entrypoint.as_deref().or_else(|| image.map(|defaults| defaults.entrypoint.as_deref().unwrap_or_default()));
+    let observed_entry = actual.entrypoint.as_deref().unwrap_or_default();
+    let entrypoint = entry.map(|words| if matches!(words, [word] if word.is_empty()) { &[][..] } else { words });
+    let command = wanted.cmd.as_deref().filter(|words| !words.is_empty()).or_else(|| match wanted.entrypoint.as_deref() {
+        None | Some([]) => image.map(|defaults| defaults.cmd.as_deref().unwrap_or_default()),
+        Some(_) => Some(&[]),
+    });
+    let host_configuration = wanted.host_config.as_ref().is_none_or(|expected| {
+        held.host_config.as_ref().is_some_and(|current| {
+            let logging = expected.log_config.as_ref().is_none_or(|configured| {
+                current.log_config.as_ref().is_some_and(|observed_log| {
+                    configured.typ == observed_log.typ && configured.config.iter().flatten().all(|(key, value)| observed_log.config.as_ref().and_then(|options| options.get(key)) == Some(value))
+                })
+            });
+            let mounts = expected.mounts.as_deref().unwrap_or_default();
+            let attached = current.mounts.as_deref().unwrap_or_default();
+            let bound = |desired: &Mount, live: &Mount| {
+                desired.typ == live.typ && desired.source == live.source && desired.target == live.target && desired.read_only.unwrap_or(false) == live.read_only.unwrap_or(false)
+            };
+            let volumes = image.and_then(|defaults| defaults.volumes.as_deref()).unwrap_or_default();
+            let mounted = mounts.iter().all(|desired| attached.iter().any(|live| bound(desired, live)))
+                && (image.is_none()
+                    || attached.iter().all(|live| {
+                        mounts.iter().any(|desired| bound(desired, live))
+                            || live.typ == Some(MountType::VOLUME)
+                                && live.target.as_ref().is_some_and(|target| volumes.contains(target))
+                                && live.volume_options.as_ref().is_some_and(|options| options.no_copy == Some(true))
+                    }));
+            let configured = sockets(expected.port_bindings.as_ref());
+            let running = matches!(held.state.as_ref(), Some(ContainerState { running: Some(true), restarting: None | Some(false), paused: None | Some(false), .. }));
+            let published = !running || configured.is_empty() || {
+                let assigned = sockets(held.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()));
+                configured.len() == assigned.len()
+                    && configured.iter().all(|(target, address, port)| {
+                        assigned
+                            .iter()
+                            .any(|(held_target, actual_address, actual_port)| target == held_target && address == actual_address && (port == actual_port || port.is_empty() && !actual_port.is_empty()))
+                    })
+            };
+            expected.auto_remove.unwrap_or(false) == current.auto_remove.unwrap_or(false)
+                && expected.publish_all_ports.unwrap_or(false) == current.publish_all_ports.unwrap_or(false)
+                && expected.extra_hosts.as_deref().unwrap_or_default() == current.extra_hosts.as_deref().unwrap_or_default()
+                && expected.device_requests.as_deref().unwrap_or_default() == current.device_requests.as_deref().unwrap_or_default()
+                && configured == sockets(current.port_bindings.as_ref())
+                && logging
+                && mounted
+                && published
+        })
+    });
+    let health = wanted.healthcheck.as_ref().and_then(|expected| expected.test.as_ref()).or_else(|| image.and_then(|defaults| defaults.healthcheck.as_ref()?.test.as_ref()));
+    let user = wanted.user.as_deref().filter(|name| !name.is_empty()).or_else(|| image.map(|defaults| defaults.user.as_deref().unwrap_or_default()));
+    let signal = wanted.stop_signal.as_deref().filter(|value| !value.is_empty()).or_else(|| image.map(|defaults| defaults.stop_signal.as_deref().unwrap_or_default()));
+    let workdir = wanted.working_dir.as_deref().filter(|path| !path.is_empty()).or_else(|| image.map(|defaults| defaults.working_dir.as_deref().unwrap_or_default()));
+    host_configuration
+        && environment
+        && wanted.image.as_ref().is_none_or(|reference| actual.image.as_ref() == Some(reference))
+        && entrypoint.is_none_or(|words| words == observed_entry)
+        && command.is_none_or(|words| words == actual.cmd.as_deref().unwrap_or_default())
+        && user.is_none_or(|expected| actual.user.as_deref().unwrap_or_default() == expected)
+        && signal.is_none_or(|expected| actual.stop_signal.as_deref().unwrap_or_default() == expected)
+        && workdir.is_none_or(|expected| actual.working_dir.as_deref().unwrap_or_default() == expected)
+        && wanted.stop_timeout.is_none_or(|seconds| actual.stop_timeout == Some(seconds))
+        && health.is_none_or(|expected| actual.healthcheck.as_ref().and_then(|check| check.test.as_ref()) == Some(expected))
 }
 
 pub fn created<I>(
@@ -234,8 +365,8 @@ pub fn created<I>(
     };
     let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();
     let extra_hosts = match gateway {
-        Gateway::Bridge(address) => Some(vec![format!("host.docker.internal:{address}")]),
-        Gateway::Lima => None,
+        Gateway::Bridge(address) => Some(vec![format!("{HOST_ALIAS}:{address}")]),
+        Gateway::Native => None,
     };
     let policy = match restart {
         Restart::Never => RestartPolicyNameEnum::NO,
@@ -274,7 +405,8 @@ pub fn created<I>(
         (Label::Lifetime, LifetimeDiscriminants::from(lifetime).to_string()),
     ];
     let renewed = renewal.into_iter().flat_map(|(renew, time)| [(Label::Renew, renew.to_string()), (Label::Time, time.to_string())]);
-    let labels = iter::chain(marked, renewed).chain(deadline.map(|instant| (Label::Deadline, instant.to_string()))).map(|(key, value)| (key.to_string(), value));
+    let readiness = gate.as_ref().map(|Gate { within, probe }| serde_jcs::to_vec(&(within, probe)).map(|bytes| (Label::Readiness, hex::encode(Hash::hash(&bytes))))).transpose()?;
+    let labels = iter::chain(marked, renewed).chain(readiness).chain(deadline.map(|instant| (Label::Deadline, instant.to_string()))).map(|(key, value)| (key.to_string(), value));
     let started = match start {
         Start::Boot => true,
         Start::Login | Start::Manual => false,
@@ -288,32 +420,4 @@ pub(crate) fn suffixed(instance: &Name, unit: Option<&str>) -> Result<Name, Refu
         None => Ok(instance.clone()),
         Some(suffix) => Name::try_new(format!("{instance}-{suffix}")),
     }
-}
-
-macro_rules! resources {
-    (updated: $($updated:ident),+; fixed: $($fixed:ident),+) => {
-        pub(crate) fn cleared(host: HostConfig) -> HostConfig { HostConfig { restart_policy: None, $($updated: None,)+ ..host } }
-
-        pub(crate) fn updated(wanted: &HostConfig, held: &HostConfig) -> Option<Option<ContainerUpdateBody>> {
-            fn differing<T>(wanted: Option<&T>, held: Option<&T>) -> Option<Option<T>>
-            where T: Clone + Default + PartialEq {
-                match [wanted, held].map(|value| value.filter(|value| **value != T::default())) {
-                    [None, Some(_)] => None,
-                    [wanted, held] => Some(wanted.filter(|wanted| held != Some(*wanted)).cloned()),
-                }
-            }
-            let ContainerUpdateBody { restart_policy: _, $($updated: _,)+ $($fixed: _),+ } = ContainerUpdateBody::default();
-            let resources = ContainerUpdateBody { $($updated: differing(wanted.$updated.as_ref(), held.$updated.as_ref())?,)+ ..ContainerUpdateBody::default() };
-            let changed = resources != ContainerUpdateBody::default() || wanted.restart_policy != held.restart_policy;
-            let memory_swap = resources.memory.and(wanted.memory_swap).or(resources.memory_swap);
-            Some(changed.then(|| ContainerUpdateBody { restart_policy: wanted.restart_policy.clone(), memory_swap, ..resources }))
-        }
-    };
-}
-
-resources! {
-    updated: cpu_shares, memory, blkio_weight, cpu_period, cpu_quota, cpu_realtime_period, cpu_realtime_runtime, cpuset_cpus, cpuset_mems, memory_reservation, memory_swap, nano_cpus,
-        pids_limit;
-    fixed: cgroup_parent, blkio_weight_device, blkio_device_read_bps, blkio_device_write_bps, blkio_device_read_iops, blkio_device_write_iops, devices, device_cgroup_rules,
-        device_requests, memory_swappiness, oom_kill_disable, init, ulimits, cpu_count, cpu_percent, io_maximum_iops, io_maximum_bandwidth
 }

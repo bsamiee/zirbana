@@ -6,26 +6,26 @@ use std::collections::{BTreeMap, HashMap};
 use std::string::FromUtf8Error;
 
 use base64::prelude::BASE64_STANDARD;
-use base64::{DecodeError, Engine as _};
+use base64::{DecodeError, Engine};
 use bollard::query_parameters::{PushImageOptions, RemoveImageOptions, TagImageOptions};
 use bollard_stubs::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
-use futures::{TryStreamExt as _, stream};
+use futures::{TryStreamExt, future, stream};
 use http::StatusCode;
 use http::header::ACCEPT;
 use hyper::body::Bytes;
-use itertools::{Either, Itertools as _};
-use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nev};
-use oci_spec::image::{Digest, ImageManifest, MediaType, ToDockerV2S2 as _};
-use secrecy::{ExposeSecret as _, SecretString};
+use itertools::{Either, Itertools};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nev};
+use oci_spec::image::{Digest, ImageManifest, MediaType, ToDockerV2S2};
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::error::Category;
 use serde_path_to_error::Path;
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 use validated::Validated;
-use zirbana_docker::{Change, Docker, DockerError, Gateway, Project, Steps, Wanted, changed, created, inspect_container, name, network, observe_project, planned, ready};
+use zirbana_docker::{Change, DIGEST, Docker, DockerError, Gateway, PIN, Project, Steps, Wanted, changed, created, inspect_container, name, network, observe_project, planned, ready};
 use zirbana_document::{Container, DOCKER_AUTH_CONFIG, Digests, HUB_KEY, Http, HttpPath, Id, Keep, Name, Probe, Ready, Refusal, Registry, Restart, Rule, Start, literal};
 
-use crate::acquisition::Image;
+use crate::acquisition::{Image, acquire};
 use crate::solve::hash;
 use crate::{Call, ImageError};
 
@@ -158,21 +158,23 @@ pub async fn serve_registry(docker: &Docker, gateway: Gateway, bound: NonZero<us
     let wanted = want_registry(gateway)?;
     let name = wanted.name.as_str();
     let held = observe_project(docker, &Project::Registry, bound).await.map_err(raised)?;
-    let Steps { prepared, waves, cleared } = planned(&Project::Registry, slice::from_ref(&wanted), &[], &held).map_err(ImageError::from)?;
+    let Steps { prepared, waves, cleared, .. } = planned(&Project::Registry, slice::from_ref(&wanted), &[], &held).map_err(ImageError::from)?;
+    let distribution = Image::from_reference(&wanted.image.name, wanted.image.digest.as_ref());
+    let probe = Image::from_reference(PIN, DIGEST);
+    let (distribution, probe) = future::join(acquire(docker, &distribution), acquire(docker, &probe)).await;
+    match (distribution, probe) {
+        (Ok(()), Ok(())) => {}
+        (Err(mut distribution), Err(probe)) => {
+            distribution.extend(probe);
+            return Err(distribution);
+        }
+        (Err(failed), Ok(())) | (Ok(()), Err(failed)) => return Err(failed),
+    }
     let changes = iter::chain(prepared, waves.into_iter().flatten()).chain(cleared);
     stream::iter(changes.map(Ok))
         .try_for_each(async |change| match change {
-            Change::Unchanged { name: _ } => {
-                docker.start_container(name, None).await.map_err(ImageError::from)?;
-                ready(docker, &wanted).await.map_err(raised)
-            }
-            change @ (Change::CreateNetwork(_)
-            | Change::RemoveNetwork { name: _ }
-            | Change::CreateVolume { name: _, body: _ }
-            | Change::Create(_)
-            | Change::Recreate(_)
-            | Change::Update { name: _, body: _ }
-            | Change::Remove { name: _ }) => Box::pin(changed(docker, change)).await.map_err(raised),
+            Change::Unchanged { .. } => ready(docker, &wanted).await.map_err(raised),
+            change => Box::pin(changed(docker, change)).await.map_err(raised),
         })
         .await?;
     let ports = inspect_container(docker, name).await.map_err(ImageError::from)?.and_then(|container| container.network_settings?.ports);
@@ -227,7 +229,5 @@ pub fn want_registry(gateway: Gateway) -> Result<Wanted, ImageError> {
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
-
-pub(crate) mod authentication;
 
 pub(crate) mod manifest;

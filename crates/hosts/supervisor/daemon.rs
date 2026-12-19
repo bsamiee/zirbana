@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use itertools::Itertools as _;
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde_json::Value;
@@ -100,6 +100,7 @@ pub struct Observed {
     pub loaded: BTreeMap<(String, Scope), Shown>,
     pub digests: BTreeMap<PathBuf, [u8; 32]>,
     pub nofile: Option<u64>,
+    pub offline: BTreeSet<Scope>,
 }
 
 #[derive(Debug, Default)]
@@ -278,7 +279,7 @@ pub fn planned(
     observed: &Observed,
     within: &Subject,
 ) -> Result<Vec<Vec<Change>>, NEVec<SupervisorError>> {
-    let Observed { held, loaded, digests, nofile } = observed;
+    let Observed { held, loaded, digests, nofile, offline } = observed;
     let guarded = ["Desktop", "Documents", "Downloads"].map(|folder| home.join(folder));
     let refused = wanted.iter().filter_map(|daemon| {
         let cwd = daemon.cwd.as_ref().map(AsRef::<str>::as_ref);
@@ -294,16 +295,7 @@ pub fn planned(
     let rendered = wanted.iter().map(|daemon| files(os, prefix, daemon, home).map(|files| (format!("{prefix}{}", daemon.id.name()), (daemon, files))));
     let (waiting, failed): (BTreeMap<_, _>, Vec<_>) = rendered.partition_result();
     NEVec::try_from_vec(iter::chain(refused, failed).collect()).map_or(Ok(()), Err)?;
-    let named = |word: &str| match Name::try_new(word) {
-        Ok(name) => Some(format!("{prefix}{name}")),
-        Err(
-            Refusal::Value { rule: _, found: _ }
-            | Refusal::Duplicate { subject: _, by: _ }
-            | Refusal::Unresolved { subject: _, names: _, within: _ }
-            | Refusal::Unhonored { subject: _, field: _, by: _, within: _ }
-            | Refusal::Cycle { daemon: _, within: _ },
-        ) => None,
-    };
+    let named = |word: &str| Name::holds(word).then(|| format!("{prefix}{word}"));
     let scoped = |path: &Path| {
         let parent = path.parent()?;
         [Scope::User, Scope::System].into_iter().find(|&scope| parent == folder(os, EngineHome::new(scope, home)) || parent == kept(EngineHome::new(scope, home), Own::In(Subfolder::Daemons)))
@@ -341,9 +333,12 @@ pub fn planned(
     };
     let ranked = waiting.into_iter().map(|(name, (daemon, files))| {
         let shown = loaded.get(&(name.clone(), daemon.scope)).filter(|_| !cleared.contains(name.as_str()));
-        let drifted = shown.is_some_and(|Shown { status: _, reload, drop_ins }| *reload || drop_ins.iter().any(|path| path.starts_with(folder(os, EngineHome::new(daemon.scope, home)))));
-        let state = shown.map_or(State::Unloaded, |shown| shown.status.into());
-        let act = decided(daemon.keep.start, Some(state), drifted || outdated(daemon), files, held);
+        let drifted = shown.is_some_and(|Shown { status: _, reload, drop_ins }| {
+            let affected = systemd::drop_ins(EngineHome::new(daemon.scope, home), &name);
+            *reload || os == Os::Linux && drop_ins.iter().any(|path| path.parent() == Some(affected.as_path()))
+        });
+        let state = (!offline.contains(&daemon.scope)).then(|| shown.map_or(State::Unloaded, |shown| shown.status.into()));
+        let act = decided(daemon.keep.start, state, drifted || outdated(daemon), files, held);
         let gated = match os {
             Os::Macos => daemon.keep.ready.clone().map(Box::new),
             Os::Linux => None,

@@ -1,14 +1,14 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use secrecy::SecretString;
-use zirbana_document::postgres::Extension;
+use zirbana_document::postgres::{Extension, Setting};
 use zirbana_document::{Generated, Member, Name, Owner};
+use zirbana_plan::BucketPolicy;
 
 use crate::SharesError;
-use crate::postgres::{Databases, Row};
+use crate::postgres::{Databases, Declaration, Row};
 use crate::seaweedfs::Action;
 use crate::valkey::Acl;
 
@@ -40,13 +40,15 @@ pub struct Wanted<'wanted> {
     pub owner: &'wanted Owner,
     pub spelling: &'wanted str,
     pub extensions: &'wanted BTreeSet<Extension>,
-    pub folder: Option<&'wanted BTreeMap<PathBuf, Vec<u8>>>,
+    pub settings: &'wanted BTreeMap<String, Setting>,
+    pub folder: Option<Declaration<'wanted>>,
     pub replicas: usize,
     pub work: &'wanted [Row],
-    pub lock: bool,
+    pub sender_replicas: &'wanted BTreeMap<String, usize>,
+    pub bucket: Option<BucketPolicy>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Steps {
     Databases(Databases),
     Users(Vec<Acl>),

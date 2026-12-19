@@ -1,4 +1,4 @@
-use itertools::Itertools as _;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use crate::VariableName;

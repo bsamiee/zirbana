@@ -8,6 +8,10 @@ declare const spoken: unique symbol;
 
 export type Distinct<Word extends string> = String & { readonly [spoken]: Word };
 
+export type Attached<Rows, Reference> = {
+    readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference };
+};
+
 type Accepted = {
     readonly kinds?: ReadonlyArray<string>;
     readonly rows?: boolean;
@@ -108,13 +112,13 @@ export function attach<Rows extends { readonly [key: string]: object }, Referenc
     of: (key: string) => Reference,
     builder: string,
     field: string,
-): { readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference } } {
+): Attached<Rows, Reference> {
     if (!held(rows) || Array.isArray(rows)) throw refused(builder, field, 'a map of rows', rows);
     const attached = Object.entries(rows).map(([key, row]: readonly [string, unknown]) => {
         if (!held(row) || Array.isArray(row)) throw refused(builder, `${field}.${key}`, 'a row', row);
         return [key, Object.defineProperty({ ...row }, reference, { value: of(key) })] as const;
     });
-    return Object.fromEntries(attached) as { readonly [Key in keyof Rows]: Rows[Key] & { readonly [reference]: Reference } };
+    return Object.fromEntries(attached) as Attached<Rows, Reference>;
 }
 
 export function keyed<Value>(value: Value, keys: { readonly [key: string]: unknown } | undefined, paths: ReadonlyArray<ReadonlyArray<string | null>>): Value {

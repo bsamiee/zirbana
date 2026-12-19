@@ -1,17 +1,18 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
-use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
-use serde::Deserialize;
+use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use serde::{Deserialize, Serialize};
 
 use self::postgres::{ENGINE_ROLE_SUFFIX, MAX_IDENTIFIER_LENGTH};
 use crate::{Category, Generated, Name, Ready, Role, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display, strum::IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, strum::IntoStaticStr)]
+#[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Member {
@@ -112,6 +113,28 @@ pub struct Pin {
     pub digest: &'static str,
 }
 
+impl Pin {
+    const fn published(reference: &'static str) -> Option<Self> {
+        match digest(reference) {
+            Some(digest) => Some(Self { reference, digest }),
+            None => None,
+        }
+    }
+}
+
+impl From<Member> for Pin {
+    fn from(member: Member) -> Self {
+        match member {
+            Member::Postgres => const { Self::published(postgres::PIN).unwrap() },
+            Member::Valkey => const { Self::published(valkey::PIN).unwrap() },
+            Member::Seaweedfs => const { Self::published(seaweedfs::PIN).unwrap() },
+            Member::Rustfs => const { Self::published(rustfs::PIN).unwrap() },
+            Member::Traefik => const { Self::published(traefik::PIN).unwrap() },
+            Member::Zitadel => const { Self::published(zitadel::PIN).unwrap() },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Digests<D> {
     pub manifest: D,
@@ -136,6 +159,8 @@ pub struct Service {
 pub struct MachineForm {
     secrets: &'static [Generated],
     volume: Option<&'static str>,
+    probe_ports: &'static [NonZero<u16>],
+    ready: fn(NonZero<u16>) -> Ready<NonZero<u16>>,
     built: fn(&Name, ServiceMode, &BTreeMap<Generated, SecretString>) -> NEVec<Service>,
 }
 
@@ -146,14 +171,17 @@ impl MachineForm {
     #[must_use]
     pub const fn volume(&self) -> Option<&'static str> { self.volume }
 
+    #[must_use]
+    pub fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { self.probe_ports.iter().map(|&port| (port, (self.ready)(port))).collect() }
+
     pub fn services(&self, instance: &Name, serving: ServiceMode, secrets: &BTreeMap<Generated, SecretString>) -> Result<NEVec<Service>, NEVec<Generated>> {
         let missing = self.secrets.iter().filter(|word| !secrets.contains_key(word)).copied().collect();
         NEVec::try_from_vec(missing).map_or(Ok(()), Err)?;
-        let services = (self.built)(instance, serving, secrets).into_nonempty_iter().map(|service| match serving {
-            ServiceMode::Deployed => service,
-            ServiceMode::Fixture => Service { volume: None, ..service },
-        });
-        Ok(services.collect())
+        let mut services = (self.built)(instance, serving, secrets);
+        if matches!(serving, ServiceMode::Fixture) {
+            services.iter_mut().for_each(|service| service.volume = None);
+        }
+        Ok(services)
     }
 }
 
@@ -258,24 +286,6 @@ pub const fn digest(reference: &str) -> Option<&str> {
 }
 
 #[must_use]
-pub const fn pin(member: Member) -> Pin {
-    const fn published(reference: &'static str) -> Option<Pin> {
-        match digest(reference) {
-            Some(digest) => Some(Pin { reference, digest }),
-            None => None,
-        }
-    }
-    match member {
-        Member::Postgres => const { published(postgres::PIN).unwrap() },
-        Member::Valkey => const { published(valkey::PIN).unwrap() },
-        Member::Seaweedfs => const { published(seaweedfs::PIN).unwrap() },
-        Member::Rustfs => const { published(rustfs::PIN).unwrap() },
-        Member::Traefik => const { published(traefik::PIN).unwrap() },
-        Member::Zitadel => const { published(zitadel::PIN).unwrap() },
-    }
-}
-
-#[must_use]
 pub const fn major(member: Member) -> NonZero<u16> {
     const fn majored(bytes: &[u8], major: u16, reading: bool) -> Option<NonZero<u16>> {
         match bytes {
@@ -311,13 +321,20 @@ pub fn instance(category: Category) -> Name {
 pub const fn form(category: Category, member: Member) -> Option<MachineForm> {
     use Category::{Cache, Identity, KeyValue, Mail, ObjectStorage, Queue, RelationalDatabase, ReverseProxy, Stream};
     use Member::{Postgres, Rustfs, Seaweedfs, Traefik, Valkey, Zitadel};
+    let valkey = MachineForm { secrets: &[Generated::Password], volume: Some(valkey::VOLUME), probe_ports: &[valkey::PORT], ready: valkey::ready, built: valkey::cache };
     match (category, member) {
-        (RelationalDatabase, Postgres) => Some(MachineForm { secrets: &[Generated::Password], volume: Some(postgres::VOLUME), built: postgres::services }),
-        (Cache, Valkey) => Some(MachineForm { secrets: &[Generated::Password], volume: Some(valkey::VOLUME), built: valkey::cache }),
-        (KeyValue, Valkey) => Some(MachineForm { secrets: &[Generated::Password], volume: Some(valkey::VOLUME), built: valkey::key_value }),
-        (ObjectStorage, Seaweedfs) =>
-            Some(MachineForm { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some(seaweedfs::VOLUME), built: seaweedfs::services }),
-        (ReverseProxy, Traefik) => Some(MachineForm { secrets: &[], volume: None, built: traefik::services }),
+        (RelationalDatabase, Postgres) =>
+            Some(MachineForm { secrets: &[Generated::Password], volume: Some(postgres::VOLUME), probe_ports: &postgres::PORTS, ready: postgres::ready, built: postgres::services }),
+        (Cache, Valkey) => Some(valkey),
+        (KeyValue, Valkey) => Some(MachineForm { built: valkey::key_value, ..valkey }),
+        (ObjectStorage, Seaweedfs) => Some(MachineForm {
+            secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey],
+            volume: Some(seaweedfs::VOLUME),
+            probe_ports: &[seaweedfs::PORT],
+            ready: seaweedfs::ready,
+            built: seaweedfs::services,
+        }),
+        (ReverseProxy, Traefik) => Some(MachineForm { secrets: &[], volume: None, probe_ports: &[traefik::PING], ready: traefik::ready, built: traefik::services }),
         (RelationalDatabase | ObjectStorage | Cache | KeyValue | Queue | Stream | Identity | Mail | ReverseProxy, Postgres | Valkey | Seaweedfs | Rustfs | Traefik | Zitadel) => None,
     }
 }

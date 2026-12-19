@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use itertools::Itertools as _;
+use itertools::Itertools;
 use serde::Serialize;
 use zirbana_document::traefik::{FRONTS, USER};
 use zirbana_document::{Name, Upload};
@@ -76,14 +76,14 @@ pub fn routers<'unlocked>(held: Option<&[u8]>, unlocked: impl IntoIterator<Item 
     Ok((held != Some(written.as_slice())).then_some(written))
 }
 
-pub fn fronted<'front>(fronts: impl IntoIterator<Item = &'front Front<'front>>) -> Result<(Vec<String>, Upload), SharesError> {
-    let parts = fronts.into_iter().map(|Front { name, port }| {
+pub fn fronted(fronts: &[Front]) -> Result<(Vec<String>, Upload), SharesError> {
+    let parts = fronts.iter().map(|Front { name, listen, upstream }| {
         let (entry, writing) = (format!("--entryPoints.{name}"), format!("{name}_writes"));
-        let flags = [format!("{entry}.address=:{port}"), format!("{entry}.http.sanitizePath=false"), format!("{entry}.transport.respondingTimeouts.readTimeout=0s")];
+        let flags = [format!("{entry}.address=:{listen}"), format!("{entry}.http.sanitizePath=false"), format!("{entry}.transport.respondingTimeouts.readTimeout=0s")];
         let every = Router { entry_points: [name.as_ref()], rule: "PathPrefix(`/`)".to_owned(), priority: 1, service: name.as_ref(), middlewares: Vec::new() };
         let writes = Router { entry_points: [name.as_ref()], rule: "Method(`PUT`) || Method(`POST`)".to_owned(), priority: 2, service: name.as_ref(), middlewares: vec![writing.clone()] };
         let middleware = (writing.clone(), Middleware { headers: Headers { custom_request_headers: BTreeMap::from([("If-None-Match", "*")]) } });
-        let service = (name.as_ref(), Service { load_balancer: LoadBalancer { servers: [Server { url: format!("http://{name}:{port}") }] } });
+        let service = (name.as_ref(), Service { load_balancer: LoadBalancer { servers: [Server { url: format!("http://{name}:{upstream}") }] } });
         (flags, [(name.to_string(), every), (writing, writes)], middleware, service)
     });
     let (flags, routers, middlewares, services): (Vec<_>, Vec<_>, _, _) = parts.multiunzip();

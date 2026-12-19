@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
 
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{SinkExt, StreamExt};
 use jsonrpsee_types::{Id, Request, Response, ResponsePayload, TwoPointZero};
 use serde::Deserialize;
 use tokio::net::UnixStream;

@@ -2,26 +2,65 @@
 name = "zirbana-vendors"
 version.workspace = true
 edition.workspace = true
-description = "Calls to each vendor's API: Doppler's secret downloads and Cloudflare's token verification"
+description = "Compute capacity, service limits, DNS authority, network peers and secret stores"
 publish = false
 
 [lib]
 path    = "lib.rs"
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
+test    = false
+doctest = false
+bench   = false
 
 [dependencies]
+aws-config.workspace = true
+aws-sdk-cloudwatch.workspace = true
+aws-sdk-ec2.workspace = true
+aws-sdk-pricing.workspace = true
+aws-sdk-rds.workspace = true
+aws-sdk-route53.workspace = true
+aws-sdk-s3.workspace = true
+aws-sdk-servicequotas.workspace = true
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
+aws-types.workspace = true
+azure_core.workspace = true
+azure_identity.workspace = true
+azure_mgmt_compute.workspace = true
+azure_mgmt_dns.workspace = true
+azure_mgmt_network.workspace = true
+azure_mgmt_postgresql.workspace = true
+google-cloud-auth.workspace = true
+google-cloud-compute-v1.workspace = true
+google-cloud-dns-v1.workspace = true
+google-cloud-gax.workspace = true
+google-cloud-monitoring-v3.workspace = true
+google-cloud-sql-v1.workspace = true
+google-cloud-wkt.workspace = true
+hickory-resolver.workspace = true
+rsdo.workspace = true
+
 bytes.workspace = true
+bytesize.workspace = true
 derive_more = { workspace = true, features = ["display"] }
-reqwest = { workspace = true, features = ["query", "rustls"] }
+futures = { workspace = true, features = ["async-await", "std"] }
+ipnet.workspace = true
+itertools.workspace = true
+jiff = { workspace = true, features = ["std"] }
+oci-spec.workspace = true
+reqwest = { workspace = true, features = ["form", "query", "rustls"] }
+rust_decimal.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_with.workspace = true
 serde_path_to_error.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
 zirbana-document.workspace = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+openssl.workspace = true
 
 [lints]
 workspace = true

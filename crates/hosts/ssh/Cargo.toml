@@ -15,14 +15,16 @@ bench   = false # No benchmark exists, so no harness builds
 derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["alloc"] }
 russh.workspace = true
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["net", "termios"] }
+secrecy.workspace = true
 shlex.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "rt"] }
-tokio-util = { workspace = true, features = ["io"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing.workspace = true
 zirbana-document.workspace = true
+zirbana-terminal.workspace = true
 
 [lints]
 workspace = true

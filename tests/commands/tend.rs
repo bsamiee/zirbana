@@ -3,7 +3,7 @@
 use core::iter;
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::io::{self, Write as _};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::SystemTime;
@@ -24,7 +24,15 @@ const WRITER: &str = "zirbana.zirbana-trial-cli.local.writer";
 
 // --- [FIXTURES]
 
-fn tended(home: &Path) -> io::Result<Output> { Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana")).arg("tend").env("HOME", home).env_remove("ZIRBANA_LOG").output() }
+fn tended(home: &Path) -> io::Result<Output> {
+    Command::new(env!("CARGO_BIN_EXE_zirbana"))
+        .arg("tend")
+        .env("HOME", home)
+        .env_remove("DOCKER_CONTEXT")
+        .env("DOCKER_HOST", format!("unix://{}", endpoint(Os::Macos, EngineHome::User(home)).display()))
+        .env_remove("ZIRBANA_LOG")
+        .output()
+}
 
 fn plist(label: &str, keys: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{label}</string>\n{keys}</dict>\n</plist>\n")
@@ -146,7 +154,7 @@ fn a_trim_failure_and_an_unusable_docker_socket_fail_the_sweep_in_that_order_wha
 
 #[test]
 fn a_user_sweep_with_no_home_is_refused_as_usage() -> io::Result<()> {
-    let output = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana")).arg("tend").env_remove("HOME").env_remove("ZIRBANA_LOG").output()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("tend").env_remove("HOME").env_remove("ZIRBANA_LOG").output()?;
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Usage), "a user sweep names the home it sweeps: {}", String::from_utf8_lossy(&output.stderr));
     Ok(())
 }

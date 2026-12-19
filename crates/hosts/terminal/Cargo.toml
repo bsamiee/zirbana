@@ -1,0 +1,21 @@
+[package]
+name = "zirbana-terminal"
+version.workspace = true
+edition.workspace = true
+description = "Cancellable standard input and output and scoped operating system terminal modes"
+publish = false
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+rustix = { workspace = true, features = ["termios"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "signal"] }
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+
+[lints]
+workspace = true

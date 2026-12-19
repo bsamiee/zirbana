@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use hmac_sha256::Hash;
 use nonempty_collections::{NEVec, nev};
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::{Generated, Name, Probe, Ready, Service, ServiceMode, Stop, Upload};
 
@@ -24,19 +24,23 @@ pub(crate) fn key_value(_: &Name, _: ServiceMode, secrets: &BTreeMap<Generated, 
     server(&[("maxmemory", "1gb"), ("maxmemory-policy", "noeviction"), ("save", ""), ("appendonly", "yes"), ("appendfsync", "everysec")], secrets)
 }
 
+pub(super) fn ready(_: NonZero<u16>) -> Ready<NonZero<u16>> { Ready::Probe { probe: Probe::Exec(nev!["valkey-cli".to_owned(), "-e".to_owned(), "ping".to_owned()]), .. } }
+
 fn server(settings: &[(&str, &str)], secrets: &BTreeMap<Generated, SecretString>) -> NEVec<Service> {
     const ACL: &str = "/data/users.acl";
+    const BOOTSTRAP: &str = "/tmp/users.acl";
+    let start = r#"[ -e "$1" ] || { cp -p "$2" "$1.initial" && mv "$1.initial" "$1"; }; shift 2; exec docker-entrypoint.sh "$@""#;
     let password = &secrets[&Generated::Password];
     let arguments = iter::chain(&[("aclfile", ACL), ("dir", VOLUME)], settings).flat_map(|&(setting, value)| [format!("--{setting}"), value.to_owned()]);
     let default = format!("user default on #{} ~* &* +@all\n", hex::encode(Hash::hash(password.expose_secret().as_bytes())));
     NEVec::new(Service {
-        command: NEVec::from(("valkey-server".to_owned(), arguments.collect())),
+        command: NEVec::from(("sh".to_owned(), ["-ec", start, "sh", ACL, BOOTSTRAP, "valkey-server"].into_iter().map(str::to_owned).chain(arguments).collect())),
         env: BTreeMap::from([(Generated::Password, ("VALKEYCLI_AUTH", password.clone()))]),
         port: PORT,
         volume: Some(VOLUME),
-        ready: Ready::Probe { probe: Probe::Exec(nev!["valkey-cli".to_owned(), "-e".to_owned(), "ping".to_owned()]), .. },
+        ready: ready(PORT),
         stop: Stop { .. },
-        uploads: vec![Upload { path: ACL, uid: 999, gid: 999, bytes: default.into_bytes().into() }],
+        uploads: vec![Upload { path: BOOTSTRAP, uid: 999, gid: 999, bytes: default.into_bytes().into() }],
         ..
     })
 }

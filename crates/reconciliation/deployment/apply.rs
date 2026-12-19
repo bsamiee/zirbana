@@ -1,16 +1,19 @@
 use core::num::NonZero;
+use std::collections::BTreeMap;
 use std::env;
 
-use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
-use zirbana_docker::{Docker, DockerError, Guest, changed, endpoint, file, prepared};
-use zirbana_document::{Document, SYSTEM, Scope};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use zirbana_docker::{Daemon, Docker, Guest, Label, PartLifetime, Project, SessionHome, changed, file, labelled, observe_project, prepared, project, published};
+use zirbana_document::{Container, Document, Keep, LOCAL, Name, Restart, SYSTEM, Scope, Start, literal};
 use zirbana_image::{Image, acquire};
-use zirbana_plan::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, Instance, Own, Subfolder, kept};
+use zirbana_state::{Record, Replaced, assign_ports, update};
 use zirbana_supervisor::{Change, Endpoint};
 
-use crate::host::{Host, Run, printed, processors};
-use crate::plan::{Mode, Target, agent, local};
+use crate::host::{Host, Run, locked, printed, processors};
+use crate::plan::{Mode, Target, agent, local, local_resources};
 use crate::report::Local;
+use crate::services::{Services, apply_with_ports};
 use crate::walk::{Drivers, carried};
 use crate::{DeploymentError, DriverError, Printed};
 
@@ -19,6 +22,12 @@ use crate::{DeploymentError, DriverError, Printed};
 pub(crate) struct Here<'apply> {
     pub(crate) host: &'apply Host,
     pub(crate) sizes: zirbana_document::Docker,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LocalApply<'plan> {
+    Durable(&'plan Local),
+    Session,
 }
 
 impl Drivers for Here<'_> {
@@ -60,19 +69,102 @@ pub(crate) async fn carried_guest(document: &Document, host: &Host, guest: Optio
     }
 }
 
+pub(crate) async fn holding_project(host: &Host, project: &Project) -> Result<fs_err::File, DeploymentError> {
+    let file = kept(EngineHome::User(&host.home), Own::ProjectLock { project: &project.to_string() });
+    locked(file, fs_err::File::lock).await
+}
+
+pub(crate) async fn applied_services(
+    (docker, daemon): (&Docker, &Daemon),
+    (document, host): (&Document, &Host),
+    (containers, instances): (&[Container<Keep<Start, Restart, NonZero<u16>>>], &[Instance]),
+    services: &Services<'_>,
+    mode: LocalApply<'_>,
+    bound: NonZero<usize>,
+) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>), DeploymentError> {
+    let home = EngineHome::User(&host.home);
+    let store = kept(home, Own::In(Subfolder::Store));
+    let backend = &document.backend;
+    let project = services.project;
+    let names = services.names().cloned().collect::<Vec<_>>();
+    let session = SessionHome::new(home)?;
+    let mut replaced = BTreeMap::new();
+    let record = apply_with_ports(docker, daemon, &names, bound, Record::default(), async |engine, host_daemon, refused, previous| {
+        let mut observed = observe_project(engine, project, bound).await?;
+        observed.local_session = Some(session.clone());
+        let publishing = published(&observed.containers);
+        let record = match names.as_slice() {
+            [] => previous,
+            _ => {
+                let (saved, moved) = update(&store, backend, |before| {
+                    let drawn = services.credentials(before.place(instances)?, &observed)?;
+                    Ok(assign_ports(drawn, services.ports(), &publishing, refused)?)
+                })
+                .await?;
+                moved.into_iter().for_each(|Replaced { instance, port, was }| {
+                    replaced.entry((instance, port)).or_insert(was);
+                });
+                saved
+            }
+        };
+        let durable = observed
+            .containers
+            .iter()
+            .filter_map(|container| {
+                let labels = container.config.as_ref()?.labels.as_ref();
+                (labelled(labels, Label::Member).is_some() && labelled(labels, Label::Session).is_none()).then_some(())?;
+                Some(container.name.as_deref()?.trim_start_matches('/').to_owned())
+            })
+            .collect();
+        let lifetime = match mode {
+            LocalApply::Durable(_) => PartLifetime::Durable,
+            LocalApply::Session => {
+                observed.retaining = true;
+                PartLifetime::Development { home, durable: &durable }
+            }
+        };
+        let operations = services.changes(&record, host, (engine, host_daemon), containers, observed, lifetime).await?;
+        if let LocalApply::Durable(report) = mode {
+            printed(Printed::Plan, report.applying(&operations).to_string().as_bytes())?;
+        }
+        Ok((record, operations))
+    })
+    .await?;
+    if !names.is_empty() {
+        update(&store, backend, |_| Ok((record.clone(), ()))).await?;
+        services.reconcile(docker, &record).await?;
+    }
+    Ok((record, replaced))
+}
+
 pub async fn apply(run: &mut Run, document: &Document, environment: &Target, parallel: Option<NonZero<usize>>, host: &Host) -> Result<(), DeploymentError> {
     let bound = parallel.map_or_else(processors, Ok)?;
-    match environment {
-        Target::Local => Ok(()),
-        Target::Named(name) if document.environment(name).is_some() => Err(DeploymentError::Unplaced { environment: name.clone() }),
-        Target::Named(name) => Err(DeploymentError::Absent { environment: name.clone(), held: document.environments.iter().map(|held| held.id.name().clone()).collect() }),
-    }?;
+    if let Some(named) = environment.environment(document)? {
+        return crate::remote::apply(run, document, named, host, bound).await;
+    }
     run.bounded(async || {
-        let (Local { guest: _, restarted: _, install, acquisitions, containers, daemons }, reached) = local(document, host, bound, Mode::Apply).await?;
-        let containers = containers.ok_or_else(|| DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(&host.home)) })?;
-        let rest = Local { guest: None, restarted: Vec::new(), install: Vec::new(), acquisitions, containers, daemons };
-        printed(Printed::Plan, rest.to_string().as_bytes())?;
-        carried(&Here { host, sizes: document.local.docker }, bound, install, reached.as_ref().map(|docker| (docker, rest.acquisitions, rest.containers)), &rest.daemons).await
+        let resources = local_resources(document)?;
+        let project = project(&document.backend, &literal!(Name, LOCAL));
+        let services = Services::resolve(&project, &resources.instances, &document.local.postgres, bound).await?;
+        let (Local { install, daemons, .. }, reached) = Box::pin(local(document, host, &resources, bound, Mode::Apply)).await?;
+        let here = Here { host, sizes: document.local.docker };
+        let holding = match reached {
+            Some(_) => Some(holding_project(host, &project).await?),
+            None if resources.containers.is_empty() && resources.instances.is_empty() => None,
+            None => return Err(zirbana_docker::stopped(SYSTEM, EngineHome::User(&host.home)).into()),
+        };
+        let report = Local { services: services.names().cloned().collect(), daemons, ..Local::default() };
+        carried(&here, bound, install, None, &[]).await?;
+        if let Some((docker, daemon)) = reached {
+            applied_services((&docker, &daemon), (document, host), (&resources.containers, &resources.instances), &services, LocalApply::Durable(&report), bound).await?;
+        } else {
+            let report = Local { containers: Some(zirbana_docker::Steps::default()), ..report };
+            printed(Printed::Plan, report.to_string().as_bytes())?;
+            return carried(&here, bound, Vec::new(), None, &report.daemons).await;
+        }
+        let applied = carried(&here, bound, Vec::new(), None, &report.daemons).await;
+        drop(holding);
+        applied
     })
     .await
 }

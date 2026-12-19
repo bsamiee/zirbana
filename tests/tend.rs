@@ -1,3 +1,5 @@
+mod session;
+
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -5,7 +7,7 @@ use std::path::{Path, PathBuf};
 use bollard_stubs::models::{ContainerSummary, ContainerSummaryStateEnum, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
-use zirbana_docker::{Label, Record, Sweep, SweepObservation, renewing, swept};
+use zirbana_docker::{DockerError, Label, Record, SessionHome, SessionObjects, Sweep, SweepObservation, renewing, swept};
 use zirbana_document::{DocumentError, Name, Os, Refusal};
 use zirbana_image::Entry;
 use zirbana_plan::{EngineHome, Resources, resolved};
@@ -69,6 +71,7 @@ fn expiring_container_past_the_deadline_in_force_goes_with_every_file_no_staying
             expiring("file-ahead", "2026-11-24T11:00:00Z"),
             expiring("file-past", "2026-11-25T12:00:00Z"),
             expiring("filed-by-name", "2026-11-24T11:00:00Z"),
+            expiring("file-unreadable", "2026-11-24T11:00:00Z"),
             expiring("unreadable", "soon"),
             container("unlabelled", &[(Label::Lifetime, "expiring")], Some(YEAR_AGO)),
             container("stable", &[(Label::Lifetime, "stable"), (Label::Deadline, "2026-11-24T11:00:00Z")], Some(YEAR_AGO)),
@@ -80,36 +83,39 @@ fn expiring_container_past_the_deadline_in_force_goes_with_every_file_no_staying
             ("stable".to_owned(), record("2026-11-24T13:00:00Z")?),
             ("gone".to_owned(), record("2026-11-24T13:00:00Z")?),
         ]),
+        unread_deadlines: set(&["file-unreadable"]),
         ..SweepObservation::default()
     };
-    let want = Sweep {
-        containers: set(&["past-by-a-nanosecond", "file-past", "filed-by-name", "unreadable", "unlabelled"]),
-        deadlines: set(&["file-past", "zirbana.tools.local.filed-by-name", "stable", "gone"]),
-        ..Sweep::default()
-    };
+    let want =
+        Sweep { containers: set(&["past-by-a-nanosecond", "file-past", "filed-by-name"]), deadlines: set(&["file-past", "zirbana.tools.local.filed-by-name", "stable", "gone"]), ..Sweep::default() };
     assert_eq!(swept(&observed, NOW), want, "now 2026-11-24T12:00:00Z, files keyed by container ID, observed {observed:?}");
     Ok(())
 }
 
 #[test]
-fn session_object_goes_once_the_socket_of_its_engine_does_not_answer() {
-    let held = |engine: &str| labels(&[(Label::Session, "tools.local"), (Label::Engine, engine)]);
+fn session_object_goes_once_the_socket_of_its_engine_does_not_answer() -> Result<(), DockerError> {
+    let home = SessionHome::new(EngineHome::System)?;
+    let scope = home.to_string();
+    let held = |engine: &str| labels(&[(Label::Session, "tools.local"), (Label::Engine, engine), (Label::Home, &scope)]);
     let network = |id: &str, marks: HashMap<String, String>| Network { id: Some(id.to_owned()), labels: Some(marks), ..Network::default() };
     let volume = |name: &str, marks: HashMap<String, String>| Volume { name: name.to_owned(), labels: marks, ..Volume::default() };
     let unowned = labels(&[(Label::Session, "tools.local")]);
     let observed = SweepObservation {
         containers: vec![
-            container("unanswered", &[(Label::Session, "tools.local"), (Label::Engine, "1.4.2")], Some(YEAR_AGO)),
-            container("answered", &[(Label::Session, "tools.local"), (Label::Engine, "1.5.0")], Some(YEAR_AGO)),
+            container("unanswered", &[(Label::Session, "tools.local"), (Label::Engine, "1.4.2"), (Label::Home, &scope)], Some(YEAR_AGO)),
+            container("answered", &[(Label::Session, "tools.local"), (Label::Engine, "1.5.0"), (Label::Home, &scope)], Some(YEAR_AGO)),
             container("unowned", &[(Label::Session, "tools.local")], Some(YEAR_AGO)),
         ],
         networks: vec![network("unanswered", held("1.4.2")), network("answered", held("1.5.0")), network("unowned", unowned.clone())],
         volumes: vec![volume("unanswered", held("1.4.2")), volume("answered", held("1.5.0")), volume("unowned", unowned)],
         answered: set(&["1.5.0"]),
+        home: Some(home),
         ..SweepObservation::default()
     };
-    let want = Sweep { containers: set(&["unanswered"]), networks: set(&["unanswered"]), volumes: set(&["unanswered"]), ..Sweep::default() };
+    let objects = SessionObjects { containers: set(&["unanswered"]), networks: set(&["unanswered"]), volumes: set(&["unanswered"]) };
+    let want = Sweep { sessions: BTreeMap::from([("1.4.2".to_owned(), objects)]), ..Sweep::default() };
     assert_eq!(swept(&observed, NOW), want, "the socket of 1.5.0 answers and that of 1.4.2 does not");
+    Ok(())
 }
 
 #[test]
@@ -240,7 +246,11 @@ fn logs_of_a_daemon_no_property_list_names_are_removed() {
         "zirbana.tools.local.old.log.5",
         "zirbana.tools.local.gone.log.2",
     ]);
-    assert_eq!(trimmed(Os::Macos, EngineHome::User(Path::new("/Users/dev")), &held), Trim { removed, ..Trim::default() }, "an agent's and a manual job's live logs stay, and a copy past the one file each keeps goes, held {held:?}");
+    assert_eq!(
+        trimmed(Os::Macos, EngineHome::User(Path::new("/Users/dev")), &held),
+        Trim { removed, ..Trim::default() },
+        "an agent's and a manual job's live logs stay, and a copy past the one file each keeps goes, held {held:?}"
+    );
 }
 
 #[test]

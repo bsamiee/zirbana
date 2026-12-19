@@ -3,11 +3,11 @@ use core::num::{NonZero, TryFromIntError};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Cursor;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use futures::future::OptionFuture;
-use futures::{StreamExt as _, TryStreamExt as _, future, stream};
+use futures::{StreamExt, future, stream};
 use nonempty_collections::NEVec;
 use plist::Value;
 use serde::{Deserialize, Serialize};
@@ -171,7 +171,7 @@ pub(crate) fn parsed(bytes: &[u8]) -> Filed {
                 Some(Err(TryFromIntError { .. })) | None => None,
             };
             let words = program_arguments.and_then(Value::into_array).into_iter().flatten().filter_map(Value::into_string);
-            let logs = counted(zirbana_logs_max_size).map(|bytes| Logs { max_size: Size(bytes), max_files: files.unwrap_or(Logs::default().max_files) });
+            let logs = counted(zirbana_logs_max_size).map(|limit| Logs { max_size: Size(limit), max_files: files.unwrap_or(Logs::default().max_files) });
             Filed { logs, words: words.collect() }
         }
         Ok(_) | Err(serde_path_to_error::Error { .. }) => Filed::default(),
@@ -197,53 +197,47 @@ pub(crate) async fn read_status(scope: Scope, name: &str) -> Result<Shown, Super
 pub(crate) async fn changed(home: &Path, change: &Change) -> Result<(), SupervisorError> {
     async fn booted_out(scope: Scope, target: &str) -> Result<(), SupervisorError> {
         let started = Instant::now();
-        stream::try_unfold((), async |()| {
-            let (command, answer) = ran(HERE, command(HERE, scope, "launchctl").args(["bootout", target]), &[]).await?;
+        loop {
+            let (invocation, answer) = ran(HERE, command(HERE, scope, "launchctl").args(["bootout", target]), &[]).await?;
             match answer.status {
-                3 | 113 => Ok(None),
-                0 | 36 => {
-                    time::sleep(started.elapsed()).await;
-                    Ok(Some(((), ())))
-                }
-                _ => succeeded(HERE, (command, answer)).map(|_| None),
+                3 | 113 => break Ok(()),
+                0 | 36 => time::sleep(started.elapsed()).await,
+                _ => break succeeded(HERE, (invocation, answer)).map(drop),
             }
-        })
-        .try_collect::<()>()
-        .await
+        }
     }
     let Change { name, scope, act, upload: _, ready: _ } = change;
-    let (written, removal, stopping, loading) = match act {
-        Act::Load(files) => (Some(files), None, false, true),
-        Act::Write(files) => (Some(files), None, false, false),
-        Act::Reload(files) => (Some(files), None, true, true),
-        Act::Remove(paths) => (None, Some(paths), true, false),
-        Act::Unchanged => (None, None, false, false),
+    let scoped = EngineHome::new(*scope, home);
+    let install = async |files: &BTreeMap<_, _>| {
+        let logs = kept(scoped, Own::In(Subfolder::Logs));
+        succeeded(HERE, ran(HERE, command(HERE, *scope, "mkdir").arg("-p").arg(logs), &[]).await?)?;
+        laid(HERE, home, change, files).await
     };
-    if written.is_none() && removal.is_none() {
-        Ok(())
-    } else {
-        let domain = domain(*scope).await?;
-        let target = format!("{domain}/{name}");
-        let scoped = EngineHome::new(*scope, home);
-        let paths = removal.map(|paths| iter::chain(paths.iter().cloned(), [kept(scoped, Own::Uploads { name })]));
-        OptionFuture::from(paths.map(|paths| removed(HERE, *scope, paths))).await.transpose()?;
-        OptionFuture::from(stopping.then(|| booted_out(*scope, &target))).await.transpose()?;
-        let install = written.map(async |files| {
-            let logs = kept(scoped, Own::In(Subfolder::Logs));
-            succeeded(HERE, ran(HERE, command(HERE, *scope, "mkdir").arg("-p").arg(logs), &[]).await?)?;
-            laid(HERE, home, change, files).await
-        });
-        OptionFuture::from(install).await.transpose()?;
-        let job = written.filter(|_| loading).into_iter().flat_map(BTreeMap::iter).find(|(_, file)| matches!(file.kind, Kind::List));
-        if let Some((job, _)) = job {
-            let enabling = job.starts_with(folder(Os::Macos, scoped))
-                && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
-            let enable = [OsStr::new("enable"), OsStr::new(&target)];
-            let bootstrap = [OsStr::new("bootstrap"), OsStr::new(&domain), job.as_os_str()];
-            let steps = iter::chain(enabling.then_some(enable.as_slice()), [bootstrap.as_slice()]);
-            stream::iter(steps.map(Ok)).try_for_each(async |args| succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(args), &[]).await?).map(drop)).await
-        } else {
-            Ok(())
+    match act {
+        Act::Unchanged => Ok(()),
+        Act::Write(files) => install(files).await,
+        Act::Remove(paths) => {
+            let domain = domain(*scope).await?;
+            let target = format!("{domain}/{name}");
+            removed(HERE, *scope, iter::chain(paths.iter().cloned(), [kept(scoped, Own::Uploads { name })])).await?;
+            booted_out(*scope, &target).await
+        }
+        Act::Load(files) | Act::Reload(files) => {
+            let domain = domain(*scope).await?;
+            let target = format!("{domain}/{name}");
+            OptionFuture::from(matches!(act, Act::Reload(_)).then(|| booted_out(*scope, &target))).await.transpose()?;
+            install(files).await?;
+            if let Some((job, _)) = files.iter().find(|(_, file)| matches!(file.kind, Kind::List)) {
+                let enabling = job.starts_with(folder(Os::Macos, scoped))
+                    && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
+                if enabling {
+                    succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["enable", &target]), &[]).await?)?;
+                }
+                let bootstrap = [OsStr::new("bootstrap"), OsStr::new(&domain), job.as_os_str()];
+                succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(bootstrap), &[]).await?).map(drop)
+            } else {
+                Ok(())
+            }
         }
     }
 }

@@ -1,82 +1,109 @@
-use core::future::ready;
 use core::num::NonZero;
-use std::collections::HashMap;
-use std::error::Report;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
-use futures::{StreamExt as _, TryStreamExt as _, stream};
-use http::Response;
-use http::header::{ACCEPT, WWW_AUTHENTICATE};
-use http_body_util::BodyExt as _;
-use hyper::body::Bytes;
-use itertools::Itertools as _;
-use nonempty_collections::NEVec;
+use futures::{StreamExt, stream};
+use nonempty_collections::nev;
+use oci_client::errors::OciDistributionError;
+use oci_client::manifest::{
+    IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE, IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OciManifest,
+};
+use oci_client::{Client, secrets};
 use oci_spec::distribution::Reference;
-use oci_spec::image::{MediaType, ToDockerV2S2 as _};
-use reqwest::redirect::Policy;
-use secrecy::ExposeSecret as _;
-use zirbana_docker::client;
+use oci_spec::image::{Arch, Digest, ImageConfiguration, Os};
+use secrecy::{ExposeSecret, SecretString};
+use zirbana_document::{DOCKER_AUTH_CONFIG, Refusal, Registry, Secret, Subject, literal};
 
-use crate::acquisition::Authenticated;
-use crate::registry::authentication::{Ask, Authorization, Next, Unread, read_answer};
-use crate::registry::{AuthConfig, Credential};
-use crate::{Call, ImageError};
+use crate::acquisition::{Image, RegistryAuth};
+use crate::{AuthConfig, Call, ImageError};
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Debug)]
+pub struct InspectedImage {
+    pub image: Image,
+    pub architectures: Vec<Arch>,
+}
 
-pub async fn read_manifests<'reference, R>(images: R, config: &AuthConfig, bound: NonZero<usize>) -> Result<HashMap<&'reference Reference, Authenticated>, NEVec<ImageError>>
-where R: IntoIterator<Item = &'reference Reference> {
-    let warn = |error: crate::registry::authentication::Unparsed<'_>| tracing::warn!(error = %Report::new(&error), "a registry's `WWW-Authenticate` holds a challenge this engine cannot parse");
-    let client = client(Policy::none()).map_err(ImageError::from)?;
-    let kinds = [MediaType::ImageIndex, MediaType::ImageManifest];
-    #[expect(clippy::expect_used, reason = "An OCI image index and an OCI image manifest each have a Docker v2 schema 2 media type")]
-    let accepted = kinds.each_ref().map(|media| [media.as_ref(), media.to_docker_v2s2().expect("a Docker type of an index or a manifest")]);
-    let reads = stream::iter(images.into_iter().unique())
-        .map(async |reference: &'reference Reference| -> Result<(&'reference Reference, Authenticated), ImageError> {
-            let call = Call::Manifest { reference: reference.whole() };
-            #[expect(clippy::expect_used, reason = "Each reference reaches `read` through oci-spec's parse of its text, which names `latest` where the text names neither a tag nor a digest")]
-            let at = reference.digest().or_else(|| reference.tag()).expect("a tag or a digest");
-            let manifest = format!("https://{}/v2/{}/manifests/{at}", reference.resolve_registry(), reference.repository());
-            let head = || accepted.iter().flatten().fold(client.head(&manifest), |built, &media| built.header(ACCEPT, media));
-            let basic = |built: reqwest::RequestBuilder, credential: &Credential| built.basic_auth(credential.user(), Some(credential.token().expose_secret()));
-            let request = |ask: &Ask<'_>| match ask {
-                Ask::Manifest { authorization: None } => head(),
-                Ask::Manifest { authorization: Some(Authorization::Basic { credential }) } => basic(head(), credential),
-                Ask::Manifest { authorization: Some(Authorization::Bearer { token, url: _, credential: _ }) } => head().bearer_auth(token.expose_secret()),
-                Ask::Token { url, credential: None } => client.get(url.as_str()),
-                Ask::Token { url, credential: Some(credential) } => basic(client.get(url.as_str()), credential),
-            };
-            let failed = |answer: &Response<Bytes>, unread: Unread<'_>| match unread {
-                Unread::Digestless { header } => ImageError::Headerless { call: call.clone(), header },
-                Unread::Undigested { found, source } => ImageError::Misdigested { call: call.clone(), found, source },
-                Unread::Unchallenged { broken } => {
-                    broken.into_iter().for_each(warn);
-                    ImageError::Headerless { call: call.clone(), header: WWW_AUTHENTICATE }
-                }
-                Unread::Undecoded { source } => ImageError::Undecoded { call: call.clone(), source },
-                Unread::Status => ImageError::Answered { call: call.clone(), status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() },
-            };
-            let sent = |source| ImageError::Sent { call: call.clone(), source };
-            let initial = Ask::Manifest { authorization: None };
-            let responses = stream::unfold(Some(initial), async |ask| {
-                let ask = ask?;
-                let next: Result<_, ImageError> = try {
-                    let (parts, body) = Response::from(request(&ask).send().await.map_err(sent)?).into_parts();
-                    let answer = Response::from_parts(parts, body.collect().await.map_err(sent)?.to_bytes());
-                    read_answer(reference, config, &ask, &answer).map_err(|unread| failed(&answer, unread))?
-                };
-                Some(match next {
-                    Ok(Next::Ask(next)) => (None, Some(next)),
-                    Ok(Next::Authenticated(planned)) => (Some(Ok(planned)), None),
-                    Err(error) => (Some(Err(error)), None),
-                })
-            });
-            let pulls = responses.filter_map(ready);
-            let pull = core::pin::pin!(pulls).try_next().await?.ok_or_else(|| ImageError::Unanswered { subject: reference.whole() })?;
-            Ok((reference, pull))
-        })
-        .buffered(bound.get())
-        .collect::<Vec<_>>()
-        .await;
-    let (pulls, failures): (HashMap<_, _>, Vec<_>) = reads.into_iter().partition_result();
-    NEVec::try_from_vec(failures).map_or(Ok(pulls), Err)
+pub async fn inspect_images<'read>(
+    references: impl IntoIterator<Item = &'read Reference>,
+    held: Option<&SecretString>,
+    bound: NonZero<usize>,
+) -> HashMap<&'read Reference, Result<InspectedImage, ImageError>> {
+    let references = references.into_iter().collect::<HashSet<_>>();
+    if references.is_empty() {
+        return HashMap::new();
+    }
+    let anonymous = &Client::default();
+    let auth_config = &OnceLock::new();
+    let authenticated = &OnceLock::new();
+    let resolve = async |reference: &Reference| {
+        let ((digest, architectures), signer) = match inspect(anonymous, reference, &secrets::RegistryAuth::Anonymous).await {
+            Ok(found) => (found, None),
+            Err(ImageError::Manifest { source, .. }) if refused(&source) => {
+                let host = Registry::from(reference);
+                let decoded = auth_config.get_or_init(|| held.map_or_else(|| Ok(AuthConfig::default()), |text| text.expose_secret().parse::<AuthConfig>()));
+                let config = decoded.as_ref().map_err(|invalid| ImageError::Unsigned { reference: reference.whole(), host: host.clone(), source: Box::new(invalid.clone()) })?;
+                let credential = config.auths.get(&host).ok_or_else(|| {
+                    let within = Box::new(Subject::Secret(Secret::Named(literal!(VariableName, DOCKER_AUTH_CONFIG))));
+                    ImageError::Refused(nev![Refusal::Unresolved { subject: Subject::Image(reference.whole()), names: Subject::Registry(host.clone()), within }])
+                })?;
+                let auth = secrets::RegistryAuth::Basic(credential.user().to_owned(), credential.token().expose_secret().to_owned());
+                let found = inspect(authenticated.get_or_init(Client::default), reference, &auth).await?;
+                (found, Some(RegistryAuth { host, credential: credential.clone() }))
+            }
+            Err(failed) => return Err(failed),
+        };
+        let digest =
+            reference.digest().unwrap_or(&digest).parse::<Digest>().map_err(|source| ImageError::Misdigested { call: Call::Manifest { reference: reference.whole() }, found: digest, source })?;
+        Ok(InspectedImage { image: Image::pinned(reference, digest, signer), architectures })
+    };
+    stream::iter(references).map(async |reference| (reference, resolve(reference).await)).buffer_unordered(bound.get()).collect().await
+}
+
+pub(crate) const fn refused(source: &OciDistributionError) -> bool {
+    matches!(
+        source,
+        OciDistributionError::UnauthorizedError { .. }
+            | OciDistributionError::AuthenticationFailure { status: 401 | 403, .. }
+            | OciDistributionError::RegistryError { code: 401 | 403, .. }
+            | OciDistributionError::ServerError { code: 401 | 403, .. }
+    )
+}
+
+async fn inspect(client: &Client, reference: &Reference, auth: &secrets::RegistryAuth) -> Result<(String, Vec<Arch>), ImageError> {
+    let (manifest, digest) = client.pull_manifest(reference, auth).await.map_err(|source| ImageError::manifest(reference, source))?;
+    let mut manifest = Some(manifest);
+    let mut architectures = Vec::new();
+    let mut pending = Vec::new();
+    let mut visited = HashSet::from([digest.clone()]);
+    while let Some(found) = manifest.take() {
+        match found {
+            OciManifest::Image(image) if matches!(image.config.media_type.as_str(), IMAGE_CONFIG_MEDIA_TYPE | IMAGE_DOCKER_CONFIG_MEDIA_TYPE) => {
+                let mut bytes = Vec::new();
+                client.pull_blob(reference, &image.config, &mut bytes).await.map_err(|source| ImageError::manifest(reference, source))?;
+                let config = zirbana_document::read::<ImageConfiguration>(&bytes)
+                    .map_err(|source| ImageError::Undecoded { call: Call::Configuration { reference: reference.whole(), digest: image.config.digest }, source })?;
+                architectures.extend((config.os() == &Os::Linux).then(|| config.architecture().clone()));
+            }
+            OciManifest::ImageIndex(index) =>
+                for entry in index.manifests.into_iter().filter(|entry| entry.artifact_type.is_none()) {
+                    match (entry.media_type.as_str(), entry.platform) {
+                        (OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE, Some(platform)) => {
+                            architectures.extend((platform.os == Os::Linux).then_some(platform.architecture));
+                        }
+                        (OCI_IMAGE_INDEX_MEDIA_TYPE | IMAGE_MANIFEST_LIST_MEDIA_TYPE, _) | (OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE, None) => {
+                            pending.extend(visited.insert(entry.digest.clone()).then_some(entry.digest));
+                        }
+                        _ => {}
+                    }
+                },
+            OciManifest::Image(_) => {}
+        }
+        if let Some(child) = pending.pop() {
+            let target = reference.clone_with_digest(child);
+            manifest = Some(client.pull_manifest(&target, auth).await.map_err(|source| ImageError::manifest(&target, source))?.0);
+        }
+    }
+    architectures.sort_unstable_by_key(Arch::to_string);
+    architectures.dedup();
+    Ok((digest, architectures))
 }

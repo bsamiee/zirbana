@@ -16,7 +16,11 @@ derive_more = { workspace = true, features = ["display", "from_str"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 itertools.workspace = true
+microlp.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
 nonempty-collections.workspace = true
+petgraph = { workspace = true, features = ["graphmap", "std"] }
 secrecy.workspace = true
 thiserror.workspace = true
 url.workspace = true

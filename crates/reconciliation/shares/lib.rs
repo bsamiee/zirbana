@@ -5,10 +5,10 @@ use std::io;
 use std::path::PathBuf;
 use std::string::FromUtf8Error;
 
-use itertools::Itertools as _;
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use sysexits::ExitCode;
-use zirbana_document::{Generated, Member, Name, Refusal};
+use zirbana_document::{Days, Generated, Member, Name, Refusal};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -40,9 +40,11 @@ pub enum SharesError {
     Unkept { instance: Name, word: Generated },
     #[error("the store's record of `{instance}` holds no {word} of `{share}`")]
     Keyless { instance: Name, share: String, word: Generated },
-    #[error("database `{database}` holds version {installed} of the work schema, past version {} that this engine installs", zirbana_worker::version())]
-    Version { database: String, installed: i64 },
-    #[error("the work schema did not install in database `{database}`")]
+    #[error("PostgreSQL {kind} `{name}` exists without this project’s ownership")]
+    Occupied { kind: &'static str, name: String },
+    #[error("PostgreSQL configuration for `{database}` failed: {reason}")]
+    DatabaseConfiguration { database: String, reason: String },
+    #[error("could not reconcile the work schema in database `{database}`")]
     Work { database: String, source: zirbana_worker::WorkerError },
     #[error("{call} failed")]
     Postgres { call: Call, source: Box<sqlx::Error> },
@@ -56,6 +58,10 @@ pub enum SharesError {
     Incomplete { call: Call, field: &'static str },
     #[error("{call} answered JSON this engine cannot read")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("SeaweedFS cannot store the expiry of {days} for bucket `{bucket}`")]
+    Expiry { bucket: String, days: Days },
+    #[error("bucket `{bucket}` has a separate anonymous-access policy")]
+    PublicPolicy { bucket: String },
     #[error("`{}` holds no UTF-8 text", file.display())]
     Text { file: PathBuf, source: FromUtf8Error },
     #[error("could not walk the folder `{}`", folder.display())]
@@ -77,10 +83,13 @@ impl From<&SharesError> for ExitCode {
             SharesError::Unshared { member: _ } | SharesError::Toml(_) => Self::Software,
             SharesError::Work { database: _, source } if source.transient() => Self::Unavailable,
             SharesError::Refused(_)
+            | SharesError::Occupied { .. }
+            | SharesError::DatabaseConfiguration { .. }
             | SharesError::Unported { instance: _, port: _ }
             | SharesError::Unkept { instance: _, word: _ }
             | SharesError::Keyless { instance: _, share: _, word: _ }
-            | SharesError::Version { database: _, installed: _ }
+            | SharesError::Expiry { bucket: _, days: _ }
+            | SharesError::PublicPolicy { bucket: _ }
             | SharesError::Work { database: _, source: _ }
             | SharesError::Text { file: _, source: _ }
             | SharesError::Folder { folder: _, source: _ } => Self::DataErr,

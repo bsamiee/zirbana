@@ -1,31 +1,47 @@
-# [ZIRBANA]
+# Zirbana
 
-Zirbana is a software development kit for declaring a backend in code. Its engine reconciles machines, containers, services, apps, daemons, and background work with the project's definition.
+Declare a backend in TypeScript or Python. The Rust engine resolves what each app needs, builds its image, starts its services and connects the running app to them. Use the same definition for a local session and a detached deployment.
 
-Use `docs/BRIEF.md` for product scope, `docs/STANDARD.md` for checks, and `docs/ARCHITECTURE.md` for workspace layout.
+The guestbook is a working example. One Node process writes through PgBouncer to PostgreSQL 19. PostgreSQL generates UUIDv7 identifiers and indexes message searches with `pg_trgm`. The definition requests `pg_stat_statements` and the engine supplies the preload. The application only reads its generated database interface.
 
-## [01]-[DEVELOPMENT]
+## Run the guestbook from this checkout
 
-Run workspace checks from the repository root. Slow steps install locked JavaScript and Python dependencies.
-
-```sh
-nix develop -c hk check --all --slow
-```
-
-Run `nix run .#setup` once per clone to install Git hooks, link the lint baseline, and prepare the Python environment for editors. Run `dev-setup uv` from the development shell after `uv.lock` changes.
-
-Use `nix develop` for individual commands. Run `cargo xtask check` to check generated files. Use `pnpm install --frozen-lockfile` for standalone JavaScript work, `uv lock` to refresh the Python lockfile, or `uv build --wheel --package zirbana` to build the wheel.
-
-## [02]-[INTEGRATION]
-
-Nix supplies workspace tools. Docker cases on Linux need access to the rootful daemon at `/var/run/docker.sock`. On macOS, they use Zirbana's Lima guest. Use nextest profile `hosted-mac` on Macs without Docker or Lima.
-
-## [03]-[RELEASE_TRIAL]
-
-To install and run packaged releases locally, set `RUN_ID` to the Release workflow run, `VERSION` to its workspace version, and `RID` to your host's release platform (`osx-arm64`, `linux-arm64`, or `linux-x64`).
+From the repository root, enter the development shell and build the CLI and TypeScript package.
 
 ```sh
-ARTIFACTS="$(mktemp -d)"
-gh run download "$RUN_ID" --dir "$ARTIFACTS" --name npm-tarballs --name nuget-packages --name "platform-$RID"
-nix develop .#ci-install -c node live-tests/tests/engine_binary_arrives/verify.ts "$ARTIFACTS" "$RID" "$VERSION"
+nix develop
+pnpm install --frozen-lockfile
+pnpm exec tsc --build packages/javascript/zirbana
+cargo build --locked --bin zirbana
+export PATH="$PWD/target/debug:$PATH"
+cd examples/guestbook
+zirbana up
 ```
+
+Use a second terminal to write and read an entry. The local session owns the running processes.
+
+```sh
+curl --data-binary 'Hello from the guestbook' http://127.0.0.1:8080/
+curl 'http://127.0.0.1:8080/?q=guestbook'
+```
+
+## Deploy to a Linux machine
+
+The example names one machine `web`. Set `GUESTBOOK_HOST`, `GUESTBOOK_USER` and `GUESTBOOK_PORT` for SSH. Supply the private key text in `ZIRBANA_MACHINE_WEB_KEY`. Use a Linux account with Docker access or permission to install the machine prerequisites. The target needs room for the build, application and data volume.
+
+```sh
+zirbana plan production --json
+zirbana apply production
+zirbana connect machine:web production -- curl -fsS http://127.0.0.1:8080/
+zirbana logs api.web production --tail 20
+zirbana connect api.db production
+zirbana metrics production --json
+```
+
+The process listens on the remote machine's loopback address. It keeps serving after the CLI exits. Reapply from the same project and state store to update it. The default state lives under the invoking user's home directory. Keep that state with the deployment.
+
+## Deployment limits
+
+The current engine operates on individual machines. It can use direct SSH, attach to selected cloud instances, or request a DigitalOcean Droplet. Provider planning covers more targets than provisioning. Named apply rejects unsupported public routes, virtual network provisioning, hosted services, backup plans and cluster scheduling.
+
+A replacement can interrupt traffic when two versions need the same listener or writable volume. Restoring a previous container cannot undo committed database changes. The guestbook demonstrates the deployment path. Production data still needs an independent recovery strategy.

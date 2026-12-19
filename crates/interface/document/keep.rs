@@ -8,7 +8,7 @@ use http::uri::{InvalidUri, PathAndQuery};
 use nonempty_collections::NEVec;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, Error as _, MapAccess, Unexpected, Visitor};
+use serde::de::{Error, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeFromStr, DisplayFromStr, SerializeDisplay, serde_as};
@@ -110,12 +110,12 @@ impl<'de> Deserialize<'de> for Attempts {
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "`{}`, or a count above zero", Attempts::Unlimited.as_ref()) }
 
             fn visit_str<E>(self, v: &str) -> Result<Attempts, E>
-            where E: de::Error {
+            where E: Error {
                 v.parse().map_err(|strum::ParseError::VariantNotFound| E::invalid_value(Unexpected::Str(v), &self))
             }
 
             fn visit_u64<E>(self, v: u64) -> Result<Attempts, E>
-            where E: de::Error {
+            where E: Error {
                 match u32::try_from(v).map(NonZero::new) {
                     Ok(Some(count)) => Ok(Attempts::Count(count)),
                     Ok(None) | Err(TryFromIntError { .. }) => Err(E::invalid_value(Unexpected::Unsigned(v), &self)),
@@ -269,7 +269,7 @@ where P: Port
     const EXPECTED: &'static str = "`notify`, or one probe of `http`, `tcp`, or `exec` beside an optional `within`";
 
     fn word<E>(word: &str) -> Result<Self, E>
-    where E: de::Error {
+    where E: Error {
         (word == "notify").then_some(Self::Notify).ok_or_else(|| E::invalid_value(Unexpected::Str(word), &Self::EXPECTED))
     }
 

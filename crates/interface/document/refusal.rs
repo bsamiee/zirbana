@@ -2,7 +2,8 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use itertools::Itertools as _;
+use ipnet::IpNet;
+use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
 use url::ParseError;
 
@@ -117,6 +118,10 @@ pub enum Row {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 pub enum Subject {
+    #[display("network `{_0}`")]
+    Network(Name),
+    #[display("prefix `{_0}`")]
+    Prefix(IpNet),
     #[display("the backend")]
     Backend,
     #[display("`local`")]
@@ -163,6 +168,8 @@ impl From<&ZoneId> for Subject {
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Field {
+    #[display("prefix `{_0}`")]
+    Prefix(IpNet),
     #[display("a `keep.start`")]
     Start,
     #[display("a `keep.restart`")]
@@ -195,6 +202,12 @@ pub enum Field {
     Forms,
     #[display("`machines`")]
     Machines,
+    #[display("a `server`")]
+    Server,
+    #[display("`state`")]
+    State,
+    #[display("a `backup`")]
+    Backup,
     #[display("`routes`")]
     Routes,
     #[display("a `target`")]
@@ -223,8 +236,20 @@ pub enum Field {
     StructureFile(PathBuf),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum By {
+    #[display("which has host bits set. Use `{_0}`")]
+    HostBits(IpNet),
+    #[display("which overlaps `{_0}`")]
+    Overlap(IpNet),
+    #[display("outside the network's address space")]
+    Outside,
+    #[display("whose address family differs from subnet `{_0}`")]
+    AddressFamily(IpNet),
+    #[display("whose part and instance both specify placement")]
+    Ambiguous,
+    #[display("which overrides the connected route for `{_0}`")]
+    Connected(IpNet),
     #[display("which {_0} cannot honor")]
     Supervisor(Supervisor),
     #[display("which its member refuses as a spelling")]
@@ -235,8 +260,10 @@ pub enum By {
     Ephemeral,
     #[display("which `settings` holds as a secret, never written in code nor baked into a build")]
     Secret,
-    #[display("with no object storage form in the backend's `forms` to hold its state")]
-    NoStore,
+    #[display("which requires conditional PutObject unavailable on Backblaze B2")]
+    Conditional,
+    #[display("which shares the backend's state bucket")]
+    Backup,
     #[display("whose process or container states no `port`")]
     Port,
     #[display("other than `machine`, the one value this release runs")]
@@ -245,14 +272,16 @@ pub enum By {
     Several,
     #[display("where its environment holds no machine")]
     NoMachine,
-    #[display("with no `network` of the backend to join them")]
-    NoNetwork,
+    #[display("which requires provider capacity matching the selected server")]
+    Provider,
+    #[display("which requires a DigitalOcean region before allocation")]
+    Region,
     #[display("with no `zone` to answer under")]
     NoZone,
     #[display("two of which serve {_0}")]
     Twice(Served),
     #[display("which `{_0}` does not hold")]
-    Form(Form),
+    Form(Box<Form>),
     #[display("which the catalog does not name")]
     Catalog,
     #[display("left out, where it is a second instance of its member")]

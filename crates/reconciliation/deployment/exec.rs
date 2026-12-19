@@ -1,16 +1,14 @@
 use core::iter;
 use core::pin::pin;
-use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Report;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{self, Stdio};
 
-use futures::{StreamExt as _, stream};
-use itertools::{Either, Itertools as _};
+use futures::{StreamExt, stream};
 use nonempty_collections::NEVec;
 use rustix::buffer::spare_capacity;
 use rustix::fs::{Mode, OFlags, open};
@@ -18,16 +16,15 @@ use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
 use rustix::process::{Pid, Signal, getpgid, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{OptionalActions, isatty, tcgetattr, tcgetpgrp, tcgetwinsize, tcsetattr, tcsetwinsize};
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::ExposeSecret;
 use sysexits::ExitCode;
-use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::pipe::Receiver;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
-use zirbana_document::{App, Base, Document, Kind, Name, Owner, SYSTEM, Secret, Setting, Source, Subject, VariableName, reserved};
-use zirbana_plan::{Credential, Resources, Serving, connected, needed, resolved, unheld};
-use zirbana_state::ShareCredentials;
+use zirbana_document::{App, Base, Document, Kind, Name, SYSTEM, Source, reserved};
+use zirbana_plan::{Resources, connected, needed, resolved};
 
 use super::up::started;
 use crate::host::{Host, Run, processors, unread};
@@ -78,13 +75,9 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
     let ended = {
         let (found, names) = (document.apps.iter().find(|held| held.id.name() == app), document.apps.iter().map(|held| held.id.name().clone()));
         let app = found.ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(names.collect()) })?;
-        let (settings, secrets) = app.settings.iter().partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(key, setting)| match setting {
-            Setting::Plain(value) => Either::Left((VariableName::from(key), SecretString::from(value.clone()))),
-            Setting::Secret => Either::Right((Secret::Named(VariableName::from(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }))),
-        });
-        let caller = env::vars_os().filter_map(|(name, _)| name.to_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-        unheld(secrets, &caller, &Subject::Local).map_err(DeploymentError::Unset)?;
+        let settings = crate::application::settings(app)?;
         let Resources { containers, daemons: _, instances } = resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None })?;
+        crate::generate([app], &host.home)?;
         let parts = needed(app, instances);
         let sized = |of: BorrowedFd<'_>, controller: BorrowedFd<'_>| if isatty(of) { tcsetwinsize(controller, tcgetwinsize(of)?) } else { Ok(()) };
         let terminal = |of: BorrowedFd<'_>| -> io::Result<(Receiver, OwnedFd)> {
@@ -103,37 +96,29 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
         let bound = processors()?;
         let listened = |kind| signal(kind).map_err(failed(Operation::Signal));
         let (mut interrupted, mut terminated, mut resized) = (listened(SignalKind::interrupt())?, listened(SignalKind::terminate())?, listened(SignalKind::window_change())?);
-        let holding = run
+        let mut holding = run
             .bounded(async || {
                 if parts.is_empty() {
                     tended(&host.home, bound).await;
                     Ok(None)
                 } else {
-                    started(document, host, &containers, &parts, bound).await.map(Some)
+                    Box::pin(started(document, host, &containers, &parts, crate::up::SessionMode::Exec, bound)).await.map(Some)
                 }
             })
             .await?;
-        let serving = holding.iter().flat_map(|held| &held.record.instances).map(|(instance, kept)| {
-            let credentials = kept.shares.iter().map(|(spelling, share)| (spelling.as_str(), share));
-            let credentials = credentials.map(|(spelling, share)| {
-                (
-                    spelling,
-                    match share {
-                        ShareCredentials::Login { password } | ShareCredentials::Migrated { password, migrator: _ } => Credential::Password(password),
-                        ShareCredentials::Key { id, secret } => Credential::Key { id, secret },
-                    },
-                )
-            });
-            (instance.clone(), Serving { ports: &kept.ports, credentials: credentials.collect() })
-        });
-        let shares = connected(app, &parts, &serving.collect::<BTreeMap<_, _>>())?;
+        let serving = holding.as_ref().map_or_else(Default::default, |held| crate::services::serving(&held.record));
+        let shares = connected(app, &parts, &serving, zirbana_plan::Access::Loopback)?;
         let observed = local_telemetry(&document.backend, app, process::id());
         let (stdout, stderr) = (io::stdout(), io::stderr());
         let opened = |of| terminal(of).map_err(failed(Operation::Terminal));
         let ((out, out_terminal), (err, err_terminal)) = (opened(stdout.as_fd())?, opened(stderr.as_fd())?);
         let mut child = {
             let mut spawned = Command::new(program);
-            let variables = iter::chain(&shares, &settings).map(|(name, value)| (name.as_ref(), value.expose_secret()));
+            env::vars_os().filter(|(name, _)| name.as_encoded_bytes().starts_with(b"ZIRBANA_APP_")).for_each(|(name, _)| {
+                spawned.env_remove(name);
+            });
+            spawned.envs(settings.iter().map(|(name, value)| (name.as_ref(), value)));
+            let variables = shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret()));
             spawned.args(arguments).envs(variables).envs(observed.iter().map(|(name, value)| (*name, value.as_str())));
             spawned.stdout(Stdio::from(out_terminal)).stderr(Stdio::from(err_terminal));
             spawned.kill_on_drop(true).spawn().map_err(failed(Operation::Run))?
@@ -152,7 +137,13 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
         };
         let reported = |failure: DeploymentError| tracing::error!(failure = %Report::new(&failure), "`exec` keeps its command's status");
         let exited = CancellationToken::new();
-        let waited = async {
+        let disconnected = async {
+            match holding.as_mut() {
+                Some(started) => started.wait().await,
+                None => core::future::pending().await,
+            }
+        };
+        let wait = async {
             let _exited = exited.drop_guard_ref();
             let signals = (&mut child, &mut interrupted, &mut terminated, &mut resized);
             let events = stream::unfold(signals, async |(running, sigint, sigterm, sigwinch)| {
@@ -169,11 +160,15 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
             });
             pin!(events.filter_map(async |status| status).fuse()).select_next_some().await
         };
-        let (out_relayed, err_relayed, waited) = tokio::join!(relayed(&out, tokio::io::stdout(), &exited), relayed(&err, tokio::io::stderr(), &exited), waited);
-        let (out_written, err_written, ended) = (out_relayed?, err_relayed?, waited?);
-        [out_written, err_written].into_iter().filter_map(Result::err).for_each(|source| reported(failed(Operation::Output)(source)));
+        let finished = async { tokio::join!(relayed(&out, tokio::io::stdout(), &exited), relayed(&err, tokio::io::stderr(), &exited), wait) };
+        let (outcome, diagnostics, status) = tokio::select! {
+            biased;
+            ended = finished => ended,
+            failure = disconnected => return Err(failure),
+        };
+        [outcome, diagnostics].into_iter().for_each(|relayed| relayed.and_then(|written| written.map_err(failed(Operation::Output))).unwrap_or_else(reported));
         drop(holding);
-        ended
+        status?
     };
     let code = match (ended.code(), ended.signal()) {
         (Some(code), _) => code,

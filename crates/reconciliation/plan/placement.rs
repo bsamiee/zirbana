@@ -9,7 +9,7 @@ use zirbana_document::{
 };
 
 use crate::Resources;
-use crate::instances::{Hosting, Instance, Placed, instances};
+use crate::instances::{Hosting, Instance, InstanceIdentity, Placed, collisions, instances};
 use crate::keep::kept;
 use crate::processes::{Run, processes};
 use crate::resolution::{split, twice};
@@ -40,7 +40,7 @@ pub(crate) struct MachinePlace<Machines> {
 
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement, NEVec<Refusal>> {
     fn routes<'document>(document: &'document Document, environment: &'document Environment) -> (Vec<Routed>, impl Iterator<Item = Refusal>) {
-        let Document { schema: _, backend: _, network: _, forms: _, local: _, apps, environments, timeout: _ } = document;
+        let Document { schema: _, backend: _, network: _, state: _, forms: _, local: _, apps, environments, timeout: _ } = document;
         let key = |stated: &Routed| Subject::from(Row::Route { zone: stated.zone.clone(), subdomain: stated.subdomain.clone(), path: None });
         let address = |of: &Environment, route: Route| match answered(of, &route) {
             Ok(name) => (name.map(|(zone, subdomain)| Routed { zone, subdomain, route }), Vec::new()),
@@ -77,14 +77,15 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
             (Routing::Direct, Hosting::Machine { member: _, on: _ } | Hosting::Vendor(_)) | (Routing::Proxied, Hosting::Vendor(_)) => false,
         });
         let served = if fronted || !routes.is_empty() { environment.machines.as_slice() } else { &[] };
+        let name = zirbana_document::instance(category);
         served.iter().map(move |machine| {
             let form = Hosting::Machine { member, on: machine.id.clone() };
-            Instance { category, shares: Vec::new(), placed: Placed { id: None, form, .. } }
+            Instance { identity: InstanceIdentity::Derived(name.clone()), category, shares: Vec::new(), placed: Placed { form, .. } }
         })
     }
     let within = Subject::from(&environment.id);
-    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|&form| zirbana_document::hosted(form).serves));
-    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|&form| zirbana_document::hosted(form).serves));
+    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_document::hosted(form).serves));
+    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|form| zirbana_document::hosted(form).serves));
     let members = twice(within.clone(), Field::Members, environment.members.iter().map(|&stated| Served::Category(membered(stated).0)));
     let doubled = iter::chain(backend, forms).chain(members);
     let here = runs(&document.apps, environment);
@@ -107,9 +108,10 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
             let (containers, daemons, held) = kept(&environment.containers, &environment.daemons, Os::Linux, Scope::System, &within, machine);
             let (instances, placing) = instances(document, environment, shares);
             let (routes, clashes) = routes(document, environment);
-            let refused = doubled.chain(held).chain(requested).chain(placing).chain(clashes).chain(running).collect();
             let fronting = proxies(environment, &routes, &instances);
-            let instances = iter::chain(instances, fronting).collect();
+            let instances = iter::chain(instances, fronting).collect::<Vec<_>>();
+            let names = collisions(&instances, &within, |placed| matches!(placed.form, Hosting::Machine { .. }));
+            let refused = doubled.chain(held).chain(requested).chain(placing).chain(clashes).chain(running).chain(names).collect();
             NEVec::try_from_vec(refused).map_or(Ok(Placement { resources: Resources { containers, daemons, instances }, processes, routes }), Err)
         }
     }

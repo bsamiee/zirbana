@@ -2,22 +2,22 @@ use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 use std::error::Report;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use futures::future::OptionFuture;
 use futures::stream::{self, FuturesUnordered};
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{SinkExt, StreamExt};
 use jsonrpsee_types::{ErrorObject, ErrorObjectOwned, Id, Response, ResponsePayload};
 use nonempty_collections::NEVec;
 use rustix::process::{Resource, Rlimit};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
 use tokio_util::codec::Framed;
 use zirbana_deployment::{DeploymentError, Printed, VERSION, codec, locked, printed, processors, tried};
-use zirbana_docker::{Docker, DockerError, endpoint, local, removed};
+use zirbana_docker::{Docker, DockerError, SessionHome, local, removed, unlink_socket};
 use zirbana_document::{HoldParams, Label, SYSTEM, ServeMethod};
 use zirbana_plan::{EngineHome, Own, kept};
 
@@ -33,29 +33,54 @@ pub fn serve(home: &Path, due: Duration, idle: Duration) -> Result<(), SessionEr
         error
     };
     rustix::process::setsid().map_err(|errno| failed(SessionError::Io { operation: Operation::Detach, source: errno.into() }))?;
-    let (socket, lock) = (kept(EngineHome::User(home), Own::Socket { version: VERSION }), kept(EngineHome::User(home), Own::SessionLock { version: VERSION }));
+    let home = EngineHome::User(home);
+    let (socket, lock) = (kept(home, Own::Socket { version: VERSION }), kept(home, Own::SessionLock { version: VERSION }));
     let files = rustix::process::getrlimit(Resource::Nofile);
     let raised = rustix::process::setrlimit(Resource::Nofile, Rlimit { current: files.maximum, ..files });
     raised.map_err(|errno| failed(SessionError::Io { operation: Operation::Files, source: errno.into() }))?;
     let held = tried(&lock, fs_err::File::try_lock).map_err(|error| failed(error.into()))?.ok_or_else(|| failed(SessionError::Locked { lock }))?;
     let (runtime, bound) = (runtime().map_err(failed)?, processors().map_err(|error| failed(error.into()))?);
-    let _exiting = runtime.block_on(async {
+    let outcome = runtime.block_on(async {
+        let failed_cleanup = |failures: NEVec<DockerError>| failures.iter().for_each(|error| tracing::warn!(error = %Report::new(error), "could not remove an object of a session"));
         let listening = async {
-            let reached = local(SYSTEM, EngineHome::User(home)).await.map_err(DeploymentError::from)?;
-            let docker = reached.ok_or_else(|| DeploymentError::from(DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(home)) }))?;
+            let owner = SessionHome::new(home).map_err(DeploymentError::from)?;
+            let reached = local(SYSTEM, home).await.map_err(DeploymentError::from)?;
+            let docker = reached.ok_or_else(|| DeploymentError::from(zirbana_docker::stopped(SYSTEM, home)))?;
+            let signals = (signal(SignalKind::terminate()), signal(SignalKind::hangup()));
             let unbound = |source| SessionError::Io { operation: Operation::Listen(socket.clone()), source };
-            fs_err::tokio::remove_file(&socket).await.or_else(|error| (error.kind() == ErrorKind::NotFound).ok_or(error)).map_err(unbound)?;
-            Ok::<_, SessionError>((UnixListener::bind(&socket).map_err(unbound)?, docker))
+            let (terminate, hangup) = (signals.0.map_err(unbound)?, signals.1.map_err(unbound)?);
+            unlink_socket(&socket).await.map_err(DeploymentError::from)?;
+            removed(&docker, &owner, None, bound).await.err().into_iter().for_each(failed_cleanup);
+            Ok::<_, SessionError>((UnixListener::bind(&socket).map_err(unbound)?, docker, owner, terminate, hangup))
         };
-        let (listener, docker) = listening.await.map_err(failed)?;
-        reported(ResponsePayload::success("listening"))?;
-        served(listener, &docker, home, &socket, bound, Counts::new(Instant::now().into_std(), due, idle)).await
-    })?;
+        let (listener, docker, owner, mut terminate, mut hangup) = listening.await.map_err(failed)?;
+        let guard = kept(home, Own::SocketLock { version: VERSION });
+        let stopping = async {
+            tokio::select! {
+                _ = terminate.recv() => (),
+                _ = hangup.recv() => (),
+            }
+            locked(guard.clone(), fs_err::File::lock).await.map_err(SessionError::from)
+        };
+        let running = async {
+            reported(ResponsePayload::success("listening"))?;
+            tokio::select! {
+                outcome = served(listener, &docker, &owner, home, bound, Counts::new(Instant::now().into_std(), due, idle)) => outcome,
+                taken = stopping => taken,
+            }
+        };
+        let outcome = running.await;
+        let guarding = OptionFuture::from(outcome.is_err().then(|| locked(guard, fs_err::File::lock))).await.transpose();
+        let unlinked = unlink_socket(&socket).await.map_err(DeploymentError::from).map_err(SessionError::from);
+        removed(&docker, &owner, None, bound).await.err().into_iter().for_each(failed_cleanup);
+        outcome.map(drop).and(guarding.map(drop).map_err(SessionError::from)).and(unlinked)
+    });
+    runtime.shutdown_background();
     drop(held);
-    Ok(())
+    outcome
 }
 
-async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &Path, bound: NonZero<usize>, initial_counts: Counts) -> Result<fs_err::File, SessionError> {
+async fn served(listener: UnixListener, docker: &Docker, owner: &SessionHome, home: EngineHome<'_>, bound: NonZero<usize>, initial_counts: Counts) -> Result<fs_err::File, SessionError> {
     let ((hold, pending_holds), (close, closed_labels)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
     let asked = |line: &str| -> (Id<'static>, Result<Label, ErrorObjectOwned>) {
         let (id, parsed) = requested::<ServeMethod>(line);
@@ -100,9 +125,9 @@ async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &P
             Ok(()) | Err(SendError(_)) => (),
         }
     };
-    let guard = kept(EngineHome::User(home), Own::SocketLock { version: VERSION });
+    let guard = kept(home, Own::SocketLock { version: VERSION });
     let remove = async |label: Label| {
-        match removed(docker, label.as_ref(), bound).await {
+        match removed(docker, owner, Some(label.as_ref()), bound).await {
             Ok(()) => tracing::info!(%label, "removed its objects"),
             Err(failures) => NEVec::<DockerError>::iter(&failures).for_each(|failure| tracing::error!(%label, failure = %Report::new(failure), "could not remove an object")),
         }
@@ -138,10 +163,7 @@ async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &P
             Ok(()) | Err(()) => (),
         });
         let (exiting, done) = match (exited, counts.idle(now), exiting) {
-            (Some(taken), true, _) => {
-                fs_err::tokio::remove_file(socket).await.map_err(DeploymentError::from)?;
-                (None, Some(taken))
-            }
+            (Some(taken), true, _) => (None, Some(taken)),
             (None, true, None) => (Some(Box::pin(locked(guard.clone(), fs_err::File::lock))), None),
             (_, _, pending) => (pending, None),
         };

@@ -1,1 +1,0 @@
-{ "name": "lone", "version": "1.0.0", "engines": { "node": "^24" }, "packageManager": "pnpm@12.23.0", "scripts": { "build": "node build.js" } }

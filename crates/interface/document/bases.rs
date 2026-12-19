@@ -70,7 +70,7 @@ pub struct Package {
         setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key("settings"))]
+    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key { field: "settings", tag: None })]
     pub env: BTreeMap<VariableName, Key>,
 }
 
@@ -94,7 +94,7 @@ pub struct Dotnet {
         setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key("settings"))]
+    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key { field: "settings", tag: None })]
     pub env: BTreeMap<VariableName, Key>,
 }
 
@@ -121,7 +121,7 @@ pub struct Crate {
         setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key("settings"))]
+    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key { field: "settings", tag: None })]
     pub env: BTreeMap<VariableName, Key>,
 }
 

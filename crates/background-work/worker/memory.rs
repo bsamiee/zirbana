@@ -1,8 +1,8 @@
 use core::num::NonZero;
 use core::time::Duration;
 use core::{iter, mem};
-use std::collections::BTreeMap;
-use std::collections::btree_map::OccupiedEntry;
+use std::collections::btree_map::{Entry, OccupiedEntry};
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use serde_json::value::{RawValue, to_raw_value};
@@ -261,14 +261,20 @@ impl Memory {
     }
 
     fn emit(&mut self, name: String, payload: Box<RawValue>, now: Instant) -> usize {
-        let waiting = self.jobs.iter().filter(|(_, job)| {
-            let suspended = matches!(job.state, State::Waiting { visible: _, delivery: None });
-            suspended && job.ops.iter().any(|op| op.kind == OperationKind::Wait && op.name == name && matches!(op.phase, Phase::Pending { deadline: _ }))
-        });
-        let woken = waiting.map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        woken.iter().for_each(|id| self.wake(id, now));
-        self.events.entry(name).or_insert((now, payload));
-        woken.len()
+        match self.events.entry(name) {
+            Entry::Occupied(_) => 0,
+            Entry::Vacant(entry) => {
+                let event = entry.key();
+                let waiting = self.jobs.iter().filter(|(_, job)| {
+                    let suspended = matches!(job.state, State::Waiting { visible: _, delivery: None });
+                    suspended && job.ops.iter().any(|op| op.kind == OperationKind::Wait && &op.name == event && matches!(op.phase, Phase::Pending { deadline: _ }))
+                });
+                let woken = waiting.map(|(id, _)| id.clone()).collect::<Vec<_>>();
+                entry.insert((now, payload));
+                woken.iter().for_each(|id| self.wake(id, now));
+                woken.len()
+            }
+        }
     }
 
     // --- [READ]
@@ -318,7 +324,15 @@ impl Memory {
     fn sweep(&mut self, now: Instant) {
         now.checked_sub(self.retention).into_iter().for_each(|horizon| {
             let kept = self.finished.split_off(&(horizon, u64::MAX));
-            self.events.retain(|_, (at, _)| *at >= horizon);
+            let awaited = self
+                .jobs
+                .values()
+                .filter(|job| matches!(job.state, State::Waiting { visible: _, delivery: _ }))
+                .flat_map(|job| &job.ops)
+                .filter(|op| op.kind == OperationKind::Wait && matches!(op.phase, Phase::Pending { deadline: _ }))
+                .map(|op| op.name.as_str())
+                .collect::<BTreeSet<_>>();
+            self.events.retain(|name, (at, _)| *at >= horizon || awaited.contains(name.as_str()));
             mem::replace(&mut self.finished, kept).into_values().for_each(|id| drop(self.jobs.remove(&id)));
         });
     }

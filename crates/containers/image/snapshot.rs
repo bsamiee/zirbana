@@ -1,28 +1,24 @@
-use core::future::ready;
 use core::iter;
-use core::net::{Ipv4Addr, SocketAddr};
-use core::num::{NonZero, ParseIntError};
-use core::ops::RangeInclusive;
+use core::num::NonZero;
+use core::ops::ControlFlow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::error::Report;
 use std::ffi::{OsStr, OsString};
 use std::fs::FileType;
 use std::io;
-use std::net::TcpStream;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::{Output, Stdio};
 
-use futures::{StreamExt as _, future, stream};
-use gix::bstr::{BStr, BString, ByteSlice as _};
+use futures::{StreamExt, future, stream};
+use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::tree::Core;
 use gix::date::parse::TimeBuf;
 use gix::diff::index::Action;
 use gix::index::entry::Stage;
 use gix::object::tree::EntryKind;
 use gix::object::tree::diff::ChangeDetached;
+use gix::objs::tree::EntryRef;
 use gix::progress::Discard;
 use gix::refs::transaction::PreviousValue;
 use gix::status::UntrackedFiles;
@@ -31,26 +27,26 @@ use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 use gix::status::tree_index::TrackRenames;
 use gix::submodule::Status;
 use gix::submodule::config::Ignore;
+use gix::traverse::tree::{Recorder, Visit};
 use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source;
 use gix::{ObjectId, Repository};
 use hmac_sha256::Hash;
-use itertools::Itertools as _;
+use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
-use sysctl::{Ctl, Sysctl as _};
-use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::task;
-use tokio_util::task::AbortOnDropHandle;
 use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, Subfolder, kept};
 
-use crate::{ImageError, SnapshotRefusal};
+use crate::{ImageError, SnapshotRefusal, closure};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const SNAPSHOTS: &str = "refs/zirbana/snapshots/";
+
+pub(crate) fn build_ref(commit: ObjectId) -> String { format!("{SNAPSHOTS}commits/{commit}") }
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -66,17 +62,164 @@ pub struct Snapshot {
     pub repository: PathBuf,
 }
 
+#[derive(Debug)]
+pub struct WorkingTree {
+    tree: ObjectId,
+    prefix: PathBuf,
+    checkout: PathBuf,
+    repository: PathBuf,
+    refused: Vec<(BString, SnapshotRefusal)>,
+}
+
+struct Captured {
+    tree: ObjectId,
+    head: ObjectId,
+    revision: Option<ObjectId>,
+    working: Option<ObjectId>,
+    entered: BTreeMap<BString, ChangedPath>,
+    refused: Vec<(BString, SnapshotRefusal)>,
+    prefix: PathBuf,
+    patterns: Vec<BString>,
+}
+
+struct TreeEntries<F> {
+    paths: Recorder,
+    observe: F,
+}
+
+impl<F> Visit for TreeEntries<F>
+where F: FnMut(&BStr, &EntryRef<'_>) -> ControlFlow<(), bool>
+{
+    fn pop_back_tracked_path_and_set_current(&mut self) { self.paths.pop_back_tracked_path_and_set_current(); }
+
+    fn pop_front_tracked_path_and_set_current(&mut self) { self.paths.pop_front_tracked_path_and_set_current(); }
+
+    fn push_back_tracked_path_component(&mut self, component: &BStr) { self.paths.push_back_tracked_path_component(component); }
+
+    fn push_path_component(&mut self, component: &BStr) { self.paths.push_path_component(component); }
+
+    fn pop_path_component(&mut self) { self.paths.pop_path_component(); }
+
+    fn visit_tree(&mut self, entry: &EntryRef<'_>) -> ControlFlow<(), bool> { (self.observe)(self.paths.path(), entry) }
+
+    fn visit_nontree(&mut self, entry: &EntryRef<'_>) -> ControlFlow<(), bool> { (self.observe)(self.paths.path(), entry) }
+}
+
+impl WorkingTree {
+    pub async fn capture(home: &Path, folder: &Path) -> Result<Self, NEVec<ImageError>> {
+        capture(home, folder, Vec::new(), |repo, Captured { tree, prefix, refused, .. }, _| {
+            Ok(Ok(Self { tree, prefix, checkout: repo.git_dir().to_owned(), repository: repo.common_dir().to_owned(), refused }))
+        })
+        .await
+    }
+
+    pub async fn closure_files(&self) -> Result<BTreeMap<String, Vec<u8>>, ImageError> {
+        let (location, prefix, tree) = (self.checkout.clone(), self.prefix.clone(), self.tree);
+        task::spawn_blocking(move || -> Result<_, ImageError> {
+            let repository = gix::open(location)?;
+            let root = repository.find_tree(tree)?;
+            let selected = if prefix.as_os_str().is_empty() { Some(root) } else { root.lookup_entry_by_path(prefix)?.map(|entry| repository.find_tree(entry.object_id())).transpose()? };
+            selected.map_or_else(
+                || Ok(BTreeMap::new()),
+                |subtree| {
+                    let mut inputs = Vec::new();
+                    let observe = |path: &BStr, entry: &EntryRef<'_>| {
+                        let directory = entry.mode.is_tree();
+                        if (directory || entry.mode.is_blob()) && closure::reads(Path::new(OsStr::from_bytes(path)), directory) {
+                            inputs.push((path.to_owned(), (!directory).then(|| entry.oid.to_owned())));
+                        }
+                        ControlFlow::Continue(true)
+                    };
+                    subtree.traverse().depthfirst(&mut TreeEntries { paths: Recorder::default(), observe })?;
+                    inputs
+                        .into_iter()
+                        .map(|(path, blob)| {
+                            let text = path.to_str().map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?.to_owned();
+                            let bytes = blob.map(|id| repository.find_blob(id).map(|mut contents| contents.take_data())).transpose()?.unwrap_or_default();
+                            Ok((text, bytes))
+                        })
+                        .collect()
+                },
+            )
+        })
+        .await
+        .map_err(io::Error::from)?
+    }
+
+    pub async fn scoped(&self, inputs: BTreeSet<PathBuf>) -> Result<Snapshot, NEVec<ImageError>> {
+        let (directory, prefix, tree) = (self.repository.clone(), self.prefix.clone(), self.tree);
+        let whole = inputs.contains(Path::new(""));
+        let paths = inputs
+            .iter()
+            .filter(|input| !input.ancestors().skip(1).any(|above| inputs.contains(above)))
+            .map(|input| prefix.components().chain(input.components()).collect::<PathBuf>())
+            .collect::<Vec<_>>();
+        let refused = self
+            .refused
+            .iter()
+            .filter(|(path, _)| {
+                let path = Path::new(OsStr::from_bytes(path));
+                paths.iter().any(|input| path.starts_with(input))
+            })
+            .cloned()
+            .collect();
+        NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(ImageError::Unsnapped { refused }))?;
+        let checkout = self.checkout.clone();
+        let runtime = Handle::current();
+        let scoped = task::spawn_blocking(move || -> Result<Result<Snapshot, NEVec<ImageError>>, ImageError> {
+            let repository = gix::open(&checkout)?;
+            let source = repository.find_tree(tree)?;
+            let selected_tree = if whole && prefix.as_os_str().is_empty() {
+                tree
+            } else {
+                let mut selected = repository.edit_tree(ObjectId::empty_tree(repository.object_hash()))?;
+                for path in paths {
+                    let entry = source.lookup_entry_by_path(&path)?.ok_or_else(|| ImageError::Unanswered { subject: path.display().to_string() })?;
+                    selected.upsert(path.as_os_str().as_bytes().as_bstr(), entry.mode().kind(), entry.object_id())?;
+                }
+                selected.write()?.detach()
+            };
+            let mut submodules = false;
+            let observe = |_: &BStr, entry: &EntryRef<'_>| {
+                submodules = entry.mode.is_commit();
+                if submodules { ControlFlow::Break(()) } else { ControlFlow::Continue(true) }
+            };
+            repository.find_tree(selected_tree)?.traverse().depthfirst(&mut TreeEntries { paths: Recorder::default().track_location(None), observe })?;
+            let tree = match (submodules && selected_tree != tree).then(|| source.lookup_entry_by_path(".gitmodules")).transpose()?.flatten() {
+                Some(modules) => {
+                    let mut with_modules = repository.edit_tree(selected_tree)?;
+                    with_modules.upsert(b".gitmodules".as_bstr(), modules.mode().kind(), modules.object_id())?;
+                    with_modules.write()?.detach()
+                }
+                None => selected_tree,
+            };
+            if submodules {
+                let (_, failed) = reachable_submodules(&repository, tree, |_| true, &runtime, Vec::new())?;
+                if let Some(failed) = NEVec::try_from_vec(failed) {
+                    return Ok(Err(failed));
+                }
+            }
+            let signature = gix::actor::Signature { name: env!("CARGO_PKG_NAME").into(), email: "build@zirbana.invalid".into(), time: gix::date::Time::default() };
+            let mut date = TimeBuf::default();
+            let signer = signature.to_ref(&mut date);
+            let commit = repository.new_commit_as(signer, signer, "Application build inputs", tree, iter::empty::<ObjectId>())?.id;
+            let reference = build_ref(commit);
+            if repository.try_find_reference(&reference)?.is_none() {
+                repository.reference(reference.as_str(), commit, PreviousValue::Any, "application build inputs")?;
+            }
+            Ok(Ok(Snapshot { tree, commit, revision: None, epoch: Timestamp::UNIX_EPOCH, entered: BTreeMap::new(), submodules, prefix, repository: directory }))
+        })
+        .await
+        .map_err(io::Error::from)
+        .map_err(ImageError::from)?;
+        scoped?
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangedPath {
     Blob { size: u64 },
     Commit { id: ObjectId },
-}
-
-#[derive(Debug)]
-pub struct RepositoryServer {
-    pub port: u16,
-    pub path: String,
-    pub accepting: AbortOnDropHandle<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +255,29 @@ impl Entry {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Result<Snapshot, NEVec<ImageError>> {
-    fn map_submodules(repo: &Repository) -> Result<BTreeMap<BString, gix::Submodule<'_>>, gix::Error> { repo.submodules()?.into_iter().flatten().map(|module| Ok((module.path()?, module))).collect() }
+    capture(home, folder, pathspecs, |mut repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }, handle| {
+        let (submodules, failures) = {
+            let index = repo.index_or_empty()?;
+            let mut pathspec = repo.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
+            reachable_submodules(&repo, tree, |path| pathspec.is_included(path, Some(true)), handle, refused)?
+        };
+        if let Some(failures) = NEVec::try_from_vec(failures) {
+            return Ok(Err(failures));
+        }
+        let commit = name_snapshot(&mut repo, tree, head, revision, working)?;
+        let dated = revision.unwrap_or(commit);
+        let epoch = Timestamp::from_second(repo.find_commit(dated)?.time()?.seconds).map_err(|source| ImageError::Dated { commit: dated, source })?;
+        Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix, repository: repo.common_dir().to_owned() }))
+    })
+    .await
+}
+
+async fn capture<T: Send + 'static>(
+    home: &Path,
+    folder: &Path,
+    pathspecs: Vec<String>,
+    finish: impl FnOnce(Repository, Captured, &Handle) -> Result<Result<T, NEVec<ImageError>>, ImageError> + Send + 'static,
+) -> Result<T, NEVec<ImageError>> {
     fn read_change(repo: &Repository, kind: EntryKind, id: ObjectId) -> Result<ChangedPath, gix::Error> {
         match kind {
             EntryKind::Commit => Ok(ChangedPath::Commit { id }),
@@ -249,8 +414,8 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
             };
             match update {
                 None => Ok(()),
-                Some((path, None)) if stored(path.as_bstr())? => {
-                    refused.push((path, SnapshotRefusal::Stored));
+                Some((path, entry)) if stored(path.as_bstr())? => {
+                    refused.extend(entry.is_none().then_some((path, SnapshotRefusal::Stored)));
                     Ok(())
                 }
                 Some((path, entry)) => {
@@ -279,116 +444,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let recorded = entered.map(|(location, kind, id)| Ok((location, read_change(repo, kind, id)?)));
         Ok((tree, recorded.collect::<Result<_, gix::Error>>()?))
     }
-    fn link_submodules(
-        repo: &Repository,
-        tree: ObjectId,
-        pathspec: &mut gix::Pathspec<'_>,
-        modules: &BTreeMap<BString, gix::Submodule<'_>>,
-    ) -> Result<(bool, Vec<(BString, SnapshotRefusal)>, BTreeMap<BString, Vec<BString>>), ImageError> {
-        fn list_gitlinks(
-            repository: &Repository,
-            tree: ObjectId,
-            modules: &BTreeMap<BString, gix::Submodule<'_>>,
-        ) -> Result<Vec<(BString, Result<gix::Url, SnapshotRefusal>, Option<Repository>, ObjectId)>, gix::Error> {
-            let held = repository.find_tree(tree)?;
-            if let Some(object) = held.find_entry(".gitmodules").map(|entry| entry.object()).transpose()? {
-                let file = gix::submodule::File::from_bytes(&object.data, None::<PathBuf>, &gix::config::File::default())?;
-                let located = |name: &BStr| match file.config().string_by("submodule", Some(name), "url") {
-                    Some(written) if written.contains(&0) => Ok(Err(SnapshotRefusal::Nul)),
-                    Some(_) | None => file.url(name).map(Ok),
-                };
-                let gitlinks = file.names().map(|name| {
-                    let path = file.path(name)?;
-                    let gitlink = held.lookup_entry(path.split(|&byte| byte == b'/'))?.filter(|entry| entry.mode().is_commit());
-                    gitlink.map(|entry| Ok::<_, gix::Error>((path.clone(), located(name)?, modules.get(&path).map(gix::Submodule::open).transpose()?.flatten(), entry.object_id()))).transpose()
-                });
-                gitlinks.filter_map(Result::transpose).collect()
-            } else {
-                Ok(Vec::new())
-            }
-        }
-        let top = list_gitlinks(repo, tree, modules)?.into_iter().filter(|(path, _, _, _)| pathspec.is_included(path.as_bstr(), Some(true)));
-        let mut pending = top.map(|(path, address, opened, gitlink)| (path, address, opened, gitlink, None)).collect::<VecDeque<_>>();
-        let submodules = !pending.is_empty();
-        let mut seen = HashSet::new();
-        let mut links = iter::from_fn(|| {
-            let (path, address, opened, gitlink, base) = pending.pop_front()?;
-            let link: Result<_, gix::Error> = try {
-                let relative = address.as_ref().ok().filter(|url| matches!(url.scheme, Scheme::File) && Path::new(OsStr::from_bytes(&url.path)).is_relative());
-                let resolved = base.zip(relative).map(|(superproject, url): (gix::Url, _)| {
-                    url::Url::parse(&format!("{}/", superproject.to_bstring().to_str_lossy().trim_end_matches('/'))).and_then(|parent| parent.join(&url.path.to_str_lossy()))
-                });
-                let reached = match (address, resolved) {
-                    (Err(reason), _) => Err(reason),
-                    (Ok(address), _) if matches!(address.scheme, Scheme::Http | Scheme::Https | Scheme::Git) => Ok(address),
-                    (Ok(_), Some(Ok(joined))) => Ok(gix::url::parse(joined.as_str())?),
-                    (Ok(_), Some(Err(source))) => Err(SnapshotRefusal::Unresolved(source)),
-                    (Ok(_), None) => Err(SnapshotRefusal::Unreached),
-                };
-                let nested = opened.filter(|_| reached.is_ok() && seen.insert(gitlink));
-                let object = nested.as_ref().map(|checkout| checkout.try_find_object(gitlink)).transpose()?.flatten();
-                let children = match (&reached, nested.as_ref(), object) {
-                    (Ok(remote), Some(nested), Some(object)) => {
-                        let below = object.try_into_commit()?.tree_id()?.detach();
-                        let beneath = map_submodules(nested)?;
-                        Some((remote, list_gitlinks(nested, below, &beneath)?))
-                    }
-                    (Ok(_) | Err(_), _, _) => None,
-                };
-                let inner = children.into_iter().flat_map(|(remote, links)| iter::repeat(remote).zip(links));
-                pending.extend(inner.map(|(remote, (within, located, checkout, held))| {
-                    let joined = BString::from([path.as_slice(), b"/", within.as_slice()].concat());
-                    (joined, located, checkout, held, Some(remote.clone()))
-                }));
-                (path, reached)
-            };
-            Some(link)
-        });
-        let (refused, remotes) = links.try_fold((Vec::new(), BTreeMap::<BString, Vec<BString>>::new()), |(mut refused, mut remotes), link| {
-            let (path, reached) = link?;
-            match reached {
-                Ok(remote) => remotes.entry(remote.to_bstring()).or_default().push(path),
-                Err(reason) => refused.push((path, reason)),
-            }
-            Ok::<_, ImageError>((refused, remotes))
-        })?;
-        Ok((submodules, refused, remotes))
-    }
-    #[expect(clippy::expect_used, reason = "A path the system names holds no NUL")]
-    async fn ask_remote(remote: &BStr) -> Result<bool, ImageError> {
-        let asking = tempfile::tempdir()?;
-        let asked = asking.path().join("asked");
-        let mut helper = OsString::from("credential.helper=!f() { : > ");
-        helper.push(OsStr::from_bytes(&shlex::bytes::try_quote(asked.as_os_str().as_encoded_bytes()).expect("a temporary path holds no NUL")));
-        helper.push("; echo quit=1; }; f");
-        let mut command = Command::new("git");
-        command.args(["-c", "credential.helper=", "-c"]).arg(helper).arg("ls-remote").arg(OsStr::from_bytes(remote)).arg("HEAD").current_dir(&asking);
-        command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_ASKPASS");
-        let (line, output) = run(&mut command).await?;
-        match (output.status.success(), fs_err::tokio::try_exists(&asked).await?) {
-            (true, _) => Ok(true),
-            (false, true) => Ok(false),
-            (false, false) => Err(ImageError::from_status(line, output.status, &output.stderr)),
-        }
-    }
-    fn name_snapshot(repo: &mut Repository, tree: ObjectId, head: ObjectId, revision: Option<ObjectId>, working: Option<ObjectId>) -> Result<ObjectId, ImageError> {
-        let name = format!("{SNAPSHOTS}{tree}");
-        let previous = repo.try_find_reference(&name)?.map(|mut reference| reference.peel_to_commit()).transpose()?;
-        let standing = previous.filter(|commit| commit.parent_ids().map(gix::Id::detach).eq(revision)).map(|commit| commit.id);
-        let commit = match (revision, standing.or(working)) {
-            (Some(revision), _) if tree == head => revision,
-            (_, Some(commit)) => commit,
-            (_, None) => {
-                let committer = repo.committer_or_set_generic_fallback()?.to_owned()?;
-                let author = repo.author().transpose()?.map(|author| author.to_owned()).transpose()?.unwrap_or_else(|| committer.clone());
-                let (mut one, mut other) = (TimeBuf::default(), TimeBuf::default());
-                repo.new_commit_as(committer.to_ref(&mut one), author.to_ref(&mut other), "zirbana snapshot", tree, revision)?.id
-            }
-        };
-        repo.reference(name.as_str(), commit, PreviousValue::Any, "zirbana snapshot")?;
-        Ok(commit)
-    }
-    fn take(folder: &Path, keeping: &Path, pathspecs: &[String], handle: &Handle) -> Result<Result<Snapshot, NEVec<ImageError>>, ImageError> {
+    fn take(folder: &Path, keeping: &Path, pathspecs: &[String], handle: &Handle) -> Result<(Repository, Captured), ImageError> {
         let workspace = folder.ancestors().find_map(|root| match (fs_err::metadata(root.join(".jj")), folder.strip_prefix(root)) {
             (Ok(found), Ok(within)) if found.is_dir() => Some(Ok((root, within))),
             (Err(absent), _) if absent.kind() == io::ErrorKind::NotFound => None,
@@ -396,7 +452,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
             (Ok(_), Ok(_) | Err(StripPrefixError { .. })) => None,
         });
         let said = workspace.transpose()?.map(|(root, within)| handle.block_on(ask_jujutsu(root)).map(|answer| (within, answer))).transpose()?;
-        let (mut repo, within, working, conflicted) = match said {
+        let (repo, prefix, working, conflicted) = match said {
             Some((within, (working, conflicted, store))) => (gix::open(store)?, within.to_owned(), Some(working), conflicted),
             None => discover(folder, keeping).map(|(repo, within)| (repo, within, None, Vec::new()))?,
         };
@@ -405,102 +461,162 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
             None => repo.head()?.try_peel_to_id()?.map(gix::Id::detach),
         };
         let head = revision.map(|parent| repo.find_commit(parent).and_then(|commit| commit.tree_id()).map(gix::Id::detach)).transpose()?.unwrap_or_else(|| ObjectId::empty_tree(repo.object_hash()));
-        let index = repo.index_or_empty()?;
-        let whole = (pathspecs.is_empty() && !within.as_path().is_empty()).then_some(within.as_path());
-        let scoped = iter::chain(whole.map(Path::to_path_buf), pathspecs.iter().map(|pathspec| within.join(pathspec)));
+        let whole = (pathspecs.is_empty() && !prefix.as_path().is_empty()).then_some(prefix.as_path());
+        let scoped = iter::chain(whole.map(Path::to_path_buf), pathspecs.iter().map(|pathspec| prefix.join(pathspec)));
         let patterns = scoped.map(|path| BString::from([b":(top)".as_slice(), path.as_os_str().as_bytes()].concat())).collect::<Vec<_>>();
-        let mut pathspec = repo.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
-        let modules = map_submodules(&repo)?;
         let (tree, entered, refused) = match working {
             Some(working) => read_working_copy(&repo, head, working).map(|(tree, entered)| (tree, entered, conflicted))?,
-            None => write_worktree(&repo, &index, &mut pathspec, patterns, head, &modules)?,
+            None => {
+                let index = repo.index_or_empty()?;
+                let mut pathspec = repo.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
+                let modules = map_submodules(&repo)?;
+                write_worktree(&repo, &index, &mut pathspec, patterns.clone(), head, &modules)?
+            }
         };
-        let (submodules, unreached, remotes) = link_submodules(&repo, tree, &mut pathspec, &modules)?;
-        let answers = handle.block_on(future::join_all(remotes.keys().map(|remote| ask_remote(remote.as_bstr()))));
-        let (answered, failed) = iter::zip(remotes.into_values(), answers).map(|(paths, answer)| answer.map(|reaches| (paths, reaches))).partition_result::<Vec<_>, Vec<_>, _, _>();
-        let unanswered = answered.into_iter().filter(|&(_, reaches)| !reaches).flat_map(|(paths, _)| paths).map(|path| (path, SnapshotRefusal::Unreached));
-        let unsnapped = NEVec::try_from_vec(iter::chain(refused, unreached).chain(unanswered).collect()).map(|held| ImageError::Unsnapped { refused: held });
-        if let Some(failures) = NEVec::try_from_vec(iter::chain(unsnapped, failed).collect()) {
-            Ok(Err(failures))
-        } else {
-            let commit = name_snapshot(&mut repo, tree, head, revision, working)?;
-            let dated = revision.unwrap_or(commit);
-            let epoch = Timestamp::from_second(repo.find_commit(dated)?.time()?.seconds).map_err(|source| ImageError::Dated { commit: dated, source })?;
-            Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix: within, repository: repo.common_dir().to_owned() }))
-        }
+        Ok((repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }))
     }
     let folder = fs_err::tokio::canonicalize(folder).await.map_err(ImageError::from)?;
     let keeping = kept(EngineHome::User(home), Own::Snapshot { key: &hex::encode(Hash::hash(folder.as_os_str().as_bytes())) });
     let handle = Handle::current();
-    task::spawn_blocking(move || take(&folder, &keeping, &pathspecs, &handle)?).await.map_err(io::Error::from).map_err(ImageError::from)?
+    let captured = task::spawn_blocking(move || {
+        let (repo, captured) = take(&folder, &keeping, &pathspecs, &handle)?;
+        finish(repo, captured, &handle)
+    })
+    .await
+    .map_err(io::Error::from)
+    .map_err(ImageError::from)?;
+    captured?
 }
 
-pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, ImageError> {
-    fn read_ephemeral_ports() -> Result<RangeInclusive<u16>, ImageError> {
-        let keys: &[&'static str] = cfg_select! {
-            target_os = "macos" => &["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"],
-            target_os = "linux" => &["net.ipv4.ip_local_port_range"],
-        };
-        let read = |&key: &&'static str| Ctl::new(key).and_then(|control| control.value_string()).map_err(|source| ImageError::Sysctl { key, source });
-        let stated = keys.iter().map(read).collect::<Result<Vec<_>, _>>()?.join(" ");
-        let bounds = stated.split_ascii_whitespace().map(str::parse::<u16>).collect::<Result<Vec<_>, _>>();
-        match bounds.as_deref() {
-            Ok(&[first, last]) if first <= last => Ok(first..=last),
-            Ok(_) | Err(ParseIntError { .. }) => Err(ImageError::Unranged { stated }),
+fn map_submodules(repo: &Repository) -> Result<BTreeMap<BString, gix::Submodule<'_>>, gix::Error> { repo.submodules()?.into_iter().flatten().map(|module| Ok((module.path()?, module))).collect() }
+
+fn reachable_submodules(
+    repo: &Repository,
+    tree: ObjectId,
+    includes: impl FnMut(&BStr) -> bool,
+    handle: &Handle,
+    refused: Vec<(BString, SnapshotRefusal)>,
+) -> Result<(bool, Vec<ImageError>), ImageError> {
+    let modules = map_submodules(repo)?;
+    let (submodules, unreached, remotes) = link_submodules(repo, tree, includes, &modules)?;
+    let answers = handle.block_on(future::join_all(remotes.keys().map(|remote| ask_remote(remote.as_bstr()))));
+    let (answered, failed) = iter::zip(remotes.into_values(), answers).map(|(paths, answer)| answer.map(|reaches| (paths, reaches))).partition_result::<Vec<_>, Vec<_>, _, _>();
+    let unanswered = answered.into_iter().filter(|&(_, reaches)| !reaches).flat_map(|(paths, _)| paths).map(|path| (path, SnapshotRefusal::Unreached));
+    let unsnapped = NEVec::try_from_vec(iter::chain(refused, unreached).chain(unanswered).collect()).map(|held| ImageError::Unsnapped { refused: held });
+    Ok((submodules, iter::chain(unsnapped, failed).collect()))
+}
+
+fn link_submodules(
+    repo: &Repository,
+    tree: ObjectId,
+    mut includes: impl FnMut(&BStr) -> bool,
+    modules: &BTreeMap<BString, gix::Submodule<'_>>,
+) -> Result<(bool, Vec<(BString, SnapshotRefusal)>, BTreeMap<BString, Vec<BString>>), ImageError> {
+    fn list_gitlinks(
+        repository: &Repository,
+        tree: ObjectId,
+        modules: &BTreeMap<BString, gix::Submodule<'_>>,
+    ) -> Result<Vec<(BString, Result<gix::Url, SnapshotRefusal>, Option<Repository>, ObjectId)>, gix::Error> {
+        let held = repository.find_tree(tree)?;
+        if let Some(object) = held.find_entry(".gitmodules").map(|entry| entry.object()).transpose()? {
+            let file = gix::submodule::File::from_bytes(&object.data, None::<PathBuf>, &gix::config::File::default())?;
+            let located = |name: &BStr| match file.config().string_by("submodule", Some(name), "url") {
+                Some(written) if written.contains(&0) => Ok(Err(SnapshotRefusal::Nul)),
+                Some(_) | None => file.url(name).map(Ok),
+            };
+            let gitlinks = file.names().map(|name| {
+                let path = file.path(name)?;
+                let gitlink = held.lookup_entry(path.split(|&byte| byte == b'/'))?.filter(|entry| entry.mode().is_commit());
+                gitlink.map(|entry| Ok::<_, gix::Error>((path.clone(), located(name)?, modules.get(&path).map(gix::Submodule::open).transpose()?.flatten(), entry.object_id()))).transpose()
+            });
+            gitlinks.filter_map(Result::transpose).collect()
+        } else {
+            Ok(Vec::new())
         }
     }
-    async fn accepted(listener: TcpListener, repository: PathBuf) {
-        let mut interpolated = OsString::from("--interpolated-path=");
-        interpolated.push(OsStr::from_bytes(&repository.as_os_str().as_bytes().replace("%", "%%")));
-        let session = |stream: TcpStream| {
-            stream.set_nonblocking(false)?;
-            let output = OwnedFd::from(stream.try_clone()?);
-            let daemon = ["daemon", "--inetd", "--export-all", "--strict-paths"];
-            Command::new("git").args(daemon).arg(&interpolated).arg(&repository).stdin(OwnedFd::from(stream)).stdout(output).stderr(Stdio::null()).kill_on_drop(true).spawn()
+    let top = list_gitlinks(repo, tree, modules)?.into_iter().filter(|(path, _, _, _)| includes(path.as_bstr()));
+    let mut pending = top.map(|(path, address, opened, gitlink)| (path, address, opened, gitlink, None)).collect::<VecDeque<_>>();
+    let submodules = !pending.is_empty();
+    let mut seen = HashSet::new();
+    let mut links = iter::from_fn(|| {
+        let (path, address, opened, gitlink, base) = pending.pop_front()?;
+        let link: Result<_, gix::Error> = try {
+            let relative = address.as_ref().ok().filter(|url| matches!(url.scheme, Scheme::File) && Path::new(OsStr::from_bytes(&url.path)).is_relative());
+            let resolved = base.zip(relative).map(|(superproject, url): (gix::Url, _)| {
+                url::Url::parse(&format!("{}/", superproject.to_bstring().to_str_lossy().trim_end_matches('/'))).and_then(|parent| parent.join(&url.path.to_str_lossy()))
+            });
+            let reached = match (address, resolved) {
+                (Err(reason), _) => Err(reason),
+                (Ok(address), _) if matches!(address.scheme, Scheme::Http | Scheme::Https | Scheme::Git) => Ok(address),
+                (Ok(_), Some(Ok(joined))) => Ok(gix::url::parse(joined.as_str())?),
+                (Ok(_), Some(Err(source))) => Err(SnapshotRefusal::Unresolved(source)),
+                (Ok(_), None) => Err(SnapshotRefusal::Unreached),
+            };
+            let nested = opened.filter(|_| reached.is_ok() && seen.insert(gitlink));
+            let object = nested.as_ref().map(|checkout| checkout.try_find_object(gitlink)).transpose()?.flatten();
+            let children = match (&reached, nested.as_ref(), object) {
+                (Ok(remote), Some(nested), Some(object)) => {
+                    let below = object.try_into_commit()?.tree_id()?.detach();
+                    let beneath = map_submodules(nested)?;
+                    Some((remote, list_gitlinks(nested, below, &beneath)?))
+                }
+                (Ok(_) | Err(_), _, _) => None,
+            };
+            let inner = children.into_iter().flat_map(|(remote, links)| iter::repeat(remote).zip(links));
+            pending.extend(inner.map(|(remote, (within, located, checkout, held))| {
+                let joined = BString::from([path.as_slice(), b"/", within.as_slice()].concat());
+                (joined, located, checkout, held, Some(remote.clone()))
+            }));
+            (path, reached)
         };
-        let incoming = stream::unfold(listener, async |socket| Some((socket.accept().await, socket)));
-        incoming
-            .map(|connection| connection.and_then(|(stream, _)| session(stream.into_std()?)))
-            .for_each_concurrent(None, async |started| match started {
-                Ok(mut daemon) => daemon.wait().await.map_or_else(|error| tracing::warn!(error = %Report::new(&error), "git daemon ended"), drop),
-                Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
-            })
-            .await;
-    }
-    let repository = fs_err::tokio::canonicalize(&snapshot.repository).await?;
-    let digest = Hash::hash(repository.as_os_str().as_bytes());
-    let ports = read_ephemeral_ports()?;
-    let drawn = usize::from(u16::from_be_bytes([digest[0], digest[1]])) % ports.len();
-    let path = hex::encode(digest);
-    let candidates = stream::iter(ports.clone().cycle().skip(drawn).take(ports.len())).then(async |port| {
-        let bound = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await;
-        let listener = match bound {
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => None,
-            bound => Some(bound?),
-        };
-        listener
-            .map(|listener| {
-                let shared = cfg_select! {
-                    target_os = "macos" => {{
-                        let wildcard = tokio::net::TcpSocket::new_v4()?;
-                        wildcard.set_reuseaddr(true)?;
-                        match wildcard.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
-                            Ok(()) => Ok(false),
-                            Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(true),
-                            Err(error) => Err(error),
-                        }?
-                    }}
-                    _ => false,
-                };
-                Ok::<_, io::Error>((!shared).then_some((port, listener)))
-            })
-            .transpose()
-            .map(Option::flatten)
+        Some(link)
     });
-    let available = candidates.filter_map(|result| ready(result.transpose()));
-    let (port, listener) = core::pin::pin!(available).next().await.transpose()?.ok_or(io::ErrorKind::AddrInUse).map_err(io::Error::from)?;
-    let accepting = AbortOnDropHandle::new(tokio::spawn(accepted(listener, repository)));
-    Ok(RepositoryServer { port, path, accepting })
+    let (refused, remotes) = links.try_fold((Vec::new(), BTreeMap::<BString, Vec<BString>>::new()), |(mut refused, mut remotes), link| {
+        let (path, reached) = link?;
+        match reached {
+            Ok(remote) => remotes.entry(remote.to_bstring()).or_default().push(path),
+            Err(reason) => refused.push((path, reason)),
+        }
+        Ok::<_, ImageError>((refused, remotes))
+    })?;
+    Ok((submodules, refused, remotes))
+}
+
+#[expect(clippy::expect_used, reason = "A path the system names holds no NUL")]
+async fn ask_remote(remote: &BStr) -> Result<bool, ImageError> {
+    let asking = tempfile::tempdir()?;
+    let asked = asking.path().join("asked");
+    let mut helper = OsString::from("credential.helper=!f() { : > ");
+    helper.push(OsStr::from_bytes(&shlex::bytes::try_quote(asked.as_os_str().as_encoded_bytes()).expect("a temporary path holds no NUL")));
+    helper.push("; echo quit=1; }; f");
+    let mut command = Command::new("git");
+    command.args(["-c", "credential.helper=", "-c"]).arg(helper).arg("ls-remote").arg(OsStr::from_bytes(remote)).arg("HEAD").current_dir(&asking);
+    command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_ASKPASS");
+    let (line, output) = run(&mut command).await?;
+    match (output.status.success(), fs_err::tokio::try_exists(&asked).await?) {
+        (true, _) => Ok(true),
+        (false, true) => Ok(false),
+        (false, false) => Err(ImageError::from_status(line, output.status, &output.stderr)),
+    }
+}
+
+fn name_snapshot(repo: &mut Repository, tree: ObjectId, head: ObjectId, revision: Option<ObjectId>, working: Option<ObjectId>) -> Result<ObjectId, ImageError> {
+    let name = format!("{SNAPSHOTS}{tree}");
+    let previous = repo.try_find_reference(&name)?.map(|mut reference| reference.peel_to_commit()).transpose()?;
+    let standing = previous.filter(|commit| commit.parent_ids().map(gix::Id::detach).eq(revision)).map(|commit| commit.id);
+    let commit = match (revision, standing.or(working)) {
+        (Some(revision), _) if tree == head => revision,
+        (_, Some(commit)) => commit,
+        (_, None) => {
+            let committer = repo.committer_or_set_generic_fallback()?.to_owned()?;
+            let author = repo.author().transpose()?.map(|author| author.to_owned()).transpose()?.unwrap_or_else(|| committer.clone());
+            let (mut one, mut other) = (TimeBuf::default(), TimeBuf::default());
+            repo.new_commit_as(committer.to_ref(&mut one), author.to_ref(&mut other), "zirbana snapshot", tree, revision)?.id
+        }
+    };
+    repo.reference(build_ref(commit).as_str(), commit, PreviousValue::Any, "zirbana snapshot")?;
+    repo.reference(name.as_str(), commit, PreviousValue::Any, "zirbana snapshot")?;
+    Ok(commit)
 }
 
 pub async fn read_entries(folder: PathBuf, kind: fn(&FileType) -> bool, judged: fn(&Path) -> Result<Option<bool>, ImageError>) -> Result<BTreeMap<String, Entry>, ImageError> {

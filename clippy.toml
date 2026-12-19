@@ -19,7 +19,6 @@ warn-on-all-wildcard-imports                 = true
 
 # --- [NAMING]
 
-allow-renamed-params-for       = ["core::str::FromStr", "syn::visit::Visit"]
 allowed-idents-below-min-chars = []
 enum-variant-name-threshold    = 2
 pub-underscore-fields-behavior = "AllPubFields"
@@ -50,10 +49,7 @@ disallowed-methods          = [
     { path = "std::time::SystemTime::saturating_duration_since", reason = "`jiff` owns epoch arithmetic, convert through `jiff::Timestamp::try_from` and use `jiff::Timestamp::duration_since`" },
     { path = "std::time::Instant::now", replacement = "tokio::time::Instant::now", reason = "Paused test clocks drive `tokio::time::Instant`" },
     { path = "std::time::Instant::elapsed", reason = "Paused test clocks drive `tokio::time::Instant`, use `tokio::time::Instant::elapsed`" },
-    { path = "std::env::var", reason = "Parse variables through `#[arg(env)]`" },
-    { path = "std::env::var_os", reason = "Parse variables through `#[arg(env)]`" },
     { path = "std::env::vars", replacement = "std::env::vars_os", reason = "Panics on a non-Unicode variable" },
-    # `std::env::vars_os` stays allowed: forwarding the whole environment names no variable a parser declares
     { path = "std::env::current_dir", reason = "Pass paths as arguments" },
     { path = "std::env::home_dir", reason = "Pass paths as arguments" },
     { path = "std::env::temp_dir", reason = "Pass paths as arguments" },
@@ -157,7 +153,6 @@ disallowed-methods          = [
     { path = "tokio::fs::File::open", allow-invalid = true, replacement = "fs_err::tokio::File::open", reason = "`io::Error` names no path" },
     { path = "tokio::fs::File::create", allow-invalid = true, replacement = "fs_err::tokio::File::create", reason = "`io::Error` names no path" },
     { path = "tokio::fs::File::create_new", allow-invalid = true, replacement = "fs_err::tokio::File::create_new", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::File::from_std", allow-invalid = true, replacement = "fs_err::tokio::File::from_std", reason = "`io::Error` names no path" },
     { path = "tokio::fs::OpenOptions::open", allow-invalid = true, reason = "`io::Error` names no path, use `fs_err::tokio::OpenOptions::open`" },
     { path = "tokio::fs::DirBuilder::create", allow-invalid = true, reason = "`io::Error` names no path, use `fs_err::tokio::DirBuilder::create`" },
     { path = "std::path::Path::to_string_lossy", reason = "Replaces non-UTF-8 bytes silently, use `Path::to_str`" },
@@ -167,7 +162,7 @@ disallowed-methods          = [
     { path = "serde_json::from_reader", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
     { path = "serde_json::from_value", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
     { path = "serde_json::Deserializer::into_iter", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
-    { path = "bollard::Docker::negotiate_version", reason = "The engine names API 1.53 on every request and reports an older daemon's refusal, where negotiation lowers the version in silence" },
+    { path = "bollard::Docker::negotiate_version", reason = "The engine names API 1.57 on every request and reports an older daemon's refusal, where negotiation lowers the version in silence" },
     { path = "bollard::Docker::connect_with_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
     { path = "bollard::Docker::connect_with_local_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
     { path = "bollard::Docker::connect_with_unix_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },

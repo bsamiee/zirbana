@@ -16,7 +16,6 @@ futures = { workspace = true, features = ["alloc"] }
 nonempty-collections.workspace = true
 semver.workspace = true
 thiserror.workspace = true
-validated.workspace = true
 zirbana-docker.workspace = true
 zirbana-ssh.workspace = true
 

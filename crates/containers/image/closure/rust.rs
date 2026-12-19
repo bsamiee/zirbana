@@ -1,6 +1,5 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use cargo_util_schemas::lockfile::{TomlLockfile, TomlLockfilePackageId};
@@ -12,29 +11,23 @@ use crate::closure::{Closure, DEBIAN, Images, Input, find_present, find_root, jo
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(super) const LOCKED: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
+pub(super) const ABOVE: [&str; 4] = ["rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
+
 pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ImageError> {
-    const PIN: Images = Images { build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67", run: DEBIAN, manager: None };
-    const LOCKED: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
-    const ABOVE: [&str; 4] = ["rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
+    const PIN: Images = Images { build: "public.ecr.aws/docker/library/rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819", run: DEBIAN, manager: None };
     let (root, folder) = find_root(folder, "Cargo.lock", snapshot)?;
     let lockfile = join(&root, "Cargo.lock");
     let lock = toml::from_slice::<TomlLockfile>(&snapshot[&lockfile]);
     let lock = lock.map_err(|source| ImageError::Toml { input: Input::File(PathBuf::from(lockfile)), source: Box::new(source) })?;
     let local = lock.package.iter().flatten().filter(|package| package.source.is_none());
-    let versions = local.clone().map(|package| (package.name.as_str(), package.version.as_str())).collect::<BTreeSet<_>>();
+    let versions = zirbana_document::grouped::<_, _, BTreeSet<_>>(local.clone().map(|package| (package.name.as_str(), [package.version.as_str()])));
     let resolved = |TomlLockfilePackageId { name, version, source }: &TomlLockfilePackageId| {
-        let held = match (version, source) {
-            (None, None) => versions.range((name.as_str(), "")..).next().is_some_and(|&(locked, _)| locked == *name),
-            (Some(stated), None) => versions.contains(&(name.as_str(), stated.as_str())),
-            (None | Some(_), Some(_)) => false,
-        };
-        held.then(|| name.clone())
+        let (&dependency, releases) = versions.get_key_value(name.as_str())?;
+        (source.is_none() && version.as_deref().is_none_or(|stated| releases.contains(stated))).then_some(dependency)
     };
-    let edges = local.fold(BTreeMap::<String, BTreeSet<String>>::new(), |mut edges, package| {
-        edges.entry(package.name.clone()).or_default().extend(package.dependencies.iter().flatten().filter_map(resolved));
-        edges
-    });
-    let found = snapshot.iter().filter(|(path, _)| Path::new(path).file_name() == Some(OsStr::new("Cargo.toml")));
+    let edges = zirbana_document::grouped(local.map(|package| (package.name.as_str(), package.dependencies.iter().flatten().filter_map(resolved))));
+    let found = snapshot.iter().filter(|(path, _)| *path == "Cargo.toml" || path.ends_with("/Cargo.toml"));
     let found = found.map(|(path, bytes)| {
         let manifest = toml::from_slice::<TomlManifest>(bytes);
         let manifest = manifest.map_err(|source| ImageError::Toml { input: Input::File(path.into()), source: Box::new(source) })?;
@@ -46,8 +39,8 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         }
     });
     let crates = found.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|(path, manifest)| {
-        let name = manifest.package.as_ref()?.name.as_deref()?.to_owned();
-        edges.contains_key(&name).then_some((Path::new(path).parent()?.display().to_string(), name, manifest))
+        let (&name, _) = versions.get_key_value(manifest.package.as_ref()?.name.as_ref()?.as_str())?;
+        Some((path.rsplit_once('/').map_or("", |(at, _)| at), name, manifest))
     });
     let crates = crates.collect::<Vec<_>>();
     let app = crates.iter().find(|(at, _, _)| *at == folder).map(|(_, name, _)| name);
@@ -66,11 +59,11 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             (Some(named), None) => Some(format!("{kind}/{named}.rs")),
             (None | Some(_), Some(_)) | (None, None) => None,
         });
-        iter::chain(library, declared).map(move |file| join(&at, &file))
+        iter::chain(library, declared).map(move |file| join(at, &file))
     });
     let stubs = stubs.collect();
     let tools = Path::new(&root).ancestors().flat_map(|above| find_present(&above.display().to_string(), &ABOVE, snapshot));
     let files = iter::chain(find_present(&root, &LOCKED, snapshot), tools).collect();
-    let sources = sources.into_iter().map(|(at, _, _)| at).collect();
+    let sources = sources.into_iter().map(|(at, _, _)| at.to_owned()).collect();
     Ok(Closure { root, files, manifests, sources, stubs, installed: true, images: PIN })
 }

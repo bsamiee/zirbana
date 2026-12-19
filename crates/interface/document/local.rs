@@ -9,7 +9,7 @@ use nonempty_collections::NEVec;
 use nutype::nutype;
 use oci_spec::distribution::{ParseError, Reference};
 use schemars::JsonSchema;
-use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
@@ -36,6 +36,8 @@ pub enum DockerStart {
 pub struct Local {
     #[schemars(description = "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.")]
     pub docker: Docker = Docker { .. },
+    #[schemars(description = "Server-start settings for PostgreSQL instances on this computer.")]
+    pub postgres: BTreeMap<String, crate::postgres::Setting> = BTreeMap::new(),
     #[schemars(description = "Containers this computer runs.")]
     pub containers: Vec<Container> = Vec::new(),
     #[schemars(description = "Programs the supervisor of this computer runs directly.")]
@@ -232,7 +234,7 @@ pub struct WorkingDirectory(String);
 #[nutype(
     validate(with = user, error = Refusal),
     default = "root",
-    derive(Debug, Clone, PartialEq, Eq, AsRef, Default, FromStr),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Default, FromStr),
     derive_unchecked(DeserializeFromStr)
 )]
 pub struct UserName(String);
@@ -275,7 +277,7 @@ pub struct Logs {
     #[schemars(description = "Size at which a file rotates: 50 MB unless stated.")]
     pub max_size: Size = Size(NonZero::new(50_000_000).unwrap()),
     #[schemars(description = "Maximum number of files including the active log. By default only the active log remains.")]
-    pub max_files: NonZero<u32> = NonZero::MIN,
+    pub max_files: NonZero<u32> = NonZero::<u32>::MIN,
 }
 
 // --- [CODECS] --------------------------------------------------------------------------

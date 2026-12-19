@@ -74,12 +74,12 @@ def folder(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
                 "schema": RELEASE,
                 "backend": "tools",
                 "local": {
-                    "containers": [{"id": "container:cache", "image": "<image>", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0}}],
+                    "containers": [{"id": "container:cache", "image": "<image>", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0, "restart": None}}],
                     "daemons": [{"id": "daemon:first", "command": ["first"], "env": {}}, {"id": "daemon:second", "command": ["second"], "after": ["daemon:first"]}],
                 },
             },
             [[[], "backend.py", 7], [["local", "containers", 0], "backend.py", 6], [["local", "daemons", 0], "backend.py", 4], [["local", "daemons", 1], "backend.py", 7]],
-            id="any_sequence_and_mapping_with_none_alone_left_out",
+            id="any_sequence_and_mapping_with_explicit_null_preserved",
         ),
         pytest.param(
             {"backend.py": 'from zirbana import app, backend, node\nweb = app(\n    "web",\n    node("."),\n    processes={"web": {"entry": ["x"]}},\n)\ntools = backend("tools", apps=[web])\n'},

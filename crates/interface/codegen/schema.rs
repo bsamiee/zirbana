@@ -44,6 +44,7 @@ pub(crate) struct Node<'description> {
     pub(crate) doc: Option<&'description str>,
     pub(crate) role: Option<Role<'description>>,
     pub(crate) shape: Shape<'description>,
+    pub(crate) exclusive: Option<[&'description str; 2]>,
 }
 
 impl<'description> TryFrom<Raw<'description>> for Node<'description> {
@@ -68,38 +69,27 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             shapes,
             dialect,
             default: _,
+            examples,
             format,
             pattern,
             minimum,
             maximum,
+            max_length,
             min_properties,
             unique_items,
             not,
         }: Raw<'description>,
     ) -> Result<Self, Untyped> {
         let joined = |members: Vec<Self>| match <[_; 1]>::try_from(members) {
-            Ok([Self { doc: _, role: None, shape }]) => Ok(shape),
+            Ok([Self { role: None, shape, exclusive: None, .. }]) => Ok(shape),
             Ok(members) => Ok(Shape::Union(members.into())),
             Err(members) if members.is_empty() => Err(Untyped),
             Err(members) => Ok(Shape::Union(members)),
         };
         let null = |member: &Self| matches!(member.shape, Shape::Null);
-        let optional = |stated: Shape<'description>| match stated {
-            Shape::Union(members) if members.iter().any(null) => joined(members.into_iter().filter(|member| !null(member)).collect()),
-            held @ (Shape::Null
-            | Shape::String
-            | Shape::Integer
-            | Shape::Boolean
-            | Shape::Word(_)
-            | Shape::List { item: _, non_empty: _ }
-            | Shape::Map(_)
-            | Shape::Record(_)
-            | Shape::Union(_)
-            | Shape::Named { name: _, required: _ }) => Ok(held),
-        };
         let unkind = matches!(&role, Some(Role::Kind { word: kind, part: _ })
             if kind.is_empty() || kind.contains(|letter: char| !matches!(letter, 'a'..='z' | '0'..='9' | '.' | '_' | '-')));
-        let checks = [dialect, format, pattern, minimum, maximum, min_properties, unique_items, not];
+        let checks = [dialect, examples, format, pattern, minimum, maximum, max_length, min_properties, unique_items];
         let stray = (!required.is_empty() && properties.is_none() && reference.is_none()) || shapes.is_some();
         let mut texts = iter::chain(word, words.iter().flatten().copied()).chain(properties.iter().flat_map(BTreeMap::keys).copied());
         (!unkind && !stray && !texts.any(|text| text.contains(char::is_control))).ok_or(Untyped)?;
@@ -107,15 +97,18 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
         types.retain(|json| !matches!(json, Json::Null));
         let wrapped = nullable && !types.is_empty();
         let patterned = patterns.map(|patterns| <[_; 1]>::try_from(patterns.into_values().collect::<Vec<_>>()));
-        let bare = |shape| Self { doc: None, role: None, shape };
+        let bare = |shape| Self { doc: None, role: None, shape, exclusive: None };
         let field = |(name, node): (&'description str, Self)| {
             let required = required.contains(name);
-            let shape = if required { node.shape } else { optional(node.shape)? };
-            Ok((name, Field { required, node: Self { shape, ..node } }))
+            let (shape, accepts_null) = match node.shape {
+                Shape::Union(members) if members.iter().any(null) => (joined(members.into_iter().filter(|member| !null(member)).collect())?, true),
+                shape => (shape, false),
+            };
+            Ok((name, Field { required, nullable: accepts_null, node: Self { shape, ..node } }))
         };
         let shape = match (reference, word, words, variants, &types, items) {
             (Some(reference), None, None, None, [], None)
-                if properties.is_none() && patterned.is_none() && additional.is_none() && checks.iter().all(Option::is_none) && !nullable && min_items == 0 =>
+                if properties.is_none() && patterned.is_none() && additional.is_none() && checks.iter().all(Option::is_none) && not.is_none() && !nullable && min_items == 0 =>
                 reference.strip_prefix("#/$defs/").map(|name| Shape::Named { name, required }).ok_or(Untyped),
             (None, Some(word), ..) => Ok(Shape::Word(word)),
             (None, None, Some(words), ..) if !words.is_empty() => Ok(Shape::Union(words.into_iter().map(Shape::Word).map(bare).collect())),
@@ -133,7 +126,8 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             },
             _ => Err(Untyped),
         }?;
-        Ok(Self { doc, role, shape: if wrapped { Shape::Union(vec![bare(shape), bare(Shape::Null)]) } else { shape } })
+        let exclusive = not.and_then(|not| <[_; 2]>::try_from(not.required).ok());
+        Ok(Self { doc, role, shape: if wrapped { Shape::Union(vec![bare(shape), bare(Shape::Null)]) } else { shape }, exclusive })
     }
 }
 
@@ -171,6 +165,7 @@ impl<'description> Shape<'description> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Field<'description> {
     pub(crate) required: bool,
+    pub(crate) nullable: bool,
     pub(crate) node: Node<'description>,
 }
 
@@ -213,15 +208,25 @@ struct Raw<'description> {
     dialect: Option<IgnoredAny>,
     #[expect(dead_code, reason = "JSON Schema's `default` annotates a value and narrows no shape, so the reader takes it beside any shape and reads none of it")]
     default: Option<IgnoredAny>,
+    examples: Option<IgnoredAny>,
     format: Option<IgnoredAny>,
     pattern: Option<IgnoredAny>,
     minimum: Option<IgnoredAny>,
     maximum: Option<IgnoredAny>,
+    #[serde(rename = "maxLength")]
+    max_length: Option<IgnoredAny>,
     #[serde(rename = "minProperties")]
     min_properties: Option<IgnoredAny>,
     #[serde(rename = "uniqueItems")]
     unique_items: Option<IgnoredAny>,
-    not: Option<IgnoredAny>,
+    #[serde(borrow)]
+    not: Option<Forbidden<'description>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Forbidden<'description> {
+    #[serde(borrow, default)]
+    required: Vec<&'description str>,
 }
 
 #[derive(Debug, Deserialize)]

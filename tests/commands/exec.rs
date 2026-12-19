@@ -1,14 +1,17 @@
 use core::time::Duration;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use rstest::rstest;
+use rustix::process::{Pid, Signal, kill_process};
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use super::Group;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -19,16 +22,16 @@ fn folder() -> io::Result<TempDir> {
         r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:web", source: { node: { folder: "./web" } }, "#,
         r#"settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#,
     );
-    let root = TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?;
+    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     fs_err::write(root.path().join("backend.ts"), DEFINITION.replace("<version>", env!("CARGO_PKG_VERSION")))?;
     Ok(root)
 }
 
 fn engine(root: &Path, app: &str, command: &[&str], secret: Option<&OsStr>) -> Command {
-    let mut launched = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"));
+    let mut launched = Command::new(env!("CARGO_BIN_EXE_zirbana"));
     launched.args(["exec", app, "--"]).args(command).current_dir(root).env("HOME", root).stdin(Stdio::null());
-    launched.env_remove("ZIRBANA_LOG").env_remove("ZIRBANA_STRIPE_KEY");
-    launched.envs(secret.map(|value| ("ZIRBANA_STRIPE_KEY", value)));
+    launched.env("ZIRBANA_APP_OTHER__STRIPE_KEY", "different").env_remove("ZIRBANA_LOG").env_remove("ZIRBANA_APP_WEB__STRIPE_KEY");
+    launched.envs(secret.map(|value| ("ZIRBANA_APP_WEB__STRIPE_KEY", value)));
     launched
 }
 
@@ -69,15 +72,14 @@ async fn exec_passes_on_an_interrupt_its_terminal_did_not_send() -> io::Result<(
     let script = "trap 'exit 9' INT; printf 'ready\\n'; while :; do sleep 1; done";
     let mut command = tokio::process::Command::from(exec(root.path(), "web", script, Some(OsStr::new("sk_test"))));
     let mut child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
-    let (id, stdout) = child.id().zip(child.stdout.take()).ok_or(ErrorKind::NotFound)?;
+    let id = child.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(ErrorKind::NotFound)?;
+    let _group = Group(id);
+    let stdout = child.stdout.take().ok_or(ErrorKind::NotFound)?;
     let ready = tokio::time::timeout(Duration::from_secs(60), BufReader::new(stdout).lines().next_line()).await??;
-    let sent = tokio::process::Command::new("kill").args(["-INT", &id.to_string()]).status().await?;
+    assert_eq!(ready.as_deref(), Some("ready"));
+    kill_process(id, Signal::INT)?;
     let ended = tokio::time::timeout(Duration::from_secs(10), child.wait()).await??;
-    assert_eq!(
-        (ready.as_deref(), sent.success(), ended.code()),
-        (Some("ready"), true, Some(9)),
-        "an `INT` sent to `exec` alone, in a process group no terminal holds in front, reaches its command, whose trap exits 9"
-    );
+    assert_eq!(ended.code(), Some(9), "an `INT` sent to `exec` alone, in a process group no terminal holds in front, reaches its command, whose trap exits 9");
     Ok(())
 }
 
@@ -102,9 +104,12 @@ fn exec_gives_each_output_stream_a_raw_terminal_of_its_own_in_the_engines_proces
 async fn exec_ends_with_its_command_while_a_background_process_still_writes_to_its_terminal() -> io::Result<()> {
     let root = folder()?;
     fs_err::tokio::write(root.path().join("writing"), "").await?;
-    let script = "yes x | head -n 500000; while [ -e writing ]; do yes; done & exit 5";
+    let script = "yes x | head -n 500000; while [ -e writing ]; do printf 'y\\n' || exit; done & exit 5";
     let mut command = tokio::process::Command::from(exec(root.path(), "web", script, Some(OsStr::new("sk_test"))));
-    let output = tokio::time::timeout(Duration::from_secs(60), command.kill_on_drop(true).output()).await??;
+    let child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+    let id = child.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(ErrorKind::NotFound)?;
+    let _group = Group(id);
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await??;
     fs_err::tokio::remove_file(root.path().join("writing")).await?;
     let (code, stdout, stderr) = read(&output);
     assert_eq!(
@@ -156,7 +161,10 @@ async fn exec_keeps_its_commands_status_and_reports_the_output_it_could_not_writ
 #[case::bytes_not_utf8(b"sk_\xfftest".as_slice())]
 fn exec_sets_its_apps_settings_and_opentelemetrys_variables_and_keeps_its_callers_secret(#[case] secret: &[u8]) -> io::Result<()> {
     let root = folder()?;
-    let script = r#"printf '%s|%s|%s|%s|%s' "$ZIRBANA_LOG_LEVEL" "$ZIRBANA_STRIPE_KEY" "$OTEL_SERVICE_NAME" "$OTEL_EXPORTER_OTLP_PROTOCOL" "$OTEL_NODE_RESOURCE_DETECTORS""#;
+    let script = concat!(
+        r#"test -z "$ZIRBANA_APP_OTHER__STRIPE_KEY" && printf '%s|%s|%s|%s|%s' "$ZIRBANA_LOG_LEVEL" "$ZIRBANA_STRIPE_KEY" "#,
+        r#""$OTEL_SERVICE_NAME" "$OTEL_EXPORTER_OTLP_PROTOCOL" "$OTEL_NODE_RESOURCE_DETECTORS""#,
+    );
     let output = exec(root.path(), "web", script, Some(OsStr::from_bytes(secret))).output()?;
     assert_eq!(
         (output.status.code(), output.stdout),
@@ -173,7 +181,7 @@ fn exec_refuses_a_secret_its_callers_environment_lacks_by_name_and_runs_nothing(
     let ran = root.path().join("ran");
     let (code, stdout, stderr) = read(&exec(root.path(), "web", &format!("touch '{}'", ran.display()), None).output()?);
     assert_eq!(
-        (code, stdout.as_str(), stderr.contains("`ZIRBANA_STRIPE_KEY`"), fs_err::exists(&ran)?),
+        (code, stdout.as_str(), stderr.contains("`ZIRBANA_APP_WEB__STRIPE_KEY`"), fs_err::exists(&ran)?),
         (Some(status(ExitCode::Config)), "", true, false),
         "a missing secret refused by its variable, and no command started: {stderr}"
     );

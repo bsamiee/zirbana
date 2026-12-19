@@ -1,8 +1,9 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use itertools::Itertools as _;
+use itertools::Itertools;
 use nodejs_semver::{Range, SemverError, Version, VersionParts};
 use oci_spec::distribution::Reference;
 use serde::Deserialize;
@@ -142,13 +143,23 @@ enum Node {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(super) const PATCHES: &str = "patches";
+pub(super) const FILES: [&str; 9] = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", PATCHES, "tsconfig.json", "tsconfig.base.json"];
+
 pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ImageError> {
-    const NODE: [&str; 3] = [
-        "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
-        "public.ecr.aws/docker/library/node:24.22.3-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530",
-        "public.ecr.aws/docker/library/node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb",
+    const NODE: [&str; 4] = [
+        "public.ecr.aws/docker/library/node:27.0.0-alpha.0.4.0-trixie-slim@sha256:be9f3ede0863c9984ebb6cd059913b5309e7fd2a8d5f72888ce5537d3ca3b45f",
+        "public.ecr.aws/docker/library/node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e",
+        "public.ecr.aws/docker/library/node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6",
+        "public.ecr.aws/docker/library/node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298",
     ];
-    const FILES: [&str; 9] = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "patches", "tsconfig.json", "tsconfig.base.json"];
+    static RELEASES: LazyLock<[(Option<Version>, &str); NODE.len()]> = LazyLock::new(|| {
+        NODE.map(|image| {
+            let reference = image.parse::<Reference>().ok();
+            let release = reference.as_ref().and_then(Reference::tag).and_then(|tag| tag.strip_suffix("-trixie-slim")).and_then(exact);
+            (release, image)
+        })
+    });
     fn manifest(path: String, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Manifest)>, ImageError> {
         match snapshot.get(&path).map(|bytes| zirbana_document::read(bytes)) {
             Some(Ok(manifest)) => Ok(Some((path, manifest))),
@@ -249,35 +260,31 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         Resolution::Directory { directory: _ } | Resolution::Registry(IgnoredAny) => None,
     });
     let tarballs = tarballs.collect::<Result<BTreeSet<_>, _>>()?;
-    let own = manifest(join(&folder, "package.json"), snapshot)?;
-    let (stated, pin) = match manifest(join(&root, "package.json"), snapshot)? {
-        Some((path, Manifest { engines: Engines { node }, dev_engines: DevEngines { package_manager: declared }, package_manager })) =>
-            (node.map(|range| (path.clone(), range)), Some((path, declared, package_manager))),
-        None => (None, None),
+    let entry = (root != folder).then(|| manifest(join(&folder, "package.json"), snapshot)).transpose()?.flatten();
+    let entry = entry.and_then(|(path, member)| member.engines.node.map(|range| (path, range)));
+    let path = join(&root, "package.json");
+    let (path, declared, written, stated) = match manifest(path.clone(), snapshot)? {
+        Some((path, Manifest { engines: Engines { node }, dev_engines, package_manager })) => {
+            let range = entry.or_else(|| node.map(|range| (path.clone(), range)));
+            (path, dev_engines.package_manager, package_manager, range)
+        }
+        None => (path, None, None, entry),
     };
-    let stated = own.and_then(|(path, Manifest { engines: Engines { node }, dev_engines: _, package_manager: _ })| node.map(|range| (path, range))).or(stated);
     let [newest, ..] = NODE;
-    #[expect(clippy::expect_used, reason = "Each pinned Node image is a reference whose tag opens with its release's `major.minor.patch`")]
-    let released = |image: &str| {
-        let reference = image.parse::<Reference>().expect("a pinned image's reference");
-        let release = reference.tag().map(Version::parse).expect("a pinned image's tag").expect("a pinned image's release");
-        Version::new(release.major(), release.minor(), release.patch(), Vec::new(), Vec::new())
-    };
     let image = match stated {
-        Some((stating, range)) => NODE.into_iter().filter(|image| range.satisfies(&released(image))).max_by_key(|image| released(image)).ok_or(ImageError::Unsatisfied {
+        Some((stating, range)) => RELEASES.iter().find_map(|(release, image)| range.satisfies(release.as_ref()?).then_some(*image)).ok_or(ImageError::Unsatisfied {
             path: PathBuf::from(stating),
             tool: Tool::Node,
             range: Box::new(range),
         })?,
         None => newest,
     };
-    let (path, declared, written) = pin.unwrap_or_else(|| (join(&root, "package.json"), None, None));
     let unmanaged = |field: PackageManagerField| ImageError::Unmanaged { path: PathBuf::from(&path), field };
     let engine = match declared {
         Some(Declared::One(Engine { name, version, on_fail })) => Some((name, version, on_fail.unwrap_or(OnFail::Download))),
         Some(Declared::Many(entries)) => {
             let last = entries.len().saturating_sub(1);
-            let index = entries.iter().position(|entry| entry.name == "pnpm").unwrap_or(0);
+            let index = entries.iter().position(|engine| engine.name == "pnpm").unwrap_or(0);
             let defaulted = if index == last { OnFail::Error } else { OnFail::Ignore };
             entries.into_iter().nth(index).map(|Engine { name, version, on_fail }| (name, version, on_fail.unwrap_or(defaulted)))
         }

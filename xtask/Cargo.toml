@@ -2,20 +2,14 @@
 name = "xtask"
 version.workspace = true
 edition.workspace = true
-description = "Codegen and checks that need the Rust types"
+description = "Generate the SDK and update catalog image digests"
 publish = false
-
-[lib]
-path    = "lib.rs"
-test    = false # Every test reads the crate from its `tests` folder as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
 
 [[bin]]
 name  = "xtask"
 path  = "main.rs"
-test  = false # The binary only parses its arguments and calls the library, which `tests` reads
-bench = false # No benchmark exists, so no harness builds
+test  = false
+bench = false
 
 [dependencies]
 clap.workspace = true
@@ -25,19 +19,13 @@ nonempty-collections.workspace = true
 oci-spec.workspace = true
 proc-macro2.workspace = true
 schemars.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 syn.workspace = true
-sysexits.workspace = true
 thiserror.workspace = true
 validated.workspace = true
 zirbana-codegen.workspace = true
 zirbana-document.workspace = true
-
-[dev-dependencies]
-rstest.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

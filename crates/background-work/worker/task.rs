@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 use std::{io, panic};
 
 use futures::future::{BoxFuture, Either};
-use futures::stream::{self, StreamExt as _};
+use futures::stream::{self, StreamExt};
 use jiff::Timestamp;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::mpsc::error::SendError;
@@ -12,8 +12,6 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex, OnceCell, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
-#[cfg(feature = "postgres")]
-use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
 
 use crate::WorkerError;
@@ -52,7 +50,7 @@ impl Store {
                 let (envelopes, again) = memory.lease(count, now);
                 Box::pin(future::ready(Ok(Answered::Leased { envelopes, again })))
             }
-            (Self::Memory { memory, queued: _ }, Request::Renew { at, until: _, leases }) => Box::pin(future::ready(Ok(Answered::Renewed { at, statuses: memory.renew(leases, now) }))),
+            (Self::Memory { memory, queued: _ }, Request::Renew { at, leases }) => Box::pin(future::ready(Ok(Answered::Renewed { at, statuses: memory.renew(leases, now) }))),
             (Self::Memory { memory, queued: _ }, Request::Settle { settlements }) => Box::pin(future::ready(Ok(Answered::Settled(memory.settle(settlements, now))))),
             (Self::Memory { memory, queued: _ }, Request::Fire { slot }) => {
                 memory.fire(slot, now, Timestamp::now());
@@ -63,27 +61,26 @@ impl Store {
             (Self::Postgres(postgres), Request::Lease { count }) => {
                 let postgres = postgres.clone();
                 Box::pin(async move {
-                    let envelopes = postgres.guarded(postgres.lease(count)).await?;
+                    let envelopes = postgres.lease(count).await?;
                     let again = envelopes.is_empty().then(|| Instant::now() + REST);
                     Ok(Answered::Leased { envelopes, again })
                 })
             }
             #[cfg(feature = "postgres")]
-            (Self::Postgres(postgres), Request::Renew { at, until, leases }) => {
+            (Self::Postgres(postgres), Request::Renew { at, leases }) => {
                 let postgres = postgres.clone();
-                let renewing = time::timeout_at(until, async move { postgres.guarded(postgres.renew(leases)).await });
-                Box::pin(async move { Ok(Answered::Renewed { at, statuses: renewing.await.map_err(|Elapsed { .. }| WorkerError::Unrenewed)?? }) })
+                Box::pin(async move { Ok(Answered::Renewed { at, statuses: postgres.renew(leases).await? }) })
             }
             #[cfg(feature = "postgres")]
             (Self::Postgres(postgres), Request::Settle { settlements }) => {
                 let postgres = postgres.clone();
-                Box::pin(async move { postgres.guarded(postgres.settle(settlements)).await.map(Answered::Settled) })
+                Box::pin(async move { postgres.settle(settlements).await.map(Answered::Settled) })
             }
             #[cfg(feature = "postgres")]
             (Self::Postgres(postgres), Request::Fire { slot }) => {
                 let postgres = postgres.clone();
                 Box::pin(async move {
-                    postgres.guarded(postgres.fire(slot)).await?;
+                    postgres.fire(slot).await?;
                     Ok(Answered::Fired { slot })
                 })
             }
@@ -91,7 +88,7 @@ impl Store {
             (Self::Postgres(postgres), Request::Release) => {
                 let postgres = postgres.clone();
                 Box::pin(async move {
-                    postgres.guarded(postgres.release()).await?;
+                    postgres.release().await?;
                     Ok(Answered::Released)
                 })
             }
@@ -335,7 +332,6 @@ impl Drop for Answering<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn runtime() -> Result<Handle, WorkerError> {
-    #[cfg_attr(dylint_lib = "taraz", expect(interior_mutable_static, reason = "One runtime serves a process that has none"))]
     static RUNTIME: LazyLock<Result<Runtime, Arc<io::Error>>> = LazyLock::new(|| Builder::new_multi_thread().enable_all().build().map_err(Arc::new));
     match Handle::try_current() {
         Ok(current) => Ok(current),

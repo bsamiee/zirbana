@@ -1,10 +1,18 @@
+mod homes;
+mod placement;
+mod resolver;
+mod routes;
+mod secrets;
+mod spellings;
+mod variables;
+
 use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
-use zirbana_document::{By, Category, Field, Form, Id, Kind, Member, Move, Name, Owner, Refusal, Subject};
+use zirbana_document::{By, Category, Field, Form, Id, Kind, Member, Move, Name, Owner, Refusal, Subject, aws};
 use zirbana_plan::{Hosting, Instance, Placed, Placement, placed};
 
 use crate::document::{assert_refusals, checked, thing};
@@ -26,10 +34,7 @@ const ONE: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn document(apps: &[String], fields: &str) -> String {
-    format!(
-        r#"{{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["cloudflare.r2"],"apps":[{}],"environments":[{{"id":"environment:production"{fields}}}]}}"#,
-        apps.join(",")
-    )
+    format!(r#"{{"schema":"<version>","backend":"studio","forms":["cloudflare.r2"],"apps":[{}],"environments":[{{"id":"environment:production"{fields}}}]}}"#, apps.join(","))
 }
 
 fn app(name: &str, fields: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}}{fields}}}"#) }
@@ -45,7 +50,7 @@ fn instances(text: &str) -> Result<Result<Vec<Instance<Placed>>, NEVec<Refusal>>
 fn machine(member: Member, on: &str) -> Result<Hosting, Refusal> { Ok(Hosting::Machine { member, on: Id::try_from(Name::try_new(on)?)? }) }
 
 #[rstest]
-#[case::derived_where_none_is_stated("", &[(None, &["portfolio.db", "resize.db"][..])])]
+#[case::derived_where_none_is_stated("", &[(None, &["portfolio.db"][..]), (None, &["resize.db"][..])])]
 #[case::stated_with_no_serves_in_place_of_the_derived(r#","instances":[{"part":"postgres","id":"instance:main"}]"#, &[(Some("main"), &["portfolio.db", "resize.db"][..])])]
 #[case::second_beside_the_derived(r#","instances":[{"part":"postgres","id":"instance:own","serves":["app:resize"]}]"#, &[(None, &["portfolio.db"][..]), (Some("own"), &["resize.db"][..])])]
 #[case::second_beside_a_stated_first(
@@ -54,12 +59,12 @@ fn machine(member: Member, on: &str) -> Result<Hosting, Refusal> { Ok(Hosting::M
 )]
 #[case::serving_an_app_of_another_members_share(
     r#","instances":[{"part":"cache","id":"instance:sessions","serves":["app:portfolio"]}]"#,
-    &[(None, &["portfolio.db", "resize.db"][..]), (Some("sessions"), &[][..])]
+    &[(None, &["portfolio.db"][..]), (None, &["resize.db"][..]), (Some("sessions"), &[][..])]
 )]
-fn share_lands_on_the_instance_whose_serves_names_its_app_else_on_its_members_first(#[case] stated: &str, #[case] want: &[(Option<&str>, &[&str])]) -> Result<(), Failure> {
+fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated: &str, #[case] want: &[(Option<&str>, &[&str])]) -> Result<(), Failure> {
     let needs = r#","needs":{"db":{"postgres":{}}}"#;
     let text = document(&[app("portfolio", needs), app("resize", needs)], &format!("{ONE}{stated}"));
-    let held = |instance: Instance<Placed>| (instance.placed.id.map(|id| id.name().to_string()), instance.shares.iter().map(|share| share.owner.to_string()).collect::<BTreeSet<_>>());
+    let held = |instance: Instance<Placed>| (instance.declared().map(|id| id.name().to_string()), instance.shares.iter().map(|share| share.owner.to_string()).collect::<BTreeSet<_>>());
     let got = instances(&text)?.map(|found| found.into_iter().map(held).collect::<BTreeSet<_>>());
     let want = want.iter().map(|&(id, owners)| (id.map(str::to_owned), owners.iter().map(|&owner| owner.to_owned()).collect::<BTreeSet<_>>())).collect::<BTreeSet<_>>();
     assert_eq!(got, Ok(want), "instances: {stated}");
@@ -99,16 +104,21 @@ fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, 
 }
 
 #[rstest]
-#[case::held_at_the_catalogs_on_a_machine(r#""part":"postgres","id":"instance:main","major":19,"move":"logical""#, || {
-    let placed = Placed { id: Some(Id::try_from(Name::try_new("main")?)?), form: machine(Member::Postgres, "web")?, major: Some(const { NonZero::new(19).unwrap() }), r#move: Some(Move::Logical) };
-    Ok(Instance { category: Category::RelationalDatabase, shares: Vec::new(), placed })
+#[case::held_at_the_catalogs_on_a_machine(r#""part":"postgres","id":"instance:main","major":19,"move":"logical""#, "", || {
+    let placed = Placed { form: machine(Member::Postgres, "web")?, major: Some(const { NonZero::new(19).unwrap() }), r#move: Some(Move::Logical) };
+    Instance::new(Some("instance:main".parse()?), Category::RelationalDatabase, Vec::new(), placed)
 })]
-#[case::taken_by_the_vendor_form_of_its_category(r#""part":"bucket","id":"instance:files","major":4"#, || {
-    let placed = Placed { id: Some(Id::try_from(Name::try_new("files")?)?), form: Hosting::Vendor(Form::CloudflareR2), major: Some(const { NonZero::new(4).unwrap() }), r#move: None };
-    Ok(Instance { category: Category::ObjectStorage, shares: Vec::new(), placed })
-})]
-fn instance_major_and_move_reach_the_form_that_serves_it(#[case] stated: &str, #[case] want: fn() -> Result<Instance<Placed>, Refusal>) -> Result<(), Failure> {
-    let text = document(&[], &format!(r#"{ONE},"instances":[{{{stated}}}]"#));
+#[case::hosted_version_and_location_of_a_database(
+    r#""part":"postgres","id":"instance:ledger","major":16,"move":"logical""#,
+    r#","place":[{"thing":"instance:ledger","on":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}}]"#,
+    || {
+        let form = Hosting::Vendor(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned() }));
+        let placed = Placed { form, major: Some(const { NonZero::new(16).unwrap() }), r#move: Some(Move::Logical) };
+        Instance::new(Some("instance:ledger".parse()?), Category::RelationalDatabase, Vec::new(), placed)
+    }
+)]
+fn instance_major_and_move_reach_the_form_that_serves_it(#[case] stated: &str, #[case] place: &str, #[case] want: fn() -> Result<Instance<Placed>, Refusal>) -> Result<(), Failure> {
+    let text = document(&[], &format!(r#"{ONE},"instances":[{{{stated}}}]{place}"#));
     assert_eq!(instances(&text)?, Ok(vec![want()?]), "instance: {stated}");
     Ok(())
 }
@@ -133,9 +143,9 @@ fn instance_major_the_catalog_lacks_for_its_member_is_refused(#[case] part: &str
 #[case::a_place_row_holding_its_instance_on_a_machine_where_it_has_no_machine_form(r#","needs":{"files":{"bucket":{}}}"#, r#","place":[{"thing":"bucket","on":"machine:web"}]"#, &[], true)]
 fn member_a_vendor_form_serves_in_place_of_is_refused_by_its_environment(#[case] needs: &str, #[case] place: &str, #[case] vendors: &[Form], #[case] machined: bool) -> Result<(), Failure> {
     let text = document(&[app("portfolio", needs)], &format!(r#"{ONE},"members":["rustfs"]{place}"#));
-    let dropped = vendors
-        .iter()
-        .map(|&vendor| Ok(Refusal::Unhonored { subject: Box::new(thing(Kind::Environment, "production")?), field: Field::Members, by: By::Form(vendor), within: Box::new(Subject::Backend) }));
+    let dropped = vendors.iter().map(|vendor| {
+        Ok(Refusal::Unhonored { subject: Box::new(thing(Kind::Environment, "production")?), field: Field::Members, by: By::Form(Box::new(vendor.clone())), within: Box::new(Subject::Backend) })
+    });
     let files = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "files".parse()? });
     let unformed = machined.then_some(Ok(Refusal::Unhonored { subject: Box::new(files), field: Field::Forms, by: By::Unformed("rustfs"), within: Box::new(thing(Kind::Environment, "production")?) }));
     let want = dropped.chain(unformed).collect::<Result<Vec<_>, Refusal>>()?;

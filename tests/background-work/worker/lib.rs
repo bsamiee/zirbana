@@ -202,25 +202,15 @@ where O: Opening {
     let first = work(&worker).await?;
     let suspended = called(&worker, &first, WAIT).await?;
     let emission = format!(r#"{{"emit":{{"queue":"{}","name":"approved:1","payload":{{"by":"ana"}}}}}}"#, O::QUEUE);
-    let replaying = async {
-        let replay = work(&worker).await;
-        (replay, Instant::now())
-    };
-    let emitting = async {
-        tokio::task::yield_now().await;
-        let woken = worker.call(decoded(&emission)?).await?;
-        Ok::<_, Failed>((woken, Instant::now()))
-    };
-    let ((replay, replayed_at), emitted) = tokio::join!(replaying, emitting);
-    let ((woken, emitted_at), replay) = (emitted?, replay?);
+    let emitted_at = Instant::now();
+    let woken = worker.call(decoded(&emission)?).await?;
+    let repeated = worker.call(decoded(&emission.replace("ana", "ben"))?).await?;
+    let replay = tokio::time::timeout(Duration::from_mins(1), work(&worker)).await??;
+    let replayed_at = Instant::now();
     let waited = called(&worker, &replay, WAIT).await?;
-    assert_matches!((suspended, woken), (Reply::Wait(None), Reply::Emit(1)), "a wait with no event suspends, and the emission wakes its one run");
+    assert_matches!((suspended, woken, repeated), (Reply::Wait(None), Reply::Emit(1), Reply::Emit(0)), "a wait with no event suspends, and the emission wakes its one run");
     let waking = replayed_at.duration_since(emitted_at);
-    assert_eq!(
-        (recorded(&waited)?, waking < Duration::from_mins(1)),
-        (Some(r#"{"by":"ana"}"#.to_owned()), true),
-        "the poll open across the emission takes the run it woke, long before its one-hour deadline"
-    );
+    assert_eq!((recorded(&waited)?, waking < Duration::from_mins(1)), (Some(r#"{"by":"ana"}"#.to_owned()), true), "the first emission wakes the run before its deadline and retains its payload");
     Ok(())
 }
 

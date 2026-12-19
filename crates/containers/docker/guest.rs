@@ -8,13 +8,13 @@ use std::{env, io};
 
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::OptionFuture;
-use futures::{TryStreamExt as _, future, stream};
+use futures::{TryStreamExt, future, stream};
 use hex_literal::hex;
-use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nev};
+use nonempty_collections::{IntoIteratorExt, NEVec, NonEmptyIterator, nev};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use validated::Validated;
 use zirbana_document::{CommandLine, Daemon, Docker, Id, Keep, Os, Program, Restart, Scope, Size, Start, literal, read};

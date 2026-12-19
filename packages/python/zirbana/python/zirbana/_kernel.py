@@ -41,7 +41,7 @@ class Declared(_Written):
     __slots__ = ()
 
 
-class _Row[R](_Written):
+class Row[R](_Written):
     __slots__ = ("reference",)
     reference: R
 
@@ -50,10 +50,10 @@ class _Row[R](_Written):
         self.reference = reference
 
     @staticmethod
-    def of[S](row: Mapping[str, object], reference: S, builder: str, field: str, /) -> _Row[S]:
+    def of[S](row: Mapping[str, object], reference: S, builder: str, field: str, /) -> Row[S]:
         match row:
             case Mapping():
-                return _Row(row, reference)
+                return Row(row, reference)
             case _:
                 raise _refused(builder, field, "a row", row)
 
@@ -114,10 +114,10 @@ def named(word: str, name: object, builder: str, part: str, /) -> str:
     return f"{word}:{name}"
 
 
-def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, _Row[R]]:
+def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, Row[R]]:
     match rows:
         case Mapping():
-            return frozendict((key, _Row.of(row, of(key), builder, f"{field}.{key}")) for key, row in rows.items())
+            return frozendict((key, Row.of(row, of(key), builder, f"{field}.{key}")) for key, row in rows.items())
         case _:
             raise _refused(builder, field, "a map of rows", rows)
 
@@ -126,7 +126,7 @@ def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> obj
     match value:
         case [*items] if accepted.each is not None:
             return tuple(refer(item, accepted.each, builder, field) for item in items)
-        case _Row() if accepted.rows:
+        case Row() if accepted.rows:
             return value.reference
         case {"id": str(identity)} if isinstance(value, _Written) and any(identity.startswith(f"{kind}:") for kind in accepted.kinds):
             return identity
@@ -169,7 +169,7 @@ def stated(value: object, path: tuple[object, ...] = (), above: frozenset[int] =
         case Mapping() | [*_] if id(value) in above:
             raise ValueError(f"the value at `{''.join(f'[{step!r}]' for step in path)}` holds itself")
         case Mapping():
-            held = tuple((key, *stated(item, (*path, key), above | {id(value)})) for key, item in value.items() if item is not None)
+            held = tuple((key, *stated(item, (*path, key), above | {id(value)})) for key, item in value.items())
             return frozendict((key, document) for key, document, _ in held), (*own, *chain.from_iterable(sites for *_, sites in held))
         case [*items]:
             walked = tuple(stated(item, (*path, index), above | {id(value)}) for index, item in enumerate(items))
@@ -180,4 +180,4 @@ def stated(value: object, path: tuple[object, ...] = (), above: frozenset[int] =
 
 # --- [EXPORTS] --------------------------------------------------------------------------
 
-__all__ = ["Accepted", "Declared", "attach", "keyed", "named", "refer", "stated", "written"]
+__all__ = ["Accepted", "Declared", "Row", "attach", "keyed", "named", "refer", "stated", "written"]

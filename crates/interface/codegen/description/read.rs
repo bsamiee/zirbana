@@ -85,7 +85,7 @@ impl<'description> Description<'description> {
         fn unnarrowed<'description>(scope: Scope<'_, 'description>, narrowed: &BTreeMap<&'description str, BTreeSet<BTreeSet<&'description str>>>) -> impl Iterator<Item = CodegenError> {
             let held = |name: &str, sets: &BTreeSet<BTreeSet<&str>>| {
                 let fields = scope.shapes.get(name).and_then(|node| node.shape.record());
-                fields.is_some_and(|fields| sets.iter().flatten().all(|field| matches!(fields.get(field), Some(Field { required: false, node: _ }))))
+                fields.is_some_and(|fields| sets.iter().flatten().all(|field| matches!(fields.get(field), Some(Field { required: false, .. }))))
             };
             let unheld = narrowed.iter().filter(|(name, sets)| !held(name, sets));
             let refused = unheld.map(|(&name, _)| CodegenError::Name { name: name.to_owned(), fault: NameFault::Narrowed });
@@ -120,11 +120,8 @@ impl<'description> Description<'description> {
         fn recursive<'description>(keys: &BTreeMap<&'description str, (&'description str, &Node<'description>)>) -> impl Iterator<Item = CodegenError> {
             let reached = |values: &Node<'description>| {
                 let held = inline(values, true).into_iter().filter_map(|(held, _)| match held.role {
-                    Some(Role::Key(other)) => Some(other),
-                    Some(
-                        Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_),
-                    )
-                    | None => None,
+                    Some(Role::Key { field, tag: _ }) => Some(field),
+                    Some(Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Attach(_) | Role::Uncalled(_)) | None => None,
                 });
                 held.collect::<Vec<_>>()
             };
@@ -192,7 +189,7 @@ impl<'description> Description<'description> {
                     match &mut record.made {
                         Made::Record { tag: Some(Tag { key, word: held @ None }), fields } if *key == word => {
                             worded(scope, fields).ok_or_else(invalid)?;
-                            *held = Some(Node { doc: said.doc, role: None, shape: Shape::Word(word) });
+                            *held = Some(Node { doc: said.doc, role: None, shape: Shape::Word(word), exclusive: None });
                             Ok((record, Some(said.shape)))
                         }
                         Made::Record { tag: _, fields: _ } | Made::Word(_) => Err(twice()),
@@ -230,7 +227,7 @@ impl<'description> Description<'description> {
             .iter()
             .filter_map(|(&name, node)| match node.role.as_ref()? {
                 Role::Kind { word, part } => Some((name, (*word, *part))),
-                Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_) => None,
+                Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Key { .. } | Role::Attach(_) | Role::Uncalled(_) => None,
             })
             .collect::<BTreeMap<_, _>>();
         let scope = Scope { shapes: &shapes, kinds: &kinds };
@@ -241,7 +238,7 @@ impl<'description> Description<'description> {
         let candidates = variants
             .filter_map(|(shape, node, union)| match node.role.as_ref()? {
                 Role::Builder { name, module, positional } => Some(Candidate { module: Module::from(*module), shape, node, union, name, positional, root: shape == title }),
-                Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_) => None,
+                Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Key { .. } | Role::Attach(_) | Role::Uncalled(_) => None,
             })
             .collect::<Vec<_>>();
         let faults = iter::chain(unknown(scope, &references), cycles(&references)).chain(unnarrowed(scope, &narrowed));
@@ -366,12 +363,11 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
             (false, Some(Role::Identity)) => refused(FieldFault::Unnamed),
             (true, Some(Role::Fill(_))) => refused(FieldFault::Filled),
             (false, Some(Role::Fill(fill))) => Ok(ParameterKind::Kernel(*fill)),
-            (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_)) | None)
-                if !strict(field) =>
+            (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key { .. } | Role::Attach(_) | Role::Uncalled(_)) | None) if !strict(field) =>
                 refused(FieldFault::Unspelled),
-            (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_)) | None) =>
+            (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key { .. } | Role::Attach(_) | Role::Uncalled(_)) | None) =>
                 Ok(ParameterKind::Argument),
-            (false, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_)) | None) =>
+            (false, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key { .. } | Role::Attach(_) | Role::Uncalled(_)) | None) =>
                 Ok(ParameterKind::Option),
         }
     }
@@ -396,13 +392,13 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
         let Walk { within, mut path, mut crossed, mut named } = walk;
         path.iter_mut().for_each(|steps| steps.extend(key.map(Some)));
         let (marked, builder) = match (key, &node.role) {
-            (Some(field), Some(Role::Key(_) | Role::Attach(_))) => {
-                let each = matches!((&node.role, &node.shape), (Some(Role::Key(_)), Shape::Map(_))).then_some(None);
+            (Some(field), Some(Role::Key { .. } | Role::Attach(_))) => {
+                let each = matches!((&node.role, &node.shape), (Some(Role::Key { .. }), Shape::Map(_))).then_some(None);
                 let path = path.as_ref().map(|path| iter::chain(path.iter().copied(), each).collect());
                 (Some(Mark { field, path, node, crossed: crossed.clone(), place: (within, field) }), None)
             }
             (_, Some(Role::Builder { name: _, module: _, positional: _ })) => (None, placed(scope, node, variant).map(|(_, _, record)| record)),
-            (None, Some(Role::Key(_) | Role::Attach(_))) | (_, Some(Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Uncalled(_) | Role::Forms(_)) | None) => (None, None),
+            (None, Some(Role::Key { .. } | Role::Attach(_))) | (_, Some(Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Uncalled(_)) | None) => (None, None),
         };
         crossed.extend(builder);
         let deeper = |at, trail, seen| Walk { within: at, path: trail, crossed: crossed.clone(), named: seen };
@@ -446,8 +442,8 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
         }
 
         let by = match mark.node.role.as_ref()? {
-            Role::Key(by) => Some(*by),
-            Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_) => None,
+            Role::Key { field, tag: _ } => Some(*field),
+            Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Attach(_) | Role::Uncalled(_) => None,
         }?;
         let open = !mark.crossed.iter().any(|other| values(other, by).is_some());
         let (above, steps) = mark.path.as_deref().filter(|_| open)?.split_first()?;
@@ -493,7 +489,7 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
 
         let reference = match mark.node.role.as_ref()? {
             Role::Attach(reference) => mark.crossed.is_empty().then_some(*reference),
-            Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Uncalled(_) | Role::Forms(_) => None,
+            Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Key { .. } | Role::Uncalled(_) => None,
         }?;
         let kept = record.get(mark.field).is_some_and(|held| held.required || spoken(mark.field));
         let alone = mark.path.as_deref() == Some(&[Some(mark.field)]) && kept;
@@ -549,7 +545,7 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
             let marked = record.iter().flat_map(|(&key, field)| marks(scope, walk(), Some(key), &field.node, false)).collect::<Vec<_>>();
             let attaching = marked.iter().filter_map(|mark| attach(scope, name, record, &made, identity, mark));
             let keyed = marked.iter().filter_map(|mark| serve(record, mark)).collect::<Vec<_>>();
-            let near = marked.iter().filter(|mark| matches!(mark.node.role, Some(Role::Key(_))) && mark.crossed.is_empty());
+            let near = marked.iter().filter(|mark| matches!(mark.node.role, Some(Role::Key { .. })) && mark.crossed.is_empty());
             let near = near.map(|mark| (mark.field, mark.place)).collect();
             let served = keyed.iter().map(|(entry, _, _)| *entry).collect();
             let runs = grouped::<_, _, Vec<_>>(keyed.into_iter().map(|(entry, above, steps)| ((above, entry.by), [steps])));
@@ -653,7 +649,7 @@ fn placed<'shape, 'description>(
             if variant
                 && fields.len() == 1
                 && let Shape::Named { name: target, required: _ } = &field.node.shape
-                && let Some(Node { doc: _, role: _, shape: Shape::Record(inner) }) = scope.shapes.get(target) =>
+                && let Some(Node { shape: Shape::Record(inner), .. }) = scope.shapes.get(target) =>
             (Some(*tag), Some(*target), inner),
         Some(_) | None => (None, None, fields),
     })

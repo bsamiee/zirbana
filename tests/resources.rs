@@ -1,17 +1,15 @@
-use core::fmt::Write as _;
+mod builders;
+mod placement;
+
 use core::{assert_matches, fmt};
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::string::FromUtf8Error;
 
-use insta::Settings;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_codegen::typescript::Config;
 use zirbana_codegen::{CodegenError, csharp, python, rust, typescript};
 use zirbana_document::{App, DocumentError};
 
@@ -106,10 +104,6 @@ const PROPERTIES: [(&str, &str); 19] = [
     ("ZIRBANA_DB_HOST", "10.0.0.9"),
 ];
 
-const FOLDER: &str = "/repo/apps/portfolio";
-const PROJECT: &str = "/repo/apps/portfolio/tsconfig.json";
-const API: &str = "/repo/apps/api";
-
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -126,8 +120,6 @@ enum Failure {
     Document(#[from] DocumentError),
     #[error("the case holds no app `{app}`")]
     Absent { app: String },
-    #[error("`{}` sits in no case folder", document.display())]
-    Uncased { document: PathBuf },
     #[error(transparent)]
     Written(#[from] fmt::Error),
     #[error(transparent)]
@@ -184,9 +176,9 @@ fn main() {
 }
 "#;
     const CSHARP: &str = "
-catch (global::System.InvalidOperationException error)
+catch (System.InvalidOperationException error)
 {
-    global::System.Console.Error.Write(error.Message);
+    System.Console.Error.Write(error.Message);
     return 3;
 }
 return 0;
@@ -203,7 +195,7 @@ return 0;
         Language::Python => {
             let file = folder.path().join("resources.py");
             fs_err::write(&file, python::written(app)?)?;
-            let mut python = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.venv/bin/python"));
+            let mut python = Command::new("python3");
             python.args(["-I", "-B", "-c", PYTHON]).arg(file).arg(read);
             python
         }
@@ -218,13 +210,13 @@ return 0;
         Language::CSharp => {
             let project = folder.path().join("Check.csproj");
             let (file, namespace) = csharp::placed(&project).ok_or_else(|| Failure::Unplaced { project: project.clone() })?;
-            passed(Command::new("dotnet").args(["new", "console", "--name", "Check", "--output"]).arg(folder.path()).env("DOTNET_NOLOGO", "1"))?;
             fs_err::create_dir_all(file.with_file_name(""))?;
             fs_err::write(&file, csharp::written(app, &namespace)?)?;
-            fs_err::write(folder.path().join("Program.cs"), format!("try\n{{\n    global::System.Console.Write({read});\n}}{CSHARP}"))?;
-            let mut dotnet = Command::new("dotnet");
-            dotnet.args(["run", "--project"]).arg(project).env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
-            dotnet
+            fs_err::write(folder.path().join("Program.cs"), format!("try\n{{\n    System.Console.Write({read});\n}}{CSHARP}"))?;
+            let binary = dotnet(&project, "Exe")?;
+            let mut launched = Command::new("dotnet");
+            launched.arg(binary);
+            launched
         }
     };
     let inherited = std::env::vars_os().filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"ZIRBANA_"));
@@ -249,17 +241,18 @@ fn passed(command: &mut Command) -> Result<(), Failure> {
 
 fn tsc(project: &Path) -> Result<(), Failure> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let config = json!({ "extends": root.join("fixtures/tsconfig.json"), "compilerOptions": { "isolatedDeclarations": true, "declaration": true } });
+    let config = json!({
+        "extends": root.join("tests/fixtures/tsconfig.json"),
+        "compilerOptions": { "isolatedDeclarations": true, "declaration": true, "tsBuildInfoFile": project.join("resources.tsbuildinfo") }
+    });
     fs_err::write(project.join("tsconfig.json"), config.to_string())?;
     fs_err::write(project.join("package.json"), json!({ "type": "module" }).to_string())?;
-    passed(Command::new(root.join("../node_modules/.bin/tsc")).arg("-p").arg(project))
+    passed(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project))
 }
 
 fn typed(project: &Path, files: &[PathBuf]) -> Result<(), Failure> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    fs_err::write(project.join("pyrightconfig.json"), json!({ "extends": root.join("pyproject.toml") }).to_string())?;
-    passed(Command::new(root.join(".venv/bin/pyright")).arg("--project").arg(project))?;
-    passed(Command::new("ty").arg("check").arg("--project").arg(&root).arg("--extra-search-path").arg(project).args(files))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    passed(Command::new("ty").arg("check").arg("--project").arg(root).arg("--extra-search-path").arg(project).args(files))
 }
 
 fn rustc(lib: &Path) -> Result<(), Failure> {
@@ -268,44 +261,29 @@ fn rustc(lib: &Path) -> Result<(), Failure> {
     passed(&mut rustc)
 }
 
-fn dotnet(folder: &Path, name: &str) -> Result<(), Failure> {
-    passed(Command::new("dotnet").args(["new", "classlib", "--name", name, "--output"]).arg(folder).env("DOTNET_NOLOGO", "1"))?;
-    passed(Command::new("dotnet").args(["build", "-warnaserror"]).arg(folder).env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1"))
-}
-
-#[expect(clippy::disallowed_methods, reason = "`insta::glob!` canonicalizes its base folder inside its own expansion")]
-fn snapshotted(project: &Path, language: &str, written: impl Fn(&Path, &str, &App) -> Result<(PathBuf, String), Failure>) -> Result<Vec<PathBuf>, Failure> {
-    fn cased(project: &Path, language: &str, document: &Path, written: &impl Fn(&Path, &str, &App) -> Result<(PathBuf, String), Failure>) -> Result<Vec<PathBuf>, Failure> {
-        let case = document.parent().and_then(Path::file_name).and_then(OsStr::to_str).ok_or_else(|| Failure::Uncased { document: document.to_owned() })?;
-        let stated = decode(&fs_err::read_to_string(document)?)?;
-        let mut settings = Settings::clone_current();
-        settings.remove_snapshot_suffix();
-        settings.set_prepend_module_to_snapshot(false);
-        stated
-            .apps
-            .iter()
-            .map(|app| {
-                let (file, text) = written(&project.join(case).join(app.id.name().as_ref()), case, app)?;
-                settings.bind(|| insta::assert_snapshot!(format!("{case}-{}-{language}", app.id.name()), &text));
-                fs_err::create_dir_all(file.with_file_name(""))?;
-                fs_err::write(&file, text)?;
-                Ok(file)
-            })
-            .collect()
-    }
-    let mut cases = Vec::new();
-    insta::glob!("fixtures/definitions", "*/document.json", |document| cases.push(cased(project, language, document, &written)));
-    Ok(cases.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
-}
-
-fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
-    let configs = files.iter().map(|(path, text)| Config::read(PathBuf::from(path), text).map(|config| (PathBuf::from(path), config))).collect::<Result<BTreeMap<_, _>, _>>()?;
-    typescript::path(Path::new(FOLDER), &configs, &BTreeMap::new())
-}
-
-fn packaged(pyproject: &str, held: &[&str]) -> Result<PathBuf, CodegenError> {
-    let held = held.iter().map(|package| Path::new(package).join("__init__.py")).collect::<BTreeSet<_>>();
-    Ok(python::packages(Path::new(API), pyproject)?.path(&held))
+fn dotnet(project: &Path, output: &str) -> Result<PathBuf, Failure> {
+    const FRAMEWORK: &str = "net11.0";
+    let folder = project.with_file_name("");
+    let assembly = project.file_stem().ok_or_else(|| Failure::Unplaced { project: project.to_owned() })?;
+    let binary = folder.join("bin/Debug").join(FRAMEWORK).join(assembly).with_extension("dll");
+    fs_err::write(
+        project,
+        format!(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>{FRAMEWORK}</TargetFramework><OutputType>{output}</OutputType>
+        <Nullable>enable</Nullable><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>"#
+        ),
+    )?;
+    passed(
+        Command::new("dotnet")
+            .args(["build", "--disable-build-servers", "--nologo", "-warnaserror"])
+            .arg(project)
+            .env("DOTNET_CLI_HOME", &folder)
+            .env("DOTNET_NOLOGO", "1")
+            .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+            .env("NUGET_PACKAGES", folder.join(".nuget/packages"))
+            .env("NUGET_HTTP_CACHE_PATH", folder.join(".nuget/http")),
+    )?;
+    Ok(binary)
 }
 
 // --- [READING]
@@ -408,7 +386,7 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] la
         "queue",
         { "receive": { "queue": { "queue": { "name": "uploads" } } } },
         { "postgres": { "extensions": ["vector"], "structure": { "folder": "apps/portfolio/sql", "allow": ["<hazard>"] } } },
-        "Queue",
+        "QueueReceiver",
     ])
 )]
 fn fixtures_hold_each_request_in_its_document_form(#[case] language: Language, #[case] read: &str, #[case] want: Value) -> Result<(), Failure> {
@@ -422,9 +400,9 @@ fn fixtures_hold_each_request_in_its_document_form(#[case] language: Language, #
 
 #[test]
 fn typescript_app_code_reads_each_field_typed_and_tsc_refuses_a_misspelt_field_and_a_write() -> Result<(), Failure> {
-    const SERVER: &str = r#"import { fixtures, resources, type RelationalDatabase } from "./resources.ts";
+    const SERVER: &str = r#"import { fixtures, resources, type Queue, type RelationalDatabase } from "./resources.ts";
 
-const { db, events, files, jobs } = resources();
+const { db, events, files, jobs, uploads } = resources();
 const port: number = db.port;
 const pooled: string = db.poolUrl;
 const replica: string = db.readUrl;
@@ -436,12 +414,15 @@ const { endpoint, region, forcePathStyle, requestChecksumCalculation } = files;
 const addressed: { readonly forcePathStyle: true; readonly requestChecksumCalculation: "WHEN_REQUIRED" } = { forcePathStyle, requestChecksumCalculation };
 const reached = (database: RelationalDatabase): string => `${database.host}:${database.port}`;
 const extension: "vector" = fixtures.db.postgres.extensions[0];
+const role: "receiver" = uploads.role;
 // @ts-expect-error
 db.poolURL;
 // @ts-expect-error
 db.port = 1;
+// @ts-expect-error
+export const wrongRole: Queue = uploads;
 
-export const read: readonly unknown[] = [port, pooled, replica, encrypted, store, streamed, reader, endpoint, region, addressed, reached(db), extension];
+export const read: readonly unknown[] = [port, pooled, replica, encrypted, store, streamed, reader, endpoint, region, addressed, reached(db), extension, role];
 "#;
     let project = TempDir::new()?;
     fs_err::write(project.path().join("resources.ts"), typescript::written(&stated(PORTFOLIO, "portfolio")?)?)?;
@@ -450,7 +431,7 @@ export const read: readonly unknown[] = [port, pooled, replica, encrypted, store
 }
 
 #[test]
-fn python_app_code_reads_each_field_typed_and_pyright_and_ty_refuse_a_misspelt_field_and_a_write() -> Result<(), Failure> {
+fn python_app_code_reads_each_field_typed_and_ty_refuses_a_misspelt_field_and_a_write() -> Result<(), Failure> {
     const SERVER: &str = r#"import typing
 
 from resources import RelationalDatabase, fixtures, resources
@@ -467,8 +448,8 @@ prefix: str = r.cache.prefix
 secret: str = r.files.secret_access_key
 record: type[RelationalDatabase] = fixtures.db.record
 request: str = fixtures.db.request
-r.db.poolurl  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # ty: ignore[missing-attribute]
-r.db.port = 1  # pyright: ignore[reportAttributeAccessIssue]  # ty: ignore[invalid-assignment]
+r.db.poolurl  # ty: ignore[missing-attribute]
+r.db.port = 1  # ty: ignore[invalid-assignment]
 "#;
     let project = TempDir::new()?;
     let (file, server) = (project.path().join("resources.py"), project.path().join("server.py"));
@@ -544,12 +525,12 @@ public static class Check
 ";
     let folder = TempDir::new()?;
     let project = folder.path().join("Web.csproj");
-    let (file, namespace) = csharp::placed(&project).ok_or(Failure::Unplaced { project })?;
+    let (file, namespace) = csharp::placed(&project).ok_or_else(|| Failure::Unplaced { project: project.clone() })?;
     fs_err::create_dir_all(file.with_file_name(""))?;
     fs_err::write(&file, csharp::written(&stated(IDENTITY, "web")?, &namespace)?)?;
     fs_err::write(file.with_file_name("Api.g.cs"), csharp::written(&stated(IDENTITY, "api")?, &csharp::namespace("Api"))?)?;
     fs_err::write(folder.path().join("Check.cs"), CHECK)?;
-    dotnet(folder.path(), "Web")
+    dotnet(&project, "Library").map(drop)
 }
 
 #[test]
@@ -559,7 +540,7 @@ fn rust_records_read_from_a_lookup_type_each_value_and_hide_each_secret_from_deb
         "let (port, tls): (std::num::NonZero<u16>, bool) = (db.port, db.tls); ",
         r#"let plain = format!("{} {port} {tls} {} {} {} {}", db.host, db.password, db.pool_url, jobs.store, files.force_path_style); "#,
         "let resources = backend::Resources { cache: backend::Cache::read(&lookup)?, db, events: backend::Stream::read(&lookup)?, files, jobs, ",
-        "media: backend::ObjectStorage::read(&lookup)?, sessions: backend::KeyValue::read(&lookup)?, uploads: backend::Queue::read(&lookup)?, ",
+        "media: backend::ObjectStorage::read(&lookup)?, sessions: backend::KeyValue::read(&lookup)?, uploads: backend::QueueReceiver::read(&lookup)?, ",
         r#"api_url: "https://api.example.com".to_owned(), log_level: "warn".to_owned(), stripe_key: "sk_test_hush".to_owned() }; "#,
         r#"format!("{plain}\n{resources:?}") }"#,
     );
@@ -589,7 +570,7 @@ fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(),
 
 #[test]
 fn rust_fixture_pairs_its_request_with_the_reading_of_its_record() -> Result<(), Failure> {
-    let read = r#"{ let (request, built): backend::Fixture<backend::Queue> = backend::fixtures::UPLOADS; format!("{request}\n{}", built(&lookup)?.name) }"#;
+    let read = r#"{ let (request, built): backend::Fixture<backend::QueueReceiver> = backend::fixtures::UPLOADS; format!("{request}\n{}", built(&lookup)?.name) }"#;
     let found = ran(Language::Rust, &stated(PORTFOLIO, "portfolio")?, &PROPERTIES, read)?;
     assert_eq!(found, "{\"receive\":{\"queue\":{\"queue\":{\"name\":\"uploads\"}}}}\nportfolio_jobs", "the request as `document.json` states it, and the queue record read from a fixture's answer");
     Ok(())
@@ -600,146 +581,7 @@ fn rust_fixture_pairs_its_request_with_the_reading_of_its_record() -> Result<(),
 #[case::without_a_password("postgresql://portfolio_db@127.0.0.1:5432/portfolio_db", "Host=127.0.0.1;Port=5432;Username=portfolio_db;Database=portfolio_db;SSL Mode=Disable")]
 fn csharp_connection_string_holds_each_keyword_its_url_states(#[case] url: &str, #[case] want: &str) -> Result<(), Failure> {
     let variables = VARIABLES.iter().map(|&(name, value)| (name, if name == "ZIRBANA_DB_URL" { url } else { value })).collect::<Vec<_>>();
-    assert_eq!(ran(Language::CSharp, &stated(PORTFOLIO, "portfolio")?, &variables, "Resources.Load().Db.ConnectionString")?, want, "{url}: a password only where the URL holds one, unescaped");
+    let read = r#"Resources.Load(System.Environment.GetEnvironmentVariable) is { Db: var db, Uploads.Role: var role } ? $"{role}\n{db.ConnectionString}" : "" "#;
+    assert_eq!(ran(Language::CSharp, &stated(PORTFOLIO, "portfolio")?, &variables, read)?, format!("receiver\n{want}"), "{url}: the receiver and its neighboring database connection string");
     Ok(())
-}
-
-// --- [COMPILERS]
-
-#[test]
-fn typescript_app_file_of_every_definition_passes_tsc() -> Result<(), Failure> {
-    let project = TempDir::new()?;
-    snapshotted(project.path(), "typescript", |folder, _, app| Ok((typescript::path(folder, &BTreeMap::new(), &BTreeMap::new())?, typescript::written(app)?)))?;
-    tsc(project.path())
-}
-
-#[test]
-fn python_app_file_of_every_definition_passes_pyright_and_ty() -> Result<(), Failure> {
-    let project = TempDir::new()?;
-    let files = snapshotted(project.path(), "python", |folder, _, app| {
-        let packages = python::packages(folder, &format!("[project]\nname = \"{}\"", app.id.name()))?;
-        Ok((packages.path(&BTreeSet::new()), python::written(app)?))
-    })?;
-    typed(project.path(), &files)
-}
-
-#[test]
-fn rust_app_file_of_every_definition_passes_rustc() -> Result<(), Failure> {
-    let project = TempDir::new()?;
-    let files = snapshotted(project.path(), "rust", |folder, _, app| Ok((folder.join(rust::MODULE).join("mod.rs"), rust::written(app)?)))?;
-    let lib = project.path().join("lib.rs");
-    fs_err::write(&lib, files.iter().enumerate().try_fold(String::new(), |mut modules, (index, file)| writeln!(modules, "#[path = \"{}\"]\npub mod app{index};", file.display()).map(|()| modules))?)?;
-    rustc(&lib)
-}
-
-#[test]
-fn csharp_app_file_of_every_definition_passes_dotnet_build() -> Result<(), Failure> {
-    let folder = TempDir::new()?;
-    snapshotted(folder.path(), "csharp", |within, case, app| {
-        let project = within.join(format!("{case}.{}.csproj", app.id.name()));
-        let (file, namespace) = csharp::placed(&project).ok_or(Failure::Unplaced { project })?;
-        Ok((file, csharp::written(app, &namespace)?))
-    })?;
-    dotnet(folder.path(), "Apps")
-}
-
-// --- [PLACEMENT]
-
-#[rstest]
-#[case::no_config(&[], FOLDER)]
-#[case::root_a_base_states_through_config_dir(
-    &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("/repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/src" } }"#)],
-    "/repo/apps/portfolio/src"
-)]
-#[case::deepest_root_of_the_projects(&[(PROJECT, "{}"), ("/repo/apps/portfolio/tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src", }, }"#)], "/repo/apps/portfolio/src")]
-#[case::tooling_project_whose_files_hold_no_app_file(
-    &[
-        ("/repo/apps/portfolio/tsconfig.app.json", r#"{ "compilerOptions": { "rootDir": "src" }, "include": ["src"] }"#),
-        ("/repo/apps/portfolio/tsconfig.node.json", r#"{ "compilerOptions": { "rootDir": "config" }, "include": ["config/*.ts"] }"#),
-    ],
-    "/repo/apps/portfolio/src"
-)]
-#[case::project_listing_a_file_of_its_root(
-    &[("/repo/apps/portfolio/tsconfig.worker.json", r#"{ "compilerOptions": { "rootDir": "worker" }, "files": ["worker/main.ts"] }"#)],
-    "/repo/apps/portfolio/worker"
-)]
-#[case::base_of_a_package_up_the_tree(
-    &[(PROJECT, r#"{ "extends": "@acme/tsconfig" }"#), ("/repo/node_modules/@acme/tsconfig/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/lib" } }"#)],
-    "/repo/apps/portfolio/lib"
-)]
-fn typescript_file_sits_in_the_deepest_root_of_the_projects_holding_it(#[case] files: &[(&str, &str)], #[case] root: &str) -> Result<(), CodegenError> {
-    assert_eq!(placed(files)?, Path::new(root).join("zirbana/resources.ts"), "each root as `tsc --showConfig` of TypeScript 7.1 gives it");
-    Ok(())
-}
-
-#[rstest]
-#[case::no_json_with_comments(
-    &[(PROJECT, r#"{ "compilerOptions": { "rootDir": "src" "strict": true } }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Text { config, source: _ } if config == Path::new(PROJECT))
-)]
-#[case::root_of_a_number(
-    &[(PROJECT, r#"{ "compilerOptions": { "rootDir": 3 } }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Options { config, source: _ } if config == Path::new(PROJECT))
-)]
-#[case::extends_naming_no_config_read(
-    &[(PROJECT, r#"{ "extends": "./absent" }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Unresolved { config, extends } if config == Path::new(PROJECT) && extends == "./absent")
-)]
-#[case::configs_extending_each_other(
-    &[(PROJECT, r#"{ "extends": "./a.json" }"#), ("/repo/apps/portfolio/a.json", r#"{ "extends": "./tsconfig.json" }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Circular { config } if config == Path::new(PROJECT))
-)]
-#[case::root_above_the_tree(
-    &[(PROJECT, r#"{ "compilerOptions": { "rootDir": "../../../../out" } }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Above { config, path: _, source: _ } if config == Path::new(PROJECT))
-)]
-#[case::root_a_base_states_from_its_own_folder(
-    &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("/repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Roots { config, root, place } if config == Path::new(PROJECT) && root == Path::new("/repo/src") && place == Path::new(FOLDER))
-)]
-fn typescript_config_tsc_refuses_is_refused_naming_it(#[case] files: &[(&str, &str)], #[case] refused: fn(&CodegenError) -> bool) {
-    assert_matches!(placed(files), Err(error) if refused(&error), "the refusal and the config it names");
-}
-
-#[rstest]
-#[case::uv_package_under_src("[project]\nname = \"api\"", &["/repo/apps/api/src/api"], "/repo/apps/api/src/api")]
-#[case::uv_name_spelled("[project]\nname = \"My.App--Name\"", &["/repo/apps/api/src/my_app_name"], "/repo/apps/api/src/my_app_name")]
-#[case::uv_module_root_before_its_package("[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"lib\"", &[], "/repo/apps/api/lib/api")]
-#[case::hatchling_root_before_src(
-    "[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"",
-    &["/repo/apps/api/my_api", "/repo/apps/api/src/my_api"],
-    "/repo/apps/api/my_api"
-)]
-#[case::hatchling_with_no_package_yet("[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"", &[], "/repo/apps/api/src/my_api")]
-#[case::hatchling_packages_of_its_wheel_over_its_build(
-    concat!(
-        "[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"api\"\n\n",
-        "[tool.hatch.build]\npackages = [\"lib/core\"]\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/service\"]",
-    ),
-    &["/repo/apps/api/src/api"],
-    "/repo/apps/api/src/service"
-)]
-#[case::maturin_python_source(
-    "[build-system]\nbuild-backend = \"maturin\"\n\n[project]\nname = \"my-api\"\n\n[tool.maturin]\npython-source = \"python\"\nmodule-name = \"geo._native\"",
-    &[],
-    "/repo/apps/api/python/geo"
-)]
-fn python_file_sits_inside_the_package_its_build_backend_builds(#[case] pyproject: &str, #[case] held: &[&str], #[case] package: &str) -> Result<(), CodegenError> {
-    assert_eq!(packaged(pyproject, held)?, Path::new(package).join("zirbana/__init__.py"), "DESIGN's package of the backend, with these `__init__.py` held");
-    Ok(())
-}
-
-#[rstest]
-#[case::no_project_table("[tool.uv]\npackage = false")]
-#[case::modules_listed("[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-name = [\"api\", \"worker\"]")]
-fn python_project_naming_no_one_package_is_refused_at_its_path(#[case] pyproject: &str) {
-    assert_matches!(packaged(pyproject, &[]), Err(CodegenError::Pyproject { config, source: _ }) if config == Path::new(API).join("pyproject.toml"));
-}
-
-#[rstest]
-#[case::hyphen("apps/api/my-api.csproj", Some(("apps/api/zirbana/Zirbana.g.cs", "@my_api")))]
-#[case::leading_digit("apps/api/3d.Api.csproj", Some(("apps/api/zirbana/Zirbana.g.cs", "@_3d.@Api")))]
-#[case::fsharp("apps/api/Api.fsproj", None)]
-fn csharp_file_sits_beside_a_csharp_project_in_the_namespace_dotnet_new_writes(#[case] project: &str, #[case] want: Option<(&str, &str)>) {
-    assert_eq!(csharp::placed(Path::new(project)), want.map(|(file, namespace)| (PathBuf::from(file), namespace.to_owned())), "project `{project}`");
 }

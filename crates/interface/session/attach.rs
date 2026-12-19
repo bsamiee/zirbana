@@ -5,14 +5,14 @@ use std::path::Path;
 
 use futures::future::Either;
 use futures::stream::{self, FuturesUnordered};
-use futures::{SinkExt as _, StreamExt as _, TryStreamExt as _};
+use futures::{SinkExt, StreamExt, TryStreamExt};
 use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id};
-use secrecy::ExposeSecret as _;
+use secrecy::ExposeSecret;
 use serde_json::value::RawValue;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio_util::codec::{Framed, LinesCodecError};
 use zirbana_deployment::{DeploymentError, Exchange, codec, held, processors, release_fixture, start_fixture, unread};
-use zirbana_docker::{DockerError, endpoint, local};
+use zirbana_docker::local;
 use zirbana_document::{AttachMethod, FixtureParams, FixtureResult, ReleaseParams, SYSTEM};
 use zirbana_plan::EngineHome;
 
@@ -44,10 +44,7 @@ pub fn attach(home: &Path) -> Result<(), SessionError> {
     let (runtime, bound) = (runtime()?, processors()?);
     let outcome: Result<(), SessionError> = runtime.block_on(async {
         let (connection, hold) = held(home, &mine).await?;
-        let docker = local(SYSTEM, EngineHome::User(home))
-            .await
-            .map_err(DeploymentError::from)?
-            .ok_or_else(|| DeploymentError::from(DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(home)) }))?;
+        let docker = local(SYSTEM, EngineHome::User(home)).await.map_err(DeploymentError::from)?.ok_or_else(|| DeploymentError::from(zirbana_docker::stopped(SYSTEM, EngineHome::User(home))))?;
         let mut stdio = Framed::new(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), codec());
         relayed(stdio.send(hold).await)?;
         let (fixtures, next, root) = (RefCell::new(BTreeMap::new()), Cell::new(1), OnceCell::new());

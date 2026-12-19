@@ -3,9 +3,9 @@ use core::marker::PhantomData;
 
 use nonempty_collections::NEVec;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, DeserializeSeed, Error as _, IgnoredAny, IntoDeserializer as _, MapAccess, SeqAccess, Unexpected, Visitor};
+use serde::de::{self, DeserializeSeed, Error, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_path_to_error::{Error, Track};
+use serde_path_to_error::Track;
 use serde_with::DeserializeAs;
 
 use crate::{Refusal, Rule};
@@ -16,7 +16,7 @@ pub trait Tagged<'de>: Sized {
     const EXPECTED: &'static str;
 
     fn word<E>(word: &str) -> Result<Self, E>
-    where E: de::Error {
+    where E: Error {
         Err(E::invalid_type(Unexpected::Str(word), &Self::EXPECTED))
     }
 
@@ -44,7 +44,7 @@ where T: Tagged<'de>
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str(T::EXPECTED) }
 
     fn visit_str<E>(self, v: &str) -> Result<T, E>
-    where E: de::Error {
+    where E: Error {
         T::word(v)
     }
 
@@ -107,7 +107,7 @@ macro_rules! forwarded {
 macro_rules! visited {
     ($($method:ident($($value:ident: $kind:ty)?)),* $(,)?) => {$(
         fn $method<E>(self, $($value: $kind)?) -> Result<Self::Value, E>
-        where E: de::Error {
+        where E: Error {
             self.0.$method($($value)?)
         }
     )*};
@@ -223,7 +223,7 @@ where V: Visitor<'de>
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("a variant's word, or one key naming a variant") }
 
     fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-    where E: de::Error {
+    where E: Error {
         self.0.visit_enum(v.into_deserializer())
     }
 
@@ -271,9 +271,9 @@ where A: de::VariantAccess<'de>
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn read<'de, T>(bytes: &'de [u8]) -> Result<T, Error<serde_json::Error>>
+pub fn read<'de, T>(bytes: &'de [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'de> {
     let (mut json, mut track) = (serde_json::Deserializer::from_slice(bytes), Track::new());
     let decoded = T::deserialize(serde_path_to_error::Deserializer::new(Strict(&mut json), &mut track)).and_then(|value| json.end().map(|()| value));
-    decoded.map_err(|source| Error::new(track.path(), source))
+    decoded.map_err(|source| serde_path_to_error::Error::new(track.path(), source))
 }

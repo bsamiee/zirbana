@@ -1,13 +1,10 @@
-use core::fmt;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::builder;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::VariantArray, derive_more::Display)]
+#[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Category {
     RelationalDatabase,
@@ -58,25 +55,6 @@ impl From<Part> for Category {
 #[display(rename_all = "kebab-case")]
 pub enum Slot {
     SecretStore,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::VariantArray)]
-#[schemars(description = "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the \
-    Doppler project of a form after the backend.")]
-pub enum Form {
-    #[schemars(description = "Cloudflare R2, for object storage.", transform = builder(&[]))]
-    #[serde(rename = "cloudflare.r2")]
-    CloudflareR2,
-    #[schemars(
-        description = "A Doppler project named for the backend, for the secret store, whose config each environment's name names.",
-        transform = builder(&[])
-    )]
-    #[serde(rename = "doppler.project")]
-    DopplerProject,
-}
-
-impl fmt::Display for Form {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.serialize(f) }
 }
 
 // --- [MODELS] --------------------------------------------------------------------------
