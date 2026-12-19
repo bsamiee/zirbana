@@ -107,7 +107,7 @@ jobs:
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@a5650ad0d4e7605d35a742016f96b58ff995e525 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fb41cf755dcb6eb8f521c152b2956fcbcb1af31b # main
               timeout-minutes: 15
               with:
                   dev-shell: ci-engine
@@ -155,7 +155,7 @@ jobs:
             - *checkout
             - parallel:
                   - name: Setup Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@a5650ad0d4e7605d35a742016f96b58ff995e525 # main
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fb41cf755dcb6eb8f521c152b2956fcbcb1af31b # main
                     timeout-minutes: 15
                     with:
                         dev-shell: ci-pack
@@ -238,7 +238,7 @@ jobs:
             - *checkout
             - parallel:
                   - name: Set up Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@a5650ad0d4e7605d35a742016f96b58ff995e525 # main
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fb41cf755dcb6eb8f521c152b2956fcbcb1af31b # main
                     timeout-minutes: 15
                     with:
                         dev-shell: ci-install

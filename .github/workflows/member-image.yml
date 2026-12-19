@@ -93,7 +93,7 @@ jobs:
                   persist-credentials: false
             - id: nix
               name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@a5650ad0d4e7605d35a742016f96b58ff995e525 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fb41cf755dcb6eb8f521c152b2956fcbcb1af31b # main
               timeout-minutes: 15
               with:
                   cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
@@ -109,11 +109,12 @@ jobs:
               env:
                   SYSTEM: ${{ matrix.system }}
                   STORE: ${{ steps.nix.outputs.publish-store }}
+                  PUBLISHER: ${{ steps.nix.outputs.publisher }}
               run: |-
                   SECONDS=0
                   stream="$(nix build --no-update-lock-file --no-link --print-out-paths ".#packages.$SYSTEM.postgres-image")"
                   [[ -z "$STORE" ]] || env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_ENDPOINT_URL -u AWS_REGION \
-                    nix copy --to "$STORE" -- "$stream"
+                    "$PUBLISHER" "$STORE" <<<"$stream"
                   "$stream" >"$RUNNER_TEMP/image.tar"
                   build_s=$SECONDS
                   SECONDS=0
@@ -154,7 +155,7 @@ jobs:
         steps:
             - *checkout
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@a5650ad0d4e7605d35a742016f96b58ff995e525 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fb41cf755dcb6eb8f521c152b2956fcbcb1af31b # main
               timeout-minutes: 15
               with:
                   dev-shell: *regctl
