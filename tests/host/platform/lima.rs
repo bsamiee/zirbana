@@ -67,7 +67,7 @@ impl GuestHome {
         let plan = guest(wanted, &fs_err::canonicalize(self.path())?, observed.as_deref(), true)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("a requested guest has no action"))?;
-        time::timeout(Duration::from_secs(120), carried(&plan, &file(wanted, script), self.path(), path)).await?.map_err(io::Error::other)
+        time::timeout(Duration::from_secs(120), carried(&plan, &file(wanted, script).map_err(io::Error::other)?, self.path(), path)).await?.map_err(io::Error::other)
     }
 
     async fn size(&self) -> io::Result<String> {

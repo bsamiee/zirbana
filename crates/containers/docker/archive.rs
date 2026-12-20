@@ -7,7 +7,8 @@ use bollard::models::ExecConfig;
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
 use futures::{StreamExt, TryStreamExt, future, stream};
 use smol_tar::{TarEntry, TarReader, TarRegularFile, TarWriter};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, duplex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, DuplexStream, duplex};
+use tokio::sync::oneshot;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -62,30 +63,39 @@ impl Docker {
     }
 
     pub async fn put_files<'file>(&self, container: &str, root: &str, files: impl IntoIterator<Item = Entry<'file>, IntoIter: Send> + Send) -> Result<(), DockerError> {
-        let entries = files
-            .into_iter()
-            .map(|Entry { path, mode, uid, gid, content }| {
-                let path = relative(path).ok_or_else(|| DockerError::InvalidContainerPath { path: path.to_owned() })?;
-                let size = u64::try_from(content.len()).map_err(io::Error::other)?;
-                Ok(TarRegularFile::new(path, size, content).with_mode(mode).with_uid(uid).with_gid(gid))
-            })
-            .collect::<Result<Vec<_>, DockerError>>()?;
-        let (reader, writer) = duplex(64 * 1024);
-        let write = async {
-            let mut archive = TarWriter::new(writer);
-            for file in entries {
-                archive.write(TarEntry::File(file)).await?;
-            }
-            Ok::<_, DockerError>(archive.finish().await?)
-        };
-        let upload = self.upload_archive(container, root, reader);
-        match future::join(write, upload).await {
-            (Err(DockerError::Io(pipe)), Err(failure)) if pipe.kind() == io::ErrorKind::BrokenPipe => Err(failure),
-            (written, uploaded) => DockerError::cleaned(uploaded, written),
-        }
+        let (reader, write) = archive(files)?;
+        let (written, uploaded) = future::join(write, self.upload_archive(container, root, reader)).await;
+        transferred(written, uploaded)
     }
 
     pub async fn replace_file(&self, container: &str, entry: Entry<'_>, mode: WriteMode) -> Result<(), DockerError> { replaced(self, container, entry, mode).await }
+}
+
+fn archive<'file>(files: impl IntoIterator<Item = Entry<'file>>) -> Result<(DuplexStream, impl Future<Output = Result<(), DockerError>>), DockerError> {
+    let entries = files
+        .into_iter()
+        .map(|Entry { path, mode, uid, gid, content }| {
+            let path = relative(path).ok_or_else(|| DockerError::InvalidContainerPath { path: path.to_owned() })?;
+            let size = u64::try_from(content.len()).map_err(io::Error::other)?;
+            Ok(TarRegularFile::new(path, size, content).with_mode(mode).with_uid(uid).with_gid(gid))
+        })
+        .collect::<Result<Vec<_>, DockerError>>()?;
+    let (reader, writer) = duplex(64 * 1024);
+    let write = async move {
+        let mut archive = TarWriter::new(writer);
+        for file in entries {
+            archive.write(TarEntry::File(file)).await?;
+        }
+        Ok::<_, DockerError>(archive.finish().await?)
+    };
+    Ok((reader, write))
+}
+
+fn transferred(written: Result<(), DockerError>, uploaded: Result<(), DockerError>) -> Result<(), DockerError> {
+    match (written, uploaded) {
+        (Err(DockerError::Io(pipe)), Err(failure)) if pipe.kind() == io::ErrorKind::BrokenPipe => Err(failure),
+        (written, uploaded) => DockerError::cleaned(uploaded, written),
+    }
 }
 
 fn relative(path: &str) -> Option<&str> {
@@ -112,13 +122,17 @@ async fn read_archive(docker: &Docker, container: &str, path: &str, limit: usize
             let parsed = async {
                 let mut archive = TarReader::new(&mut input);
                 match archive.try_next().await? {
-                    Some(TarEntry::File(mut file)) if usize::try_from(file.size()).is_ok_and(|size| size <= limit) => {
+                    Some(TarEntry::File(mut file)) => {
+                        let size = usize::try_from(file.size())
+                            .ok()
+                            .filter(|&size| size <= limit)
+                            .ok_or_else(|| io::Error::other(DockerError::OutputLimit { container: format!("{container}:{path}"), limit }))?;
                         let mut bytes = Vec::new();
-                        file.read_to_end(&mut bytes).await?;
+                        bytes.try_reserve_exact(size).map_err(io::Error::other)?;
+                        let copied = file.read_to_end(&mut bytes).await?;
                         drop(file);
-                        Ok(archive.try_next().await?.is_none().then_some(bytes))
+                        Ok((copied == size && archive.try_next().await?.is_none()).then_some(bytes))
                     }
-                    Some(TarEntry::File(_)) => Err(io::Error::other(DockerError::OutputLimit { container: format!("{container}:{path}"), limit })),
                     Some(TarEntry::Link(_) | TarEntry::Symlink(_) | TarEntry::Directory(_) | TarEntry::Device(_) | TarEntry::Fifo(_)) | None => Ok(None),
                 }
             }
@@ -157,19 +171,21 @@ async fn replaced(docker: &Docker, container: &str, entry: Entry<'_>, mode: Writ
         WriteMode::Set(mode) => mode,
         WriteMode::PreserveOr(fallback) => current.map_or(fallback, |current| posix_mode(current.file_mode)),
     };
-    let content = content.to_vec();
+    let (reader, write) = archive([Entry { path: &staged, mode, uid, gid, content }])?;
+    let staged = staged.clone();
+    let (complete, ready) = oneshot::channel::<bool>();
     let docker = docker.clone();
     let canceled = CancellationToken::new();
     let _cancel = canceled.clone().drop_guard();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         if canceled.is_cancelled() {
             return Ok(());
         }
         let exec = |cmd| ExecConfig { user: Some("0".to_owned()), cmd: Some(cmd), ..ExecConfig::default() };
-        let uploaded = docker.put_files(&id, "/", [Entry { path: &staged, mode, uid, gid, content: &content }]).await;
+        let uploaded = docker.upload_archive(&id, "/", reader).await;
         let staged = staged.as_str();
         let moved = match uploaded {
-            Ok(()) if !canceled.is_cancelled() => {
+            Ok(()) if ready.await.unwrap_or(false) && !canceled.is_cancelled() => {
                 let command = exec(vec!["mv".to_owned(), "-fT".to_owned(), "--".to_owned(), staged.to_owned(), destination]);
                 docker.output(&id, command).await.map(|_| Some(()))
             }
@@ -186,7 +202,8 @@ async fn replaced(docker: &Docker, container: &str, entry: Entry<'_>, mode: Writ
                 DockerError::cleaned(outcome.map(drop), cleanup)
             }
         }
-    })
-    .await
-    .map_err(io::Error::from)?
+    });
+    let written = write.await;
+    let _ = complete.send(written.is_ok());
+    transferred(written, task.await.map_err(io::Error::from)?)
 }

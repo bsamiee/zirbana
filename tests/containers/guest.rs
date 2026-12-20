@@ -47,7 +47,7 @@ fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Vec<u8> {
 // --- [FILE]
 
 #[test]
-fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), DockerError> {
     #[derive(Deserialize, Debug, PartialEq, Eq)]
     struct Forward {
         #[serde(rename = "guestSocket")]
@@ -72,7 +72,7 @@ fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), 
         port_forwards: Vec<Forward>,
     }
     let installer = "#!/bin/sh\necho \"install $1 $2\"\n";
-    let Configuration { images, param, provision, host_resolver, port_forwards } = zirbana_document::wire::read(file(&Docker::default(), installer).as_bytes())?;
+    let Configuration { images, param, provision, host_resolver, port_forwards } = zirbana_document::wire::read(file(&Docker::default(), installer)?.as_bytes())?;
     assert_eq!(images.iter().map(|image| image.arch.as_str()).collect::<Vec<_>>(), ["x86_64", "aarch64"]);
     images.iter().zip(["amd64", "arm64"]).for_each(|(image, architecture)| {
         assert!(image.location.starts_with("https://cloud.debian.org/images/cloud/trixie/") && image.location.contains(&format!("/debian-13-genericcloud-{architecture}-")) && image.location.strip_suffix(".qcow2").is_some(), "{}", image.location);
@@ -108,7 +108,7 @@ fn guest_size_is_stated_in_whole_mebibytes_or_left_to_lima(
     #[case] stated: Docker,
     #[case] cpus: Option<u64>,
     #[case] memory: Option<&str>,
-) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+) -> Result<(), DockerError> {
     #[derive(Deserialize)]
     struct Sized {
         #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
@@ -116,7 +116,7 @@ fn guest_size_is_stated_in_whole_mebibytes_or_left_to_lima(
         #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
         memory: Option<String>,
     }
-    let Sized { cpus: written, memory: bytes } = zirbana_document::wire::read(file(&stated, "").as_bytes())?;
+    let Sized { cpus: written, memory: bytes } = zirbana_document::wire::read(file(&stated, "")?.as_bytes())?;
     assert_eq!((written, bytes.as_deref()), (cpus, memory), "stated {stated:?}");
     Ok(())
 }

@@ -120,7 +120,7 @@ pub(crate) async fn start_guest(document: &Document, host: &Host, guest: Option<
     let Some(changing) = guest.filter(|wanted| !matches!(wanted, Guest::Made { running: true, edits: None })) else { return Ok(()) };
     agent(host, None).await?.apply(Endpoint::Here(SYSTEM), &host.home, bound).await?;
     let script = prepared(&host.home).await?;
-    Ok(zirbana_docker::guest::carried(changing, &file(&document.local.docker, &script), &host.home, &host.path).await?)
+    Ok(zirbana_docker::guest::carried(changing, &file(&document.local.docker, &script)?, &host.home, &host.path).await?)
 }
 
 pub(crate) async fn holding_project(host: &Host, project: &Project) -> Result<fs_err::File, DeploymentError> {

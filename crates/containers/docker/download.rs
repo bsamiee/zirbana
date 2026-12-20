@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::{io, path};
 
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use hmac_sha256::Hash;
 use reqwest::{Client, StatusCode};
 use tar::Archive;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::task;
 
 use crate::error::DockerError;
@@ -26,15 +26,24 @@ pub(crate) enum Packed {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn fetched(url: &'static str, sha256: [u8; 32]) -> Result<Vec<u8>, DockerError> { download(url, sha256, Vec::new()).await }
+pub(crate) async fn fetched(url: &'static str, sha256: [u8; 32]) -> Result<Vec<u8>, DockerError> {
+    download(url, sha256, |hint| {
+        let mut bytes = Vec::new();
+        if let Some(size) = hint.and_then(|size| usize::try_from(size).ok()) {
+            let _ = bytes.try_reserve_exact(size);
+        }
+        bytes
+    }).await
+}
 
-async fn download<W: AsyncWrite + Unpin>(url: &'static str, sha256: [u8; 32], mut target: W) -> Result<W, DockerError> {
+async fn download<W: AsyncWrite + Unpin>(url: &'static str, sha256: [u8; 32], open: impl FnOnce(Option<u64>) -> W) -> Result<W, DockerError> {
     static HTTP: OnceLock<Client> = OnceLock::new();
     let sent = |source| DockerError::Sent { url, source };
     let client = HTTP.get_or_try_init(|| Client::builder().https_only(true).connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).build().map_err(DockerError::Client))?;
     let mut answer = client.get(url).send().await.map_err(sent)?;
     match answer.status() {
         StatusCode::OK => {
+            let mut target = open(answer.content_length());
             let mut hash = Hash::new();
             while let Some(chunk) = answer.chunk().await.map_err(sent)? {
                 hash.update(&chunk);
@@ -67,7 +76,8 @@ pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packe
         let placing = match packed {
             Packed::File { program } => {
                 let installer = task::spawn_blocking(move || zirbana_files::stage(&program, 0o755)).await.map_err(io::Error::from)??;
-                drop(download(url, sha256, tokio::fs::File::from_std(installer.try_clone()?)).await?);
+                let output = tokio::fs::File::from_std(installer.try_clone()?);
+                drop(download(url, sha256, |_| BufWriter::new(output)).await?);
                 task::spawn_blocking(move || {
                     installer.set_permissions(Permissions::from_mode(0o755))?;
                     unstamp(&receipt)?;
@@ -77,10 +87,10 @@ pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packe
             }
             Packed::Tarball { root, member } => {
                 let scratch = tokio::fs::File::from_std(tempfile::tempfile()?);
-                let mut file = download(url, sha256, scratch).await?.into_std().await;
+                let mut file = download(url, sha256, |_| BufWriter::new(scratch)).await?.into_inner().into_std().await;
                 task::spawn_blocking(move || {
                     file.rewind()?;
-                    let mut unpack = Archive::new(GzDecoder::new(file));
+                    let mut unpack = Archive::new(GzDecoder::new(io::BufReader::new(file)));
                     let root = path::absolute(&root)?;
                     zirbana_files::create_dir_all(&root)?;
                     let unpacked = tempfile::tempdir_in(&root)?;

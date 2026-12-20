@@ -105,8 +105,13 @@ where E: From<ImageError> {
         allow_non_finite_numbers: false,
         allow_extended_string_escapes: false,
     };
-    const RESTORE: &str = "dotnet msbuild \"$1\" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath=/tmp/graph.json -nologo -verbosity:quiet >&2 && cat /tmp/graph.json";
-    const PREPROCESS: &str = "for project; do dotnet msbuild \"$project\" -preprocess -nologo || exit; done";
+    const ENVIRONMENT: &str = "export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1 MSBUILDDISABLENODEREUSE=1";
+    const RESTORE: &str = "dotnet msbuild \"$1\" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath=/tmp/graph.json -m -nr:false -nologo -verbosity:quiet >&2 && cat /tmp/graph.json";
+    const PREPROCESS: &str = r#"tmp=$(mktemp -d) || exit
+trap 'rm -rf "$tmp"' EXIT
+jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+printf '%s\0' "$@" | xargs -0 -n 1 -P "$jobs" sh -c 'dotnet msbuild "$2" -preprocess -nologo -nr:false > "$1/$.xml"' sh "$tmp" &&
+sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp"/*.xml"#;
     #[expect(clippy::expect_used, reason = "Each pinned SDK image is a reference whose tag opens with its release's `major.minor.patch`")]
     static RELEASES: LazyLock<[Version; SDKS.len()]> = LazyLock::new(|| {
         SDKS.map(|images| {
@@ -120,7 +125,7 @@ where E: From<ImageError> {
         join_within("", within).ok().filter(|path| !path.is_empty())
     }
     fn evaluation<'snap>(image: &'static str, files: BTreeMap<&'snap str, &'snap [u8]>, root: &str, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'snap> {
-        Evaluation { image, files, workdir: in_repo(root), command: iter::chain(["sh", "-c", script, "sh"].map(str::to_owned), arguments).collect() }
+        Evaluation { image, files, workdir: in_repo(root), command: iter::chain(["sh".to_owned(), "-c".to_owned(), format!("{ENVIRONMENT}\n{script}"), "sh".to_owned()], arguments).collect() }
     }
     let project = spell_path(project);
     let located = Path::new(&project).ancestors().skip(1).find_map(|above| snapshot.get_key_value(&join(above.to_str()?, "global.json")));
@@ -191,7 +196,10 @@ where E: From<ImageError> {
             .collect::<Result<BTreeSet<_>, _>>()?
     };
     projects.contains(&project).then_some(()).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(root) })?;
-    let covers = |dir: &str| projects.iter().any(|member| Path::new(member).starts_with(dir));
+    let sources = projects.iter().map(|member| folder(member).to_owned()).collect::<BTreeSet<_>>();
+    let ancestors = sources.iter().flat_map(|path| Path::new(path).ancestors()).collect::<BTreeSet<_>>();
+    let (hosted, candidates): (BTreeSet<_>, BTreeSet<_>) = evaluated.keys().copied().filter(|path| !projects.contains(*path))
+        .partition(|path| is_host(path) && ancestors.contains(Path::new(folder(path))));
     let locks = projects
         .iter()
         .flat_map(|member| {
@@ -199,13 +207,13 @@ where E: From<ImageError> {
             iter::chain([join(folder(member), "packages.lock.json")], name.map(|name| join(folder(member), &format!("packages.{name}.lock.json"))))
         })
         .filter(|path| snapshot.contains_key(path));
-    let files = {
-        let preprocessed = run(evaluation(images.build, evaluated, root, PREPROCESS, projects.iter().map(|member| in_repo(member)))).await?;
-        let preprocessed = str::from_utf8(&preprocessed).map_err(|source| ImageError::Text { input: Input::Preprocessed(PathBuf::from(root)), source })?;
-        let imported = imports(preprocessed).filter_map(|line| held(&repo, line)).filter(|path| !projects.contains(path) && snapshot.contains_key(path));
-        let hosted = snapshot.keys().map(String::as_str).filter(|&path| is_host(path) && covers(folder(path)));
-        iter::chain(hosted.map(str::to_owned), imported).chain(locks).collect()
+    let imported = if candidates.is_empty() {
+        BTreeSet::new()
+    } else {
+        let printed = run(evaluation(images.build, evaluated, root, PREPROCESS, projects.iter().map(|member| in_repo(member)))).await?;
+        let text = str::from_utf8(&printed).map_err(|source| ImageError::Text { input: Input::Preprocessed(PathBuf::from(root)), source })?;
+        imports(text).filter_map(|line| held(&repo, line)).filter(|path| candidates.contains(path.as_str())).collect()
     };
-    let sources = projects.iter().map(|member| folder(member).to_owned()).collect();
+    let files = hosted.into_iter().map(str::to_owned).chain(imported).chain(locks).collect();
     Ok(Closure { root: root.to_owned(), files, manifests: projects, sources, stubs: BTreeSet::new(), installed: true, images })
 }

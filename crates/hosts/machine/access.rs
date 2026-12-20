@@ -50,22 +50,34 @@ pub struct DockerState {
 impl DockerState {
     pub async fn observe(connection: &Connection, group: &str) -> Result<Self, MachineError> {
         const STATUS: &str = r#"
-            export LC_ALL=C PATH="/usr/sbin:/sbin:$PATH"
+            export LC_ALL=C PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
             uid=$(id -u) || exit $?
-            groups=$(id -nG) || exit $?
-            configured=$(id -nG -- "$2") || exit $?
-            active=0
-            case " $groups " in *" $1 "*) membership=active;; *) membership=missing;; esac
-            case "$membership: $configured " in missing:*" $1 "*) membership=pending;; esac
-            [ "$uid" = 0 ] && membership=root
-            if [ -d /run/systemd/system ]; then
-                case "$(systemctl is-active docker.service 2>/dev/null)" in
-                    active) active=1;;
-                    inactive) systemctl is-active --quiet docker.socket && active=1;;
+            membership=root
+            if [ "$uid" != 0 ]; then
+                groups=$(id -nG) || exit $?
+                case " $groups " in
+                    *" $1 "*) membership=active;;
+                    *)
+                        configured=$(id -nG -- "$2") || exit $?
+                        case " $configured " in *" $1 "*) membership=pending;; *) membership=missing;; esac
+                        ;;
                 esac
-            elif command -v rc-service >/dev/null 2>&1; then
-                rc-service docker status >/dev/null 2>&1 && active=1
             fi
+            service() {
+                if [ -d /run/systemd/system ]; then
+                    case "$(systemctl is-active docker.service 2>/dev/null)" in
+                        active) return 0;;
+                        inactive) systemctl is-active --quiet docker.socket;;
+                        *) return 1;;
+                    esac
+                elif command -v rc-service >/dev/null 2>&1; then
+                    rc-service docker status
+                else
+                    return 1
+                fi
+            }
+            service >/dev/null 2>&1 &
+            manager=$!
             cli=0 reachable=0 release=
             if command -v docker >/dev/null 2>&1; then
                 cli=1
@@ -79,6 +91,8 @@ impl DockerState {
                     release=${release%%,*}
                 fi
             fi
+            active=0
+            wait "$manager" && active=1
             printf '%s\0' "$release" "$reachable" "$cli" "$active" "$membership"
         "#;
         let reply = connection.exec(["sh", "-c", STATUS, "sh", group, connection.user()], &[], Privilege::Login).await?;
@@ -139,7 +153,7 @@ pub async fn prepare_docker<E: core::error::Error + Send + Sync + 'static>(
     mut installer: impl AsyncFnMut() -> Result<Vec<u8>, E>,
 ) -> Result<(), MachineError> {
     const START: &str = r#"
-        export PATH="/usr/sbin:/sbin:$PATH"
+        export PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
         if [ -d /run/systemd/system ]; then
             exec systemctl enable --now docker.service
         elif command -v rc-service >/dev/null 2>&1; then
@@ -149,7 +163,7 @@ pub async fn prepare_docker<E: core::error::Error + Send + Sync + 'static>(
         exit 1
     "#;
     const JOIN: &str = r#"
-        export PATH="/usr/sbin:/sbin:$PATH"
+        export PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
         if command -v usermod >/dev/null 2>&1; then
             exec usermod -aG "$1" "$2"
         fi
@@ -181,9 +195,9 @@ pub async fn prepare_docker<E: core::error::Error + Send + Sync + 'static>(
 // --- [PACKAGES] ------------------------------------------------------------------------
 
 pub async fn ensure_program(connection: &Connection, program: &str, package: &str) -> Result<(), MachineError> {
-    const PRESENT: &str = r#"PATH="/usr/sbin:/sbin:$PATH" command -v -- "$1""#;
+    const PRESENT: &str = r#"PATH="/usr/sbin:/sbin${PATH:+:$PATH}" command -v -- "$1""#;
     const INSTALL: &str = r#"
-        export PATH="/usr/sbin:/sbin:$PATH"
+        export PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
         command -v -- "$1" >/dev/null && exit 0
         manager=$(command -v apt-get || command -v dnf || command -v yum || command -v apk || command -v zypper || command -v pacman)
         case "${manager##*/}" in
@@ -243,7 +257,7 @@ async fn wait_after_reconnect(connection: &mut Connection) -> (&mut Connection, 
 
 async fn cloud_init(connection: &Connection) -> Result<CloudInit, SshError> {
     const WAIT: &str = r#"
-        export LC_ALL=C PATH="/usr/sbin:/sbin:$PATH"
+        export LC_ALL=C PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
         command -v cloud-init >/dev/null 2>&1 || exit 127
         exec cloud-init status --wait --long
     "#;

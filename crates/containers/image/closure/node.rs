@@ -164,9 +164,9 @@ struct Engine {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Node {
+enum Node<'lock> {
     Folder(String),
-    Key(String),
+    Key(&'lock str),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -185,37 +185,28 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         })
     });
     fn manifest(path: String, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Manifest)>, ImageError> {
-        match snapshot.get(&path).map(|bytes| zirbana_document::wire::read(bytes)) {
+        match snapshot.get(&path).map(|bytes| zirbana_document::wire::read(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))) {
             Some(Ok(manifest)) => Ok(Some((path, manifest))),
             Some(Err(source)) => Err(ImageError::Json { input: Input::File(PathBuf::from(path)), source }),
             None => Ok(None),
         }
     }
     fn exact(text: &str) -> Option<Version> {
-        match Version::parse(text) {
-            Ok(version) => {
-                let VersionParts { major, minor, patch, pre_release, build: _ } = version.into_parts();
-                Some(Version::new(major, minor, patch, pre_release, Vec::new()))
-            }
-            Err(SemverError) => None,
+        let version = Version::parse(text).ok()?;
+        if version.build().is_empty() {
+            return Some(version);
         }
+        let VersionParts { major, minor, patch, pre_release, build: _ } = version.into_parts();
+        Some(Version::new(major, minor, patch, pre_release, Vec::new()))
     }
-    fn keyed(name: &str, version: &str, base: &str) -> Result<Node, ImageError> {
-        let at = version.find('@');
-        let before = |stop: char| at.is_some_and(|at| version.find(stop).is_none_or(|stop| at < stop));
-        match version.strip_prefix("link:") {
-            Some(link) => Ok(Node::Folder(join_within(base, link)?)),
-            None if version.starts_with('@') || (before('(') && before(':')) => Ok(Node::Key(version.to_owned())),
-            None => Ok(Node::Key(format!("{name}@{version}"))),
-        }
-    }
-    fn package_name(stated: &str) -> Option<&str> {
-        let (head, tail) = stated.strip_prefix('@').unwrap_or(stated).split_once('@')?;
-        (!head.is_empty()).then(|| stated.strip_suffix(tail)?.strip_suffix('@')).flatten()
+    fn parts(key: &str) -> Option<(&str, &str)> {
+        let (head, tail) = key.strip_prefix('@').unwrap_or(key).split_once('@')?;
+        (!head.is_empty() && !head.contains(['(', ':'])).then_some(())?;
+        Some((key.strip_suffix(tail)?.strip_suffix('@')?, tail))
     }
     let (root, folder, encoded) = find_root(folder, LOCK, snapshot)?;
     let invalid = |source| ImageError::Yaml { path: Path::new(&root).join(LOCK), source: Box::new(source) };
-    let documents = serde_saphyr::from_slice_multiple::<Lock>(encoded).map_err(invalid)?;
+    let documents = serde_saphyr::from_slice_multiple::<Lock>(encoded.strip_prefix(b"\xef\xbb\xbf").unwrap_or(encoded)).map_err(invalid)?;
     let recorded = documents.first().and_then(|first| first.projects.get(".")).and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(Dependency::version).and_then(exact);
     let empty = Lock::default();
     let lock = documents.last().unwrap_or(&empty);
@@ -229,21 +220,30 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             Some(Resolution::Registry(IgnoredAny)) | None => None,
         }
     };
+    let indexed = lock.packages.keys().chain(lock.snapshots.keys()).filter_map(|key| Some((parts(key)?, key.as_str()))).collect::<BTreeMap<_, _>>();
+    let keyed = |name: &str, version: &str, base: &str| {
+        if let Some(link) = version.strip_prefix("link:") {
+            return join_within(base, link).map(Node::Folder).map(Some);
+        }
+        let (name, version) = parts(version).unwrap_or((name, version));
+        let key = indexed.get(&(name, version)).or_else(|| indexed.get(&(name, version.split_once('(')?.0)));
+        Ok(key.copied().map(Node::Key))
+    };
     let named = lock.projects.iter().filter_map(|(path, project)| Some((project.name.as_deref()?, path.as_str()))).into_group_map();
     let file_packages = lock.packages.keys().filter_map(|key| Some((key.split_once("@file:")?.0, key.as_str()))).into_group_map();
     let project_target = |name: &str, value: &str, injected: bool, base: &str| {
         let catalog = value.strip_prefix("catalog:").and_then(|catalog| lock.settings.catalogs.get(if catalog.is_empty() { "default" } else { catalog })?.get(name));
-        let alias = catalog.and_then(Dependency::specifier).and_then(|specifier| specifier.strip_prefix("npm:")).and_then(package_name);
+        let alias = catalog.and_then(Dependency::specifier).and_then(|specifier| specifier.strip_prefix("npm:")).and_then(parts).map(|(package, _)| package);
         let name = alias.unwrap_or(name);
         let value = catalog.and_then(Dependency::version).unwrap_or(value);
         let origin = if catalog.is_some() { root.as_str() } else { base };
         match value.strip_prefix("workspace:") {
-            Some(target) if matches!(Path::new(target).components().next(), Some(Component::CurDir | Component::ParentDir)) => Ok(Node::Folder(join_within(origin, target)?)),
+            Some(target) if matches!(Path::new(target).components().next(), Some(Component::CurDir | Component::ParentDir)) => Ok(Some(Node::Folder(join_within(origin, target)?))),
             Some(target) => {
-                let package = package_name(target).unwrap_or(name);
+                let package = parts(target).map_or(name, |(package, _)| package);
                 match (injected, named.get(package).map(Vec::as_slice), file_packages.get(package).map(Vec::as_slice)) {
-                    (false, Some([path]), _) | (_, Some([path]), None | Some([_, _, ..])) => Ok(Node::Folder(join_within(&root, path)?)),
-                    (true, _, Some([key])) | (_, None | Some([_, _, ..]), Some([key])) => Ok(Node::Key((*key).to_owned())),
+                    (false, Some([path]), _) | (_, Some([path]), None | Some([_, _, ..])) => Ok(Some(Node::Folder(join_within(&root, path)?))),
+                    (true, _, Some([key])) | (_, None | Some([_, _, ..]), Some([key])) => Ok(Some(Node::Key(key))),
                     _ => Err(invalid(serde::de::Error::custom(format_args!("cannot derive the workspace dependency {name} from {value}")))),
                 }
             }
@@ -258,15 +258,15 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             .into_iter()
             .flat_map(|project| [&project.dependencies, &project.dev_dependencies, &project.optional_dependencies])
             .flatten()
-            .filter_map(|(name, dep)| Some(project_target(name, dep.version().or_else(|| dep.specifier())?, dep.injected(), at)))
+            .filter_map(|(name, dep)| project_target(name, dep.version().or_else(|| dep.specifier())?, dep.injected(), at).transpose())
             .collect::<Result<Vec<_>, _>>(),
         Node::Key(key) => {
-            let entry = lock.snapshots.get(key).map(|held| (held, [].as_slice())).or_else(|| locked_package(key).map(|(_, held)| (&held.shared, held.snapshots.as_slice())));
+            let entry = lock.snapshots.get(*key).map(|held| (held, [].as_slice())).or_else(|| locked_package(key).map(|(_, held)| (&held.shared, held.snapshots.as_slice())));
             entry
                 .into_iter()
                 .flat_map(|(shared, variants)| iter::chain([shared], variants))
                 .flat_map(|entry| iter::chain(&entry.dependencies, &entry.optional_dependencies))
-                .filter_map(|(name, reference)| Some(keyed(name, reference.version()?, &root)))
+                .filter_map(|(name, reference)| keyed(name, reference.version()?, &root).transpose())
                 .collect::<Result<Vec<_>, _>>()
         }
     })?;
@@ -274,20 +274,18 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         Node::Folder(at) => Some(at.clone()),
         Node::Key(_) => None,
     });
-    let locals = reached.iter().filter_map(|node| match node {
+    let mut folders = BTreeSet::new();
+    let mut tarballs = BTreeSet::new();
+    for local in reached.iter().filter_map(|node| match node {
         Node::Key(key) => resolution(key),
         Node::Folder(_) => None,
-    });
-    let folders = locals.clone().filter_map(|local| match local {
-        Resolution::Directory { directory } => Some(join_within(&root, directory)),
-        Resolution::Tarball { tarball: _ } | Resolution::Registry(IgnoredAny) => None,
-    });
-    let folders = folders.collect::<Result<BTreeSet<_>, _>>()?;
-    let tarballs = locals.filter_map(|local| match local {
-        Resolution::Tarball { tarball } => tarball.strip_prefix("file:").map(|file| join_within(&root, file)),
-        Resolution::Directory { directory: _ } | Resolution::Registry(IgnoredAny) => None,
-    });
-    let tarballs = tarballs.collect::<Result<BTreeSet<_>, _>>()?;
+    }) {
+        match local {
+            Resolution::Directory { directory } => folders.extend([join_within(&root, directory)?]),
+            Resolution::Tarball { tarball } => tarballs.extend(tarball.strip_prefix("file:").map(|file| join_within(&root, file)).transpose()?),
+            Resolution::Registry(IgnoredAny) => {}
+        }
+    }
     let entry = (root != folder).then(|| manifest(join(&folder, "package.json"), snapshot)).transpose()?.flatten();
     let entry = entry.and_then(|(path, member)| member.engines.node.map(|range| (path, range)));
     let path = join(&root, "package.json");

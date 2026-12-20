@@ -76,8 +76,7 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         let release = pick(releases, version.as_deref())?;
         Some((dependency, release))
     };
-    let edges =
-        zirbana_document::error::grouped::<_, _, BTreeSet<_>>(local.map(|package| ((package.name.as_str(), package.version.as_str()), package.dependencies.iter().flatten().filter_map(resolved))));
+    let packages = local.map(|package| ((package.name.as_str(), package.version.as_str()), package)).collect::<BTreeMap<_, _>>();
     let all = snapshot
         .iter()
         .filter(|(path, _)| Path::new(path).ends_with(MANIFEST))
@@ -130,9 +129,11 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     let crates = crates.collect::<Vec<_>>();
     let app = crates.iter().find(|(at, _, _)| *at == folder).map(|(_, name, _)| name);
     let selected = app.ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(folder), root: PathBuf::from(&root) })?;
-    let linked = reach(*selected, |package| Ok::<_, ImageError>(edges.get(package).into_iter().flatten().copied()))?;
+    let linked = reach(*selected, |key| {
+        Ok::<_, ImageError>(packages.get(key).into_iter().flat_map(|package| package.dependencies.iter().flatten()).filter_map(resolved))
+    })?;
     let (sources, outside) = crates.into_iter().partition::<Vec<_>, _>(|(_, name, _)| linked.contains(name));
-    let manifests = iter::chain(&sources, &outside).filter(|(at, _, _)| *at != root).map(|(at, _, _)| join(at, MANIFEST)).collect();
+    let manifests = iter::chain(&sources, &outside).filter(|(at, _, _)| *at != root).filter_map(|(at, _, _)| all.get(at).map(|(path, _)| (*path).to_owned())).collect();
     let stubs = outside.into_iter().flat_map(|(at, _, manifest)| {
         let definition = manifest.package.or(manifest.project);
         let metadata = definition.as_ref();

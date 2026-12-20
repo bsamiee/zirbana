@@ -184,8 +184,8 @@ pub enum DockerError {
     Addressed { container: String, address: String, source: ipnet::AddrParseError },
     #[error("the connection counter of `{container}`'s network namespace answered no nftables listing this engine reads: {said}")]
     Counted { container: String, said: String, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("a container's configuration holds a value canonical JSON cannot write, so it has no hash")]
-    Hash(#[from] serde_json::Error),
+    #[error("could not encode the Docker configuration as JSON")]
+    Encode(#[from] serde_json::Error),
     #[error("the time an expiring container states is refused: {0}")]
     Time(Box<Refusal>),
     #[error("a container's deadline falls past the last instant a timestamp holds")]
@@ -255,7 +255,7 @@ impl From<&DockerError> for ExitCode {
             | DockerError::Unretainable { name: _ }
             | DockerError::SharedUpload { name: _, path: _ }
             | DockerError::UnscopedFixture { project: _ } => Self::Config,
-            DockerError::Client(_) | DockerError::Hash(_) | DockerError::Denied { socket: _, source: GroupRefusal::Nul(_) } => Self::Software,
+            DockerError::Client(_) | DockerError::Encode(_) | DockerError::Denied { socket: _, source: GroupRefusal::Nul(_) } => Self::Software,
             DockerError::Exited { at: At::Container(_), command: _, status: _, said: _ }
             | DockerError::Unread { file: _, source: _ }
             | DockerError::Time(_)

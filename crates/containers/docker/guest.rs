@@ -1,8 +1,9 @@
 use core::iter;
 use core::num::NonZero;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -12,7 +13,7 @@ use futures::future::OptionFuture;
 use futures::{TryStreamExt, future, stream};
 use nonempty_collections::{IntoIteratorExt, NEVec, NonEmptyIterator, nev};
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -45,8 +46,23 @@ pub enum Guest {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
-pub fn file(docker: &Docker, script: &str) -> String {
+pub fn file(docker: &Docker, script: &str) -> Result<String, DockerError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Spec<'input> {
+        vm_type: &'static str,
+        images: [Value; 2],
+        mount_types_unsupported: [&'static str; 1],
+        containerd: BTreeMap<&'static str, bool>,
+        param: BTreeMap<&'static str, String>,
+        provision: [BTreeMap<&'static str, &'input str>; 3],
+        host_resolver: Value,
+        port_forwards: [BTreeMap<&'static str, &'input str>; 1],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpus: Option<NonZero<u16>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory: Option<String>,
+    }
     const IMAGE: &str = "20261130-2678";
     const INSTALL: &str = "/usr/local/lib/zirbana/install.sh";
     let images = [
@@ -79,43 +95,41 @@ pub fn file(docker: &Docker, script: &str) -> String {
          *) apt-get update && exec env DEBIAN_FRONTEND=noninteractive apt-get install --yes --allow-downgrades \"docker-ce=$version*\" \"docker-ce-cli=$version*\" ;;\n\
          esac\n"
     );
-    let provision = json!([
-        { "mode": "data", "path": INSTALL, "content": script, "permissions": "755" },
-        { "mode": "system", "script": raise },
-        {
-            "mode": "yq",
-            "path": "/etc/systemd/system/docker.socket.d/override.conf",
-            "format": "ini",
-            "expression": ".Socket.SocketUser=\"{{.User}}\"",
-        },
-    ]);
-    let guest = [
-        ("vmType", Value::from("vz")),
-        ("images", Value::from(images.to_vec())),
-        ("mountTypesUnsupported", json!(["9p"])),
-        ("containerd", json!({ "system": false, "user": false })),
-        ("param", json!({ "release": RELEASE.to_string() })),
-        ("provision", provision),
-        ("hostResolver", json!({ "hosts": { "host.docker.internal": "host.lima.internal" } })),
-        ("portForwards", json!([{ "guestSocket": SOCKET, "hostSocket": format!("{{{{.Dir}}}}/{FORWARDED}") }])),
-    ];
-    let file = iter::chain(guest, cpus.map(NonZero::get).map(|count| ("cpus", Value::from(count))))
-        .chain(memory.map(|Size(bytes)| bytes.get()).map(whole).map(|bytes| ("memory", Value::from(bytes.to_string()))))
-        .collect::<Value>();
-    format!("{file:#}\n")
+    let forward = format!("{{{{.Dir}}}}/{FORWARDED}");
+    let spec = Spec {
+        vm_type: "vz",
+        images,
+        mount_types_unsupported: ["9p"],
+        containerd: BTreeMap::from([("system", false), ("user", false)]),
+        param: BTreeMap::from([("release", RELEASE.to_string())]),
+        provision: [
+            BTreeMap::from([("mode", "data"), ("path", INSTALL), ("content", script), ("permissions", "755")]),
+            BTreeMap::from([("mode", "system"), ("script", raise.as_str())]),
+            BTreeMap::from([("mode", "yq"), ("path", "/etc/systemd/system/docker.socket.d/override.conf"), ("format", "ini"), ("expression", ".Socket.SocketUser=\"{{.User}}\"")]),
+        ],
+        host_resolver: json!({ "hosts": { "host.docker.internal": "host.lima.internal" } }),
+        port_forwards: [BTreeMap::from([("guestSocket", SOCKET), ("hostSocket", forward.as_str())])],
+        cpus: *cpus,
+        memory: memory.map(|Size(bytes)| whole(bytes.get()).to_string()),
+    };
+    let mut printed = serde_json::to_string(&spec)?;
+    printed.push('\n');
+    Ok(printed)
 }
 
 pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) -> Result<Option<Guest>, DockerError> {
     #[derive(Deserialize)]
-    struct Listed {
+    struct Listed<'printed> {
         status: Status,
         cpus: u16,
         memory: u64,
-        param: Param,
+        #[serde(borrow)]
+        param: Param<'printed>,
     }
     #[derive(Deserialize)]
-    struct Param {
-        release: String,
+    struct Param<'printed> {
+        #[serde(borrow)]
+        release: Cow<'printed, str>,
     }
     #[derive(Deserialize)]
     enum Status {
@@ -127,11 +141,13 @@ pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) 
     const UNIX_PATH_MAX: usize = 104;
     const LONGEST_SOCK: &str = "ssh.sock.1234567890123456";
     let guest = match listing.filter(|printed| !printed.trim_ascii().is_empty()) {
+        None if !needs => return Ok(None),
         None => Guest::Make,
         Some(printed) => {
             let Listed { status, cpus: listed, memory: held, param: Param { release } } = read(printed)?;
             let running = match status {
                 Status::Running => true,
+                Status::Stopped | Status::Broken if !needs => return Ok(None),
                 Status::Stopped | Status::Broken => false,
                 Status::Installing => return Err(DockerError::GuestInstalling { instance: LIMA_INSTANCE }),
             };
@@ -147,18 +163,10 @@ pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) 
             Guest::Made { running, edits: edits.into_iter().flatten().try_into_nonempty_iter().map(NonEmptyIterator::collect) }
         }
     };
-    let acts = needs
-        || match &guest {
-            Guest::Make => false,
-            Guest::Made { running, edits: _ } => *running,
-        };
-    acts.then(|| {
-        let (socket, bytes) = (EngineHome::User(home).path(Location::Guest).join(LONGEST_SOCK), home.as_os_str().len());
-        let tail = socket.as_os_str().len().saturating_sub(bytes);
-        (socket.as_os_str().len() < UNIX_PATH_MAX).ok_or_else(|| DockerError::Home { home: home.to_owned(), bytes, longest: (UNIX_PATH_MAX - 1).saturating_sub(tail) })?;
-        Ok(guest)
-    })
-    .transpose()
+    let socket = EngineHome::User(home).path(Location::Guest).join(LONGEST_SOCK);
+    let bytes = home.as_os_str().len();
+    let tail = socket.as_os_str().len().saturating_sub(bytes);
+    (socket.as_os_str().len() < UNIX_PATH_MAX).then_some(Some(guest)).ok_or_else(|| DockerError::Home { home: home.to_owned(), bytes, longest: (UNIX_PATH_MAX - 1).saturating_sub(tail) })
 }
 
 #[must_use]
@@ -183,7 +191,7 @@ pub fn agent(home: &Path) -> Result<Daemon<Keep<Start, Restart, NonZero<u16>>, S
         id,
         command: CommandLine { program: LOCKF, arguments: iter::chain(["-k".to_owned(), lock, limactl], START.map(str::to_owned)).collect() },
         scope: Scope::User,
-        env: BTreeMap::from([(literal!(VariableName, "LIMA_HOME"), lima), (literal!(VariableName, "PATH"), format!("{bin}:{}", Os::Macos.default_path()))]),
+        env: BTreeMap::from([(literal!(VariableName, "LIMA_HOME"), lima), (literal!(VariableName, "PATH"), search_path(PathBuf::from(bin), OsStr::new(Os::Macos.default_path()))?.into_string().map_err(|path| DockerError::NonUtf8Path { path: path.into() })?)]),
         keep: Keep { start: Start::Login, restart: Restart::Always, .. },
         on: (),
         ..
@@ -199,7 +207,7 @@ pub async fn listing(home: &Path, path: &OsStr) -> Result<Option<Vec<u8>>, Docke
         if !fs_err::tokio::try_exists(&runner).await? {
             return Err(DockerError::GuestRunner { instance, runner });
         }
-        let mut command = limactl(home, path)?;
+        let mut command = limactl(home, path)?();
         let output = command.args(["list", "--format", "json", LIMA_INSTANCE]).output().await.map_err(|source| unrun(&command, source))?;
         ended(&command, output.status, &output.stderr)?;
         Ok((!output.stdout.trim_ascii().is_empty()).then_some(output.stdout))
@@ -210,7 +218,12 @@ pub async fn listing(home: &Path, path: &OsStr) -> Result<Option<Vec<u8>>, Docke
 
 pub async fn running(docker: &crate::endpoint::Docker) -> Result<Vec<String>, DockerError> {
     let listed = docker.list_containers(None::<ListContainersOptions>).await?;
-    Ok(listed.into_iter().flat_map(|held| held.names.unwrap_or_default()).map(|name| name.trim_start_matches('/').to_owned()).collect())
+    let mut names = Vec::with_capacity(listed.iter().filter_map(|held| held.names.as_ref()).map(Vec::len).sum());
+    names.extend(listed.into_iter().flat_map(|held| held.names.unwrap_or_default()).map(|mut name| {
+        name.drain(..name.len() - name.trim_start_matches('/').len());
+        name
+    }));
+    Ok(names)
 }
 
 pub async fn prepared(home: &Path) -> Result<String, NEVec<DockerError>> {
@@ -225,19 +238,23 @@ pub async fn prepared(home: &Path) -> Result<String, NEVec<DockerError>> {
     let script = EngineHome::User(home).path(Location::Install);
     fs_err::tokio::create_dir_all(EngineHome::User(home).path(Location::Directory(Directory::Lima))).await.map_err(DockerError::from)?;
     let unpacked = installed(url, sha256, Packed::Tarball { root: EngineHome::User(home).path(Location::Data), member: "./bin/limactl" });
-    let placed = installed(SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() });
-    let (lima, install) = future::join(unpacked, placed).await;
-    Validated::from(lima).map2(Validated::from(install), |(), ()| ()).ok()?;
-    Ok(fs_err::tokio::read_to_string(script).await.map_err(DockerError::from)?)
+    let scripted = async {
+        installed(SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() }).await?;
+        fs_err::tokio::read_to_string(script).await.map_err(DockerError::from)
+    };
+    let (lima, install) = future::join(unpacked, scripted).await;
+    Validated::from(lima).map2(Validated::from(install), |(), text| text).ok()
 }
 
 pub async fn carried(guest: &Guest, file: &str, home: &Path, path: &OsStr) -> Result<(), DockerError> {
     let input = match guest {
         Guest::Make => Stdio::piped,
-        Guest::Made { running: _, edits: _ } => Stdio::null,
+        Guest::Made { running: true, edits: None } => return Ok(()),
+        Guest::Made { .. } => Stdio::null,
     };
+    let open = limactl(home, path)?;
     let ran = async |step: &[&str]| {
-        let mut command = limactl(home, path)?;
+        let mut command = open();
         let mut child = command.args(step).stdin(input()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|source| unrun(&command, source))?;
         let fed = OptionFuture::from(child.stdin.take().map(async move |mut stdin| stdin.write_all(file.as_bytes()).await));
         let (output, written) = future::join(child.wait_with_output(), fed).await;
@@ -257,15 +274,20 @@ pub async fn carried(guest: &Guest, file: &str, home: &Path, path: &OsStr) -> Re
         .await
 }
 
-fn limactl(home: &Path, path: &OsStr) -> Result<Command, DockerError> {
-    let bin = EngineHome::User(home).path(Location::Directory(Directory::Bin));
-    let mut command = Command::new(EngineHome::User(home).path(Location::Limactl));
-    command
-        .env("LIMA_HOME", EngineHome::User(home).path(Location::Directory(Directory::Lima)))
-        .env("PATH", env::join_paths(iter::chain([bin.clone()], env::split_paths(path).filter(|entry| !entry.as_os_str().is_empty()))).map_err(|source| DockerError::InvalidSearchPath { path: bin, source })?)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    Ok(command)
+fn search_path(bin: PathBuf, path: &OsStr) -> Result<OsString, DockerError> {
+    env::join_paths(iter::chain([bin.clone()], env::split_paths(path).filter(|entry| !entry.as_os_str().is_empty()))).map_err(|source| DockerError::InvalidSearchPath { path: bin, source })
+}
+
+fn limactl(home: &Path, path: &OsStr) -> Result<impl Fn() -> Command, DockerError> {
+    let user = EngineHome::User(home);
+    let program = user.path(Location::Limactl);
+    let lima = user.path(Location::Directory(Directory::Lima));
+    let search = search_path(user.path(Location::Directory(Directory::Bin)), path)?;
+    Ok(move || {
+        let mut command = Command::new(&program);
+        command.env("LIMA_HOME", &lima).env("PATH", &search).stdin(Stdio::null()).kill_on_drop(true);
+        command
+    })
 }
 
 fn unrun(command: &Command, source: io::Error) -> DockerError { DockerError::Unrun { command: format!("{:?}", command.as_std()), source } }

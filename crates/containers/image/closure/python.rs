@@ -1,7 +1,9 @@
 use core::iter;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use futures::future;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde_with::serde_as;
@@ -26,26 +28,27 @@ struct Project {
 }
 
 #[derive(Deserialize)]
-struct Pylock {
-    #[serde(default)]
-    packages: Vec<Locked>,
+struct Pylock<'input> {
+    #[serde(default, borrow)]
+    packages: Vec<Locked<'input>>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Locked {
-    Directory { directory: Located },
-    Archive { archive: Located },
+enum Locked<'input> {
+    Directory { #[serde(borrow)] directory: Located<'input> },
+    Archive { #[serde(borrow)] archive: Located<'input> },
     Sdist {
-        sdist: Located,
-        #[serde(default)]
-        wheels: Vec<Located>,
+        #[serde(borrow)]
+        sdist: Located<'input>,
+        #[serde(default, borrow)]
+        wheels: Vec<Located<'input>>,
     },
-    Wheels { wheels: NEVec<Located> },
+    Wheels { #[serde(borrow)] wheels: NEVec<Located<'input>> },
 }
 
-impl Locked {
-    fn paths(self) -> impl Iterator<Item = String> {
+impl<'input> Locked<'input> {
+    fn paths(self) -> impl Iterator<Item = Cow<'input, str>> {
         let (single, wheels) = match self {
             Self::Directory { directory } | Self::Archive { archive: directory } => (Some(directory), Vec::new()),
             Self::Sdist { sdist, wheels } => (Some(sdist), wheels),
@@ -56,8 +59,9 @@ impl Locked {
 }
 
 #[derive(Deserialize)]
-struct Located {
-    path: String,
+struct Located<'input> {
+    #[serde(borrow)]
+    path: Cow<'input, str>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -73,18 +77,31 @@ where E: From<ImageError> {
     let (root, folder, _) = find_root(folder, LOCK, snapshot)?;
     let unlisted = || ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) };
     let pyproject = join(&folder, MANIFEST);
-    let stated = snapshot.get(&pyproject).ok_or_else(unlisted)?;
+    let stated = snapshot.get(&pyproject).ok_or_else(unlisted).and_then(|bytes| {
+        toml::from_slice::<Pyproject>(bytes).map_err(|source| ImageError::Toml { input: Input::File(pyproject.into()), source: Box::new(source) })
+    });
     let version = Path::new(&folder)
         .ancestors()
         .take_while(|above| above.starts_with(&root))
         .flat_map(|above| VERSIONS.map(|name| above.join(name)))
         .find_map(|path| path.to_str().filter(|&path| snapshot.contains_key(path)).map(str::to_owned));
     let files = iter::chain(find_present(&root, &FILES, snapshot), version).collect::<BTreeSet<_>>();
-    let manifest = |path: &Path| path.starts_with(&root) && path.ends_with(MANIFEST);
-    let read = snapshot.iter().filter(|(path, _)| files.contains(*path) || manifest(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
+    let prefix = join(&root, "");
+    let read = snapshot.range(prefix.clone()..).take_while(|(path, _)| path.starts_with(&prefix))
+        .filter(|(path, _)| files.contains(*path) || Path::new(path).ends_with(MANIFEST))
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
     let evaluate = |inputs, command: &[&str]| Evaluation { image: PIN.build, files: inputs, workdir: in_repo(&root), command: command.iter().copied().map(str::to_owned).collect() };
+    const LIST: [&str; 4] = ["uv", "workspace", "list", "--paths"];
+    let (listed, exported) = match stated {
+        Ok(Pyproject { project: Project { name } }) => {
+            let list = run(evaluate(read.clone(), &LIST));
+            let export = run(evaluate(read, &["uv", "export", "--package", &name, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"]));
+            let (listed, locked) = future::join(list, export).await;
+            (listed?, locked.map(|bytes| (name, bytes)))
+        }
+        Err(error) => (run(evaluate(read, &LIST)).await?, Err(E::from(error))),
+    };
     let members = {
-        let listed = run(evaluate(read.clone(), &["uv", "workspace", "list", "--paths"])).await?;
         let base = in_repo(&root);
         let listing = str::from_utf8(&listed).map_err(|source| ImageError::Text { input: Input::Members(PathBuf::from(&root)), source })?;
         listing
@@ -96,9 +113,7 @@ where E: From<ImageError> {
             .collect::<Result<BTreeSet<_>, _>>()?
     };
     members.contains(&folder).then_some(()).ok_or_else(unlisted)?;
-    let decoded = toml::from_slice(stated).map_err(|source| ImageError::Toml { input: Input::File(pyproject.into()), source: Box::new(source) });
-    let Pyproject { project: Project { name } } = decoded?;
-    let pylock = run(evaluate(read, &["uv", "export", "--package", &name, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"])).await?;
+    let (name, pylock) = exported?;
     let export = Input::Export { package: name, root: PathBuf::from(&root) };
     let Pylock { packages } = toml::from_slice(&pylock).map_err(|source| ImageError::Toml { input: export, source: Box::new(source) })?;
     let mut sources = packages.into_iter().flat_map(Locked::paths).map(|path| join_within(&root, &path)).collect::<Result<BTreeSet<_>, _>>()?;
