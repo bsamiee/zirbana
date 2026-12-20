@@ -1,191 +1,236 @@
-#![cfg(target_os = "macos")]
-
-use core::assert_matches;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use core::time::Duration;
+use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::{io, thread};
+use std::process::{Command, Output};
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{TryStreamExt, stream};
+use plist::{Dictionary, Value};
 use serde_json::json;
 use tempfile::TempDir;
-use zirbana_document::{Name, Os, Scope, Subject};
-use zirbana_supervisor::{Act, Change, Endpoint, File, Status, changed, files, observed, planned, prefixed, read_status};
+use tokio::time;
+use zirbana_document::error::Subject;
+use zirbana_document::host::{Os, Scope};
+use zirbana_document::names::Name;
+use zirbana_supervisor::endpoint::Endpoint;
+use zirbana_supervisor::jobs::{self, Act, Status};
 
-use crate::support::{daemon, daemons, settled};
+use crate::support::{awaited, daemons, settled, unique};
 
-struct Home {
-    folder: TempDir,
-    label: &'static str,
+// --- [FIXTURE] ---------------------------------------------------------------------------
+
+const ON: Endpoint<'static> = Endpoint::Here(Os::Macos);
+
+struct Job {
+    home: TempDir,
+    backend: Name,
+    environment: Name,
+    label: String,
+    domain: String,
 }
 
-impl Drop for Home {
-    fn drop(&mut self) {
+impl Job {
+    fn new(backend: &str) -> io::Result<Self> {
         let uid = rustix::process::getuid().as_raw();
-        let booted = ["gui", "user"].map(|domain| Command::new("launchctl").args(["bootout", &format!("{domain}/{uid}/{}", self.label)]).status()).into_iter().collect::<io::Result<Vec<_>>>();
-        assert!(booted.is_ok() || thread::panicking(), "the case boots out {}: {booted:?}", self.label);
+        let console = fs_err::metadata("/dev/console")?.uid();
+        let domain = format!("{}/{uid}", match console == uid { true => "gui", false => "user" });
+        Ok(Self {
+            home: TempDir::new()?,
+            backend: Name::try_new(backend).map_err(io::Error::other)?,
+            environment: Name::try_new("local").map_err(io::Error::other)?,
+            label: format!("zirbana.{backend}.local.sample"),
+            domain,
+        })
+    }
+
+    fn path(&self, folder: &str) -> PathBuf { self.home.path().join(folder).join(format!("{}.plist", self.label)) }
+
+    fn target(&self) -> String { format!("{}/{}", self.domain, self.label) }
+
+    async fn apply(&self, rows: serde_json::Value) -> io::Result<Vec<Act>> {
+        let home = self.home.path();
+        let prefix = jobs::prefixed(&self.backend, &self.environment);
+        let wanted = daemons(Os::Macos, self.backend.as_ref(), &rows)?;
+        let observed = jobs::observe(ON, home, &self.backend, &self.environment, &wanted, NonZero::<usize>::MIN)
+            .await
+            .map_err(|errors| io::Error::other(format!("{errors:?}")))?;
+        let stages = jobs::plan(Os::Macos, &prefix, home, &wanted, &observed, &Subject::Local)
+            .map_err(|errors| io::Error::other(format!("{errors:?}")))?;
+        stream::iter(stages.into_iter().flatten().map(Ok))
+            .and_then(async |change| {
+                time::timeout(Duration::from_secs(20), change.apply(ON, home)).await?.map_err(io::Error::other)?;
+                Ok(change.act)
+            })
+            .try_collect()
+            .await
+    }
+
+    async fn bootstrap(&self, file: &Path) -> io::Result<()> {
+        succeeded(tokio::process::Command::new("launchctl")
+            .args(["bootstrap", &self.domain]).arg(file).output().await?).map(drop)
+    }
+
+    async fn status(&self) -> io::Result<Status> {
+        Ok(jobs::status(ON, Scope::User, &self.label).await.map_err(io::Error::other)?.status)
+    }
+
+    async fn settled(&self, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
+        settled(Os::Macos, Scope::User, &self.label, holds).await
+    }
+
+    async fn overridden(&self) -> io::Result<Option<String>> {
+        let output = succeeded(tokio::process::Command::new("launchctl").args(["print-disabled", &self.domain]).output().await?)?;
+        let key = format!("\"{}\"", self.label);
+        Ok(String::from_utf8_lossy(&output).lines()
+            .filter_map(|line| line.trim().split_once(" => "))
+            .find_map(|(label, setting)| (label == key).then(|| setting.to_owned())))
     }
 }
 
-fn home(label: &'static str) -> io::Result<Home> { Ok(Home { folder: tempfile::Builder::new().prefix("zirbana-trial-supervisor-").tempdir()?, label }) }
-
-fn one(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<(PathBuf, BTreeMap<PathBuf, File>)> {
-    let rendered = files(Os::Macos, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon(Os::Macos, backend, rows)?, home)
-        .map_err(io::Error::other)?;
-    Ok((rendered.keys().next().cloned().ok_or(io::ErrorKind::NotFound)?, rendered))
+impl Drop for Job {
+    fn drop(&mut self) {
+        let target = self.target();
+        let outcome = Command::new("launchctl").args(["bootout", &target]).output().and_then(|output| match output.status.code() {
+            Some(0 | 3 | 113) => Ok(()),
+            Some(36) => awaited(10, || Command::new("launchctl").args(["print", &target]).output(), |listing| matches!(listing.status.code(), Some(3 | 113))).map(drop),
+            _ => succeeded(output).map(drop),
+        });
+        assert!(outcome.is_ok() || std::thread::panicking(), "cleaning up {target}: {outcome:?}");
+    }
 }
 
-async fn applied(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<Vec<Change>> {
-    let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Macos, backend, rows)?);
-    let observation = observed(Endpoint::Here(Os::Macos), home, &named, &environment, &wanted, NonZero::<usize>::MIN).await;
-    let observation = observation.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
-    let stages = planned(Os::Macos, &prefixed(&named, &environment), home, &wanted, &observation, &Subject::Local);
-    let plan = stages.map_err(|failed| io::Error::other(format!("{failed:?}")))?.into_iter().flatten().collect::<Vec<_>>();
-    stream::iter(&plan).then(|change| changed(Endpoint::Here(Os::Macos), home, change)).try_collect::<()>().await.map_err(io::Error::other)?;
-    Ok(plan)
+fn succeeded(output: Output) -> io::Result<Vec<u8>> {
+    match output.status.success() {
+        true => Ok(output.stdout),
+        false => Err(io::Error::other(format!("launchctl exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr)))),
+    }
 }
 
-async fn domain() -> io::Result<String> {
-    let uid = rustix::process::getuid().as_raw();
-    Ok(format!("{}/{uid}", if fs_err::tokio::metadata("/dev/console").await?.uid() == uid { "gui" } else { "user" }))
+fn plist(path: &Path) -> io::Result<Dictionary> {
+    plist::from_file(path).map_err(io::Error::other)
 }
 
-async fn overridden(label: &str) -> io::Result<Option<String>> {
-    let printed = tokio::process::Command::new("launchctl").arg("print-disabled").arg(domain().await?).output().await?;
-    Ok(String::from_utf8_lossy(&printed.stdout).lines().find(|line| line.contains(&format!("\"{label}\""))).map(str::to_owned))
+fn arguments(list: &Dictionary) -> Option<Vec<&str>> {
+    list.get("ProgramArguments")?.as_array()?.iter().map(Value::as_string).collect()
 }
 
-fn reloaded(files: &BTreeMap<PathBuf, File>) -> Act { Act::Reload(files.clone()) }
-
-fn removed(files: &BTreeMap<PathBuf, File>) -> Act { Act::Remove(files.keys().cloned().collect()) }
-
-fn change(label: &str, act: Act) -> Change { Change { name: label.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
+// --- [CASES] -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its_row() -> io::Result<()> {
-    const BACKEND: &str = "zirbana-trial-supervisor-login";
-    const LABEL: &str = "zirbana.zirbana-trial-supervisor-login.local.sleeper";
-    let home = home(LABEL)?;
-    let path = home.folder.path();
-    let rows = json!([{ "id": "daemon:sleeper", "command": ["/bin/sleep", "600"] }]);
-    let (file, files) = one(path, BACKEND, &rows)?;
-    assert_eq!(file, path.join(format!("Library/LaunchAgents/{LABEL}.plist")), "a login daemon's list sits in the user's agents");
-    assert_eq!(overridden(LABEL).await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
+async fn a_login_daemon_reloads_after_a_plist_edit_and_leaves_no_override() -> io::Result<()> {
+    let job = Job::new(&unique("trial-login"))?;
+    let file = job.path("Library/LaunchAgents");
+    let command = ["/bin/sleep", "600"];
+    let rows = json!([{ "id": "daemon:sample", "command": command }]);
 
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Load(files.clone()))], "a first plan loads the job");
-    let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
-    assert_eq!(fs_err::tokio::metadata(&file).await?.permissions().mode() & 0o777, 0o600, "the property list is written at mode 0600");
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "a second plan of the same document changes nothing");
+    assert_eq!(job.overridden().await?, None);
+    let first = job.apply(rows.clone()).await?;
+    assert!(matches!(first.as_slice(), [Act::Load(_)]), "{first:?}");
+    let running = job.settled(|state| matches!(state, Status::Running { .. })).await?;
+    let mut list = plist(&file)?;
+    assert_eq!(arguments(&list).as_deref(), Some(command.as_slice()));
+    assert_eq!(fs_err::metadata(&file)?.mode() & 0o777, 0o600);
+    assert_eq!(job.apply(rows.clone()).await?, [Act::Unchanged]);
+    assert_eq!(job.status().await?, running, "a repeat apply preserves the live process");
 
-    fs_err::tokio::write(&file, b"<edited by hand>").await?;
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, reloaded(&files))], "a hand edit is seen by its bytes and reloaded");
-    let reloaded = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
-    assert_ne!(reloaded, running, "the reloaded job runs as a process of its own");
-    assert_eq!(Some(fs_err::tokio::read(&file).await?), files.get(&file).map(|held| held.bytes.clone()), "the reload wrote the wanted bytes back");
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "the reloaded job is as wanted");
-    assert_eq!(overridden(LABEL).await?, None, "neither the load nor the reload of a label never disabled writes an entry of the database");
+    list.insert("ProgramArguments".to_owned(), Value::Array(vec!["/bin/sleep".into(), "5".into()]));
+    plist::to_file_xml(&file, &list).map_err(io::Error::other)?;
+    let revision = job.apply(rows.clone()).await?;
+    assert!(matches!(revision.as_slice(), [Act::Reload(_)]), "{revision:?}");
+    let reloaded = job.settled(|state| matches!(state, Status::Running { .. }) && *state != running).await?;
+    assert_eq!(arguments(&plist(&file)?).as_deref(), Some(command.as_slice()));
+    assert_eq!(job.apply(rows).await?, [Act::Unchanged]);
+    assert_eq!(job.status().await?, reloaded);
 
-    let removal = change(LABEL, removed(&files));
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![removal], "a job no row wants is removed with its file");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
-    assert!(!fs_err::tokio::try_exists(&file).await?, "the removed job's file is gone");
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
+    let removal = job.apply(json!([])).await?;
+    assert!(matches!(removal.as_slice(), [Act::Remove(paths)] if paths.len() == 1 && paths.contains(&file)), "{removal:?}");
+    job.settled(|state| *state == Status::Unloaded).await?;
+    assert!(!fs_err::exists(&file)?);
+    assert!(job.apply(json!([])).await?.is_empty());
+    assert_eq!(job.overridden().await?, None, "apply leaves the native override database alone");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row() -> io::Result<()> {
-    const BACKEND: &str = "zirbana-trial-supervisor-by-hand";
-    const LABEL: &str = "zirbana.zirbana-trial-supervisor-by-hand.local.idler";
-    let home = home(LABEL)?;
-    let path = home.folder.path();
-    let rows = json!([{ "id": "daemon:idler", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]);
-    let (file, files) = one(path, BACKEND, &rows)?;
-    assert_eq!(file, path.join(format!(".zirbana/daemons/{LABEL}.plist")), "a manual daemon's list sits where no domain loads it");
-    let domain = domain().await?;
-    assert_eq!(overridden(LABEL).await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
+async fn a_manually_started_daemon_stays_loaded_on_edit_and_is_unloaded_on_removal() -> io::Result<()> {
+    let job = Job::new(&unique("trial-manual"))?;
+    let file = job.path(".zirbana/daemons");
+    let initial = json!([{ "id": "daemon:sample", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]);
+    let revised = json!([{ "id": "daemon:sample", "command": ["/bin/sh", "-c", "exit 23"], "keep": { "start": "manual", "restart": "never" } }]);
 
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Write(files.clone()))], "a manual daemon is written");
-    assert_eq!(read_status(Endpoint::Here(Os::Macos), Scope::User, LABEL).await.map_err(io::Error::other)?.status, Status::Unloaded, "and its job is not loaded");
-    assert_eq!(
-        (Some(fs_err::tokio::read(&file).await?), fs_err::tokio::metadata(&file).await?.permissions().mode() & 0o777),
-        (files.get(&file).map(|held| held.bytes.clone()), 0o600),
-        "its bytes at mode 0600"
-    );
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "a second plan changes nothing");
+    assert_eq!(job.overridden().await?, None);
+    let written = job.apply(initial.clone()).await?;
+    assert!(matches!(written.as_slice(), [Act::Write(_)]), "{written:?}");
+    assert_eq!(job.status().await?, Status::Unloaded);
+    assert_eq!(arguments(&plist(&file)?).as_deref(), Some(["/bin/sleep", "600"].as_slice()));
+    assert_eq!(fs_err::metadata(&file)?.mode() & 0o777, 0o600);
+    assert_eq!(job.apply(initial).await?, [Act::Unchanged]);
+    assert_eq!(job.status().await?, Status::Unloaded);
 
-    let started = tokio::process::Command::new("launchctl").arg("bootstrap").arg(&domain).arg(&file).status().await?;
-    assert!(started.success(), "a person starts the manual job from its list: {started}");
-    let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
-    fs_err::tokio::write(&file, b"<edited by hand>").await?;
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, reloaded(&files))], "a started manual job is reloaded");
-    let reloaded = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
-    assert_ne!(reloaded, running, "the reloaded manual job runs as a process of its own");
-    assert_eq!(overridden(LABEL).await?, None, "neither the write nor the reload enables or disables the manual job");
+    job.bootstrap(&file).await?;
+    job.settled(|state| matches!(state, Status::Running { .. })).await?;
+    let revision = job.apply(revised.clone()).await?;
+    assert!(matches!(revision.as_slice(), [Act::Reload(_)]), "{revision:?}");
+    job.settled(|state| *state == Status::Exited { code: 23 }).await?;
+    assert_eq!(job.apply(revised).await?, [Act::Unchanged]);
+    assert_eq!(job.status().await?, Status::Exited { code: 23 });
 
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, removed(&files))], "its row's removal removes its file");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed manual job is unloaded");
-    assert!(!fs_err::tokio::try_exists(&file).await?, "the removed manual job's file is gone");
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
+    job.apply(json!([])).await?;
+    job.settled(|state| *state == Status::Unloaded).await?;
+    assert!(!fs_err::exists(&file)?);
+    assert_eq!(job.overridden().await?, None);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_running_job_whose_list_a_person_deleted_is_booted_out_by_a_plan_that_wants_none() -> io::Result<()> {
-    const BACKEND: &str = "zirbana-trial-supervisor-orphan";
-    const LABEL: &str = "zirbana.zirbana-trial-supervisor-orphan.local.stray";
-    let home = home(LABEL)?;
-    let path = home.folder.path();
-    let rows = json!([{ "id": "daemon:stray", "command": ["/bin/sleep", "600"] }]);
-    let (file, files) = one(path, BACKEND, &rows)?;
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Load(files))], "a first plan loads the job");
-    assert_matches!(settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded job runs");
-    fs_err::tokio::remove_file(&file).await?;
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove([].into()))], "a listed job no file holds is removed");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removal boots out its job");
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
+async fn removing_a_running_orphan_preserves_the_neighboring_project() -> io::Result<()> {
+    let backend = unique("trial-orphan");
+    let orphan = Job::new(&backend)?;
+    let neighbor = Job::new(&format!("{backend}-neighbor"))?;
+    let rows = json!([{ "id": "daemon:sample", "command": ["/bin/sleep", "600"] }]);
+    orphan.apply(rows.clone()).await?;
+    neighbor.apply(rows).await?;
+    orphan.settled(|state| matches!(state, Status::Running { .. })).await?;
+    let unaffected = neighbor.settled(|state| matches!(state, Status::Running { .. })).await?;
+    fs_err::remove_file(orphan.path("Library/LaunchAgents"))?;
+
+    let removal = orphan.apply(json!([])).await?;
+    assert!(matches!(removal.as_slice(), [Act::Remove(paths)] if paths.is_empty()), "{removal:?}");
+    orphan.settled(|state| *state == Status::Unloaded).await?;
+    assert!(orphan.apply(json!([])).await?.is_empty());
+    assert_eq!(neighbor.status().await?, unaffected);
+    assert!(fs_err::exists(neighbor.path("Library/LaunchAgents"))?);
     Ok(())
 }
 
 #[tokio::test]
-async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_removed_with_its_row() -> io::Result<()> {
-    const BACKEND: &str = "zirbana-trial-supervisor-upload";
-    const LABEL: &str = "zirbana.zirbana-trial-supervisor-upload.local.napper";
-    let home = home(LABEL)?;
-    let path = home.folder.path();
-    let source = path.join("bin/napper");
-    fs_err::tokio::create_dir_all(path.join("bin")).await?;
-    fs_err::tokio::write(&source, b"#!/bin/sh\nexec /bin/sleep 600\n").await?;
-    fs_err::tokio::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).await?;
-    let rows = json!([{ "id": "daemon:napper", "command": ["napper"], "binary": { "file": source } }]);
-    let (_, files) = one(path, BACKEND, &rows)?;
-    let (folder, copy) = (path.join(format!(".zirbana/daemons/{LABEL}")), path.join(format!(".zirbana/daemons/{LABEL}/napper")));
-    let uploaded = |act| Change { name: LABEL.to_owned(), scope: Scope::User, act, upload: Some((copy.clone(), source.clone())), ready: None };
+async fn a_daemon_runs_each_uploaded_binary_revision_and_clears_the_copy_on_switch() -> io::Result<()> {
+    let job = Job::new(&unique("trial-upload"))?;
+    let source = job.home.path().join("sample");
+    let folder = job.home.path().join(".zirbana/daemons").join(&job.label);
+    let copy = folder.join("sample");
+    let rows = json!([{ "id": "daemon:sample", "command": ["sample"], "binary": { "file": source }, "keep": { "restart": "never" } }]);
 
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![uploaded(Act::Load(files.clone()))], "a first plan loads the job with its upload");
-    let running = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?;
-    assert_eq!(
-        (fs_err::tokio::read(&copy).await?, fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777),
-        (b"#!/bin/sh\nexec /bin/sleep 600\n".to_vec(), 0o755),
-        "the copy holds the source's bytes at mode 0755"
-    );
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Unchanged)], "a copy that holds its source's bytes changes nothing");
+    fs_err::write(&source, b"#!/bin/sh\nexit 17\n")?;
+    job.apply(rows.clone()).await?;
+    job.settled(|status| *status == Status::Exited { code: 17 }).await?;
+    assert_eq!(fs_err::metadata(&copy)?.permissions().mode() & 0o777, 0o755);
+    assert_eq!(job.apply(rows.clone()).await?, [Act::Unchanged]);
 
-    fs_err::tokio::write(&source, b"#!/bin/sh\n# the next release\nexec /bin/sleep 600\n").await?;
-    assert_eq!(applied(path, BACKEND, &rows).await?, vec![uploaded(reloaded(&files))], "a changed source reloads the job with its upload");
-    let rerun = settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ }) && *status != running).await?;
-    assert_ne!(rerun, running, "the reloaded job runs the new copy as a process of its own");
-    assert_eq!(fs_err::tokio::read(&copy).await?, b"#!/bin/sh\n# the next release\nexec /bin/sleep 600\n".to_vec(), "the copy holds the new source's bytes");
+    fs_err::write(&source, b"#!/bin/sh\nexit 29\n")?;
+    let revision = job.apply(rows).await?;
+    assert!(matches!(revision.as_slice(), [Act::Reload(_)]), "{revision:?}");
+    job.settled(|status| *status == Status::Exited { code: 29 }).await?;
+    assert_eq!(fs_err::read(&copy)?, b"#!/bin/sh\nexit 29\n");
 
-    let present = json!([{ "id": "daemon:napper", "command": ["/bin/sleep", "600"] }]);
-    let (_, moved) = one(path, BACKEND, &present)?;
-    assert_eq!(applied(path, BACKEND, &present).await?, vec![change(LABEL, reloaded(&moved))], "a row moved to a present program reloads its job");
-    assert!(!fs_err::tokio::try_exists(&folder).await?, "the reload takes the folder of a copy no row uploads");
+    job.apply(json!([{ "id": "daemon:sample", "command": ["/bin/sleep", "600"] }])).await?;
+    job.settled(|status| matches!(status, Status::Running { .. })).await?;
+    assert!(!fs_err::exists(&folder)?);
 
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, removed(&files))], "its row's removal removes its job");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
-    assert!(!fs_err::tokio::try_exists(&folder).await?, "the removal takes its folder of uploads with it");
+    job.apply(json!([])).await?;
+    job.settled(|status| *status == Status::Unloaded).await?;
+    assert!(!fs_err::exists(job.path("Library/LaunchAgents"))?);
+    assert_eq!(fs_err::read(&source)?, b"#!/bin/sh\nexit 29\n");
     Ok(())
 }

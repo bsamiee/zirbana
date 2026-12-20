@@ -1,159 +1,152 @@
 use core::assert_matches;
-use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
 use std::process::Stdio;
 
+use bollard::models::ExecConfig;
 use jiff::{Timestamp, ToSpan};
-use nonempty_collections::NEVec;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use zirbana_deployment::{DriverError, applied};
-use zirbana_docker::{DockerError, Label, ProjectObservation, Record, changed, observe_daemon, observe_project, planned, project, renewed, wanted};
-use zirbana_document::{Document, DocumentError, Name, Os, Refusal, decoded};
-use zirbana_image::{ImageError, acquire, inspect_images, select_acquisitions};
-use zirbana_plan::{EngineHome, Own, kept, resolved};
+use tokio::time::timeout;
+use zirbana_docker::container::wanted;
+use zirbana_docker::deadline::{Record, held, renewed};
+use zirbana_docker::endpoint::observe_daemon;
+use zirbana_docker::project::{Label, labelled, network, project};
+use zirbana_docker::rollout::{changed, observe_project, planned};
+use zirbana_document::catalog::{Member, ports};
+use zirbana_document::definition::Document;
+use zirbana_document::host::SYSTEM;
+use zirbana_document::names::Name;
+use zirbana_image::acquisition::{Image, acquire};
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::resources::resolved;
 
-use crate::support::endpoint::docker_host;
-use crate::support::{Cleanup, local_docker, unique};
-
-#[derive(Debug, thiserror::Error)]
-enum Unrenewed {
-    #[error(transparent)]
-    Document(#[from] DocumentError),
-    #[error("the resolver refused the document: {0:?}")]
-    Resolved(NEVec<Refusal>),
-    #[error(transparent)]
-    Time(#[from] jiff::Error),
-    #[error("drivers failed: {0:?}")]
-    Drivers(NEVec<DriverError>),
-    #[error("Docker failed: {0:?}")]
-    Containers(NEVec<DockerError>),
-    #[error("the registry read failed: {0:?}")]
-    Images(NEVec<ImageError>),
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-    #[error(transparent)]
-    Image(#[from] ImageError),
-    #[error(transparent)]
-    Api(#[from] bollard::errors::Error),
-    #[error("the container `search` holds no `zirbana.deadline`")]
-    Unlabelled,
-    #[error("Docker lists no container `search`")]
-    Unlisted,
-    #[error("Docker names no address of `search`")]
-    Unaddressed,
-    #[error("the held connection to `search` closed before its first answer")]
-    Unheld,
-    #[error(transparent)]
-    Record(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error("`images` gave no image of `{0}`")]
-    Imageless(oci_spec::distribution::Reference),
-}
+use crate::support::cleanup::Cleanup;
+use crate::support::endpoint::{docker_host, local_docker};
+use crate::support::unique;
 
 #[tokio::test]
-async fn a_connection_renews_the_deadline_of_an_expiring_container_and_its_own_loopback_probe_renews_nothing() -> Result<(), Box<dyn Error>> {
-    const SOCAT: &str = "alpine/socat@sha256:5aa280c6fc5bee94dbd2bbdf2a58d30f50396eaa110be84b03636945b157ae68";
-    const VALKEY: &str = "ghcr.io/valkey-io/valkey:9.2.1@sha256:169567d6288e5f08aa141847c0c3e0864a32e727682ca6f052a20567c7103ef8";
-    let cli = async |arguments: &[&str]| {
-        let output = Command::new("docker").args(arguments).env("DOCKER_HOST", docker_host()?).stderr(Stdio::inherit()).kill_on_drop(true).output().await?;
-        output.status.exit_ok().map_err(io::Error::other)?;
-        String::from_utf8(output.stdout).map_err(io::Error::other)
-    };
+async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, home) = (local_docker().await?, tempfile::tempdir()?);
-    let backend = unique("host-renew");
-    let network = format!("zirbana.{backend}.local");
-    let name = format!("{network}.search");
-    let [client, host, connection] = [format!("{backend}-client"), format!("{backend}-host"), format!("{backend}-connection")];
-    let label = format!("{}={backend}.local", Label::Project);
-    let cleanup = Cleanup::labelled(&docker, Label::Project, format!("{backend}.local"), None);
-    let created = Timestamp::from_second(Timestamp::now().as_second())?;
-    let local = |env: &str| {
-        let probe = r#"{"exec":["valkey-cli","-e","ping"],"within":"30s"}"#;
-        let container = format!(r#"{{"id":"container:search","image":"{VALKEY}","env":{{{env}}},"keep":{{"ready":{probe}}},"lifetime":{{"expiring":{{"time":"1h","renew":"activity"}}}}}}"#);
-        decoded(format!(r#"{{"schema":"{}","backend":"{backend}","local":{{"containers":[{container}]}}}}"#, env!("CARGO_PKG_VERSION")).as_bytes())
-    };
-    let apply = async |document: &Document, now: Timestamp| {
-        let system = cfg_select! {
-            target_os = "macos" => Os::Macos,
-            _ => Os::Linux,
-        };
-        let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
-        let (seen, gateway) = (observe_project(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Containers)?, observe_daemon(&docker).await?.gateway);
-        let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
-        let answered = inspect_images(containers.iter().map(|container| &container.image), None, NonZero::<usize>::MIN)
+    let backend = Name::try_new(unique("host-renew"))?;
+    let project = project(&backend, &Name::try_new("local")?);
+    let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
+    let member = Member::Valkey;
+    let image = Image::resolve(member);
+    let selector = image.selector();
+    let [port] = ports(member) else { return Err(io::Error::other("Valkey must have one service listener").into()) };
+    let probe = ["valkey-cli", "-e", "ping"];
+    let name = format!("{}.cache", network(&project).name);
+    let bridge = network(&project).name;
+    let label = format!("{}={project}", Label::Project);
+    let now: Timestamp = "2026-11-24T09:00:00Z".parse()?;
+    let original = now.checked_add(1.hour())?;
+    let window = Duration::from_secs(30);
+    let result = Box::pin(async {
+        acquire(&docker, &image).await.map_err(super::diagnostics)?;
+        let gateway = observe_daemon(&docker).await?.gateway;
+        let apply = async |revision: &str, instant: Timestamp, records: &BTreeMap<String, Record>| {
+            let declaration = json!({
+                "schema": env!("CARGO_PKG_VERSION"), "backend": backend,
+                "local": { "containers": [{
+                    "id": "container:cache", "image": selector.name,
+                    "env": { "REVISION": revision },
+                    "keep": { "ready": { "exec": probe, "within": "30s" } },
+                    "lifetime": { "expiring": { "time": "1h", "renew": "activity" } }
+                }] }
+            });
+            let document = Document::validated(declaration.to_string().as_bytes())?;
+            let assessed = resolved(&document, SYSTEM).map_err(super::diagnostics)?;
+            let seen = observe_project(&docker, &project, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
+            let [container] = assessed.containers.as_slice() else { return Err(io::Error::other("expected the declared cache container").into()) };
+            let planned_container = wanted(&project, container, gateway, &selector, instant, &seen.containers, records)?;
+            let steps = planned(&project, &[planned_container], &[], &seen)?;
+            zirbana_deployment::execution::apply_containers::<_, _, zirbana_deployment::error::DriverError>(
+                async |image| acquire(&docker, &image).await,
+                async |step| Box::pin(changed(&docker, step)).await,
+                NonZero::<usize>::MIN,
+                Vec::new(),
+                steps,
+            )
             .await
-            .into_iter()
-            .map(|(reference, result)| result.map(|found| (reference, found.image)))
-            .collect::<Result<std::collections::HashMap<_, _>, _>>()
-            .map_err(|error| Unrenewed::Images(NEVec::new(error)))?;
-        let wanting = containers.iter().map(|container| {
-            let image = answered.get(&container.image).ok_or_else(|| Unrenewed::Imageless(container.image.clone()))?;
-            Ok::<_, Unrenewed>(wanted(&project, container, gateway, &image.selector(), now, &seen.containers, &BTreeMap::new())?)
-        });
-        let wanted = wanting.collect::<Result<Vec<_>, _>>()?;
-        let steps = planned(&project, &wanted, &[], &seen)?;
-        let needed = select_acquisitions(&steps, answered.values());
-        let contained =
-            applied::<_, _, DriverError>(async |image| acquire(&docker, &image).await, async |change| Box::pin(changed(&docker, change)).await, const { NonZero::new(1).unwrap() }, needed, steps);
-        contained.await.map_err(Unrenewed::Drivers)
-    };
-    let labelled = async || {
-        let labels = docker.inspect_container(&name, None).await?.config.and_then(|config| config.labels).unwrap_or_default();
-        Ok::<_, Unrenewed>(labels.get("zirbana.deadline").ok_or(Unrenewed::Unlabelled)?.parse::<Timestamp>()?)
-    };
-    let requested = async || cli(&["run", "--rm", "--name", &client, "--label", &label, "--network", &network, VALKEY, "valkey-cli", "-h", "search", "ping"]).await;
-    let hosted = async |address: &str| cli(&["run", "--rm", "--name", &host, "--label", &label, "--network", "host", VALKEY, "valkey-cli", "-h", address, "ping"]).await;
-    let probed = async || cli(&["exec", &name, "valkey-cli", "-e", "ping"]).await;
-    let recorded = async |file: &Path| Ok::<Record, Unrenewed>(zirbana_document::read(&fs_err::tokio::read(file).await?)?);
-    let run = Box::pin(async {
-        apply(&local("")?, created).await?;
-        let made = labelled().await?;
-        apply(&local(r#""EXTRA":"1""#)?, created.checked_add(10.minutes())?).await?;
-        let relabelled = labelled().await?;
-        let project = project(&local("")?.backend, &Name::try_new("local").map_err(io::Error::other)?);
-        let ProjectObservation { listed, .. } = observe_project(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Containers)?;
-        let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|alias| alias == &format!("/{name}"))).ok_or(Unrenewed::Unlisted)?;
-        let file = kept(EngineHome::User(home.path()), Own::Deadline { id: container.id.as_deref().ok_or(Unrenewed::Unlisted)? });
-        let inspected = docker.inspect_container(&name, None).await?;
-        let networks = inspected.network_settings.and_then(|settings| settings.networks).unwrap_or_default();
-        let address = networks.into_values().find_map(|endpoint| endpoint.ip_address.filter(|address| !address.is_empty())).ok_or(Unrenewed::Unaddressed)?;
-        let pinging = format!(r"while :; do printf 'PING\r\n'; sleep 1; done | socat - TCP:{address}:6379");
-        let mut holding = Command::new("docker");
-        holding.args(["run", "--rm", "--name", &connection, "--label", &label, "--network", "host", "--entrypoint", "sh", SOCAT, "-c", &pinging]);
-        let mut held = holding.env("DOCKER_HOST", docker_host()?).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
-        let mut answers = BufReader::new(held.stdout.take().ok_or(Unrenewed::Unheld)?).lines();
-        answers.next_line().await?.ok_or(Unrenewed::Unheld)?;
-        let first = renewed(&docker, &file, &container, created.checked_add(20.minutes())?).await.map_err(Unrenewed::Containers)?;
-        probed().await?;
-        let health = docker.inspect_container(&name, None).await?.state.and_then(|state| state.health);
-        let probed_sweep = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await.map_err(Unrenewed::Containers)?;
-        requested().await?;
-        let peered = renewed(&docker, &file, &container, created.checked_add(35.minutes())?).await.map_err(Unrenewed::Containers)?;
-        let idle_file = recorded(&file).await?;
-        let pinged = answers.next_line().await?.ok_or(Unrenewed::Unheld)?;
-        hosted(&address).await?;
-        let past = renewed(&docker, &file, &container, created.checked_add(40.minutes())?).await.map_err(Unrenewed::Containers)?;
-        Ok::<_, Unrenewed>((made, relabelled, first, health, (probed_sweep, peered, pinged), idle_file, past, recorded(&file).await?))
+            .map_err(super::diagnostics)?;
+            let listed = docker.project_containers(&project).await?;
+            let current = listed.into_iter().find(|container| project.current_container(container)).ok_or_else(|| io::Error::other(format!("Docker lists no {name}")))?;
+            Ok::<_, Box<dyn core::error::Error>>(current)
+        };
+        let first = apply("first", now, &BTreeMap::new()).await?;
+        let id = first.id.as_ref().ok_or_else(|| io::Error::other("Docker omitted the cache container ID"))?;
+        let initial = docker.inspect_container(id, None).await?;
+        assert_eq!(labelled(first.labels.as_ref(), Label::Deadline).map(str::parse).transpose()?, Some(original));
+        assert_matches!(initial.state.as_ref().and_then(|state| state.health.as_ref()), None, "Docker has no health check on this container");
+        let address = initial
+            .network_settings
+            .and_then(|settings| settings.networks)
+            .and_then(|networks| networks.get(&bridge)?.ip_address.clone())
+            .ok_or_else(|| io::Error::other(format!("Docker omitted the cache address on {bridge}")))?;
+        let address = core::net::SocketAddr::new(address.parse()?, port.get());
+        let file = kept(EngineHome::User(home.path()), Own::Deadline { id });
+        let mut host = Command::new("docker")
+            .args(["run", "--rm", "-i", "--network", "host", "--label", &label, "--name", &format!("{backend}-held"), "--entrypoint", "socat", super::SOCAT, "STDIO", &format!("TCP:{address}")])
+            .env("DOCKER_HOST", docker_host()?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = host.stdin.take().ok_or_else(|| io::Error::other("host client has no input"))?;
+        let mut answer = BufReader::new(host.stdout.take().ok_or_else(|| io::Error::other("host client has no reply stream"))?).lines();
+        input.write_all(b"PING\r\n").await?;
+        assert_eq!(timeout(window, answer.next_line()).await??.as_deref(), Some("+PONG"), "the host connection is open before the baseline");
+        let baseline = renewed(&docker, &file, &first, now.checked_add(5.minutes())?).await.map_err(super::diagnostics)?;
+        assert_matches!(baseline, Some(Record { deadline, .. }) if deadline == original);
+        let baseline = held(&file).await?.ok_or_else(|| io::Error::other("the first observation wrote no deadline record"))?;
+        input.write_all(b"PING\r\n").await?;
+        assert_eq!(timeout(window, answer.next_line()).await??.as_deref(), Some("+PONG"), "the same host connection carries further traffic");
+        let local = docker.output(id, ExecConfig { cmd: Some(probe.map(str::to_owned).into()), ..ExecConfig::default() }).await?;
+        assert_eq!(str::from_utf8(&local)?.trim(), "PONG");
+        assert_eq!(
+            renewed(&docker, &file, &first, now.checked_add(10.minutes())?).await.map_err(super::diagnostics)?,
+            None,
+            "loopback and traffic on the existing host connection leave the deadline alone"
+        );
+        let ping = async |network: &str, address: &str| {
+            let output = timeout(
+                window,
+                Command::new("docker")
+                    .args(["run", "--rm", "--label", &label, "--network", network, &selector.name, "valkey-cli", "-e", "-h", address, "ping"])
+                    .env("DOCKER_HOST", docker_host()?)
+                    .stderr(Stdio::inherit())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            output.status.exit_ok().map_err(io::Error::other)?;
+            Ok::<_, Box<dyn core::error::Error>>(String::from_utf8(output.stdout)?)
+        };
+        assert_eq!(ping(&bridge, "cache").await?.trim(), "PONG");
+        assert_eq!(renewed(&docker, &file, &first, now.checked_add(20.minutes())?).await.map_err(super::diagnostics)?, None, "a fresh connection on the bridge leaves the deadline alone");
+        assert_eq!(held(&file).await?, Some(baseline.clone()), "neither kind of traffic changes the written deadline");
+        assert_eq!(ping("host", &address.ip().to_string()).await?.trim(), "PONG");
+        let fresh =
+            renewed(&docker, &file, &first, now.checked_add(40.minutes())?).await.map_err(super::diagnostics)?.ok_or_else(|| io::Error::other("a new host connection did not renew the deadline"))?;
+        let extended = now.checked_add(100.minutes())?;
+        assert_eq!(fresh.deadline, extended);
+        assert!(fresh.accepted > baseline.accepted, "the native TCP counter advances for the new connection");
+        assert_eq!(held(&file).await?, Some(fresh.clone()));
+        drop(input);
+        timeout(window, host.wait()).await??.exit_ok()?;
+        let second = apply("second", now.checked_add(45.minutes())?, &BTreeMap::from([(id.clone(), fresh)])).await?;
+        assert_ne!(second.id.as_ref(), Some(id), "the changed environment recreates the container");
+        assert_eq!(labelled(second.labels.as_ref(), Label::Deadline).map(str::parse).transpose()?, Some(extended), "replacement keeps the renewed deadline instead of extending it");
+        Ok::<_, Box<dyn core::error::Error>>(())
     })
     .await;
-    let removed = cleanup.closed().await;
-    let (made, relabelled, first, health, (probed_sweep, peered, pinged), idle_file, past, past_file) = run?;
-    removed?;
-    let deadline = created.checked_add(1.hour())?;
-    assert_eq!(made, deadline, "the label of a create is the instant of the plan plus the stated hour");
-    assert_eq!(relabelled, made, "a recreate for a changed config keeps the deadline then in force");
-    let first = first.ok_or("a first sweep recorded nothing")?;
-    assert_eq!(first.deadline, deadline, "a first sweep records the label's deadline and renews nothing");
-    assert_matches!(health, None, "Docker runs no health check of its own");
-    assert_eq!(probed_sweep, None, "its own probe over loopback TCP renews nothing, beside a connection held open and still answering");
-    assert_eq!((peered, idle_file, pinged.as_str()), (None, first.clone(), "+PONG"), "a peer on its own network renews nothing, and the held connection still answers");
-    let past = past.ok_or("a connection from the host renewed nothing")?;
-    assert_eq!((past.deadline, past.accepted > first.accepted), (created.checked_add(100.minutes())?, true), "a connection from the host renews to the sweep's instant plus the stated hour");
-    assert_eq!(past_file, past, "the renewal is the deadline file's record");
+    let cleaned = cleanup.closed().await;
+    result?;
+    cleaned?;
     Ok(())
 }

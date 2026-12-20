@@ -1,34 +1,45 @@
 use core::fmt;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::io;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
+use nonempty_collections::NEVec;
 use serde::Serialize;
-use zirbana_docker::{Docker, Label, Project, ProjectObservation, dialed, labelled, name, observe_project, read};
-use zirbana_document::postgres::{Installation, LIMITS, POOLER, POOLER_PORT, PORT, Setting};
-use zirbana_document::{Member, Name, form};
-use zirbana_image::Image;
-use zirbana_plan::{Hosting, Instance, Placed, Placement};
-use zirbana_shares::postgres::{ExtensionChange, ExtensionRequest, extension_changes, pooler};
-use zirbana_ssh::Connection;
-use zirbana_state::EnvironmentState;
+use zirbana_docker::archive::read;
+use zirbana_docker::endpoint::{Docker, dialed};
+use zirbana_docker::project::{Project, name};
+use zirbana_docker::rollout::{ProjectObservation, observe_project};
+use zirbana_document::catalog::postgres::{LIMITS, POOLER, POOLER_PORT, PORT, Setting};
+use zirbana_document::catalog::postgres::installation::{Installation, InstallationError};
+use zirbana_document::catalog::{Member, form};
+use zirbana_document::names::Name;
+use zirbana_image::acquisition::Image;
+use zirbana_plan::instances::{Hosting, Instance, Placed};
+use zirbana_plan::placement::Placement;
+use zirbana_shares::postgres::extensions::{ExtensionChange, ExtensionRequest, extension_changes};
+use zirbana_shares::postgres::pooler;
+use zirbana_ssh::connection::Connection;
+use zirbana_state::environment::EnvironmentState;
+use zirbana_state::error::StateError;
 
 use super::{Inventory, ssh};
-use crate::DeploymentError;
-use crate::services::postgres::{Changes, argument};
+use crate::error::DeploymentError;
+use crate::services::postgres::{argument, changes};
+use zirbana_shares::postgres::configuration::Changes;
 use crate::shares::{container, postgres_admin, postgres_port};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Service {
+pub struct Service {
     image: String,
-    pull: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pull: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     running_image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,11 +50,18 @@ pub(crate) struct Service {
     extensions: Option<BTreeMap<String, Vec<ExtensionChange>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pooler_loaded: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unavailable: Vec<String>,
 }
 
 impl fmt::Display for Service {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", if self.pull { "pull" } else { "cached" }, self.image)?;
+        let image = match self.pull {
+            Some(true) => "pull",
+            Some(false) => "cached",
+            None => "unknown cache identity for",
+        };
+        write!(f, "{image} {}", self.image)?;
         if let Some(volume) = &self.volume {
             write!(f, ", reuse volume {volume}")?;
         }
@@ -65,7 +83,8 @@ impl fmt::Display for Service {
                 let dependency = if change.dependency { " (dependency)" } else { "" };
                 write!(f, "\n    {database} {} {previous} → {}{dependency}", change.name, change.version)
             })
-        })
+        })?;
+        self.unavailable.iter().try_for_each(|failed| write!(f, "\n    unknown: {failed}"))
     }
 }
 
@@ -96,21 +115,21 @@ impl Machine<'_> {
         if let Some(record) = stored
             && let Some(reason) = crate::services::lost_volume(record, &unit, volume)
         {
-            return Err(DeploymentError::Unsupported { target: target.clone(), reason });
+            return Err(StateError::Ownership(NEVec::new(reason)).into());
         }
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);
         let config = running.and_then(|container| container.config.as_ref());
-        let running_image = labelled(config.and_then(|body| body.labels.as_ref()), Label::Image).map(str::to_owned);
+        let running_image = running.and_then(|held| held.image.clone());
         let databases = instance
             .shares
             .iter()
             .filter_map(|share| match &share.kind {
-                zirbana_plan::ShareKind::Database { extensions, settings, .. } => Some((share.spelling.as_str(), ExtensionRequest { extensions, settings })),
+                zirbana_plan::shares::ShareKind::Database { extensions, settings, .. } => Some((share.spelling.as_str(), ExtensionRequest { extensions, settings })),
                 _ => None,
             })
             .collect::<BTreeMap<_, _>>();
-        let unsupported = |reason| DeploymentError::Unsupported { target: target.clone(), reason };
+        let unsupported = |source: InstallationError| DeploymentError::Unsupported { target: target.clone(), reason: source.to_string() };
         let (image, desired) = match member {
             Member::Postgres => {
                 let requested = Installation::requested(databases.iter().map(|(&database, request)| (database, request.extensions))).map_err(unsupported)?;
@@ -122,19 +141,32 @@ impl Machine<'_> {
             }
             _ => (Image::resolve(member), None),
         };
-        let pull = !image.present(&self.docker).await?;
         let identity = running.and_then(|held| held.id.as_deref()).filter(|_| config.and_then(|body| body.cmd.as_ref()).is_some_and(|args| args.contains(&argument())));
-        let parameters =
-            OptionFuture::from(identity.zip(desired.as_ref()).map(|(id, settings)| Changes::read(&self.docker, id, settings, stored.and_then(|record| record.system_identifier)))).await.transpose()?;
-        let compatible = member == Member::Postgres && running_image.as_deref() == Some(image.digest.to_string().as_str());
-        let known = stored.filter(|_| compatible);
-        let (proposed, pool) = tokio::join!(OptionFuture::from(known.map(|record| self.extensions(target, record, &databases))), OptionFuture::from(known.map(|record| self.pooler(target, record))),);
-        let extensions = proposed.transpose()?;
-        let pooler_loaded = pool.transpose()?.flatten();
-        Ok(Service { image: image.name, pull, running_image, volume, parameters, extensions, pooler_loaded })
+        let digest = image.digest.to_string();
+        let running_manifest = running.and_then(|held| held.image_manifest_descriptor.as_ref()?.digest.as_deref());
+        let native = async {
+            match (member, running_manifest, running_image.as_deref()) {
+                (Member::Postgres, Some(manifest), _) if manifest == digest => Ok(true),
+                (Member::Postgres, _, Some(image_id)) => image.present_as(&self.docker, image_id).await,
+                _ => Ok(false),
+            }
+        };
+        let (cached, compatible) = tokio::join!(image.present(&self.docker), native);
+        let mut unavailable = Vec::new();
+        let known = stored.filter(|_| answer(compatible.map(Some), &mut unavailable) == Some(true));
+        let (parameters, proposed, pool) = tokio::join!(
+            OptionFuture::from(identity.zip(desired.as_ref()).map(|(id, settings)| changes(&self.docker, id, settings, stored.and_then(|record| record.system_identifier)))),
+            OptionFuture::from(known.map(|record| self.extensions(target, record, &databases))),
+            OptionFuture::from(known.map(|record| self.pooler(target, record))),
+        );
+        let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);
+        let parameters = answer(parameters.transpose(), &mut unavailable);
+        let extensions = answer(proposed.transpose(), &mut unavailable);
+        let pooler_loaded = answer(pool.transpose().map(Option::flatten), &mut unavailable);
+        Ok(Service { image: image.name, pull, running_image, volume, parameters, extensions, pooler_loaded, unavailable })
     }
 
-    async fn pooler(&self, instance: &Name, stored: &zirbana_state::Instance) -> Result<Option<bool>, DeploymentError> {
+    async fn pooler(&self, instance: &Name, stored: &zirbana_state::record::Instance) -> Result<Option<bool>, DeploymentError> {
         let name = container(self.project, instance, Some(POOLER))?;
         let Some(id) = self.running(&name).and_then(|held| held.id.as_deref()) else { return Ok(None) };
         let file = read(&self.docker, id, LIMITS).await?;
@@ -144,7 +176,7 @@ impl Machine<'_> {
         Ok(Some(loaded.is_some()))
     }
 
-    async fn extensions(&self, instance: &Name, stored: &zirbana_state::Instance, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
+    async fn extensions(&self, instance: &Name, stored: &zirbana_state::record::Instance, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
         if databases.values().all(|requested| requested.extensions.is_empty()) {
             return Ok(BTreeMap::new());
         }
@@ -155,9 +187,8 @@ impl Machine<'_> {
 
     async fn forwarded<T, E>(&self, remote: NonZero<u16>, query: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, DeploymentError>
     where DeploymentError: From<E> {
-        let tunnel = self.connection.listen(remote).await?;
-        let port = NonZero::new(tunnel.address().port()).ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
-        let changes = query(port).await;
+        let tunnel = self.connection.listen((Ipv4Addr::LOCALHOST, remote.get()).into()).await?;
+        let changes = query(tunnel.port()).await;
         let release = tunnel.close().await;
         let changes = changes?;
         release?;
@@ -183,7 +214,7 @@ impl Inventory {
             let host = self.machines.get(on.name())?.host.as_ref()?;
             matches!(host.docker, ssh::Docker::Available { .. }).then_some((on.name(), [(instance, *member)]))
         });
-        let grouped = zirbana_document::grouped::<_, _, Vec<_>>(managed);
+        let grouped = zirbana_document::error::grouped::<_, _, Vec<_>>(managed);
         let results = stream::iter(grouped)
             .map(async |(machine, instances)| {
                 let available = async {
@@ -213,6 +244,7 @@ impl Inventory {
                         })
                         .partition_result();
                     self.failures.extend(errors);
+                    self.failures.extend(plans.iter().flat_map(|(id, observation)| observation.unavailable.iter().map(move |error| format!("{machine}/{id}: {error}"))));
                     if let Some(target) = self.machines.get_mut(machine) {
                         target.services = plans;
                     }
@@ -220,4 +252,8 @@ impl Inventory {
             }
         }
     }
+}
+
+fn answer<T>(observation: Result<Option<T>, impl std::error::Error>, unavailable: &mut Vec<String>) -> Option<T> {
+    observation.inspect_err(|error| unavailable.push(Report::new(error).to_string())).ok().flatten()
 }

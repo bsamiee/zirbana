@@ -15,9 +15,10 @@ const billing = app('billing', node('./apps/billing'), {
     processes: { work: { entry: ['work.js'] } },
 });
 const label = setting('standard');
-const shop = app('shop', node('./apps/shop', { env: { MODE: label } }), {
+const defaultLabel = setting('standard');
+const shop = app('shop', node('./apps/shop', { env: { MODE: label, DEFAULT_MODE: defaultLabel } }), {
     needs: { db: postgres(), invoices },
-    settings: { chosen: label, other: setting('standard') },
+    settings: { chosen: label, other: defaultLabel },
     processes: { web: { port: 3000 } },
 });
 const primary = machine('primary', aws.ec2({ instanceType: 'c8g.large', region: 'us-east-1', zone: 'us-east-1a' }));

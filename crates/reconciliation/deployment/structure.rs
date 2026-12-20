@@ -1,8 +1,10 @@
+use core::mem::DropGuard;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 
+use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -11,43 +13,24 @@ use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tokio::{runtime, time};
-use zirbana_docker::{Docker, DockerError, Project, discarded, labels, network, written};
-use zirbana_document::postgres::{EngineRole, PASSWORD, USER, engine_role};
-use zirbana_document::{Generated, Name};
-use zirbana_shares::postgres::{MAINTENANCE, SchemaPlan};
-use zirbana_state::draw;
+use zirbana_docker::archive::written;
+use zirbana_docker::endpoint::{Docker, Reach};
+use zirbana_docker::error::DockerError;
+use zirbana_docker::project::{Project, labels, network};
+use zirbana_docker::rollout::discarded;
+use zirbana_document::catalog::postgres::{EngineRole, PASSWORD, USER, engine_role};
+use zirbana_document::catalog::Upload;
+use zirbana_document::names::Name;
+use zirbana_document::secret::Generated;
+use zirbana_shares::error::SharesError;
+use zirbana_shares::postgres::structure::{SchemaPlan, SchemaRisk};
+use zirbana_shares::postgres::MAINTENANCE;
+use zirbana_state::record::draw;
 
-use crate::DriverError;
+use crate::error::DriverError;
 use crate::services::postgres;
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Hazard {
-    kind: String,
-    path: String,
-}
-
-#[derive(Deserialize)]
-struct Group {
-    steps: Vec<Change>,
-}
-
-#[derive(Deserialize)]
-struct Change {
-    #[serde(rename = "type", default)]
-    object: String,
-    #[serde(default)]
-    operation: String,
-    #[serde(default)]
-    path: String,
-}
-
-#[derive(Deserialize)]
-struct Plan {
-    groups: Option<Vec<Group>>,
-    hazards: Vec<Hazard>,
-}
 
 #[derive(Deserialize)]
 struct Namespaces {
@@ -76,20 +59,40 @@ struct Connection<'server> {
 }
 
 impl Connection<'_> {
-    fn environment(&self) -> Vec<String> {
+    async fn execute<'arg>(
+        &self,
+        docker: &Docker,
+        helper: &str,
+        words: impl IntoIterator<Item = &'arg str>,
+        additional: Option<String>,
+    ) -> Result<Vec<u8>, DriverError> {
         let options = self.options.iter().format_with(" ", |(name, value), out| out(&format_args!("-c {name}={value}")));
-        vec![format!("PGPASSWORD={}", self.password.expose_secret()), format!("PGOPTIONS=-c client_encoding=UTF8 {options}")]
+        let authentication = format!("PGPASSWORD={}", self.password.expose_secret());
+        let environment = [authentication, format!("PGOPTIONS=-c client_encoding=UTF8 {options}")];
+        let config = ExecConfig { cmd: Some(words.into_iter().map(str::to_owned).collect()), env: Some(environment.into_iter().chain(additional).collect()), ..ExecConfig::default() };
+        Ok(docker.output(helper, config).await?)
     }
 
     async fn namespaces(&self, docker: &Docker, helper: &str) -> Result<Namespaces, DriverError> {
         let bytes = self.psql(docker, helper, "-c", include_str!("namespaces.sql")).await?;
-        zirbana_document::read(&bytes).map_err(|failure| io::Error::other(failure).into())
+        zirbana_document::wire::read(&bytes).map_err(|failure| io::Error::other(failure).into())
     }
 
     async fn psql(&self, docker: &Docker, helper: &str, mode: &str, text: &str) -> Result<Vec<u8>, DriverError> {
         let words = ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", self.host, "-d", self.database, "-U", self.user, mode, text];
-        let config = ExecConfig { cmd: Some(words.map(str::to_owned).into()), env: Some(self.environment()), ..ExecConfig::default() };
-        Ok(docker.output(helper, config).await?)
+        self.execute(docker, helper, words, None).await
+    }
+
+    async fn pgschema(
+        &self,
+        docker: &Docker,
+        helper: &str,
+        (operation, schema): (&str, &str),
+        options: &[&str],
+        plan_password: Option<&SecretString>,
+    ) -> Result<Vec<u8>, DriverError> {
+        let native = ["pgschema", operation, "--host", self.host, "--db", self.database, "--user", self.user, "--sslmode", "disable", "--schema", schema];
+        self.execute(docker, helper, native.into_iter().chain(options.iter().copied()), plan_password.map(|password| format!("PGSCHEMA_PLAN_PASSWORD={}", password.expose_secret()))).await
     }
 }
 
@@ -104,25 +107,14 @@ pub(crate) async fn prepare(
     files: &[(PathBuf, Vec<u8>)],
     allow: &[String],
 ) -> Result<Vec<SchemaPlan>, DriverError> {
+    let approved = allow.iter().map(|kind| kind.parse::<SchemaRisk>()).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
     let secret = draw(Generated::Password, &mut UnwrapErr(SysRng));
     let actor = engine_role(database, EngineRole::Migrator);
     let target = Connection { host: instance.as_ref(), database, user: "postgres", password: administrator, options: MAINTENANCE };
     let shadow = Connection { host: "127.0.0.1", password: &secret, ..target };
     let settings = MAINTENANCE.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
     let definition = Connection { user: &actor, options: &settings, ..shadow };
-    with_helper(docker, project, instance, Some((&secret, database)), async |helper| {
-        let mut retry = time::interval(Duration::from_millis(250));
-        loop {
-            retry.tick().await;
-            let cmd = ["pg_isready", "-h", shadow.host, "-U", shadow.user].map(str::to_owned).into();
-            let ready = docker.output(helper, ExecConfig { cmd: Some(cmd), ..ExecConfig::default() }).await;
-            match ready {
-                Ok(_) => break,
-                Err(DockerError::Exited { status: 1 | 2, .. }) => {}
-                Err(failed) => return Err(failed.into()),
-            }
-        }
-
+    with_helper(docker, project, instance, HelperMode::Shadow { password: &secret, database }, HELPER_LIMIT, async |helper| {
         let prior = target.namespaces(docker, helper).await?;
         let role = format!("\"{}\"", actor.replace('"', "\"\""));
         let database_name = format!("\"{}\"", database.replace('"', "\"\""));
@@ -158,22 +150,8 @@ pub(crate) async fn prepare(
 
         written(docker, helper, "/tmp/pgschema.toml", USER, CONFIG).await?;
         let mut prepared = BTreeMap::new();
-        let mut hazards = Vec::new();
-        let mut removes = BTreeMap::<String, BTreeSet<String>>::new();
         for name in prior.names.union(&desired.names) {
-            let words = [
-                "pgschema",
-                "plan",
-                "--host",
-                target.host,
-                "--db",
-                target.database,
-                "--user",
-                target.user,
-                "--sslmode",
-                "disable",
-                "--schema",
-                name,
+            let options = [
                 "--plan-db-state",
                 "--plan-host",
                 shadow.host,
@@ -187,36 +165,30 @@ pub(crate) async fn prepare(
                 "stdout",
                 "--no-color",
             ];
-            let env = target.environment().into_iter().chain([format!("PGSCHEMA_PLAN_PASSWORD={}", shadow.password.expose_secret())]).collect();
-            let config = ExecConfig { cmd: Some(words.map(str::to_owned).into()), env: Some(env), ..ExecConfig::default() };
-            let native = docker.output(helper, config).await?;
-            let Plan { groups, hazards: risks } = zirbana_document::read(&native).map_err(io::Error::other)?;
-            let mut changes = groups.into_iter().flatten().flat_map(|group| group.steps).peekable();
-            if changes.peek().is_some() {
-                let dependent_drops = changes.filter_map(|change| {
-                    (matches!(change.operation.as_str(), "drop" | "recreate") && matches!(change.object.as_str(), "table" | "view" | "materialized_view" | "sequence")).then_some(change.path)
-                });
-                let column_drops = risks.iter().filter(|risk| risk.kind == "drop-column").map(|risk| risk.path.clone());
-                removes.entry(name.clone()).or_default().extend(dependent_drops.chain(column_drops));
-                hazards.extend(risks.into_iter().filter(|risk| !allow.contains(&risk.kind)));
-                prepared.insert(name.clone(), SchemaPlan { schema: name.clone(), native });
+            let native = target.pgschema(docker, helper, ("plan", name), &options, Some(shadow.password)).await?;
+            if let Some(plan) = SchemaPlan::decode(name.clone(), native).map_err(io::Error::other)? {
+                prepared.insert(name.as_str(), plan);
             }
         }
-        if !hazards.is_empty() {
-            let detailed = hazards.iter().map(|Hazard { kind, path }| format!("{kind} at {path}")).join(", ");
-            return Err(io::Error::other(format!("database {database} requires structure.allow for {detailed}")).into());
+        let denied = prepared.values().flat_map(SchemaPlan::hazards).filter(|risk| !approved.contains(&risk.kind)).cloned().collect();
+        match NEVec::try_from_vec(denied) {
+            Some(hazards) => return Err(SharesError::SchemaHazards { database: database.to_owned(), hazards }.into()),
+            None => (),
         }
         let desired = desired.edges.into_iter().collect::<BTreeSet<_>>();
         let prior = prior.edges.into_iter().collect::<BTreeSet<_>>();
-        let mut edges = desired
+        let edges = desired
             .difference(&prior)
-            .filter(|edge| edge.through.is_none() && prepared.contains_key(&edge.dependent) && prepared.contains_key(&edge.prerequisite))
-            .map(|edge| (&edge.dependent, &edge.prerequisite))
+            .filter(|edge| edge.through.is_none() && prepared.contains_key(edge.dependent.as_str()) && prepared.contains_key(edge.prerequisite.as_str()))
+            .map(|edge| (edge.prerequisite.as_str(), edge.dependent.as_str()))
             .collect::<Vec<_>>();
-        for edge in &prior {
-            let Some(paths) = removes.get(&edge.prerequisite) else { continue };
-            let object = paths.get(&edge.object);
-            if let Some(name) = object.or_else(|| edge.column.as_ref().and_then(|column| paths.get(column))) {
+        let removed = prepared.iter().map(|(&schema, plan)| (schema, plan.removals().collect::<BTreeSet<_>>())).collect::<BTreeMap<_, _>>();
+        let removals = prior
+            .iter()
+            .filter_map(|edge| {
+                let paths = removed.get(edge.prerequisite.as_str())?;
+                let object = paths.get(edge.object.as_str());
+                let name = object.or_else(|| edge.column.as_deref().and_then(|column| paths.get(column)))?;
                 let retained = desired.iter().any(|wanted| {
                     edge.dependent == wanted.dependent
                         && match &edge.through {
@@ -224,22 +196,13 @@ pub(crate) async fn prepare(
                             None => edge.prerequisite == wanted.prerequisite && edge.object == wanted.object && (object.is_some() || edge.column == wanted.column),
                         }
                 });
-                if retained || !prepared.contains_key(&edge.dependent) {
-                    return Err(io::Error::other(format!("database {database} cannot remove {name} while schema {} depends on it", edge.dependent)).into());
-                }
-                edges.push((&edge.prerequisite, &edge.dependent));
-            }
-        }
-        let mut ordered = Vec::with_capacity(prepared.len());
-        while !prepared.is_empty() {
-            let next = prepared
-                .keys()
-                .find(|name| !edges.iter().any(|(dependent, prerequisite)| *dependent == *name && prepared.contains_key(*prerequisite)))
-                .cloned()
-                .ok_or_else(|| io::Error::other(format!("database {database} changes mutually dependent schemas: {}", prepared.keys().join(", "))))?;
-            ordered.extend(prepared.remove(&next));
-        }
-        Ok(ordered)
+                Some(match retained || !prepared.contains_key(edge.dependent.as_str()) {
+                    true => Err(io::Error::other(format!("database {database} cannot remove {name} while schema {} depends on it", edge.dependent))),
+                    false => Ok((edge.dependent.as_str(), edge.prerequisite.as_str())),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        ordered(database, prepared, edges.into_iter().chain(removals))
     })
     .await
 }
@@ -250,18 +213,40 @@ pub(crate) async fn apply(docker: &Docker, project: &Project, instance: &Name, d
     }
     let role = engine_role(database, EngineRole::Migrator);
     let target = Connection { host: instance.as_ref(), database, user: &role, password, options: MAINTENANCE };
-    with_helper(docker, project, instance, None, async |helper| {
+    with_helper(docker, project, instance, HelperMode::Client, HELPER_LIMIT, async |helper| {
         written(docker, helper, "/tmp/pgschema.toml", USER, CONFIG).await?;
-        for SchemaPlan { schema, native } in plans {
-            written(docker, helper, "/tmp/plan.json", USER, native).await?;
-            let words =
-                ["pgschema", "apply", "--host", target.host, "--db", target.database, "--user", target.user, "--sslmode", "disable", "--schema", schema, "--plan", "/tmp/plan.json", "--auto-approve"];
-            let config = ExecConfig { cmd: Some(words.map(str::to_owned).into()), env: Some(target.environment()), ..ExecConfig::default() };
-            docker.output(helper, config).await?;
+        for plan in plans {
+            written(docker, helper, "/tmp/plan.json", USER, plan.native()).await?;
+            target.pgschema(docker, helper, ("apply", &plan.schema), &["--plan", "/tmp/plan.json", "--auto-approve"], None).await?;
         }
         Ok(())
     })
     .await
+}
+
+fn ordered<'schema>(database: &str, mut plans: BTreeMap<&'schema str, SchemaPlan>, edges: impl IntoIterator<Item = (&'schema str, &'schema str)>) -> Result<Vec<SchemaPlan>, DriverError> {
+    let mut incoming = plans.keys().map(|&name| (name, BTreeSet::new())).collect::<BTreeMap<_, _>>();
+    let mut outward = BTreeMap::<_, BTreeSet<_>>::new();
+    for (prerequisite, dependent) in edges {
+        incoming.entry(dependent).or_default().insert(prerequisite);
+        outward.entry(prerequisite).or_default().insert(dependent);
+    }
+    let mut available = incoming.iter().filter_map(|(&name, prerequisites)| prerequisites.is_empty().then_some(name)).collect::<BTreeSet<_>>();
+    let mut ordered = Vec::with_capacity(plans.len());
+    while let Some(schema) = available.pop_first() {
+        ordered.extend(plans.remove(schema));
+        for dependent in outward.remove(schema).into_iter().flatten() {
+            let prerequisites = incoming.entry(dependent).or_default();
+            prerequisites.remove(schema);
+            if prerequisites.is_empty() {
+                available.insert(dependent);
+            }
+        }
+    }
+    match plans.is_empty() {
+        true => Ok(ordered),
+        false => Err(io::Error::other(format!("database {database} changes mutually dependent schemas: {}", plans.keys().join(", "))).into()),
+    }
 }
 
 const SESSION_SETTINGS: &str = "
@@ -284,45 +269,92 @@ ORDER BY s.name, s.setrole, s.setdatabase";
 
 const CONFIG: &[u8] = b"[ignore]\nschemas = [\"zirbana\"]\nprivileges = [\"*\"]\ndefault_privileges = [\"*\"]\n";
 
-async fn with_helper<T>(docker: &Docker, project: &Project, instance: &Name, scratch: Option<(&SecretString, &str)>, run: impl AsyncFnOnce(&str) -> Result<T, DriverError>) -> Result<T, DriverError> {
-    let container = zirbana_docker::unit(project, instance, None).map_err(|refusal| zirbana_plan::PlanError::Refused(NEVec::new(refusal)))?;
+pub(super) const HELPER_LIMIT: Duration = Duration::from_mins(5);
+
+pub(super) enum HelperMode<'request> {
+    Shadow { password: &'request SecretString, database: &'request str },
+    Client,
+}
+
+pub(super) async fn with_helper<T>(
+    docker: &Docker,
+    project: &Project,
+    instance: &Name,
+    mode: HelperMode<'_>,
+    lifespan: Duration,
+    run: impl AsyncFnOnce(&str) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
+    let container = zirbana_docker::project::unit(project, instance, None).map_err(|refusal| zirbana_plan::error::PlanError::Refused(NEVec::new(refusal)))?;
     let target = docker.inspect_container(&container, None).await?;
     let image = target.image.ok_or_else(|| io::Error::other(format!("missing PostgreSQL image for {container}")))?;
-    let mut command = vec!["sh".to_owned(), "-c".to_owned()];
-    let env = scratch.map(|(password, database)| vec![format!("{PASSWORD}={}", password.expose_secret()), format!("POSTGRES_DB={database}")]);
-    match scratch {
-        Some(_) => {
-            command.extend(["exec timeout --signal=TERM 300 docker-entrypoint.sh \"$@\"".to_owned(), "postgres".to_owned()]);
-            command.extend(target.config.and_then(|config| config.cmd).ok_or_else(|| io::Error::other(format!("missing PostgreSQL server command for {container}")))?);
-            command.extend(["-c".to_owned(), "listen_addresses=127.0.0.1".to_owned()]);
+    let endpoint = network(project).name;
+    match mode {
+        HelperMode::Shadow { password, database } => {
+            let command = target.config.and_then(|config| config.cmd).ok_or_else(|| io::Error::other(format!("missing PostgreSQL server command for {container}")))?;
+            let uploads = match command.contains(&postgres::argument()) {
+                true => {
+                    let config = zirbana_docker::archive::read(docker, &container, postgres::CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing PostgreSQL configuration for {container}")))?;
+                    vec![postgres::upload(config), postgres::access()]
+                }
+                false => Vec::new(),
+            };
+            helper(docker, server(image, endpoint, password, database, lifespan, command), &uploads, true, lifespan, run).await
         }
-        None => command.push("exec sleep 300".to_owned()),
+        HelperMode::Client => {
+            let mut body = helper_body(image, endpoint);
+            body.cmd = Some(vec!["sleep".to_owned(), lifespan.as_secs_f64().to_string()]);
+            helper(docker, body, &[], false, lifespan, run).await
+        }
     }
-    let server = command.contains(&postgres::argument()).then_some(container);
-    let body = ContainerCreateBody {
+}
+
+pub(super) async fn with_restoration<T>(docker: &Docker, image: &str, password: &SecretString, lifespan: Duration, run: impl AsyncFnOnce(&str) -> Result<T, DriverError>) -> Result<T, DriverError> {
+    let body = server(image.to_owned(), "none".to_owned(), password, "postgres", lifespan, vec!["postgres".to_owned()]);
+    helper(docker, body, &[], true, lifespan, run).await
+}
+
+fn server(image: String, network: String, password: &SecretString, database: &str, lifespan: Duration, command: Vec<String>) -> ContainerCreateBody {
+    let host = format!("listen_addresses={}", std::net::Ipv4Addr::LOCALHOST);
+    ContainerCreateBody {
+        entrypoint: Some(vec!["timeout".to_owned(), "--signal=TERM".to_owned(), lifespan.as_secs_f64().to_string(), "docker-entrypoint.sh".to_owned()]),
+        cmd: Some(command.into_iter().chain(["-c", &host, "-c", "archive_mode=off"].map(str::to_owned)).collect()),
+        env: Some(vec![format!("{PASSWORD}={}", password.expose_secret()), format!("POSTGRES_DB={database}")]),
+        ..helper_body(image, network)
+    }
+}
+
+fn helper_body(image: String, network: String) -> ContainerCreateBody {
+    ContainerCreateBody {
         image: Some(image),
-        cmd: Some(command),
         working_dir: Some("/tmp".to_owned()),
-        env,
         labels: Some(labels(&Project::Helper)),
-        host_config: Some(HostConfig { network_mode: Some(network(project).name), auto_remove: Some(true), ..HostConfig::default() }),
+        host_config: Some(HostConfig { network_mode: Some(network), auto_remove: Some(true), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
-    };
+    }
+}
+
+async fn helper<T>(
+    docker: &Docker,
+    body: ContainerCreateBody,
+    uploads: &[Upload],
+    postgres: bool,
+    lifespan: Duration,
+    run: impl AsyncFnOnce(&str) -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
+    let docker = &docker.clone().with_request_timeout(lifespan);
     let id = docker.create_container(None, body).await?.id;
-    let mut helper = Helper { docker, id: Some(id.clone()) };
-    let outcome = async {
-        if let Some(primary) = server {
-            let config = zirbana_docker::read(docker, &primary, postgres::CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing PostgreSQL configuration for {primary}")))?;
-            zirbana_docker::upload(docker, &id, &[postgres::upload(config), postgres::access()]).await?;
-        }
-        docker.start_container(&id, None).await?;
-        run(&id).await
-    }
+    let helper = DropGuard::new(id, |id| discard_abandoned(docker, id));
+    let started = time::timeout(lifespan, async {
+        let id = helper.as_str();
+        futures::future::OptionFuture::from((!uploads.is_empty()).then(|| zirbana_docker::rollout::upload(docker, id, uploads))).await.transpose()?;
+        docker.start_container(id, None).await?;
+        futures::future::OptionFuture::from(postgres.then(|| wait_for_server(docker, id))).await.transpose()?;
+        run(id).await
+    })
     .await;
-    let removed = discarded(docker, &id).await;
-    if removed.is_ok() {
-        helper.id = None;
-    }
+    let outcome = started.map_err(|elapsed| DriverError::from(io::Error::new(io::ErrorKind::TimedOut, elapsed))).flatten();
+    let removed = discarded(docker, &helper).await;
+    drop(removed.is_ok().then(|| DropGuard::dismiss(helper)));
     match (outcome, removed) {
         (Ok(value), Ok(())) => Ok(value),
         (Ok(_), Err(failure)) => Err(failure.into()),
@@ -335,26 +367,35 @@ async fn with_helper<T>(docker: &Docker, project: &Project, instance: &Name, scr
     }
 }
 
-struct Helper<'host> {
-    docker: &'host Docker,
-    id: Option<String>,
+fn discard_abandoned(docker: &Docker, id: String) {
+    let report = |source: io::Error| tracing::error!(%source, "could not remove the PostgreSQL helper");
+    match docker.reach() {
+        Reach::Machine(_) => {
+            if let Ok(runtime) = runtime::Handle::try_current() {
+                let docker = docker.clone();
+                drop(runtime.spawn(async move { discarded(&docker, &id).await.map_err(io::Error::other).unwrap_or_else(report) }));
+            }
+        }
+        Reach::Socket(_) | Reach::Guest { .. } => {
+            let outcome = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || runtime::Builder::new_current_thread().enable_all().build()?.block_on(async { discarded(docker, &id).await.map_err(io::Error::other) }))
+                    .and_then(|thread| thread.join().map_err(|_| io::Error::other("PostgreSQL helper cleanup stopped")))
+            });
+            outcome.flatten().unwrap_or_else(report);
+        }
+    }
 }
 
-impl Drop for Helper<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.id.take() {
-            let docker = self.docker;
-            let result = std::thread::scope(|scope| {
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || {
-                        let runtime = runtime::Builder::new_current_thread().enable_all().build()?;
-                        runtime.block_on(async { discarded(docker, &id).await.map_err(io::Error::other) })
-                    })
-                    .and_then(|thread| thread.join().map_err(|_| io::Error::other("PostgreSQL schema helper cleanup stopped")))?
-            });
-            if let Err(source) = result {
-                tracing::error!(%source, "could not remove the PostgreSQL schema helper");
-            }
+async fn wait_for_server(docker: &Docker, id: &str) -> Result<(), DriverError> {
+    let cmd = ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"].map(str::to_owned).into();
+    let config = ExecConfig { cmd: Some(cmd), ..ExecConfig::default() };
+    let mut delays = ExponentialBuilder::default().without_max_times().build();
+    loop {
+        match docker.output(id, config.clone()).await {
+            Ok(_) => break Ok(()),
+            Err(DockerError::Exited { status: 1 | 2, .. }) if let Some(delay) = delays.next() => time::sleep(delay).await,
+            Err(failed) => break Err(failed.into()),
         }
     }
 }

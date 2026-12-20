@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use hmac_sha256::Hash;
-use zirbana_document::Scope;
+use zirbana_document::host::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -94,44 +94,33 @@ pub enum Own<'name> {
 
 #[must_use]
 pub fn kept(home: EngineHome<'_>, own: Own<'_>) -> PathBuf {
-    let folder = match home {
+    let data = || match home {
         EngineHome::User(home) => home.join(concat!(".", product!())),
         EngineHome::System => PathBuf::from(concat!("/var/lib/", product!())),
     };
-    let programs = match home {
-        EngineHome::User(_) => folder.clone(),
+    let programs = || match home {
+        EngineHome::User(_) => data(),
         EngineHome::System => PathBuf::from(concat!("/usr/local/sbin/", product!())),
     };
-    let joined = |subfolder: Subfolder| folder.join(subfolder.to_string());
-    let run = |subfolder: Subfolder| programs.join(subfolder.to_string());
+    let joined = |subfolder: Subfolder| data().join(subfolder.to_string());
+    let run = |subfolder: Subfolder| programs().join(subfolder.to_string());
+    let uploads = |name| run(Subfolder::Daemons).join(name);
+    let socket = |version, suffix| joined(Subfolder::Session).join(format!("{version}.{suffix}"));
     match own {
-        Own::Folder => folder,
-        Own::TendLock => folder.join("tend.lock"),
+        Own::Folder => data(),
+        Own::TendLock => data().join("tend.lock"),
         Own::In(Subfolder::Engine) => run(Subfolder::Engine),
-        Own::In(
-            subfolder @ (Subfolder::Daemons
-            | Subfolder::Logs
-            | Subfolder::Deadlines
-            | Subfolder::Session
-            | Subfolder::Fixture
-            | Subfolder::Store
-            | Subfolder::Readings
-            | Subfolder::Snapshots
-            | Subfolder::Roots
-            | Subfolder::Lima
-            | Subfolder::Bin
-            | Subfolder::Lib),
-        ) => joined(subfolder),
+        Own::In(subfolder) => joined(subfolder),
         Own::Engine { version } => run(Subfolder::Engine).join(version).join(product!()),
         Own::Environment { name } => joined(Subfolder::Daemons).join(format!("{name}.env")),
         Own::Job { name } => joined(Subfolder::Daemons).join(format!("{name}.plist")),
-        Own::Uploads { name } => run(Subfolder::Daemons).join(name),
-        Own::Upload { name, file } => run(Subfolder::Daemons).join(name).join(file),
+        Own::Uploads { name } => uploads(name),
+        Own::Upload { name, file } => uploads(name).join(file),
         Own::Log { name } => joined(Subfolder::Logs).join(format!("{name}.log")),
         Own::Deadline { id } => joined(Subfolder::Deadlines).join(id),
-        Own::Socket { version } => joined(Subfolder::Session).join(format!("{version}.sock")),
-        Own::SocketLock { version } => joined(Subfolder::Session).join(format!("{version}.sock.lock")),
-        Own::SessionLock { version } => joined(Subfolder::Session).join(format!("{version}.lock")),
+        Own::Socket { version } => socket(version, "sock"),
+        Own::SocketLock { version } => socket(version, "sock.lock"),
+        Own::SessionLock { version } => socket(version, "lock"),
         Own::FixtureLock { instance } => joined(Subfolder::Fixture).join(format!("{instance}.lock")),
         Own::ApplicationRun { container } => joined(Subfolder::Store).join(format!("{container}.completed")),
         Own::ProjectLock { project } => joined(Subfolder::Store).join(format!("{project}.lock")),

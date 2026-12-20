@@ -1,18 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, ContainerSummary, Network, Volume};
+use futures::future;
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
-use zirbana_document::{Id, Kind};
-use zirbana_plan::OWN;
+use uuid::Uuid;
+use zirbana_plan::folder::OWN;
 
-use crate::convergence::{Change, begun, create, gone, identified, installed, retired, upload};
+use crate::rollout::{Change, begun, container_labels, create, gone, identified, inspect_container, named, retired, upload};
 use crate::endpoint::Docker;
-use crate::probe::ready_for;
-use crate::project::{Label, Project, belongs, labelled, name};
+use crate::readiness::{ready_existing, ready_for};
+use crate::project::{Label, Project, belongs, labelled};
 use crate::replacement::{Replacement, owned, renamed, replacement_body, resumed};
-use crate::{DockerError, Held, Holder};
+use crate::error::{DockerError, Held, Holder};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -64,6 +65,7 @@ pub(crate) struct Receipt<'held> {
     token: &'held str,
     position: usize,
     slot: Slot,
+    batch: Option<(usize, bool)>,
 }
 
 impl Receipt<'_> {
@@ -95,8 +97,7 @@ fn recorded<'held>(project: &Project, prefix: &str, objects: impl IntoIterator<I
     let (staged, active): (Vec<_>, Vec<_>) = objects
         .into_iter()
         .filter_map(|(address, labels)| {
-            let logical = labelled(labels, Label::Name)?.parse::<Id<{ Kind::Container }>>().ok()?;
-            let expected = name(project, logical.name());
+            let expected = project.container_address(labels)?;
             let durable = [Label::Home, Label::Session, Label::Application].into_iter().all(|key| labelled(labels, key).is_none());
             if !durable {
                 return None;
@@ -106,10 +107,17 @@ fn recorded<'held>(project: &Project, prefix: &str, objects: impl IntoIterator<I
                 let (slot, rest) = rest.split_once('.')?;
                 let (position, unit) = rest.split_once('.')?;
                 let slot = slot.parse::<Slot>().ok().filter(|slot| *slot != Slot::Active)?;
-                (expected == unit).then_some(Receipt { address, unit, token, position: position.parse().ok()?, slot })
+                (expected == unit).then_some(Receipt { address, unit, token, position: position.parse().ok()?, slot, batch: None })
             } else {
-                let (token, position) = labelled(labels, Label::Cutover)?.strip_prefix(prefix)?.split_once('.')?;
-                (expected == address).then_some(Receipt { address, unit: address, token, position: position.parse().ok()?, slot: Slot::Active })
+                let (token, suffix) = labelled(labels, Label::Cutover)?.strip_prefix(prefix)?.split_once('.')?;
+                let (position, batch) = match suffix.split_once('.') {
+                    Some((position, batch)) => {
+                        let (total, started) = batch.split_once('.')?;
+                        (position, Some((total.parse().ok()?, started.parse().ok()?)))
+                    }
+                    None => (suffix, None),
+                };
+                (expected == address).then_some(Receipt { address, unit: address, token, position: position.parse().ok()?, slot: Slot::Active, batch })
             }
         })
         .partition(|receipt| !receipt.active());
@@ -134,13 +142,17 @@ impl ReplacementGroup {
             Change::Recreate { id, wanted } => Some((position, wanted.name.as_str(), id.as_str())),
             _ => None,
         });
-        let Some((anchor, primary, token)) = anchor else {
-            for change in &self.units {
-                if let Change::Create(wanted) = change {
-                    installed(docker, wanted).await?;
-                }
-            }
+        let total = self.units.iter().filter(|change| matches!(change, Change::Create(_) | Change::Recreate { .. })).count();
+        if total == 0 {
             return Ok(());
+        }
+        let transaction;
+        let token = match anchor {
+            Some((_, _, id)) => id,
+            None => {
+                transaction = Uuid::new_v4().simple().to_string();
+                &transaction
+            }
         };
         let prefix = prefix(&self.name);
         let stage = |slot: Slot, position: usize, unit: &str| format!("{prefix}{token}.{slot}.{position}.{unit}");
@@ -162,28 +174,28 @@ impl ReplacementGroup {
                 if found != previous {
                     return Err(DockerError::Held(nev![Held { name: wanted.name.clone(), holder: Holder::Container(found.map(str::to_owned)) }]).into());
                 }
-                if active.as_ref().is_some_and(|held| held.auto_remove) {
+                if active.as_ref().is_some_and(crate::replacement::Existing::auto_remove) {
                     return Err(DockerError::Unretainable { name: wanted.name.clone() }.into());
                 }
                 let mut body = match &active {
-                    Some(held) => replacement_body(docker, wanted, &held.mounts).await?,
+                    Some(held) => replacement_body(docker, wanted, held.mounts()).await?,
                     None => Box::new(wanted.body.clone()),
                 };
                 for (name, endpoint) in body.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::iter_mut)) {
                     endpoint.network_id = networks.get(name.as_str()).cloned();
                 }
-                body.labels.get_or_insert_default().insert(Label::Cutover.to_string(), format!("{prefix}{token}.{position}"));
+                body.labels.get_or_insert_default().insert(Label::Cutover.to_string(), format!("{prefix}{token}.{position}.{total}.{}", wanted.started));
                 let live = active.is_some_and(|held| held.running);
-                let candidate = create(docker, &stage(Slot::Incoming, position, &wanted.name), wanted, Some(body)).await?;
-                upload(docker, &candidate, &wanted.uploads).await?;
                 self.preserved(docker, &wanted.body).await?;
+                let candidate = create(docker, &stage(Slot::Incoming, position, &wanted.name), *body).await?;
+                upload(docker, &candidate, &wanted.uploads).await?;
                 prepared.push((position, wanted, candidate, previous, live));
             }
             for &(position, wanted, _, previous, live) in prepared.iter().rev() {
                 if let Some(previous) = previous {
                     let address = stage(if live { Slot::Running } else { Slot::Stopped }, position, &wanted.name);
                     renamed(docker, previous, &address).await?;
-                    docker.stop_container(&address, None).await.map_err(DockerError::from)?;
+                    docker.stop_container(previous, None).await.map_err(DockerError::from)?;
                 }
             }
             for (_, wanted, candidate, _, _) in &prepared {
@@ -192,16 +204,17 @@ impl ReplacementGroup {
             for (_, wanted, candidate, _, _) in &prepared {
                 renamed(docker, candidate, &wanted.name).await?;
             }
-            renamed(docker, token, &stage(Slot::Committed, anchor, primary)).await?;
-            Ok::<_, NEVec<DockerError>>(())
+            if let Some((position, name, marker)) = anchor {
+                renamed(docker, marker, &stage(Slot::Committed, position, name)).await?;
+            }
+            Ok::<_, NEVec<DockerError>>(prepared.into_iter().filter_map(|(_, _, _, previous, _)| previous).collect::<Vec<_>>())
         }
         .await;
-        let settled = self.recovered(docker).await;
-        match (result, settled) {
-            (Ok(()), settled) => settled,
-            (Err(failure), Ok(())) => Err(failure),
-            (Err(mut failures), Err(settling)) => {
-                failures.extend(settling);
+        match (result, anchor) {
+            (Ok(previous), Some((_, _, marker))) => remove_predecessors(docker, marker, previous.into_iter().filter(|id| *id != marker)).await,
+            (Ok(_), None) => Ok(()),
+            (Err(mut failures), _) => {
+                failures.extend(self.recovered(docker).await.err().into_iter().flatten());
                 Err(failures)
             }
         }
@@ -259,15 +272,30 @@ async fn settle(docker: &Docker, project: &Project, prefix: &str, listed: &BTree
             Ok::<_, DockerError>((receipt, id))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if let Some((_, marker)) = held.iter().find(|(receipt, _)| receipt.committed()) {
-        for (receipt, id) in &held {
-            match receipt.slot {
-                Slot::Running | Slot::Stopped | Slot::Restoring => drop(gone(docker.remove_container(id, None).await)?),
-                Slot::Incoming => retired(docker, id).await?,
-                Slot::Active | Slot::Committed => (),
-            }
+    if let Some((commit, marker)) = held.iter().find(|(receipt, _)| receipt.committed()) {
+        let active = held.iter().filter(|(receipt, _)| receipt.active()).collect::<Vec<_>>();
+        let placed = active.iter().map(|(receipt, _)| receipt.position).collect::<BTreeSet<_>>();
+        let published = held.iter().filter(|(receipt, _)| receipt.previous() || receipt.committed()).all(|(receipt, _)| placed.contains(&receipt.position));
+        let complete = active.iter().all(|(receipt, _)| receipt.batch.is_none_or(|(total, _)| total == active.len()));
+        if !published || !complete || !placed.contains(&commit.position) || placed.len() != active.len() {
+            return Err(DockerError::Unanswered { subject: commit.address.to_owned() }.into());
         }
-        gone(docker.remove_container(marker, None).await)?;
+        let verified = future::join_all(active.into_iter().map(async |(receipt, id)| {
+            let observed = inspect_container(docker, id).await?;
+            let observed = observed
+                .filter(|container| container.id.as_deref() == Some(*id) && named(container) == Some(receipt.unit) && belongs(container_labels(container), project))
+                .ok_or_else(|| DockerError::Unanswered { subject: receipt.unit.to_owned() })?;
+            match receipt.batch {
+                Some((_, false)) => Ok(()),
+                Some((_, true)) | None => ready_existing(docker, &observed).await,
+            }
+        }))
+        .await;
+        NEVec::try_from_vec(verified.into_iter().filter_map(Result::err).flatten().collect()).map_or(Ok(()), Err)?;
+        for (_, id) in held.iter().filter(|(receipt, _)| receipt.slot == Slot::Incoming) {
+            retired(docker, id).await?;
+        }
+        remove_predecessors(docker, marker, held.iter().filter(|(receipt, _)| receipt.previous()).map(|(_, id)| *id)).await?;
     } else {
         let ordered = held.iter().sorted_by_key(|(receipt, _)| receipt.position).collect::<Vec<_>>();
         for (_, id) in ordered.iter().rev().copied().filter(|(receipt, _)| matches!(receipt.slot, Slot::Active | Slot::Incoming)) {
@@ -275,7 +303,7 @@ async fn settle(docker: &Docker, project: &Project, prefix: &str, listed: &BTree
         }
         for (receipt, id) in ordered.into_iter().filter(|(receipt, _)| receipt.previous()) {
             if receipt.slot == Slot::Running {
-                docker.stop_container(receipt.address, None).await.map_err(DockerError::from)?;
+                docker.stop_container(id, None).await.map_err(DockerError::from)?;
                 let address = format!("{prefix}{}.{}.{}.{}", receipt.token, Slot::Restoring, receipt.position, receipt.unit);
                 renamed(docker, id, &address).await?;
             }
@@ -286,4 +314,11 @@ async fn settle(docker: &Docker, project: &Project, prefix: &str, listed: &BTree
         }
     }
     Ok(())
+}
+
+
+async fn remove_predecessors<'id>(docker: &Docker, marker: &str, previous: impl IntoIterator<Item = &'id str>) -> Result<(), NEVec<DockerError>> {
+    let removals = future::join_all(previous.into_iter().map(async |id| gone(docker.remove_container(id, None).await).map(drop))).await;
+    NEVec::try_from_vec(removals.into_iter().filter_map(Result::err).collect()).map_or(Ok(()), Err)?;
+    Ok(gone(docker.remove_container(marker, None).await).map(drop)?)
 }

@@ -4,8 +4,8 @@ use nutype::nutype;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, DisplayFromStr, SerializeDisplay, serde_as};
 
-use crate::tagged::ExternallyTagged;
-use crate::{Property, Request};
+use crate::catalog::Property;
+use crate::service::Request;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -16,14 +16,16 @@ pub enum ServeMethod {
     Hold,
 }
 
-#[derive(Debug, Clone, Copy, derive_more::FromStr)]
+#[derive(Debug, Clone, Copy, derive_more::Display, derive_more::FromStr, strum::IntoStaticStr)]
+#[display(rename_all = "lowercase")]
 #[from_str(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum AttachMethod {
     Fixture,
     Release,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FixtureInstance {
     #[default]
@@ -33,7 +35,7 @@ pub enum FixtureInstance {
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const FIXTURE: &str = "fixture";
+pub const FIXTURE: &str = AttachMethod::Fixture.into_str();
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -46,24 +48,22 @@ pub struct HoldParams {
     pub label: Label,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseParams {
     pub handle: u64,
 }
 
-#[serde_as]
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixtureParams {
-    #[serde_as(as = "ExternallyTagged<Request>")]
     pub request: Request,
     #[serde(default)]
     pub instance: FixtureInstance,
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FixtureResult {
     pub handle: u64,
     #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]

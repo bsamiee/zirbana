@@ -1,11 +1,11 @@
 [package]
 name = "tiler"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [[bin]]
 name = "tiler"
 path = "main.rs"
 
 [dependencies]
-geo = { path = "../../crates/geo" }
+geo.workspace = true

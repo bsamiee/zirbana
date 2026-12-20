@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::ops::Deref;
 use core::str::FromStr;
 use core::{fmt, iter};
 use std::borrow::Cow;
@@ -12,11 +11,17 @@ use schemars::JsonSchema;
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_with::de::DeserializeAsWrap;
-use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
+use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SerializeDisplay, SetPreventDuplicates, serde_as};
 
-use crate::decode::described;
-use crate::refusal::{FILE_NAME_LENGTH, PATH_LENGTH};
-use crate::{ContainerVariable, Id, Keep, Kind, Lifetime, Refusal, Role, Rule, Scope, Size, Text, VariableName};
+use crate::contract::Role;
+use crate::definition::described;
+use crate::error::{FILE_NAME_LENGTH, PATH_LENGTH, Refusal, Rule};
+use crate::host::Scope;
+use crate::identity::{Id, Kind};
+use crate::measure::Size;
+use crate::names::{ContainerVariable, VariableName};
+use crate::process::{Keep, Lifetime};
+use crate::wire::Text;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,10 +39,12 @@ pub enum DockerStart {
 #[schemars(description = "What runs on this computer, the one implied machine of the environment every backend has.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Local {
+    #[schemars(description = "Service engines to use on this computer in place of catalog defaults.")]
+    pub members: Vec<crate::catalog::MemberOverride> = Vec::new(),
     #[schemars(description = "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.")]
     pub docker: Docker = Docker { .. },
     #[schemars(description = "Server-start settings for PostgreSQL instances on this computer.")]
-    pub postgres: BTreeMap<String, crate::postgres::Setting> = BTreeMap::new(),
+    pub postgres: BTreeMap<String, crate::catalog::postgres::Setting> = BTreeMap::new(),
     #[schemars(description = "Containers this computer runs.")]
     pub containers: Vec<Container> = Vec::new(),
     #[schemars(description = "Programs the supervisor of this computer runs directly.")]
@@ -122,7 +129,6 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
     #[schemars(description = "Folder it runs in: its scope's engine folder unless stated.")]
-    #[serde_as(deserialize_as = "Option<Text>")]
     pub cwd: Option<WorkingDirectory> = None,
     #[schemars(description = "User it runs as, under system scope: root unless stated.")]
     pub user: Option<UserName> = None,
@@ -175,67 +181,44 @@ impl<'de> Deserialize<'de> for CommandLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr)]
-pub enum Program {
-    Bare(Bare),
-    Absolute(Absolute),
-}
+pub struct Program(Cow<'static, str>);
 
 impl Program {
     #[must_use]
     pub const fn absolute(path: &'static str) -> Self {
         assert!(rooted(path.as_bytes(), true) && ended(path.as_bytes()), "a path from `/` that `Rule::Program` holds");
-        Self::Absolute(Absolute(Cow::Borrowed(path)))
+        Self(Cow::Borrowed(path))
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bare(Cow<'static, str>);
-
-impl Deref for Bare {
-    type Target = str;
-
-    fn deref(&self) -> &str { &self.0 }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Absolute(Cow<'static, str>);
-
-impl Deref for Absolute {
-    type Target = str;
-
-    fn deref(&self) -> &str { &self.0 }
+    #[must_use]
+    pub fn bare(&self) -> Option<&str> { (!self.0.starts_with('/')).then_some(self.as_ref()) }
 }
 
 impl FromStr for Program {
     type Err = Refusal;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let text = s.as_bytes();
-        match text {
-            [b'/', ..] if rooted(text, true) && ended(text) => Ok(Self::Absolute(Absolute(Cow::Owned(s.to_owned())))),
-            [] | [b'.' | b';'] | [b'.', b'.'] | [b'-' | b'@' | b':' | b'|' | b'+' | b'!', ..] => Err(Refusal::Value { rule: Rule::Program, found: s.to_owned() }),
-            _ if text.len() <= FILE_NAME_LENGTH && text.iter().all(|&byte| byte != b'/' && plain(byte)) => Ok(Self::Bare(Bare(Cow::Owned(s.to_owned())))),
-            _ => Err(Refusal::Value { rule: Rule::Program, found: s.to_owned() }),
-        }
+        let kept = match s.as_bytes() {
+            text @ [b'/', ..] => rooted(text, true) && ended(text),
+            [] | [b'.' | b';'] | [b'.', b'.'] | [b'-' | b'@' | b':' | b'|' | b'+' | b'!', ..] => false,
+            text => text.len() <= FILE_NAME_LENGTH && text.iter().all(|&byte| byte != b'/' && plain(byte)),
+        };
+        kept.then(|| Self(Cow::Owned(s.to_owned()))).ok_or_else(|| Refusal::Value { rule: Rule::Program, found: s.to_owned() })
     }
 }
 
 impl AsRef<str> for Program {
-    fn as_ref(&self) -> &str {
-        match self {
-            Self::Bare(Bare(text)) | Self::Absolute(Absolute(text)) => text,
-        }
-    }
+    fn as_ref(&self) -> &str { &self.0 }
 }
 
-#[nutype(validate(with = directory, error = Refusal), constructor(visibility = pub(crate)), derive(Debug, Clone, PartialEq, Eq, AsRef))]
+#[nutype(validate(with = directory, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct WorkingDirectory(String);
 
 #[nutype(
     validate(with = user, error = Refusal),
     default = "root",
-    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Default, FromStr),
-    derive_unchecked(DeserializeFromStr)
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Default, Display, FromStr),
+    derive_unchecked(DeserializeFromStr, SerializeDisplay)
 )]
 pub struct UserName(String);
 
@@ -294,18 +277,10 @@ where I: From<Reference>
     }
 }
 
-impl<'de> DeserializeAs<'de, WorkingDirectory> for Text {
-    fn deserialize_as<D>(deserializer: D) -> Result<WorkingDirectory, D::Error>
-    where D: Deserializer<'de> {
-        let text = <Self as DeserializeAs<'de, String>>::deserialize_as(deserializer)?;
-        WorkingDirectory::try_new(text).map_err(D::Error::custom)
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn directory(path: &str) -> Result<(), Refusal> {
-    let kept = rooted(path.as_bytes(), false) && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
+    let kept = rooted(path.as_bytes(), false) && !path.contains('\0') && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
     kept.ok_or_else(|| Refusal::Value { rule: Rule::WorkingDirectory, found: path.to_owned() })
 }
 

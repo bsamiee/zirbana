@@ -4,8 +4,10 @@ use bollard_stubs::models::ContainerSummary;
 use jiff::{SignedDuration, Span, Timestamp};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
-use zirbana_docker::{DockerError, Label, Record, renewal};
-use zirbana_document::{Refusal, Rule};
+use zirbana_docker::deadline::{Record, renewal};
+use zirbana_docker::error::DockerError;
+use zirbana_docker::project::Label;
+use zirbana_document::error::{Refusal, Rule};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -22,7 +24,7 @@ enum Failure {
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
-    Record(#[from] serde_path_to_error::Error<serde_json::Error>),
+    Io(#[from] std::io::Error),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -68,9 +70,23 @@ fn time_label_of_no_time_above_zero_is_refused(#[case] record: Option<&Record>, 
     let labelled = container(&[(Label::Time, time), (Label::Deadline, "2026-11-26T10:00:00Z")]);
     assert_matches!(
         renewal(record, &labelled, Some(13), NOW),
-        Err(DockerError::Time(Refusal::Value { rule: Rule::Duration, found })) if found == time,
+        Err(DockerError::Time(refused)) if matches!(refused.as_ref(), Refusal::Value { rule: Rule::Duration, found } if found == time),
         "`zirbana.time` of `{time}`, deadline file {record:?}"
     );
+}
+
+#[tokio::test]
+async fn a_missing_deadline_record_differs_from_an_unreadable_existing_record() -> Result<(), Failure> {
+    let home = tempfile::tempdir()?;
+    let file = home.path().join("deadline.json");
+    assert_eq!(zirbana_docker::deadline::held(&file).await?, None);
+    let text = r#"{"deadline":"2026-11-26T10:00:00Z","accepted":13}"#;
+    fs_err::write(&file, text)?;
+    assert_eq!(zirbana_docker::deadline::held(&file).await?, recorded(Some(("2026-11-26T10:00:00Z", 13)))?);
+    fs_err::write(&file, text.replace("13", "\"13\""))?;
+    assert_matches!(zirbana_docker::deadline::held(&file).await,
+        Err(DockerError::Unread { file: path, source }) if path == file && source.path().to_string() == "accepted");
+    Ok(())
 }
 
 // --- [PROPERTIES]

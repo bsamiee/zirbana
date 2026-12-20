@@ -3,8 +3,9 @@ use core::assert_matches;
 use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::error::Category;
-use zirbana_document::{Refusal, Registry, Rule};
-use zirbana_image::{AuthConfig, AuthConfigError, Unpaired};
+use zirbana_document::error::{Refusal, Rule};
+use zirbana_document::registry::Registry;
+use zirbana_image::registry::{AuthConfig, AuthConfigError, Unpaired};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -47,6 +48,8 @@ fn an_entry_keyed_by_no_registry_host_is_refused_as_written(#[case] key: &str) {
 
 #[rstest]
 #[case::no_colon("QWxhZGRpbg==", Unpaired::Pair)]
+#[case::empty_user("OnBhc3M=", Unpaired::Pair)]
+#[case::empty_token("dXNlcjo=", Unpaired::Pair)]
 #[case::no_base64("Aladdin:open sesame", Unpaired::Base64)]
 #[case::no_utf8("//46/Q==", Unpaired::Utf8)]
 fn an_auth_that_is_no_user_and_token_is_refused_by_its_key(#[case] auth: &str, #[case] reason: Unpaired) {
@@ -61,10 +64,12 @@ fn every_refused_entry_is_named_where_another_is_held() {
     assert_matches!(text.parse::<AuthConfig>(), Err(AuthConfigError::Refused(refused)) if Vec::from(refused.clone()) == want, "{text}");
 }
 
-#[rstest]
-#[case::entry_as_its_text(r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#)]
-fn a_refused_value_is_never_quoted(#[case] text: &str) {
-    let printed = text.parse::<AuthConfig>().map_or_else(|error| error.to_string(), |held| format!("{held:?}"));
-    assert!(printed.contains("`auths.ghcr.io`"), "the path, in {printed}");
-    assert!(!printed.contains("Aladdin") && !printed.contains("open sesame"), "no part of the value, in {printed}");
+#[test]
+fn invalid_entries_report_only_the_kind_of_error_and_the_path() {
+    let first = r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#.parse::<AuthConfig>();
+    let second = r#"{"auths":{"ghcr.io":"Sinbad:seven voyages"}}"#.parse::<AuthConfig>();
+    assert_matches!((first, second), (
+        Err(first @ AuthConfigError::Unread { category: Category::Data, .. }),
+        Err(second @ AuthConfigError::Unread { category: Category::Data, .. })
+    ) if first.to_string() == second.to_string() && first.to_string().ends_with("at `auths.ghcr.io`"));
 }

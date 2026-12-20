@@ -1,4 +1,4 @@
-use core::{iter, slice};
+use core::iter;
 use std::sync::{Arc, OnceLock};
 
 use futures::future::join_all;
@@ -12,15 +12,15 @@ use tokio::sync::mpsc::error::SendError;
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{AcquireError, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use super::Database;
-use crate::WorkerError;
-use crate::messages::{self, PositiveDuration};
-use crate::task::Spawned;
+use super::{Database, bounded};
+use crate::error::{Code, WorkerError};
+use crate::protocol::{self, PositiveDuration};
+use crate::worker::Spawned;
 
 #[derive(Debug)]
 struct Gathered {
     name: String,
-    send: messages::Send,
+    send: protocol::Send,
     reply: oneshot::Sender<Result<String, WorkerError>>,
     permit: OwnedSemaphorePermit,
 }
@@ -29,7 +29,6 @@ struct Gathered {
 struct Gathering {
     asks: mpsc::UnboundedSender<Gathered>,
     admission: Arc<Semaphore>,
-    budget: u32,
     task: Spawned,
 }
 
@@ -46,7 +45,8 @@ impl Admission {
     async fn budget(&self, pool: &PgPool) -> Result<u32, WorkerError> {
         let read = async || {
             let limit = i32::try_from(Semaphore::MAX_PERMITS).unwrap_or(i32::MAX);
-            let budget = sqlx::query_scalar::<_, i32>("SELECT least(pg_size_bytes(current_setting('work_mem')), $1::int)::int").bind(limit).fetch_one(pool).await?;
+            let reading = sqlx::query_scalar::<_, i32>("SELECT least(pg_size_bytes(current_setting('work_mem')), $1::int)::int").bind(limit);
+            let budget = bounded(pool, async |connection| reading.fetch_one(connection).await).await?;
             u32::try_from(budget).map_err(|source| WorkerError::from(sqlx::Error::Decode(Box::new(source))))
         };
         self.budget.get_or_try_init(read).await.copied()
@@ -59,15 +59,15 @@ pub struct Sender(Arc<Database>);
 impl Sender {
     pub fn new(url: &str) -> Result<Self, WorkerError> { Database::opened(url).map(Self) }
 
-    pub async fn send(&self, name: &str, send: messages::Send) -> Result<String, WorkerError> {
+    pub async fn send(&self, name: &str, send: protocol::Send) -> Result<String, WorkerError> {
         let Self(database) = self;
         let budget = database.gathering.budget(&database.pool).await?;
         let gathering = database.gathering.senders.get_or_init(|| {
             let (asks, asked) = mpsc::unbounded_channel();
-            let task = Spawned::new(database.gathering.runtime.spawn(gathered(database.pool.clone(), budget, asked)));
-            Gathering { asks, admission: Arc::new(Semaphore::new(usize::try_from(budget).unwrap_or(usize::MAX))), budget, task }
+            let task = Spawned::new(database.gathering.runtime.spawn(gathered(database.pool.clone(), asked)));
+            Gathering { asks, admission: Arc::new(Semaphore::new(usize::try_from(budget).unwrap_or(usize::MAX))), task }
         });
-        let permits = u32::try_from(send.cost(name)).map_or(gathering.budget, |cost| cost.min(gathering.budget));
+        let permits = u32::try_from(send.cost(name)).unwrap_or(u32::MAX).min(budget);
         let asked = async {
             let permit = gathering.admission.clone().acquire_many_owned(permits).await.map_err(|AcquireError { .. }| WorkerError::Ended { source: None })?;
             let (reply, answer) = oneshot::channel();
@@ -81,8 +81,8 @@ impl Sender {
     }
 }
 
-pub async fn send<'executor>(executor: impl PgExecutor<'executor>, name: &str, send: &messages::Send) -> Result<String, WorkerError> {
-    let messages::Send { payload, key, delay, headers } = send;
+pub async fn send<'executor>(executor: impl PgExecutor<'executor>, name: &str, send: &protocol::Send) -> Result<String, WorkerError> {
+    let protocol::Send { payload, key, delay, headers } = send;
     let statement = sqlx::query_scalar::<_, String>("SELECT zirbana.send($1, $2::json, $3, $4, $5)::text")
         .bind(name)
         .bind(payload.get())
@@ -92,10 +92,9 @@ pub async fn send<'executor>(executor: impl PgExecutor<'executor>, name: &str, s
     Ok(statement.fetch_one(executor).await?)
 }
 
-fn carried<'rows>(rows: &'rows [(String, &'rows messages::Send)]) -> QueryScalar<'rows, sqlx::Postgres, String, PgArguments> {
+fn carried<'rows>(rows: impl Iterator<Item = &'rows Gathered>) -> QueryScalar<'rows, sqlx::Postgres, String, PgArguments> {
     let (names, payloads, keys, delays, headers) = rows
-        .iter()
-        .map(|(name, messages::Send { payload, key, delay, headers })| (name.as_str(), payload.get(), key.as_deref(), delay.map(PositiveDuration::get), Json(headers)))
+        .map(|Gathered { name, send: protocol::Send { payload, key, delay, headers }, .. }| (name.as_str(), payload.get(), key.as_deref(), delay.map(PositiveDuration::get), Json(headers)))
         .collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
     sqlx::query_scalar(
         "SELECT zirbana.send(s.name, s.message::json, s.key, s.delay, s.headers)::text \
@@ -109,31 +108,32 @@ fn carried<'rows>(rows: &'rows [(String, &'rows messages::Send)]) -> QueryScalar
     .bind(headers)
 }
 
-async fn gathered(pool: PgPool, budget: u32, asked: mpsc::UnboundedReceiver<Gathered>) {
-    async fn sent(pool: &PgPool, batch: Vec<Gathered>) {
-        let (rows, replies) = batch.into_iter().map(|Gathered { name, send, reply, permit }| ((name, send), (reply, permit))).unzip::<_, _, Vec<_>, Vec<_>>();
-        let borrowed = rows.iter().map(|(name, send)| (name.clone(), send)).collect::<Vec<_>>();
-        let answers: Vec<Result<String, WorkerError>> = match carried(&borrowed).fetch_all(pool).await.map_err(WorkerError::from) {
-            Ok(ids) => ids.into_iter().map(Ok).collect(),
-            Err(failure) if rows.len() == 1 || failure.transient() => iter::repeat_n(failure, rows.len()).map(Err).collect(),
-            Err(_refused) => join_all(borrowed.iter().map(|row| carried(slice::from_ref(row)).fetch_one(pool))).await.into_iter().map(|sent| sent.map_err(WorkerError::from)).collect(),
-        };
-        iter::zip(replies, answers).for_each(|((reply, permit), answer)| {
-            drop(permit);
-            drop(reply.send(answer));
-        });
-    }
-    let batches = stream::unfold((asked, Vec::new()), async |(mut inbox, mut taken)| {
-        let available = if taken.is_empty() { inbox.recv_many(&mut taken, usize::MAX).await } else { taken.len() };
-        (available > 0).then(|| {
-            let totals = taken.iter().scan(0_usize, |spent, Gathered { name, send, reply: _, permit: _ }| {
-                *spent = spent.saturating_add(send.cost(name));
-                Some(*spent)
+async fn gathered(pool: PgPool, asked: mpsc::UnboundedReceiver<Gathered>) {
+    let parallel = usize::try_from(pool.options().get_max_connections()).unwrap_or(usize::MAX);
+    stream::unfold(asked, async |mut inbox| {
+        let mut batch = Vec::new();
+        (inbox.recv_many(&mut batch, usize::MAX).await != 0).then_some((batch, inbox))
+    })
+    .for_each(|batch| {
+        let pool = &pool;
+        async move {
+            let reading = carried(batch.iter());
+            let answers: Vec<Result<String, WorkerError>> = match bounded(pool, async |connection| reading.fetch_all(connection).await).await {
+                Ok(ids) => ids.into_iter().map(Ok).collect(),
+                Err(failure @ sqlx::Error::Database(_)) if batch.len() > 1 && !Code::from(&failure).transient() => {
+                    let mut sent = Vec::with_capacity(batch.len());
+                    for chunk in batch.chunks(parallel) {
+                        sent.extend(join_all(chunk.iter().map(async |row| bounded(pool, async |connection| send(connection, &row.name, &row.send).await).await)).await);
+                    }
+                    sent
+                }
+                Err(failure) => iter::repeat_n(WorkerError::from(failure), batch.len()).map(Err).collect(),
+            };
+            iter::zip(batch, answers).for_each(|(Gathered { reply, permit, .. }, answer)| {
+                drop(permit);
+                drop(reply.send(answer));
             });
-            let fits = totals.take_while(|&spent| spent <= budget as usize).count().max(1);
-            let rest = taken.split_off(fits);
-            (taken, (inbox, rest))
-        })
-    });
-    batches.for_each(|batch| sent(&pool, batch)).await;
+        }
+    })
+    .await;
 }

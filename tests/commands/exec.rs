@@ -1,197 +1,186 @@
-use core::time::Duration;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
 use sysexits::ExitCode;
-use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::time::timeout;
 
-use super::Group;
+use super::{DEADLINE, Group, Process, Project};
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+const DEFINITION: &str = r#"export default {
+    schema: "<version>", backend: "tools",
+    apps: [
+        { id: "app:web", source: { node: { folder: "./web" } },
+          settings: { logLevel: { setting: "info" }, stripeKey: "secret" } },
+        { id: "app:worker", source: { node: { folder: "./worker" } } }
+    ]
+};"#;
 
-// --- [FIXTURES]
+const INPUT: &str = "ZIRBANA_APP_WEB__STRIPE_KEY";
 
-fn folder() -> io::Result<TempDir> {
-    const DEFINITION: &str = concat!(
-        r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:web", source: { node: { folder: "./web" } }, "#,
-        r#"settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#,
-    );
-    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    fs_err::write(root.path().join("backend.ts"), DEFINITION.replace("<version>", env!("CARGO_PKG_VERSION")))?;
-    Ok(root)
+fn exec(root: &Project, app: &str, command: &[&OsStr], secret: Option<&OsStr>) -> Command {
+    let mut command_line = root.command();
+    command_line
+        .args(["exec", app, "--"])
+        .args(command)
+        .env("ZIRBANA_APP_WORKER__STRIPE_KEY", "unrelated")
+        .env_remove(INPUT)
+        .env_remove("OTEL_SERVICE_NAME")
+        .env_remove("OTEL_EXPORTER_OTLP_PROTOCOL")
+        .env_remove("OTEL_NODE_RESOURCE_DETECTORS")
+        .envs(secret.map(|value| (INPUT, value)));
+    command_line
 }
 
-fn engine(root: &Path, app: &str, command: &[&str], secret: Option<&OsStr>) -> Command {
-    let mut launched = Command::new(env!("CARGO_BIN_EXE_zirbana"));
-    launched.args(["exec", app, "--"]).args(command).current_dir(root).env("HOME", root).stdin(Stdio::null());
-    launched.env("ZIRBANA_APP_OTHER__STRIPE_KEY", "different").env_remove("ZIRBANA_LOG").env_remove("ZIRBANA_APP_WEB__STRIPE_KEY");
-    launched.envs(secret.map(|value| ("ZIRBANA_APP_WEB__STRIPE_KEY", value)));
-    launched
-}
+fn shell(root: &Project, script: &str) -> Command { exec(root, "web", &["/bin/sh", "-c", script].map(OsStr::new), Some(OsStr::new("web-value"))) }
 
-fn exec(root: &Path, app: &str, script: &str, secret: Option<&OsStr>) -> Command { engine(root, app, &["sh", "-c", script], secret) }
-
-fn status(code: ExitCode) -> i32 { i32::from(u8::from(code)) }
-
-fn read(output: &Output) -> (Option<i32>, String, String) { (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned()) }
-
-// --- [STATUS]
+// --- [STATUS] --------------------------------------------------------------------------
 
 #[rstest]
-#[case::exits_zero("exit 0", 0)]
-#[case::exits_seven("exit 7", 7)]
-#[case::ended_by_a_signal("kill -TERM $$", 128 + 15)]
-fn exec_exits_with_its_commands_status(#[case] script: &str, #[case] status: i32) -> io::Result<()> {
-    let root = folder()?;
-    let (code, _, stderr) = read(&exec(root.path(), "web", script, Some(OsStr::new("sk_test"))).output()?);
-    assert_eq!(code, Some(status), "its command's status, 128 and the signal's number where a signal ended it: {stderr}");
+#[case::successful("exit 0", 0)]
+#[case::nonzero("exit 7", 7)]
+#[case::signal("kill -TERM $$", 128 + Signal::TERM.as_raw())]
+fn exec_returns_the_childs_exit_status(#[case] end: &str, #[case] status: i32) -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
+    let output = Process::captured(&mut shell(&root, &format!("printf 'ran\\n'; {end}")))?;
+    assert_eq!((output.status.code(), output.stdout.as_slice(), output.stderr.as_slice()), (Some(status), b"ran\n".as_slice(), b"".as_slice()), "{end}");
     Ok(())
 }
 
 #[test]
-fn exec_of_a_program_this_computer_lacks_exits_with_the_engines_status() -> io::Result<()> {
-    let root = folder()?;
-    let (code, stdout, stderr) = read(&engine(root.path(), "web", &["zirbana-absent-program"], Some(OsStr::new("sk_test"))).output()?);
-    assert_eq!(
-        (code, stdout.as_str(), stderr.starts_with("error:")),
-        (Some(status(ExitCode::NoInput)), "", true),
-        "no command started, so the engine's own status of a file not found, where a shell gives 127: {stderr}"
-    );
+fn exec_reports_a_missing_executable_in_the_childs_launch_error() -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
+    let missing = root.path().join("absent-program");
+    let output = Process::captured(&mut exec(&root, "web", &[missing.as_os_str()], Some(OsStr::new("web-value"))))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::NoInput), b"".as_slice()), "{stderr}");
+    assert!(stderr.contains("run the command") && stderr.contains("No such file or directory"), "{stderr}");
     Ok(())
 }
 
 #[tokio::test]
-async fn exec_passes_on_an_interrupt_its_terminal_did_not_send() -> io::Result<()> {
-    let root = folder()?;
-    let script = "trap 'exit 9' INT; printf 'ready\\n'; while :; do sleep 1; done";
-    let mut command = tokio::process::Command::from(exec(root.path(), "web", script, Some(OsStr::new("sk_test"))));
-    let mut child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
-    let id = child.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(ErrorKind::NotFound)?;
-    let _group = Group(id);
+async fn exec_forwards_an_interrupt_sent_only_to_the_controller() -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
+    let mut command = tokio::process::Command::from(shell(&root, "trap 'printf \"interrupted\\n\"; exit 9' INT; printf 'ready\\n'; while :; do sleep 1; done"));
+    let mut child = command.process_group(0).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+    let pid = child.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(ErrorKind::NotFound)?;
+    let _group = Group(pid);
     let stdout = child.stdout.take().ok_or(ErrorKind::NotFound)?;
-    let ready = tokio::time::timeout(Duration::from_secs(60), BufReader::new(stdout).lines().next_line()).await??;
-    assert_eq!(ready.as_deref(), Some("ready"));
-    kill_process(id, Signal::INT)?;
-    let ended = tokio::time::timeout(Duration::from_secs(10), child.wait()).await??;
-    assert_eq!(ended.code(), Some(9), "an `INT` sent to `exec` alone, in a process group no terminal holds in front, reaches its command, whose trap exits 9");
+    let mut lines = BufReader::new(stdout).lines();
+    assert_eq!(timeout(DEADLINE, lines.next_line()).await??.as_deref(), Some("ready"), "the child installed the interrupt handler");
+    kill_process(pid, Signal::INT)?;
+    let handled = timeout(DEADLINE, lines.next_line()).await??;
+    let ended = timeout(DEADLINE, child.wait()).await??;
+    assert_eq!((handled.as_deref(), ended.code()), (Some("interrupted"), Some(9)), "only the controller received the initiating signal");
     Ok(())
 }
 
-// --- [OUTPUT]
+// --- [OUTPUT] --------------------------------------------------------------------------
 
 #[test]
-fn exec_gives_each_output_stream_a_raw_terminal_of_its_own_in_the_engines_process_group() -> io::Result<()> {
-    let root = folder()?;
-    let script = "test -t 1 && test -t 2 && printf 'terminals\\n'; printf 'apart\\n' >&2; ps -o pgid= -p $$; ps -o pgid= -p $PPID";
-    let (code, stdout, stderr) = read(&exec(root.path(), "web", script, Some(OsStr::new("sk_test"))).output()?);
-    let lines = stdout.split_inclusive('\n').collect::<Vec<_>>();
-    let groups = lines.iter().skip(1).map(|line| line.trim().to_owned()).collect::<Vec<_>>();
+fn exec_preserves_each_terminal_stream_and_the_controllers_process_group() -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
+    let script = "test -t 1 && test -t 2 || exit 15; printf 'stdout\\n'; printf 'stderr\\n' >&2; ps -o pgid= -p $$; ps -o pgid= -p \"$PPID\"";
+    let output = Process::captured(&mut shell(&root, script))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut command_groups = stdout.split_inclusive('\n').skip(1).map(|line| line.trim().parse::<i32>());
+    let group = command_groups.next().transpose().map_err(io::Error::other)?.ok_or(ErrorKind::UnexpectedEof)?;
+    let parent_group = command_groups.next().transpose().map_err(io::Error::other)?;
     assert_eq!(
-        (code, lines.first().copied(), stderr.as_str(), groups.len(), groups.iter().all(|group| Some(group) == groups.first())),
-        (Some(0), Some("terminals\n"), "apart\n", 2, true),
-        "both streams terminals kept apart, a newline unchanged as output processing is off, and one process group"
+        (output.status.code(), stdout.split_inclusive('\n').next(), output.stderr.as_slice(), parent_group, command_groups.next().is_none()),
+        (Some(0), Some("stdout\n"), b"stderr\n".as_slice(), Some(group), true),
+        "exact stream boundaries, raw newlines, and positive process group: {stdout}"
+    );
+    assert!(group > 0, "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn exec_drains_the_foreground_output_even_while_a_descendant_writes_to_its_terminal() -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
+    let script = concat!(
+        "mkfifo ready || exit 16; yes stdout | head -n 140003; yes stderr | head -n 110007 >&2; ",
+        "(printf 'background\\n'; printf 'ready\\n' > ready; while :; do printf 'background\\n' || exit; done) & ",
+        "read -r started < ready; exit 5"
+    );
+    let output = Process::captured(&mut shell(&root, script))?;
+    assert_eq!(output.status.code(), Some(5), "the foreground exit reaches the caller");
+    let expected = b"stdout\n".repeat(140_003);
+    assert!(
+        output.stdout.strip_prefix(expected.as_slice()).is_some_and(|tail| tail.starts_with(b"background\n")) && output.stderr == b"stderr\n".repeat(110_007),
+        "the two exact streams survive the foreground exit, received {} stdout / {} stderr bytes",
+        output.stdout.len(),
+        output.stderr.len()
     );
     Ok(())
 }
 
-#[tokio::test]
-async fn exec_ends_with_its_command_while_a_background_process_still_writes_to_its_terminal() -> io::Result<()> {
-    let root = folder()?;
-    fs_err::tokio::write(root.path().join("writing"), "").await?;
-    let script = "yes x | head -n 500000; while [ -e writing ]; do printf 'y\\n' || exit; done & exit 5";
-    let mut command = tokio::process::Command::from(exec(root.path(), "web", script, Some(OsStr::new("sk_test"))));
-    let child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
-    let id = child.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(ErrorKind::NotFound)?;
-    let _group = Group(id);
-    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await??;
-    fs_err::tokio::remove_file(root.path().join("writing")).await?;
-    let (code, stdout, stderr) = read(&output);
-    assert_eq!(
-        (code, stdout.matches('x').count()),
-        (Some(5), 500_000),
-        "the command's status and each line it wrote within 60 s, while `yes` writes to the same terminal until the case ends: {stderr}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn exec_keeps_its_commands_status_when_its_caller_stops_reading() -> io::Result<()> {
-    let root = folder()?;
+#[test]
+fn exec_keeps_the_childs_status_when_the_caller_closes_its_reader() -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
     let (reader, writer) = io::pipe()?;
     drop(reader);
-    let mut command = tokio::process::Command::from(exec(root.path(), "web", "yes line | head -n 100000; exit 3", Some(OsStr::new("sk_test"))));
-    let output = tokio::time::timeout(Duration::from_secs(60), command.stdout(writer).stderr(Stdio::piped()).kill_on_drop(true).spawn()?.wait_with_output()).await??;
-    let (code, _, stderr) = read(&output);
-    assert_eq!(code, Some(3), "the command's status within 60 s, its output past what a terminal holds read on and dropped once the caller's reader closed: {stderr}");
+    let output = Process::start(shell(&root, "yes line | head -n 100000; printf 'drained\\n' >&2; exit 3").stdout(writer), None)?.output()?;
+    assert_eq!((output.status.code(), output.stderr.as_slice()), (Some(3), b"drained\n".as_slice()), "stdout closed and the child still wrote to stderr");
     Ok(())
 }
 
-#[tokio::test]
-async fn exec_keeps_its_commands_status_and_reports_the_output_it_could_not_write() -> io::Result<()> {
-    let root = folder()?;
-    let zirbana = exec(root.path(), "web", "yes line | head -n 300000; exit 3", Some(OsStr::new("sk_test")));
-    let mut capped = tokio::process::Command::new("sh");
+#[test]
+fn exec_keeps_the_childs_status_and_reports_a_non_pipe_write_failure() -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
+    let zirbana = shell(&root, "yes line | head -n 300000; printf 'drained\\n' >&2; exit 3");
+    let mut capped = Command::new("/bin/sh");
+    capped.current_dir(root.path()).stdin(Stdio::null());
     capped.args(["-c", r#"trap '' XFSZ; ulimit -f 64; exec "$0" "$@""#]).arg(zirbana.get_program()).args(zirbana.get_args());
-    let carried = zirbana.get_envs().fold(&mut capped, |command, (name, value)| match value {
-        Some(value) => command.env(name, value),
-        None => command.env_remove(name),
+    zirbana.get_envs().for_each(|(name, value)| match value {
+        Some(value) => {
+            capped.env(name, value);
+        }
+        None => {
+            capped.env_remove(name);
+        }
     });
-    carried.current_dir(&root).stdin(Stdio::null());
-    let file = fs_err::tokio::File::create(root.path().join("capped")).await?.into_std().await.into_file();
-    let output = tokio::time::timeout(Duration::from_secs(60), capped.stdout(file).stderr(Stdio::piped()).kill_on_drop(true).spawn()?.wait_with_output()).await??;
-    let (code, _, stderr) = read(&output);
-    assert_eq!(
-        (code, stderr.contains("relay the command's output to the caller")),
-        (Some(3), true),
-        "the command's status within 60 s, its output past the file's size limit read on and dropped, and the failed write reported: {stderr}"
-    );
+    let file = tempfile::tempfile()?;
+    let output = Process::start(capped.stdout(file.try_clone()?), None)?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(file.metadata()?.len() > 0 && stderr.contains("drained\n") && stderr.contains("relay the command's output to the caller") && stderr.contains("File too large"), "{stderr}");
     Ok(())
 }
 
-// --- [VALUES]
+// --- [SETTINGS] ------------------------------------------------------------------------
 
 #[rstest]
-#[case::text(b"sk_test".as_slice())]
-#[case::bytes_not_utf8(b"sk_\xfftest".as_slice())]
-fn exec_sets_its_apps_settings_and_opentelemetrys_variables_and_keeps_its_callers_secret(#[case] secret: &[u8]) -> io::Result<()> {
-    let root = folder()?;
+#[case::utf8(b"test-value".as_slice())]
+#[case::raw_os_bytes(b"value-\xff-raw".as_slice())]
+fn exec_binds_only_the_selected_apps_settings_and_keeps_bytes(#[case] value: &[u8]) -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
     let script = concat!(
-        r#"test -z "$ZIRBANA_APP_OTHER__STRIPE_KEY" && printf '%s|%s|%s|%s|%s' "$ZIRBANA_LOG_LEVEL" "$ZIRBANA_STRIPE_KEY" "#,
-        r#""$OTEL_SERVICE_NAME" "$OTEL_EXPORTER_OTLP_PROTOCOL" "$OTEL_NODE_RESOURCE_DETECTORS""#,
+        "printf '%s\\n' \"$ZIRBANA_LOG_LEVEL\" \"$ZIRBANA_STRIPE_KEY\" \"$OTEL_SERVICE_NAME\" ",
+        "\"$OTEL_EXPORTER_OTLP_PROTOCOL\" \"$OTEL_NODE_RESOURCE_DETECTORS\" ",
+        "\"${ZIRBANA_APP_WEB__STRIPE_KEY-unset}\" \"${ZIRBANA_APP_WORKER__STRIPE_KEY-unset}\""
     );
-    let output = exec(root.path(), "web", script, Some(OsStr::from_bytes(secret))).output()?;
-    assert_eq!(
-        (output.status.code(), output.stdout),
-        (Some(0), [b"info|".as_slice(), secret, b"|web|http/protobuf|env,host,os,process"].concat()),
-        "the plain setting's value, the secret's bytes from the caller, the app's name, and the node app's detectors: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = Process::captured(&mut exec(&root, "web", &["/bin/sh", "-c", script].map(OsStr::new), Some(OsStr::from_bytes(value))))?;
+    let expected = [b"info\n".as_slice(), value, b"\nweb\nhttp/protobuf\nenv,host,os,process\nunset\nunset\n"].concat();
+    assert_eq!((output.status.code(), output.stdout, output.stderr), (Some(0), expected, Vec::new()), "setting, raw value, telemetry, and absence of input variables");
     Ok(())
 }
 
-#[test]
-fn exec_refuses_a_secret_its_callers_environment_lacks_by_name_and_runs_nothing() -> io::Result<()> {
-    let root = folder()?;
-    let ran = root.path().join("ran");
-    let (code, stdout, stderr) = read(&exec(root.path(), "web", &format!("touch '{}'", ran.display()), None).output()?);
+#[rstest]
+#[case::missing_value("web", None, ExitCode::Config, &["ZIRBANA_APP_WEB__STRIPE_KEY"])]
+#[case::missing_app("ghost", Some(OsStr::new("web-value")), ExitCode::Usage, &["ghost", "web", "worker"])]
+fn exec_reports_the_refusal_before_launching_the_child(#[case] app: &str, #[case] value: Option<&OsStr>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
+    let root = Project::new(DEFINITION)?;
+    let output = Process::captured(&mut exec(&root, app, &["/bin/sh", "-c", "printf 'ran\\n' > ran"].map(OsStr::new), value))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
-        (code, stdout.as_str(), stderr.contains("`ZIRBANA_APP_WEB__STRIPE_KEY`"), fs_err::exists(&ran)?),
-        (Some(status(ExitCode::Config)), "", true, false),
-        "a missing secret refused by its variable, and no command started: {stderr}"
+        (ExitCode::try_from(output.status), output.stdout.as_slice(), fs_err::exists(root.path().join("ran"))?, named.iter().all(|name| stderr.contains(&format!("`{name}`")))),
+        (Ok(status), b"".as_slice(), false, true),
+        "{app}: {stderr}"
     );
-    Ok(())
-}
-
-#[test]
-fn exec_of_an_app_the_definition_lacks_names_each_app_it_holds() -> io::Result<()> {
-    let root = folder()?;
-    let (code, _, stderr) = read(&exec(root.path(), "ghost", "exit 0", Some(OsStr::new("sk_test"))).output()?);
-    assert_eq!((code, stderr.contains("`ghost`") && stderr.contains("`web`")), (Some(status(ExitCode::Usage)), true), "`exec` takes an app of the definition: {stderr}");
     Ok(())
 }

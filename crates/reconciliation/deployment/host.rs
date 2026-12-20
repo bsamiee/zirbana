@@ -1,8 +1,8 @@
+use core::fmt::Display;
 use core::num::NonZero;
 use std::ffi::OsString;
-use std::fs::{File, TryLockError};
-use std::io::{self, ErrorKind, Write};
-use std::os::fd::AsFd;
+use std::fs::TryLockError;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -11,11 +11,16 @@ use jiff::{SignedDuration, Timestamp};
 use secrecy::SecretString;
 use tokio::signal::unix::{self, SignalKind, signal};
 use tokio::task;
-use tokio::time::{self, Instant};
-use zirbana_document::{Bucket, Duration, Name, Signal, cloudflare};
-use zirbana_state::{BucketCredentials, StateError, Store};
+use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
+use zirbana_document::measure::Duration;
+use zirbana_document::names::Name;
+use zirbana_document::process::Signal;
+use zirbana_document::storage::Bucket;
+use zirbana_state::bucket::{Holder, Store};
+use zirbana_state::error::StateError;
 
-use crate::{Cancel, DeploymentError, Operation, Printed};
+use crate::error::{Cancel, DeploymentError, Operation};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -23,13 +28,27 @@ pub const STARTED: &str = "ZIRBANA_STARTED";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Host {
+    pub root: PathBuf,
     pub home: PathBuf,
     pub path: OsString,
+    pub engine: PathBuf,
     pub auth_config: Option<SecretString>,
     pub doppler_token: Option<SecretString>,
     pub started: Timestamp,
+}
+
+impl Host {
+    pub(crate) fn claimant(&self, command: impl Display) -> Result<Holder, io::Error> {
+        Ok(Holder {
+            user: rustix::process::getuid().as_raw().to_string(),
+            host: rustix::system::uname().nodename().to_string_lossy().into_owned(),
+            engine: semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(io::Error::other)?,
+            command: command.to_string(),
+            started: self.started,
+        })
+    }
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -48,104 +67,102 @@ impl Signals {
             else => core::future::pending().await,
         }
     }
+
+
 }
 
 #[derive(Debug)]
 pub struct Run {
     command: &'static str,
-    signals: Signals,
+    signals: Option<Signals>,
+    cancellation: Option<CancellationToken>,
     began: Instant,
     before: core::time::Duration,
     timeout: Option<Duration>,
 }
 
 impl Run {
-    pub fn new(command: &'static str, started: Timestamp) -> Result<Self, DeploymentError> {
-        let listened = |kind| signal(kind).map_err(|source| DeploymentError::Io { operation: Operation::Signal, source });
-        let signals = Signals { interrupted: listened(SignalKind::interrupt())?, terminated: listened(SignalKind::terminate())? };
+    #[must_use]
+    pub fn new(command: &'static str, started: Timestamp) -> Self {
         let before = Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs();
-        Ok(Self { command, signals, began: Instant::now(), before, timeout: None })
+        Self { command, signals: None, cancellation: None, began: Instant::now(), before, timeout: None }
+    }
+
+    #[must_use]
+    pub fn with_cancellation(self, token: CancellationToken) -> Self { Self { cancellation: Some(token), ..self } }
+
+    pub fn with_signals(self) -> Result<Self, DeploymentError> {
+        let listen = |kind| signal(kind).map_err(|source| DeploymentError::Io { operation: Operation::Signal, source });
+        let signals = Signals { interrupted: listen(SignalKind::interrupt())?, terminated: listen(SignalKind::terminate())? };
+        Ok(Self { signals: Some(signals), ..self })
     }
 
     pub const fn bound(&mut self, timeout: Option<Duration>) { self.timeout = timeout; }
 
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
-        let allowance = core::time::Duration::from(self.timeout?).saturating_sub(self.before);
-        self.began.into_std().checked_add(allowance)
+        let (_, end) = self.budget()?;
+        Some(end.into_std())
     }
 
     pub async fn bounded<T, E>(&mut self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
-        let Self { command, signals, began, before, timeout } = self;
-        let ended = |cancel| E::from(DeploymentError::Ended { command, cancel });
-        let left = timeout
-            .map(|stated| {
-                let rest = core::time::Duration::from(stated).checked_sub(before.saturating_add(began.elapsed()));
-                rest.map(|remaining| (stated, remaining)).ok_or_else(|| ended(Cancel::Timeout(stated)))
-            })
-            .transpose()?;
-        let passed = OptionFuture::from(left.map(async move |(stated, rest)| {
-            time::sleep(rest).await;
+        let command = self.command;
+        let budget = self.budget();
+        self.drive(budget, |cancel| Err(E::from(DeploymentError::Ended { command, cancel })), work).await
+    }
+
+    pub(crate) async fn interruptible<T>(&mut self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let command = self.command;
+        self.drive(None, |cancel| Err(DeploymentError::Ended { command, cancel }), work).await
+    }
+
+    pub async fn held(&mut self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> { self.drive(None, |_| Ok(()), work).await }
+
+    async fn drive<T, E>(&mut self, deadline: Option<(Duration, Instant)>, stopped: impl FnOnce(Cancel) -> Result<T, E>, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E> {
+        let expired = OptionFuture::from(deadline.map(async |(stated, end)| {
+            sleep_until(end).await;
             stated
         }));
         tokio::select! {
             biased;
-            Some(stated) = passed => Err(ended(Cancel::Timeout(stated))),
-            signal = signals.received() => Err(ended(Cancel::Signal(signal))),
-            done = Box::pin(work()) => done,
+            Some(()) = OptionFuture::from(self.cancellation.as_ref().map(CancellationToken::cancelled)) => stopped(Cancel::Requested),
+            Some(stated) = expired => stopped(Cancel::Timeout(stated)),
+            Some(received) = OptionFuture::from(self.signals.as_mut().map(Signals::received)) => stopped(Cancel::Signal(received)),
+            done = Box::pin(async { work().await }) => done,
         }
     }
 
-    pub async fn held(&mut self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        tokio::select! {
-            biased;
-            _ = self.signals.received() => Ok(()),
-            done = Box::pin(work()) => done,
-        }
+    fn budget(&self) -> Option<(Duration, Instant)> {
+        let stated = self.timeout?;
+        let allowance = core::time::Duration::from(stated).saturating_sub(self.before);
+        Some((stated, self.began.checked_add(allowance)?))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn store(backend: &Name, bucket: &Bucket) -> Result<Store, StateError> {
-    match bucket {
-        Bucket::Aws(bucket) => Store::aws(backend.clone(), bucket.bucket.clone(), bucket.region.clone()).await,
-        Bucket::Cloudflare(bucket) => {
-            let endpoint = state_setting(&bucket.bucket, cloudflare::ENDPOINT)?;
-            let credentials = state_credentials(&bucket.bucket, cloudflare::ACCESS_KEY_ID, cloudflare::SECRET_ACCESS_KEY, cloudflare::SESSION_TOKEN)?;
-            Ok(Store::compatible(backend.clone(), bucket.bucket.clone(), endpoint, cloudflare::REGION.to_owned(), &credentials))
-        }
-        Bucket::Compatible(bucket) => {
-            let credentials = state_credentials(&bucket.bucket, "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_SESSION_TOKEN")?;
-            Ok(Store::compatible(backend.clone(), bucket.bucket.clone(), bucket.endpoint.clone(), bucket.region.clone(), &credentials))
-        }
-        Bucket::Backblaze(bucket) => Err(StateError::Unconditional { bucket: bucket.bucket.clone() }),
+pub(crate) async fn store(backend: &Name, bucket: &Bucket) -> Result<Store, DeploymentError> {
+    if matches!(bucket, Bucket::Backblaze(_)) {
+        return Err(StateError::Unconditional { bucket: bucket.name().to_owned() }.into());
     }
-}
 
-fn state_setting(bucket: &str, variable: &'static str) -> Result<String, StateError> {
-    std::env::var(variable).ok().filter(|value| !value.is_empty()).ok_or_else(|| StateError::Setting { bucket: bucket.to_owned(), variable })
-}
-
-fn state_credentials(bucket: &str, access_key: &'static str, secret_key: &'static str, token: &'static str) -> Result<BucketCredentials, StateError> {
-    let id = state_setting(bucket, access_key)?;
-    let secret = SecretString::from(state_setting(bucket, secret_key)?);
-    let session = std::env::var(token).ok().filter(|value| !value.is_empty()).map(SecretString::from);
-    Ok(BucketCredentials { id, secret, session })
+    let credentials = bucket
+        .variables()
+        .filter_map(|variable| {
+            let value = std::env::var(variable.as_ref()).ok().filter(|value| !value.is_empty())?;
+            Some((variable.into_owned(), SecretString::from(value)))
+        })
+        .collect();
+    let accounts = zirbana_vendors::account::Accounts::new(&credentials, true);
+    let client = zirbana_vendors::objects::connected(bucket, &accounts).await?;
+    let name = bucket.name();
+    client.config().region().ok_or_else(|| StateError::Setting { bucket: name.to_owned(), variable: "AWS_REGION".into() })?;
+    Ok(Store::from_client(backend.clone(), name.to_owned(), client))
 }
 
 pub fn processors() -> Result<NonZero<usize>, DeploymentError> { thread::available_parallelism().map_err(|source| DeploymentError::Io { operation: Operation::Count, source }) }
 
-pub fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
-
-pub fn printed(what: Printed, bytes: &[u8]) -> Result<(), DeploymentError> {
-    let mut stdout = io::stdout().lock();
-    unread(try {
-        stdout.flush()?;
-        File::from(stdout.as_fd().try_clone_to_owned()?).write_all(bytes)?
-    })
-    .map_err(|source| DeploymentError::Io { operation: Operation::Print(what), source })
-}
+pub fn ignore_broken_pipe(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
 
 pub async fn locked(lock: PathBuf, take: fn(&fs_err::File) -> io::Result<()>) -> Result<fs_err::File, DeploymentError> {
     let held = task::spawn_blocking(move || -> io::Result<fs_err::File> {
@@ -168,4 +185,12 @@ pub fn tried(lock: &Path, take: fn(&fs_err::File) -> Result<(), TryLockError>) -
 fn opened(lock: &Path) -> io::Result<fs_err::File> {
     lock.parent().map(fs_err::create_dir_all).transpose()?;
     fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(lock)
+}
+
+pub(crate) async fn released<T>(claim: zirbana_state::environment::EnvironmentLock<'_>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    match (result, claim.release().await) {
+        (Err(source), Err(release)) => Err(DeploymentError::StateClaim { source: Box::new(source), release: Box::new(release) }),
+        (Ok(_), Err(release)) => Err(release.into()),
+        (result, Ok(())) => result,
+    }
 }

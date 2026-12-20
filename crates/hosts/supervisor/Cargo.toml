@@ -2,8 +2,9 @@
 name = "zirbana-supervisor"
 version.workspace = true
 edition.workspace = true
-description = "Daemons under launchd and systemd: their files, observation, changes, probes, trims, and the housekeeping timer, here or on a machine"
-publish = false
+license.workspace = true
+repository.workspace = true
+description = "Plan and reconcile services under launchd and systemd"
 
 [lib]
 path    = "lib.rs"
@@ -16,7 +17,7 @@ atomic-write-file.workspace = true
 derive_more = { workspace = true, features = ["display"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
-hex.workspace = true
+hex = { workspace = true, features = ["std"] }
 hmac-sha256.workspace = true
 http.workspace = true
 http-body-util.workspace = true

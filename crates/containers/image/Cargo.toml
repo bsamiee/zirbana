@@ -2,14 +2,15 @@
 name = "zirbana-image"
 version.workspace = true
 edition.workspace = true
-description = "Images an app or member runs: snapshots, closures, recipes, BuildKit solves, registry reads and pushes, and acquisitions"
-publish = false
+license.workspace = true
+repository.workspace = true
+description = "Capture build inputs, build container images, and promote immutable artifacts across Docker hosts"
 
 [lib]
 path    = "lib.rs"
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
+test    = false
+doctest = false
+bench   = false
 
 [dependencies]
 base64.workspace = true
@@ -23,7 +24,6 @@ futures = { workspace = true, features = ["alloc"] }
 gix.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
-http.workspace = true
 hyper = { workspace = true, features = ["http2"] }
 hyper-util.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
@@ -45,12 +45,14 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
 shlex.workspace = true
+static-toml.workspace = true
 sysctl.workspace = true
 sysexits.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "process", "rt"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 toml.workspace = true
 tonic.workspace = true
 tower-service.workspace = true
@@ -59,7 +61,6 @@ url.workspace = true
 validated.workspace = true
 zirbana-docker.workspace = true
 zirbana-document.workspace = true
-zirbana-plan.workspace = true
 zirbana-ssh.workspace = true
 
 [lints]

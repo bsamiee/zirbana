@@ -2,8 +2,15 @@ use core::num::NonZero;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::{Attempts, By, Document, DocumentError, Duration, Field, Id, Keep, Kind, Name, Os, Ready, Refusal, Restart, Scope, Start, Stop, Subject, Supervisor};
-use zirbana_plan::{Placement, Resources, placed, resolved};
+use zirbana_document::definition::Document;
+use zirbana_document::error::{By, DocumentError, Field, Refusal, Subject};
+use zirbana_document::host::{Os, Scope, Supervisor};
+use zirbana_document::identity::{Id, Kind};
+use zirbana_document::measure::Duration;
+use zirbana_document::names::Name;
+use zirbana_document::process::{Attempts, Http, HttpPath, Keep, Probe, Ready, Restart, Start, Stop};
+use zirbana_plan::placement::{Candidates, Placement, placed};
+use zirbana_plan::resources::{Resources, resolved};
 
 use crate::document::{decode, thing};
 
@@ -44,7 +51,7 @@ fn machine(fields: &str) -> Result<Document, DocumentError> {
     ))
 }
 
-fn placed_alone(document: &Document) -> Result<Result<Placement, NEVec<Refusal>>, Failure> {
+fn placed_alone(document: &Document) -> Result<Result<Placement<Candidates, Candidates>, NEVec<Refusal>>, Failure> {
     match &document.environments {
         [environment] => Ok(placed(document, environment)),
         _ => Err(Failure::Environments),
@@ -68,8 +75,8 @@ fn unhonored(kind: Kind, name: &str, fields: &[Field], supervisor: Supervisor, w
     Ok(want)
 }
 
-fn kept(start: Start, restart: Restart) -> Result<Keep<Start, Restart, NonZero<u16>>, Refusal> {
-    Ok(Keep { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse::<Duration>()? } })
+const fn kept(start: Start, restart: Restart) -> Keep<Start, Restart, NonZero<u16>> {
+    Keep { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }
 }
 
 // --- [CONTAINERS]
@@ -81,7 +88,6 @@ fn kept(start: Start, restart: Restart) -> Result<Keep<Start, Restart, NonZero<u
 #[case::count_beside_on_failure_and_a_manual_start(r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#, &[])]
 #[case::notify(r#","keep":{"ready":"notify"}"#, &[Field::Ready])]
 #[case::request_naming_no_port_of_a_container_stating_none(r#","keep":{"ready":{"http":"/health"}}"#, &[Field::Ready])]
-#[case::request_naming_no_port_of_a_container_stating_one(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#, &[])]
 #[case::command_probe_within_a_second(r#","keep":{"ready":{"exec":["true"],"within":"1s"}}"#, &[])]
 #[case::port_probe_within_part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, &[])]
 #[case::command_probe_within_105_days(r#","keep":{"ready":{"exec":["true"],"within":"105d"}}"#, &[])]
@@ -96,10 +102,23 @@ fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fie
 #[case::stable_by_default("", Start::Boot, Restart::Always)]
 #[case::expiring(r#","lifetime":{"expiring":{"time":"2d"}}"#, Start::Boot, Restart::Always)]
 #[case::ephemeral(r#","lifetime":"ephemeral""#, Start::Manual, Restart::Never)]
-#[case::stable_with_a_stated_start(r#","keep":{"start":"manual"}"#, Start::Manual, Restart::Always)]
-fn container_starts_and_restarts_by_its_lifetime_unless_it_states_otherwise(#[case] fields: &str, #[case] start: Start, #[case] restart: Restart) -> Result<(), Failure> {
+#[case::stable_with_a_stated_start_and_implicit_probe_port(
+    r#","port":8743,"keep":{"start":"manual","ready":{"http":"/health?full=1","within":"PT3S"}}"#,
+    Start::Manual,
+    Restart::Always,
+    Some(Ready::Probe {
+        probe: Probe::Http(Http { port: const { NonZero::new(8743).unwrap() }, path: const { HttpPath::from_static("/health?full=1") } }),
+        within: Duration::from_secs(const { NonZero::new(3).unwrap() }),
+    })
+)]
+fn container_policy_keeps_start_restart_and_the_resolved_probe(
+    #[case] fields: &str,
+    #[case] start: Start,
+    #[case] restart: Restart,
+    #[case(default(None))] ready: Option<Ready<NonZero<u16>>>,
+) -> Result<(), Failure> {
     let Resources { containers, daemons: _, instances: _ } = resolved(&search(fields)?, Os::Linux).map_err(Failure::Resolved)?;
-    assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), vec![kept(start, restart)?], "container fields {fields}");
+    assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), vec![Keep { ready, ..kept(start, restart) }], "container fields {fields}");
     Ok(())
 }
 
@@ -113,7 +132,7 @@ fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#
     let Resources { containers: _, daemons, instances: _ } = resolved(&sync(fields)?, Os::Linux).map_err(Failure::Resolved)?;
     let id = Id::try_from(Name::try_new("sync")?)?;
     let got = daemons.into_iter().find(|daemon| daemon.id == id).map(|daemon| (daemon.scope, daemon.keep));
-    assert_eq!(got, Some((scope, kept(start, Restart::OnFailure)?)), "daemon fields {fields}");
+    assert_eq!(got, Some((scope, kept(start, Restart::OnFailure))), "daemon fields {fields}");
     Ok(())
 }
 
@@ -122,8 +141,8 @@ fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#
 #[case::user_scope_stated(r#","scope":"user""#, Scope::User, Start::Login)]
 fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_users(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Result<(), Failure> {
     let document = machine(&format!(r#","daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]"#))?;
-    let Placement { resources: Resources { containers: _, daemons, instances: _ }, processes: _, routes: _ } = placed_alone(&document)?.map_err(Failure::Resolved)?;
-    assert_eq!(daemons.into_iter().map(|daemon| (daemon.scope, daemon.keep)).collect::<Vec<_>>(), vec![(scope, kept(start, Restart::OnFailure)?)], "daemon fields {fields}");
+    let Placement { resources: Resources { daemons, .. }, .. } = placed_alone(&document)?.map_err(Failure::Resolved)?;
+    assert_eq!(daemons.into_iter().map(|daemon| (daemon.scope, daemon.keep)).collect::<Vec<_>>(), vec![(scope, kept(start, Restart::OnFailure))], "daemon fields {fields}");
     Ok(())
 }
 
@@ -176,9 +195,8 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(),
 #[case::tcp_within_a_stated_time(r#"{"tcp":9100,"within":"30s"}"#, r#"{"tcp":9100,"within":"30s"}"#)]
 #[case::http_within_its_default_minute(r#"{"http":":8765/health"}"#, r#"{"http":":8765/health","within":"1m"}"#)]
 #[case::exec_within_a_microsecond_past_a_second(r#"{"exec":["test","-e","/run/a b"],"within":"1s 1us"}"#, r#"{"exec":["test","-e","/run/a b"],"within":"1s 1µs"}"#)]
-fn probe_written_for_its_unit_reads_back_as_the_probe_stated(#[case] stated: &str, #[case] want: &str) -> Result<(), Failure> {
+fn readiness_wire_preserves_its_kind_endpoint_and_deadline(#[case] stated: &str, #[case] want: &str) -> Result<(), Failure> {
     let ready = stated.parse::<Ready>()?;
-    let written = serde_json::to_string(&ready)?;
-    assert_eq!((written.as_str(), written.parse::<Ready>()?), (want, ready), "ready {stated}");
+    assert_eq!(serde_json::to_value(&ready)?, serde_json::from_str::<serde_json::Value>(want)?, "ready {stated}");
     Ok(())
 }

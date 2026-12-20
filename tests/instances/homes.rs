@@ -3,28 +3,26 @@ use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::postgres::{Extension, Structure};
-use zirbana_document::{By, Category, Field, Folder, Id, Member, Name, Os, Owner, Refusal, Subject};
-use zirbana_plan::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
+use zirbana_document::catalog::Member;
+use zirbana_document::catalog::postgres::{Extension, Structure};
+use zirbana_document::category::Category;
+use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::host::Os;
+use zirbana_document::identity::{Id, Owner};
+use zirbana_document::names::{Folder, Name};
+use zirbana_document::service::Request;
+use zirbana_plan::connection::{Binding, bindings};
+use zirbana_plan::instances::Instance;
+use zirbana_plan::resources::{Resources, resolved};
+use zirbana_plan::shares::{Home, Share, ShareKind, Work};
 
-use crate::document::{assert_refusals, checked};
-
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error(transparent)]
-    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error(transparent)]
-    Refused(#[from] Refusal),
-    #[error("refused: {0:?}")]
-    Planned(NEVec<Refusal>),
-}
+use super::{Failure, app};
+use crate::document::{assert_refusals, checked, decode};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn document(apps: &[(&str, &str)]) -> String {
-    let apps = apps.iter().map(|(name, needs)| format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}},"needs":{needs}}}"#)).collect::<Vec<_>>();
+    let apps = apps.iter().map(|(name, needs)| app(name, &format!(r#","needs":{needs}"#))).collect::<Vec<_>>();
     format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(","))
 }
 
@@ -50,8 +48,8 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
     let text = document(&[
         (
             "api",
-            r#"{"db":{"postgres":{}},"uploads":{"queue":{"name":"uploads","retention":"3d"}},
-                "transcoded":{"receive":{"queue":{"queue":{"name":"transcoded","retention":"1d"}}}},"events":{"stream":{"retention":"5d"}}}"#,
+            r#"{"db":{"postgres":{}},"archive":{"postgres":{}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}},
+                "transcoded":{"receive":{"queue":{"queue":{"name":"transcoded","retention":"1d"}},"database":"db"}},"events":{"stream":{"retention":"5d"}}}"#,
         ),
         (
             "media",
@@ -67,7 +65,8 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
         ("notify", r#"{"invoices":{"queue":{"name":"invoices"}}}"#),
     ]);
     let want = BTreeSet::from([
-        database(of("api", "db")?, "api_db", [here(named("transcoded")?, "1d", [of("media", "transcoded")?]), there(named("uploads")?, "media")], [there(of("api", "events")?, "api")])?,
+        database(of("api", "db")?, "api_db", [here(named("transcoded")?, "1d", [of("media", "transcoded")?]), there(named("uploads")?, "media")], [])?,
+        database(of("api", "archive")?, "api_archive", [], [])?,
         database(of("api", "events")?, "api_events", [], [here(of("api", "events")?, "5d", [])])?,
         database(of("media", "uploads")?, "media_uploads", [here(named("uploads")?, "3d", [])], [])?,
         database(of("media", "jobs")?, "media_jobs", [here(of("media", "jobs")?, "2d", [])], [])?,
@@ -75,16 +74,50 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
         database(of("billing", "warehouse")?, "billing_warehouse", [here(of("billing", "imports")?, "9d", [])], [])?,
         database(of("shop", "db")?, "shop_db", [there(named("invoices")?, "billing")], [])?,
     ]);
-    let Resources { containers: _, daemons: _, instances } = planned(&text)?.map_err(Failure::Planned)?;
+    let definition = decode(&text)?;
+    let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(Failure::Declaration)?;
     let got = instances
-        .into_iter()
+        .iter()
         .flat_map(|instance| {
             assert_eq!((instance.category, instance.placed), (Category::RelationalDatabase, Member::Postgres));
             assert_eq!(instance.shares.len(), 1, "a database must not share a server by default");
-            instance.shares
+            instance.shares.iter().cloned()
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(got, want, "queue delivery uses the receiver's database and grants only the participating senders");
+    assert_eq!(instances.len(), want.len(), "every database retains its own instance");
+    let bound = definition
+        .apps
+        .iter()
+        .flat_map(|app| {
+            bindings(app, &instances).map(move |(key, _, outcome)| {
+                let binding = outcome.unwrap_or_else(|error| panic!("{app:?}.{key}: {error}"));
+                let Binding::Service(service) = binding else { panic!("expected service for {key}: {binding:?}") };
+                (format!("{}.{key}", app.id.name()), service.share.owner.to_string())
+            })
+        })
+        .collect::<BTreeMap<_, _>>();
+    let expected = BTreeMap::from(
+        [
+            ("api.archive", "api.archive"),
+            ("api.db", "api.db"),
+            ("api.events", "api.events"),
+            ("api.transcoded", "api.db"),
+            ("api.uploads", "api.db"),
+            ("billing.imports", "billing.warehouse"),
+            ("billing.invoices", "billing.ledger"),
+            ("billing.ledger", "billing.ledger"),
+            ("billing.warehouse", "billing.warehouse"),
+            ("media.jobs", "media.jobs"),
+            ("media.transcoded", "api.db"),
+            ("media.uploads", "media.uploads"),
+            ("notify.invoices", "billing.ledger"),
+            ("shop.db", "shop.db"),
+            ("shop.invoices", "shop.db"),
+        ]
+        .map(|(request, database)| (request.to_owned(), database.to_owned())),
+    );
+    assert_eq!(bound, expected);
     Ok(())
 }
 
@@ -160,9 +193,20 @@ fn structure_folder_is_read_from_its_apps_folder_or_from_the_definitions_where_i
 ) -> Result<(), Failure> {
     let text = format!(r#"{{"schema":"<version>","backend":"studio","apps":[{{"id":"app:portfolio","source":{source},"needs":{{"db":{{"postgres":{postgres}}}}}}}]}}"#);
     let structure = folder.map(|folder| Folder::try_from(PathBuf::from(folder))).transpose()?.map(|folder| Structure { folder, allow: allow.iter().map(|&hazard| hazard.to_owned()).collect() });
-    let kind = ShareKind::Database { extensions: extensions.iter().map(|&name| Extension::from(name)).collect(), structure, .. };
+    let kind = ShareKind::Database { extensions: extensions.iter().map(|&name| Extension::from(name)).collect(), structure: structure.clone(), .. };
     let want = Share { owner: of("portfolio", "db")?, kind, spelling: "portfolio_db".to_owned(), replicas: 1 };
-    let Resources { containers: _, daemons: _, instances } = planned(&text)?.map_err(Failure::Planned)?;
+    let definition = decode(&text)?;
+    let Resources { instances, .. } = resolved(&definition, Os::Linux).map_err(Failure::Declaration)?;
+    let structures = definition
+        .apps
+        .iter()
+        .flat_map(|app| app.given())
+        .map(|(_, need)| match need.request.into_owned() {
+            Request::Postgres(postgres) => postgres.structure,
+            other => panic!("unexpected app-file input: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(structures, [structure], "the app and service see the same schema directory");
     assert_eq!(instances.into_iter().flat_map(|Instance { shares, .. }| shares).collect::<Vec<_>>(), vec![want], "{text}");
     Ok(())
 }

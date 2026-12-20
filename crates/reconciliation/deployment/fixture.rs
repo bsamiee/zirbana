@@ -1,211 +1,272 @@
-use core::cell::OnceCell;
-use core::iter;
 use core::num::{NonZero, ParseIntError};
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 use std::path::{Path, PathBuf};
-use std::{io, process, slice};
+use std::{io, slice};
 
-use futures::future::{self, OptionFuture};
-use itertools::Itertools;
+use futures::future::OptionFuture;
 use nonempty_collections::NEVec;
+use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::SecretString;
-use zirbana_docker::{
-    Change, Docker, DockerError, Formed, PartLifetime, Project, ProjectObservation, SessionHome, belongs, changed, clear_network, inspect_container, name, observe_daemon, parts, unit,
-};
-use zirbana_document::postgres::{EngineRole, Installation, PASSWORD, POOLER, engine_role};
-use zirbana_document::{Category, FIXTURE, FixtureInstance, FixtureParams, Generated, Label, Name, Owner, Property, Request, ServiceMode, form, instance, interface, literal, ports};
-use zirbana_image::{Image, select_acquisitions};
-use zirbana_plan::{Connection, EngineHome, Own, kept, outputs};
-use zirbana_shares::postgres::{Declaration, FIXTURE_REPLICAS, Fixture, Template, fixed, numbered, read, template, templated};
-use zirbana_shares::{Procedure, Wanted};
-use zirbana_state::{CredentialKind, CredentialRequest, Record, ShareCredentials, StateError, assign_ports, draw, draw_credentials, draw_secrets};
+use tokio::runtime::Handle;
+use validated::Validated;
+use zirbana_docker::container::{Formed, PartLifetime, parts, published};
+use zirbana_docker::endpoint::{Docker, observe_daemon};
+use zirbana_docker::error::DockerError;
+use zirbana_docker::project::{Project, SessionHome, name};
+use zirbana_docker::rollout::observe_project;
+use zirbana_docker::sweep::clear_fixture;
+use zirbana_document::catalog::postgres::installation::Installation;
+use zirbana_document::catalog::postgres::{EngineRole, PASSWORD, POOLER, engine_role};
+use zirbana_document::catalog::{MachineForm, Member, Property, ServiceMode, form, instance, ports};
+use zirbana_document::category::Category;
+use zirbana_document::identity::Owner;
+use zirbana_document::literal;
+use zirbana_document::names::Name;
+use zirbana_document::secret::Generated;
+use zirbana_document::service::Request;
+use zirbana_document::session::{FIXTURE, FixtureInstance, FixtureParams, Label};
+use zirbana_image::acquisition::{Image, select_acquisitions};
+use zirbana_plan::connection::{Connection, outputs};
+use zirbana_plan::error::PlanError;
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_shares::postgres::Desired;
+use zirbana_shares::postgres::fixture::{FIXTURE_REPLICAS, Fixture, Template, fixed, numbered, template, templated};
+use zirbana_shares::postgres::structure::{Declaration, read};
+use zirbana_state::record::{CredentialKind, Instance, Record, ShareCredentials, assign_ports, draw, draw_credentials};
 
-use crate::DeploymentError;
+use crate::error::DeploymentError;
 use crate::host::locked;
 use crate::services::{Operations, apply_with_ports};
-use crate::shares::{apply_shares, held, plan_shares};
+use crate::shares::{postgres_address, reconcile_databases, review_databases};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct FixtureLease {
-    copy: String,
-    instance: Name,
-    server: zirbana_state::Instance,
-    own: Option<Project>,
+    allocation: Option<Allocation>,
+    docker: Docker,
+    runtime: Handle,
+    bound: NonZero<usize>,
+}
+
+#[derive(Debug)]
+enum Allocation {
+    Server(Project),
+    Database { copy: String, instance: Name, server: Instance },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn cleared(docker: &Docker, project: &Project) -> Result<(), NEVec<DockerError>> {
-    let containers = docker.project_containers(project).await.map_err(DockerError::from)?;
-    let removals = future::join_all(containers.into_iter().map(async |container| {
-        let name = container.names.into_iter().flatten().next().map_or_else(|| project.to_string(), |name| name.trim_start_matches('/').to_owned());
-        let id = container.id.ok_or_else(|| DockerError::Unanswered { subject: name.clone() })?;
-        Box::pin(changed(docker, Change::Remove { name, id })).await
-    }))
-    .await;
-    NEVec::try_from_vec(removals.into_iter().filter_map(Result::err).flatten().collect()).map_or(Ok(()), Err)?;
-    Ok(clear_network(docker, project).await?)
-}
-
-pub async fn start_fixture(
-    docker: &Docker,
-    home: &Path,
-    label: &Label,
-    handle: u64,
-    root: &OnceCell<PathBuf>,
-    asked: &FixtureParams,
-    bound: NonZero<usize>,
-) -> Result<(FixtureLease, Vec<(Property, SecretString)>), DeploymentError> {
-    let postgres = match &asked.request {
-        Request::Postgres(postgres) => Ok(postgres),
-        other @ (Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Identity(_) | Request::Queue(_) | Request::Receive(_)) =>
-            Err(DeploymentError::Unfixed { category: Category::from(other) }),
-    }?;
-    let (category, member) = interface(Category::RelationalDatabase).instance;
-    let (instance, machined) = (instance(category), form(category, member).ok_or(DeploymentError::Formless { category, member })?);
-    let unrecorded = || DeploymentError::from(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() });
-    let folder = match (&postgres.structure, root.get()) {
-        (None, _) => None,
-        (Some(structure), Some(held)) => Some(held.join(&*structure.folder)),
-        (Some(structure), None) => {
-            let engine_home = home.to_owned();
-            let walked = tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
-                let working = fs_err::canonicalize(".")?;
-                let entries = working.ancestors().map(|ancestor| (ancestor, kept(EngineHome::User(&engine_home), Own::Root { root: ancestor })));
-                let mut recorded = entries.map(|(ancestor, entry)| Ok::<_, io::Error>(fs_err::exists(entry)?.then_some(ancestor)));
-                Ok(match recorded.find_map(Result::transpose).transpose()? {
-                    Some(deepest) => deepest.to_owned(),
-                    None => working,
-                })
-            })
-            .await
-            .map_err(io::Error::from)??;
-            Some(root.get_or_init(|| walked).join(&*structure.folder))
-        }
-    };
-    let files = OptionFuture::from(folder.as_deref().map(read)).await.transpose()?;
-    let named = template(&serde_jcs::to_vec(&asked.request)?, files.as_ref());
-    let engine = EngineHome::User(home);
-    let installation = Installation::requested([(named.as_str(), &postgres.extensions)]).map_err(|reason| DeploymentError::Unsupported { target: instance.clone(), reason })?;
-    let dedicated = matches!(asked.instance, FixtureInstance::Own) || installation.dedicated();
-    let scope = match dedicated {
-        true => Some(format!("{}.{handle}", process::id())),
-        false if installation != Installation::default() => Some(template(&serde_jcs::to_vec(&installation)?, None)),
-        false => None,
-    };
-    let project = Project::Fixture { label: label.clone(), home: Some(SessionHome::new(engine)?), scope };
-    let lock = OptionFuture::from((!dedicated).then(|| locked(kept(engine, Own::FixtureLock { instance: &name(&project, &instance) }), fs_err::File::lock))).await.transpose()?;
-    let pooler = unit(&project, &instance, Some(POOLER)).map_err(|error| DockerError::Refused(NEVec::new(error)))?;
-    let called = [name(&project, &instance), pooler];
-    let (inspections, failures): (Vec<_>, Vec<_>) = future::join_all(called.iter().map(|container| inspect_container(docker, container))).await.into_iter().partition_result();
-    NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
-    let running = inspections.into_iter().map(|held| {
-        held.filter(|container| {
-            belongs(container.config.as_ref().and_then(|config| config.labels.as_ref()), &project)
-                && container.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true))
-        })
-    });
-    let found = running
-        .collect::<Option<Vec<_>>>()
-        .map(|running| {
-            let unexposed = || DeploymentError::Unexposed { instance: instance.clone(), secret: Generated::Password };
-            let mut env = running.iter().flat_map(|container| container.config.iter().flat_map(|config| config.env.iter().flatten()));
-            let password = env.find_map(|pair| pair.strip_prefix(PASSWORD)?.strip_prefix('=')).ok_or_else(unexposed)?;
-            let bindings =
-                iter::zip(&called, &running).flat_map(|(name, container)| container.host_config.iter().flat_map(|host| host.port_bindings.iter().flatten()).map(move |binding| (name, binding)));
-            let published = bindings.filter_map(|(name, (exposed, mapped))| Some((name, exposed.strip_suffix("/tcp")?, mapped.iter().flatten().find_map(|binding| binding.host_port.as_deref())?)));
-            let ports = published.map(|(name, exposed, host)| {
-                let unported = |source: ParseIntError| DockerError::Ported { container: name.clone(), source };
-                Ok::<_, DockerError>((exposed.parse().map_err(unported)?, host.parse().map_err(unported)?))
-            });
-            let ports = ports.collect::<Result<BTreeMap<_, _>, _>>()?;
-            Ok::<_, DeploymentError>(zirbana_state::Instance { secrets: BTreeMap::from([(Generated::Password, SecretString::from(password))]), ports, ..zirbana_state::Instance::default() })
-        })
+impl FixtureLease {
+    pub async fn acquire(docker: &Docker, home: &Path, label: &Label, root: &Path, asked: FixtureParams, bound: NonZero<usize>) -> Result<(Self, Vec<(Property, SecretString)>), DeploymentError> {
+        let runtime = Handle::try_current().map_err(io::Error::other)?;
+        let postgres = match &asked.request {
+            Request::Postgres(postgres) => Ok(postgres),
+            other => Err(DeploymentError::Unfixed { category: Category::from(other) }),
+        }?;
+        let (category, member) = (Category::RelationalDatabase, Member::Postgres);
+        let (instance, machine) = (instance(category), form(category, member).ok_or(DeploymentError::Formless { category, member })?);
+        let engine = EngineHome::User(home);
+        let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| {
+            let folder = root.join(&*structure.folder);
+            read(&folder).await.map_err(DeploymentError::from)
+        }))
+        .await
         .transpose()?;
-    let made = async || -> Result<zirbana_state::Instance, DeploymentError> {
-        let daemon = observe_daemon(docker).await?;
-        let wanted = [CredentialRequest { instance: instance.clone(), volume: None, secrets: machined.secrets() }];
-        let fresh = draw_secrets(Record::default(), &wanted, &BTreeSet::new(), UnwrapErr(SysRng)).map_err(StateError::Lost)?;
-        let pinned = Image::resolve(installation.image());
-        let mut record = apply_with_ports(docker, &daemon, slice::from_ref(&instance), bound, fresh, async |client, observed_daemon, refusing: &BTreeSet<NonZero<u16>>, previous| {
-            Box::pin(cleared(client, &project)).await?;
-            let (record, _) = assign_ports(previous, ports(member).iter().map(|&port| (&instance, port)), &BTreeSet::new(), refusing)?;
-            let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
-            let mut services = machined.services(&instance, ServiceMode::Fixture, &stored.secrets).map_err(|secrets| DeploymentError::Undrawn { instance: instance.clone(), secrets })?;
-            installation.configure(services.first_mut(), &BTreeMap::new()).map_err(|reason| DeploymentError::Unsupported { target: instance.clone(), reason })?;
-            let held = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services, ports: &stored.ports }];
-            let (flags, upload) = zirbana_shares::traefik::fronted(&zirbana_docker::fronts(&held)?)?;
-            let staged = parts(&project, held, &[], observed_daemon, &flags, &upload, PartLifetime::Session(engine))?;
-            let steps = zirbana_docker::planned(&project, &[], &staged, &ProjectObservation::default())?;
-            Ok((record, Operations { images: select_acquisitions(&steps, [&pinned]), steps, reloads: Vec::new(), volumes: Vec::new() }))
-        })
-        .await?;
-        record.instances.remove(&instance).ok_or_else(unrecorded)
-    };
-    let server = match found {
-        Some(server) => server,
-        None => Box::pin(made()).await?,
-    };
-    let template_state = OptionFuture::from((!dedicated).then(async || templated(&held(&instance, &server), &named).await)).await.transpose()?;
-    let unmade = match template_state.unwrap_or(Template::Absent) {
-        Template::Marked => false,
-        Template::Unmarked => {
-            fixed(&held(&instance, &server), Fixture::Unmade { database: &named }).await?;
-            true
-        }
-        Template::Absent => true,
-    };
-    let ready = OptionFuture::from(unmade.then(async || {
-        let owner = Owner::Backend { name: literal!(Name, FIXTURE) };
-        let roles = [named.clone(), engine_role(&named, EngineRole::Reader)];
-        let migrator = files.as_ref().map(|_| engine_role(&named, EngineRole::Migrator));
-        let logins = roles.iter().chain(migrator.iter()).map(|role| (role.as_str(), CredentialKind::Login));
-        let record = draw_credentials(Record { instances: BTreeMap::from([(instance.clone(), server.clone())]) }, &instance, logins, UnwrapErr(SysRng));
-        let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
-        let share = Wanted {
-            owner: &owner,
-            spelling: &named,
-            extensions: &postgres.extensions,
-            settings: &postgres.settings,
-            folder: files.as_ref().map(|files| Declaration { files, allow: postgres.structure.as_ref().map_or(&[], |structure| structure.allow.as_slice()) }),
-            replicas: FIXTURE_REPLICAS,
-            work: &[],
-            sender_replicas: &BTreeMap::new(),
-            bucket: None,
+        let database = template(&serde_jcs::to_vec(&asked.request)?, files.as_ref());
+        let installation =
+            Installation::requested([(database.as_str(), &postgres.extensions)]).map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
+        let dedicated = matches!(asked.instance, FixtureInstance::Own) || installation.dedicated();
+        let scope = match dedicated {
+            true => Some(format!("{:032x}", UnwrapErr(SysRng).random::<u128>())),
+            false if installation != Installation::default() => Some(template(&serde_jcs::to_vec(&installation)?, None)),
+            false => None,
         };
-        apply_shares(docker, &project, &instance, stored, &plan_shares(&Procedure::Postgres, docker, &project, &instance, stored, &[share], bound).await?).await?;
-        if dedicated {
-            let login = |role: &String| match stored.shares.get(role) {
-                Some(ShareCredentials::Login { password } | ShareCredentials::Migrated { password, .. }) => Ok(password),
-                _ => Err(unrecorded()),
+        let project = Project::Fixture { label: label.clone(), home: Some(SessionHome::new(engine)?), scope };
+        let guarding = OptionFuture::from((!dedicated).then(|| locked(kept(engine, Own::FixtureLock { instance: &name(&project, &instance) }), fs_err::File::lock))).await.transpose()?;
+        let unrecorded = || PlanError::Unrecorded { instance: instance.clone() };
+        let reader = engine_role(&database, EngineRole::Reader);
+        let provisioned = async |server| {
+            let owner = Owner::Backend { name: literal!(Name, FIXTURE) };
+            let migrator = files.as_ref().map(|_| engine_role(&database, EngineRole::Migrator));
+            let logins = [database.as_str(), reader.as_str()].into_iter().chain(migrator.as_deref()).map(|role| (role, CredentialKind::Login));
+            let mut record = draw_credentials(Record { instances: BTreeMap::from([(instance.clone(), server)]) }, &instance, logins, UnwrapErr(SysRng));
+            let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
+            let share = Desired {
+                owner: &owner,
+                spelling: &database,
+                extensions: &postgres.extensions,
+                settings: &postgres.settings,
+                folder: files.as_ref().map(|files| Declaration { files, allow: postgres.structure.as_ref().map_or(&[], |structure| structure.allow.as_slice()) }),
+                replicas: FIXTURE_REPLICAS,
+                work: &[],
+                sender_replicas: &BTreeMap::new(),
             };
-            let values = outputs(Connection::Database { spelling: &named, password: login(&roles[0])?, reader: login(&roles[1])? }, &instance, member, &server.ports)?;
-            Ok::<_, DeploymentError>(Some(values))
-        } else {
-            fixed(&held(&instance, &server), Fixture::Template { database: &named }).await.map(|()| None).map_err(DeploymentError::from)
+            let (changes, failures) = review_databases(docker, &project, &instance, stored, &[share], bound).await?;
+            NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
+            let (_, failures) = reconcile_databases(docker, &project, &instance, stored, &changes).await?;
+            NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
+            record.instances.remove(&instance).ok_or_else(|| DeploymentError::from(unrecorded()))
+        };
+        let mut lease = Self { allocation: dedicated.then(|| Allocation::Server(project.clone())), docker: docker.clone(), runtime, bound };
+        let prepared = async {
+            let server = Box::pin(fixture_server(docker, engine, &project, &instance, (category, member, machine), &installation, bound)).await?;
+            match dedicated {
+                true => {
+                    let server = provisioned(server).await?;
+                    let login = |role| match server.shares.get(role) {
+                        Some(ShareCredentials::Login { password } | ShareCredentials::Migrated { password, .. }) => Ok(password),
+                        _ => Err(unrecorded()),
+                    };
+                    let connection = Connection::Database { spelling: &database, password: login(database.as_str())?, reader: login(reader.as_str())? };
+                    Ok(outputs(connection, &instance, member, &server.ports)?)
+                }
+                false => {
+                    let address = postgres_address(&instance, &server)?;
+                    let template = templated(address, &database).await?;
+                    let server = match template {
+                        Template::Marked => server,
+                        Template::Absent | Template::Unmarked => {
+                            OptionFuture::from((template == Template::Unmarked).then(async || fixed(address, Fixture::Unmade { database: &database }).await)).await.transpose()?;
+                            let server = provisioned(server).await?;
+                            fixed(postgres_address(&instance, &server)?, Fixture::Template { database: &database }).await?;
+                            server
+                        }
+                    };
+                    drop(guarding);
+                    let address = postgres_address(&instance, &server)?;
+                    let copy = format!("{database}_{}", numbered(address).await?);
+                    let mut random = UnwrapErr(SysRng);
+                    let (password, reader) = (draw(Generated::Password, &mut random), draw(Generated::Password, &mut random));
+                    let connection = Connection::Database { spelling: &copy, password: &password, reader: &reader };
+                    let values = outputs(connection, &instance, member, &server.ports)?;
+                    lease.allocation = Some(Allocation::Database { copy: copy.clone(), instance: instance.clone(), server: server.clone() });
+                    let result = fixed(address, Fixture::Copy { settings: &postgres.settings, database: &copy, template: &database, password: &password, reader: &reader }).await;
+                    match result {
+                        Ok(()) => Ok(values),
+                        Err(failure) => {
+                            lease.allocation = None;
+                            Err(failure.into())
+                        }
+                    }
+                }
+            }
         }
-    }))
-    .await
-    .transpose()?
-    .flatten();
-    drop(lock);
-    if let Some(values) = ready {
-        return Ok((FixtureLease { copy: named, instance, server, own: Some(project) }, values));
+        .await;
+        match prepared {
+            Ok(values) => Ok((lease, values)),
+            Err(source) => match lease.release().await {
+                Ok(()) => Err(source),
+                Err(cleanup) => Err(DeploymentError::FixtureCleanup { source: Box::new(source), cleanup: Box::new(cleanup) }),
+            },
+        }
     }
-    let (copy, password) = (format!("{named}_{}", numbered(&held(&instance, &server)).await?), draw(Generated::Password, &mut UnwrapErr(SysRng)));
-    let reader = draw(Generated::Password, &mut UnwrapErr(SysRng));
-    fixed(&held(&instance, &server), Fixture::Copy { settings: &postgres.settings, database: &copy, template: &named, password: &password, reader: &reader }).await?;
-    let values = outputs(Connection::Database { spelling: &copy, password: &password, reader: &reader }, &instance, member, &server.ports)?;
-    Ok((FixtureLease { copy, instance, server, own: None }, values))
+
+    pub async fn release(&mut self) -> Result<(), DeploymentError> {
+        if let Some(allocation) = self.allocation.as_ref() {
+            release(&self.docker, allocation, self.bound).await?;
+            self.allocation = None;
+        }
+        Ok(())
+    }
 }
 
-pub async fn release_fixture(docker: &Docker, FixtureLease { copy, instance, server, own }: FixtureLease) -> Result<(), DeploymentError> {
-    match own {
-        None => Ok(fixed(&held(&instance, &server), Fixture::Drop { database: &copy }).await?),
-        Some(project) => Ok(Box::pin(cleared(docker, &project)).await?),
+impl Drop for FixtureLease {
+    fn drop(&mut self) {
+        if let Some(allocation) = self.allocation.take() {
+            let (docker, bound) = (self.docker.clone(), self.bound);
+            drop(self.runtime.spawn(async move {
+                release(&docker, &allocation, bound).await.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the abandoned fixture"));
+            }));
+        }
     }
+}
+
+async fn release(docker: &Docker, allocation: &Allocation, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    match allocation {
+        Allocation::Database { copy, instance, server } => Ok(fixed(postgres_address(instance, server)?, Fixture::Drop { database: copy }).await?),
+        Allocation::Server(project) => Ok(clear_fixture(docker, project, bound).await?),
+    }
+}
+
+pub(crate) async fn source_root(home: &Path) -> io::Result<PathBuf> {
+    let home = home.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let working = fs_err::canonicalize(".")?;
+        let engine = EngineHome::User(&home);
+        let mut named = working.ancestors().map(|ancestor| fs_err::exists(kept(engine, Own::Root { root: ancestor })).map(|kept| kept.then_some(ancestor)));
+        let known = named.find_map(Result::transpose).transpose()?.map(Path::to_owned);
+        Ok(known.unwrap_or(working))
+    })
+    .await
+    .map_err(io::Error::from)?
+}
+
+async fn fixture_server(
+    docker: &Docker,
+    home: EngineHome<'_>,
+    project: &Project,
+    instance: &Name,
+    (category, member, machine): (Category, Member, MachineForm),
+    installation: &Installation,
+    bound: NonZero<usize>,
+) -> Result<Instance, DeploymentError> {
+    let (daemon, observed) = tokio::join!(observe_daemon(docker), observe_project(docker, project, bound));
+    let (daemon, observed) = Validated::from(daemon).map2(observed.map_or_else(Validated::Fail, Validated::Good), |daemon, observed| (daemon, observed)).ok()?;
+    let primary = name(project, instance);
+    let pooler = zirbana_docker::project::unit(project, instance, Some(POOLER)).map_err(|source| DockerError::Refused(NEVec::new(source)))?;
+    let found = |name: &str| observed.containers.iter().find(|held| held.name.as_deref().is_some_and(|held| held.trim_start_matches('/') == name));
+    let previous = found(&primary);
+    let secrets = match previous {
+        Some(held) => {
+            let password = held
+                .config
+                .iter()
+                .flat_map(|config| config.env.iter().flatten())
+                .filter_map(|setting| setting.split_once('='))
+                .find_map(|(variable, value)| (variable == PASSWORD).then_some(value))
+                .ok_or_else(|| DeploymentError::Unexposed { instance: instance.clone(), secret: Generated::Password })?;
+            BTreeMap::from([(Generated::Password, SecretString::from(password))])
+        }
+        None => {
+            let mut random = UnwrapErr(SysRng);
+            machine.secrets().iter().map(|&secret| (secret, draw(secret, &mut random))).collect()
+        }
+    };
+    let port_map = [(&primary, previous), (&pooler, found(&pooler))]
+        .into_iter()
+        .flat_map(|(name, held)| {
+            held.into_iter().flat_map(|held| held.host_config.iter()).flat_map(|host| host.port_bindings.iter().flatten()).filter_map(move |(exposed, host)| {
+                let exposed = exposed.strip_suffix("/tcp")?;
+                let host = host.iter().flatten().find_map(|binding| binding.host_port.as_deref())?;
+                let unported = |source: ParseIntError| DockerError::Ported { container: name.clone(), source };
+                Some(exposed.parse().map_err(unported).and_then(|exposed| host.parse().map_err(unported).map(|host| (exposed, host))))
+            })
+        })
+        .collect::<Result<_, DockerError>>()?;
+    let fresh = Record { instances: BTreeMap::from([(instance.clone(), Instance { secrets, ports: port_map, ..Instance::default() })]) };
+    let pinned = Image::resolve(installation.image());
+    let unrecorded = || PlanError::Unrecorded { instance: instance.clone() };
+    let mut first = Some(observed);
+    let mut applied = apply_with_ports(docker, &daemon, slice::from_ref(instance), bound, fresh, async |docker, daemon, refusing: &BTreeSet<NonZero<u16>>, previous| {
+        let observed = match first.take() {
+            Some(seen) => seen,
+            None => observe_project(docker, project, bound).await?,
+        };
+        let (record, _) = assign_ports(previous, ports(member).iter().map(|&port| (instance, port)), &published(&observed.containers), refusing)?;
+        let stored = record.instances.get(instance).ok_or_else(unrecorded)?;
+        let mut services = machine.services(instance, ServiceMode::Fixture, &stored.secrets).map_err(|secrets| DeploymentError::Undrawn { instance: instance.clone(), secrets })?;
+        installation.configure(services.first_mut(), &BTreeMap::new()).map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
+        let held = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services, ports: &stored.ports }];
+        let (flags, upload) = zirbana_shares::traefik::fronted(zirbana_docker::container::fronts(&held)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+        let staged = parts(project, held, &[], daemon, &flags, &upload, PartLifetime::Session(home))?;
+        let steps = zirbana_docker::rollout::planned(project, &[], &staged, &observed)?;
+        Ok((record, Operations { images: select_acquisitions(&steps, [&pinned]), steps, reloads: Vec::new(), volumes: Vec::new(), handovers: Default::default() }))
+    })
+    .await?;
+    applied.effects?;
+    applied.record.instances.remove(instance).ok_or_else(|| unrecorded().into())
 }

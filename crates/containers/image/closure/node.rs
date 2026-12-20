@@ -1,6 +1,6 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use itertools::Itertools;
@@ -9,7 +9,7 @@ use oci_spec::distribution::Reference;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use crate::ImageError;
+use crate::error::ImageError;
 use crate::closure::{Closure, Images, Input, PackageManagerField, Tool, find_present, find_root, join, join_within, reach};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -144,14 +144,15 @@ enum Node {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) const PATCHES: &str = "patches";
-pub(super) const FILES: [&str; 9] = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", PATCHES, "tsconfig.json", "tsconfig.base.json"];
+const LOCK: &str = "pnpm-lock.yaml";
+pub(super) const FILES: [&str; 9] = ["package.json", LOCK, "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", PATCHES, "tsconfig.json", "tsconfig.base.json"];
 
 pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ImageError> {
     const NODE: [&str; 4] = [
-        "public.ecr.aws/docker/library/node:27.0.0-alpha.0.4.0-trixie-slim@sha256:be9f3ede0863c9984ebb6cd059913b5309e7fd2a8d5f72888ce5537d3ca3b45f",
-        "public.ecr.aws/docker/library/node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e",
-        "public.ecr.aws/docker/library/node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6",
-        "public.ecr.aws/docker/library/node:22.24.0-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298",
+        crate::closure::IMAGES.node_27,
+        crate::closure::IMAGES.node_26,
+        crate::closure::IMAGES.node_24,
+        crate::closure::IMAGES.node_22,
     ];
     static RELEASES: LazyLock<[(Option<Version>, &str); NODE.len()]> = LazyLock::new(|| {
         NODE.map(|image| {
@@ -161,7 +162,7 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         })
     });
     fn manifest(path: String, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Manifest)>, ImageError> {
-        match snapshot.get(&path).map(|bytes| zirbana_document::read(bytes)) {
+        match snapshot.get(&path).map(|bytes| zirbana_document::wire::read(bytes)) {
             Some(Ok(manifest)) => Ok(Some((path, manifest))),
             Some(Err(source)) => Err(ImageError::Json { input: Input::File(PathBuf::from(path)), source }),
             None => Ok(None),
@@ -186,10 +187,9 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         }
     }
     fn package_name(stated: &str) -> Option<&str> { stated.rsplit_once('@').and_then(|(name, _)| (!name.is_empty()).then_some(name)) }
-    let (root, folder) = find_root(folder, "pnpm-lock.yaml", snapshot)?;
-    let lockfile = join(&root, "pnpm-lock.yaml");
-    let invalid = |source| ImageError::Yaml { path: PathBuf::from(&lockfile), source: Box::new(source) };
-    let documents = serde_saphyr::from_slice_multiple::<Lock>(&snapshot[&lockfile]).map_err(invalid)?;
+    let (root, folder, lock) = find_root(folder, LOCK, snapshot)?;
+    let invalid = |source| ImageError::Yaml { path: Path::new(&root).join(LOCK), source: Box::new(source) };
+    let documents = serde_saphyr::from_slice_multiple::<Lock>(lock).map_err(invalid)?;
     let recorded = documents.first().and_then(|first| first.projects.get(".")).and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(Dependency::version).and_then(exact);
     let empty = Lock::default();
     let lock = documents.last().unwrap_or(&empty);
@@ -210,6 +210,7 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         let name = alias.unwrap_or(name);
         let value = catalog.and_then(Dependency::version).unwrap_or(value);
         match value.strip_prefix("workspace:") {
+            Some(target) if matches!(Path::new(target).components().next(), Some(Component::CurDir | Component::ParentDir)) => Ok(Node::Folder(join_within(base, target)?)),
             Some(target) => {
                 let package = package_name(target).unwrap_or(name);
                 match (named.get(package).map(Vec::as_slice), file_packages.get(package).map(Vec::as_slice)) {
@@ -233,12 +234,12 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     });
     let packages = lock.packages.iter().filter(|(key, _)| !lock.snapshots.contains_key(*key)).map(|(key, held)| (key, &held.shared, held.snapshots.as_slice()));
     let legacy = lock.snapshots.iter().map(|(key, held)| (key, held, [].as_slice()));
-    let directories = packages.chain(legacy).filter(|(key, _, _)| matches!(resolution(key), Some(Resolution::Directory { directory: _ }))).map(|(key, shared, variants)| {
+    let packages = packages.chain(legacy).map(|(key, shared, variants)| {
         let listed = iter::chain([shared], variants).flat_map(|Snapshot { dependencies, optional_dependencies }| iter::chain(dependencies, optional_dependencies));
         let targets = listed.filter_map(|(name, reference)| Some(keyed(name, reference.version()?, &root)));
         Ok((Node::Key(key.clone()), targets.collect::<Result<BTreeSet<_>, ImageError>>()?))
     });
-    let edges = projects.chain(directories).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
+    let edges = projects.chain(packages).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
     let app = Node::Folder(folder.clone());
     edges.contains_key(&app).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) })?;
     let reached = reach(&app, &edges);

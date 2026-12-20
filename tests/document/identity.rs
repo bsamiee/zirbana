@@ -5,7 +5,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;
-use zirbana_document::{Folder, Http, HttpPath, Id, Key, Kind, Name, Probe, Ready, Refusal, Rule, VariableName};
+use zirbana_document::error::{Refusal, Rule};
+use zirbana_document::identity::{Id, Kind};
+use zirbana_document::names::{Folder, Key, Name, VariableName};
+use zirbana_document::process::{Probe, Ready};
 
 // --- [IDENTITIES] ----------------------------------------------------------------------
 
@@ -31,7 +34,7 @@ fn name_its_kind_reserves_builds_no_identity_of_that_kind(#[case] built: fn() ->
 #[case::one_word("db", "ZIRBANA_DB")]
 #[case::camel_case_words("uploadQueue", "ZIRBANA_UPLOAD_QUEUE")]
 fn key_names_its_variable_in_upper_snake_case_after_zirbana(#[case] key: &str, #[case] want: &str) -> Result<(), Refusal> {
-    assert_eq!(VariableName::from(&Key::try_new(key)?), VariableName::try_new(want)?, "key `{key}`");
+    assert_eq!(VariableName::from(&Key::try_new(key)?).as_ref(), want, "key `{key}`");
     Ok(())
 }
 
@@ -40,7 +43,7 @@ fn key_names_its_variable_in_upper_snake_case_after_zirbana(#[case] key: &str, #
 #[case::outer_folder_empty("", "sql/./schema", "sql/schema")]
 fn folder_joined_to_another_holds_the_outer_parts_then_the_inner(#[case] outer: &str, #[case] inner: &str, #[case] want: &str) -> Result<(), Refusal> {
     let joined = Folder::try_from(PathBuf::from(outer))?.join(&Folder::try_from(PathBuf::from(inner))?);
-    assert_eq!(joined, Folder::try_from(PathBuf::from(want))?, "`{inner}` inside `{outer}`");
+    assert_eq!(joined.as_os_str(), OsStr::new(want), "`{inner}` inside `{outer}`");
     Ok(())
 }
 
@@ -52,16 +55,14 @@ fn folder_that_is_no_utf8_is_refused_by_the_folder_rule() {
 }
 
 #[test]
-fn resolved_probe_writes_the_text_its_stated_form_reads_back() -> Result<(), Refusal> {
-    let resolved = Http { port: const { NonZero::new(9100).unwrap() }, path: const { HttpPath::from_static("/metrics") } };
-    assert_eq!(resolved.to_string().parse::<Http>()?, Http { port: Some(resolved.port), ..resolved }, "a probe holding port 9100");
-    Ok(())
-}
-
-#[test]
-fn resolved_http_probe_decodes_with_its_port_and_is_refused_at_http_without_one() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
-    let ported = Ready::Probe { probe: Probe::Http(Http { port: const { NonZero::new(9100).unwrap() }, path: const { HttpPath::from_static("/health") } }), within: Ready::within() };
-    assert_eq!(r#"{"http":":9100/health"}"#.parse::<Ready<NonZero<u16>>>()?, ported, "a resolved probe stating port 9100");
+fn resolved_http_probe_preserves_the_endpoint_and_requires_its_port() -> Result<(), Box<dyn core::error::Error>> {
+    let text = r#"{"http":":9100/health?source=ready"}"#;
+    let declared = text.parse::<Ready<NonZero<u16>>>()?;
+    let probe = match &declared {
+        Ready::Probe { probe: Probe::Http(endpoint), within } => Some((endpoint.port.get(), endpoint.path.as_ref(), endpoint.to_string(), core::time::Duration::from(*within))),
+        _ => None,
+    };
+    assert_eq!(probe, Some((9100, "/health?source=ready", ":9100/health?source=ready".to_owned(), core::time::Duration::from_secs(60))));
     let refused = Refusal::Value { rule: Rule::HttpPort, found: "/health".to_owned() }.to_string();
     let got = r#"{"http":"/health"}"#.parse::<Ready<NonZero<u16>>>();
     assert_matches!(&got, Err(error) if error.path().to_string() == "http" && error.inner().to_string().starts_with(&refused), "a resolved probe stating no port: {got:?}");

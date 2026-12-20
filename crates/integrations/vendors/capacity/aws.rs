@@ -5,23 +5,27 @@ use aws_sdk_cloudwatch::types::{Datapoint, Dimension, Statistic};
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::operation::describe_availability_zones::DescribeAvailabilityZonesOutput;
 use aws_sdk_ec2::types::{
-    ArchitectureType, AvailabilityZone, AvailabilityZoneOptInStatus, AvailabilityZoneState, CapacityReservationState, CapacityReservationType, Filter, GpuInfo, InstanceLifecycleType,
-    InstanceStateName, InstanceStorageInfo, InstanceType, InstanceTypeInfo, LocationType, MemoryInfo, ProcessorInfo, UsageClassType, VCpuInfo,
+    ArchitectureType, AvailabilityZone, AvailabilityZoneOptInStatus, AvailabilityZoneState, CapacityReservationInstancePlatform, CapacityReservationState, CapacityReservationTenancy,
+    CapacityReservationType, Filter, GpuInfo, InstanceLifecycleType, InstanceMatchCriteria, InstanceStateName, InstanceStorageInfo, InstanceType, InstanceTypeInfo, LocationType, MemoryInfo,
+    ProcessorInfo, UsageClassType, VCpuInfo,
 };
 use aws_sdk_pricing::types::FilterType;
 use aws_types::SdkConfig;
 use bytesize::{GB, MIB};
 use futures::future;
+use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use zirbana_document::aws::Ec2;
-use zirbana_document::read;
+use serde::de::DeserializeOwned;
+use zirbana_document::provider::aws::Ec2;
+use zirbana_document::wire::read;
 
-use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, PriceScope, Quota, Storage};
-use crate::{Provider, VendorsError, sdk};
+use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, ReservedStock, Storage};
+use crate::account::Provider;
+use crate::error::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -55,8 +59,6 @@ struct Rate {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn prices(instance: &Ec2, config: &SdkConfig) -> Result<Vec<Price>, VendorsError> {
-    let config = aws_sdk_pricing::config::Builder::from(config).region(aws_sdk_pricing::config::Region::new("us-east-1")).build();
-    let client = aws_sdk_pricing::Client::from_conf(config);
     let terms = [
         ("regionCode", instance.region.as_str()),
         ("locationType", "AWS Region"),
@@ -67,27 +69,36 @@ async fn prices(instance: &Ec2, config: &SdkConfig) -> Result<Vec<Price>, Vendor
         ("preInstalledSw", "NA"),
         ("licenseModel", "No License required"),
     ];
-    let filters = terms.into_iter().map(|(field, value)| aws_sdk_pricing::types::Filter::builder().field(field).value(value).r#type(FilterType::TermMatch).build());
-    let filters = filters.collect::<Result<Vec<_>, _>>().map_err(sdk(Provider::Aws, "build the on-demand pricing query"))?;
-    let catalog =
-        client.get_products().service_code("AmazonEC2").set_filters(Some(filters)).into_paginator().items().send().try_collect().await.map_err(sdk(Provider::Aws, "read EC2 on-demand prices"))?;
-    let products = catalog.iter().map(|json| read::<Product>(json.as_bytes())).collect::<Result<Vec<_>, _>>().map_err(sdk(Provider::Aws, "read EC2 price dimensions"))?;
+    let products = products::<Product>(config, "AmazonEC2", terms).await?;
     let dimensions = products.into_iter().flat_map(|product| product.terms.on_demand.into_values()).flat_map(|term| term.dimensions);
     Ok(dimensions
         .filter(|(_, rate)| rate.unit == "Hrs" && rate.begin_range == "0" && rate.end_range == "Inf")
         .flat_map(|(code, rate)| {
-            rate.price_per_unit.into_iter().map(move |(currency, amount)| Price {
-                product: format!("{} ({code}, {})", rate.description, instance.region),
-                scope: PriceScope::Public,
-                currency,
-                amount,
-                charge: Charge::Usage,
-                period: Period::Hour,
-                count: 1,
-                first_amount: None,
-            })
+            rate.price_per_unit.into_iter().map(move |(currency, amount)| Price::public(format!("{} ({code}, {})", rate.description, instance.region), currency, amount, Charge::Usage, Period::Hour))
         })
         .collect())
+}
+
+pub(crate) async fn products<'filter, T: DeserializeOwned>(config: &SdkConfig, service_code: &str, terms: impl IntoIterator<Item = (&'filter str, &'filter str)>) -> Result<Vec<T>, VendorsError> {
+    let config = aws_sdk_pricing::config::Builder::from(config).region(aws_sdk_pricing::config::Region::new("us-east-1")).build();
+    let filters = terms
+        .into_iter()
+        .map(|(field, value)| aws_sdk_pricing::types::Filter::builder().field(field).value(value).r#type(FilterType::TermMatch).build())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sdk(Provider::Aws, "build a pricing catalog query"))?;
+    aws_sdk_pricing::Client::from_conf(config)
+        .get_products()
+        .service_code(service_code)
+        .set_filters(Some(filters))
+        .into_paginator()
+        .items()
+        .send()
+        .try_collect()
+        .await
+        .map_err(sdk(Provider::Aws, "read the pricing catalog"))?
+        .iter()
+        .map(|json| read(json.as_bytes()).map_err(sdk(Provider::Aws, "decode a pricing catalog product")))
+        .collect()
 }
 
 fn quota_code(sku: &str) -> Option<&'static str> {
@@ -115,7 +126,13 @@ async fn quota(client: &Client, config: &SdkConfig, kind: &InstanceType, vcpus: 
     let response = quotas.get_service_quota().service_code("ec2").quota_code(code).send().await.map_err(sdk(provider, "read the applied EC2 On-Demand quota"))?;
     let missing = |field| sdk(provider, "read the applied EC2 On-Demand quota")(format!("{code} did not report {field}"));
     let quota = response.quota().ok_or_else(|| missing("a quota"))?;
-    let scope = quota.quota_arn().and_then(|arn| arn.rsplit_once(':').map(|(scope, _)| scope)).ok_or_else(|| missing("its account and Region ARN"))?;
+    let scope = quota
+        .quota_arn()
+        .and_then(|arn| {
+            let ("arn", _, "servicequotas", region, account, _) = arn.splitn(6, ':').collect_tuple()? else { return None };
+            (!account.is_empty() && !region.is_empty()).then(|| QuotaScope { account: account.to_owned(), region: Some(region.to_owned()) })
+        })
+        .ok_or_else(|| missing("its account and Region ARN"))?;
     let limit = quota.value().and_then(|limit| limit.to_u64()).ok_or_else(|| missing("an applied limit"))?;
     let required = vcpus.map(u64::from).ok_or_else(|| missing("the instance type's vCPU count"))?;
     let name = quota.quota_name().unwrap_or(code);
@@ -188,7 +205,7 @@ async fn quota(client: &Client, config: &SdkConfig, kind: &InstanceType, vcpus: 
             }
         }
     }?;
-    Ok(Quota { scope: scope.to_owned(), name: name.to_owned(), used, limit, required })
+    Ok(Quota { scope, name: name.to_owned(), used, limit, required })
 }
 
 fn availability(zone: &AvailabilityZone) -> Availability {
@@ -197,6 +214,46 @@ fn availability(zone: &AvailabilityZone) -> Availability {
         (Some(AvailabilityZoneOptInStatus::OptedIn | AvailabilityZoneOptInStatus::OptInNotRequired), Some(AvailabilityZoneState::Available)) => Availability::Offered,
         _ => Availability::Unconfirmed,
     }
+}
+
+async fn reserved(client: &Client, machine: &Ec2) -> Result<Vec<ReservedStock>, VendorsError> {
+    let rows = client
+        .describe_capacity_reservations()
+        .filters(Filter::builder().name("state").values(CapacityReservationState::Active.as_str()).build())
+        .filters(Filter::builder().name("instance-type").values(&machine.instance_type).build())
+        .into_paginator()
+        .items()
+        .send()
+        .try_collect()
+        .await
+        .map_err(sdk(Provider::Aws, "observe available EC2 capacity reservation slots"))?;
+    let observed = Timestamp::now();
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let zone = row.availability_zone_id().or_else(|| row.availability_zone())?;
+            let applicable = row.state() == Some(&CapacityReservationState::Active)
+                && matches!(row.reservation_type(), None | Some(CapacityReservationType::Default))
+                && row.instance_platform() == Some(&CapacityReservationInstancePlatform::LinuxUnix)
+                && row.tenancy() == Some(&CapacityReservationTenancy::Default)
+                && row.instance_match_criteria() == Some(&InstanceMatchCriteria::Open)
+                && row.placement_group_arn().is_none()
+                && row.outpost_arn().is_none()
+                && machine.zone.as_deref().is_none_or(|wanted| row.availability_zone() == Some(wanted) || row.availability_zone_id() == Some(wanted))
+                && row.instance_type() == Some(machine.instance_type.as_str());
+            applicable
+                .then(|| {
+                    Some(ReservedStock {
+                        reservation: row.capacity_reservation_id()?.to_owned(),
+                        account: row.owner_id()?.to_owned(),
+                        zone: zone.to_owned(),
+                        available: row.available_instance_count()?.try_into().ok()?,
+                        observed,
+                    })
+                })
+                .flatten()
+        })
+        .collect())
 }
 
 pub(crate) fn architecture(name: &str) -> Arch {
@@ -228,7 +285,7 @@ pub(crate) fn hardware(spec: &InstanceTypeInfo) -> Hardware {
     }
 }
 
-pub(super) async fn observe(instance: &Ec2, config: SdkConfig) -> Result<Offering, VendorsError> {
+pub async fn observe(instance: &Ec2, config: SdkConfig) -> Result<Offering, VendorsError> {
     let provider = Provider::Aws;
     let client = Client::new(&config);
     let kind = InstanceType::from(instance.instance_type.as_str());
@@ -273,16 +330,17 @@ pub(super) async fn observe(instance: &Ec2, config: SdkConfig) -> Result<Offerin
         (None, _, Some(ids)) => ids.iter().map(|id| place(id)).collect(),
         (None, _, None) => by_id.keys().map(|id| place(id)).collect(),
     };
-    let Hardware { vcpus, memory_bytes, gpus, architectures, .. } = hardware(&spec);
     let price = async {
         match (on_demand, selected, found.and_then(AvailabilityZone::zone_type)) {
             (true, None, _) | (true, _, Some("availability-zone")) => prices(instance, &config).await,
             _ => Ok(Vec::new()),
         }
     };
-    let applied = async { if on_demand { quota(&client, &config, &kind, vcpus).await.map(Some) } else { Ok(None) } };
-    let (quota, prices) = future::join(applied, price).await;
-    let unresolved = [offered.as_ref().err(), zones.as_ref().err(), quota.as_ref().err()]
+    let hardware = hardware(&spec);
+    let applied = async { if on_demand { quota(&client, &config, &kind, hardware.vcpus).await.map(Some) } else { Ok(None) } };
+    let stock = async { if on_demand { reserved(&client, instance).await } else { Ok(Vec::new()) } };
+    let (quota, prices, stock) = future::join3(applied, price, stock).await;
+    let unresolved = [offered.as_ref().err(), zones.as_ref().err(), quota.as_ref().err(), stock.as_ref().err()]
         .into_iter()
         .flatten()
         .map(ToString::to_string)
@@ -295,19 +353,15 @@ pub(super) async fn observe(instance: &Ec2, config: SdkConfig) -> Result<Offerin
     };
     let local = spec.instance_storage_info().and_then(InstanceStorageInfo::total_size_in_gb).and_then(|gb| u64::try_from(gb).ok()?.checked_mul(GB));
     Ok(Offering {
-        provider,
-        sku: instance.instance_type.clone(),
-        vcpus,
-        sustained_vcpus: None,
+        hardware,
         catalog_free_tier_eligible: spec.free_tier_eligible(),
-        memory_bytes,
-        gpus,
-        architectures,
         quotas: quota.into_iter().flatten().collect(),
+        reserved_stock: stock.unwrap_or_default(),
         unresolved,
         storage: local.or_else(|| (spec.instance_storage_supported() == Some(false)).then_some(0)).map(Storage::Local),
         places,
         prices: prices.unwrap_or_default(),
         pricing_unresolved,
+        ..Offering::new(provider, instance.instance_type.clone())
     })
 }

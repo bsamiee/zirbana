@@ -3,11 +3,16 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use hmac_sha256::Hash;
+use itertools::{Either, Itertools};
+use oci_spec::distribution::Reference;
+use oci_spec::image::{Digest, Platform};
+use serde::Serialize;
 use serde_json::Value;
-use zirbana_document::{Base, Crate, Dotnet, Package, SOURCE};
+use zirbana_document::application::source::{Base, Crate, Dotnet, Package, SOURCE};
 
 use crate::closure::{Closure, spell_path};
+use crate::snapshot::Snapshot;
+use crate::solve::hash;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -24,11 +29,47 @@ pub enum Build<'build> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dockerfile {
     pub text: String,
-    pub bases: BTreeSet<&'static str>,
+    pub builder_images: Vec<Reference>,
+    pub target_images: Vec<Reference>,
+}
+
+impl Dockerfile {
+    #[must_use]
+    #[expect(clippy::expect_used, reason = "a build identity consists of canonical text, maps, and validated platform values")]
+    pub fn identity(&self, env: &BTreeMap<String, String>, snapshot: &Snapshot, builder: &Platform, target: &Platform) -> Digest {
+        #[derive(Serialize)]
+        struct Inputs<'build> {
+            dockerfile: &'build str,
+            builder_images: &'build [Reference],
+            target_images: &'build [Reference],
+            env: &'build BTreeMap<String, String>,
+            tree: String,
+            revision: Option<String>,
+            epoch: i64,
+            prefix: &'build [u8],
+            submodules: bool,
+            builder: &'build Platform,
+            target: &'build Platform,
+        }
+        let inputs = Inputs {
+            dockerfile: &self.text,
+            builder_images: &self.builder_images,
+            target_images: &self.target_images,
+            env,
+            tree: snapshot.tree.to_string(),
+            revision: snapshot.revision.map(|revision| revision.to_string()),
+            epoch: snapshot.epoch.as_second(),
+            prefix: snapshot.prefix.as_os_str().as_encoded_bytes(),
+            submodules: snapshot.submodules,
+            builder,
+            target,
+        };
+        hash(&serde_jcs::to_vec(&inputs).expect("serializable build inputs"))
+    }
 }
 
 struct Recipe {
-    platform: Option<&'static str> = None,
+    native: bool = false,
     prelude: Option<String> = None,
     install: Option<String> = None,
     mounts: &'static [&'static str] = &[],
@@ -60,11 +101,11 @@ impl Build<'_> {
 
 impl From<&Build<'_>> for Dockerfile {
     fn from(value: &Build<'_>) -> Self {
-        const FILE_SERVER: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
+        const FILE_SERVER: &str = crate::closure::IMAGES.static_web_server;
         const OUT: &str = "/out";
-        let cached = |mounts: &[&str], command: String| {
-            iter::once("RUN".to_owned()).chain(mounts.iter().map(|mount| format!("--mount=type=cache,target={mount}"))).chain([command]).collect::<Vec<_>>().join(" ")
-        };
+        #[expect(clippy::expect_used, reason = "Every shipped recipe supplies cataloged OCI references")]
+        let pinned = |reference: &str| reference.parse::<Reference>().expect("cataloged image");
+        let cached = |mounts: &[&str], command: String| iter::once("RUN".to_owned()).chain(mounts.iter().map(|mount| format!("--mount=type=cache,target={mount}"))).chain([command]).join(" ");
         let packaged = |from: &str| format!("WORKDIR /app\n{}", copy("build", from, "."));
         let written = |path: &str, text: &str| {
             let longest = text.lines().filter_map(|line| line.strip_prefix("ZIRBANA")).filter(|rest| rest.bytes().all(|byte| byte == b'_')).map(|rest| rest.len() + 1).max();
@@ -72,14 +113,10 @@ impl From<&Build<'_>> for Dockerfile {
             let ending = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
             format!("RUN install -D -m 0644 /dev/stdin {} <<'{delimiter}'\n{text}{ending}{delimiter}", quote(path))
         };
-        let assembled = |stage: Vec<String>, run: &str, last: String| {
-            let lines = iter::once(format!("FROM scratch AS src\nARG {SOURCE}\nADD ${{{SOURCE}}} /")).chain(stage).chain([format!("FROM {run}"), last]).collect::<Vec<_>>();
-            format!("{}\n", lines.join("\n"))
-        };
         match *value {
             Build::Files { folder } => {
-                let text = assembled(Vec::new(), FILE_SERVER, copy("src", &spell_path(folder), "/public"));
-                Self { text, bases: BTreeSet::from([FILE_SERVER]) }
+                let text = assembled([], FILE_SERVER, copy("src", &spell_path(folder), "/public"));
+                Self { text, builder_images: Vec::new(), target_images: vec![pinned(FILE_SERVER)] }
             }
             Build::Base { base, closure, file, served } => {
                 let (path, own, cache, env) = match base {
@@ -127,7 +164,6 @@ impl From<&Build<'_>> for Dockerfile {
                                 [copy("build", PYTHON, PYTHON), copy("build", &venv, &venv), format!("ENV PATH=\"{}/bin:$PATH\"", venv.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$"))],
                                 (!closure.installed).then(|| packaged(&in_repo(&folder))),
                             )
-                            .collect::<Vec<_>>()
                             .join("\n"),
                             ..
                         }
@@ -137,7 +173,7 @@ impl From<&Build<'_>> for Dockerfile {
                         let output = if build.is_some() { in_repo(&folder) } else { OUT.to_owned() };
                         let (app, run) = (quote(app), packaged(&output));
                         Recipe {
-                            platform: Some("$BUILDPLATFORM"),
+                            native: true,
                             prelude: Some("ARG TARGETARCH".to_owned()),
                             install: build.is_some().then(|| cached(PACKAGES, format!("dotnet restore {app} -a $TARGETARCH"))),
                             mounts: PACKAGES,
@@ -161,8 +197,11 @@ impl From<&Build<'_>> for Dockerfile {
                         }
                     }
                 };
-                let listed = |paths: &BTreeSet<String>| paths.iter().map(|entry| copy("src", entry, &in_repo(entry))).collect::<Vec<_>>();
-                let sources = if own.is_some() { vec![copy("src", ".", &in_repo(""))] } else { listed(&closure.sources) };
+                let staging = |entry: &String| copy("src", entry, &in_repo(entry));
+                let sources = match own {
+                    Some(_) => Either::Left(iter::once(copy("src", ".", &in_repo("")))),
+                    None => Either::Right(closure.sources.iter().map(staging)),
+                };
                 let mounts = recipe.mounts.iter().copied().map(str::to_owned).chain(cache.iter().map(|cache| in_repo(&spell_path(cache))));
                 let mounts = mounts.map(|mount| format!("--mount=type=cache,target={}", quote(&mount)));
                 let stubs = closure.stubs.iter().map(|stub| written(&in_repo(stub), ""));
@@ -180,33 +219,32 @@ impl From<&Build<'_>> for Dockerfile {
                     Some(served) => (FILE_SERVER, copy("build", &spell_path(&Path::new(&recipe.output).join(served)), "/public")),
                     None => (images.run, recipe.run),
                 };
-                let from = match recipe.platform {
-                    Some(platform) => format!("FROM --platform={platform} {} AS build", images.build),
-                    None => format!("FROM {} AS build", images.build),
+                let from = match recipe.native {
+                    true => format!("FROM --platform=$BUILDPLATFORM {} AS build", images.build),
+                    false => format!("FROM {} AS build", images.build),
                 };
                 let stage = iter::once(from)
                     .chain(recipe.prelude)
                     .chain([format!("WORKDIR {workdir}")])
-                    .chain(listed(&closure.files))
-                    .chain(listed(&closure.manifests))
+                    .chain(closure.files.iter().chain(&closure.manifests).map(staging))
                     .chain(stubs)
                     .chain(recipe.install)
                     .chain(sources)
                     .chain(file.map(|(generated, text)| written(&in_repo(&spell_path(Path::new(generated))), text)))
                     .chain(env.keys().map(|name| format!("ARG {name}")))
-                    .chain(command.map(|command| iter::once("RUN".to_owned()).chain(mounts).chain([command]).collect::<Vec<_>>().join(" ")))
+                    .chain(command.map(|command| iter::once("RUN".to_owned()).chain(mounts).chain([command]).join(" ")))
                     .chain(recipe.package.filter(|_| served.is_none()));
-                Self { text: assembled(stage.collect(), run, last), bases: BTreeSet::from([images.build, run]) }
+                let builder_images = recipe.native.then(|| pinned(images.build)).into_iter().collect();
+                let target_images = iter::chain((!recipe.native).then(|| pinned(images.build)), [pinned(run)]).unique().collect();
+                Self { text: assembled(stage, run, last), builder_images, target_images }
             }
         }
     }
 }
 
-#[must_use]
-#[expect(clippy::expect_used, reason = "RFC 8785 bytes of text alone under keys a map holds once: `serde_jcs` refuses only a number it cannot write and a repeated key")]
-pub fn hash_build(dockerfile: &str, env: &BTreeMap<String, String>, trees: &BTreeMap<String, String>) -> String {
-    let hashed = serde_json::json!({ "dockerfile": dockerfile, "env": env, "trees": trees });
-    hex::encode(Hash::hash(&serde_jcs::to_vec(&hashed).expect("a rebuild's hash over text alone")))
+fn assembled(stage: impl IntoIterator<Item = String>, run: &str, last: String) -> String {
+    let lines = iter::once(format!("FROM scratch AS src\nARG {SOURCE}\nADD ${{{SOURCE}}} /")).chain(stage).chain([format!("FROM {run}"), last]);
+    format!("{}\n", lines.format("\n"))
 }
 
 pub(crate) fn in_repo(path: &str) -> String { if path.is_empty() { format!("/{REPO}") } else { format!("/{REPO}/{path}") } }

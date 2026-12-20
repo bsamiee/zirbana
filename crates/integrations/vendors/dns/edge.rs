@@ -1,0 +1,326 @@
+use std::collections::BTreeMap;
+
+use hickory_resolver::proto::rr::rdata::CNAME;
+use reqwest::{Method, RequestBuilder, StatusCode, Url};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use crate::dns::cloudflare::{answer, endpoint, list};
+use crate::dns::records::failed;
+use crate::dns::{Name, RData, RecordError, RecordSet, Ttl, absolute};
+use crate::error::VendorsError;
+use crate::http::client;
+
+// --- [TUNNELS] -------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelStatus {
+    Inactive,
+    Down,
+    Degraded,
+    Healthy,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelIntent {
+    Create,
+    Resume,
+    Use(Uuid),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Tunnel {
+    pub id: Uuid,
+    pub status: TunnelStatus,
+    account: Uuid,
+}
+
+impl Tunnel {
+    pub fn record(&self, host: Name) -> Result<RecordSet, RecordError> {
+        let destination = absolute(&format!("{}.cfargotunnel.com", self.id)).map_err(|source| failed("address a Cloudflare Tunnel", source))?;
+        RecordSet::new(host, Ttl::Automatic, [RData::CNAME(CNAME(destination))])?.proxied()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Source {
+    Cloudflare,
+    Local,
+}
+
+#[derive(Deserialize)]
+struct RemoteTunnel {
+    id: Uuid,
+    name: String,
+    config_src: Option<Source>,
+    remote_config: Option<bool>,
+    #[serde(default)]
+    status: TunnelStatus,
+    deleted_at: Option<String>,
+}
+
+impl RemoteTunnel {
+    fn active(&self) -> bool { self.deleted_at.is_none() && self.config_src.map_or(self.remote_config == Some(true), |source| source == Source::Cloudflare) }
+}
+
+#[derive(Serialize)]
+struct TunnelCreation<'a> {
+    name: &'a str,
+    config_src: Source,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Configuration {
+    #[serde(default)]
+    ingress: Vec<Ingress>,
+    #[serde(flatten)]
+    settings: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Ingress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
+    service: String,
+    #[serde(flatten)]
+    options: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct ConfigurationVersion {
+    version: u64,
+    config: Configuration,
+}
+
+// --- [CACHE_RULES] ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cache {
+    RespectOrigin,
+    Retire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheReceipt {
+    pub ruleset: String,
+    pub rule: String,
+    pub version: String,
+}
+
+#[derive(Deserialize)]
+struct Ruleset {
+    id: String,
+    version: String,
+    #[serde(default)]
+    rules: Vec<Rule>,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Rule {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    description: Option<String>,
+    expression: String,
+    action: String,
+    #[serde(default)]
+    action_parameters: Value,
+    enabled: bool,
+}
+
+impl Rule {
+    fn cached(host: &Name, owner: &str) -> Result<Self, RecordError> {
+        let domain = host.to_ascii();
+        let hostname = domain.trim_end_matches('.');
+        let quoted = serde_json::to_string(hostname).map_err(|source| failed("quote a cache rule host", source))?;
+        Ok(Self {
+            id: None,
+            reference: Some(hostname.to_owned()),
+            description: Some(owner.to_owned()),
+            expression: format!("http.host eq {quoted}"),
+            action: "set_cache_settings".to_owned(),
+            action_parameters: serde_json::json!({
+                "cache": true,
+                "edge_ttl": { "mode": "bypass_by_default" },
+                "browser_ttl": { "mode": "respect_origin" },
+                "vary": { "default": { "action": "passthrough" } }
+            }),
+            enabled: true,
+        })
+    }
+}
+
+// --- [CLIENT] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    token: SecretString,
+    account: Uuid,
+    zone: String,
+}
+
+impl Client {
+    pub fn new(account: Uuid, zone: String, token: SecretString) -> Result<Self, RecordError> {
+        Ok(Self { http: client()?, token, account, zone })
+    }
+
+    pub fn account(&self) -> Uuid { self.account }
+
+    pub async fn tunnel(&self, name: &str, intent: TunnelIntent) -> Result<Tunnel, RecordError> {
+        if let TunnelIntent::Use(id) = intent {
+            let account = self.account.simple().to_string();
+            let found = answer::<RemoteTunnel>(self.request(Method::GET, &["accounts", &account, "cfd_tunnel", &id.to_string()])?).await?.0;
+            return self.owned(found, |tunnel| tunnel.id == id && tunnel.name == name);
+        }
+        match (self.find(name).await?, intent) {
+            (Some(tunnel), TunnelIntent::Resume) => Ok(tunnel),
+            (None, _) => {
+                let account = self.account.simple().to_string();
+                let request = self.request(Method::POST, &["accounts", &account, "cfd_tunnel"])?.json(&TunnelCreation { name, config_src: Source::Cloudflare });
+                self.owned(answer::<RemoteTunnel>(request).await?.0, |tunnel| tunnel.name == name)
+            }
+            _ => Err(failed("acquire a Cloudflare Tunnel", format!("a tunnel already uses the name {name} in account {}", self.account))),
+        }
+    }
+
+    pub async fn find(&self, name: &str) -> Result<Option<Tunnel>, RecordError> {
+        let endpoint = endpoint(&["accounts", &self.account.simple().to_string(), "cfd_tunnel"])?;
+        let found =
+            list::<RemoteTunnel>(|page| self.http.get(endpoint.clone()).bearer_auth(self.token.expose_secret()).query(&[("name", name), ("is_deleted", "false")]).query(&[("page", page)])).await?;
+        let mut exact = found.into_iter().filter(|tunnel| tunnel.name == name && tunnel.deleted_at.is_none());
+        match (exact.next(), exact.next()) {
+            (None, None) => Ok(None),
+            (Some(tunnel), None) => self.owned(tunnel, |_| true).map(Some),
+            _ => Err(failed("observe a Cloudflare Tunnel", format!("several tunnels use the name {name} in account {}", self.account))),
+        }
+    }
+
+    pub async fn observe(&self, tunnel: &Tunnel) -> Result<Tunnel, RecordError> {
+        let found = answer::<RemoteTunnel>(self.tunnel_request(Method::GET, tunnel, &[])?).await?.0;
+        self.owned(found, |found| found.id == tunnel.id)
+    }
+
+    pub async fn retire(&self, tunnel: &Tunnel) -> Result<(), RecordError> {
+        match answer::<RemoteTunnel>(self.tunnel_request(Method::DELETE, tunnel, &[])?).await {
+            Ok((found, _)) if found.id == tunnel.id && found.deleted_at.is_some() => Ok(()),
+            Err(VendorsError::Answered { status: StatusCode::NOT_FOUND, .. }) => Ok(()),
+            Ok(_) => Err(RecordError::AuthorityChanged),
+            Err(source) => Err(source.into()),
+        }
+    }
+
+    pub async fn token(&self, tunnel: &Tunnel) -> Result<SecretString, RecordError> {
+        let request = self.tunnel_request(Method::GET, tunnel, &["token"])?;
+        answer::<String>(request).await.map(|(token, _)| token.into()).map_err(RecordError::from)
+    }
+
+    pub async fn configure(&self, tunnel: &Tunnel, origins: &BTreeMap<Name, Url>) -> Result<u64, RecordError> {
+        let current = answer::<ConfigurationVersion>(self.tunnel_request(Method::GET, tunnel, &["configurations"])?).await?.0;
+        let ingress = origins
+            .iter()
+            .map(|(host, origin)| {
+                let hostname = host.to_ascii().trim_end_matches('.').to_owned();
+                let service = origin.as_str().trim_end_matches('/').to_owned();
+                let options = current
+                    .config
+                    .ingress
+                    .iter()
+                    .find(|route| route.hostname.as_ref() == Some(&hostname) && !route.options.contains_key("path"))
+                    .map(|route| route.options.clone())
+                    .unwrap_or_default();
+                Ingress { hostname: Some(hostname), service, options }
+            })
+            .chain(std::iter::once(Ingress { hostname: None, service: "http_status:404".to_owned(), options: Map::new() }))
+            .collect();
+        let desired = Configuration { ingress, settings: current.config.settings.clone() };
+        match current.config == desired {
+            true => Ok(current.version),
+            false => {
+                #[derive(Serialize)]
+                struct Update {
+                    config: Configuration,
+                }
+
+                let request = self.tunnel_request(Method::PUT, tunnel, &["configurations"])?.json(&Update { config: desired });
+                answer::<ConfigurationVersion>(request).await.map(|(reply, _)| reply.version).map_err(RecordError::from)
+            }
+        }
+    }
+
+    pub async fn cache(&self, host: &Name, owner: &str, wanted: Cache) -> Result<Option<CacheReceipt>, RecordError> {
+        let desired = Rule::cached(host, owner)?;
+        let state = match (self.ruleset().await?, wanted) {
+            (Some(state), _) => state,
+            (None, Cache::Retire) => return Ok(None),
+            (None, Cache::RespectOrigin) => self.create_ruleset().await?,
+        };
+        let matching = |rule: &&Rule| rule.reference == desired.reference || rule.expression == desired.expression;
+        let owned = state.rules.iter().filter(|rule| matching(rule)).collect::<Vec<_>>();
+        let request = match (owned.as_slice(), wanted) {
+            ([rule], Cache::Retire) if rule.reference == desired.reference && rule.description == desired.description => {
+                let id = rule.id.as_ref().ok_or_else(|| failed("identify a cache rule", "missing cache rule ID"))?;
+                self.request(Method::DELETE, &["zones", &self.zone, "rulesets", &state.id, "rules", id])?
+            }
+            ([rule], Cache::RespectOrigin) if rule.reference == desired.reference && rule.description == desired.description => {
+                let id = rule.id.as_ref().ok_or_else(|| failed("identify a cache rule", "missing cache rule ID"))?;
+                let changed = Rule { id: Some(id.clone()), ..desired.clone() };
+                match **rule == changed {
+                    true => return Ok(Some(CacheReceipt { ruleset: state.id, version: state.version, rule: id.clone() })),
+                    false => self.request(Method::PATCH, &["zones", &self.zone, "rulesets", &state.id, "rules", id])?.json(&desired),
+                }
+            }
+            ([], Cache::Retire) => return Ok(None),
+            ([], Cache::RespectOrigin) => self.request(Method::POST, &["zones", &self.zone, "rulesets", &state.id, "rules"])?.json(&desired),
+            _ => return Err(failed("change a Cloudflare cache rule", format!("unrelated cache rules already match {host}"))),
+        };
+        let (applied, _) = answer::<Ruleset>(request).await?;
+        let id = applied.rules.iter().find(|rule| rule.reference == desired.reference && rule.description == desired.description).and_then(|rule| rule.id.clone());
+        match (wanted, id) {
+            (Cache::Retire, None) => Ok(None),
+            (Cache::RespectOrigin, Some(rule)) => Ok(Some(CacheReceipt { ruleset: applied.id, version: applied.version, rule })),
+            _ => Err(failed("observe the Cloudflare cache rule mutation", format!("the cache policy for {host} differs from its request"))),
+        }
+    }
+
+    fn owned(&self, found: RemoteTunnel, identifies: impl FnOnce(&RemoteTunnel) -> bool) -> Result<Tunnel, RecordError> {
+        (identifies(&found) && found.active()).then_some(Tunnel { id: found.id, status: found.status, account: self.account }).ok_or(RecordError::AuthorityChanged)
+    }
+
+    fn tunnel_request(&self, method: Method, tunnel: &Tunnel, operation: &[&str]) -> Result<RequestBuilder, RecordError> {
+        (self.account == tunnel.account).then_some(()).ok_or(RecordError::AuthorityChanged)?;
+        let account = self.account.simple().to_string();
+        let tunnel = tunnel.id.to_string();
+        let path = ["accounts", account.as_str(), "cfd_tunnel", tunnel.as_str()].into_iter().chain(operation.iter().copied()).collect::<Vec<_>>();
+        self.request(method, &path).map_err(RecordError::from)
+    }
+
+    fn request(&self, method: Method, path: &[&str]) -> Result<RequestBuilder, VendorsError> { endpoint(path).map(|url| self.http.request(method, url).bearer_auth(self.token.expose_secret())) }
+
+    async fn ruleset(&self) -> Result<Option<Ruleset>, RecordError> {
+        let path = ["zones", &self.zone, "rulesets", "phases", "http_request_cache_settings", "entrypoint"];
+        match answer::<Ruleset>(self.request(Method::GET, &path)?).await {
+            Ok((ruleset, _)) => Ok(Some(ruleset)),
+            Err(VendorsError::Answered { status: StatusCode::NOT_FOUND, .. }) => Ok(None),
+            Err(source) => Err(RecordError::from(source)),
+        }
+    }
+
+    async fn create_ruleset(&self) -> Result<Ruleset, RecordError> {
+        let request = self.request(Method::POST, &["zones", &self.zone, "rulesets"])?.json(&serde_json::json!({
+            "name": "Cache rules", "kind": "zone", "phase": "http_request_cache_settings", "rules": [],
+        }));
+        match answer::<Ruleset>(request).await {
+            Ok((ruleset, _)) => Ok(ruleset),
+            Err(source) => self.ruleset().await?.ok_or_else(|| RecordError::from(source)),
+        }
+    }
+}

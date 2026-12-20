@@ -1,133 +1,158 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use bollard::models::ImageInspect;
-use bollard::query_parameters::InspectImageOptions;
+use oci_spec::distribution::Reference;
+use oci_spec::image::{Digest, Platform};
 use tokio::sync::OnceCell;
-use zirbana_docker::{Daemon, Docker, ImageSelector, Label, Reach, gone, labelled};
-use zirbana_document::{App, Base, Crate, Dotnet, Files, Key, Name, Package, Source};
-use zirbana_image::{Build, Dockerfile, ImageError, RepositoryServer, WorkingTree, acquire, build, evaluate, hash_build, read_closure};
-use zirbana_plan::EngineHome;
+use zirbana_docker::container::ImageSelector;
+use zirbana_docker::endpoint::{Daemon, Docker, Reach};
+use zirbana_docker::project::{Label, labelled};
+use zirbana_document::application::App;
+use zirbana_document::application::source::Source;
+use zirbana_document::application::source::{Base, Crate, Dotnet, Files, Package};
+use zirbana_document::names::{Key, Name};
+use zirbana_image::acquisition::{Image, Observation, observe_image};
+use zirbana_image::closure::{evaluate, read_closure};
+use zirbana_image::error::ImageError;
+use zirbana_image::recipe::{Build, Dockerfile};
+use zirbana_image::repository::serve_repository;
+use zirbana_image::snapshot::WorkingTree;
+use zirbana_image::solve::build;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
 
-use crate::DeploymentError;
-use crate::app_file::generated;
+use crate::error::DeploymentError;
+use crate::bindings::generated;
 use crate::host::Host;
 use crate::plan::pulls;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-pub(super) struct BuildInput {
+pub(crate) struct BuildInput {
     folder: PathBuf,
     working: WorkingTree,
     files: OnceCell<BTreeMap<String, Vec<u8>>>,
-    served: OnceCell<RepositoryServer>,
 }
 
-pub(super) struct Runnable {
+impl BuildInput {
+    pub(crate) fn identity(&self) -> (String, &Path) {
+        let (tree, prefix) = self.working.identity();
+        (tree.to_string(), prefix)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Runnable {
     pub selector: ImageSelector,
     pub volumes: BTreeSet<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn input(home: &Path, folder: &Path) -> Result<BuildInput, DeploymentError> {
+pub(crate) async fn input(home: &Path, folder: &Path) -> Result<BuildInput, DeploymentError> {
     let folder = fs_err::tokio::canonicalize(folder).await?;
-    let working = WorkingTree::capture(home, &folder).await?;
-    Ok(BuildInput { folder, working, files: OnceCell::new(), served: OnceCell::new() })
+    let working = WorkingTree::capture(&kept(EngineHome::User(home), Own::In(Subfolder::Snapshots)), &folder).await?;
+    Ok(BuildInput { folder, working, files: OnceCell::new() })
 }
 
-pub(super) async fn image(
+pub(crate) fn selected(held: Observation) -> Runnable {
+    let volumes = held.config.into_iter().filter_map(|config| config.volumes).flatten().collect();
+    Runnable { selector: ImageSelector { name: held.id.to_string(), digest: held.id }, volumes }
+}
+
+pub(crate) async fn resident(docker: &Docker, digest: &Digest, platform: &Platform) -> Result<Option<Runnable>, ImageError> {
+    let name = digest.as_ref();
+    let held = observe_image(docker, name, Some(platform)).await?.map(selected);
+    match held {
+        Some(image) if &image.selector.digest != digest => Err(ImageError::Moved { image: name.to_owned(), digest: digest.clone() }),
+        image => Ok(image),
+    }
+}
+
+pub(crate) async fn image(
     (docker, daemon): (&Docker, &Daemon),
     host: &Host,
     backend: &Name,
     app: &App,
     input: Option<&BuildInput>,
     plain: &BTreeMap<&Key, &str>,
-    bound: NonZero<usize>,
+    (planned, bound): (Option<&HashMap<Reference, Image>>, NonZero<usize>),
 ) -> Result<Runnable, DeploymentError> {
-    async fn inspected(docker: &Docker, name: &str) -> Result<Option<ImageInspect>, ImageError> { Ok(gone(docker.inspect_image(name, None::<InspectImageOptions>).await)?) }
-
-    fn selected(name: String, inspected: Option<ImageInspect>) -> Result<Runnable, ImageError> {
-        let held = inspected.ok_or_else(|| ImageError::Unanswered { subject: name.clone() })?;
-        let id = held.id.ok_or_else(|| ImageError::Unanswered { subject: name.clone() })?;
-        let digest = id.parse().map_err(|source: oci_spec::OciSpecError| ImageError::Undigested { image: name, found: id.clone(), source: source.into() })?;
-        let volumes = held.config.into_iter().filter_map(|config| config.volumes).flatten().collect();
-        Ok(Runnable { selector: ImageSelector { name: id, digest }, volumes })
-    }
-
-    match &app.source {
+    let (base, served) = match &app.source {
         Source::Image(image) => {
-            let mut answered = pulls([&image.reference], host.auth_config.as_ref(), bound).await?;
-            let found = answered.remove(&image.reference).ok_or_else(|| ImageError::Unanswered { subject: image.reference.to_string() })?;
-            acquire(docker, &found).await?;
-            Ok(selected(found.name.clone(), inspected(docker, &found.name).await?)?)
+            let reference = image.reference();
+            let image = match planned {
+                Some(images) => images.get(reference).cloned(),
+                None => pulls([reference], host.auth_config.as_ref(), bound).await?.remove(reference),
+            }
+            .ok_or_else(|| ImageError::Unanswered { subject: reference.to_string() })?;
+            return Ok(selected(image.acquire_for(docker, &daemon.platform).await?));
         }
-        Source::Base(_) | Source::Files(_) => {
-            let BuildInput { folder, working, files, served: repository } = input.ok_or_else(|| ImageError::Unanswered { subject: app.id.to_string() })?;
-            let (dockerfile, env, inputs) = match &app.source {
-                Source::Base(base) | Source::Files(Files { from: Some(base), .. }) => {
-                    let root = EngineHome::User(&host.home);
-                    let closure_files = files.get_or_try_init(|| working.closure_files()).await?;
-                    let closure = read_closure(base, closure_files, async |evaluation| evaluate(docker, root, evaluation).await.map_err(DeploymentError::from)).await?;
-                    let generated = generated(app)?;
-                    let compiled = generated
-                        .as_ref()
-                        .map(|(path, text)| {
-                            let relative = if path.is_absolute() { path.strip_prefix(folder).map_err(|_| ImageError::Escapes { path: path.clone() })? } else { path.as_path() };
-                            let normalized = relative.components().filter(|&part| part != std::path::Component::CurDir).collect::<PathBuf>();
-                            Ok::<_, ImageError>((normalized.display().to_string(), text.as_str()))
-                        })
-                        .transpose()?;
-                    let file = compiled.as_ref().map(|(path, text)| (path.as_str(), *text));
-                    let served = match &app.source {
-                        Source::Files(site) => Some(site.folder.as_path()),
-                        Source::Base(_) | Source::Image(_) => None,
-                    };
-                    let env = match base {
-                        Base::Node(Package { env, .. }) | Base::Python(Package { env, .. }) | Base::Rust(Crate { env, .. }) | Base::Dotnet(Dotnet { env, .. }) => env,
-                    };
-                    let env = env
-                        .iter()
-                        .map(|(variable, key)| {
-                            plain
-                                .get(key)
-                                .map(|value| (variable.to_string(), (*value).to_owned()))
-                                .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("build variable {variable} requires the plain setting `{key}`") })
-                        })
-                        .collect::<Result<BTreeMap<_, _>, _>>()?;
-                    let recipe = Build::Base { base, closure: &closure, file, served };
-                    (Dockerfile::from(&recipe), env, recipe.inputs())
-                }
-                Source::Files(Files { folder: source, from: None }) => {
-                    let recipe = Build::Files { folder: source.as_path() };
-                    (Dockerfile::from(&recipe), BTreeMap::new(), recipe.inputs())
-                }
-                Source::Image(_) => return Err(ImageError::Unanswered { subject: app.id.to_string() }.into()),
+        Source::Base(base) => (Some(base), None),
+        Source::Files(Files { folder, from }) => (from.as_ref(), Some(folder.as_path())),
+    };
+    let BuildInput { folder, working, files } = input.ok_or_else(|| ImageError::Unanswered { subject: app.id.to_string() })?;
+    let platform = &daemon.platform;
+    let closure = match base {
+        Some(base) => {
+            let cache = kept(EngineHome::User(&host.home), Own::In(Subfolder::Readings));
+            let files = files.get_or_try_init(|| working.closure_files()).await?;
+            Some(read_closure(base, files, async |evaluation| evaluate(docker, &cache, platform, evaluation).await.map_err(DeploymentError::from)).await?)
+        }
+        None => None,
+    };
+    let generated = base.map(|_| generated(app, folder)).transpose()?.flatten();
+    let file = generated
+        .as_ref()
+        .map(|(path, text)| {
+            let relative = match path.is_absolute() {
+                true => path.strip_prefix(folder).map_err(|_| ImageError::Escapes { path: path.clone() })?,
+                false => path.as_path(),
             };
-            let snapshot = working.scoped(inputs).await?;
-            let trees = BTreeMap::from([(serde_json::to_string(&daemon.platform)?, snapshot.tree.to_string())]);
-            let rebuild = hash_build(&dockerfile.text, &env, &trees);
-            let tag = format!("zirbana/{backend}/{}:{rebuild}", app.id.name());
-            let held = inspected(docker, &tag).await?.filter(|held| labelled(held.config.as_ref().and_then(|config| config.labels.as_ref()), Label::Build) == Some(rebuild.as_str()));
-            let held = match held {
-                Some(image) => Some(image),
-                None => {
-                    let served = repository
-                        .get_or_try_init(async || {
-                            if let Reach::Machine(machine) = docker.reach() {
-                                zirbana_machine::install_git(machine).await?;
-                            }
-                            zirbana_image::serve_repository(&snapshot).await
-                        })
-                        .await?;
-                    let artifact =
-                        zirbana_image::App { dockerfile: &dockerfile, builder: &daemon.platform, platform: &daemon.platform, snapshot: &snapshot, served, env: &env, rebuild: &rebuild, name: &tag };
-                    build(docker, &artifact).await?;
-                    inspected(docker, &tag).await?
-                }
-            };
-            Ok(selected(tag, held)?)
+            Ok::<_, ImageError>((relative.components().filter(|&part| part != std::path::Component::CurDir).collect::<PathBuf>().display().to_string(), text.as_str()))
+        })
+        .transpose()?;
+    let recipe = match (base.zip(closure.as_ref()), served) {
+        (Some((base, closure)), served) => Build::Base { base, closure, file: file.as_ref().map(|(path, text)| (path.as_str(), *text)), served },
+        (None, Some(folder)) => Build::Files { folder },
+        (None, None) => return Err(ImageError::Unanswered { subject: app.id.to_string() }.into()),
+    };
+    let env = base
+        .into_iter()
+        .flat_map(|base| match base {
+            Base::Node(Package { env, .. }) | Base::Python(Package { env, .. }) | Base::Rust(Crate { env, .. }) | Base::Dotnet(Dotnet { env, .. }) => env,
+        })
+        .map(|(variable, key)| {
+            plain
+                .get(key)
+                .map(|value| (variable.to_string(), (*value).to_owned()))
+                .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("build variable {variable} requires the plain setting `{key}`") })
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let snapshot = working.scoped(recipe.inputs()).await?;
+    let dockerfile = Dockerfile::from(&recipe);
+    let identity = dockerfile.identity(&env, &snapshot, platform, platform);
+    let rebuild = identity.digest();
+    let tag = format!("zirbana/{backend}/{}:{rebuild}", app.id.name());
+    let observe = async || {
+        let held = observe_image(docker, &tag, Some(platform)).await?;
+        Ok::<_, ImageError>(held.filter(|held| labelled(held.config.as_ref().and_then(|config| config.labels.as_ref()), Label::Build) == Some(rebuild)).map(selected))
+    };
+    if let Some(held) = observe().await? {
+        return Ok(held);
+    }
+    if let Reach::Machine(machine) = docker.reach() {
+        zirbana_machine::baseline::install_git(machine).await?;
+    }
+    let solved = {
+        let served = serve_repository(&snapshot).await?;
+        build(docker, &zirbana_image::solve::App { dockerfile: &dockerfile, builder: platform, platform, snapshot: &snapshot, served: &served, env: &env, name: &tag }).await
+    };
+    match observe().await {
+        Ok(Some(held)) => Ok(held),
+        observed => {
+            solved?;
+            Ok(observed?.ok_or_else(|| ImageError::Unanswered { subject: tag })?)
         }
     }
 }

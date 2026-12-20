@@ -4,21 +4,26 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::TcpListener;
-use std::os::fd::OwnedFd;
 
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use rand::distr::slice::Choose;
 use rand::distr::{Alphanumeric, SampleString};
 use rand::{CryptoRng, RngExt};
-use rustix::io::{Errno, FdFlags, fcntl_setfd};
-use rustix::net::{AddressFamily, SocketType, bind, socket, sockopt};
+use rustix::io::Errno;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
-use zirbana_document::postgres::{EngineRole, Installation, engine_role};
-use zirbana_document::{Category, Generated, Member, Name, Owner, form};
+use socket2::{Domain, Socket, Type};
+use zirbana_document::catalog::postgres::{EngineRole, engine_role};
+use zirbana_document::catalog::postgres::installation::Installation;
+use zirbana_document::catalog::{Member, form};
+use zirbana_document::category::Category;
+use zirbana_document::error::grouped;
+use zirbana_document::identity::Owner;
+use zirbana_document::names::Name;
+use zirbana_document::secret::Generated;
 
-use crate::StateError;
+use crate::error::StateError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -30,33 +35,56 @@ pub struct Record {
     pub instances: BTreeMap<Name, Instance>,
 }
 
+#[derive(Debug, Clone)]
+pub struct Placement<'a, Shares> {
+    pub name: &'a Name,
+    pub category: Category,
+    pub member: Member,
+    pub declared: bool,
+    pub shares: Shares,
+}
+
 impl Record {
-    pub fn place<'service>(mut self, instances: impl IntoIterator<Item = &'service zirbana_plan::Instance>) -> Result<Self, StateError> {
-        let durable = instances.into_iter().filter(|part| form(part.category, part.placed).and_then(|service| service.volume()).is_some()).collect::<Vec<_>>();
-        let locations = &self.instances.iter().flat_map(|(name, stored)| stored.ownership.iter().flat_map(|volume| volume.shares.values()).map(move |owner| (owner, name))).collect::<BTreeMap<_, _>>();
-        let legacy = &self.instances.iter().filter(|(_, stored)| stored.ownership.is_none()).flat_map(|(name, stored)| stored.shares.keys().map(move |role| (role, name))).collect::<BTreeMap<_, _>>();
-        let conflicts = durable.iter().flat_map(|part| {
-            let name = part.name();
+    pub fn place<'a, Shares>(mut self, instances: impl IntoIterator<Item = Placement<'a, Shares>>) -> Result<Self, StateError>
+    where Shares: Clone + IntoIterator<Item = (&'a str, &'a Owner)> {
+        let instances = instances.into_iter().collect::<Vec<_>>();
+        let locations =
+            &grouped::<_, _, BTreeSet<_>>(self.instances.iter().flat_map(|(name, stored)| stored.ownership.iter().flat_map(|volume| volume.shares.values()).map(move |owner| (owner, [name]))));
+        let legacy =
+            &grouped::<_, _, BTreeSet<_>>(self.instances.iter().filter(|(_, stored)| stored.ownership.is_none()).flat_map(|(name, stored)| stored.shares.keys().map(move |role| (role.as_str(), [name]))));
+        let conflicts = instances.iter().flat_map(|part| {
+            let name = part.name;
             let prior = self.instances.get(name).and_then(|stored| stored.ownership.as_ref());
-            let changed = prior
-                .filter(|volume| (volume.category, volume.member, volume.declared) != (part.category, part.placed, part.declared().is_some()))
-                .map(|volume| format!("{name} already belongs to a {} {} instance of {}", volume.origin(), volume.member, volume.category));
-            let moved = part.shares.iter().filter_map(move |share| {
-                let occupied = prior.and_then(|volume| volume.shares.get(&share.spelling)).filter(|owner| **owner != share.owner);
-                let location = locations.get(&share.owner).or_else(|| legacy.get(&share.spelling)).filter(|previous| **previous != name);
-                match (occupied, location) {
-                    (Some(owner), _) => Some(format!("{name}/{} belongs to {owner}, requested by {}", share.spelling, share.owner)),
-                    (None, Some(previous)) => Some(format!("{} is stored on {previous}, requested on {name}", share.owner)),
-                    (None, None) => None,
-                }
+            let changed = prior.filter(|volume| (volume.category, volume.member, volume.declared) != (part.category, part.member, part.declared)).map(|volume| OwnershipConflict::Member {
+                instance: name.clone(),
+                category: volume.category,
+                member: volume.member,
+                declared: volume.declared,
+            });
+            let moved = part.shares.clone().into_iter().flat_map(move |(spelling, requested)| {
+                let occupied = prior.and_then(|volume| volume.shares.get(spelling)).filter(|owner| *owner != requested).map(|owner| OwnershipConflict::Share {
+                    instance: name.clone(),
+                    spelling: spelling.to_owned(),
+                    held: owner.clone(),
+                    requested: requested.clone(),
+                });
+                let previous = locations
+                    .get(requested)
+                    .or_else(|| legacy.get(spelling))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(move |prior| *prior != name)
+                    .map(move |prior| OwnershipConflict::Moved { owner: requested.clone(), held: prior.clone(), requested: name.clone() });
+                occupied.into_iter().chain(previous)
             });
             changed.into_iter().chain(moved)
         });
         NEVec::try_from_vec(conflicts.collect()).map_or(Ok(()), |conflicts| Err(StateError::Ownership(conflicts)))?;
-        durable.into_iter().for_each(|part| {
-            let held = self.instances.entry(part.name().clone()).or_default();
-            let volume = held.ownership.get_or_insert_with(|| Box::new(Ownership { category: part.category, member: part.placed, declared: part.declared().is_some(), shares: BTreeMap::new() }));
-            volume.shares.extend(part.shares.iter().map(|share| (share.spelling.clone(), share.owner.clone())));
+        instances.into_iter().filter(|part| form(part.category, part.member).and_then(|service| service.volume()).is_some()).for_each(|part| {
+            let held = self.instances.entry(part.name.clone()).or_default();
+            let volume = held.ownership.get_or_insert_with(|| Box::new(Ownership { category: part.category, member: part.member, declared: part.declared, shares: BTreeMap::new() }));
+            volume.shares.extend(part.shares.into_iter().map(|(spelling, owner)| (spelling.to_owned(), owner.clone())));
         });
         Ok(self)
     }
@@ -73,8 +101,27 @@ pub struct Ownership {
     shares: BTreeMap<String, Owner>,
 }
 
-impl Ownership {
-    const fn origin(&self) -> &'static str { if self.declared { "declared" } else { "derived" } }
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum OwnershipConflict {
+    #[display("{instance} already belongs to a {} {member} instance of {category}", origin(*declared))]
+    Member { instance: Name, category: Category, member: Member, declared: bool },
+    #[display("{instance}/{spelling} belongs to {held}, requested by {requested}")]
+    Share { instance: Name, spelling: String, held: Owner, requested: Owner },
+    #[display("{owner} is stored on {held}, requested on {requested}")]
+    Moved { owner: Owner, held: Name, requested: Name },
+    #[display("retained volume {volume} is missing")]
+    VolumeMissing { volume: String },
+    #[display("retained volume {volume} has no creation timestamp to match {expected}")]
+    VolumeUnobserved { volume: String, expected: Timestamp },
+    #[display("retained volume {volume} was created at {observed}, expected {expected}")]
+    VolumeReplaced { volume: String, expected: Timestamp, observed: Timestamp },
+}
+
+const fn origin(declared: bool) -> &'static str {
+    match declared {
+        true => "declared",
+        false => "derived",
+    }
 }
 
 #[serde_as]
@@ -92,9 +139,21 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_identifier: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub volume_created_at: Option<String>,
+    pub volume_created_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<Box<Ownership>>,
+}
+
+impl Instance {
+    #[must_use]
+    pub fn volume_conflict(&self, volume: &str, observed: Option<Option<Timestamp>>) -> Option<OwnershipConflict> {
+        match (observed, self.volume_created_at, self.system_identifier) {
+            (None, Some(_), _) | (None, None, Some(_)) => Some(OwnershipConflict::VolumeMissing { volume: volume.to_owned() }),
+            (Some(None), Some(expected), _) => Some(OwnershipConflict::VolumeUnobserved { volume: volume.to_owned(), expected }),
+            (Some(Some(observed)), Some(expected), _) if observed != expected => Some(OwnershipConflict::VolumeReplaced { volume: volume.to_owned(), expected, observed }),
+            _ => None,
+        }
+    }
 }
 
 #[serde_as]
@@ -143,7 +202,7 @@ pub struct Replaced {
 
 // --- [CODECS] --------------------------------------------------------------------------
 
-struct Exposed;
+pub(crate) struct Exposed;
 
 impl SerializeAs<SecretString> for Exposed {
     fn serialize_as<S>(source: &SecretString, serializer: S) -> Result<S::Ok, S::Error>
@@ -156,14 +215,11 @@ impl SerializeAs<SecretString> for Exposed {
 
 pub fn draw<R>(secret: Generated, random: &mut R) -> SecretString
 where R: CryptoRng {
+    const LENGTH: usize = 32;
     match secret {
-        Generated::KeyEncryptionKey => hex::encode(random.random::<[u8; 32]>()).into(),
-        Generated::Password | Generated::SecretAccessKey => Alphanumeric.sample_string(random, 32).into(),
-        Generated::AccessKeyId => {
-            #[expect(clippy::expect_used, reason = "The alphabet holds 36 characters")]
-            let upper = Choose::new(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").expect("an alphabet of 36 characters");
-            random.sample_iter(upper).take(32).map(|&drawn| char::from(drawn)).collect::<String>().into()
-        }
+        Generated::KeyEncryptionKey => hex::encode(random.random::<[u8; LENGTH]>()).into(),
+        Generated::Password | Generated::SecretAccessKey => Alphanumeric.sample_string(random, LENGTH).into(),
+        Generated::AccessKeyId => random.sample_iter(Alphanumeric).filter(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()).take(LENGTH).map(char::from).collect::<String>().into(),
     }
 }
 
@@ -221,45 +277,34 @@ pub fn assign_ports<'wanted>(
     published: &BTreeSet<NonZero<u16>>,
     refused: &BTreeSet<NonZero<u16>>,
 ) -> io::Result<(Record, BTreeSet<Replaced>)> {
-    let kept = &record.instances.values().flat_map(|instance| instance.ports.values().copied()).collect::<BTreeSet<_>>() | refused;
-    let six = |port: NonZero<u16>| -> rustix::io::Result<Option<OwnedFd>> {
-        match socket(AddressFamily::INET6, SocketType::STREAM, None) {
-            Err(Errno::AFNOSUPPORT) => Ok(None),
-            made => {
-                let socket = made?;
-                fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
-                sockopt::set_ipv6_v6only(&socket, true)?;
-                match bind(&socket, &SocketAddrV6::new(Ipv6Addr::LOCALHOST, port.get(), 0, 0)) {
-                    Err(Errno::ADDRNOTAVAIL) => Ok(None),
-                    bound => {
-                        bound?;
-                        Ok(Some(socket))
-                    }
-                }
-            }
-        }
-    };
-    let rebind = |port: NonZero<u16>| TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).and_then(|four| Ok((four, six(port)?)));
-    let free = |listeners: &mut Vec<(TcpListener, Option<OwnedFd>)>| {
-        let mut attempts = iter::repeat_with(|| TcpListener::bind((Ipv4Addr::LOCALHOST, 0))).map(|bound| {
-            let four = bound?;
-            let port = NonZero::new(four.local_addr()?.port());
-            let (sixth, available) = match port.map(six).transpose() {
-                Err(Errno::ADDRINUSE) => (None, None),
-                other => (other?.flatten(), port),
-            };
-            listeners.extend(port.map(|_| (four, sixth)));
-            Ok::<_, io::Error>(available.filter(|candidate| !kept.contains(candidate)))
-        });
-        attempts.find_map(Result::transpose).ok_or(io::ErrorKind::AddrNotAvailable)?
+    let retained = grouped::<_, _, BTreeSet<_>>(record.instances.iter().flat_map(|(name, instance)| instance.ports.iter().map(move |(&port, &native)| (native, [(name, port)]))));
+    let kept = &retained.keys().copied().collect::<BTreeSet<_>>() | refused;
+    let overlapping = retained.into_values().flat_map(|owners| owners.into_iter().skip(1)).map(|(name, port)| (name.clone(), port)).collect::<BTreeSet<_>>();
+    let rebind = |port: NonZero<u16>| TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).and_then(|four| Ok((four, loopback_v6(port)?)));
+    let free = |listeners: &mut Vec<(TcpListener, Option<Socket>)>| {
+        iter::repeat_with(|| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+            .map(|bound| {
+                let four = bound?;
+                let port = NonZero::new(four.local_addr()?.port());
+                let (six, available) = match port.map(loopback_v6).transpose() {
+                    Err(source) if source.kind() == io::ErrorKind::AddrInUse => (None, None),
+                    other => (other?.flatten(), port),
+                };
+                listeners.extend(port.map(|_| (four, six)));
+                Ok::<_, io::Error>(available.filter(|candidate| !kept.contains(candidate)))
+            })
+            .find_map(Result::transpose)
+            .ok_or(io::ErrorKind::AddrNotAvailable)?
     };
     let start = (record, BTreeSet::new(), Vec::new());
     let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
     let (ported, replaced, _listeners) = wanted.into_iter().try_fold(start, |(mut ported, mut replaced, mut listeners), (instance, port)| {
         let loopback = ported.instances.get(instance).and_then(|held| held.ports.get(&port)).copied();
-        let rebound = loopback.filter(|kept_port| !published.contains(kept_port) && !refused.contains(kept_port)).map(rebind);
+        let assigned = !overlapping.contains(&(instance.clone(), port));
+        let available = |kept_port: NonZero<u16>| assigned && !refused.contains(&kept_port);
+        let rebound = loopback.filter(|&kept_port| available(kept_port) && !published.contains(&kept_port)).map(rebind);
         let now = match (loopback, rebound) {
-            (Some(was), None) if !refused.contains(&was) => Ok(was),
+            (Some(was), None) if available(was) => Ok(was),
             (Some(was), Some(Ok(bound))) => {
                 listeners.push(bound);
                 Ok(was)
@@ -275,4 +320,16 @@ pub fn assign_ports<'wanted>(
         Ok::<_, io::Error>((ported, replaced, listeners))
     })?;
     Ok((ported, replaced))
+}
+
+fn loopback_v6(port: NonZero<u16>) -> io::Result<Option<Socket>> {
+    let socket = match Socket::new(Domain::IPV6, Type::STREAM, None) {
+        Err(source) if source.raw_os_error() == Some(Errno::AFNOSUPPORT.raw_os_error()) => return Ok(None),
+        opened => opened?,
+    };
+    socket.set_only_v6(true)?;
+    match socket.bind(&SocketAddrV6::new(Ipv6Addr::LOCALHOST, port.get(), 0, 0).into()) {
+        Err(source) if source.kind() == io::ErrorKind::AddrNotAvailable => Ok(None),
+        bound => bound.map(|()| Some(socket)),
+    }
 }

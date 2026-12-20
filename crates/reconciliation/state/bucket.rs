@@ -1,31 +1,60 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 
-use age::x25519::Identity;
-use aws_config::BehaviorVersion;
+use age::{pq, x25519};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::config::retry::RetryConfig;
-use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation};
+use aws_sdk_s3::config::{RequestChecksumCalculation, ResponseChecksumValidation};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::get_object::GetObjectError;
 use aws_sdk_s3::primitives::ByteStream;
-use aws_smithy_http_client::tls::Provider;
-use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
-use aws_types::SdkConfig;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use nonempty_collections::nev;
-use secrecy::{ExposeSecret, SecretString};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::{Name, read};
-use zirbana_plan::StateUnit;
+use zirbana_document::names::Name;
+use zirbana_document::wire::read;
+use crate::address::StateUnit;
 
-use crate::{StateError, StateLocation};
+use crate::error::{StateError, StateLocation};
+
+pub enum StateKey {
+    Hybrid(Box<pq::Identity>),
+    Classic(x25519::Identity),
+}
+
+impl core::str::FromStr for StateKey {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Box::new).map(Self::Hybrid).or_else(|_| value.parse().map(Self::Classic))
+    }
+}
+
+impl core::fmt::Debug for StateKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str("StateKey") }
+}
+
+impl StateKey {
+    fn seal(&self, bytes: &[u8]) -> Result<Vec<u8>, age::EncryptError> {
+        match self {
+            Self::Hybrid(key) => age::encrypt(&key.to_public(), bytes),
+            Self::Classic(key) => age::encrypt(&key.to_public(), bytes),
+        }
+    }
+
+    fn open(&self, bytes: &[u8]) -> Result<Vec<u8>, age::DecryptError> {
+        match self {
+            Self::Hybrid(key) => age::decrypt(&**key, bytes),
+            Self::Classic(key) => age::decrypt(key, bytes),
+        }
+    }
+}
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -63,13 +92,6 @@ pub struct Holder {
     pub started: Timestamp,
 }
 
-#[derive(Debug)]
-pub struct BucketCredentials {
-    pub id: String,
-    pub secret: SecretString,
-    pub session: Option<SecretString>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Link {
@@ -93,6 +115,8 @@ struct Unit {
     credentials: Option<String>,
     history: Option<Revision>,
     archive: Option<Archived>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    imported: bool,
 }
 
 #[derive(Debug)]
@@ -124,41 +148,15 @@ pub struct Lock<'store> {
     store: &'store Store,
     unit: StateUnit,
     stored: Stored,
-    writing: Option<Unit>,
+    writing: Option<Uuid>,
 }
 
 impl Store {
-    // --- [CONNECTION]
-
-    pub async fn aws(backend: Name, bucket: String, region: Option<String>) -> Result<Self, StateError> {
-        let http = aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https();
-        let config = aws_config::defaults(BehaviorVersion::latest()).http_client(http);
-        let config = match region {
-            Some(region) => config.region(Region::new(region)),
-            None => config,
-        };
-        let shared = config.load().await;
-        shared.region().is_some().ok_or_else(|| StateError::Setting { bucket: bucket.clone(), variable: "AWS_REGION" })?;
-        Ok(Self::connected(backend, bucket, &shared, false))
-    }
-
     #[must_use]
-    pub fn compatible(backend: Name, bucket: String, endpoint: String, region: String, credentials: &BucketCredentials) -> Self {
-        let BucketCredentials { id, secret, session } = credentials;
-        let identity = Credentials::new(id, secret.expose_secret(), session.as_ref().map(|token| token.expose_secret().to_owned()), None, env!("CARGO_PKG_NAME"));
-        let shared = SdkConfig::builder()
-            .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https())
-            .region(Region::new(region))
-            .endpoint_url(endpoint)
-            .credentials_provider(aws_sdk_s3::config::SharedCredentialsProvider::new(identity))
-            .build();
-        Self::connected(backend, bucket, &shared, true)
-    }
-
-    fn connected(backend: Name, bucket: String, config: &SdkConfig, path_style: bool) -> Self {
-        let config = aws_sdk_s3::config::Builder::from(config)
-            .behavior_version(BehaviorVersion::latest())
-            .force_path_style(path_style)
+    pub fn from_client(backend: Name, bucket: String, client: Client) -> Self {
+        let config = client
+            .config()
+            .to_builder()
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
             .retry_config(RetryConfig::disabled())
@@ -186,14 +184,19 @@ impl Store {
     }
 
     pub async fn unlock(&self, unit: StateUnit) -> Result<Option<Holder>, StateError> {
-        let Some(Stored { tag, mut record }) = self.get(&unit).await? else { return Ok(None) };
-        let Some(claim) = record.claim.take() else { return Ok(None) };
-        record.version = Uuid::new_v4();
-        self.put(&unit, &record, Some(&tag)).await?.ok_or_else(|| self.changed(unit))?;
-        Ok(Some(claim))
+        match self.current(&unit).await? {
+            Some(Stored { tag, record: mut record @ Unit { claim: Some(_), .. } }) => {
+                let claim = record.claim.take();
+                record.version = Uuid::new_v4();
+                self.put(&unit, &record, Some(&tag)).await?.ok_or_else(|| self.changed(unit))?;
+                Ok(claim)
+            }
+            Some(_) => Ok(None),
+            None => self.unlock_legacy(&unit).await,
+        }
     }
 
-    pub async fn open(&self, unit: &StateUnit, kind: ObjectKind, root: &Identity) -> Result<Option<Vec<u8>>, StateError> {
+    pub async fn open(&self, unit: &StateUnit, kind: ObjectKind, root: &StateKey) -> Result<Option<Vec<u8>>, StateError> {
         let key = object(&self.backend, unit);
         let Some(Stored { tag: _, record }) = self.get(unit).await? else { return Ok(None) };
         let sealed = match kind {
@@ -207,7 +210,7 @@ impl Store {
                 if chain.last() == Some(&revision) {
                     let archived = revision.object(&self.backend, unit);
                     let read = self.read_object(&archived).await?.ok_or_else(|| self.broken_history(archived.clone()))?;
-                    return age::decrypt(root, &read.body).map(Some).map_err(|source| StateError::Sealed { object: archived, source });
+                    return root.open(&read.body).map(Some).map_err(|source| StateError::Sealed { object: archived, source });
                 }
                 None
             }
@@ -217,8 +220,20 @@ impl Store {
 
     pub async fn revisions(&self, unit: &StateUnit) -> Result<Vec<Revision>, StateError> {
         let Some(Stored { tag: _, record }) = self.get(unit).await? else { return Ok(Vec::new()) };
+        self.revisions_of(unit, &record).await
+    }
+
+    pub(crate) async fn inspect_record(&self, unit: &StateUnit, root: &StateKey) -> Result<(Option<Vec<u8>>, Vec<Revision>, Option<Holder>), StateError> {
+        let Some(Stored { record, .. }) = self.get(unit).await? else { return Ok((None, Vec::new(), None)) };
+        let key = object(&self.backend, unit);
+        let state = record.state.as_ref().map(|sealed| decrypt(root, &key, ObjectKind::State, sealed.as_bytes())).transpose()?;
+        let revisions = self.revisions_of(unit, &record).await?;
+        Ok((state, revisions, record.claim))
+    }
+
+    async fn revisions_of(&self, unit: &StateUnit, record: &Unit) -> Result<Vec<Revision>, StateError> {
         let committed = self.history(unit, record.history, None).await?;
-        Ok(record.archive.into_iter().map(|archive| archive.revision).chain(committed).collect())
+        Ok(record.archive.iter().map(|archive| archive.revision).chain(committed).collect())
     }
 
     async fn history(&self, unit: &StateUnit, mut next: Option<Revision>, until: Option<Revision>) -> Result<Vec<Revision>, StateError> {
@@ -304,7 +319,7 @@ impl Store {
         }
     }
 
-    async fn get(&self, unit: &StateUnit) -> Result<Option<Stored>, StateError> {
+    async fn current(&self, unit: &StateUnit) -> Result<Option<Stored>, StateError> {
         let key = object(&self.backend, unit);
         match self.read_object(&key).await? {
             Some(answer) => {
@@ -313,28 +328,42 @@ impl Store {
                 let record = read(&answer.body).map_err(|source| StateError::Unread { at, source })?;
                 Ok(Some(Stored { tag, record }))
             }
-            None => {
-                let prefix = format!("{}/{unit}/", self.backend);
-                let history = format!("{}/history/{unit}/", self.backend);
-                let occupied = async |namespace: &str| {
-                    let mut pages = self.client.list_objects_v2().bucket(&self.bucket).prefix(namespace).max_keys(2).into_paginator().send();
-                    while let Some(page) = pages.try_next().await.map_err(|failure| self.failure(Method::GET, namespace, failure))? {
-                        if let Some(object) = page.contents.into_iter().flatten().filter_map(|entry| entry.key).find(|other| other != &key) {
-                            return Ok::<_, StateError>(Some(object));
-                        }
-                    }
-                    Ok(None)
-                };
-                match tokio::join!(occupied(&prefix), occupied(&history)) {
-                    (Ok(current), Ok(previous)) => current.or(previous).map_or_else(|| Ok(None), |object| Err(StateError::Occupied { bucket: self.bucket.clone(), object })),
-                    (Err(current), Err(previous)) => Err(StateError::Independent(nev![current, previous])),
-                    (Err(source), _) | (_, Err(source)) => Err(source),
-                }
-            }
+            None => Ok(None),
         }
     }
 
-    pub async fn list(&self, prefix: &str) -> Result<Vec<String>, StateError> {
+    async fn get(&self, unit: &StateUnit) -> Result<Option<Stored>, StateError> {
+        match self.current(unit).await? {
+            Some(current) => Ok(Some(current)),
+            None => self.absent(unit).await,
+        }
+    }
+
+    async fn absent(&self, unit: &StateUnit) -> Result<Option<Stored>, StateError> {
+        let key = object(&self.backend, unit);
+        let prefix = self.unit_prefix(unit);
+        let history = self.legacy_history_prefix(unit);
+        let current = self.foreign(&prefix, |other| other != key);
+        let earlier = self.foreign(&history, |_| true);
+        match tokio::join!(current, earlier) {
+            (Ok(current), Ok(previous)) => current.or(previous).map_or_else(|| Ok(None), |object| Err(self.occupied(object))),
+            (Err(current), Err(previous)) => Err(StateError::Independent(nev![current, previous])),
+            (Err(source), _) | (_, Err(source)) => Err(source),
+        }
+    }
+
+    async fn foreign(&self, prefix: &str, conflicts: impl Fn(&str) -> bool) -> Result<Option<String>, StateError> {
+        let mut pages = self.client.list_objects_v2().bucket(&self.bucket).prefix(prefix).into_paginator().send();
+        while let Some(page) = pages.try_next().await.map_err(|failure| self.failure(Method::GET, prefix, failure))? {
+            match page.contents.into_iter().flatten().filter_map(|entry| entry.key).find(|key| conflicts(key)) {
+                Some(found) => return Ok(Some(found)),
+                None => (),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, StateError> {
         let pages = self.client.list_objects_v2().bucket(&self.bucket).prefix(prefix).into_paginator().send().try_collect().await;
         let pages = pages.map_err(|failure| self.failure(Method::GET, prefix, failure))?;
         Ok(pages.into_iter().flat_map(|page| page.contents.into_iter().flatten()).filter_map(|content| content.key).collect())
@@ -347,6 +376,8 @@ impl Store {
     fn held(&self, unit: StateUnit, holder: Holder) -> StateError { StateError::Held { backend: self.backend.clone(), unit, holder: Box::new(holder) } }
 
     fn broken_history(&self, object: String) -> StateError { StateError::History { bucket: self.bucket.clone(), object } }
+
+    fn occupied(&self, object: String) -> StateError { StateError::Occupied { bucket: self.bucket.clone(), object } }
 
     fn changed(&self, unit: StateUnit) -> StateError { StateError::Changed { backend: self.backend.clone(), unit } }
 
@@ -366,48 +397,64 @@ impl Store {
 }
 
 impl Lock<'_> {
-    pub async fn seal(&mut self, kind: ObjectKind, root: &Identity, bytes: &[u8]) -> Result<(), StateError> { self.save(root, [(kind, bytes)]).await }
+    pub(crate) async fn current(&mut self) -> Result<(), StateError> {
+        self.refresh().await?;
+        let key = object(&self.store.backend, &self.unit);
+        let observed = self.store.client.head_object().bucket(&self.store.bucket).key(&key).if_match(&self.stored.tag).send().await;
+        match observed {
+            Ok(answer) if answer.e_tag() == Some(&self.stored.tag) && self.stored.record.claim.is_some() => Ok(()),
+            Ok(_) => Err(self.store.changed(self.unit.clone())),
+            Err(source) if matches!(status(&source), Some(StatusCode::PRECONDITION_FAILED | StatusCode::NOT_FOUND)) => Err(self.store.changed(self.unit.clone())),
+            Err(source) => Err(self.store.failure(Method::HEAD, &key, source)),
+        }
+    }
 
-    pub(crate) fn state(&self, root: &Identity) -> Result<Option<Vec<u8>>, StateError> {
+    pub async fn seal(&mut self, kind: ObjectKind, root: &StateKey, bytes: &[u8]) -> Result<(), StateError> {
+        self.publish(root, bytes, kind, None).await
+    }
+
+    pub(crate) fn state(&self, root: &StateKey) -> Result<Option<Vec<u8>>, StateError> {
         self.stored.record.state.as_ref().map(|sealed| decrypt(root, &object(&self.store.backend, &self.unit), ObjectKind::State, sealed.as_bytes())).transpose()
     }
 
-    pub(crate) async fn save<'data>(&mut self, root: &Identity, objects: impl IntoIterator<Item = (ObjectKind, &'data [u8])>) -> Result<(), StateError> {
+    pub(crate) async fn save(&mut self, root: &StateKey, bytes: &[u8], revision: Option<Revision>) -> Result<(), StateError> {
+        self.publish(root, bytes, ObjectKind::State, revision).await
+    }
+
+    async fn publish(&mut self, root: &StateKey, bytes: &[u8], kind: ObjectKind, revision: Option<Revision>) -> Result<(), StateError> {
         self.resume().await?;
         self.stored.record.claim.is_some().ok_or_else(|| self.store.changed(self.unit.clone()))?;
         let mut record = self.stored.record.clone();
-        let recipient = root.to_public();
-        for (kind, bytes) in objects {
-            let sealed = BASE64_STANDARD.encode(age::encrypt(&recipient, bytes)?);
-            match kind {
-                ObjectKind::State => record.state = Some(sealed),
-                ObjectKind::Credentials => record.credentials = Some(sealed),
-                ObjectKind::History(revision) => {
-                    let key = revision.object(&self.store.backend, &self.unit);
-                    let previous = self.store.history(&self.unit, record.history, Some(revision)).await?;
-                    if previous.iter().any(|prior| prior.id == revision.id) || self.store.link(&key).await?.is_some() {
-                        return Err(StateError::Recorded { revision });
-                    }
-                    record.archive = Some(Archived { revision, sealed });
-                }
-            }
+        let sealed = BASE64_STANDARD.encode(root.seal(bytes)?);
+        let history = match kind {
+            ObjectKind::History(revision) => Some(revision),
+            ObjectKind::State | ObjectKind::Credentials => revision,
+        };
+        if let Some(revision) = history {
+            let key = revision.object(&self.store.backend, &self.unit);
+            (record.history.is_none_or(|prior| prior.id != revision.id) && self.store.link(&key).await?.is_none()).ok_or(StateError::Recorded { revision })?;
+            record.archive = Some(Archived { revision, sealed: sealed.clone() });
         }
-        self.stage(record);
+        match kind {
+            ObjectKind::State => record.state = Some(sealed),
+            ObjectKind::Credentials => record.credentials = Some(sealed),
+            ObjectKind::History(_) => (),
+        }
+        self.commit(record).await?;
         self.resume().await
     }
 
     pub async fn release(&mut self) -> Result<(), StateError> {
-        self.settle().await?;
+        self.refresh().await?;
         let mut record = self.stored.record.clone();
         if record.claim.take().is_none() {
             return Ok(());
         }
-        self.stage(record);
-        self.settle().await
+        self.commit(record).await
     }
 
     pub async fn resume(&mut self) -> Result<(), StateError> {
-        self.settle().await?;
+        self.refresh().await?;
         if let Some(archive) = &self.stored.record.archive {
             let link = Link { revision: archive.revision, previous: self.stored.record.history };
             let metadata = serde_json::to_string(&link).map_err(io::Error::from)?;
@@ -417,24 +464,26 @@ impl Lock<'_> {
             let mut record = self.stored.record.clone();
             record.history = Some(archive.revision);
             record.archive = None;
-            self.stage(record);
-            self.settle().await?;
+            self.commit(record).await?;
         }
         Ok(())
     }
 
-    fn stage(&mut self, mut record: Unit) {
+    async fn commit(&mut self, mut record: Unit) -> Result<(), StateError> {
         record.version = Uuid::new_v4();
-        self.writing = Some(record);
+        self.writing = Some(record.version);
+        let tag = self.store.put(&self.unit, &record, Some(&self.stored.tag)).await?.ok_or_else(|| self.store.changed(self.unit.clone()))?;
+        self.stored = Stored { tag, record };
+        self.writing = None;
+        Ok(())
     }
 
-    async fn settle(&mut self) -> Result<(), StateError> {
-        if let Some(record) = self.writing.as_ref() {
-            let tag = self.store.put(&self.unit, record, Some(&self.stored.tag)).await?.ok_or_else(|| self.store.changed(self.unit.clone()))?;
-            if let Some(settled) = self.writing.take() {
-                self.stored = Stored { tag, record: settled };
-            }
-        }
+    async fn refresh(&mut self) -> Result<(), StateError> {
+        let Some(version) = self.writing else { return Ok(()) };
+        let current = self.store.current(&self.unit).await?.ok_or_else(|| self.store.changed(self.unit.clone()))?;
+        (current.record.version == version || current.tag == self.stored.tag).ok_or_else(|| self.store.changed(self.unit.clone()))?;
+        self.stored = current;
+        self.writing = None;
         Ok(())
     }
 }
@@ -446,8 +495,12 @@ pub fn object(backend: &Name, unit: &StateUnit) -> String { format!("{backend}/{
 
 fn status<E>(failure: &SdkError<E, HttpResponse>) -> Option<StatusCode> { failure.raw_response().map(|raw| raw.status().into()) }
 
-fn decrypt(root: &Identity, key: &str, kind: ObjectKind, text: &[u8]) -> Result<Vec<u8>, StateError> {
+fn decrypt(root: &StateKey, key: &str, kind: ObjectKind, text: &[u8]) -> Result<Vec<u8>, StateError> {
     let object = || format!("{key} ({kind})");
     let bytes = BASE64_STANDARD.decode(text).map_err(|source| StateError::Ciphertext { object: object(), source })?;
-    age::decrypt(root, &bytes).map_err(|source| StateError::Sealed { object: object(), source })
+    root.open(&bytes).map_err(|source| StateError::Sealed { object: object(), source })
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+pub mod legacy;

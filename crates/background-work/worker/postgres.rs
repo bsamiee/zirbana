@@ -7,21 +7,50 @@ use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
-use sqlx::{FromRow, PgConnection, PgExecutor, PgPool};
+use sqlx::{AssertSqlSafe, FromRow, PgConnection, PgExecutor, PgPool};
 use tokio::runtime::Id;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use self::reader::Group;
-use crate::WorkerError;
-use crate::decisions::{Cause, LEASE, Next, Settlement, Status};
-use crate::messages::{Attempts, Call, Envelope, InitialPosition, Lease, Reply, Waited};
-use crate::task::runtime;
+use crate::error::{Code, WorkerError};
+use crate::leases::{Answered, LEASE, RENEW_AFTER, REST, Request, Settlement, Status};
+use crate::protocol::{Attempts, Call, Envelope, InitialPosition, Lease, Replay, Reply, Waited};
+use crate::worker::runtime;
 
-pub(super) mod maintenance;
+pub mod maintenance;
 mod reader;
-pub(super) mod schema;
-pub(super) mod sender;
+pub mod schema;
+pub mod sender;
 
 pub const POSTGRES_POOL_CONNECTIONS: u32 = 4;
+
+impl From<&sqlx::Error> for Code {
+    fn from(error: &sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::Database(source) => match source.code().as_deref().map(str::as_bytes) {
+                Some(b"ZW001") => Self::Lapsed,
+                Some(b"ZW002") => Self::Unknown,
+                Some(b"ZW003") => Self::Unfit,
+                Some(b"ZW004") => Self::Diverged,
+                Some(b"ZW005") => Self::Misdirected,
+                Some([b'0', b'8', ..]) => Self::Unreachable,
+                Some([b'4', b'0', ..]) => Self::Rollback,
+                Some([b'5', b'3', ..]) => Self::Resources,
+                Some([b'5', b'5', ..]) => Self::Unavailable,
+                Some([b'5', b'7', ..]) => Self::Intervention,
+                Some([b'5', b'8', ..]) => Self::System,
+                Some(_) | None => Self::Refused,
+            },
+            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::WorkerCrashed | sqlx::Error::BeginFailed =>
+                Self::Unreachable,
+            _ => Self::Refused,
+        }
+    }
+}
+
+impl From<sqlx::Error> for WorkerError {
+    fn from(source: sqlx::Error) -> Self { Self::Store { code: Code::from(&source), source: Arc::new(source) } }
+}
 
 #[derive(Debug, FromRow)]
 struct Leased {
@@ -100,7 +129,37 @@ impl Postgres {
 
     // --- [CALLS]
 
-    pub(crate) async fn lease(&self, count: NonZero<u16>) -> Result<Vec<Envelope>, WorkerError> {
+    pub(crate) async fn run(&self, request: Request) -> Result<Answered, WorkerError> {
+        let renewing = matches!(request, Request::Renew { .. });
+        let deadline = match &request {
+            Request::Lease { deadline, .. } | Request::Settle { deadline, .. } | Request::Fire { deadline, .. } => *deadline,
+            Request::Renew { deadline, .. } => Some(*deadline),
+            Request::Release => None,
+        };
+        let exchange = async {
+            match request {
+                Request::Lease { count, .. } => {
+                    let envelopes = self.lease(count).await?;
+                    let again = envelopes.is_empty().then(|| Instant::now() + REST);
+                    Ok(Answered::Leased { envelopes, again })
+                }
+                Request::Renew { at, leases, .. } => Ok(Answered::Renewed { at, statuses: self.renew(leases).await? }),
+                Request::Settle { settlements, .. } => self.settle(settlements).await.map(Answered::Settled),
+                Request::Fire { slot, .. } => self.fire(slot).await.map(|()| Answered::Fired { slot }),
+                Request::Release => self.release().await.map(|()| Answered::Released),
+            }
+        };
+        match deadline {
+            Some(until) => match timeout_at(until, exchange).await {
+                Ok(result) => result,
+                Err(elapsed) if renewing => Err(timed_out(elapsed).into()),
+                Err(_) => Ok(Answered::RenewalDue),
+            },
+            None => exchange.await,
+        }
+    }
+
+    async fn lease(&self, count: NonZero<u16>) -> Result<Vec<Envelope>, WorkerError> {
         let pool = &self.database.pool;
         let attempts = self.attempts.get().cast_signed();
         match &*self.target {
@@ -114,7 +173,7 @@ impl Postgres {
         }
     }
 
-    pub(crate) async fn renew(&self, leases: Vec<Lease>) -> Result<Vec<(Lease, Status)>, WorkerError> {
+    async fn renew(&self, leases: Vec<Lease>) -> Result<Vec<(Lease, Status)>, WorkerError> {
         let pool = &self.database.pool;
         match &*self.target {
             Target::Queue { name: _, version: _ } => {
@@ -127,20 +186,14 @@ impl Postgres {
         }
     }
 
-    pub(crate) async fn settle(&self, settlements: Vec<Settlement>) -> Result<Vec<(Settlement, Status)>, WorkerError> {
+    async fn settle(&self, settlements: Vec<Settlement>) -> Result<Vec<(Settlement, Status)>, WorkerError> {
         let pool = &self.database.pool;
         match &*self.target {
             Target::Queue { name: _, version: _ } => {
                 let (ids, deliveries, nexts, delays) = settlements
                     .iter()
                     .map(|settlement| {
-                        let (next, delay) = match settlement.next {
-                            Next::Done => ("done", None),
-                            Next::Retry(delay) => ("retry", Some(delay)),
-                            Next::Dead(Cause::Failed) => ("failed", None),
-                            Next::Dead(Cause::Attempts) => ("attempts", None),
-                            Next::Dead(Cause::Diverged) => ("diverged", None),
-                        };
+                        let (next, delay) = settlement.next.parameters();
                         (settlement.lease.id.as_str(), settlement.lease.delivery.as_str(), next, delay)
                     })
                     .collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
@@ -152,14 +205,14 @@ impl Postgres {
         }
     }
 
-    pub(crate) async fn release(&self) -> Result<(), WorkerError> {
+    async fn release(&self) -> Result<(), WorkerError> {
         match &*self.target {
             Target::Queue { name: _, version: _ } => Ok(()),
             Target::Stream(group) => group.release(&self.database.pool).await,
         }
     }
 
-    pub(crate) async fn fire(&self, slot: Timestamp) -> Result<(), WorkerError> {
+    async fn fire(&self, slot: Timestamp) -> Result<(), WorkerError> {
         let name = match &*self.target {
             Target::Queue { name, version: _ } => name,
             Target::Stream(group) => &group.name,
@@ -177,6 +230,18 @@ impl Postgres {
 pub async fn complete<'executor>(executor: impl PgExecutor<'executor>, id: &str, delivery: &str) -> Result<(), WorkerError> {
     sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(id).bind(delivery).execute(executor).await?;
     Ok(())
+}
+
+pub async fn dead<'executor>(executor: impl PgExecutor<'executor>, name: &str, limit: NonZero<u16>) -> Result<Vec<Envelope>, WorkerError> {
+    let reading = sqlx::query_as::<_, Leased>("SELECT id, delivery, attempt, enqueued_at, headers, message FROM zirbana.dead($1, $2)")
+        .bind(name)
+        .bind(NonZero::<i32>::from(limit));
+    let rows = reading.fetch_all(executor).await?;
+    Ok(rows.into_iter().map(Envelope::try_from).collect::<Result<_, _>>()?)
+}
+
+pub async fn replay<'executor>(executor: impl PgExecutor<'executor>, id: &str) -> Result<Replay, WorkerError> {
+    Ok(sqlx::query_scalar("SELECT zirbana.replay($1::uuid)").bind(id).fetch_one(executor).await?)
 }
 
 pub async fn journal<'executor>(executor: impl PgExecutor<'executor>, call: &Call) -> Result<Reply, WorkerError> {
@@ -199,16 +264,25 @@ pub async fn journal<'executor>(executor: impl PgExecutor<'executor>, call: &Cal
             let woken = statement.fetch_one(executor).await?;
             Ok(Reply::Emit(usize::try_from(woken).map_err(|source| sqlx::Error::Decode(Box::new(source)))?))
         }
-        Call::Key { id, name } => Ok(Reply::Key(crate::decisions::key(id, name))),
+        Call::Key { id, name } => Ok(Reply::Key(crate::leases::key(id, name))),
     }
 }
 
 async fn bounded<T, E>(pool: &PgPool, call: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>) -> Result<T, E>
 where E: From<sqlx::Error> {
-    let mut transaction = pool.begin_with("BEGIN; SET LOCAL lock_timeout = '1s'; SET LOCAL statement_timeout = '5s'").await?;
-    let answered = call(&mut transaction).await?;
-    transaction.commit().await?;
-    Ok(answered)
+    static BEGIN: LazyLock<String> = LazyLock::new(|| format!("BEGIN; SET LOCAL lock_timeout = '{}ms'; SET LOCAL statement_timeout = '{}ms'", REST.as_millis(), RENEW_AFTER.as_millis()));
+    timeout(RENEW_AFTER, async {
+        let mut transaction = pool.begin_with(AssertSqlSafe(BEGIN.as_str())).await?;
+        let answered = call(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(answered)
+    })
+    .await
+    .map_err(timed_out)?
+}
+
+pub(super) fn timed_out(elapsed: tokio::time::error::Elapsed) -> sqlx::Error {
+    sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, elapsed))
 }
 
 fn counted(attempt: NonZero<i32>) -> Result<NonZero<u32>, sqlx::Error> { NonZero::<u32>::try_from(attempt).map_err(|source| sqlx::Error::Decode(Box::new(source))) }

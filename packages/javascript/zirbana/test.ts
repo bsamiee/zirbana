@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { Socket } from 'node:net';
+import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
 import type { Request } from './generated/zirbana.ts';
@@ -19,8 +20,6 @@ export interface RelationalDatabase {
     readonly tls: boolean;
 }
 
-type Fixed<Asked extends Request> = Asked extends { readonly postgres: unknown } ? RelationalDatabase : never;
-
 type Refusal = { readonly code: number; readonly message: string; readonly data?: unknown };
 
 type Answer = { readonly id: number | null } & ({ readonly result: unknown } | { readonly error: Refusal });
@@ -32,11 +31,16 @@ type Reason =
     | ({ readonly _tag: 'Refused' } & Refusal)
     | { readonly _tag: 'Ended'; readonly status: number | null; readonly signal: NodeJS.Signals | null };
 
-type Ask = (method: 'fixture' | 'release', params: object) => Promise<unknown>;
+interface Session {
+    readonly ready: Promise<void>;
+    ask(method: 'fixture' | 'release', params: object): Promise<unknown>;
+    release(): void;
+    users: number;
+}
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
-class FixtureError extends Error {
+export class FixtureError extends Error {
     override readonly name: string = FixtureError.name;
     readonly reason: Reason;
     constructor(reason: Reason, options?: ErrorOptions) {
@@ -48,33 +52,55 @@ class FixtureError extends Error {
 
 // --- [SERVICES] ------------------------------------------------------------------------
 
-let attached: Promise<Ask> | undefined;
+const attached = new Map<string, Session>();
 
-const attach = (): Promise<Ask> => {
+const attach = (directory: string): Session => {
     const binary = executable();
-    const child = spawn(binary, ['session', 'attach'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const child = spawn(binary, ['session', 'attach'], { cwd: directory, stdio: ['pipe', 'pipe', 'inherit'] });
     const hold = Promise.withResolvers<unknown>();
     const waiting = new Map([[0, hold]]);
+    const pipes = [child.stdin, child.stdout].filter((pipe) => pipe instanceof Socket);
+    let closed: FixtureError | undefined;
+    const reference = (busy: boolean): void => {
+        for (const resource of [child, ...pipes]) busy ? resource.ref() : resource.unref();
+    };
     const settled = (id: number, settle: (answered: PromiseWithResolvers<unknown>) => void): void => {
         const asked = waiting.get(id);
         waiting.delete(id);
         if (asked !== undefined) settle(asked);
-        if (waiting.size === 0) child.unref();
+        if (waiting.size === 0) reference(false);
+    };
+    const unlist = (): void => {
+        if (attached.get(directory) === session) attached.delete(directory);
     };
     const failed = (error: FixtureError): void => {
+        if (closed !== undefined) return;
+        closed = error;
+        unlist();
         for (const id of waiting.keys()) settled(id, ({ reject }) => { reject(error); });
+        child.stdin.end();
     };
     let next = 1;
-    const ask: Ask = (method, params) => {
-        const id = next++;
-        const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
-        const asked = Promise.withResolvers<unknown>();
-        waiting.set(id, asked);
-        child.ref();
-        child.stdin.write(line, (error) => {
-            if (error) settled(id, ({ reject }) => { reject(new FixtureError({ _tag: 'Unwritten' }, { cause: error })); });
-        });
-        return asked.promise;
+    const session: Session = {
+        ready: hold.promise.then(() => {}),
+        users: 0,
+        ask(method, params) {
+            if (closed !== undefined) return Promise.reject(closed);
+            const id = next++;
+            const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
+            const asked = Promise.withResolvers<unknown>();
+            waiting.set(id, asked);
+            reference(true);
+            child.stdin.write(line, (error) => {
+                if (error) failed(new FixtureError({ _tag: 'Unwritten' }, { cause: error }));
+            });
+            return asked.promise;
+        },
+        release() {
+            if (--session.users !== 0) return;
+            unlist();
+            child.stdin.end();
+        },
     };
     createInterface({ input: child.stdout }).on('line', (line) => {
         const read = answered(line);
@@ -82,29 +108,26 @@ const attach = (): Promise<Ask> => {
             failed(read);
             return;
         }
-        const settle =
-            'error' in read
-                ? ({ reject }: PromiseWithResolvers<unknown>) => { reject(new FixtureError({ _tag: 'Refused', ...read.error })); }
-                : ({ resolve }: PromiseWithResolvers<unknown>) => { resolve(read.result); };
-        for (const id of read.id === null ? [...waiting.keys()] : [read.id]) settled(id, settle);
+        if (read.id === null || !waiting.has(read.id)) {
+            failed(read.id === null && 'error' in read ? new FixtureError({ _tag: 'Refused', ...read.error }) : new FixtureError({ _tag: 'Unread', line }));
+            return;
+        }
+        settled(read.id, 'error' in read
+            ? ({ reject }) => { reject(new FixtureError({ _tag: 'Refused', ...read.error })); }
+            : ({ resolve }) => { resolve(read.result); });
     });
     child.on('error', (cause) => { failed(new FixtureError({ _tag: 'Unstarted', binary }, { cause })); });
     child.stdin.on('error', (cause) => { failed(new FixtureError({ _tag: 'Unwritten' }, { cause })); });
-    child.on('close', (status, signal) => {
-        attached = undefined;
-        failed(new FixtureError({ _tag: 'Ended', status, signal }));
-    });
-    return hold.promise.then(() => {
-        for (const pipe of [child.stdin, child.stdout]) if (pipe instanceof Socket) pipe.unref();
-        return ask;
-    });
+    child.on('close', (status, signal) => { failed(new FixtureError({ _tag: 'Ended', status, signal })); });
+    return session;
 };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 const answer = (value: unknown): value is Answer =>
     held(value) &&
-    (typeof value['id'] === 'number' || value['id'] === null) &&
+    value['jsonrpc'] === '2.0' &&
+    ((typeof value['id'] === 'number' && Number.isSafeInteger(value['id'])) || value['id'] === null) &&
     ('result' in value) !== ('error' in value) &&
     ('result' in value || (held(value['error']) && typeof value['error']['code'] === 'number' && typeof value['error']['message'] === 'string'));
 
@@ -157,26 +180,39 @@ const relationalDatabase = (values: { readonly [key: string]: string }): Relatio
     return found;
 };
 
-const fixed = (value: unknown): value is { readonly handle: number; readonly values: { readonly [key: string]: string } } =>
-    held(value) &&
-    typeof value['handle'] === 'number' &&
-    held(value['values']) &&
-    Object.values(value['values']).every((text) => typeof text === 'string');
+const credentials = (value: unknown): value is Record<string, string> =>
+    held(value) && !Array.isArray(value) && Object.values(value).every((text) => typeof text === 'string');
 
-export const fixture = async <const Asked extends Request>(
-    request: Asked,
-    options: { readonly instance?: 'shared' | 'own' } = {},
-): Promise<Fixed<Asked> & AsyncDisposable> => {
-    const ask = await (attached ??= attach());
-    const given = await ask('fixture', { request, ...options });
-    if (!fixed(given)) throw new FixtureError({ _tag: 'Unread', line: JSON.stringify(given) });
-    const release = async (): Promise<void> => {
-        await ask('release', { handle: given.handle });
-    };
+export const fixture = async (
+    request: Extract<Request, { readonly postgres: unknown }>,
+    { instance, directory = '.' }: { readonly instance?: 'shared' | 'own'; readonly directory?: string } = {},
+): Promise<RelationalDatabase & AsyncDisposable> => {
+    const root = resolve(directory);
+    const session = attached.get(root) ?? attach(root);
+    attached.set(root, session);
+    session.users++;
+    const given = await session.ready.then(() => session.ask('fixture', { request, instance })).then((value) => {
+        const handle = held(value) && value['handle'];
+        if (typeof handle !== 'number' || !Number.isSafeInteger(handle) || handle <= 0) throw new FixtureError({ _tag: 'Unread', line: JSON.stringify(value) });
+        return { handle, values: held(value) && value['values'] };
+    }).catch((cause: unknown) => {
+        session.release();
+        throw cause;
+    });
+    let releasing: Promise<void> | undefined;
+    const release = (): Promise<void> =>
+        releasing ??= session.ask('release', { handle: given.handle }).then(session.release, (cause: unknown) => {
+            releasing = undefined;
+            throw cause;
+        });
     try {
-        return Object.defineProperty(relationalDatabase(given.values), Symbol.asyncDispose, { value: release }) as Fixed<Asked> & AsyncDisposable;
+        if (!credentials(given.values)) throw new FixtureError({ _tag: 'Unread', line: JSON.stringify(given) });
+        return Object.assign(relationalDatabase(given.values), { [Symbol.asyncDispose]: release });
     } catch (refused) {
-        await release();
+        await release().catch((cleanup: unknown) => {
+            session.release();
+            throw new AggregateError([refused, cleanup], 'Fixture decoding and release failed');
+        });
         throw refused;
     }
 };

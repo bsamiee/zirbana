@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use futures::{StreamExt, stream};
+use itertools::Itertools;
 use nonempty_collections::nev;
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::{
@@ -10,17 +11,41 @@ use oci_client::manifest::{
 };
 use oci_client::{Client, secrets};
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Arch, Digest, ImageConfiguration, Os};
+use oci_spec::image::{Arch, Digest, ImageConfiguration, Os, Platform};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_document::{DOCKER_AUTH_CONFIG, Refusal, Registry, Secret, Subject, literal};
+use zirbana_document::literal;
+use zirbana_document::error::{Refusal, Subject};
+use zirbana_document::registry::{DOCKER_AUTH_CONFIG, Registry};
+use zirbana_document::secret::Secret;
 
 use crate::acquisition::{Image, RegistryAuth};
-use crate::{AuthConfig, Call, ImageError};
+use crate::error::{Call, ImageError};
+use crate::registry::AuthConfig;
 
 #[derive(Debug)]
 pub struct InspectedImage {
     pub image: Image,
-    pub architectures: Vec<Arch>,
+    pub variants: Vec<Variant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub platform: Platform,
+    pub manifest: Digest,
+    pub config: Digest,
+}
+
+impl InspectedImage {
+    #[must_use]
+    pub fn linux_architectures(&self) -> Vec<Arch> {
+        self.variants
+            .iter()
+            .filter(|variant| variant.platform.os() == &Os::Linux)
+            .map(|variant| variant.platform.architecture().clone())
+            .unique_by(Arch::to_string)
+            .sorted_by_cached_key(Arch::to_string)
+            .collect()
+    }
 }
 
 pub async fn inspect_images<'read>(
@@ -36,7 +61,7 @@ pub async fn inspect_images<'read>(
     let auth_config = &OnceLock::new();
     let authenticated = &OnceLock::new();
     let resolve = async |reference: &Reference| {
-        let ((digest, architectures), signer) = match inspect(anonymous, reference, &secrets::RegistryAuth::Anonymous).await {
+        let ((digest, variants), signer) = match inspect(anonymous, reference, &secrets::RegistryAuth::Anonymous).await {
             Ok(found) => (found, None),
             Err(ImageError::Manifest { source, .. }) if refused(&source) => {
                 let host = Registry::from(reference);
@@ -52,9 +77,7 @@ pub async fn inspect_images<'read>(
             }
             Err(failed) => return Err(failed),
         };
-        let digest =
-            reference.digest().unwrap_or(&digest).parse::<Digest>().map_err(|source| ImageError::Misdigested { call: Call::Manifest { reference: reference.whole() }, found: digest, source })?;
-        Ok(InspectedImage { image: Image::pinned(reference, digest, signer), architectures })
+        Ok(InspectedImage { image: Image::pinned(reference, digest, signer), variants })
     };
     stream::iter(references).map(async |reference| (reference, resolve(reference).await)).buffer_unordered(bound.get()).collect().await
 }
@@ -69,41 +92,57 @@ pub(crate) const fn refused(source: &OciDistributionError) -> bool {
     )
 }
 
-async fn inspect(client: &Client, reference: &Reference, auth: &secrets::RegistryAuth) -> Result<(String, Vec<Arch>), ImageError> {
+pub(super) async fn inspect(client: &Client, reference: &Reference, auth: &secrets::RegistryAuth) -> Result<(Digest, Vec<Variant>), ImageError> {
     let (manifest, digest) = client.pull_manifest(reference, auth).await.map_err(|source| ImageError::manifest(reference, source))?;
-    let mut manifest = Some(manifest);
-    let mut architectures = Vec::new();
-    let mut pending = Vec::new();
+    let call = Call::Manifest { reference: reference.whole() };
     let mut visited = HashSet::from([digest.clone()]);
-    while let Some(found) = manifest.take() {
+    let root = call.digest(reference.digest().map_or(digest, str::to_owned))?;
+    let mut read = Some((manifest, root.clone(), None));
+    let mut pending = Vec::new();
+    let mut variants = Vec::new();
+    while let Some((found, digest, described)) = read.take() {
         match found {
             OciManifest::Image(image) if matches!(image.config.media_type.as_str(), IMAGE_CONFIG_MEDIA_TYPE | IMAGE_DOCKER_CONFIG_MEDIA_TYPE) => {
-                let mut bytes = Vec::new();
-                client.pull_blob(reference, &image.config, &mut bytes).await.map_err(|source| ImageError::manifest(reference, source))?;
-                let config = zirbana_document::read::<ImageConfiguration>(&bytes)
-                    .map_err(|source| ImageError::Undecoded { call: Call::Configuration { reference: reference.whole(), digest: image.config.digest }, source })?;
-                architectures.extend((config.os() == &Os::Linux).then(|| config.architecture().clone()));
+                let mut platform = Platform::default();
+                match described {
+                    Some(oci_client::manifest::Platform { architecture, os, os_version, os_features, variant, features }) => {
+                        platform.set_architecture(architecture).set_os(os).set_os_version(os_version).set_os_features(os_features).set_variant(variant).set_features(features);
+                    }
+                    None => {
+                        let mut bytes = Vec::new();
+                        client.pull_blob(reference, &image.config, &mut bytes).await.map_err(|source| ImageError::manifest(reference, source))?;
+                        let config = zirbana_document::wire::read::<ImageConfiguration>(&bytes)
+                            .map_err(|source| ImageError::Undecoded { call: Call::Configuration { reference: reference.whole(), digest: image.config.digest.clone() }, source })?;
+                        platform
+                            .set_architecture(config.architecture().clone())
+                            .set_os(config.os().clone())
+                            .set_variant(config.variant().clone())
+                            .set_os_version(config.os_version().clone())
+                            .set_os_features(config.os_features().clone());
+                    }
+                }
+                if runnable(platform.os(), platform.architecture()) {
+                    variants.push(Variant { platform, manifest: digest, config: call.digest(image.config.digest)? });
+                }
             }
             OciManifest::ImageIndex(index) =>
-                for entry in index.manifests.into_iter().filter(|entry| entry.artifact_type.is_none()) {
-                    match (entry.media_type.as_str(), entry.platform) {
-                        (OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE, Some(platform)) => {
-                            architectures.extend((platform.os == Os::Linux).then_some(platform.architecture));
-                        }
-                        (OCI_IMAGE_INDEX_MEDIA_TYPE | IMAGE_MANIFEST_LIST_MEDIA_TYPE, _) | (OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE, None) => {
-                            pending.extend(visited.insert(entry.digest.clone()).then_some(entry.digest));
-                        }
-                        _ => {}
-                    }
+                for entry in index.manifests.into_iter().rev().filter(|entry| entry.artifact_type.is_none()) {
+                    let follows = match entry.media_type.as_str() {
+                        OCI_IMAGE_INDEX_MEDIA_TYPE | IMAGE_MANIFEST_LIST_MEDIA_TYPE => visited.insert(entry.digest.clone()),
+                        OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE => entry.platform.as_ref().is_none_or(|platform| runnable(&platform.os, &platform.architecture)),
+                        _ => false,
+                    };
+                    pending.extend(follows.then_some((entry.digest, entry.platform)));
                 },
             OciManifest::Image(_) => {}
         }
-        if let Some(child) = pending.pop() {
-            let target = reference.clone_with_digest(child);
-            manifest = Some(client.pull_manifest(&target, auth).await.map_err(|source| ImageError::manifest(&target, source))?.0);
+        if let Some((child, platform)) = pending.pop() {
+            let target = reference.clone_with_digest(child.clone());
+            let (manifest, _) = client.pull_manifest(&target, auth).await.map_err(|source| ImageError::manifest(&target, source))?;
+            read = Some((manifest, call.digest(child)?, platform));
         }
     }
-    architectures.sort_unstable_by_key(Arch::to_string);
-    architectures.dedup();
-    Ok((digest, architectures))
+    Ok((root, variants))
 }
+
+fn runnable(os: &Os, arch: &Arch) -> bool { !matches!(os, Os::Other(os) if os == "unknown") && !matches!(arch, Arch::Other(arch) if arch == "unknown") }

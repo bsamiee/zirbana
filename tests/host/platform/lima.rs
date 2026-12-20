@@ -1,202 +1,240 @@
 use core::iter;
-use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
-use std::process::{Command, ExitStatusError, Output, Stdio};
-use std::thread;
+use std::io::{self, ErrorKind};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
-use bollard::models::VolumeCreateRequest;
-use nonempty_collections::{NEVec, nev};
 use tempfile::TempDir;
-use tokio::time::{self, Instant};
-use zirbana_deployment::{DeploymentError, locked};
-use zirbana_docker::{DockerError, Guest, RELEASE, carried, endpoint, file, guest, observe_guest, prepared, reached};
-use zirbana_document::{Docker, Os, Size};
-use zirbana_plan::{EngineHome, Own, kept};
+use tiny_http::{Method, Response, Server};
+use tokio::net::TcpStream;
+use tokio::time;
+use zirbana_docker::access::RELEASE;
+use zirbana_docker::endpoint::{endpoint, reached};
+use zirbana_docker::guest::{Guest, carried, file, guest, observe_guest, prepared};
+use zirbana_document::host::Os;
+use zirbana_document::local::Docker;
+use zirbana_document::measure::Size;
+use zirbana_plan::folder::{EngineHome, GUEST, Own, Subfolder, kept};
 
-use crate::support::awaited;
+use crate::support::unique;
 
-const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+// --- [FIXTURE] ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-enum Unseen {
-    #[error(transparent)]
-    Deployment(#[from] DeploymentError),
-    #[error("the guest's programs were not installed: {0:?}")]
-    Prepared(NEVec<DockerError>),
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-    #[error(transparent)]
-    Api(#[from] bollard::errors::Error),
-    #[error(transparent)]
-    Exited(#[from] ExitStatusError),
-    #[error(transparent)]
-    Elapsed(#[from] time::error::Elapsed),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
+const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
-impl From<NEVec<DockerError>> for Unseen {
-    fn from(value: NEVec<DockerError>) -> Self { Self::Prepared(value) }
-}
+struct GuestHome(TempDir);
 
-#[tokio::test]
-async fn a_program_is_fetched_again_where_its_receipt_names_another_pin_or_it_is_gone() -> Result<(), Unseen> {
-    const HELD: &[u8] = b"#!/bin/sh\necho held\n";
-    let home = TempDir::new_in("/tmp")?;
-    let program = kept(EngineHome::User(home.path()), Own::Limactl);
-    let version = async || tokio::process::Command::new(&program).arg("--version").stdin(Stdio::null()).output().await.map(|ran| ran.stdout);
-    prepared(home.path()).await?;
-    fs_err::tokio::write(&program, HELD).await?;
-    prepared(home.path()).await?;
-    let untouched = fs_err::tokio::read(&program).await?;
-    fs_err::tokio::write(program.with_added_extension("sha256"), "1111111111111111111111111111111111111111111111111111111111111111").await?;
-    prepared(home.path()).await?;
-    let raised = version().await?;
-    fs_err::tokio::remove_file(&program).await?;
-    prepared(home.path()).await?;
-    let restored = version().await?;
-    assert_eq!(untouched, HELD, "a program beside the receipt of its pin is kept as it stands, so nothing is fetched");
-    assert_eq!(raised, b"limactl version 2.3.0\n", "a receipt naming another pin fetches the program again");
-    assert_eq!(restored, b"limactl version 2.3.0\n", "a program removed beside its receipt is fetched again");
-    Ok(())
-}
+impl GuestHome {
+    fn path(&self) -> &Path { self.0.path() }
 
-struct Home(TempDir);
+    fn runner(&self) -> PathBuf { kept(EngineHome::User(self.path()), Own::Limactl) }
 
-impl Home {
-    fn folder(&self) -> PathBuf { self.0.path().join(".zirbana") }
-
-    fn limactl<I>(&self, arguments: I) -> Command
-    where I: IntoIterator<Item: AsRef<OsStr>> {
-        let folder = self.folder();
-        let mut command = Command::new(folder.join("bin/limactl"));
-        command.args(arguments).env("LIMA_HOME", folder.join("lima")).env("PATH", PATH).stdin(Stdio::null());
+    fn command(&self) -> Command {
+        let mut command = Command::new(self.runner());
+        command.env("LIMA_HOME", kept(EngineHome::User(self.path()), Own::In(Subfolder::Lima)))
+            .env("PATH", Os::Macos.default_path())
+            .stdin(Stdio::null());
         command
     }
 
-    fn ran<I>(&self, arguments: I) -> Result<Output, Unseen>
-    where I: IntoIterator<Item: AsRef<OsStr>> {
-        let output = self.limactl(arguments).stderr(Stdio::inherit()).output()?;
-        output.status.exit_ok()?;
-        Ok(output)
+    async fn output<'args>(&self, args: impl IntoIterator<Item = &'args str>) -> io::Result<Output> {
+        let mut command = tokio::process::Command::from(self.command());
+        command.args(args).kill_on_drop(true);
+        time::timeout(Duration::from_secs(60), command.output()).await?
+    }
+
+    async fn text<'args>(&self, args: impl IntoIterator<Item = &'args str>) -> io::Result<String> {
+        text(self.output(args).await?)
+    }
+
+    async fn shell(&self, args: &[&str]) -> io::Result<String> {
+        self.text(iter::chain(["shell", "--workdir", "/", GUEST], args.iter().copied())).await
+    }
+
+    async fn run(&self, options: &[&str], args: &[&str]) -> io::Result<Output> {
+        self.output(iter::chain(["shell", "--workdir", "/", GUEST, "docker", "run", "--rm"], options.iter().copied())
+            .chain([IMAGE]).chain(args.iter().copied())).await
+    }
+
+    async fn plan(&self, wanted: &Docker) -> io::Result<Guest> {
+        let listed = observe_guest(self.path(), OsStr::new(Os::Macos.default_path())).await.map_err(io::Error::other)?;
+        guest(wanted, &fs_err::canonicalize(self.path())?, listed.as_deref(), true)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("a requested guest has no action"))
+    }
+
+    async fn apply(&self, wanted: &Docker, script: &str) -> io::Result<()> {
+        let plan = self.plan(wanted).await?;
+        time::timeout(Duration::from_secs(120), carried(&plan, &file(wanted, script), self.path(), OsStr::new(Os::Macos.default_path())))
+            .await?
+            .map_err(io::Error::other)
+    }
+
+    async fn size(&self) -> io::Result<String> {
+        self.text(["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", GUEST]).await
     }
 }
 
-impl Drop for Home {
+impl Drop for GuestHome {
     fn drop(&mut self) {
-        let made = fs_err::exists(self.folder().join("bin/limactl")).and_then(|fetched| Ok(fetched && fs_err::exists(self.folder().join("lima/zirbana"))?)).map_err(Unseen::from);
-        let deleted = made.and_then(|made| if made { self.ran(["delete", "--force", "zirbana"]).map(drop) } else { Ok(()) });
-        assert!(thread::panicking() || deleted.is_ok(), "the case deletes its guest: {deleted:?}");
+        let instance = kept(EngineHome::User(self.path()), Own::Guest);
+        let deleted = fs_err::exists(&instance).and_then(|present| match present {
+            true => self.command().args(["delete", "--force", GUEST]).output().and_then(text).map(drop),
+            false => Ok(()),
+        });
+        assert!(deleted.is_ok() || std::thread::panicking(), "deleting {}: {deleted:?}", instance.display());
     }
 }
 
-#[test]
-fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen> {
-    const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-    const MARKER: &str = "zirbana-trial-guest serves";
-    let home = Home(TempDir::new_in("/tmp")?);
-    let (folder, path, began, mut log) = (home.folder(), OsStr::new(PATH), Instant::now(), io::stdout());
-    let resolved = fs_err::canonicalize(&home.0)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+fn completed(output: Output) -> io::Result<Vec<u8>> {
+    let status = output.status;
+    match status.success() {
+        true => Ok(output.stdout),
+        false => Err(io::Error::other(format!("Lima command exited {status}: {}", String::from_utf8_lossy(&output.stderr)))),
+    }
+}
+
+fn text(output: Output) -> io::Result<String> {
+    String::from_utf8(completed(output)?).map_err(io::Error::other).map(|text| text.trim_end().to_owned())
+}
+
+async fn prepare(home: &GuestHome) -> io::Result<String> {
+    prepared(home.path()).await.map_err(|errors| io::Error::other(format!("{errors:?}")))
+}
+
+// --- [CASES] -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_missing_lima_runner_or_stale_receipt_reinstalls_the_release() -> io::Result<()> {
+    let home = GuestHome(TempDir::new_in("/tmp")?);
+    let runner = home.runner();
+    let receipt = runner.with_added_extension("sha256");
+    let release = "limactl version 2.3.0";
+    prepare(&home).await?;
+    assert_eq!(home.text(["--version"]).await?, release);
+    let first = fs_err::metadata(&runner)?.ino();
+
+    prepare(&home).await?;
+    assert_eq!(fs_err::metadata(&runner)?.ino(), first, "a current installation remains in place");
+
+    fs_err::write(&receipt, b"obsolete release receipt")?;
+    prepare(&home).await?;
+    assert_eq!(home.text(["--version"]).await?, release);
+    assert_ne!(fs_err::metadata(&runner)?.ino(), first, "a stale receipt is repaired even with a runnable binary present");
+
+    fs_err::remove_file(&runner)?;
+    prepare(&home).await?;
+    assert_eq!(home.text(["--version"]).await?, release);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_and_restart() -> Result<(), Box<dyn std::error::Error>> {
+    const BOOT: &[&str] = &["cat", "/proc/sys/kernel/random/boot_id"];
+    let home = GuestHome(TempDir::new_in("/tmp")?);
     let sized = |cpus: u16, memory: u64| Docker { cpus: NonZero::new(cpus), memory: NonZero::new(memory).map(Size), start: None };
-    let page = |address: IpAddr, port: u16| {
-        let read = TcpStream::connect((address, port)).and_then(|mut stream| {
-            stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
-            let mut page = String::new();
-            stream.read_to_string(&mut page).map(|_| page)
-        });
-        read.or_else(|error| if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) { Ok(String::new()) } else { Err(error) })
+    let initial = sized(2, 2 << 30);
+    let resized = sized(1, 3 << 29);
+
+    assert_eq!(home.plan(&initial).await?, Guest::Make);
+    let script = prepare(&home).await?;
+    home.apply(&initial, &script).await?;
+    let socket = endpoint(Os::Macos, EngineHome::User(home.path()));
+    let docker = reached(&socket)?;
+    assert_eq!(docker.version().await?.version.as_deref(), Some(RELEASE.to_string().as_str()));
+    assert_eq!(home.size().await?, "Running 2 2147483648");
+    assert_eq!(home.shell(&["sh", "-c", ". /etc/os-release && printf '%s %s' \"$ID\" \"$VERSION_ID\""]).await?, "debian 13");
+    assert_eq!(home.text(["list", "--format", "{{len .Config.Mounts}}", GUEST]).await?, "0");
+
+    let boot = home.shell(BOOT).await?;
+    home.apply(&initial, &script).await?;
+    assert_eq!(home.shell(BOOT).await?, boot, "an unchanged declaration leaves the guest's kernel running");
+
+    let (machine, other) = match std::env::consts::ARCH {
+        "aarch64" => ("aarch64", "linux/amd64"),
+        _ => ("x86_64", "linux/arm64"),
     };
-    let (small, smaller) = (sized(2, 2 << 30), sized(1, 3 << 29));
-    let planned = |docker: &Docker| Ok::<_, Unseen>(guest(docker, &resolved, runtime.block_on(observe_guest(home.0.path(), path))?.as_deref(), true)?);
-    let carry = |needed: &Guest, docker: &Docker, script: &str| runtime.block_on(carried(needed, &file(docker, script), home.0.path(), path));
-    let printed = |arguments: &[&str]| home.ran(arguments).map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned());
-    let listed = || printed(&["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", "zirbana"]);
-    let run = |words: &[&str]| home.limactl(iter::chain(["shell", "--workdir", "/", "zirbana", "docker", "run", "--rm"], words.iter().copied()));
-    let _lock = runtime.block_on(locked(kept(EngineHome::User(home.0.path()), Own::GuestLock), fs_err::File::lock))?;
+    assert_eq!(text(home.run(&[], &["uname", "-m"]).await?)?, machine);
+    let foreign = home.run(&["--platform", other], &["uname", "-m"]).await?;
+    let failure = String::from_utf8_lossy(&foreign.stderr);
+    assert!(!foreign.status.success() && failure.contains("exec format error"), "{other}: {} {failure}", foreign.status);
 
-    assert_eq!(planned(&small)?, Some(Guest::Make), "no guest was made under a new home");
-    let script = runtime.block_on(prepared(home.0.path()))?;
-    writeln!(log, "fetched in {:.1} s", began.elapsed().as_secs_f64())?;
-    let version = String::from_utf8(home.ran(["--version"])?.stdout).map_err(io::Error::other)?;
-    assert_eq!(
-        (version.as_str(), fs_err::exists(folder.join("libexec/lima/lima-driver-krunkit"))?, script.len()),
-        ("limactl version 2.3.0\n", true, 23_957),
-        "Lima's pinned release runs from the engine's folder, and the script at its pinned commit sits beside it"
-    );
+    guest_to_host(&home).await?;
+    host_to_guest(&home).await?;
 
-    carry(&Guest::Make, &small, &script)?;
-    writeln!(log, "made at 2 processors and 2 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
-    let docker = reached(&endpoint(Os::Macos, EngineHome::User(home.0.path())))?;
-    assert_eq!(
-        (planned(&small)?, listed()?, runtime.block_on(docker.version())?.version),
-        (Some(Guest::Made { running: true, edits: None }), "Running 2 2147483648".to_owned(), Some(RELEASE.to_string())),
-        "a guest at its stated size runs on, and its Docker at the pinned release"
-    );
-    let (system, mounts) =
-        (printed(&["shell", "--workdir", "/", "zirbana", "sh", "-c", ". /etc/os-release && echo \"$PRETTY_NAME\""])?, printed(&["list", "--format", "{{len .Config.Mounts}}", "zirbana"])?);
-    assert_eq!((system.as_str(), mounts.as_str()), ("Debian GNU/Linux 13 (trixie)", "0"), "Debian 13, with no folder of the Mac mounted, as `--mount none` gives under Colima");
+    let volume = unique("trial-data");
+    let marker = unique("restored");
+    let mount = format!("type=volume,source={volume},target=/proof");
+    home.shell(&["docker", "volume", "create", &volume]).await?;
+    completed(home.run(&["--mount", &mount], &["sh", "-c", "printf '%s' \"$1\" > /proof/marker", "write", &marker]).await?)?;
 
-    let (native, foreign) = (run(&[IMAGE, "uname", "-m"]).output()?, run(&["--platform", "linux/amd64", IMAGE, "uname", "-m"]).output()?);
-    let handlers = printed(&["shell", "--workdir", "/", "zirbana", "ls", "/proc/sys/fs/binfmt_misc"])?;
-    let said = format!("{}{}", String::from_utf8_lossy(&foreign.stdout), String::from_utf8_lossy(&foreign.stderr));
-    writeln!(log, "the amd64 image exited {} and printed {}, handlers registered: {handlers}", foreign.status, said.escape_debug())?;
-    assert_eq!(
-        (native.status.success(), foreign.status.success(), said.contains("exec format error"), handlers.contains("rosetta") || handlers.contains("qemu")),
-        (true, false, true, false),
-        "an amd64 image's program refused by the kernel on a guest with no emulator"
-    );
+    home.apply(&resized, &script).await?;
+    assert_eq!(home.size().await?, "Running 1 1610612736");
+    let next_boot = home.shell(BOOT).await?;
+    assert_ne!(next_boot, boot, "changing the VM allocation boots a new kernel");
+    assert_eq!(completed(home.run(&["--mount", &mount], &["cat", "/proof/marker"]).await?)?, marker.as_bytes());
 
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    listener.set_nonblocking(true)?;
-    let mut asking = run(&[IMAGE, "wget", "-q", "-O", "-", "-T", "20", &format!("http://host.docker.internal:{}/", listener.local_addr()?.port())]).stdout(Stdio::piped()).spawn()?;
-    iter::from_fn(|| asking.try_wait().map(|status| status.is_none().then_some(())).transpose()).try_for_each(|running| {
-        running?;
-        match listener.accept() {
-            Ok((mut stream, _)) => stream.set_nonblocking(false).and_then(|()| stream.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{MARKER}", MARKER.len()).as_bytes())),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100));
-                Ok(())
+    home.text(["stop", GUEST]).await?;
+    assert_eq!(home.size().await?, "Stopped 1 1610612736");
+    home.apply(&resized, &script).await?;
+    assert_eq!(home.size().await?, "Running 1 1610612736");
+    assert_ne!(home.shell(BOOT).await?, next_boot);
+    assert_eq!(completed(home.run(&["--mount", &mount], &["cat", "/proof/marker"]).await?)?, marker.as_bytes());
+    Ok(())
+}
+
+// --- [NETWORK PEERS] ---------------------------------------------------------------------
+
+async fn guest_to_host(home: &GuestHome) -> io::Result<()> {
+    let peer = Server::http((Ipv4Addr::UNSPECIFIED, 0)).map_err(io::Error::other)?;
+    let address = peer.server_addr().to_ip().ok_or_else(|| io::Error::other("host peer did not open TCP"))?;
+    let challenge = unique("host");
+    let resource = format!("/{challenge}");
+    let url = format!("http://host.docker.internal:{}{resource}", address.port());
+    let answer = unique("mac-response");
+    let body = answer.clone();
+    let serving = tokio::task::spawn_blocking(move || {
+        let request = peer.recv_timeout(Duration::from_secs(25))?.ok_or_else(|| io::Error::new(ErrorKind::TimedOut, "no request from host.docker.internal"))?;
+        assert_eq!((request.method(), request.url()), (&Method::Get, resource.as_str()));
+        request.respond(Response::from_string(body))
+    });
+    let words = ["wget", "-q", "-O", "-", "-T", "20", &url];
+    let (asked, served) = tokio::join!(home.run(&[], &words), serving);
+    served??;
+    assert_eq!(completed(asked?)?, answer.as_bytes(), "a container reaches the Mac at host.docker.internal");
+    Ok(())
+}
+
+async fn host_to_guest(home: &GuestHome) -> Result<(), Box<dyn std::error::Error>> {
+    let marker = unique("guest-response");
+    let started = home.run(&["--detach", "--publish", "80"], &["sh", "-c", "mkdir /www && printf '%s' \"$1\" > /www/index.html && exec httpd -f -p 80 -h /www", "serve", &marker]).await?;
+    let container = text(started)?;
+    let mapping = home.shell(&["docker", "port", &container, "80/tcp"]).await?;
+    let port = mapping.lines().find_map(|binding| binding.parse::<SocketAddrV4>().ok()).ok_or_else(|| io::Error::other(format!("missing IPv4 mapping for the guest's HTTP port: {mapping}")))?.port();
+
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let url = format!("http://127.0.0.1:{port}/");
+    let ready = async {
+        loop {
+            match client.get(&url).send().await {
+                Err(error) if error.is_connect() => time::sleep(Duration::from_millis(100)).await,
+                answer => break answer?.error_for_status()?.text().await,
             }
-            Err(error) => Err(error),
         }
-    })?;
-    let asked = asking.wait_with_output()?;
-    assert_eq!((asked.status.code(), String::from_utf8_lossy(&asked.stdout).as_ref()), (Some(0), MARKER), "a container reaches the Mac's listener at `host.docker.internal`");
+    };
+    let response = time::timeout(Duration::from_secs(30), ready).await??;
+    assert_eq!(response, marker, "the published port on the Mac forwards to the guest's HTTP server");
 
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-    let served = format!("mkdir /www && echo '{MARKER}' > /www/index.html && exec httpd -f -p 80 -h /www");
-    run(&["--detach", "--publish", &format!("{port}:80"), IMAGE, "sh", "-c", &served]).stdout(Stdio::null()).status()?.exit_ok()?;
-    let read = awaited(30, || page(Ipv4Addr::LOCALHOST.into(), port), |read| read.contains(MARKER))?;
-    let outward = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|socket| socket.connect(("192.0.2.1", 9)).and_then(|()| socket.local_addr()))?.ip();
-    assert_eq!((read.contains(MARKER), page(outward, port)?), (true, String::new()), "port {port} answers on the Mac's loopback alone, where {outward} reads nothing");
-    runtime.block_on(docker.create_volume(VolumeCreateRequest { name: Some("zirbana-trial-guest-kept".to_owned()), ..VolumeCreateRequest::default() }))?;
-
-    let restart = planned(&smaller)?.ok_or_else(|| io::Error::other("no guest planned"))?;
-    assert_eq!(
-        restart,
-        Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned(), ".memory = \"1610612736\"".to_owned()]) },
-        "a smaller stated size restarts the running guest with its edits"
-    );
-    carry(&restart, &smaller, &script)?;
-    writeln!(log, "restarted at 1 processor and 1.5 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
-    let kept = runtime.block_on(reached(&endpoint(Os::Macos, EngineHome::User(home.0.path())))?.inspect_volume("zirbana-trial-guest-kept"))?;
-    assert_eq!(
-        (planned(&smaller)?, listed()?, kept.name),
-        (Some(Guest::Made { running: true, edits: None }), "Running 1 1610612736".to_owned(), "zirbana-trial-guest-kept".to_owned()),
-        "the restarted guest at its stated size, and its volume kept"
-    );
-
-    home.ran(["stop", "zirbana"])?;
-    let start = planned(&smaller)?.ok_or_else(|| io::Error::other("no guest planned"))?;
-    assert_eq!(start, Guest::Made { running: false, edits: None }, "Lima lists a stopped guest at the size its file states");
-    carry(&start, &smaller, &script)?;
-    writeln!(log, "started again by {:.1} s", began.elapsed().as_secs_f64())?;
-    assert_eq!((planned(&smaller)?, listed()?), (Some(Guest::Made { running: true, edits: None }), "Running 1 1610612736".to_owned()), "the started guest runs on");
+    let outward = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    outward.connect(("192.0.2.1", 9))?;
+    let address = outward.local_addr()?.ip();
+    assert!(!address.is_loopback(), "the negative control needs a non-loopback interface");
+    let published = time::timeout(Duration::from_secs(3), TcpStream::connect((address, port))).await?;
+    assert!(matches!(&published, Err(error) if error.kind() == ErrorKind::ConnectionRefused), "{address}:{port}: {published:?}");
+    home.shell(&["docker", "stop", &container]).await?;
     Ok(())
 }

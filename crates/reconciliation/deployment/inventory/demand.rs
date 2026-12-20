@@ -1,24 +1,23 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use itertools::Itertools;
 use oci_spec::image::Arch;
-use zirbana_document::{Capacity, Document, Environment, Name, Server, Size};
-use zirbana_plan::{Hosting, Limits, Placement, Schedule, bindings};
-use zirbana_vendors::capacity::{Availability, Offering};
+use zirbana_document::definition::Document;
+use zirbana_document::environment::Environment;
+use zirbana_document::machine::Capacity;
+use zirbana_document::measure::Size;
+use zirbana_document::names::Name;
+use zirbana_plan::placement::{Candidates, Placement};
+use zirbana_plan::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Workload};
+use zirbana_vendors::account::Provider;
+use zirbana_vendors::capacity::{Availability, Storage};
 
-use super::{Demand, Inventory, Machine};
-
-// --- [MODELS] --------------------------------------------------------------------------
-
-struct QuotaDemand {
-    required: u128,
-    remaining: u64,
-}
+use super::{Demand, Inventory, Machine, Provision, ssh};
 
 impl Demand {
-    fn requested(count: u128, cpus: Option<NonZero<u16>>, memory: Option<Size>, gpus: Option<NonZero<u16>>) -> Self {
+    fn requested(count: usize, Compute { cpus, memory, gpus }: Compute) -> Self {
+        let count = count as u128;
         Self {
             cpus: cpus.map_or(0, |limit| u128::from(limit.get()) * count),
             memory_bytes: memory.map_or(0, |Size(bytes)| u128::from(bytes.get()) * count),
@@ -28,225 +27,223 @@ impl Demand {
             ..Self::default()
         }
     }
+}
 
-    #[must_use]
-    pub fn constraints(&self, offering: &Offering) -> Vec<String> {
-        offering
-            .unavailable()
-            .then(|| format!("{} is unavailable in the selected locations", offering.sku))
-            .into_iter()
-            .chain(self.hardware(offering.vcpus.map(u64::from), offering.memory_bytes, offering.gpus))
-            .collect()
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+enum SharedIdentity {
+    #[display("Linux boot")]
+    Boot,
+    #[display("Docker engine")]
+    Docker,
+}
 
-    fn hardware(&self, cpus: Option<u64>, memory: Option<u64>, gpus: Option<u32>) -> impl Iterator<Item = String> {
-        [
-            cpus.filter(|&count| self.cpus > u128::from(count)).map(|count| format!("{} requested CPUs exceed {count} CPUs", self.cpus)),
-            gpus.filter(|&count| self.gpus > u128::from(count)).map(|count| format!("{} requested GPUs exceed {count} GPUs", self.gpus)),
-            memory.filter(|&bytes| self.memory_bytes > u128::from(bytes)).map(|bytes| format!("{} requested bytes exceed {bytes} bytes", self.memory_bytes)),
-        ]
-        .into_iter()
-        .flatten()
-    }
+pub(crate) fn overlaps<'machine>(hosts: impl IntoIterator<Item = (&'machine Name, &'machine ssh::Observation)>) -> impl Iterator<Item = (Vec<&'machine Name>, String)> {
+    let observations = hosts.into_iter().collect::<Vec<_>>();
+    let boot = observations.iter().filter_map(|&(name, host)| Some((host.machine.boot_id.as_ref().ok().copied()?, [name])));
+    let docker = observations.iter().filter_map(|&(name, host)| Some((host.docker.identity()?, [name])));
+    let groups = |names: &[_]| names.len() > 1;
+    let boots = zirbana_document::error::grouped::<_, _, Vec<_>>(boot).into_values().filter(|names| groups(names)).map(|names| (names, [SharedIdentity::Boot]));
+    let engines = zirbana_document::error::grouped::<_, _, Vec<_>>(docker).into_values().filter(|names| groups(names)).map(|names| (names, [SharedIdentity::Docker]));
+    zirbana_document::error::grouped::<_, _, BTreeSet<_>>(boots.chain(engines)).into_iter().map(|(names, kinds)| {
+        let reason = format!("Machines {} share the same {}", names.iter().format(", "), kinds.iter().format(" and "));
+        (names, reason)
+    })
 }
 
 impl Machine {
-    const fn quote(&self, declared: Option<&Server>) -> bool { self.server.is_none() && !matches!(declared, Some(Server::Existing { .. })) }
-
-    fn hardware(&self) -> (Option<u64>, Option<u64>, Option<u32>) {
-        let server = self.server.as_ref().map(|server| &server.hardware);
-        let offering = self.observed.as_ref();
-        let gpus = server.and_then(|hardware| hardware.gpus).or_else(|| offering?.gpus);
-        let (cpus, memory) = self.host.as_ref().map_or_else(
-            || (server.and_then(|hardware| hardware.vcpus).or_else(|| offering?.vcpus).map(u64::from), server.and_then(|hardware| hardware.memory_bytes).or_else(|| offering?.memory_bytes)),
-            |host| {
-                let (cpus, memory) = host.capacity();
-                (Some(cpus), Some(memory))
-            },
-        );
-        (cpus, memory, gpus)
+    fn quoted(&self, declaration: &zirbana_document::machine::Machine) -> bool {
+        self.provision == Some(Provision::Allocate) || (declaration.server.is_none() && !matches!(declaration.capacity, Capacity::Ssh(_)))
     }
 
-    fn limits(&self, reserved: Demand, declared: &zirbana_document::Machine) -> Limits {
-        let eligible = self.observed.as_ref().is_none_or(|observed| !observed.unavailable());
-        let available = self.host.is_some()
-            || self.server.is_some()
-            || match (&declared.capacity, &declared.server) {
-                (Capacity::Ssh(_), _) | (_, Some(Server::Existing { .. })) => false,
-                (_, Some(Server::Droplet { .. })) => self.provision.is_some() && eligible,
-                (_, None) => eligible,
-            };
-        let (cpus, memory, gpus) = self.hardware();
-        let cpus = cpus.map(|count| u32::try_from(u128::from(count).saturating_sub(reserved.cpus)).unwrap_or(u32::MAX));
-        let memory_bytes = memory.and_then(|bytes| u64::try_from(u128::from(bytes).saturating_sub(reserved.memory_bytes)).ok());
-        Limits { available, cpus, memory_bytes, gpus, incompatible: BTreeSet::new() }
+    fn limits(&self, declaration: &zirbana_document::machine::Machine) -> Limits {
+        let catalog = self.observed.as_ref();
+        let actual = self.server.as_ref();
+        let domain = actual
+            .and_then(|instance| {
+                let provider = Provider::for_capacity(&declaration.capacity)?;
+                Some(FailureDomain { provider: provider.to_string(), location: instance.zone.as_ref().unwrap_or(&instance.region).clone() })
+            })
+            .or_else(|| {
+                let offering = catalog?;
+                let solely = offering.places.iter().filter(|place| place.availability == Availability::Offered).exactly_one().ok()?;
+                Some(FailureDomain { provider: offering.provider.to_string(), location: solely.id.clone() })
+            });
+        let cost = catalog.and_then(|offering| {
+            let price = offering.prices.iter().filter_map(|price| Some(Price { currency: price.currency.clone(), per_second: price.unit_rate()? })).exactly_one().ok()?;
+            Some(price)
+        });
+        let resized = self.provision == Some(Provision::Resize);
+        let capacity = self.host.as_ref().filter(|_| !resized).map_or_else(
+            || {
+                let hardware = actual.filter(|_| !resized).map(|server| &server.hardware);
+                Limits {
+                    available: !matches!(declaration.capacity, Capacity::Ssh(_))
+                        && (self.provision.is_some() || actual.is_some() || (declaration.server.is_none() && catalog.is_some()))
+                        && catalog.is_none_or(|offering| !offering.unavailable()),
+                    cpus: hardware.and_then(|bits| bits.vcpus).or_else(|| catalog?.hardware.vcpus),
+                    memory_bytes: hardware.and_then(|bits| bits.memory_bytes).or_else(|| catalog?.hardware.memory_bytes),
+                    gpus: self.provision.and_then(|_| hardware.and_then(|bits| bits.gpus).or_else(|| catalog?.hardware.gpus)),
+                    disk_bytes: self.provision.and_then(|provision| match (provision, catalog?.storage) {
+                        (Provision::Allocate, Some(Storage::Included(bytes))) => Some(bytes),
+                        _ => None,
+                    }),
+                    ..Limits::default()
+                }
+            },
+            ssh::Observation::limits,
+        );
+        Limits { failure_domain: domain, cost, ..capacity }
     }
 
     fn architectures(&self) -> &[Arch] {
         self.host
             .as_ref()
-            .map(|host| core::slice::from_ref(&host.architecture))
-            .or_else(|| self.server.as_ref().map(|server| server.hardware.architectures.as_slice()).filter(|arches| !arches.is_empty()))
-            .or_else(|| self.observed.as_ref().map(|offering| offering.architectures.as_slice()))
+            .map(|host| core::slice::from_ref(&host.machine.architecture))
+            .or_else(|| self.server.as_ref().map(|instance| instance.hardware.architectures.as_slice()).filter(|arches| !arches.is_empty()))
+            .or_else(|| self.observed.as_ref().map(|offering| offering.hardware.architectures.as_slice()))
             .unwrap_or_default()
-    }
-
-    fn account(&mut self, demand: Demand, declared: Option<&Server>, totals: &BTreeMap<String, BTreeMap<String, QuotaDemand>>) {
-        self.requested = demand;
-        let quote = self.quote(declared);
-        let (cpus, memory, gpus) = self.hardware();
-        let live = self.host.is_some();
-        self.constraints.extend(match (quote, live, &self.observed) {
-            (true, false, Some(offering)) => demand.constraints(offering),
-            _ => demand.hardware(cpus, memory, gpus).collect(),
-        });
-        let unknown = [(demand.cpus, cpus.is_none(), "CPUs"), (demand.memory_bytes, memory.is_none(), "bytes"), (demand.gpus, gpus.is_none(), "GPUs")];
-        let unknown = unknown.into_iter().filter(|(requested, missing, _)| *requested > 0 && *missing).map(|(requested, _, unit)| format!("{requested} {unit} requested, capacity unknown"));
-        match (quote, self.observed.as_mut()) {
-            (true, Some(offering)) => offering.unresolved.extend(unknown),
-            _ => self.constraints.extend(unknown),
-        }
-        let Some(observed) = self.observed.as_mut() else { return };
-        if quote && !observed.unavailable() {
-            self.constraints.extend(
-                observed
-                    .quotas
-                    .iter()
-                    .filter_map(|quota| {
-                        let QuotaDemand { required, remaining } = totals.get(&quota.scope)?.get(&quota.name)?;
-                        (*required > u128::from(*remaining)).then(|| format!("{} in {} needs {required} across the environment, {remaining} remaining", quota.name, quota.scope))
-                    })
-                    .unique(),
-            );
-            if !observed.places.iter().any(|place| matches!(place.availability, Availability::Offered | Availability::Listed)) {
-                observed.unresolved.push(format!("{} has no confirmed location", observed.sku));
-            }
-        }
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Inventory {
-    pub(crate) async fn assign(&mut self, placement: &mut Placement, document: &Document, environment: &Environment, apps: &BTreeMap<&Name, String>, deadline: Option<Instant>) {
-        let declarations = environment.machines.iter().map(|machine| (machine.id.name(), machine)).collect::<BTreeMap<_, _>>();
-        let server = |name: &Name| declarations.get(name)?.server.as_ref();
-        let endpoints = self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?))).flat_map(|(name, host)| {
-            let daemon = match &host.docker {
-                super::ssh::Docker::Available { id: Some(id), .. } => Some(id),
-                _ => None,
-            };
-            [("Linux boot", host.boot_id.as_ref()), ("Docker engine", daemon)].into_iter().filter_map(move |(kind, value)| Some(((kind, value?), [name])))
-        });
-        let groups = zirbana_document::grouped::<_, _, Vec<_>>(endpoints);
-        let overlaps = groups.into_iter().filter(|(_, names)| names.len() > 1).map(|((kind, _), names)| (names, [kind]));
-        self.failures.extend(
-            zirbana_document::grouped::<_, _, BTreeSet<_>>(overlaps)
-                .into_iter()
-                .map(|(names, kinds)| format!("Machines {} share the same {}", names.iter().format(", "), kinds.iter().format(" and "))),
-        );
-        let fixed = &placement.resources;
-        let daemons = fixed.daemons.iter().map(|daemon| {
-            let limits = daemon.limits;
-            (daemon.on.name(), Demand { daemons: 1, ..Demand::requested(1, limits.cpus, limits.memory, None) })
-        });
-        let services = fixed.instances.iter().filter_map(|instance| {
-            let Hosting::Machine { on, .. } = &instance.placed.form else { return None };
-            Some((on.name(), Demand { services: 1, ..Demand::requested(1, None, None, None) }))
-        });
-        let containers = fixed.containers.iter().map(|unit| (unit.on.name(), Demand { containers: 1, ..Demand::requested(1, None, None, None) }));
-        let reserved = daemons.chain(services).chain(containers).into_grouping_map().sum();
-        let compatible = |arches: &[Arch], image: &str| self.platforms.get(image).filter(|_| !arches.is_empty()).map(|platforms| arches.iter().any(|arch| platforms.contains(arch)));
-        let running = placement.processes.iter().map(|run| run.process.app.name()).collect::<BTreeSet<_>>();
-        let mut local = BTreeMap::<_, BTreeSet<_>>::new();
-        for app in document.apps.iter().filter(|app| running.contains(app.id.name())) {
-            for (_, _, binding) in bindings(app, &fixed.instances) {
-                match binding.map(|need| &need.instance.placed.form) {
-                    Ok(Hosting::Machine { on, .. }) => {
-                        local.entry(app.id.name()).or_default().insert(on.name());
-                    }
-                    Ok(Hosting::Vendor(_)) => {}
-                    Err(error) => self.failures.push(error.to_string()),
-                }
-            }
+    pub(crate) async fn assign(
+        &mut self,
+        requested: &Placement<Candidates, Candidates>,
+        document: &Document,
+        environment: &Environment,
+        apps: &BTreeMap<&Name, String>,
+        retained: Option<&BTreeMap<Name, Name>>,
+        deadline: Option<Instant>,
+    ) -> Option<Placement> {
+        self.quotas(environment);
+        let mut conflicting = BTreeSet::new();
+        for (names, reason) in overlaps(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?)))) {
+            conflicting.extend(names);
+            self.failures.push(reason);
         }
-        let limits = declarations
+        let images = requested
+            .resources
+            .containers
             .iter()
-            .filter_map(|(&name, declared)| {
+            .map(|container| (Workload::Container(container.id.clone()), container.image.whole()))
+            .chain(requested.processes.iter().filter_map(|process| Some((Workload::Process(process.process.clone()), apps.get(process.process.app.name())?.clone()))))
+            .collect::<BTreeMap<_, _>>();
+        let machines = environment
+            .machines
+            .iter()
+            .filter_map(|declaration| {
+                let name = declaration.id.name();
                 let machine = self.machines.get(name)?;
-                let mut limits = machine.limits(reserved.get(name).copied().unwrap_or_default(), declared);
-                limits.incompatible = apps.iter().filter(|(_, image)| compatible(machine.architectures(), image) == Some(false)).map(|(&app, _)| app.clone()).collect();
-                limits.incompatible.extend(local.iter().filter(|(_, machines)| machines.iter().any(|&needed| needed != name)).map(|(&app, _)| app.clone()));
+                let mut limits = machine.limits(declaration);
+                limits.available &= !conflicting.contains(name) && machine.constraints.is_empty();
+                let arches = machine.architectures();
+                limits.incompatible.extend(images.iter().filter_map(|(unit, image)| {
+                    let supported = self.platforms.get(image);
+                    (!supported.is_some_and(|supported| arches.iter().any(|arch| supported.contains(arch)))).then(|| unit.clone())
+                }));
                 Some((name.clone(), limits))
             })
             .collect::<BTreeMap<_, _>>();
-        if !limits.is_empty() && !placement.processes.is_empty() {
-            let result = async {
-                let schedule = Schedule::new(&placement.processes, environment, &limits).map_err(|error| error.to_string())?;
-                tokio::task::spawn_blocking(move || schedule.solve(deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now().into_std()))))
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| error.to_string())
-            }
-            .await;
-            match result {
-                Ok(assigned) => placement.processes.iter_mut().zip(assigned).for_each(|(process, on)| process.on = on),
-                Err(error) => self.unscheduled = Some(error),
-            }
-        }
-        let scheduled = match self.unscheduled {
-            Some(_) => &[][..],
-            None => placement.processes.as_slice(),
-        };
-        for process in scheduled {
-            let app = process.process.app.name();
-            for (machine, _) in &process.on {
-                self.failures.extend(
-                    local.get(app).into_iter().flatten().filter(|&&needed| machine.name() != needed).map(|needed| format!("{} on {machine} needs the Docker network on {needed}", process.process)),
-                );
-            }
-        }
-        let processes = scheduled
-            .iter()
-            .flat_map(|process| {
-                process.on.iter().map(move |(machine, copies)| {
-                    let replicas = copies.get() as u128;
-                    (machine.name(), Demand { replicas, ..Demand::requested(replicas, process.cpus, process.memory, process.gpus) })
-                })
-            })
-            .into_grouping_map()
-            .sum();
-        let images = fixed.containers.iter().map(|container| (container.on.name(), container.image.whole()));
-        let applications = scheduled.iter().flat_map(|process| {
-            let image = apps.get(process.process.app.name());
-            process.on.iter().filter_map(move |(machine, _)| Some((machine.name(), image?.clone())))
-        });
-        for (name, image) in images.chain(applications).unique() {
-            let Some(machine) = self.machines.get_mut(name) else { continue };
-            let arches = machine.architectures();
-            match compatible(arches, &image) {
-                Some(false) => machine.constraints.push(format!("image {image} has no Linux build for {}", arches.iter().format("/"))),
-                None if arches.is_empty() && self.platforms.contains_key(&image) => machine.constraints.push(format!("machine architecture unknown for {image}")),
-                _ => {}
-            }
-        }
-        let prospective = self
+        let addresses = self
             .machines
             .iter()
-            .filter(|(name, machine)| machine.quote(server(name)))
-            .flat_map(|(_, machine)| &machine.observed)
-            .filter(|offering| !offering.unavailable())
-            .flat_map(|offering| &offering.quotas);
-        let mut totals = BTreeMap::<String, BTreeMap<String, QuotaDemand>>::new();
-        for quota in prospective {
-            let remaining = quota.limit.saturating_sub(quota.used);
-            let aggregate = totals.entry(quota.scope.clone()).or_default().entry(quota.name.clone()).or_insert(QuotaDemand { required: 0, remaining });
-            aggregate.required += u128::from(quota.required);
-            aggregate.remaining = aggregate.remaining.min(remaining);
+            .filter_map(|(name, machine)| {
+                let addresses = machine.host.as_ref().and_then(ssh::Observation::addresses).or_else(|| Some(machine.server.as_ref()?.private.iter().copied().collect()))?;
+                Some((name.clone(), addresses))
+            })
+            .collect();
+        let running = requested
+            .processes
+            .iter()
+            .filter(|run| !run.once.is_task())
+            .map(|run| {
+                let running = run
+                    .on
+                    .machines
+                    .iter()
+                    .filter_map(|machine| {
+                        let name = machine.name();
+                        self.machines.get(name)?.host.as_ref()?.running.get(&run.process).map(|&count| (name.clone(), count))
+                    })
+                    .collect();
+                (Workload::Process(run.process.clone()), running)
+            })
+            .collect();
+        let pending_disk = self.machines.iter().filter_map(|(name, machine)| machine.host.as_ref()?.bootstrap.then(|| name.clone())).collect();
+        let evidence = Evidence { machines, addresses, running, pending_disk, retained: retained.cloned().unwrap_or_default(), ..Evidence::default() };
+        let plan = async {
+            let schedule = requested.schedule(document, environment, evidence).map_err(|error| error.to_string())?;
+            tokio::task::spawn_blocking(move || schedule.solve(deadline.map(|end| end.saturating_duration_since(Instant::now()))))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())
         }
-        for (id, machine) in &mut self.machines {
-            let aggregate = reserved.get(id).copied().unwrap_or_default() + processes.get(id).copied().unwrap_or_default();
-            machine.account(aggregate, server(id), &totals);
+        .await;
+        let accepted = match plan {
+            Ok(placement) => Some(placement),
+            Err(error) => {
+                self.unscheduled = Some(error.to_string());
+                None
+            }
+        };
+        for (name, demand) in accepted.iter().flat_map(demands) {
+            if let Some(machine) = self.machines.get_mut(name) {
+                machine.requested = demand;
+            }
         }
+        accepted
     }
+
+    fn quotas(&mut self, environment: &Environment) {
+        let prospective = environment
+            .machines
+            .iter()
+            .filter_map(|declared| {
+                let machine = self.machines.get(declared.id.name())?;
+                machine.observed.as_ref().filter(|offering| machine.quoted(declared) && !offering.unavailable()).map(|offering| (declared.id.name(), offering))
+            })
+            .collect::<Vec<_>>();
+        let readings = prospective.iter().flat_map(|(_, offering)| offering.quotas.iter().map(|quota| ((offering.provider, &quota.scope, &quota.name), [quota])));
+        let totals = zirbana_document::error::grouped::<_, _, Vec<_>>(readings)
+            .into_iter()
+            .map(|(scope, quotas)| {
+                let required = quotas.iter().map(|quota| u128::from(quota.required)).sum::<u128>();
+                let remaining = quotas.into_iter().map(|quota| quota.limit.saturating_sub(quota.used)).min().unwrap_or_default();
+                (scope, (required, remaining))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let shortages = prospective
+            .iter()
+            .map(|(name, offering)| {
+                let constraints = offering
+                    .quotas
+                    .iter()
+                    .filter_map(|quota| {
+                        let &(required, remaining) = totals.get(&(offering.provider, &quota.scope, &quota.name))?;
+                        (required > u128::from(remaining)).then(|| format!("{} in {} needs {required} across the environment, {remaining} remaining", quota.name, quota.scope))
+                    })
+                    .unique()
+                    .collect::<Vec<_>>();
+                ((*name).clone(), constraints)
+            })
+            .collect::<Vec<_>>();
+        shortages.into_iter().for_each(|(name, constraints)| {
+            if let Some(machine) = self.machines.get_mut(&name) {
+                machine.constraints.extend(constraints);
+            }
+        });
+    }
+}
+
+pub(crate) fn demands(placement: &Placement) -> BTreeMap<&Name, Demand> {
+    placement.allocations().map(|allocation| {
+        let mut demand = Demand::requested(allocation.copies, allocation.compute);
+        match allocation.workload {
+            Workload::Process(_) => demand.replicas = allocation.copies as u128,
+            Workload::Container(_) => demand.containers = 1,
+            Workload::Daemon(_) => demand.daemons = 1,
+            Workload::Instance(_) => demand.services = 1,
+        }
+        (allocation.machine.name(), demand)
+    }).into_grouping_map().sum().into_iter().collect()
 }

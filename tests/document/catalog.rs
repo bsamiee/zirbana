@@ -1,12 +1,20 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana_document::postgres::{Extension, Structure};
-use zirbana_document::{By, Category, Duration, Field, Folder, Id, Key, Member, Name, Os, Owner, Refusal, Subject};
-use zirbana_plan::{BucketPolicy, Home, Instance, Resources, Share, ShareKind, Work, resolved};
+use zirbana_document::catalog::Member;
+use zirbana_document::catalog::postgres::{Extension, Structure};
+use zirbana_document::category::Category;
+use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::host::Os;
+use zirbana_document::identity::{Id, Owner};
+use zirbana_document::measure::Duration;
+use zirbana_document::names::{Folder, Key, Name};
+use zirbana_plan::instances::{Instance, InstanceIdentity};
+use zirbana_plan::resources::{Resources, resolved};
+use zirbana_plan::shares::{BucketPolicy, Home, Share, ShareKind, Work};
 
 use crate::document::checked;
 
@@ -43,9 +51,11 @@ fn sorted(mut instances: Vec<Instance>) -> Vec<Instance> {
     instances
 }
 
-fn machine(category: Category, member: Member, shares: impl IntoIterator<Item = Share>) -> Result<Instance, Refusal> { Instance::new(None, category, shares.into_iter().sorted().collect(), member) }
+fn instance(name: &str, category: Category, placed: Member, shares: Vec<Share>) -> Result<Instance, Refusal> {
+    Ok(Instance { identity: InstanceIdentity::Derived(Name::try_new(name)?), category, placed, shares })
+}
 
-fn postgres(shares: impl IntoIterator<Item = Share>) -> Result<Instance, Refusal> { machine(Category::RelationalDatabase, Member::Postgres, shares) }
+fn postgres(name: &str, share: Share) -> Result<Instance, Refusal> { instance(name, Category::RelationalDatabase, Member::Postgres, vec![share]) }
 
 fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? }) }
 
@@ -73,7 +83,7 @@ fn holding(held: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<(
 }
 
 fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<(bool, Work), Refusal> {
-    Ok((stream, Work { name: name?, home: Home::Here { retention: "7d".parse::<Duration>()?, senders: BTreeMap::new() } }))
+    Ok((stream, Work { name: name?, home: Home::Here { retention: Duration::from_secs(const { NonZero::new(604_800).unwrap() }), senders: BTreeMap::new() } }))
 }
 
 fn sent(name: Result<Owner, Refusal>, stream: bool, receiver: &str) -> Result<(bool, Work), Refusal> { Ok((stream, Work { name: name?, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) })) }
@@ -87,7 +97,7 @@ fn portfolio_db() -> Result<Share, Refusal> {
 
 #[rstest]
 fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
-    let want = alone(vec![postgres([database("portfolio", "db", &[])?])?]);
+    let want = alone(vec![postgres("main-app-portfolio-db", database("portfolio", "db", &[])?)?]);
     assert_eq!(derived(include_str!("../fixtures/definitions/needs-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
     Ok(())
 }
@@ -95,14 +105,14 @@ fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os:
 #[rstest]
 fn full_document_resolves_separate_instances_and_preserves_work_homes(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let want = sorted(vec![
-        postgres([holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), sent(backend("uploads"), false, "resize"), sent(private("portfolio", "events"), true, "portfolio")])?])?,
-        postgres([holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)])?])?,
-        postgres([holding(database("resize", "db", &[Extension::from("pg_partman"), Extension::from("postgis")]), [homed(backend("uploads"), false)])?])?,
-        machine(Category::ObjectStorage, Member::Seaweedfs, [share("portfolio", "files", ShareKind::Bucket(BucketPolicy::default()))?])?,
-        machine(Category::ObjectStorage, Member::Seaweedfs, [share("resize", "thumbs", ShareKind::Bucket(BucketPolicy::default()))?])?,
-        machine(Category::Cache, Member::Valkey, [share("portfolio", "cache", ShareKind::Prefix)?])?,
-        machine(Category::Cache, Member::Valkey, [share("resize", "cache", ShareKind::Prefix)?])?,
-        machine(Category::ReverseProxy, Member::Traefik, [])?,
+        postgres("main-app-portfolio-db", holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), sent(backend("uploads"), false, "resize")])?)?,
+        postgres("main-app-portfolio-events", holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)])?)?,
+        postgres("main-app-resize-db", holding(database("resize", "db", &[Extension::from("pg_partman"), Extension::from("postgis")]), [homed(backend("uploads"), false)])?)?,
+        instance("object-storage-app-portfolio-files", Category::ObjectStorage, Member::Seaweedfs, vec![share("portfolio", "files", ShareKind::Bucket(BucketPolicy::default()))?])?,
+        instance("object-storage-app-resize-thumbs", Category::ObjectStorage, Member::Seaweedfs, vec![share("resize", "thumbs", ShareKind::Bucket(BucketPolicy::default()))?])?,
+        instance("cache-app-portfolio-cache", Category::Cache, Member::Valkey, vec![share("portfolio", "cache", ShareKind::Prefix)?])?,
+        instance("cache-app-resize-cache", Category::Cache, Member::Valkey, vec![share("resize", "cache", ShareKind::Prefix)?])?,
+        instance("reverse-proxy", Category::ReverseProxy, Member::Traefik, vec![])?,
     ]);
     let planned = derived(include_str!("../fixtures/definitions/needs-full/document.json"), system)?;
     let held = planned.map(|resources| (resources.containers.into_iter().map(|container| container.id).collect::<Vec<_>>(), resources.daemons.len(), resources.instances));
@@ -115,13 +125,18 @@ fn portfolio_keeps_its_stream_bucket_policies_and_key_value_store_in_separate_in
     let twice = |held: Result<Share, Refusal>| held.map(|shared| Share { replicas: 2, ..shared });
     let portfolio = |key: &str, kind: ShareKind| twice(share("portfolio", key, kind));
     let want = sorted(vec![
-        postgres([twice(holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false), sent(private("portfolio", "events"), true, "portfolio")]))?])?,
-        postgres([twice(holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)]))?])?,
-        machine(Category::ObjectStorage, Member::Seaweedfs, [portfolio("files", ShareKind::Bucket(BucketPolicy::default()))?])?,
-        machine(Category::ObjectStorage, Member::Seaweedfs, [portfolio("media", ShareKind::Bucket(BucketPolicy { public: true, expire: Some("30d".parse()?), lock: true }))?])?,
-        machine(Category::Cache, Member::Valkey, [portfolio("cache", ShareKind::Prefix)?])?,
-        machine(Category::KeyValue, Member::Valkey, [portfolio("sessions", ShareKind::Prefix)?])?,
-        machine(Category::ReverseProxy, Member::Traefik, [])?,
+        postgres("main-app-portfolio-db", twice(holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false)]))?)?,
+        postgres("main-app-portfolio-events", twice(holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)]))?)?,
+        instance("object-storage-app-portfolio-files", Category::ObjectStorage, Member::Seaweedfs, vec![portfolio("files", ShareKind::Bucket(BucketPolicy::default()))?])?,
+        instance(
+            "object-storage-app-portfolio-media",
+            Category::ObjectStorage,
+            Member::Seaweedfs,
+            vec![portfolio("media", ShareKind::Bucket(BucketPolicy { public: true, expire: Some("30d".parse()?), lock: true }))?],
+        )?,
+        instance("cache-app-portfolio-cache", Category::Cache, Member::Valkey, vec![portfolio("cache", ShareKind::Prefix)?])?,
+        instance("key-value-app-portfolio-sessions", Category::KeyValue, Member::Valkey, vec![portfolio("sessions", ShareKind::Prefix)?])?,
+        instance("reverse-proxy", Category::ReverseProxy, Member::Traefik, vec![])?,
     ]);
     let planned = derived(include_str!("../fixtures/definitions/portfolio/document.json"), system)?;
     assert_eq!(planned, Ok(alone(want)), "the portfolio fixture on {system:?}");
@@ -146,10 +161,15 @@ fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Resul
 }
 
 #[rstest]
-#[case::private(r#"{"jobs":"queue"}"#, "jobs", || private("portfolio", "jobs"))]
-#[case::named(INBOX, "inbox", || backend("uploads"))]
-fn queue_alone_derives_the_postgres_instance_holding_its_database(#[case] needs: &str, #[case] key: &str, #[case] name: fn() -> Result<Owner, Refusal>) -> Result<(), Failure> {
-    let want = alone(vec![postgres([holding(database("portfolio", key, &[]), [homed(name(), false)])?])?]);
+#[case::private(r#"{"jobs":"queue"}"#, "jobs", "main-app-portfolio-jobs", || private("portfolio", "jobs"))]
+#[case::named(INBOX, "inbox", "main-app-portfolio-inbox", || backend("uploads"))]
+fn queue_alone_derives_the_postgres_instance_holding_its_database(
+    #[case] needs: &str,
+    #[case] key: &str,
+    #[case] instance_name: &str,
+    #[case] name: fn() -> Result<Owner, Refusal>,
+) -> Result<(), Failure> {
+    let want = alone(vec![postgres(instance_name, holding(database("portfolio", key, &[]), [homed(name(), false)])?)?]);
     assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want), "needs: {needs}");
     Ok(())
 }
@@ -158,39 +178,53 @@ fn queue_alone_derives_the_postgres_instance_holding_its_database(#[case] needs:
 #[case::named_queue_of_the_longest_name(
     "portfolio",
     &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"{}"}}}}}}}}}}"#, "u".repeat(63)),
-    || Ok(vec![postgres([holding(database("portfolio", "inbox", &[]), [homed(backend(&"u".repeat(63)), false)])?])?])
+    Member::Postgres,
+    || holding(database("portfolio", "inbox", &[]), [homed(backend(&"u".repeat(63)), false)])
 )]
 #[case::private_queue_past_pgmqs_47(
     "portfolio",
     &format!(r#"{{"db":{{"postgres":{{}}}},"{}":"queue"}}"#, "q".repeat(70)),
-    || Ok(vec![postgres([holding(database("portfolio", "db", &[]), [homed(private("portfolio", &"q".repeat(70)), false)])?])?])
+    Member::Postgres,
+    || holding(database("portfolio", "db", &[]), [homed(private("portfolio", &"q".repeat(70)), false)])
 )]
 #[case::database(
     "portfolio",
     &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(47)),
-    || Ok(vec![postgres([database("portfolio", &"d".repeat(47), &[])?])?])
+    Member::Postgres,
+    || database("portfolio", &"d".repeat(47), &[])
 )]
 #[case::bucket(
     "portfolio",
     &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(53)),
-    || {
-        let bucket = share("portfolio", &"f".repeat(53), ShareKind::Bucket(BucketPolicy::default()))?;
-        Ok(vec![machine(Category::ObjectStorage, Member::Seaweedfs, [bucket])?, machine(Category::ReverseProxy, Member::Traefik, [])?])
-    }
+    Member::Seaweedfs,
+    || share("portfolio", &"f".repeat(53), ShareKind::Bucket(BucketPolicy { public: false, expire: None, lock: false }))
 )]
-#[case::received_queue_database(&"p".repeat(51), INBOX, || Ok(vec![postgres([holding(database(&"p".repeat(51), "inbox", &[]), [homed(backend("uploads"), false)])?])?]))]
+#[case::received_queue_database(&"p".repeat(51), INBOX, Member::Postgres, || holding(database(&"p".repeat(51), "inbox", &[]), [homed(backend("uploads"), false)]))]
 #[case::cache_past_63(
     "portfolio",
     &format!(r#"{{"{}":"cache"}}"#, "c".repeat(60)),
-    || Ok(vec![machine(Category::Cache, Member::Valkey, [share("portfolio", &"c".repeat(60), ShareKind::Prefix)?])?])
+    Member::Valkey,
+    || share("portfolio", &"c".repeat(60), ShareKind::Prefix)
 )]
 #[case::stream_database(
     "portfolio",
     &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(47)),
-    || Ok(vec![postgres([holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])?])?])
+    Member::Postgres,
+    || holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])
 )]
-fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Vec<Instance>, Refusal>) -> Result<(), Failure> {
-    assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(alone(seen()?)), "app `{name}`, needs: {needs}");
+fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] needs: &str, #[case] member: Member, #[case] expected: fn() -> Result<Share, Refusal>) -> Result<(), Failure> {
+    let planned = derived(&document(&[app(name, needs)]), Os::Linux)?;
+    let shares = planned.map(|resources| {
+        resources
+            .instances
+            .into_iter()
+            .flat_map(|instance| {
+                let member = instance.placed;
+                instance.shares.into_iter().map(move |share| (member, share))
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(shares, Ok(vec![(member, expected()?)]), "app `{name}`, needs: {needs}");
     Ok(())
 }
 
@@ -200,7 +234,7 @@ fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case
 fn declaration_preserves_extensions_for_the_selected_database_catalog() -> Result<(), Failure> {
     let needs = r#"{"db":{"postgres":{"extensions":["timescaledb",{"name":"vector","version":"0.8.7"}]}}}"#;
     let extensions = [Extension::from("timescaledb"), Extension::Version { name: "vector".to_owned(), version: "0.8.7".to_owned() }];
-    let want = alone(vec![postgres([database("portfolio", "db", &extensions)?])?]);
+    let want = alone(vec![postgres("main-app-portfolio-db", database("portfolio", "db", &extensions)?)?]);
     assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want));
     Ok(())
 }

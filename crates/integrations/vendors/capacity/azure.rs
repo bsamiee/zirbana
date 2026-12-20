@@ -11,11 +11,13 @@ use reqwest::Url;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use zirbana_document::azure::VirtualMachine;
+use zirbana_document::provider::azure::VirtualMachine;
 
 use crate::azure::{ResourceManager, resource};
-use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, PriceScope, Quota, Storage};
-use crate::{Provider, VendorsError, client, pages, sdk};
+use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, Storage};
+use crate::account::Provider;
+use crate::error::{VendorsError, sdk};
+use crate::http::{client, pages};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -192,7 +194,7 @@ async fn prices(region: &str, size: &str) -> Result<(Vec<Price>, Vec<String>), V
             let effective = date.map_or_else(String::new, |date| format!(", effective {date}"));
             let product = format!("{} / {} / {} ({}, meter {}{effective})", rate.product_name, rate.sku_name, rate.meter_name, rate.sku_id, rate.meter_id);
             let key = (rate.sku_id, rate.meter_id, rate.currency_code.clone());
-            (key, Price { product, scope: PriceScope::Public, currency: rate.currency_code, amount: rate.retail_price, charge: Charge::Usage, period: Period::Hour, count: 1, first_amount: None })
+            (key, Price::public(product, rate.currency_code, rate.retail_price, Charge::Usage, Period::Hour))
         })
         .collect::<BTreeMap<_, _>>()
         .into_values()
@@ -200,7 +202,7 @@ async fn prices(region: &str, size: &str) -> Result<(Vec<Price>, Vec<String>), V
     Ok((prices, unresolved))
 }
 
-pub(super) async fn observe(machine: &VirtualMachine, manager: &ResourceManager) -> Result<Offering, VendorsError> {
+pub async fn observe(machine: &VirtualMachine, manager: &ResourceManager) -> Result<Offering, VendorsError> {
     let region = machine.region.to_ascii_lowercase();
     let url = resource(&machine.subscription, &["providers", "Microsoft.Compute", "locations", &region, "usages"], "2026-04-01")?;
     let usage = async {
@@ -226,10 +228,10 @@ pub(super) async fn observe(machine: &VirtualMachine, manager: &ResourceManager)
     };
     let (catalog, (usage, usage_failure)) = future::join(catalog, usage).await;
     let (sku, prices) = catalog?;
-    let (Hardware { vcpus, memory_bytes, gpus, architectures, .. }, cores, storage) = hardware(&sku, &region, machine.zone.as_deref());
+    let (hardware, cores, storage) = hardware(&sku, &region, machine.zone.as_deref());
     let usage_by_name = usage.iter().filter_map(|row| Some((row.name.value.as_ref()?.to_ascii_lowercase(), row))).collect::<BTreeMap<_, _>>();
     let requirements = [(Some("virtualMachines"), Some(1)), (Some("cores"), cores), (sku.family.as_deref(), cores)];
-    let scope = format!("azure/{}/{region}", machine.subscription.to_ascii_lowercase());
+    let scope = QuotaScope { account: machine.subscription.to_ascii_lowercase(), region: Some(region) };
     let required = requirements.into_iter().map(|(key, requested)| {
         let key = key.ok_or_else(|| "Azure did not report the VM family".to_owned())?;
         let missing = || format!("Azure did not report usable {key} capacity");
@@ -247,21 +249,14 @@ pub(super) async fn observe(machine: &VirtualMachine, manager: &ResourceManager)
     pricing_unresolved.extend((prices.is_empty() && pricing_unresolved.is_empty()).then(|| "Azure did not report a standard Linux consumption rate for this SKU and region".to_owned()));
     let unresolved = unresolved.into_iter().chain(usage_failure.map(|error| error.to_string())).collect();
     let name = sku.name.as_deref().unwrap_or(&machine.size);
-    let catalog_free_tier_eligible = Some(matches!(name.to_ascii_lowercase().as_str(), "standard_b1s" | "standard_b2ats_v2" | "standard_b2pts_v2"));
     Ok(Offering {
-        provider: Provider::Azure,
-        sku: name.to_owned(),
-        vcpus,
-        sustained_vcpus: None,
-        catalog_free_tier_eligible,
-        memory_bytes,
-        gpus,
-        architectures,
+        hardware,
         quotas,
         unresolved,
         storage,
         places: places(&sku, machine),
         prices,
         pricing_unresolved,
+        ..Offering::new(Provider::Azure, name.to_owned())
     })
 }

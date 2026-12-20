@@ -38,9 +38,9 @@ use nonempty_collections::NEVec;
 use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::task;
-use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, Subfolder, kept};
 
-use crate::{ImageError, SnapshotRefusal, closure};
+use crate::closure;
+use crate::error::{ImageError, SnapshotRefusal};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -65,6 +65,7 @@ pub struct Snapshot {
 #[derive(Debug)]
 pub struct WorkingTree {
     tree: ObjectId,
+    project: ObjectId,
     prefix: PathBuf,
     checkout: PathBuf,
     repository: PathBuf,
@@ -106,41 +107,50 @@ where F: FnMut(&BStr, &EntryRef<'_>) -> ControlFlow<(), bool>
 }
 
 impl WorkingTree {
-    pub async fn capture(home: &Path, folder: &Path) -> Result<Self, NEVec<ImageError>> {
-        capture(home, folder, Vec::new(), |repo, Captured { tree, prefix, refused, .. }, _| {
-            Ok(Ok(Self { tree, prefix, checkout: repo.git_dir().to_owned(), repository: repo.common_dir().to_owned(), refused }))
+    #[must_use]
+    pub fn identity(&self) -> (ObjectId, &Path) { (self.project, &self.prefix) }
+
+    pub async fn capture(cache: &Path, folder: &Path) -> Result<Self, NEVec<ImageError>> {
+        capture(cache, folder, Vec::new(), |repo, Captured { tree, prefix, refused, .. }, _| {
+            let project = match prefix.as_os_str().is_empty() {
+                true => tree,
+                false =>
+                    repo.find_tree(tree)?.lookup_entry_by_path(&prefix)?.filter(|entry| entry.mode().is_tree()).map_or_else(|| ObjectId::empty_tree(repo.object_hash()), |entry| entry.object_id()),
+            };
+            Ok(Ok(Self { tree, project, prefix, checkout: repo.git_dir().to_owned(), repository: repo.common_dir().to_owned(), refused }))
         })
         .await
     }
 
     pub async fn closure_files(&self) -> Result<BTreeMap<String, Vec<u8>>, ImageError> {
-        let (location, prefix, tree) = (self.checkout.clone(), self.prefix.clone(), self.tree);
+        let (location, project) = (self.checkout.clone(), self.project);
         task::spawn_blocking(move || -> Result<_, ImageError> {
             let repository = gix::open(location)?;
-            let root = repository.find_tree(tree)?;
-            let selected = if prefix.as_os_str().is_empty() { Some(root) } else { root.lookup_entry_by_path(prefix)?.map(|entry| repository.find_tree(entry.object_id())).transpose()? };
-            selected.map_or_else(
-                || Ok(BTreeMap::new()),
-                |subtree| {
-                    let mut inputs = Vec::new();
-                    let observe = |path: &BStr, entry: &EntryRef<'_>| {
-                        let directory = entry.mode.is_tree();
-                        if (directory || entry.mode.is_blob()) && closure::reads(Path::new(OsStr::from_bytes(path)), directory) {
-                            inputs.push((path.to_owned(), (!directory).then(|| entry.oid.to_owned())));
+            let mut inputs = BTreeMap::new();
+            let mut failure = None;
+            let observe = |path: &BStr, entry: &EntryRef<'_>| {
+                let directory = entry.mode.is_tree();
+                match (directory || entry.mode.is_blob()) && closure::reads(Path::new(OsStr::from_bytes(path)), directory) {
+                    true => {
+                        let decoded = path.to_str().map_err(|source| ImageError::Io(io::Error::new(io::ErrorKind::InvalidData, source)));
+                        let input = decoded.and_then(|text| {
+                            let bytes = (!directory).then(|| repository.find_blob(entry.oid.to_owned()).map(|mut contents| contents.take_data())).transpose()?.unwrap_or_default();
+                            inputs.insert(text.to_owned(), bytes);
+                            Ok(())
+                        });
+                        match input {
+                            Ok(()) => ControlFlow::Continue(true),
+                            Err(error) => {
+                                failure = Some(error);
+                                ControlFlow::Break(())
+                            }
                         }
-                        ControlFlow::Continue(true)
-                    };
-                    subtree.traverse().depthfirst(&mut TreeEntries { paths: Recorder::default(), observe })?;
-                    inputs
-                        .into_iter()
-                        .map(|(path, blob)| {
-                            let text = path.to_str().map_err(|source| io::Error::new(io::ErrorKind::InvalidData, source))?.to_owned();
-                            let bytes = blob.map(|id| repository.find_blob(id).map(|mut contents| contents.take_data())).transpose()?.unwrap_or_default();
-                            Ok((text, bytes))
-                        })
-                        .collect()
-                },
-            )
+                    }
+                    false => ControlFlow::Continue(true),
+                }
+            };
+            repository.find_tree(project)?.traverse().depthfirst(&mut TreeEntries { paths: Recorder::default(), observe })?;
+            failure.map_or(Ok(inputs), Err)
         })
         .await
         .map_err(io::Error::from)?
@@ -148,6 +158,13 @@ impl WorkingTree {
 
     pub async fn scoped(&self, inputs: BTreeSet<PathBuf>) -> Result<Snapshot, NEVec<ImageError>> {
         let (directory, prefix, tree) = (self.repository.clone(), self.prefix.clone(), self.tree);
+        let inputs = inputs
+            .into_iter()
+            .map(|path| match path.normalize_lexically() {
+                Ok(normal) if normal.is_relative() => Ok(normal.components().filter(|&part| part != std::path::Component::CurDir).collect::<PathBuf>()),
+                Ok(_) | Err(_) => Err(ImageError::Escapes { path }),
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
         let whole = inputs.contains(Path::new(""));
         let paths = inputs
             .iter()
@@ -242,20 +259,19 @@ impl Entry {
     }
 
     #[must_use]
-    pub fn ended(self, now: Timestamp) -> bool {
-        let previous = now.as_second().saturating_sub(SignedDuration::from_mins(HOUSEKEEPING_MINUTES.into()).as_secs());
+    pub fn ended(self, now: Timestamp, retention: SignedDuration) -> bool {
         match self {
             Self::Standing => false,
             Self::Gone => true,
-            Self::Staging { modified } => modified.as_second() < previous,
+            Self::Staging { modified } => now.duration_since(modified) > retention,
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Result<Snapshot, NEVec<ImageError>> {
-    capture(home, folder, pathspecs, |mut repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }, handle| {
+pub async fn snapshot(cache: &Path, folder: &Path, pathspecs: Vec<String>) -> Result<Snapshot, NEVec<ImageError>> {
+    capture(cache, folder, pathspecs, |mut repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }, handle| {
         let (submodules, failures) = {
             let index = repo.index_or_empty()?;
             let mut pathspec = repo.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
@@ -273,7 +289,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
 }
 
 async fn capture<T: Send + 'static>(
-    home: &Path,
+    cache: &Path,
     folder: &Path,
     pathspecs: Vec<String>,
     finish: impl FnOnce(Repository, Captured, &Handle) -> Result<Result<T, NEVec<ImageError>>, ImageError> + Send + 'static,
@@ -318,7 +334,7 @@ async fn capture<T: Send + 'static>(
                 let mut config = gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)?;
                 config.set_raw_value(Core::BARE, "false")?;
                 config.set_raw_value(Core::WORKTREE, folder.as_os_str().as_bytes().as_bstr())?;
-                zirbana_docker::staged(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
+                zirbana_docker::download::staged(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
                 match fs_err::rename(&staged, keeping) {
                     Err(error) if matches!(error.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists) => Ok(()),
                     renamed => Ok(renamed?),
@@ -476,7 +492,7 @@ async fn capture<T: Send + 'static>(
         Ok((repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }))
     }
     let folder = fs_err::tokio::canonicalize(folder).await.map_err(ImageError::from)?;
-    let keeping = kept(EngineHome::User(home), Own::Snapshot { key: &hex::encode(Hash::hash(folder.as_os_str().as_bytes())) });
+    let keeping = cache.join(hex::encode(Hash::hash(folder.as_os_str().as_bytes())));
     let handle = Handle::current();
     let captured = task::spawn_blocking(move || {
         let (repo, captured) = take(&folder, &keeping, &pathspecs, &handle)?;
@@ -620,26 +636,31 @@ fn name_snapshot(repo: &mut Repository, tree: ObjectId, head: ObjectId, revision
 }
 
 pub async fn read_entries(folder: PathBuf, kind: fn(&FileType) -> bool, judged: fn(&Path) -> Result<Option<bool>, ImageError>) -> Result<BTreeMap<String, Entry>, ImageError> {
-    let reading = task::spawn_blocking(move || -> Result<BTreeMap<String, Entry>, ImageError> {
+    task::spawn_blocking(move || {
         let listed = match fs_err::read_dir(&folder) {
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
-            listed => Some(listed?),
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            listed => listed?,
         };
-        let paths = listed
-            .into_iter()
-            .flatten()
-            .map(|read| {
-                let entry = read?;
-                Ok((entry.path(), kind(&entry.file_type()?)))
+        listed
+            .filter_map(|read| {
+                let entry: Result<_, ImageError> = (|| {
+                    let entry = read?;
+                    let chosen = kind(&entry.file_type()?);
+                    let path = entry.path();
+                    match path.file_name().and_then(OsStr::to_str).filter(|_| chosen) {
+                        Some(key) => Ok(Some((key.to_owned(), Entry::read(&path, judged(&path)?)?))),
+                        None => Ok(None),
+                    }
+                })();
+                entry.transpose()
             })
-            .collect::<io::Result<Vec<_>>>()?;
-        let named = paths.into_iter().filter(|(_, kept)| *kept).filter_map(|(path, _)| Some((path.file_name()?.to_str()?.to_owned(), path)));
-        named.map(|(key, path)| Ok((key, Entry::read(&path, judged(&path)?)?))).collect()
-    });
-    reading.await.map_err(io::Error::from)?
+            .collect()
+    })
+    .await
+    .map_err(io::Error::from)?
 }
 
-pub async fn read_snapshots(home: EngineHome<'_>) -> Result<BTreeMap<String, Entry>, ImageError> {
+pub async fn read_snapshots(cache: &Path) -> Result<BTreeMap<String, Entry>, ImageError> {
     let walked = |repository: &Path| -> Result<Option<bool>, ImageError> {
         let config = repository.join("config");
         let file = fs_err::exists(&config)?.then(|| gix::config::File::from_path_no_includes(config, gix::config::Source::Local)).transpose()?;
@@ -648,11 +669,11 @@ pub async fn read_snapshots(home: EngineHome<'_>) -> Result<BTreeMap<String, Ent
             None => Ok(None),
         }
     };
-    read_entries(kept(home, Own::In(Subfolder::Snapshots)), FileType::is_dir, walked).await
+    read_entries(cache.to_owned(), FileType::is_dir, walked).await
 }
 
-pub async fn remove_snapshots(home: EngineHome<'_>, keys: BTreeSet<String>, bound: NonZero<usize>) -> Result<(), NEVec<ImageError>> {
-    let removals = stream::iter(keys).map(async |key| match fs_err::tokio::remove_dir_all(kept(home, Own::Snapshot { key: &key })).await {
+pub async fn remove_snapshots(cache: &Path, keys: BTreeSet<String>, bound: NonZero<usize>) -> Result<(), NEVec<ImageError>> {
+    let removals = stream::iter(keys).map(async |key| match fs_err::tokio::remove_dir_all(cache.join(key)).await {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed.map_err(ImageError::from),
     });

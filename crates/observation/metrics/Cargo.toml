@@ -4,8 +4,9 @@
 name = "zirbana-metrics"
 version.workspace = true
 edition.workspace = true
-description = "Project container measurements and OpenTelemetry export"
-publish = false
+license.workspace = true
+repository.workspace = true
+description = "Workload observation, availability, and OpenTelemetry export"
 
 # --- [TARGETS] --------------------------------------------------------------------------
 
@@ -15,25 +16,42 @@ test = false
 doctest = false
 bench = false
 
+# --- [FEATURES] -------------------------------------------------------------------------
+
+[features]
+default = ["docker", "postgres"]
+docker = ["dep:bollard"]
+postgres = ["dep:sqlx", "sqlx/postgres"]
+history = ["dep:sqlx", "sqlx/sqlite", "dep:uuid", "dep:itertools"]
+receiver = ["history", "dep:axum", "dep:flate2", "dep:prometheus-client", "dep:tracing", "dep:tonic-types", "tokio/net", "tokio/rt"]
+
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
 [dependencies]
-bollard.workspace = true
-bollard-stubs.workspace = true
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"], optional = true }
+bollard = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+itertools = { workspace = true, features = ["use_std"], optional = true }
 futures = { workspace = true, features = ["alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-opentelemetry.workspace = true
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"] }
+opentelemetry = { workspace = true, features = ["trace"] }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
-opentelemetry_sdk.workspace = true
 percent-encoding.workspace = true
+prometheus-client = { workspace = true, optional = true }
 prost.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["json"], optional = true }
+uuid = { workspace = true, optional = true }
+strum = { workspace = true, features = ["std"] }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tonic = { workspace = true, features = ["tls-native-roots", "tls-ring"] }
+tonic-types = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 url.workspace = true
-zirbana-docker.workspace = true
-zirbana-document.workspace = true
 
 # --- [LINTS] ----------------------------------------------------------------------------
 

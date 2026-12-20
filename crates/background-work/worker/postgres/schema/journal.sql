@@ -94,7 +94,7 @@ begin
     if not found then
         return 0;
     end if;
-    update zirbana.job j set visible_at = zirbana.visible(null) from zirbana.op o
+    update zirbana.job j set visible_at = least(j.visible_at, zirbana.visible(null)) from zirbana.op o
         where o.job = j.id and o.kind = 'wait' and o.phase = 'pending' and o.name = emitted.name
           and j.queue = emitted.queue and j.state = 'waiting' and j.delivery is null;
     get diagnostics woken = row_count;

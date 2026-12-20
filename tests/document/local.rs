@@ -5,12 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::{nebts, nev};
 use oci_spec::distribution::Reference;
 use rstest::rstest;
-use zirbana_document::{
-    Attempts, Binary, By, CommandLine, Container, Daemon, Docker, DockerStart, DocumentError, Field, Id, Keep, Kind, Lifetime, Limits, Local, Logs, Name, Probe, Program, Ready, Refusal, Restart,
-    Rule, Scope, Signal, Size, Start, Stop, Subject,
-};
+use zirbana_document::catalog::MemberOverride;
+use zirbana_document::error::{By, DocumentError, Field, Refusal, Rule, Subject};
+use zirbana_document::host::Scope;
+use zirbana_document::identity::{Id, Kind};
+use zirbana_document::local::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program};
+use zirbana_document::measure::Size;
+use zirbana_document::names::Name;
+use zirbana_document::process::{Attempts, Keep, Lifetime, Probe, Ready, Restart, Signal, Start, Stop};
 
-use crate::document::{assert_refusals, assert_refused_at, checked, decode, directory, thing};
+use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
 fn with_local(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"tools","local":{fields}}}"#) }
 
@@ -18,7 +22,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
 
 #[rstest]
 #[case::every_field_stated(
-    r#"{"docker":{"cpus":2,"memory":"18446744073709551615 B","start":"login"},
+    r#"{"members":["redis"],"docker":{"cpus":2,"memory":"18446744073709551615 B","start":"login"},
         "containers":[{"id":"container:search","image":"getmeili/meilisearch:v1.13","command":["serve","--port","8080"],"env":{"MODE":"a"},"lifetime":"ephemeral",
                        "keep":{"start":"manual","restart":"never","attempts":"unlimited","ready":{"tcp":8080},"stop":{"signal":"QUIT","within":"1m"}},
                        "port":8080,"logs":{"maxSize":"20 MB","maxFiles":3}}],
@@ -27,6 +31,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                     "keep":{"start":"boot","restart":"always","attempts":3,"ready":"notify"}},
                    {"id":"daemon:net","command":["/usr/sbin/net"]}]}"#,
     || Ok(Local {
+        members: vec![MemberOverride::Redis],
         postgres: BTreeMap::new(),
         docker: Docker { cpus: Some(const { NonZero::new(2).unwrap() }), memory: Some(Size(NonZero::<u64>::MAX)), start: Some(DockerStart::Login) },
         containers: vec![Container {
@@ -53,7 +58,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                 binary: Binary::File("./bin/sync".to_owned()),
                 scope: Some(Scope::System),
                 env: BTreeMap::from([("PATH".parse()?, "/opt/bin".to_owned()), ("_LOG9".parse()?, "x".to_owned())]),
-                cwd: directory("/srv/sync")?,
+                cwd: Some("/srv/sync".parse()?),
                 user: Some("_sync".parse()?),
                 limits: Limits { memory: Some(Size(const { NonZero::new(1 << 30).unwrap() })), cpus: Some(const { NonZero::new(2).unwrap() }), files: Some(const { NonZero::new(4096).unwrap() }) },
                 after: BTreeSet::from([Id::try_from(Name::try_new("net")?)?]),
@@ -81,6 +86,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
 #[case::every_field_left_out(
     r#"{"containers":[{"id":"container:search","image":"busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6"}],"daemons":[{"id":"daemon:sync","command":["sync"]}]}"#,
     || Ok(Local {
+        members: Vec::new(),
         postgres: BTreeMap::new(),
         docker: Docker { cpus: None, memory: None, start: None },
         containers: vec![Container {
@@ -120,51 +126,68 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 }
 
 #[rstest]
-#[case::field_local_does_not_hold(r#"{"machines":[]}"#, "local.machines")]
-#[case::docker_start_outside_its_words(r#"{"docker":{"start":"always"}}"#, "local.docker.start")]
-#[case::memory_of_no_bytes(r#"{"docker":{"memory":"0"}}"#, "local.docker.memory")]
-#[case::memory_past_the_largest_count_in_a_fraction(r#"{"docker":{"memory":"16.5 EiB"}}"#, "local.docker.memory")]
-#[case::container_field_it_does_not_hold(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","restart":"always"}]}"#, "local.containers[0].restart")]
-#[case::container_variable_twice(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE":"a","MODE":"b"}}]}"#, "local.containers[0].env")]
-#[case::container_variable_holding_an_equals_sign(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE=x":"a"}}]}"#, "local.containers[0].env.MODE=x")]
-#[case::container_value_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE":"a\u0000b"}}]}"#, "local.containers[0].env.MODE")]
-#[case::container_argument_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","command":["serve","a\u0000b"]}]}"#, "local.containers[0].command[1]")]
-#[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","lifetime":"forever"}]}"#, "local.containers[0].lifetime")]
+#[case::field_local_does_not_hold(r#"{"machines":[]}"#, "local.machines", "unknown field `machines`")]
+#[case::docker_start_outside_its_words(r#"{"docker":{"start":"always"}}"#, "local.docker.start", "unknown variant `always`")]
+#[case::memory_of_no_bytes(r#"{"docker":{"memory":"0"}}"#, "local.docker.memory", "`0` is not a size above zero")]
+#[case::memory_past_the_largest_count_in_a_fraction(r#"{"docker":{"memory":"16.5 EiB"}}"#, "local.docker.memory", "`16.5 EiB` is not a size above zero")]
+#[case::container_field_it_does_not_hold(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","restart":"always"}]}"#, "local.containers[0].restart", "unknown field `restart`")]
+#[case::container_variable_twice(
+    r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE":"a","MODE":"b"}}]}"#,
+    "local.containers[0].env",
+    "invalid entry: found duplicate key"
+)]
+#[case::container_variable_holding_an_equals_sign(
+    r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE=x":"a"}}]}"#,
+    "local.containers[0].env.MODE=x",
+    "`MODE=x` is not a container"
+)]
+#[case::container_value_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE":"a\u0000b"}}]}"#, "local.containers[0].env.MODE", "`a\0b` is not text")]
+#[case::container_argument_holding_a_nul(
+    r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","command":["serve","a\u0000b"]}]}"#,
+    "local.containers[0].command[1]",
+    "`a\0b` is not text"
+)]
+#[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","lifetime":"forever"}]}"#, "local.containers[0].lifetime", "unknown variant `forever`")]
 #[case::renew_as_a_tagged_word(
     r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","lifetime":{"expiring":{"time":"2d","renew":{"activity":null}}}}]}"#,
-    "local.containers[0].lifetime.expiring.renew.activity"
+    "local.containers[0].lifetime.expiring.renew.activity",
+    "invalid type: map, expected a bare word"
 )]
-#[case::daemon_with_a_lifetime(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"lifetime":"stable"}]}"#, "local.daemons[0].lifetime")]
-#[case::command_of_no_program(r#"{"daemons":[{"id":"daemon:sync","command":[]}]}"#, "local.daemons[0].command")]
-#[case::program_a_supervisor_refuses(r#"{"daemons":[{"id":"daemon:sync","command":["bin/sync","a"]}]}"#, "local.daemons[0].command[0]")]
-#[case::variable_after_a_digit(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"env":{"1LOG":"a"}}]}"#, "local.daemons[0].env.1LOG")]
-#[case::binary_file_holding_a_nul(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":"./bin/sy\u0000nc"}}]}"#, "local.daemons[0].binary.file")]
-#[case::binary_file_beside_another_key(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":"./sync","mode":"0755"}}]}"#, "local.daemons[0].binary")]
-#[case::after_one_daemon_twice(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn","daemon:vpn"]}]}"#, "local.daemons[0].after")]
-#[case::cwd_from_a_folder_inside(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"srv/sync"}]}"#, "local.daemons[0].cwd")]
-#[case::cwd_through_a_parent(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"/srv/../sync"}]}"#, "local.daemons[0].cwd")]
-#[case::cwd_ending_in_a_space(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"/srv/sync "}]}"#, "local.daemons[0].cwd")]
-#[case::user_holding_a_colon(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"sy:nc"}]}"#, "local.daemons[0].user")]
-#[case::user_of_digits(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"1001"}]}"#, "local.daemons[0].user")]
-#[case::daemon_logs_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":null}]}"#, "local.daemons[0].logs")]
-#[case::no_active_log(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":0}}]}"#, "local.daemons[0].logs.maxFiles")]
-fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&with_local(fields), decode, path, "local"); }
+#[case::daemon_with_a_lifetime(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"lifetime":"stable"}]}"#, "local.daemons[0].lifetime", "unknown field `lifetime`")]
+#[case::command_of_no_program(r#"{"daemons":[{"id":"daemon:sync","command":[]}]}"#, "local.daemons[0].command", "invalid length 0, expected a program")]
+#[case::program_a_supervisor_refuses(r#"{"daemons":[{"id":"daemon:sync","command":["bin/sync","a"]}]}"#, "local.daemons[0].command[0]", "`bin/sync` is not a program")]
+#[case::variable_after_a_digit(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"env":{"1LOG":"a"}}]}"#, "local.daemons[0].env.1LOG", "`1LOG` is not a variable name")]
+#[case::binary_file_holding_a_nul(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":"./bin/sy\u0000nc"}}]}"#, "local.daemons[0].binary.file", "`./bin/sy\0nc` is not text")]
+#[case::binary_file_beside_another_key(
+    r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":"./sync","mode":"0755"}}]}"#,
+    "local.daemons[0].binary",
+    "invalid length 2, expected one key naming a variant"
+)]
+#[case::after_one_daemon_twice(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn","daemon:vpn"]}]}"#, "local.daemons[0].after", "invalid entry: found duplicate value")]
+#[case::cwd_from_a_folder_inside(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"srv/sync"}]}"#, "local.daemons[0].cwd", "`srv/sync` is not a folder to run in")]
+#[case::cwd_through_a_parent(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"/srv/../sync"}]}"#, "local.daemons[0].cwd", "`/srv/../sync` is not a folder to run in")]
+#[case::cwd_ending_in_a_space(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"cwd":"/srv/sync "}]}"#, "local.daemons[0].cwd", "`/srv/sync ` is not a folder to run in")]
+#[case::user_holding_a_colon(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"sy:nc"}]}"#, "local.daemons[0].user", "`sy:nc` is not a user name")]
+#[case::user_of_digits(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":"1001"}]}"#, "local.daemons[0].user", "`1001` is not a user name")]
+#[case::daemon_logs_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":null}]}"#, "local.daemons[0].logs", "invalid type: null")]
+#[case::no_active_log(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":0}}]}"#, "local.daemons[0].logs.maxFiles", "invalid value: integer `0`")]
+fn invalid_local_field_reports_what_it_rejected(#[case] fields: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(&with_local(fields), path, reason); }
 
 #[rstest]
-#[case::field_keep_does_not_hold(r#"{"backoff":"10s"}"#, "local.daemons[0].keep.backoff")]
-#[case::no_attempts(r#"{"attempts":0}"#, "local.daemons[0].keep.attempts")]
-#[case::attempts_past_the_most(r#"{"attempts":4294967296}"#, "local.daemons[0].keep.attempts")]
-#[case::ready_with_two_probes(r#"{"ready":{"http":"/health","tcp":9100}}"#, "local.daemons[0].keep.ready")]
-#[case::ready_with_no_probe(r#"{"ready":{"within":"30s"}}"#, "local.daemons[0].keep.ready")]
-#[case::http_of_null_beside_tcp(r#"{"ready":{"http":null,"tcp":5432}}"#, "local.daemons[0].keep.ready.http")]
-#[case::probe_with_a_field_it_does_not_hold(r#"{"ready":{"http":"/health","port":9100}}"#, "local.daemons[0].keep.ready.port")]
-#[case::http_port_with_a_sign(r#"{"ready":{"http":":+9100/health"}}"#, "local.daemons[0].keep.ready.http")]
-#[case::http_path_with_a_space(r#"{"ready":{"http":"/he alth"}}"#, "local.daemons[0].keep.ready.http")]
-#[case::signal_with_its_prefix(r#"{"stop":{"signal":"SIGTERM"}}"#, "local.daemons[0].keep.stop.signal")]
-#[case::time_of_zero(r#"{"stop":{"within":"0s"}}"#, "local.daemons[0].keep.stop.within")]
-#[case::time_finer_than_a_microsecond(r#"{"stop":{"within":"1s 1ns"}}"#, "local.daemons[0].keep.stop.within")]
-#[case::exec_word_holding_a_nul(r#"{"ready":{"exec":["check","a\u0000b"]}}"#, "local.daemons[0].keep.ready.exec[1]")]
-fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &str) { assert_refused_at(&with_keep(keep), decode, path, "keep"); }
+#[case::field_keep_does_not_hold(r#"{"backoff":"10s"}"#, "local.daemons[0].keep.backoff", "unknown field `backoff`")]
+#[case::no_attempts(r#"{"attempts":0}"#, "local.daemons[0].keep.attempts", "invalid value: integer `0`")]
+#[case::attempts_past_the_most(r#"{"attempts":4294967296}"#, "local.daemons[0].keep.attempts", "invalid value: integer `4294967296`")]
+#[case::ready_with_two_probes(r#"{"ready":{"http":"/health","tcp":9100}}"#, "local.daemons[0].keep.ready", "invalid value: map, expected `notify`, or one probe")]
+#[case::ready_with_no_probe(r#"{"ready":{"within":"30s"}}"#, "local.daemons[0].keep.ready", "invalid value: map, expected `notify`, or one probe")]
+#[case::http_of_null_beside_tcp(r#"{"ready":{"http":null,"tcp":5432}}"#, "local.daemons[0].keep.ready.http", "invalid type: null")]
+#[case::probe_with_a_field_it_does_not_hold(r#"{"ready":{"http":"/health","port":9100}}"#, "local.daemons[0].keep.ready.port", "unknown field `port`")]
+#[case::http_port_with_a_sign(r#"{"ready":{"http":":+9100/health"}}"#, "local.daemons[0].keep.ready.http", "`:+9100/health` is not where an HTTP probe asks")]
+#[case::http_path_with_a_space(r#"{"ready":{"http":"/he alth"}}"#, "local.daemons[0].keep.ready.http", "`/he alth` is not a path")]
+#[case::signal_with_its_prefix(r#"{"stop":{"signal":"SIGTERM"}}"#, "local.daemons[0].keep.stop.signal", "unknown variant `SIGTERM`")]
+#[case::time_of_zero(r#"{"stop":{"within":"0s"}}"#, "local.daemons[0].keep.stop.within", "`0s` is not a span of time above zero")]
+#[case::time_finer_than_a_microsecond(r#"{"stop":{"within":"1s 1ns"}}"#, "local.daemons[0].keep.stop.within", "`1s 1ns` is not a span of time above zero")]
+#[case::exec_word_holding_a_nul(r#"{"ready":{"exec":["check","a\u0000b"]}}"#, "local.daemons[0].keep.ready.exec[1]", "`a\0b` is not text")]
+fn invalid_daemon_policy_reports_what_it_rejected(#[case] keep: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(&with_keep(keep), path, reason); }
 
 #[rstest]
 #[case::path_from_a_folder_inside("bin/sync")]
@@ -185,10 +208,10 @@ fn program_a_supervisor_refuses_is_refused_as_written(#[case] text: String) {
 }
 
 #[rstest]
-#[case::name_of_255_bytes("a".repeat(255), |program: &Program| matches!(program, Program::Bare(_)))]
-#[case::name_with_a_space_a_percent_a_dollar_and_inner_marks("my sync%$x-y@z", |program: &Program| matches!(program, Program::Bare(_)))]
-#[case::path_of_1023_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(254)), |program: &Program| matches!(program, Program::Absolute(_)))]
-#[case::path_through_a_parent_to_a_name_after_a_dash("/opt/my app/../bin/-sync", |program: &Program| matches!(program, Program::Absolute(_)))]
+#[case::name_of_255_bytes("a".repeat(255), |program: &Program| program.bare().is_some())]
+#[case::name_with_a_space_a_percent_a_dollar_and_inner_marks("my sync%$x-y@z", |program: &Program| program.bare().is_some())]
+#[case::path_of_1023_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(254)), |program: &Program| program.bare().is_none())]
+#[case::path_through_a_parent_to_a_name_after_a_dash("/opt/my app/../bin/-sync", |program: &Program| program.bare().is_none())]
 fn program_within_every_limit_decodes_to_its_form(#[case] text: String, #[case] form: fn(&Program) -> bool) -> Result<(), Refusal> {
     let program = text.parse::<Program>()?;
     assert_eq!((form(&program), program.as_ref()), (true, text.as_str()), "program {text:?}");

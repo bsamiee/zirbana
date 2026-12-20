@@ -1,12 +1,20 @@
+use core::assert_matches;
 use core::num::NonZero;
-use core::{assert_matches, iter};
 use std::collections::BTreeMap;
 
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_deployment::local_telemetry;
-use zirbana_document::{Category, DocumentError, Id, Member, Name, Os, Owner, Property, Refusal};
-use zirbana_plan::{Access, BucketPolicy, Connection, Credential, Instance, InstancePort, PlanError, Serving, Share, ShareKind, connected, needed, outputs, resolved};
+use uuid::Uuid;
+use zirbana_deployment::observation::telemetry::Instrumentation;
+use zirbana_document::catalog::{Member, Property};
+use zirbana_document::category::Category;
+use zirbana_document::error::{DocumentError, Refusal};
+use zirbana_document::host::Os;
+use zirbana_document::identity::{Id, Owner};
+use zirbana_document::names::Name;
+use zirbana_plan::connection::{Access, Connection, Credential, InstancePort, Serving, connected, needed, outputs};
+use zirbana_plan::error::PlanError;
+use zirbana_plan::resources::resolved;
 
 use crate::document::decode;
 
@@ -30,9 +38,13 @@ enum Failure {
     #[error(transparent)]
     Plan(#[from] PlanError),
     #[error(transparent)]
-    Document(DocumentError),
+    Document(#[from] DocumentError),
     #[error("a case states no app")]
     Unstated,
+    #[error("the local fixture was refused: {0:?}")]
+    Local(nonempty_collections::NEVec<Refusal>),
+    #[error("the app has unresolved bindings: {0:?}")]
+    Bindings(nonempty_collections::NEVec<PlanError>),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -104,42 +116,50 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
     };
     let given = outputs(connection(&held), &Name::try_new("main")?, member, &loopback(ports))?.into_iter().map(|(property, value)| (property, value.expose_secret().to_owned())).collect::<Vec<_>>();
     let want = want.iter().map(|&(property, value)| (property, value.to_owned())).collect::<Vec<_>>();
-    assert_eq!(given, want, "{member} at {ports:?}: a host process reads `127.0.0.1`, a URL at the unit its category names, and no TLS");
+    assert_eq!(given.into_iter().collect::<BTreeMap<_, _>>(), want.into_iter().collect::<BTreeMap<_, _>>(), "{member} at {ports:?}");
     Ok(())
 }
 
 #[test]
-fn app_connections_use_the_project_bridge_and_each_database_role() -> Result<(), Box<dyn core::error::Error>> {
-    let document = decode(r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:shop","source":{"node":{"folder":"./shop"}},"needs":{"db":{"postgres":{}}}}]}"#)?;
-    let app = document.apps.first().ok_or("fixture needs its app")?;
-    let resources = resolved(&document, Os::Linux).map_err(|errors| errors.first().clone())?;
-    let instance = resources.instances.iter().find(|instance| instance.category == Category::RelationalDatabase).ok_or("the declared database instance")?;
-    let (writer, reader) = (SecretString::from("writer-key"), SecretString::from("reader-key"));
+fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate() -> Result<(), Failure> {
+    let document = decode(
+        r#"{"schema":"<version>","backend":"studio","apps":[
+        {"id":"app:shop","source":{"node":{"folder":"./shop"}},"needs":{"db":{"postgres":{}}}},
+        {"id":"app:billing","source":{"node":{"folder":"./billing"}},"needs":{"db":{"postgres":{}}}}
+    ]}"#,
+    )?;
+    let app = document.apps.iter().find(|app| app.id.name().as_ref() == "shop").ok_or(Failure::Unstated)?;
+    let resources = resolved(&document, Os::Linux).map_err(Failure::Local)?;
+    let writer = SecretString::from("writer/key");
+    let reader = SecretString::from("reader@key");
+    let foreign = SecretString::from("billing-key");
     let credentials = BTreeMap::from([("shop_db", Credential::Password(&writer)), ("shop_db_read", Credential::Password(&reader))]);
+    let other = BTreeMap::from([("billing_db", Credential::Password(&foreign)), ("billing_db_read", Credential::Password(&foreign))]);
+    let (instance, sibling) = (Name::try_new("main-app-shop-db")?, Name::try_new("main-app-billing-db")?);
     let ports = loopback(&[(5432, 40_001), (6432, 40_002)]);
-    let records = BTreeMap::from([(instance.name().clone(), Serving { ports: &ports, credentials })]);
+    let billing_ports = loopback(&[(5432, 41_001), (6432, 41_002)]);
+    let records = BTreeMap::from([(instance.clone(), Serving { ports: &ports, credentials }), (sibling, Serving { ports: &billing_ports, credentials: other })]);
+    let private_hosts = BTreeMap::from([(instance, "fd00:30::8".parse().unwrap())]);
     let cases = [
-        (
-            Access::Bridge { proxy: None },
-            [
-                ("ZIRBANA_DB_POOL_URL", "postgresql://shop_db:writer-key@main-app-shop-db-pgbouncer:6432/shop_db?sslmode=disable"),
-                ("ZIRBANA_DB_READ_URL", "postgresql://shop_db_read:reader-key@main-app-shop-db:5432/shop_db?sslmode=disable"),
-                ("ZIRBANA_DB_URL", "postgresql://shop_db:writer-key@main-app-shop-db:5432/shop_db?sslmode=disable"),
-            ],
-        ),
-        (
-            Access::Loopback,
-            [
-                ("ZIRBANA_DB_POOL_URL", "postgresql://shop_db:writer-key@127.0.0.1:40002/shop_db?sslmode=disable"),
-                ("ZIRBANA_DB_READ_URL", "postgresql://shop_db_read:reader-key@127.0.0.1:40001/shop_db?sslmode=disable"),
-                ("ZIRBANA_DB_URL", "postgresql://shop_db:writer-key@127.0.0.1:40001/shop_db?sslmode=disable"),
-            ],
-        ),
+        (Access::Bridge { proxy: None }, "main-app-shop-db:5432", "main-app-shop-db-pgbouncer:6432", "main-app-shop-db", "5432"),
+        (Access::Loopback, "127.0.0.1:40001", "127.0.0.1:40002", "127.0.0.1", "40001"),
+        (Access::Private { proxy: None, hosts: &private_hosts }, "[fd00:30::8]:40001", "[fd00:30::8]:40002", "fd00:30::8", "40001"),
     ];
-    for (access, want) in cases {
-        let values = connected(app, &resources.instances, &records, access).map_err(|errors| std::io::Error::other(errors.first().to_string()))?;
-        let urls = values.iter().filter(|(name, _)| name.as_ref().ends_with("_URL")).map(|(name, value)| (name.as_ref(), value.expose_secret())).collect::<BTreeMap<_, _>>();
-        assert_eq!(urls, BTreeMap::from(want));
+    for (access, direct, pooled, host, port) in cases {
+        let values = connected(&document, app, &resources.instances, &records, access).map_err(Failure::Bindings)?;
+        let want = BTreeMap::from([
+            ("ZIRBANA_DB_HOST", host.to_owned()),
+            ("ZIRBANA_DB_PORT", port.to_owned()),
+            ("ZIRBANA_DB_USER", "shop_db".to_owned()),
+            ("ZIRBANA_DB_PASSWORD", "writer/key".to_owned()),
+            ("ZIRBANA_DB_DATABASE", "shop_db".to_owned()),
+            ("ZIRBANA_DB_TLS", "false".to_owned()),
+            ("ZIRBANA_DB_POOL_URL", format!("postgresql://shop_db:writer%2Fkey@{pooled}/shop_db?sslmode=disable")),
+            ("ZIRBANA_DB_READ_URL", format!("postgresql://shop_db_read:reader%40key@{direct}/shop_db?sslmode=disable")),
+            ("ZIRBANA_DB_URL", format!("postgresql://shop_db:writer%2Fkey@{direct}/shop_db?sslmode=disable")),
+        ]);
+        assert_eq!(values.len(), want.len());
+        assert_eq!(values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>(), want, "{access:?}");
     }
     Ok(())
 }
@@ -156,34 +176,23 @@ fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_e
 }
 
 #[test]
-fn app_needs_the_reverse_proxy_beside_an_instance_it_reaches_behind_it() -> Result<(), Failure> {
-    let document =
-        decode(r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:shop","source":{"node":{"folder":"./apps/shop"}},"needs":{"files":{"bucket":{}}}}]}"#).map_err(Failure::Document)?;
-    let app = document.apps.first().ok_or(Failure::Unstated)?;
-    let share = |owner: Owner, kind| Share { spelling: "shop-files".to_owned(), owner, kind, replicas: 1 };
-    let own = Owner::App { app: app.id.clone(), key: "files".parse()? };
-    let other = Owner::App { app: Id::try_from(Name::try_new("blog")?)?, key: "cache".parse()? };
-    let instances = vec![
-        Instance::new(None, Category::ObjectStorage, vec![share(own, ShareKind::Bucket(BucketPolicy::default()))], Member::Seaweedfs)?,
-        Instance::new(None, Category::Cache, vec![share(other, ShareKind::Prefix)], Member::Valkey)?,
-        Instance::new(None, Category::ReverseProxy, Vec::new(), Member::Traefik)?,
-    ];
-    let got = needed(app, instances).into_iter().map(|instance| instance.category).collect::<Vec<_>>();
-    assert_eq!(got, vec![Category::ObjectStorage, Category::ReverseProxy], "`shop` holds a bucket of object storage, which sits behind the proxy, and no cache");
-    Ok(())
-}
-
-#[test]
-fn app_reaching_no_instance_behind_the_proxy_needs_no_proxy() -> Result<(), Failure> {
-    let document = decode(r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:shop","source":{"node":{"folder":"./apps/shop"}},"needs":{"cache":"cache"}}]}"#).map_err(Failure::Document)?;
-    let app = document.apps.first().ok_or(Failure::Unstated)?;
-    let own = Owner::App { app: app.id.clone(), key: "cache".parse()? };
-    let instances = vec![
-        Instance::new(None, Category::Cache, vec![Share { spelling: "shop_cache".to_owned(), owner: own, kind: ShareKind::Prefix, replicas: 1 }], Member::Valkey)?,
-        Instance::new(None, Category::ReverseProxy, Vec::new(), Member::Traefik)?,
-    ];
-    let got = needed(app, instances).into_iter().map(|instance| instance.category).collect::<Vec<_>>();
-    assert_eq!(got, vec![Category::Cache], "`shop` holds a cache alone");
+fn only_an_app_that_reaches_the_bucket_needs_its_proxy() -> Result<(), Failure> {
+    let document = decode(
+        r#"{"schema":"<version>","backend":"studio","apps":[
+        {"id":"app:shop","source":{"node":{"folder":"./shop"}},"needs":{"files":{"bucket":{}}}},
+        {"id":"app:blog","source":{"node":{"folder":"./blog"}},"needs":{"cache":"cache"}}
+    ]}"#,
+    )?;
+    let resources = resolved(&document, Os::Linux).map_err(Failure::Local)?;
+    let scopes = document
+        .apps
+        .iter()
+        .map(|app| {
+            let categories = needed(app, resources.instances.iter().collect()).into_iter().map(|instance| instance.category).collect::<Vec<_>>();
+            (app.id.name().as_ref(), categories)
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(scopes, BTreeMap::from([("blog", vec![Category::Cache]), ("shop", vec![Category::ObjectStorage, Category::ReverseProxy]),]));
     Ok(())
 }
 
@@ -191,16 +200,50 @@ fn app_reaching_no_instance_behind_the_proxy_needs_no_proxy() -> Result<(), Fail
 #[case::node(r#"{"node":{"folder":"./apps/portfolio"}}"#, Some(("OTEL_NODE_RESOURCE_DETECTORS", "env,host,os,process")))]
 #[case::python(r#"{"python":{"folder":"./apps/portfolio"}}"#, Some(("OTEL_PYTHON_LOG_CORRELATION", "true")))]
 #[case::rust(r#"{"rust":{"folder":"./apps/portfolio"}}"#, None)]
-fn local_process_takes_opentelemetrys_own_variables_and_its_bases_own(#[case] source: &str, #[case] based: Option<(&str, &str)>) -> Result<(), DocumentError> {
-    let document = decode(&format!(r#"{{"schema":"<version>","backend":"studio","apps":[{{"id":"app:portfolio","source":{source}}}]}}"#))?;
-    let given = document.apps.iter().flat_map(|app| local_telemetry(&document.backend, app, 4242)).map(|(name, value)| (name.to_owned(), value)).collect::<BTreeMap<_, _>>();
-    let common = [
+fn telemetry_preserves_runtime_configuration_and_release_identity(#[case] source: &str, #[case] runtime: Option<(&str, &str)>) -> Result<(), Failure> {
+    let document = decode(&format!(
+        r#"{{"schema":"<version>","backend":"studio","telemetry":{{"endpoint":"https://collector.example.net/otlp","protocol":"grpc","metrics":{{"endpoint":"https://prometheus.example.net/api/v1/otlp/v1/metrics","protocol":"http/protobuf"}}}},"apps":[{{"id":"app:portfolio","source":{source}}}]}}"#
+    ))?;
+    let app = document.apps.first().ok_or(Failure::Unstated)?;
+    let instrumentation =
+        Instrumentation { namespace: document.backend.as_ref(), environment: "local", service: app.id.name().as_ref(), instance: "portfolio.4242", revision: None, process: None, settings: None };
+    let local = instrumentation.variables(&app.source).into_iter().collect::<BTreeMap<_, _>>();
+    let expected = [
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-        ("OTEL_LOGS_EXPORTER", "none"),
         ("OTEL_SERVICE_NAME", "portfolio"),
         ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=studio,deployment.environment.name=local,service.instance.id=portfolio.4242"),
-    ];
-    let expected = iter::chain(common, based).map(|(name, value)| (name.to_owned(), value.to_owned())).collect::<BTreeMap<_, _>>();
-    assert_eq!(given, expected, "the standard names, `local` as the environment, `<app>.<process>` as the instance, and the base's own");
+    ]
+    .into_iter()
+    .chain(runtime)
+    .map(|(key, value)| (key, value.to_owned()))
+    .collect::<BTreeMap<_, _>>();
+    assert_eq!(local, expected);
+
+    let revision = "a6497525-b98e-4637-9ef6-b6b5c6882ddd";
+    let deployment = Instrumentation {
+        environment: "review, blue=25%",
+        revision: Some(Uuid::parse_str(revision).unwrap()),
+        process: Some("portfolio.web"),
+        settings: document.telemetry.as_ref(),
+        ..instrumentation
+    };
+    let given = deployment.variables(&app.source).into_iter().collect::<BTreeMap<_, _>>();
+    assert_eq!(given.get("OTEL_EXPORTER_OTLP_ENDPOINT").map(String::as_str), Some("https://collector.example.net/otlp"));
+    assert_eq!(given.get("OTEL_EXPORTER_OTLP_PROTOCOL").map(String::as_str), Some("grpc"));
+    assert_eq!(given.get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").map(String::as_str), Some("https://prometheus.example.net/api/v1/otlp/v1/metrics"));
+    assert_eq!(given.get("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL").map(String::as_str), Some("http/protobuf"));
+    assert!(!given.contains_key("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"));
+    let attributes = given.get("OTEL_RESOURCE_ATTRIBUTES").expect("application resource attributes");
+    assert_eq!(
+        attributes.split(',').collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([
+            "service.namespace=studio",
+            "deployment.environment.name=review%2C%20blue%3D25%25",
+            "service.instance.id=portfolio.4242",
+            "zirbana.application=portfolio.web",
+            &format!("service.version={revision}"),
+            &format!("deployment.id={revision}"),
+        ])
+    );
     Ok(())
 }

@@ -1,122 +1,180 @@
 use core::assert_matches;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use rstest::rstest;
-use zirbana_codegen::typescript::Config;
-use zirbana_codegen::{CodegenError, csharp, python, typescript};
+use tempfile::TempDir;
+use zirbana_codegen::application::project;
+use zirbana_codegen::error::CodegenError;
 
-const FOLDER: &str = "/repo/apps/portfolio";
-const PROJECT: &str = "/repo/apps/portfolio/tsconfig.json";
+use super::{Failure, ROOT};
+
+const FOLDER: &str = "repo/apps/portfolio";
+const PROJECT: &str = "repo/apps/portfolio/tsconfig.json";
 const API: &str = "/repo/apps/api";
 
-fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
-    let configs = files.iter().map(|(path, text)| Config::read(PathBuf::from(path), text).map(|config| (PathBuf::from(path), config))).collect::<Result<BTreeMap<_, _>, _>>()?;
-    typescript::path(Path::new(FOLDER), &configs, &BTreeMap::new())
+fn typescript_tree(files: &[(&str, &str)]) -> Result<(TempDir, PathBuf), Failure> {
+    let temp = TempDir::new()?;
+    let root = fs_err::canonicalize(temp.path())?;
+    fs_err::create_dir_all(root.join(FOLDER))?;
+    files.iter().try_for_each(|(path, text)| {
+        let file = root.join(path);
+        fs_err::create_dir_all(file.with_file_name(""))?;
+        fs_err::write(file, text)
+    })?;
+    Ok((temp, root))
 }
-
-fn packaged(pyproject: &str, held: &[&str]) -> Result<PathBuf, CodegenError> {
-    let held = held.iter().map(|package| Path::new(package).join("__init__.py")).collect::<BTreeSet<_>>();
-    Ok(python::packages(Path::new(API), pyproject)?.path(&held))
-}
-
-// --- [PLACEMENT]
 
 #[rstest]
-#[case::no_config(&[], FOLDER)]
-#[case::root_a_base_states_through_config_dir(
-    &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("/repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/src" } }"#)],
-    "/repo/apps/portfolio/src"
+#[case::no_config(&[("repo/apps/portfolio/tsconfig.tsbuildinfo", "stale compiler state")], "", None)]
+#[case::inherited_config_dir(
+    &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/src" } }"#)],
+    "src", Some("tsconfig.json")
 )]
-#[case::deepest_root_of_the_projects(&[(PROJECT, "{}"), ("/repo/apps/portfolio/tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src", }, }"#)], "/repo/apps/portfolio/src")]
-#[case::tooling_project_whose_files_hold_no_app_file(
+#[case::deepest_compiling_project(
+    &[(PROJECT, "{}"), ("repo/apps/portfolio/tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src", }, }"#)],
+    "src", Some("tsconfig.build.json")
+)]
+#[case::referenced_leaf_project(
     &[
-        ("/repo/apps/portfolio/tsconfig.app.json", r#"{ "compilerOptions": { "rootDir": "src" }, "include": ["src"] }"#),
-        ("/repo/apps/portfolio/tsconfig.node.json", r#"{ "compilerOptions": { "rootDir": "config" }, "include": ["config/*.ts"] }"#),
+        (PROJECT, r#"{ "files": [], "references": [{ "path": "./worker" }] }"#),
+        ("repo/apps/portfolio/worker/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "src", "composite": true }, "include": ["src"] }"#),
     ],
-    "/repo/apps/portfolio/src"
+    "worker/src", Some("worker/tsconfig.json")
 )]
-#[case::project_listing_a_file_of_its_root(
-    &[("/repo/apps/portfolio/tsconfig.worker.json", r#"{ "compilerOptions": { "rootDir": "worker" }, "files": ["worker/main.ts"] }"#)],
-    "/repo/apps/portfolio/worker"
+#[case::app_project_excludes_tooling(
+    &[
+        ("repo/apps/portfolio/tsconfig.app.json", r#"{ "compilerOptions": { "rootDir": "src" }, "include": ["src"] }"#),
+        ("repo/apps/portfolio/tsconfig.node.json", r#"{ "compilerOptions": { "rootDir": "config/deep" }, "include": ["config/deep/*.ts"] }"#),
+        ("repo/apps/portfolio/config/deep/setup.ts", "export const setup = true;"),
+    ],
+    "src", Some("tsconfig.app.json")
 )]
-#[case::base_of_a_package_up_the_tree(
-    &[(PROJECT, r#"{ "extends": "@acme/tsconfig" }"#), ("/repo/node_modules/@acme/tsconfig/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/lib" } }"#)],
-    "/repo/apps/portfolio/lib"
+#[case::explicit_file_imports_generated_module(
+    &[
+        ("repo/apps/portfolio/tsconfig.worker.json", r#"{ "compilerOptions": { "rootDir": "worker", "allowImportingTsExtensions": true }, "files": ["worker/main.ts"] }"#),
+        ("repo/apps/portfolio/worker/main.ts", "import { resource } from './zirbana/resources.ts'; export const job = resource;"),
+    ],
+    "worker", Some("tsconfig.worker.json")
 )]
-fn typescript_file_sits_in_the_deepest_root_of_the_projects_holding_it(#[case] files: &[(&str, &str)], #[case] root: &str) -> Result<(), CodegenError> {
-    assert_eq!(placed(files)?, Path::new(root).join("zirbana/resources.ts"), "each root as `tsc --showConfig` of TypeScript 7.1 gives it");
+#[case::extends_package_config(
+    &[(PROJECT, r#"{ "extends": "@acme/tsconfig" }"#), ("repo/node_modules/@acme/tsconfig/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/lib" } }"#)],
+    "lib", Some("tsconfig.json")
+)]
+fn typescript_selects_a_root_that_compiles_the_app_file(#[case] files: &[(&str, &str)], #[case] source_root: &str, #[case] project_file: Option<&str>) -> Result<(), Failure> {
+    let (_temp, root) = typescript_tree(files)?;
+    let folder = root.join(FOLDER);
+    let written = project::typescript(&folder, Path::new(ROOT))?;
+    let expected = folder.join(source_root).join("zirbana/resources.ts");
+    assert_eq!(written, expected, "project files {files:?}");
+    project_file.map_or(Ok(()), |config| {
+        fs_err::create_dir_all(written.with_file_name(""))?;
+        fs_err::write(&written, "export const resource = 'portfolio';")?;
+        let compiler = Path::new(ROOT).join("node_modules/.bin/tsc");
+        let output = Command::new(&compiler).current_dir(&folder).args(["--noEmit", "--listFiles", "--pretty", "false", "-p", config]).output()?;
+        let printed = String::from_utf8(output.stdout)?;
+        assert_eq!(output.status.code(), Some(0), "{config}: {printed}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(printed.lines().any(|file| Path::new(file) == expected), "{config} omitted {} from its source files", expected.display());
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::missing_comma(&[(PROJECT, r#"{ "compilerOptions": { "rootDir": "src" "strict": true } }"#)], "',' expected")]
+#[case::root_requires_a_string(&[(PROJECT, r#"{ "compilerOptions": { "rootDir": 3 } }"#)], "TS5024")]
+#[case::missing_base(&[(PROJECT, r#"{ "extends": "./absent" }"#)], "./absent")]
+#[case::circular_base(&[(PROJECT, r#"{ "extends": "./a.json" }"#), ("repo/apps/portfolio/a.json", r#"{ "extends": "./tsconfig.json" }"#)], "Circular")]
+fn typescript_preserves_the_compiler_diagnostic_and_config(#[case] files: &[(&str, &str)], #[case] message: &str) -> Result<(), Failure> {
+    let (_temp, root) = typescript_tree(files)?;
+    let folder = root.join(FOLDER);
+    let config = root.join(PROJECT);
+    assert_matches!(
+        project::typescript(&folder, Path::new(ROOT)),
+        Err(CodegenError::TypeScript { project, diagnostic })
+            if project == folder && diagnostic.contains(config.to_string_lossy().as_ref()) && diagnostic.contains(message),
+        "compiler should attribute {message:?} to {}", config.display()
+    );
     Ok(())
 }
 
 #[rstest]
-#[case::no_json_with_comments(
-    &[(PROJECT, r#"{ "compilerOptions": { "rootDir": "src" "strict": true } }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Text { config, source: _ } if config == Path::new(PROJECT))
+#[case::root_outside_project_tree(&[(PROJECT, r#"{ "compilerOptions": { "rootDir": "../../../outside" } }"#)], "outside")]
+#[case::inherited_root_relative_to_base(
+    &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)],
+    "repo/src"
 )]
-#[case::root_of_a_number(
-    &[(PROJECT, r#"{ "compilerOptions": { "rootDir": 3 } }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Options { config, source: _ } if config == Path::new(PROJECT))
-)]
-#[case::extends_naming_no_config_read(
-    &[(PROJECT, r#"{ "extends": "./absent" }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Unresolved { config, extends } if config == Path::new(PROJECT) && extends == "./absent")
-)]
-#[case::configs_extending_each_other(
-    &[(PROJECT, r#"{ "extends": "./a.json" }"#), ("/repo/apps/portfolio/a.json", r#"{ "extends": "./tsconfig.json" }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Circular { config } if config == Path::new(PROJECT))
-)]
-#[case::root_above_the_tree(
-    &[(PROJECT, r#"{ "compilerOptions": { "rootDir": "../../../../out" } }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Above { config, path: _, source: _ } if config == Path::new(PROJECT))
-)]
-#[case::root_a_base_states_from_its_own_folder(
-    &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("/repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)],
-    |error: &CodegenError| matches!(error, CodegenError::Roots { config, root, place } if config == Path::new(PROJECT) && root == Path::new("/repo/src") && place == Path::new(FOLDER))
-)]
-fn typescript_config_tsc_refuses_is_refused_naming_it(#[case] files: &[(&str, &str)], #[case] refused: fn(&CodegenError) -> bool) {
-    assert_matches!(placed(files), Err(error) if refused(&error), "the refusal and the config it names");
+fn typescript_refuses_a_root_that_excludes_the_selected_app_file(#[case] files: &[(&str, &str)], #[case] stated_root: &str) -> Result<(), Failure> {
+    let (_temp, root) = typescript_tree(files)?;
+    let folder = root.join(FOLDER);
+    let reason = format!("{} states rootDir {}, which holds no {}", root.join(PROJECT).display(), root.join(stated_root).display(), folder.join("zirbana/resources.ts").display());
+    assert_matches!(
+        project::typescript(&folder, Path::new(ROOT)),
+        Err(CodegenError::TypeScript { project, diagnostic }) if project == folder && diagnostic.contains(reason.as_str()),
+        "{reason}"
+    );
+    Ok(())
 }
 
 #[rstest]
-#[case::uv_package_under_src("[project]\nname = \"api\"", &["/repo/apps/api/src/api"], "/repo/apps/api/src/api")]
-#[case::uv_name_spelled("[project]\nname = \"My.App--Name\"", &["/repo/apps/api/src/my_app_name"], "/repo/apps/api/src/my_app_name")]
-#[case::uv_module_root_before_its_package("[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"lib\"", &[], "/repo/apps/api/lib/api")]
-#[case::hatchling_root_before_src(
-    "[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"",
-    &["/repo/apps/api/my_api", "/repo/apps/api/src/my_api"],
-    "/repo/apps/api/my_api"
+#[case::uv_src("[project]\nname = \"api\"", &["src/api"], "src/api")]
+#[case::uv_normalizes_distribution_name("[project]\nname = \"My.App--Name\"", &["src/my_app_name"], "src/my_app_name")]
+#[case::uv_explicit_namespace(
+    "[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"lib\"\nmodule-name = \"company.service\"",
+    &["src/api", "lib/company/service"], "lib/company/service"
 )]
-#[case::hatchling_with_no_package_yet("[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"", &[], "/repo/apps/api/src/my_api")]
-#[case::hatchling_packages_of_its_wheel_over_its_build(
+#[case::hatchling_prefers_flat_package(
+    "[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"",
+    &["my_api", "src/my_api"], "my_api"
+)]
+#[case::hatchling_before_package_creation("[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"", &[], "src/my_api")]
+#[case::hatchling_wheel_target_overrides_build_defaults(
     concat!(
         "[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"api\"\n\n",
         "[tool.hatch.build]\npackages = [\"lib/core\"]\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/service\"]",
     ),
-    &["/repo/apps/api/src/api"],
-    "/repo/apps/api/src/service"
+    &["src/api", "lib/core", "src/service"], "src/service"
 )]
-#[case::maturin_python_source(
+#[case::maturin_native_submodule(
     "[build-system]\nbuild-backend = \"maturin\"\n\n[project]\nname = \"my-api\"\n\n[tool.maturin]\npython-source = \"python\"\nmodule-name = \"geo._native\"",
-    &[],
-    "/repo/apps/api/python/geo"
+    &["python/geo", "src/my_api"], "python/geo"
 )]
-fn python_file_sits_inside_the_package_its_build_backend_builds(#[case] pyproject: &str, #[case] held: &[&str], #[case] package: &str) -> Result<(), CodegenError> {
-    assert_eq!(packaged(pyproject, held)?, Path::new(package).join("zirbana/__init__.py"), "DESIGN's package of the backend, with these `__init__.py` held");
+fn python_places_resources_inside_the_backend_package(#[case] pyproject: &str, #[case] imports: &[&str], #[case] package: &str) -> Result<(), CodegenError> {
+    let folder = Path::new(API);
+    let markers = imports.iter().map(|name| folder.join(name).join("__init__.py")).collect::<BTreeSet<_>>();
+    assert_eq!(project::packages(folder, pyproject)?.path(&markers), folder.join(package).join("zirbana/__init__.py"), "{pyproject}");
     Ok(())
 }
 
 #[rstest]
-#[case::no_project_table("[tool.uv]\npackage = false")]
-#[case::modules_listed("[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-name = [\"api\", \"worker\"]")]
-fn python_project_naming_no_one_package_is_refused_at_its_path(#[case] pyproject: &str) {
-    assert_matches!(packaged(pyproject, &[]), Err(CodegenError::Pyproject { config, source: _ }) if config == Path::new(API).join("pyproject.toml"));
+#[case::missing_project("[tool.uv]\npackage = false", "missing field `project`")]
+#[case::uv_modules_listed("[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-name = [\"api\", \"worker\"]", "expected a string")]
+fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject: &str, #[case] cause: &str) {
+    assert_matches!(
+        project::packages(Path::new(API), pyproject),
+        Err(CodegenError::Pyproject { config, source })
+            if config == Path::new(API).join(project::PYPROJECT) && source.to_string().contains(cause),
+        "{pyproject}: {cause}"
+    );
+}
+
+#[test]
+fn python_project_reports_each_declared_import_when_there_is_no_single_owner() {
+    let config = "[project]\nname = \"desk\"\nimport-names = [\"admin\", \"desk\", \"desk.worker\"]";
+    assert_matches!(
+        project::packages(Path::new(API), config),
+        Err(CodegenError::PythonPackages { config, packages })
+            if config == Path::new(API).join(project::PYPROJECT) && packages == ["admin", "desk"]
+    );
 }
 
 #[rstest]
-#[case::hyphen("apps/api/my-api.csproj", Some(("apps/api/zirbana/Zirbana.g.cs", "@my_api")))]
-#[case::leading_digit("apps/api/3d.Api.csproj", Some(("apps/api/zirbana/Zirbana.g.cs", "@_3d.@Api")))]
+#[case::hyphen("apps/api/my-api.csproj", Some("my_api"))]
+#[case::leading_digit("apps/api/3d.Api.csproj", Some("_3d.Api"))]
 #[case::fsharp("apps/api/Api.fsproj", None)]
-fn csharp_file_sits_beside_a_csharp_project_in_the_namespace_dotnet_new_writes(#[case] project: &str, #[case] want: Option<(&str, &str)>) {
-    assert_eq!(csharp::placed(Path::new(project)), want.map(|(file, namespace)| (PathBuf::from(file), namespace.to_owned())), "project `{project}`");
+fn csharp_uses_dotnet_project_names_and_places_the_file_beside_the_project(#[case] file: &str, #[case] expected_namespace: Option<&str>) {
+    let file = Path::new(file);
+    let found = project::csharp(file).map(|(path, namespace)| (path, namespace.replace('@', "")));
+    let expected = expected_namespace.map(|namespace| (file.with_file_name("zirbana/Zirbana.g.cs"), namespace.to_owned()));
+    assert_eq!(found, expected, "{}", file.display());
 }

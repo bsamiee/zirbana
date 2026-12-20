@@ -12,8 +12,13 @@ billing = app(
     processes={"work": {"entry": ["work.js"]}},
 )
 label = setting("standard")
+default_label = setting("standard")
 shop = app(
-    "shop", node("./apps/shop", env={"MODE": label}), needs={"db": postgres(), "invoices": invoices}, settings={"chosen": label, "other": setting("standard")}, processes={"web": {"port": 3000}}
+    "shop",
+    node("./apps/shop", env={"MODE": label, "DEFAULT_MODE": default_label}),
+    needs={"db": postgres(), "invoices": invoices},
+    settings={"chosen": label, "other": default_label},
+    processes={"web": {"port": 3000}},
 )
 primary = machine("primary", aws.ec2(instance_type="c8g.large", region="us-east-1", zone="us-east-1a"))
 

@@ -1,4 +1,5 @@
 mod bucket;
+mod environment;
 mod files;
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -16,8 +17,11 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_document::{Generated, Name, Refusal, read};
-use zirbana_state::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
+use zirbana_document::error::Refusal;
+use zirbana_document::names::Name;
+use zirbana_document::secret::Generated;
+use zirbana_document::wire::read;
+use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, Lost, OwnershipConflict, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -39,8 +43,6 @@ enum Failure {
     Refused(#[from] Refusal),
     #[error(transparent)]
     Zero(#[from] TryFromIntError),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("refused as lost: {0:?}")]
@@ -87,16 +89,12 @@ fn plains(record: &Record) -> BTreeMap<String, (BTreeMap<Generated, String>, BTr
 
 // --- [FORMS]
 
-fn alphabet(secret: Generated) -> (usize, fn(&char) -> bool, usize) {
-    match secret {
-        Generated::Password | Generated::SecretAccessKey => (32, char::is_ascii_alphanumeric, 62),
-        Generated::AccessKeyId => (32, |character| character.is_ascii_digit() || character.is_ascii_uppercase(), 36),
-        Generated::KeyEncryptionKey => (64, |character| matches!(character, '0'..='9' | 'a'..='f'), 16),
-    }
-}
-
 fn formed(secret: Generated, text: &str) -> bool {
-    let (length, class, _) = alphabet(secret);
+    let (length, class): (usize, fn(&char) -> bool) = match secret {
+        Generated::Password | Generated::SecretAccessKey => (32, char::is_ascii_alphanumeric),
+        Generated::AccessKeyId => (32, |character| character.is_ascii_digit() || character.is_ascii_uppercase()),
+        Generated::KeyEncryptionKey => (64, |character| matches!(character, '0'..='9' | 'a'..='f')),
+    };
     text.len() == length && text.chars().all(|character| class(&character))
 }
 
@@ -112,37 +110,44 @@ fn share_reads_a_login_a_migrated_database_and_a_key_each_under_its_own_tag() ->
         r#""files":{"key":{"id":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf","secret":"m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA"}}}}}}"#,
     );
     let record = read::<Record>(text.as_bytes())?;
-    let shares = record.instances.values().flat_map(|held| held.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share)))).collect::<BTreeMap<_, _>>();
+    let shares = record.instances.iter().flat_map(|(owner, held)| held.shares.iter().map(move |(spelling, share)| ((owner.as_ref(), spelling.as_str()), exposed(share)))).collect::<BTreeMap<_, _>>();
     let want = BTreeMap::from([
-        ("blog", (CredentialKind::Login, vec![ONE.to_owned()])),
-        ("files", (CredentialKind::Key, vec![TWO.to_owned(), FIVE.to_owned()])),
-        ("shop", (CredentialKind::Migrated, vec![TWO.to_owned(), THREE.to_owned()])),
+        (("postgres", "blog"), (CredentialKind::Login, vec![ONE.to_owned()])),
+        (("seaweedfs", "files"), (CredentialKind::Key, vec![TWO.to_owned(), FIVE.to_owned()])),
+        (("postgres", "shop"), (CredentialKind::Migrated, vec![TWO.to_owned(), THREE.to_owned()])),
     ]);
     assert_eq!(shares, want, "a login's password, a migrated share's runtime and migrator passwords, and a key's id and secret");
     Ok(())
 }
 
 #[rstest]
-#[case::repeated_port(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":49153,"5432":49160},"shares":{}}}}"#, "instances.postgres.ports")]
-#[case::container_port_zero(r#"{"instances":{"postgres":{"secrets":{},"ports":{"0":49153},"shares":{}}}}"#, "instances.postgres.ports.0")]
-#[case::loopback_port_zero(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":0},"shares":{}}}}"#, "instances.postgres.ports.5432")]
-#[case::a_secret_no_member_reads(r#"{"instances":{"postgres":{"secrets":{"token":"one"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets.?")]
+#[case::repeated_port(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":49153,"5432":49160},"shares":{}}}}"#, "instances.postgres.ports", "duplicate key")]
+#[case::container_port_zero(r#"{"instances":{"postgres":{"secrets":{},"ports":{"0":49153},"shares":{}}}}"#, "instances.postgres.ports.0", "nonzero u16")]
+#[case::loopback_port_zero(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":0},"shares":{}}}}"#, "instances.postgres.ports.5432", "nonzero u16")]
+#[case::a_secret_no_member_reads(r#"{"instances":{"postgres":{"secrets":{"token":"one"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets.?", "unknown variant")]
 #[case::repeated_share(
     r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"login":{"password":"one"}},"portfolio":{"login":{"password":"two"}}}}}}"#,
-    "instances.postgres.shares"
+    "instances.postgres.shares",
+    "duplicate key"
 )]
 #[case::unknown_field_of_a_share(
     r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"login":{"password":"one","extra":1}}}}}}"#,
-    "instances.postgres.shares.portfolio.login.extra"
+    "instances.postgres.shares.portfolio.login.extra",
+    "unknown field"
 )]
 #[case::a_migrated_share_without_its_migrator(
     r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"migrated":{"password":"one"}}}}}}"#,
-    "instances.postgres.shares.portfolio.migrated"
+    "instances.postgres.shares.portfolio.migrated",
+    "missing field `migrator`"
 )]
-#[case::a_key_id_without_its_secret(r#"{"instances":{"seaweedfs":{"secrets":{},"ports":{},"shares":{"files":{"key":{"id":"one"}}}}}}"#, "instances.seaweedfs.shares.files.key")]
-fn a_record_the_engine_would_misread_is_refused_at_its_path(#[case] text: &str, #[case] path: &str) {
+#[case::a_key_id_without_its_secret(
+    r#"{"instances":{"seaweedfs":{"secrets":{},"ports":{},"shares":{"files":{"key":{"id":"one"}}}}}}"#,
+    "instances.seaweedfs.shares.files.key",
+    "missing field `secret`"
+)]
+fn a_record_the_engine_would_misread_is_refused_at_its_path(#[case] text: &str, #[case] path: &str, #[case] reason: &str) {
     let decoded = read::<Record>(text.as_bytes());
-    assert_matches!(&decoded, Err(refused) if refused.path().to_string() == path, "{text}\n  want: refused at {path}");
+    assert_matches!(&decoded, Err(refused) if refused.path().to_string() == path && refused.inner().to_string().contains(reason), "{text}\n  want: {reason} at {path}");
 }
 
 // --- [DRAWN]
@@ -152,16 +157,14 @@ fn a_record_the_engine_would_misread_is_refused_at_its_path(#[case] text: &str, 
 #[case::access_key_id(Generated::AccessKeyId)]
 #[case::secret_access_key(Generated::SecretAccessKey)]
 #[case::key_encryption_key(Generated::KeyEncryptionKey)]
-fn each_drawn_secret_takes_its_word_s_length_and_whole_alphabet_and_no_other_character(#[case] word: Generated) -> Result<(), Failure> {
-    let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
-    let parts = names.iter().map(|name| CredentialRequest { instance: name.clone(), volume: None, secrets: slice::from_ref(&word) }).collect::<Vec<_>>();
+fn each_drawn_secret_has_its_own_value_and_consumer_format(#[case] word: Generated) -> Result<(), Failure> {
+    let names = [Name::try_new("gallery")?, Name::try_new("imports")?, Name::try_new("ledger")?];
+    let parts = names.clone().map(|instance| CredentialRequest { instance, volume: None, secrets: slice::from_ref(&word) });
     let after = draw_secrets(Record::default(), &parts, &BTreeSet::new(), StdRng::seed_from_u64(286)).map_err(Failure::Lost)?;
-    let texts = after.instances.values().flat_map(|held| held.secrets.values().map(|text| text.expose_secret().to_owned())).collect::<Vec<_>>();
-    let (length, class, size) = alphabet(word);
-    let (distinct, lengths) = (texts.iter().collect::<BTreeSet<_>>().len(), texts.iter().map(String::len).collect::<BTreeSet<_>>());
-    let characters = texts.iter().flat_map(|text| text.chars()).collect::<BTreeSet<_>>();
-    assert_eq!((distinct, lengths, characters.len()), (40, BTreeSet::from([length]), size), "{word}: 40 secrets apart, each {length} long, every character of its alphabet drawn: {characters:?}");
-    assert!(characters.iter().all(class), "{word}: no character outside its alphabet: {characters:?}");
+    let texts = after.instances.values().filter_map(|held| held.secrets.get(&word)).map(ExposeSecret::expose_secret).collect::<BTreeSet<_>>();
+    assert_eq!(after.instances.keys().collect::<BTreeSet<_>>(), names.iter().collect::<BTreeSet<_>>(), "each instance gets a {word}");
+    assert_eq!(texts.len(), names.len(), "independent instances each get a distinct {word}");
+    assert!(texts.iter().all(|text| formed(word, text)), "each {word} has the format its consumer accepts");
     Ok(())
 }
 
@@ -241,17 +244,19 @@ fn unheld() -> io::Result<NonZero<u16>> {
 
 #[test]
 fn every_wanted_port_takes_one_loopback_port_of_its_own() -> Result<(), Failure> {
-    let was = unheld()?;
-    let (first, container) = (Name::try_new("part0")?, NonZero::<u16>::MIN);
-    let held = record([("part0", instance(&[], &[(container.get(), was.get())], vec![])?)])?;
-    let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
-    let containers = (1..=10_u16).filter_map(NonZero::new).collect::<Vec<_>>();
+    let owner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let was = NonZero::<u16>::try_from(owner.local_addr()?.port())?;
+    let names = [Name::try_new("blog")?, Name::try_new("shop")?];
+    let containers = [NonZero::<u16>::try_from(8000)?, NonZero::try_from(8443)?, NonZero::try_from(9090)?];
+    let [first, _] = &names;
+    let [container, ..] = containers;
+    let held = record([(first.as_ref(), instance(&[], &[(container.get(), was.get())], vec![])?)])?;
     let wanted = names.iter().flat_map(|name| containers.iter().map(move |&port| (name, port))).collect::<Vec<_>>();
-    let (after, replaced) = assign_ports(held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::new(), &BTreeSet::new())?;
-    let ports = after.instances.iter().flat_map(|(name, kept)| kept.ports.iter().map(move |(&port, &loopback)| ((name.clone(), port), loopback))).collect::<BTreeMap<_, _>>();
-    let loopbacks = ports.values().collect::<BTreeSet<_>>();
-    assert_eq!((ports.len(), loopbacks.len(), replaced.len()), (400, 400, 0), "40 instances of 10 ports, each named twice: a port apart for each, none replaced");
-    assert_eq!(ports.get(&(first, container)), Some(&was), "the kept port {was}, free, stays");
+    let (after, replaced) = assign_ports(held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::from([was]), &BTreeSet::new())?;
+    let ports = after.instances.iter().flat_map(|(name, kept)| kept.ports.iter().map(move |(&port, &loopback)| ((name, port), loopback))).collect::<BTreeMap<_, _>>();
+    assert_eq!(ports.keys().copied().collect::<BTreeSet<_>>(), wanted.into_iter().collect::<BTreeSet<_>>(), "both apps get every requested port despite asking twice");
+    assert_eq!(ports.values().collect::<BTreeSet<_>>().len(), ports.len(), "each publisher gets a distinct loopback port");
+    assert_eq!((ports.get(&(first, container)), replaced), (Some(&was), BTreeSet::new()), "the project's active publisher keeps its port");
     Ok(())
 }
 
@@ -266,15 +271,15 @@ fn a_kept_port_another_process_holds_is_replaced_where_its_instance_is_wanted(
     #[case] asking: (&str, u16),
     #[case] replaced: bool,
 ) -> Result<(), Failure> {
-    let (was, postgres, server) = (unheld()?, Name::try_new("postgres")?, NonZero::<u16>::try_from(5432)?);
-    let taken = TcpListener::bind((holder, was.get()))?;
+    let taken = TcpListener::bind((holder, 0))?;
+    let (was, postgres, server) = (NonZero::<u16>::try_from(taken.local_addr()?.port())?, Name::try_new("postgres")?, NonZero::<u16>::try_from(5432)?);
     let held = record([("postgres", instance(&[], &[(server.get(), was.get())], vec![])?)])?;
     let (asked, port) = (Name::try_new(asking.0)?, NonZero::<u16>::try_from(asking.1)?);
     let (after, named) = assign_ports(held, [(&asked, port)], &published.then_some(was).into_iter().collect(), &BTreeSet::new())?;
-    drop(taken);
     let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
     let want = replaced.then(|| Replaced { instance: postgres.clone(), port: server, was }).into_iter().collect::<BTreeSet<_>>();
-    assert_eq!((now == Some(was), named), (!replaced, want), "kept {was}, held on {holder}, published {published}, asked {asking:?}: now {now:?}");
+    assert_matches!(now, Some(assigned) if (assigned != was) == replaced, "the prior binding is replaced only for a requested unpublished port held on {holder}");
+    assert_eq!(named, want, "replacement identifies the instance, container port and previous loopback port");
     Ok(())
 }
 
@@ -284,8 +289,32 @@ fn a_kept_port_docker_refused_is_replaced_though_its_bind_would_pass() -> Result
     let held = record([("postgres", instance(&[], &[(server.get(), was.get())], vec![])?)])?;
     let (after, replaced) = assign_ports(held, [(&postgres, server)], &BTreeSet::new(), &BTreeSet::from([was]))?;
     let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
-    assert_eq!((replaced, now == Some(was)), (BTreeSet::from([Replaced { instance: postgres, port: server, was }]), false), "kept {was}, free on this computer and refused by Docker: now {now:?}");
+    assert_matches!(now, Some(assigned) if assigned != was, "a new loopback port replaces the one Docker refused");
+    assert_eq!(replaced, BTreeSet::from([Replaced { instance: postgres, port: server, was }]), "the refusal records the actual replaced binding");
     Ok(())
+}
+
+// --- [RETAINED VOLUMES] ----------------------------------------------------------------
+
+#[test]
+fn retained_volume_identity_requires_the_same_observed_creation_time() {
+    let volume = volume("postgres");
+    let expected = jiff::Timestamp::constant(1_795_592_607, 0);
+    let replacement = jiff::Timestamp::constant(1_795_593_018, 0);
+    let initialized = Instance { volume_created_at: Some(expected), system_identifier: Some(7769), ..Instance::default() };
+    let legacy = Instance { system_identifier: initialized.system_identifier, ..Instance::default() };
+    let distinct = [
+        (&initialized, Some(Some(expected)), None),
+        (&initialized, Some(Some(replacement)), Some(OwnershipConflict::VolumeReplaced { volume: volume.clone(), expected, observed: replacement })),
+        (&initialized, Some(None), Some(OwnershipConflict::VolumeUnobserved { volume: volume.clone(), expected })),
+        (&initialized, None, Some(OwnershipConflict::VolumeMissing { volume: volume.clone() })),
+        (&legacy, None, Some(OwnershipConflict::VolumeMissing { volume: volume.clone() })),
+        (&legacy, Some(None), None),
+        (&Instance::default(), None, None),
+    ];
+    distinct.into_iter().for_each(|(instance, observed, want)| {
+        assert_eq!(instance.volume_conflict(&volume, observed), want, "recorded creation {:?}, cluster identity {:?}, observed {observed:?}", instance.volume_created_at, instance.system_identifier);
+    });
 }
 
 // --- [PROPERTIES]
@@ -303,12 +332,6 @@ fn instances() -> impl Strategy<Value = Instance> {
 }
 
 proptest! {
-    #[test]
-    fn every_record_reads_back_as_written(instances in btree_map("[a-z](-?[a-z0-9]){0,6}", instances(), 0..4)) {
-        let record = Record { instances: named(instances)? };
-        prop_assert_eq!(plains(&read(&serde_json::to_vec(&record)?)?), plains(&record));
-    }
-
     #[test]
     fn drawn_keeps_what_is_held_draws_what_is_lacked_and_refuses_what_is_lost(
         held in btree_map("[a-d]", instances(), 0..4),

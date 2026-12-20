@@ -3,18 +3,18 @@ use core::iter;
 use genco::lang::python;
 use genco::quote;
 use genco::tokens::quoted;
-use zirbana_document::Role;
+use zirbana_document::contract::Role;
 
 use super::types::{child, docstring, narrowed, spoken, typed, variant};
-use crate::description::{self, Description, Module};
-use crate::schema::{Field, Node, Shape};
+use crate::declaration::{self, Bindings, Module};
+use crate::declaration::schema::{Field, Node, Shape};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn shapes<'read>(read: &'read Description<'_>, module: &'read Module<'_>) -> impl Iterator<Item = (Vec<String>, Vec<String>, python::Tokens)> + 'read {
+pub(super) fn shapes<'read>(read: &'read Bindings<'_>, module: &'read Module<'_>) -> impl Iterator<Item = (Vec<String>, Vec<String>, python::Tokens)> + 'read {
     fn value(field: &Field<'_>, annotation: python::Tokens) -> python::Tokens { if field.nullable { quote!($annotation | None) } else { annotation } }
 
-    fn classes(read: &Description<'_>, module: &Module<'_>, node: &Node<'_>, name: &str, form: bool) -> Vec<(Vec<String>, Vec<String>, python::Tokens)> {
+    fn classes(read: &Bindings<'_>, module: &Module<'_>, node: &Node<'_>, name: &str, form: bool) -> Vec<(Vec<String>, Vec<String>, python::Tokens)> {
         match &node.shape {
             Shape::Record(fields) => {
                 let placed = fields.iter().map(|(&key, field)| (key, field, child(name, form && fields.len() == 1 && matches!(field.node.shape, Shape::Record(_)), key))).collect::<Vec<_>>();
@@ -29,7 +29,7 @@ pub(super) fn shapes<'read>(read: &'read Description<'_>, module: &'read Module<
                     let annotated = if frozen(key, field) { quote!($(python::import("typing", "ReadOnly"))[$ty]) } else { ty };
                     if field.required { annotated } else { quote!($(python::import("typing", "NotRequired"))[$annotated]) }
                 };
-                let summary = description::lines(node);
+                let summary = declaration::lines(node);
                 let (aliases, class) = if fields.keys().all(|key| spoken(key)) {
                     let class = quote! {
                         class $name($(python::import("typing", "TypedDict"))):
@@ -37,7 +37,7 @@ pub(super) fn shapes<'read>(read: &'read Description<'_>, module: &'read Module<
                             $(if !summary.is_empty() && !fields.is_empty() { $['\n'] })
                             $(for (key, field, held) in &placed join ($['\r']) =>
                                 $(*key): $(stated(key, field, typed(read, module, Some(module), &field.node, false, held)))
-                                $(docstring(description::lines(&field.node)))
+                                $(docstring(declaration::lines(&field.node)))
                             )
                             $(if summary.is_empty() && fields.is_empty() { pass })
                     };
@@ -63,24 +63,15 @@ pub(super) fn shapes<'read>(read: &'read Description<'_>, module: &'read Module<
 
     let held = read.shapes.iter().filter(move |(_, (home, _))| home == module);
     held.flat_map(move |(&name, (_, node))| {
-        let (alias, record) = match &node.shape {
-            Shape::Record(fields) => (None, read.narrowed.get(name).map(|listed| (fields, listed))),
-            Shape::Null
-            | Shape::String
-            | Shape::Integer
-            | Shape::Boolean
-            | Shape::Word(_)
-            | Shape::List { item: _, non_empty: _ }
-            | Shape::Map(_)
-            | Shape::Union(_)
-            | Shape::Named { name: _, required: _ } => {
-                let declared = quote! {
-                    type $name = $(typed(read, module, Some(module), node, false, name))
-                    $(docstring(description::lines(node)))
-                };
-                (Some((vec![name.to_owned()], Vec::new(), declared)), None)
-            }
-        };
+        let fields = node.shape.record();
+        let alias = fields.is_none().then(|| {
+            let declared = quote! {
+                type $name = $(typed(read, module, Some(module), node, false, name))
+                $(docstring(declaration::lines(node)))
+            };
+            (vec![name.to_owned()], Vec::new(), declared)
+        });
+        let record = fields.zip(read.narrowed.get(name));
         let narrowings = record.into_iter().flat_map(|(fields, listed)| listed.iter().map(move |set| (fields, set))).map(move |(fields, set)| {
             let class = narrowed(name, set.iter().copied());
             let kept = set.iter().filter_map(|key| fields.get_key_value(key));

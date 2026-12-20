@@ -2,14 +2,15 @@
 name = "zirbana-ssh"
 version.workspace = true
 edition.workspace = true
-description = "One SSH connection to a machine: commands, staged writes, forwards, and streams over its channels"
-publish = false
+license.workspace = true
+repository.workspace = true
+description = "Run remote commands, write files and forward streams over SSH"
 
 [lib]
-path    = "lib.rs"
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
 
 [dependencies]
 derive_more = { workspace = true, features = ["display"] }
@@ -23,7 +24,6 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing.workspace = true
-zirbana-document.workspace = true
 zirbana-terminal.workspace = true
 
 [lints]

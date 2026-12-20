@@ -3,24 +3,22 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::string::FromUtf8Error;
 
-use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::{DocumentError, Name, Os, Refusal, Scope};
-use zirbana_plan::{EngineHome, Resources, resolved};
-use zirbana_supervisor::{File, SupervisorError, files, prefixed, timer};
+use zirbana_document::host::{Os, Scope};
+use zirbana_document::names::Name;
+use zirbana_plan::folder::EngineHome;
+use zirbana_supervisor::error::SupervisorError;
+use zirbana_supervisor::housekeeping::timer;
+use zirbana_supervisor::jobs::{File, files};
 
-use crate::document::decode;
+use super::{daemons, local, prefix};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
-    Document(#[from] DocumentError),
-    #[error(transparent)]
-    Refused(#[from] Refusal),
-    #[error("a case meant to resolve is refused, first {}", .0.first())]
-    Resolved(NEVec<Refusal>),
+    Fixture(#[from] super::Failure),
     #[error(transparent)]
     Plan(#[from] SupervisorError),
     #[error(transparent)]
@@ -38,11 +36,11 @@ fn texts(written: BTreeMap<PathBuf, File>) -> Result<BTreeMap<PathBuf, String>, 
 fn printed(written: &BTreeMap<PathBuf, String>) -> String { written.iter().map(|(path, text)| format!("{}\n{text}", path.display())).collect::<Vec<_>>().join("\n") }
 
 fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failure> {
-    let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{stated}]}}}}"#))?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Linux).map_err(Failure::Resolved)?;
-    let wanted = Name::try_new("sync")?;
+    let document = local(stated).map_err(super::Failure::from)?;
+    let daemons = daemons(&document, Os::Linux)?;
+    let wanted = Name::try_new("sync").map_err(super::Failure::from)?;
     let sync = daemons.iter().find(|candidate| *candidate.id.name() == wanted).ok_or(Failure::Unstated)?;
-    Ok(texts(files(Os::Linux, &prefixed(&document.backend, &Name::try_new("local")?), sync, Path::new(home))?)?)
+    Ok(texts(files(Os::Linux, &prefix().map_err(super::Failure::from)?, sync, Path::new(home))?)?)
 }
 
 // --- [UNITS]
@@ -53,7 +51,9 @@ fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failu
     "/home/dev/.config/systemd/user",
     "/home/dev/.zirbana",
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n",
-    &["[Service]", "Type=exec", "ExecStart=:/opt/sync/sync --watch", "Restart=on-failure", "TimeoutStopSec=10", "WantedBy=default.target"],
+    &["StartLimitIntervalSec=0"],
+    &["Type=exec", "ExecStart=:/opt/sync/sync --watch", "WorkingDirectory=/home/dev/.zirbana", "Restart=on-failure", "TimeoutStopSec=10"],
+    &["WantedBy=default.target"],
 )]
 #[case::system_daemon_with_limits_and_dependencies(
     r#"{"id":"daemon:sync","command":["/opt/sync/sync","--watch"],"scope":"system","env":{"LOG":"warn"},"cwd":"/srv/sync","user":"backup",
@@ -63,30 +63,56 @@ fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failu
     "/etc/systemd/system",
     "/var/lib/zirbana",
     "LOG=warn\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n",
-    &["After=zirbana.tools.local.net.service", "Wants=zirbana.tools.local.net.service", "StartLimitBurst=5", "Type=notify", "User=backup",
+    &["After=zirbana.tools.local.net.service", "Wants=zirbana.tools.local.net.service", "StartLimitBurst=5", "StartLimitIntervalSec=infinity"],
+    &["Type=notify", "TimeoutStartSec=60", "ExecStart=:/opt/sync/sync --watch", "User=backup",
         "WorkingDirectory=/srv/sync", "MemoryMax=1073741824", "CPUQuota=200%", "LimitNOFILE=4096", "Restart=always",
-        "KillSignal=SIGHUP", "TimeoutStopSec=45", "WantedBy=multi-user.target"],
+        "KillSignal=SIGHUP", "TimeoutStopSec=45"],
+    &["WantedBy=multi-user.target"],
 )]
 #[case::manual_daemon(
-    r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"keep":{"start":"manual","restart":"never","ready":{"tcp":9100,"within":"30s"},"stop":{"within":"1s 1us"}}}"#,
+    r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"keep":{"start":"manual","restart":"never","stop":{"within":"1s 1us"}}}"#,
     "/home/dev/.config/systemd/user",
     "/home/dev/.zirbana",
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n",
-    &["Restart=no", "TimeoutStopSec=2", "TimeoutStartSec=infinity"],
+    &["StartLimitIntervalSec=0"],
+    &["Type=exec", "ExecStart=:/opt/sync/sync", "WorkingDirectory=/home/dev/.zirbana", "Restart=no", "TimeoutStopSec=2"],
+    &[],
 )]
-fn systemd_reads_scope_dependencies_limits_and_environment(#[case] stated: &str, #[case] units: &str, #[case] home: &str, #[case] variables: &str, #[case] settings: &[&str]) -> Result<(), Failure> {
+fn systemd_reads_unit_dependencies_process_settings_and_install_target_in_their_own_sections(
+    #[case] stated: &str,
+    #[case] units: &str,
+    #[case] home: &str,
+    #[case] variables: &str,
+    #[case] requirements: &[&str],
+    #[case] execution: &[&str],
+    #[case] enrollment: &[&str],
+) -> Result<(), Failure> {
     let written = rendered(stated, "/home/dev")?;
     let unit = Path::new(units).join("zirbana.tools.local.sync.service");
     let environment = Path::new(home).join("daemons/zirbana.tools.local.sync.env");
     let service = written.get(&unit).ok_or(Failure::Unstated)?;
     assert_eq!(written.get(&environment).map(String::as_str), Some(variables));
     assert_eq!(written.len(), 2);
-    assert!(service.lines().any(|line| line == format!("EnvironmentFile={}", environment.display())));
-    for setting in settings {
-        assert!(service.lines().any(|line| line == *setting), "{setting} in {service}");
-    }
-    assert_eq!(service.contains("[Install]"), settings.iter().any(|setting| setting.starts_with("WantedBy=")));
+    let env = format!("EnvironmentFile={}", environment.display());
+    let mut execution = [env.as_str(), "StandardOutput=journal", "StandardError=journal"].into_iter().chain(execution.iter().copied()).collect::<Vec<_>>();
+    execution.sort_unstable();
+    let mut requirements = requirements.to_vec();
+    requirements.sort_unstable();
+    let mut want = BTreeMap::from([("Unit", requirements), ("Service", execution)]);
+    want.extend((!enrollment.is_empty()).then(|| ("Install", enrollment.to_vec())));
+    assert_eq!(sections(service), want, "{stated}");
     Ok(())
+}
+
+fn sections(unit: &str) -> BTreeMap<&str, Vec<&str>> {
+    unit.trim_start_matches('[').split("\n[")
+        .filter_map(|section| section.split_once("]\n"))
+        .map(|(name, directives)| {
+            let mut directives = directives.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>();
+            directives.sort_unstable();
+            (name, directives)
+        })
+        .collect()
 }
 
 #[rstest]
@@ -106,18 +132,21 @@ fn systemd_reads_scope_dependencies_limits_and_environment(#[case] stated: &str,
 fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home: &str, #[case] want: &str) -> Result<(), Failure> {
     let want = want.replace("<version>", env!("CARGO_PKG_VERSION"));
     let written = rendered(&format!(r#"{{"id":"daemon:sync",{fields}}}"#), home)?;
-    assert!(written.values().any(|text| text.lines().any(|line| line == want)), "{fields} under {home} writes the line {want}, in:\n{}", printed(&written));
+    let key = want.split_once('=').ok_or(Failure::Unstated)?.0;
+    let directives = written.iter().find(|(path, _)| path.extension().is_some_and(|ext| ext == "service")).map(|(_, text)| sections(text)).ok_or(Failure::Unstated)?;
+    let service = directives.get("Service").ok_or(Failure::Unstated)?;
+    assert_eq!(service.iter().copied().filter(|line| line.split_once('=').is_some_and(|(name, _)| name == key)).collect::<Vec<_>>(), [want.as_str()], "{fields} under {home}:\n{}", printed(&written));
     Ok(())
 }
 
 #[rstest]
 #[case::folder_holding_a_line_break(r#","cwd":"/srv/a\nExecStartPre=/bin/false""#, "/home/dev", "/srv/a\nExecStartPre=/bin/false")]
 #[case::folder_holding_a_carriage_return(r#","cwd":"/srv/a\rb""#, "/home/dev", "/srv/a\rb")]
-#[case::home_holding_a_nul("", "/home/a\0b", "/home/a\0b/.zirbana/")]
+#[case::home_holding_a_nul("", "/home/a\0b", "/home/a\0b/.zirbana/daemons/zirbana.tools.local.sync.env")]
 #[case::folder_ending_in_a_backslash(r#","cwd":"/srv/a\\""#, "/home/dev", "/srv/a\\")]
 fn value_a_unit_would_not_read_on_its_own_line_is_refused(#[case] fields: &str, #[case] home: &str, #[case] want: &str) {
     let outcome = rendered(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync"]{fields}}}"#), home);
-    assert_matches!(outcome, Err(Failure::Plan(SupervisorError::Broken { value })) if value.starts_with(want), "{fields} under {home:?}");
+    assert_matches!(&outcome, Err(Failure::Plan(SupervisorError::Broken { value })) if value == want, "{fields} under {home:?}: {outcome:?}");
 }
 
 #[test]
@@ -143,8 +172,10 @@ fn systemd_timer_persists_and_runs_the_installed_engine(#[case] scope: Scope, #[
     let (service_path, service) = service.ok_or(Failure::Unstated)?;
     assert_eq!(written.len(), 2);
     assert_eq!((timer_path.parent(), service_path.parent(), timer_path.file_stem()), (Some(Path::new(units)), Some(Path::new(units)), service_path.file_stem()));
-    assert!(timer.lines().any(|line| line == "OnCalendar=*:0/15"));
-    assert!(timer.lines().any(|line| line == "Persistent=true"));
-    assert!(service.lines().any(|line| line.starts_with("ExecStart=") && line.ends_with(command)), "{service}");
+    assert_eq!(sections(timer), BTreeMap::from([("Timer", vec!["OnCalendar=*:0/15", "Persistent=true"]), ("Install", vec!["WantedBy=timers.target"])]));
+    let directives = sections(service);
+    let unit = directives.get("Service").ok_or(Failure::Unstated)?;
+    assert_matches!(unit.as_slice(), [exec, "IOSchedulingClass=idle", "Nice=1", "Type=oneshot"]
+        if exec.starts_with("ExecStart=:/bin/sh -c ") && exec.ends_with(command), "{service}");
     Ok(())
 }

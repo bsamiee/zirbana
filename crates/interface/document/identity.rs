@@ -1,3 +1,4 @@
+use core::fmt;
 use core::marker::ConstParamTy;
 use core::str::FromStr;
 use std::borrow::Cow;
@@ -6,12 +7,17 @@ use itertools::Itertools;
 use schemars::transform::Transform;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, IntoDeserializer, MapAccess, Unexpected};
+use serde::de::{Error, IntoDeserializer, MapAccess, Unexpected};
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::names::{domain_pattern, name_pattern};
-use crate::{Domain, Key, Name, Part, Refusal, Request, Role, Rule, Tagged};
+use crate::category::Part;
+use crate::contract::Role;
+use crate::error::{Refusal, Rule};
+use crate::names::{Domain, Key, Name};
+use crate::service::Request;
+use crate::wire::Tagged;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,7 +46,7 @@ macro_rules! field {
     }};
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never \
     stands where a container's is wanted.")]
 #[schemars(with = "String", rename = "Id_{KIND}", transform = Role::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
@@ -53,6 +59,8 @@ pub struct Id<const KIND: Kind> {
 impl<const KIND: Kind> Id<KIND> {
     #[must_use]
     pub const fn name(&self) -> &Name { &self.name }
+
+    fn parse_name(name: &str) -> Result<Self, Refusal> { Name::try_new(name).and_then(Self::try_from) }
 }
 
 impl<const KIND: Kind> TryFrom<Name> for Id<KIND> {
@@ -71,13 +79,13 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
-            Some((Ok(kind), name)) if kind == KIND => Name::try_new(name).and_then(Self::try_from),
+            Some((Ok(kind), name)) if kind == KIND => Self::parse_name(name),
             Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: s.to_owned() }),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of a zone, written `zone:<domain>`, its domain refused as the whole text it was read from.")]
 #[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain_pattern())), transform = Role::Kind { word: "zone", part: field!(Self, domain) })]
 #[display("zone:{domain}")]
@@ -89,21 +97,11 @@ impl FromStr for ZoneId {
     type Err = Refusal;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.strip_prefix("zone:").map(Domain::try_new) {
-            Some(Ok(domain)) => Ok(Self { domain }),
-            Some(Err(
-                Refusal::Value { rule: _, found: _ }
-                | Refusal::Duplicate { subject: _, by: _ }
-                | Refusal::Unresolved { subject: _, names: _, within: _ }
-                | Refusal::Unhonored { subject: _, field: _, by: _, within: _ }
-                | Refusal::Cycle { daemon: _, within: _ },
-            ))
-            | None => Err(Refusal::Value { rule: Rule::Zone, found: s.to_owned() }),
-        }
+        s.strip_prefix("zone:").and_then(|domain| Domain::try_new(domain).ok()).map(|domain| Self { domain }).ok_or_else(|| Refusal::Value { rule: Rule::Zone, found: s.to_owned() })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[schemars(description = "A process of an app, by the app's identity and the process's name, which the `app` builder attaches to each row it \
     returns.")]
 #[serde(deny_unknown_fields)]
@@ -113,6 +111,44 @@ pub struct ProcessReference {
     pub app: Id<{ Kind::App }>,
     #[schemars(description = "Its name under that app's `processes`.")]
     pub process: Name,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase", field_identifier)]
+pub(crate) enum ProcessField {
+    App,
+    Process,
+}
+
+impl ProcessReference {
+    #[must_use]
+    pub fn hostname(&self) -> impl fmt::Display + '_ { fmt::from_fn(|out| write!(out, "{}.{}", self.app.name(), self.process)) }
+
+    pub fn from_hostname(hostname: &str) -> Result<Self, Refusal> {
+        let (app, process) = hostname.split_once('.').ok_or_else(|| Refusal::Value { rule: Rule::ProcessHostname, found: hostname.to_owned() })?;
+        Ok(Self { app: Id::parse_name(app)?, process: Name::try_new(process)? })
+    }
+
+    pub(crate) fn remaining<'de, A: MapAccess<'de>>(first: ProcessField, mut map: A) -> Result<Self, A::Error> {
+        match first {
+            ProcessField::App => {
+                let app = map.next_value()?;
+                match map.next_key::<ProcessField>()? {
+                    Some(ProcessField::Process) => map.next_value().map(|process| Self { app, process }),
+                    Some(ProcessField::App) => Err(A::Error::duplicate_field(field!(Self, app))),
+                    None => Err(A::Error::missing_field(field!(Self, process))),
+                }
+            }
+            ProcessField::Process => {
+                let process = map.next_value()?;
+                match map.next_key::<ProcessField>()? {
+                    Some(ProcessField::App) => map.next_value().map(|app| Self { app, process }),
+                    Some(ProcessField::Process) => Err(A::Error::duplicate_field(field!(Self, process))),
+                    None => Err(A::Error::missing_field(field!(Self, app))),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
@@ -157,12 +193,12 @@ impl<'de> Tagged<'de> for Thing {
     const EXPECTED: &'static str = "a process, one object of `app` and `process`, the identity of a container, a daemon, or an instance, or a part's word";
 
     fn word<E>(word: &str) -> Result<Self, E>
-    where E: de::Error {
-        match word.split_once(':').map(|(kind, _)| kind.parse::<Kind>()) {
-            Some(Ok(Kind::Container)) => word.parse().map(Self::Container).map_err(E::custom),
-            Some(Ok(Kind::Daemon)) => word.parse().map(Self::Daemon).map_err(E::custom),
-            Some(Ok(Kind::Instance)) => word.parse().map(Self::Instance).map_err(E::custom),
-            Some(Ok(Kind::App | Kind::Machine | Kind::Environment) | Err(_)) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
+    where E: Error {
+        match word.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
+            Some((Ok(Kind::Container), name)) => Id::parse_name(name).map(Self::Container).map_err(E::custom),
+            Some((Ok(Kind::Daemon), name)) => Id::parse_name(name).map(Self::Daemon).map_err(E::custom),
+            Some((Ok(Kind::Instance), name)) => Id::parse_name(name).map(Self::Instance).map_err(E::custom),
+            Some((Ok(Kind::App | Kind::Machine | Kind::Environment) | Err(_), _)) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
             None => Part::deserialize(word.into_deserializer()).map(Self::Part),
         }
     }

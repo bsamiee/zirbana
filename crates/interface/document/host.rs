@@ -1,5 +1,5 @@
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,7 +28,7 @@ pub enum Supervisor {
     Systemd,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[schemars(description = "Whose supervisor runs a daemon.")]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]

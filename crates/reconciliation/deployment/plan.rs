@@ -1,8 +1,9 @@
 use core::iter;
+use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::process::CommandExt;
 
+use bollard::models::PortBinding;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
@@ -11,23 +12,45 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use secrecy::SecretString;
 use validated::Validated;
-use zirbana_docker::{
-    Daemon, Docker, DockerError, Guest, PartLifetime, Project, ProjectObservation, Reach, SessionHome, Steps, Wanted, accessed, configured, endpoint, observe_daemon, observe_guest, observe_project,
-    planned, project, running, session_labels, wanted,
-};
-use zirbana_document::{Container, DockerStart, Document, Environment, Keep, LOCAL, Lifetime, Name, Os, Restart, SYSTEM, Scope, Source, Start, Subject, literal};
-use zirbana_image::{Image, inspect_images, select_acquisitions};
-use zirbana_plan::{EngineHome, OWN, Own, Resources, Subfolder, kept, resolved};
-use zirbana_state::{Record, read_file};
-use zirbana_supervisor::{Change, Endpoint, Install, Status, SupervisorError, changes, contents, filed, install, located, own};
+use zirbana_docker::access::accessed;
+use zirbana_docker::container::{PartLifetime, Wanted, wanted};
+use zirbana_docker::deadline::Expiry;
+use zirbana_docker::endpoint::{Daemon, Docker, Reach, configured, endpoint, observe_daemon};
+use zirbana_docker::error::DockerError;
+use zirbana_docker::guest::{Guest, observe_guest, running};
+use zirbana_docker::project::{Project, SessionHome, project, session_labels};
+use zirbana_docker::rollout::{ProjectObservation, Steps, observe_project, planned};
+use zirbana_document::literal;
+use zirbana_document::application::source::Source;
+use zirbana_document::definition::Document;
+use zirbana_document::environment::Environment;
+use zirbana_document::error::Subject;
+use zirbana_document::host::{Os, SYSTEM, Scope};
+use zirbana_document::identity::{Id, Kind, LOCAL};
+use zirbana_document::local::{Container, DockerStart};
+use zirbana_document::names::Name;
+use zirbana_document::process::{Keep, Lifetime, Restart, Start};
+use zirbana_image::acquisition::{Image, select_acquisitions};
+use zirbana_image::registry::manifest::inspect_images;
+use zirbana_plan::folder::{EngineHome, OWN, Own, Subfolder, kept};
+use zirbana_plan::resources::{Resources, resolved};
+use zirbana_state::environment::StateBasis;
+use zirbana_state::file::read_file;
+use zirbana_state::record::Record;
+use zirbana_supervisor::jobs::{Change, JobKey, Status, job_path, own, resolve_programs};
+use zirbana_supervisor::endpoint::Endpoint;
+use zirbana_supervisor::error::SupervisorError;
+use zirbana_supervisor::housekeeping::{Install, install};
+use zirbana_supervisor::endpoint::contents;
 
-use crate::apply::carried_guest;
-use crate::host::{Host, Run, locked, printed, processors};
+use crate::application::image::BuildInput;
+use crate::rollout::start_guest;
+use crate::host::{Host, Run, locked, processors};
 use crate::housekeeping::tended;
 use crate::inventory::{inputs, inventory};
 use crate::report::{Local, Plan};
-use crate::services::{Operations, Services};
-use crate::{DeploymentError, DriverError, Operation, Printed};
+use crate::services::{Operations, SchemaInputs, Services};
+use crate::error::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,30 +62,68 @@ pub(crate) enum Mode {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Local,
     Named(Name),
 }
 
 impl Target {
-    pub(crate) fn environment<'document>(&self, document: &'document Document) -> Result<Option<&'document Environment>, DeploymentError> {
+    pub fn environment<'document>(&self, document: &'document Document) -> Result<Option<&'document Environment>, DeploymentError> {
         match self {
             Self::Local => Ok(None),
-            Self::Named(name) => document.environment(name).map(Some).ok_or_else(|| {
-                let held = document.environments.iter().map(|env| env.id.name().clone()).collect();
-                DeploymentError::Absent { environment: name.clone(), held }
-            }),
+            Self::Named(name) => environment(document, name).map(Some),
         }
     }
 }
 
-pub(crate) struct Deployment {
-    pub plan: Plan,
-    pub partial: bool,
-    pub placement: zirbana_plan::Placement,
+pub(crate) fn environment<'document>(document: &'document Document, name: &Name) -> Result<&'document Environment, DeploymentError> {
+    document.environment(name).ok_or_else(|| DeploymentError::absent(document, name))
+}
+
+pub struct Proposal<'project> {
+    plan: Plan,
+    deployment: Option<Deployment<'project>>,
+}
+
+impl core::fmt::Debug for Proposal<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        out.debug_struct("Proposal").field("plan", &self.plan).finish_non_exhaustive()
+    }
+}
+
+impl<'project> Proposal<'project> {
+    pub async fn prepare(run: &mut Run, document: &'project Document, name: &Name, host: &'project Host, parallel: Option<NonZero<usize>>) -> Result<Self, DeploymentError> {
+        let named = environment(document, name)?;
+        let bound = parallel.map_or_else(processors, Ok)?;
+        let deadline = run.deadline();
+        run.bounded(async || Box::pin(observe(document, named, host, bound, deadline)).await).await
+    }
+
+    #[must_use]
+    pub const fn report(&self) -> &Plan { &self.plan }
+
+    pub async fn apply(self, run: &mut Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
+        match self.deployment {
+            Some(deployment) => crate::remote::apply(run, self.plan, deployment, promotion).await,
+            None => Err(DeploymentError::PartialPlan(Box::new(self.plan))),
+        }
+    }
+}
+
+pub(crate) struct Deployment<'project> {
+    pub document: &'project Document,
+    pub named: &'project Environment,
+    pub host: &'project Host,
+    pub bound: NonZero<usize>,
+    pub input: Option<BuildInput>,
+    pub schemas: SchemaInputs,
+    pub native: bool,
+    pub basis: StateBasis,
+    pub images: HashMap<Reference, Image>,
+    pub placement: zirbana_plan::placement::Placement,
     pub held: zirbana_vendors::doppler::Secrets,
-    pub machines: BTreeMap<Name, zirbana_ssh::Connection>,
+    pub machines: BTreeMap<Name, zirbana_ssh::connection::Connection>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -90,7 +151,14 @@ pub(crate) async fn local(document: &Document, host: &Host, resources: &Resource
             let (install, daemons) = local_daemons(document, host, resources, bound).await?;
             tended(home, bound).await;
             let lock = OptionFuture::from((!external && SYSTEM == Os::Macos).then(|| locked(kept(EngineHome::User(home), Own::GuestLock), fs_err::File::lock))).await.transpose()?;
-            (install, daemons, lock, needed(document, host, needs).await?)
+            let guest = match needed(document, host, needs).await {
+                Err(DriverError::Docker(DockerError::GuestRunner { .. })) if needs => {
+                    zirbana_docker::guest::prepared(home).await?;
+                    needed(document, host, needs).await?
+                }
+                outcome => outcome?,
+            };
+            (install, daemons, lock, guest)
         }
     };
     let restarting = matches!(guest, Some(Guest::Made { running: true, edits: Some(_) }));
@@ -100,12 +168,7 @@ pub(crate) async fn local(document: &Document, host: &Host, resources: &Resource
         None => Vec::new(),
     };
     let opening = Local { guest, restarted, install, ..Local::default() };
-    OptionFuture::from(matches!(mode, Mode::Apply).then(async || {
-        printed(Printed::Plan, opening.to_string().as_bytes())?;
-        carried_guest(document, host, opening.guest.as_ref()).await
-    }))
-    .await
-    .transpose()?;
+    OptionFuture::from(matches!(mode, Mode::Apply).then(async || start_guest(document, host, opening.guest.as_ref()).await)).await.transpose()?;
     drop(lock);
     let reach = external
         || match (SYSTEM, mode) {
@@ -127,11 +190,14 @@ pub(crate) async fn local_daemons(document: &Document, host: &Host, resources: &
     let environment = literal!(Name, LOCAL);
     let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
     let stated = &resources.daemons;
-    let found = zirbana_supervisor::found(Endpoint::Here(SYSTEM), host.path.to_str().unwrap_or_else(|| SYSTEM.default_path()), stated, bound).await?;
-    let supervised = located(stated.clone(), &found, &Subject::Local).map_err(refused)?;
+    let found = zirbana_supervisor::endpoint::discover_programs(Endpoint::Here(SYSTEM), host.path.to_str().unwrap_or_else(|| SYSTEM.default_path()), stated, bound).await?;
+    let supervised = resolve_programs(stated.clone(), &found, &Subject::Local).map_err(refused)?;
     let scheduled = resources.containers.iter().any(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).then_some(Scope::User);
     let scopes = supervised.iter().map(|daemon| daemon.scope).chain(scheduled);
-    let (install, proposed) = tokio::join!(install(&host.home, scopes), changes(&host.home, &document.backend, &environment, &supervised, bound));
+    let (install, proposed) = tokio::join!(install(&host.home, &host.engine, scopes), async {
+        let seen = zirbana_supervisor::jobs::observe(Endpoint::Here(SYSTEM), &host.home, &document.backend, &environment, &supervised, bound).await?;
+        zirbana_supervisor::jobs::plan(SYSTEM, &zirbana_supervisor::jobs::prefixed(&document.backend, &environment), &host.home, &supervised, &seen, &Subject::Local)
+    });
     let daemons = match proposed {
         Ok(daemons) => Validated::Good(daemons),
         Err(errors) => match errors.first() {
@@ -142,38 +208,47 @@ pub(crate) async fn local_daemons(document: &Document, host: &Host, resources: &
     Ok(Validated::from(install.map_err(DriverError::from)).map2(daemons, |install, changes| (install, changes)).ok()?)
 }
 
-pub(crate) async fn placed(document: &Document, named: &Environment, host: &Host, bound: NonZero<usize>, deadline: Option<std::time::Instant>) -> Result<Deployment, DeploymentError> {
+async fn observe<'project>(document: &'project Document, named: &'project Environment, host: &'project Host, bound: NonZero<usize>, deadline: Option<std::time::Instant>) -> Result<Proposal<'project>, DeploymentError> {
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) };
-    let mut placement = zirbana_plan::placed(document, named).map_err(refused)?;
+    let placement = zirbana_plan::placement::placed(document, named).map_err(refused)?;
     let (held, missing, native) = inputs(document, named, &placement, host).await;
-    let accounts = zirbana_vendors::Accounts::new(&held.names, native);
+    let accounts = zirbana_vendors::account::Accounts::new(&held.names, native);
     let running = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
     let apps = document
         .apps
         .iter()
         .filter(|app| running.contains(&app.id))
         .filter_map(|app| match &app.source {
-            Source::Image(zirbana_document::Image { reference }) => Some((app.id.name(), reference)),
+            Source::Image(image) => Some((app.id.name(), image.reference())),
             Source::Base(_) | Source::Files(_) => None,
         })
         .collect::<BTreeMap<_, _>>();
     let references = iter::chain(placement.resources.containers.iter().map(|container| &container.image), apps.values().copied());
-    let (mut inventory, discovered, reached) = tokio::join!(
+    let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, &accounts, bound, missing),
         inspect_images(references, held.docker_auth_config.as_ref(), bound),
-        crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound)
+        crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
+        SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
-    let mut images = Vec::with_capacity(discovered.len());
+    inventory.failures.extend(schema_failures.into_iter().map(|error| std::error::Report::new(error).to_string()));
+    inventory.failures.extend(named.machines.iter().filter(|machine| !machine.uses_ssh()).map(|machine| format!("{} requires an existing server or an explicit provisioning request", machine.id)));
+    inventory.failures.extend(placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
+        zirbana_plan::instances::Hosting::Vendor(form) => Some(format!("{} requires hosted provisioning for {form}", instance.name())),
+        zirbana_plan::instances::Hosting::Machine { .. } => None,
+    }));
+    if named.scheduling == zirbana_document::environment::Scheduling::Cluster {
+        inventory.failures.push("K3s deployment is unavailable".into());
+    }
+    let mut images = HashMap::with_capacity(discovered.len());
     for (reference, answer) in discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()) {
         match answer {
             Ok(observed) => {
-                inventory.platforms.insert(reference.whole(), observed.architectures);
-                images.push(observed.image);
+                inventory.platforms.insert(reference.whole(), observed.linux_architectures());
+                images.insert(reference.clone(), observed.image);
             }
             Err(error) => inventory.failures.push(error.to_string()),
         }
     }
-    let mut machines = BTreeMap::new();
     let (reached, state) = match reached {
         Ok((connections, state)) => (connections, Some(state)),
         Err(failure) => {
@@ -181,58 +256,72 @@ pub(crate) async fn placed(document: &Document, named: &Environment, host: &Host
             (BTreeMap::new(), None)
         }
     };
-    let observed = stream::iter(reached)
-        .map(async |(name, machine)| {
-            let result = async {
-                let access = machine?;
-                let facts = OptionFuture::from(access.connection.as_ref().map(crate::inventory::ssh::observe)).await.transpose()?;
-                Ok::<_, DeploymentError>((access, facts))
+    let project = project(&document.backend, named.id.name());
+    let (machines, assets, networks) = tokio::join!(
+        inventory.observe_machines(reached, &placement, &project, bound),
+        async {
+            match &state {
+                Some(state) => crate::storage::observe(named, &accounts, state, bound).await,
+                None => Vec::new(),
             }
-            .await;
-            (name, result)
+        },
+        crate::network::observe(&document.backend, named, &accounts, state.as_ref(), bound),
+    );
+    inventory.connectivity = networks
+        .into_iter()
+        .filter_map(|(name, result)| match result {
+            Ok(network) => Some((name, network)),
+            Err(error) => {
+                inventory.failures.push(format!("network {name}: {}", std::error::Report::new(error)));
+                None
+            }
         })
-        .buffered(bound.get())
-        .collect::<Vec<_>>()
-        .await;
-    for (name, observed_host) in observed {
-        match observed_host {
-            Ok((access, facts)) => {
-                if let Some(machine) = inventory.machines.get_mut(&name) {
-                    machine.host = facts;
-                    machine.provision = match (&access.instance, &access.connection) {
-                        (None, None) => Some("create Droplet".to_owned()),
-                        (Some(_), None) => Some("complete Droplet startup".to_owned()),
-                        _ => None,
-                    };
-                    machine.server = access.instance;
-                }
-                if let Some(connection) = access.connection {
-                    machines.insert(name, connection);
-                }
-            }
-            Err(error) => inventory.failures.push(format!("{name}: {}", std::error::Report::new(error))),
+        .collect();
+    inventory.assets = assets.into_iter().filter_map(|(key, found)| match found {
+        Ok(resource) => Some((key, resource)),
+        Err(error) => {
+            inventory.failures.push(format!("{key}: {}", std::error::Report::new(error)));
+            None
+        }
+    }).collect();
+    let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
+    let assigned = inventory.assign(&placement, document, named, &apps, state.as_ref().map(|state| &state.volumes), deadline).await;
+    if let Some(accepted) = &assigned {
+        if let Err(error) = crate::ingress::preflight(named, accepted) {
+            inventory.failures.push(std::error::Report::new(error).to_string());
+        }
+        if let Some(state) = &state {
+            inventory.rollout(&project, accepted, &named.postgres, &machines, state, bound).await;
         }
     }
-    let apps = apps.into_iter().map(|(id, image)| (id, image.whole())).collect();
-    inventory.assign(&mut placement, document, named, &apps, deadline).await;
-    if let Some(state) = state {
-        let project = project(&document.backend, named.id.name());
-        inventory.rollout(&project, &placement, &named.postgres, &machines, &state, bound).await;
-    }
-    let partial = inventory.partial();
-    Ok(Deployment { plan: Plan::named(document, named, &placement, &images, inventory), partial, placement, held, machines })
+    let input = match &assigned {
+        Some(accepted) if !inventory.partial() => crate::release::capture(document, host, &accepted.processes).await.unwrap_or_else(|error| {
+            inventory.failures.push(std::error::Report::new(error).to_string());
+            None
+        }),
+        _ => None,
+    };
+    let observed = images.values();
+    let mut plan = match assigned.as_ref() {
+        Some(placement) => Plan::named(document, named, placement, observed, inventory),
+        None => Plan::unplaced(document, named, &placement, observed, inventory),
+    };
+    let basis = state.as_ref().map(zirbana_state::environment::EnvironmentState::basis).transpose()?;
+    plan.record_inputs(basis, input.as_ref(), &schemas);
+    let deployment = assigned.zip(basis).filter(|_| !plan.partial()).map(|(placement, basis)| Deployment { document, named, host, bound, placement, basis, images, held, machines, native, input, schemas });
+    Ok(Proposal { plan, deployment })
 }
 
-pub async fn plan(run: &mut Run, document: &Document, environment: &Target, json: bool, host: &Host) -> Result<(), DeploymentError> {
-    let bound = processors()?;
-    let (plan, partial) = match environment.environment(document)? {
-        None => {
+pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
+    match environment {
+        Target::Local => {
+            let bound = processors()?;
             let resources = local_resources(document)?;
             let (effects, observed) = run
                 .bounded(async || {
                     let (mut effects, reached) = Box::pin(local(document, host, &resources, bound, Mode::Plan)).await?;
                     let project = project(&document.backend, &literal!(Name, LOCAL));
-                    let services = Services::resolve(&project, &resources.instances, &document.local.postgres, bound).await?;
+                    let services = Services::resolve(&host.root, &project, &resources.instances, &document.local.postgres, bound).await?;
                     effects.services = services.names().cloned().collect();
                     let observed = match reached {
                         Some((docker, daemon)) => {
@@ -243,16 +332,17 @@ pub async fn plan(run: &mut Run, document: &Document, environment: &Target, json
                                 Record::default()
                             } else {
                                 let store = kept(home, Own::In(Subfolder::Store));
-                                services.credentials(read_file(&store, &document.backend).await?.place(&resources.instances)?, &observed)?
+                                services.credentials(read_file(&store, &document.backend).await?.place(resources.instances.iter().map(crate::services::state_placement))?, &observed)?
                             };
                             let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
                             let (images, steps) = if missing {
                                 effects.deferred_services = true;
                                 observed.retaining = true;
-                                let (images, steps) = steps(&project, &resources.containers, &[], &observed, (host, &docker, &daemon), PartLifetime::Durable, bound).await?;
+                                let (images, steps) = steps(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), PartLifetime::Durable, None, bound).await?;
                                 (select_acquisitions(&steps, &images), steps)
                             } else {
-                                let Operations { images, steps, .. } = services.changes(&record, host, (&docker, &daemon), &resources.containers, observed.clone(), PartLifetime::Durable).await?;
+                                let Operations { images, steps, .. } =
+                                    services.changes(&record, host, (&docker, &daemon), (&resources.containers, None, None), observed.clone(), PartLifetime::Durable, None).await?;
                                 (images, steps)
                             };
                             effects.acquisitions = images;
@@ -270,17 +360,10 @@ pub async fn plan(run: &mut Run, document: &Document, environment: &Target, json
                     Ok::<_, DeploymentError>((effects, observed))
                 })
                 .await?;
-            (Plan::local(document, &resources, &effects, observed.as_ref()), false)
+            Ok(Plan::local(document, &resources, &effects, observed.as_ref()))
         }
-        Some(named) => {
-            let deadline = run.deadline();
-            let Deployment { plan, partial, .. } = run.bounded(async || Box::pin(placed(document, named, host, bound, deadline)).await).await?;
-            (plan, partial)
-        }
-    };
-    let text = if json { format!("{}\n", serde_json::to_string(&plan)?) } else { plan.to_string() };
-    printed(Printed::Plan, text.as_bytes())?;
-    if partial { Err(DeploymentError::PartialPlan) } else { Ok(()) }
+        Target::Named(name) => Ok(Proposal::prepare(run, document, name, host, None).await?.plan),
+    }
 }
 
 pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Result<Option<Guest>, DriverError> {
@@ -288,7 +371,7 @@ pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Res
         Os::Macos if configured(SYSTEM, EngineHome::User(&host.home))?.is_none() => {
             let home = fs_err::tokio::canonicalize(&host.home).await?;
             let listed = observe_guest(&host.home, &host.path).await?;
-            Ok(zirbana_docker::guest(&document.local.docker, &home, listed.as_deref(), needs)?)
+            Ok(zirbana_docker::guest::guest(&document.local.docker, &home, listed.as_deref(), needs)?)
         }
         Os::Linux | Os::Macos => Ok(None),
     }
@@ -306,13 +389,16 @@ pub(crate) async fn docker(host: &Host) -> Result<Option<(Docker, Daemon)>, Depl
     }?;
     match granted {
         None => Ok(None),
-        Some(Some(mut again)) => Err(DeploymentError::Io { operation: Operation::Regroup, source: again.env(crate::host::STARTED, host.started.to_string()).exec() }),
+        Some(Some(mut command)) => {
+            command.env(crate::host::STARTED, host.started.to_string());
+            Err(DeploymentError::Regroup(Box::new(command)))
+        }
         Some(None) => observe_docker(home).await,
     }
 }
 
 async fn observe_docker(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
-    match zirbana_docker::local(SYSTEM, home).await? {
+    match zirbana_docker::endpoint::local(SYSTEM, home).await? {
         None => Ok(None),
         Some(docker) => {
             let daemon = observe_daemon(&docker).await?;
@@ -323,29 +409,34 @@ async fn observe_docker(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>
 
 pub(crate) async fn steps(
     project: &Project,
-    containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
+    (containers, ingress): (&[Container<Keep<Start, Restart, NonZero<u16>>>], Option<(IpAddr, &BTreeSet<Id<{ Kind::Container }>>)>),
     parts: &[NEVec<Wanted>],
     observed: &ProjectObservation,
     (host, docker, daemon): (&Host, &Docker, &Daemon),
     lifetime: PartLifetime<'_>,
+    resolved: Option<&HashMap<Reference, Image>>,
     bound: NonZero<usize>,
 ) -> Result<(Vec<Image>, Steps), DeploymentError> {
     let ProjectObservation { containers: held, .. } = observed;
     let expiring =
-        containers.iter().filter(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).map(|container| zirbana_docker::name(project, container.id.name())).collect::<BTreeSet<_>>();
+        containers.iter().filter(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).map(|container| zirbana_docker::project::name(project, container.id.name())).collect::<BTreeSet<_>>();
     let ids = held.iter().filter(|container| container.name.as_deref().is_some_and(|name| expiring.contains(name.trim_start_matches('/')))).filter_map(|container| container.id.as_deref());
-    let records = match docker.reach() {
-        Reach::Machine(connection) => {
-            let files = ids.map(|id| (kept(EngineHome::System, Own::Deadline { id }), id)).collect::<BTreeMap<_, _>>();
-            let read = contents(Endpoint::Machine(connection), files.keys().map(std::path::PathBuf::as_path)).await?;
-            files
-                .into_iter()
-                .filter_map(|(file, id)| read.get(&file).map(|bytes| zirbana_document::read(bytes).map(|record| (id.to_owned(), record)).map_err(|source| DockerError::Unread { file, source })))
-                .collect::<Result<BTreeMap<_, _>, _>>()?
-        }
+    let home = match docker.reach() {
+        Reach::Machine(_) => EngineHome::System,
+        Reach::Socket(_) | Reach::Guest { .. } => EngineHome::User(&host.home),
+    };
+    let current = ids.map(|id| (kept(home, Own::Deadline { id }), id)).collect::<BTreeMap<_, _>>();
+    let declarations = containers.iter().map(|container| (container, Expiry::declared(project, &container.id, container.lifetime).map(|expiry| expiry.record(home)))).collect::<Vec<_>>();
+    let files = current.keys().chain(declarations.iter().filter_map(|(_, record)| record.as_ref())).collect::<BTreeSet<_>>();
+    let read = match docker.reach() {
+        Reach::Machine(connection) => contents(Endpoint::Machine(connection), files.into_iter().map(std::path::PathBuf::as_path))
+            .await?
+            .into_iter()
+            .map(|(file, bytes)| zirbana_document::wire::read(&bytes).map(|record| (file.clone(), record)).map_err(|source| DockerError::Unread { file, source }))
+            .collect::<Result<BTreeMap<_, _>, _>>()?,
         Reach::Socket(_) | Reach::Guest { .. } => {
-            let (records, unread): (Vec<_>, Vec<_>) = stream::iter(ids)
-                .map(async |id| zirbana_docker::held(&kept(EngineHome::User(&host.home), Own::Deadline { id })).await.map(|stored| stored.map(|record| (id.to_owned(), record))))
+            let (records, unread): (Vec<_>, Vec<_>) = stream::iter(files)
+                .map(async |file| zirbana_docker::deadline::held(file).await.map(|stored| stored.map(|record| (file.clone(), record))))
                 .buffer_unordered(bound.get())
                 .collect::<Vec<_>>()
                 .await
@@ -354,21 +445,37 @@ pub(crate) async fn steps(
             NEVec::try_from_vec(unread).map_or(Ok(records), Err)?.into_iter().flatten().collect()
         }
     };
-    let answered = pulls(containers.iter().map(|container| &container.image), host.auth_config.as_ref(), bound).await?;
+    let records = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect();
+    let containers = declarations.into_iter().filter(|(_, record)| record.as_ref().is_none_or(|file| !read.contains_key(file))).map(|(container, _)| container).collect::<Vec<_>>();
+    let answers = OptionFuture::from(resolved.is_none().then(|| pulls(containers.iter().map(|container| &container.image), host.auth_config.as_ref(), bound))).await.transpose()?;
     let now = Timestamp::now();
     let session = lifetime.session().map(|home| session_labels(home, &project.to_string())).transpose()?;
-    #[expect(clippy::indexing_slicing, reason = "`pulls` answers an image of every reference it reads, and it read each container's")]
-    let wanted = containers
+    let (wanted, acquired): (Vec<_>, Vec<_>) = containers
         .iter()
         .map(|container| {
-            let mut row = wanted(project, container, daemon.gateway, &answered[&container.image].selector(), now, held, &records)?;
+            let image = resolved.and_then(|images| images.get(&container.image)).or_else(|| answers.as_ref()?.get(&container.image))
+                .ok_or_else(|| zirbana_image::error::ImageError::Unanswered { subject: container.image.whole() })?;
+            let mut row = wanted(project, container, daemon.gateway, &image.selector(), now, held, &records)?;
+            if let Some((address, _)) = ingress.filter(|(_, routed)| routed.contains(&container.id))
+                && let Some(port) = container.port
+            {
+                let port = format!("{port}/tcp");
+                let exposed = row.body.exposed_ports.get_or_insert_default();
+                if !exposed.contains(&port) {
+                    exposed.push(port.clone());
+                }
+                let binding = PortBinding { host_ip: Some(address.to_string()), host_port: None };
+                row.body.host_config.get_or_insert_default().port_bindings.get_or_insert_default().entry(port).or_default().get_or_insert_default().push(binding);
+                let fingerprint = zirbana_docker::project::config_hash(&row.body)?;
+                row.body.labels.get_or_insert_default().insert(zirbana_docker::project::Label::ConfigHash.to_string(), fingerprint);
+            }
             let marks = session.as_ref().filter(|_| matches!(container.lifetime, Lifetime::Ephemeral));
             row.body.labels.get_or_insert_default().extend(marks.into_iter().flat_map(Clone::clone));
-            Ok::<_, DockerError>(row)
+            Ok::<_, DeploymentError>((row, image.clone()))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     let steps = planned(project, &wanted, parts, observed)?;
-    Ok((answered.into_values().collect(), steps))
+    Ok((acquired, steps))
 }
 
 pub(crate) async fn pulls<'read, I>(references: I, held: Option<&SecretString>, bound: NonZero<usize>) -> Result<HashMap<&'read Reference, Image>, DeploymentError>
@@ -387,17 +494,17 @@ pub(crate) async fn agent(host: &Host, start: Option<DockerStart>) -> Result<Vec
     match SYSTEM {
         Os::Macos if configured(SYSTEM, EngineHome::User(&host.home))?.is_none() => {
             let home = &host.home;
-            let daemon = zirbana_docker::agent(home)?;
+            let daemon = zirbana_docker::guest::agent(home)?;
             let name = own(daemon.id.name().as_ref());
-            let held = contents(Endpoint::Here(SYSTEM), [filed(SYSTEM, EngineHome::User(home), &name, daemon.keep.start).as_path()]).await?;
-            let shown = zirbana_supervisor::read_status(Endpoint::Here(SYSTEM), Scope::User, &name).await?;
+            let held = contents(Endpoint::Here(SYSTEM), [job_path(SYSTEM, EngineHome::User(home), &name, daemon.keep.start).as_path()]).await?;
+            let shown = zirbana_supervisor::jobs::status(Endpoint::Here(SYSTEM), Scope::User, &name).await?;
             let loaded = match shown.status {
                 Status::Unloaded => BTreeMap::new(),
-                Status::Running { pid: _ } | Status::Exited { code: _ } | Status::Signalled { signal: _ } => BTreeMap::from([((name, Scope::User), shown)]),
+                Status::Running { pid: _ } | Status::Exited { code: _ } | Status::Signalled { signal: _ } => BTreeMap::from([(JobKey::new(name, Scope::User), shown)]),
             };
             let wanted = matches!(start, Some(DockerStart::Login)).then_some(daemon);
-            let observed = zirbana_supervisor::Observed { held, loaded, ..Default::default() };
-            Ok(zirbana_supervisor::planned(SYSTEM, OWN, home, wanted.as_slice(), &observed, &Subject::Local)?)
+            let observed = zirbana_supervisor::jobs::Observed { held, loaded, ..Default::default() };
+            Ok(zirbana_supervisor::jobs::plan(SYSTEM, OWN, home, wanted.as_slice(), &observed, &Subject::Local)?)
         }
         Os::Linux | Os::Macos => Ok(Vec::new()),
     }

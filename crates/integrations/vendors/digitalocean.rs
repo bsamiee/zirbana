@@ -4,13 +4,18 @@ use reqwest::Url;
 use reqwest::header::HeaderValue;
 use rsdo::Client;
 
-use crate::{Provider, VendorsError, sdk};
+use crate::account::Provider;
+use crate::error::{VendorsError, sdk};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn account(token: &str) -> Result<Client, VendorsError> {
     HeaderValue::from_str(token).map_err(sdk(Provider::Digitalocean, "read a bearer token"))?;
     Ok(Client::from_token(token))
+}
+
+pub(crate) fn team_id(account: &rsdo::types::AccountGetResponseAccount) -> Option<&str> {
+    account.team.as_ref()?.uuid.as_deref().filter(|id| !id.is_empty())
 }
 
 pub(super) async fn catalog<T>(read: impl AsyncFn(NonZero<u64>, NonZero<u64>) -> Result<(Vec<T>, Option<String>), VendorsError>) -> Result<Vec<T>, VendorsError> {

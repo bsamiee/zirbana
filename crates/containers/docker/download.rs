@@ -18,11 +18,11 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
-use tar::{Archive, EntryType};
+use tar::Archive;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::task;
 
-use crate::{Call, DockerError};
+use crate::error::{Call, DockerError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -78,19 +78,6 @@ async fn download<W: AsyncWrite + Unpin>(url: &'static str, sha256: [u8; 32], mu
 }
 
 pub async fn installed(url: &'static str, sha256: [u8; 32], packed: Packed) -> Result<(), DockerError> {
-    fn unpacked<R>(source: R, root: &Path, member: &Path) -> io::Result<bool>
-    where R: Read {
-        Archive::new(GzDecoder::new(source)).entries()?.try_fold(false, |held, entry| {
-            let mut entry = entry?;
-            let path = entry.path()?.into_owned();
-            let placed = match entry.header().entry_type() {
-                EntryType::Regular => staged(&root.join(&path), entry.header().mode()?, entry),
-                EntryType::Directory => Ok(()),
-                _ => entry.unpack_in(root).map(drop),
-            };
-            placed.map(|()| held || path == member)
-        })
-    }
     let executable = match &packed {
         Packed::File { program } => Cow::Borrowed(program.as_path()),
         Packed::Tarball { root, member } => Cow::Owned(root.join(member)),
@@ -119,13 +106,47 @@ pub async fn installed(url: &'static str, sha256: [u8; 32], packed: Packed) -> R
                 let mut file = download(url, sha256, scratch).await?.into_std().await;
                 task::spawn_blocking(move || {
                     file.rewind()?;
-                    unpacked(file, &root, Path::new(member))?.ok_or(DockerError::Unpacked { url, member })?;
+                    let mut unpack = Archive::new(GzDecoder::new(file));
+                    fs_err::create_dir_all(&root)?;
+                    let staged = tempfile::tempdir_in(&root)?;
+                    unpack.unpack(staged.path())?;
+                    let ready = match fs_err::metadata(staged.path().join(member)) {
+                        Ok(file) if file.is_file() && file.permissions().mode() & 0o111 != 0 => Ok(()),
+                        Ok(_) => Err(DockerError::Unpacked { url, member }),
+                        Err(source) if source.kind() == io::ErrorKind::NotFound => Err(DockerError::Unpacked { url, member }),
+                        Err(source) => Err(source.into()),
+                    };
+                    ready?;
+                    let receipt = root.join(member).with_added_extension("sha256");
+                    match fs_err::remove_file(receipt) {
+                        Err(absent) if absent.kind() == io::ErrorKind::NotFound => (),
+                        removed => removed?,
+                    }
+                    placed(staged.path(), &root)?;
                     stamp()
                 })
             }
         };
         placing.await.map_err(io::Error::from)?
     }
+}
+
+fn placed(source: &Path, destination: &Path) -> io::Result<()> {
+    fs_err::create_dir_all(destination)?;
+    for item in fs_err::read_dir(source)? {
+        let item = item?;
+        let target = destination.join(item.file_name());
+        match item.file_type()? {
+            entry if entry.is_dir() => placed(&item.path(), &target)?,
+            entry => {
+                if entry.is_file() {
+                    fs_err::File::open(item.path())?.sync_all()?;
+                }
+                fs_err::rename(item.path(), target)?;
+            }
+        }
+    }
+    fs_err::File::open(destination)?.sync_all()
 }
 
 pub fn staged<R>(file: &Path, mode: u32, mut source: R) -> io::Result<()>

@@ -3,7 +3,7 @@ use core::num::{NonZero, ParseIntError};
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard_stubs::models::{
+use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerState, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, ImageConfig, Mount, MountType, NetworkingConfig, PortBinding,
     PortMap, RestartPolicy, RestartPolicyNameEnum,
 };
@@ -13,14 +13,20 @@ use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeSet, NEVec, NonEmptyIterator, nebts, nev};
 use oci_spec::image::Digest;
 use secrecy::ExposeSecret;
-use zirbana_document::{
-    Attempts, Category, Container, Duration, Id, Keep, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Probe, Ready, Refusal, Restart, Routing, Service, Size, Start, Stop, Subject, Upload,
-    interface,
-};
-use zirbana_plan::{EngineHome, Front, InstancePort};
+use zirbana_document::catalog::{Member, Routing, Service, Upload, interface};
+use zirbana_document::category::Category;
+use zirbana_document::error::{Refusal, Subject};
+use zirbana_document::identity::{Id, Kind};
+use zirbana_document::local::{Container, Logs};
+use zirbana_document::measure::{Duration, Size};
+use zirbana_document::names::Name;
+use zirbana_document::process::{Attempts, Keep, Lifetime, LifetimeDiscriminants, Probe, Ready, Restart, Start, Stop};
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::connection::{Front, InstancePort};
 
-use crate::DockerError;
-use crate::convergence::named;
+use crate::error::DockerError;
+use crate::rollout::named;
+use crate::deadline::Expiry;
 use crate::endpoint::{Daemon, Gateway};
 use crate::project::{Label, Project, config_hash, labels, name, network, session_labels};
 
@@ -89,14 +95,14 @@ impl<'home> PartLifetime<'home> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn helper(probed: &str, left: core::time::Duration) -> ContainerCreateBody {
+pub fn helper(network: impl Into<String>, left: core::time::Duration) -> ContainerCreateBody {
     ContainerCreateBody {
-        image: Some(crate::probe::PIN.to_owned()),
+        image: Some(crate::readiness::PIN.to_owned()),
         entrypoint: Some(vec!["sleep".to_owned()]),
-        cmd: Some(vec![crate::probe::seconds(left)]),
+        cmd: Some(vec![crate::readiness::seconds(left)]),
         healthcheck: Some(unchecked()),
         labels: Some(labels(&Project::Helper)),
-        host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(format!("container:{probed}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
+        host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(network.into()), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
 }
@@ -119,8 +125,12 @@ pub fn wanted(
     records: &BTreeMap<String, crate::deadline::Record>,
 ) -> Result<Wanted, DockerError> {
     let named_as = name(project, container.id.name());
-    let replaced = observed.iter().find(|held| named(held) == Some(named_as.as_str()));
-    let held = replaced.and_then(|held| crate::deadline::due(held.id.as_ref().and_then(|id| records.get(id)), crate::convergence::container_labels(held)));
+    let expiry = Expiry::declared(project, &container.id, container.lifetime);
+    let replaced = observed.iter().find(|held| {
+        let labels = crate::rollout::container_labels(held);
+        named(held) == Some(named_as.as_str()) && crate::project::belongs(labels, project) && Expiry::observed(labels).is_none_or(|existing| Some(&existing) == expiry.as_ref())
+    });
+    let held = replaced.and_then(|held| crate::deadline::due(held.id.as_ref().and_then(|id| records.get(id)), crate::rollout::container_labels(held)));
     let deadline = match &container.lifetime {
         Lifetime::Expiring { time, renew: _ } => Some(held.map_or_else(|| now.checked_add(*time.as_ref()), Ok)?),
         Lifetime::Ephemeral | Lifetime::Stable => None,
@@ -215,8 +225,7 @@ pub fn parts(
         let files = uploads.iter().map(|Upload { path, uid, gid, bytes }| (path, uid, gid, hex::encode(bytes.expose_secret()))).collect::<Vec<_>>();
         let uploaded = (!files.is_empty()).then(|| serde_jcs::to_vec(&files).map(|bytes| (Label::Uploads, hex::encode(Hash::hash(&bytes))))).transpose()?;
         let primary = suffix.is_none().then(|| (Label::Member.to_string(), member.to_string()));
-        let probe = matches!(lifetime, Lifetime::Stable).then(|| serde_json::to_string(&ready).map(|value| (Label::Probe.to_string(), value))).transpose()?;
-        let labels = marks.into_iter().flatten().map(|(key, value)| (key.clone(), value.clone())).chain(primary).chain(probe).chain(uploaded.map(|(key, value)| (key.to_string(), value)));
+        let labels = marks.into_iter().flatten().map(|(key, value)| (key.clone(), value.clone())).chain(primary).chain(uploaded.map(|(key, value)| (key.to_string(), value)));
         let stated = env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret()));
         let base = ContainerCreateBody {
             env: Some(stated.chain(variables.iter().map(|(variable, value)| format!("{variable}={value}"))).collect()),
@@ -274,7 +283,9 @@ pub(crate) fn matches_runtime(wanted: &ContainerCreateBody, held: &ContainerInsp
     let environment = if let Some(defaults) = image {
         let overridden = requested.iter().map(|entry| environment_key(entry)).collect::<BTreeSet<_>>();
         let inherited = defaults.env.iter().flatten().filter(|entry| !overridden.contains(environment_key(entry)));
-        requested.iter().chain(inherited).eq(observed)
+        let expected = requested.iter().chain(inherited).into_group_map_by(|entry| environment_key(entry));
+        let observed = observed.iter().into_group_map_by(|entry| environment_key(entry));
+        expected == observed
     } else {
         requested.iter().all(|entry| observed.contains(entry))
     };
@@ -306,6 +317,17 @@ pub(crate) fn matches_runtime(wanted: &ContainerCreateBody, held: &ContainerInsp
                                 && live.target.as_ref().is_some_and(|target| volumes.contains(target))
                                 && live.volume_options.as_ref().is_some_and(|options| options.no_copy == Some(true))
                     }));
+            let live_mounts = held.mounts.as_ref().is_none_or(|live_mounts| {
+                mounts.iter().filter(|mount| matches!(mount.typ, Some(MountType::VOLUME | MountType::BIND))).all(|desired| {
+                    live_mounts.iter().any(|live| {
+                        let source = match desired.typ {
+                            Some(MountType::VOLUME) => &live.name,
+                            _ => &live.source,
+                        };
+                        &desired.source == source && desired.target == live.destination && desired.read_only.unwrap_or(false) != live.rw.unwrap_or(true)
+                    })
+                })
+            });
             let configured = sockets(expected.port_bindings.as_ref());
             let running = matches!(held.state.as_ref(), Some(ContainerState { running: Some(true), restarting: None | Some(false), paused: None | Some(false), .. }));
             let published = !running || configured.is_empty() || {
@@ -320,14 +342,19 @@ pub(crate) fn matches_runtime(wanted: &ContainerCreateBody, held: &ContainerInsp
             expected.auto_remove.unwrap_or(false) == current.auto_remove.unwrap_or(false)
                 && expected.publish_all_ports.unwrap_or(false) == current.publish_all_ports.unwrap_or(false)
                 && expected.extra_hosts.as_deref().unwrap_or_default() == current.extra_hosts.as_deref().unwrap_or_default()
-                && expected.device_requests.as_deref().unwrap_or_default() == current.device_requests.as_deref().unwrap_or_default()
+                && crate::resources::matches_fixed(expected, current)
+                && expected.privileged.unwrap_or(false) == current.privileged.unwrap_or(false)
+                && expected.readonly_rootfs.unwrap_or(false) == current.readonly_rootfs.unwrap_or(false)
+                && expected.network_mode.as_ref().is_none_or(|mode| current.network_mode.as_ref() == Some(mode))
                 && configured == sockets(current.port_bindings.as_ref())
                 && logging
                 && mounted
+                && live_mounts
                 && published
         })
     });
-    let health = wanted.healthcheck.as_ref().and_then(|expected| expected.test.as_ref()).or_else(|| image.and_then(|defaults| defaults.healthcheck.as_ref()?.test.as_ref()));
+    let health =
+        wanted.healthcheck.as_ref().and_then(|expected| expected.test.as_ref()).filter(|test| !test.is_empty()).or_else(|| image.and_then(|defaults| defaults.healthcheck.as_ref()?.test.as_ref()));
     let user = wanted.user.as_deref().filter(|name| !name.is_empty()).or_else(|| image.map(|defaults| defaults.user.as_deref().unwrap_or_default()));
     let signal = wanted.stop_signal.as_deref().filter(|value| !value.is_empty()).or_else(|| image.map(|defaults| defaults.stop_signal.as_deref().unwrap_or_default()));
     let workdir = wanted.working_dir.as_deref().filter(|path| !path.is_empty()).or_else(|| image.map(|defaults| defaults.working_dir.as_deref().unwrap_or_default()));
@@ -339,6 +366,9 @@ pub(crate) fn matches_runtime(wanted: &ContainerCreateBody, held: &ContainerInsp
         && user.is_none_or(|expected| actual.user.as_deref().unwrap_or_default() == expected)
         && signal.is_none_or(|expected| actual.stop_signal.as_deref().unwrap_or_default() == expected)
         && workdir.is_none_or(|expected| actual.working_dir.as_deref().unwrap_or_default() == expected)
+        && wanted.tty.unwrap_or(false) == actual.tty.unwrap_or(false)
+        && wanted.open_stdin.unwrap_or(false) == actual.open_stdin.unwrap_or(false)
+        && wanted.network_disabled.unwrap_or(false) == actual.network_disabled.unwrap_or(false)
         && wanted.stop_timeout.is_none_or(|seconds| actual.stop_timeout == Some(seconds))
         && health.is_none_or(|expected| actual.healthcheck.as_ref().and_then(|check| check.test.as_ref()) == Some(expected))
 }
@@ -405,8 +435,15 @@ pub fn created<I>(
         (Label::Lifetime, LifetimeDiscriminants::from(lifetime).to_string()),
     ];
     let renewed = renewal.into_iter().flat_map(|(renew, time)| [(Label::Renew, renew.to_string()), (Label::Time, time.to_string())]);
+    let expiry = Expiry::declared(project, id, *lifetime).map(|expiry| (Label::Expiry, expiry.to_string()));
     let readiness = gate.as_ref().map(|Gate { within, probe }| serde_jcs::to_vec(&(within, probe)).map(|bytes| (Label::Readiness, hex::encode(Hash::hash(&bytes))))).transpose()?;
-    let labels = iter::chain(marked, renewed).chain(readiness).chain(deadline.map(|instant| (Label::Deadline, instant.to_string()))).map(|(key, value)| (key.to_string(), value));
+    let stored_probe = ready.as_ref().filter(|_| gate.is_some()).map(|ready| serde_json::to_string(ready).map(|text| (Label::Probe, text))).transpose()?;
+    let labels = iter::chain(marked, renewed)
+        .chain(expiry)
+        .chain(readiness)
+        .chain(stored_probe)
+        .chain(deadline.map(|instant| (Label::Deadline, instant.to_string())))
+        .map(|(key, value)| (key.to_string(), value));
     let started = match start {
         Start::Boot => true,
         Start::Login | Start::Manual => false,

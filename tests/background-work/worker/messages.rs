@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use insta::assert_snapshot;
 use jiff::Timestamp;
 use rstest::rstest;
-use serde::Deserialize;
 use serde_json::error::Category;
-use serde_path_to_error::{Path, Segment};
-use zirbana_worker::{Answer, Call, Cancel, Complete, Envelope, Lease, Open, Outcome, Poll, PositiveDuration, Queue, Reason, Reply, Retry, Send, Source, Stop, Stream, Waited};
+use zirbana_worker::protocol::{
+    Answer, Call, Cancel, Complete, Envelope, InitialPosition, Lease, Open, Outcome, Poll, PositiveDuration, Queue, Reason, Reply, Retry, Send, Source, Stop, Stream, Waited,
+};
 use zirbana_worker_tests::{Failed, decoded};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -40,39 +40,39 @@ fn time_holds_lengths_to_the_most_microseconds_a_store_counts(#[case] length: Du
     assert_eq!(PositiveDuration::new(length).is_some(), held, "a time of {length:?}, where PostgreSQL's interval and each store's deadline count signed 64-bit microseconds");
 }
 
-#[rstest]
-#[case::bare(r#"{"source":{"queue":{"store":"memory"}}}"#, None, None, 5, Duration::from_mins(5))]
-#[case::full(r#"{"source":{"queue":{"store":"memory"}},"timeout":"2m","retry":{"attempts":3,"cap":"90s"},"version":"build-7"}"#, None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
-#[case::postgres(
-    r#"{"source":{"queue":{"store":"postgres","url":"postgres://media@db:5432/media","name":"uploads"}}}"#,
-    Some(("postgres://media@db:5432/media", "uploads")),
-    None,
-    5,
-    Duration::from_mins(5)
-)]
-#[case::stream(
-    r#"{"source":{"stream":{"store":"postgres","url":"postgres://db/activity","name":"activity","app":"api","worker":"feed"}}}"#,
-    Some(("postgres://db/activity", "activity")),
-    None,
-    5,
-    Duration::from_mins(5)
-)]
-#[case::most_attempts_with_no_cap(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483646}}"#, None, None, 2_147_483_646, Duration::from_mins(5))]
-fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
-    #[case] message: &str,
-    #[case] link: Option<(&str, &str)>,
-    #[case] timeout: Option<Duration>,
-    #[case] attempts: u32,
-    #[case] cap: Duration,
-) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
-    let Open { source, timeout: stated, retry: Retry { attempts: tried, cap: capped }, version: _ } = decoded::<Open>(message)?;
-    let linked = match &source {
-        Source::Queue(Queue::Memory { retention: _ }) | Source::Schedule { cron: _, into: Queue::Memory { retention: _ } } => None,
-        Source::Queue(Queue::Postgres { url, name })
-        | Source::Schedule { cron: _, into: Queue::Postgres { url, name } }
-        | Source::Stream(Stream::Postgres { url, name, app: _, worker: _, from: _ }) => Some((url.as_str(), name.as_str())),
+#[test]
+fn queue_opening_preserves_retention_version_and_retry_defaults() -> Result<(), Failed> {
+    let bare = decoded::<Open>(r#"{"source":{"queue":{"store":"memory"}}}"#)?;
+    let full = decoded::<Open>(r#"{"source":{"queue":{"store":"memory","retention":"2d"}},"timeout":"2m","retry":{"attempts":3,"cap":"90s"},"version":"build-7"}"#)?;
+    assert_matches!(bare.source, Source::Queue(Queue::Memory { retention }) if retention.get() == Duration::from_hours(168));
+    assert_matches!(full.source, Source::Queue(Queue::Memory { retention }) if retention.get() == Duration::from_hours(48));
+    let settings = |timeout: Option<PositiveDuration>, Retry { attempts, cap }: Retry| (timeout.map(PositiveDuration::get), attempts.get(), cap.get());
+    assert_eq!(settings(bare.timeout, bare.retry), (None, 5, Duration::from_mins(5)), "a bare worker uses the SDK defaults");
+    assert_eq!(settings(full.timeout, full.retry), (Some(Duration::from_mins(2)), 3, Duration::from_secs(90)), "an explicit opening overrides its defaults");
+    assert_eq!((bare.version.as_deref(), full.version.as_deref()), (None, Some("build-7")), "the journal version survives opening");
+    Ok(())
+}
+
+#[test]
+fn postgres_sources_distinguish_queue_home_stream_owner_and_start_position() -> Result<(), Failed> {
+    let queue = decoded::<Open>(r#"{"source":{"queue":{"store":"postgres","url":"postgres://media@db:5432/media","name":"uploads"}}}"#)?;
+    let stream = |from| decoded::<Open>(&format!(r#"{{"source":{{"stream":{{"store":"postgres","url":"postgres://db/activity","name":"changes","app":"api","worker":"feed"{from}}}}}}}"#));
+    let initial = stream("")?;
+    let tail = stream(r#","from":"end""#)?;
+    assert_matches!(
+        queue.source,
+        Source::Queue(Queue::Postgres { url, name }) if (url.as_str(), name.as_str()) == ("postgres://media@db:5432/media", "uploads")
+    );
+    let read = |source| match source {
+        Source::Stream(Stream::Postgres { url, name, app, worker, from }) => Some((url, name, app, worker, from)),
+        _ => None,
     };
-    assert_eq!((linked, stated.map(PositiveDuration::get), tried.get(), capped.get()), (link, timeout, attempts, cap), "message: {message}");
+    let expected = |from| Some(("postgres://db/activity".to_owned(), "changes".to_owned(), "api".to_owned(), "feed".to_owned(), from));
+    assert_eq!(
+        [read(initial.source), read(tail.source)],
+        [expected(InitialPosition::Start), expected(InitialPosition::End)],
+        "the stream default resumes from the head, with an explicit tail position available"
+    );
     Ok(())
 }
 
@@ -123,9 +123,13 @@ fn calls_decode_each_by_its_one_key() -> Result<(), serde_path_to_error::Error<s
     let step = decoded::<Call>(r#"{"step":{"id":"7","delivery":"8","name":"charge","result":{"id":"ch_1"}}}"#)?;
     let sleep = decoded::<Call>(r#"{"sleep":{"id":"7","delivery":"8","duration":"1m"}}"#)?;
     let emit = decoded::<Call>(r#"{"emit":{"queue":"uploads","name":"approved","payload":null}}"#)?;
+    let wait = decoded::<Call>(r#"{"wait":{"id":"7","delivery":"8","name":"settled","timeout":"20s"}}"#)?;
+    let key = decoded::<Call>(r#"{"key":{"id":"7","name":"notification"}}"#)?;
     assert_matches!(step, Call::Step { id, delivery, name, result: Some(result) } if (id.as_str(), delivery.as_str(), name.as_str(), result.get()) == ("7", "8", "charge", r#"{"id":"ch_1"}"#));
-    assert_matches!(sleep, Call::Sleep { id: _, delivery: _, duration } if duration.get() == Duration::from_mins(1));
+    assert_matches!(sleep, Call::Sleep { id, delivery, duration } if (id.as_str(), delivery.as_str(), duration.get()) == ("7", "8", Duration::from_mins(1)));
     assert_matches!(emit, Call::Emit { queue, name, payload } if (queue.as_str(), name.as_str(), payload.get()) == ("uploads", "approved", "null"));
+    assert_matches!(wait, Call::Wait { id, delivery, name, timeout } if (id.as_str(), delivery.as_str(), name.as_str(), timeout.get()) == ("7", "8", "settled", Duration::from_secs(20)));
+    assert_matches!(key, Call::Key { id, name } if (id.as_str(), name.as_str()) == ("7", "notification"));
     Ok(())
 }
 
@@ -142,96 +146,84 @@ fn step_decodes_a_result_of_null_apart_from_no_result() -> Result<(), serde_path
 }
 
 #[test]
-fn schema_states_the_default_and_bounds_of_each_field_an_opening_leaves_out() -> Result<(), Failed> {
-    #[derive(Deserialize)]
-    struct Defaulted<T> {
-        default: T,
-    }
-    #[derive(Deserialize)]
-    struct Retried {
-        attempts: u64,
-        cap: PositiveDuration,
-    }
-    #[derive(Deserialize)]
-    struct Bounds {
-        minimum: u64,
-        maximum: u64,
-    }
-    #[derive(Deserialize)]
-    struct Definitions {
-        #[serde(rename = "Attempts")]
-        attempts: Bounds,
-    }
-    #[derive(Deserialize)]
-    struct OpenFields {
-        retry: Defaulted<Retried>,
-    }
-    #[derive(Deserialize)]
-    struct OpenSchema {
-        properties: OpenFields,
-        #[serde(rename = "$defs")]
-        definitions: Definitions,
-    }
-    #[derive(Deserialize)]
-    struct StopFields {
-        grace: Defaulted<PositiveDuration>,
-    }
-    #[derive(Deserialize)]
-    struct StopSchema {
-        properties: StopFields,
-    }
-    let open = serde_path_to_error::deserialize::<_, OpenSchema>(serde_json::to_value(schemars::schema_for!(Open))?)?;
-    let stop = serde_path_to_error::deserialize::<_, StopSchema>(serde_json::to_value(schemars::schema_for!(Stop))?)?;
-    let (retried, bounds) = (open.properties.retry.default, open.definitions.attempts);
+fn published_schema_advertises_the_retry_contract_and_shutdown_default() -> Result<(), Failed> {
+    let open = schemars::schema_for!(Open);
+    let stop = schemars::schema_for!(Stop);
+    let retry = open.as_value().pointer("/properties/retry/default");
+    let document = open.as_value();
+    let dereference = |schema: &serde_json::Value| schema.get("$ref").and_then(serde_json::Value::as_str).and_then(|reference| document.pointer(reference.trim_start_matches('#')));
+    let attempts = document.pointer("/properties/retry").and_then(dereference).and_then(|retry| retry.pointer("/properties/attempts")).and_then(dereference);
+    assert_eq!(retry, Some(&serde_json::json!({"attempts":5,"cap":"PT5M"})), "SDKs can obtain the same retry defaults exposed by an omitted declaration");
     assert_eq!(
-        (retried.attempts, [bounds.minimum, bounds.maximum], (retried.cap.get(), stop.properties.grace.default.get())),
-        (5, [1, 2_147_483_646], (Duration::from_mins(5), Duration::from_secs(8))),
-        "5 attempts of 1 to 2,147,483,646 under a cap of 5 minutes, and a grace of 8 seconds"
+        (attempts.and_then(|schema| schema.get("minimum")).and_then(serde_json::Value::as_f64), attempts.and_then(|schema| schema.get("maximum")).and_then(serde_json::Value::as_f64),),
+        (Some(1.0), Some(f64::from(i32::MAX - 1))),
+        "the schema reserves one extra signed database attempt for exhaustion",
     );
+    assert_eq!(stop.as_value().pointer("/properties/grace/default"), Some(&serde_json::json!("PT8S")), "the schema publishes the default shutdown grace");
+    let limit = decoded::<Open>(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483646}}"#)?;
+    assert_eq!(limit.retry.attempts.get(), (i32::MAX - 1).cast_unsigned(), "the decoder accepts the top of the advertised range");
     Ok(())
 }
 
 #[rstest]
-#[case::answer_with_a_field_no_form_holds(r#"{"retry":{"after":"10s"}}"#, |text: &str| decoded::<Outcome>(text).map(drop), &["retry", "after"])]
-#[case::answer_retrying_after_no_time(r#"{"retry":{"delay":"0s"}}"#, |text: &str| decoded::<Outcome>(text).map(drop), &["retry", "delay"])]
-#[case::send_naming_a_header_twice(r#"{"payload":{},"headers":{"traceparent":"a","traceparent":"b"}}"#, |text: &str| decoded::<Send>(text).map(drop), &["headers"])]
-#[case::send_with_a_field_no_send_holds(r#"{"payload":{},"after":"10s"}"#, |text: &str| decoded::<Send>(text).map(drop), &["after"])]
-#[case::opening_with_a_cron_beside_its_source(r#"{"source":{"queue":{"store":"memory"}},"cron":"0 3 * * *"}"#, |text: &str| decoded::<Open>(text).map(drop), &["cron"])]
-#[case::opening_of_a_bare_store_link(r#"{"source":{"store":"memory"}}"#, |text: &str| decoded::<Open>(text).map(drop), &["source"])]
-#[case::opening_of_a_store_no_queue_reads(r#"{"source":{"queue":{"store":"valkey"}}}"#, |text: &str| decoded::<Open>(text).map(drop), &["source", "queue", "store"])]
+#[case::answer_with_a_field_no_form_holds(r#"{"retry":{"after":"10s"}}"#, |text: &str| decoded::<Outcome>(text).map(drop), &["retry", "after"], "unknown field")]
+#[case::answer_retrying_after_no_time(r#"{"retry":{"delay":"0s"}}"#, |text: &str| decoded::<Outcome>(text).map(drop), &["retry", "delay"], "is not above zero")]
+#[case::send_naming_a_header_twice(r#"{"payload":{},"headers":{"traceparent":"a","traceparent":"b"}}"#, |text: &str| decoded::<Send>(text).map(drop), &["headers"], "duplicate key")]
+#[case::send_with_a_field_no_send_holds(r#"{"payload":{},"after":"10s"}"#, |text: &str| decoded::<Send>(text).map(drop), &["after"], "unknown field")]
+#[case::opening_with_a_cron_beside_its_source(r#"{"source":{"queue":{"store":"memory"}},"cron":"0 3 * * *"}"#, |text: &str| decoded::<Open>(text).map(drop), &["cron"], "unknown field")]
+#[case::opening_of_a_bare_store_link(r#"{"source":{"store":"memory"}}"#, |text: &str| decoded::<Open>(text).map(drop), &["source"], "unknown variant")]
+#[case::opening_of_a_store_no_queue_reads(r#"{"source":{"queue":{"store":"valkey"}}}"#, |text: &str| decoded::<Open>(text).map(drop), &["source", "queue", "store"], "unknown variant")]
 #[case::opening_of_a_schedule_with_an_empty_list_element(
     r#"{"source":{"schedule":{"cron":"0,,5 3 * * *","into":{"store":"memory"}}}}"#,
     |text: &str| decoded::<Open>(text).map(drop),
-    &["source", "schedule", "cron"]
+    &["source", "schedule", "cron"], "empty element"
 )]
 #[case::opening_of_a_stream_without_its_worker(
     r#"{"source":{"stream":{"store":"postgres","url":"postgres://db/a","name":"a","app":"api"}}}"#,
     |text: &str| decoded::<Open>(text).map(drop),
-    &["source", "stream"]
+    &["source", "stream"], "missing field `worker`"
 )]
-#[case::opening_retrying_by_a_backoff(r#"{"source":{"queue":{"store":"memory"}},"retry":{"backoff":"exponential"}}"#, |text: &str| decoded::<Open>(text).map(drop), &["retry", "backoff"])]
-#[case::opening_of_no_attempts(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":0}}"#, |text: &str| decoded::<Open>(text).map(drop), &["retry", "attempts"])]
-#[case::opening_of_attempts_past_the_most(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483647}}"#, |text: &str| decoded::<Open>(text).map(drop), &["retry", "attempts"])]
-#[case::opening_timed_out_after_no_time(r#"{"source":{"queue":{"store":"memory"}},"timeout":"0s"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
-#[case::opening_timed_out_below_zero(r#"{"source":{"queue":{"store":"memory"}},"timeout":"-1ns"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
-#[case::opening_timed_out_by_a_part_of_a_microsecond(r#"{"source":{"queue":{"store":"memory"}},"timeout":"1ns"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
-#[case::opening_timed_out_in_months(r#"{"source":{"queue":{"store":"memory"}},"timeout":"1mo"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
-#[case::opening_timed_out_with_no_unit(r#"{"source":{"queue":{"store":"memory"}},"timeout":"10"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
-#[case::poll_of_slots_past_its_range(r#"{"slots":65536}"#, |text: &str| decoded::<Poll>(text).map(drop), &["slots"])]
-#[case::stop_with_a_field_it_lacks(r#"{"grace":"30s","timeout":"1m"}"#, |text: &str| decoded::<Stop>(text).map(drop), &["timeout"])]
-#[case::wait_stating_no_timeout(r#"{"wait":{"id":"7","delivery":"8","name":"approved"}}"#, |text: &str| decoded::<Call>(text).map(drop), &["wait"])]
-fn message_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] decode: fn(&str) -> Result<(), serde_path_to_error::Error<serde_json::Error>>, #[case] path: &[&str]) {
-    fn keys(walked: &Path) -> Option<Vec<&str>> {
-        walked
-            .iter()
-            .map(|segment| match segment {
-                Segment::Map { key } | Segment::Enum { variant: key } => Some(key.as_str()),
-                Segment::Seq { index: _ } | Segment::Unknown => None,
-            })
-            .collect()
-    }
+#[case::opening_retrying_by_a_backoff(
+    r#"{"source":{"queue":{"store":"memory"}},"retry":{"backoff":"exponential"}}"#,
+    |text: &str| decoded::<Open>(text).map(drop),
+    &["retry", "backoff"],
+    "unknown field",
+)]
+#[case::opening_of_no_attempts(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":0}}"#, |text: &str| decoded::<Open>(text).map(drop), &["retry", "attempts"], "attempts lie outside")]
+#[case::opening_of_attempts_past_the_most(
+    r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483647}}"#,
+    |text: &str| decoded::<Open>(text).map(drop),
+    &["retry", "attempts"],
+    "attempts lie outside",
+)]
+#[case::opening_timed_out_after_no_time(r#"{"source":{"queue":{"store":"memory"}},"timeout":"0s"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"], "is not above zero")]
+#[case::opening_timed_out_below_zero(r#"{"source":{"queue":{"store":"memory"}},"timeout":"-1ns"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"], "is not above zero")]
+#[case::opening_timed_out_by_a_part_of_a_microsecond(
+    r#"{"source":{"queue":{"store":"memory"}},"timeout":"1ns"}"#,
+    |text: &str| decoded::<Open>(text).map(drop),
+    &["timeout"],
+    "holds a part of a microsecond",
+)]
+#[case::opening_timed_out_in_months(r#"{"source":{"queue":{"store":"memory"}},"timeout":"1mo"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"], "has no fixed length")]
+#[case::opening_timed_out_with_no_unit(r#"{"source":{"queue":{"store":"memory"}},"timeout":"10"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"], "duration")]
+#[case::poll_of_slots_past_its_range(r#"{"slots":65536}"#, |text: &str| decoded::<Poll>(text).map(drop), &["slots"], "expected u16")]
+#[case::stop_with_a_field_it_lacks(r#"{"grace":"30s","timeout":"1m"}"#, |text: &str| decoded::<Stop>(text).map(drop), &["timeout"], "unknown field")]
+#[case::wait_stating_no_timeout(r#"{"wait":{"id":"7","delivery":"8","name":"approved"}}"#, |text: &str| decoded::<Call>(text).map(drop), &["wait"], "missing field `timeout`")]
+fn message_outside_its_form_is_refused_at_its_field(
+    #[case] message: &str,
+    #[case] decode: fn(&str) -> Result<(), serde_path_to_error::Error<serde_json::Error>>,
+    #[case] path: &[&str],
+    #[case] cause: &str,
+) {
     let got = decode(message);
-    assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
+    let expected_path = path.join(".");
+    assert_matches!(
+        &got,
+        Err(error) if error.path().to_string() == expected_path
+            && error.inner().classify() == Category::Data
+            && error.inner().to_string().contains(cause),
+        "message {message} must be refused at {expected_path} for {cause}",
+    );
 }
 
 // --- [ENCODE]
@@ -278,7 +270,7 @@ fn cancel_names_its_delivery_and_its_reason() -> Result<(), Failed> {
 
 #[test]
 fn shutdown_is_the_one_word_of_its_answer() -> Result<(), Failed> {
-    assert_snapshot!(serde_json::to_string(&Answer::Shutdown)?, @r#""shutdown""#);
+    assert_eq!(serde_json::to_string(&Answer::Shutdown)?, r#""shutdown""#, "a shutdown is a protocol terminal answer");
     Ok(())
 }
 

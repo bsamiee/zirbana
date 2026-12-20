@@ -1,14 +1,22 @@
 use core::fmt;
 use core::num::NonZero;
+use std::borrow::Cow;
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::{By, Field, Host, Id, Kind, Refusal, Role, Subject, UserName, aws, azure, builder, digitalocean, google, hostinger};
+use crate::provider::incus;
+use crate::contract::{Role, builder};
+use crate::environment::Environment;
+use crate::error::{By, Field, Refusal, Subject};
+use crate::identity::{Id, Kind};
+use crate::local::UserName;
+use crate::names::{Host, VariableName};
+use crate::provider::{aws, azure, digitalocean, google, hostinger};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A machine of an environment, and what it runs on.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Role::Builder { name: "machine", module: "zirbana", positional: vec!["id", "capacity"] })]
@@ -22,7 +30,7 @@ pub struct Machine {
     pub server: Option<Server> = None,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A machine a project owns, reached over SSH by a user who holds passwordless sudo there, its key held in the secret store \
     by machine name.")]
 #[serde(deny_unknown_fields)]
@@ -46,17 +54,50 @@ impl Machine {
     #[must_use]
     pub const fn uses_ssh(&self) -> bool { matches!(self.capacity, Capacity::Ssh(_)) || self.server.is_some() }
 
-    pub(crate) fn conflict(&self, environment: &Subject) -> Option<Refusal> {
-        let by = match (&self.capacity, self.server.as_ref()?) {
-            (Capacity::Digitalocean(spec), Server::Droplet { .. }) => spec.region.as_deref().is_none_or(str::is_empty).then_some(By::Region)?,
-            (Capacity::Ssh(_), _) | (_, Server::Droplet { .. }) => By::Provider,
-            (_, Server::Existing { .. }) => return None,
+    #[must_use]
+    pub fn server_connection(&self) -> Option<ServerConnection<'_>> {
+        let port = Ssh::default_port();
+        let (user, port, private) = match self.server.as_ref()? {
+            Server::Existing { user, port, private, .. } => (Cow::Borrowed(user), *port, *private),
+            Server::Droplet { .. } => (Cow::Owned(UserName::default()), port, false),
+            Server::Ec2(aws::Launch { user, private, public_ip, .. }) => (Cow::Borrowed(user), port, *private || *public_ip == Some(false)),
+            Server::Compute(google::Launch { user, private, external_ip, .. }) => (Cow::Borrowed(user), port, *private || !*external_ip),
+            Server::VirtualMachine(azure::Launch { user, private, .. }) => (Cow::Borrowed(user), port, *private),
+            Server::Vps(hostinger::Launch { user, .. }) => (Cow::Borrowed(user), port, false),
+            Server::Incus(incus::Launch { user, private, .. }) => (Cow::Borrowed(user), port, private.unwrap_or(true)),
         };
-        Some(Refusal::Unhonored { subject: Box::new(Subject::from(&self.id)), field: Field::Server, by, within: Box::new(environment.clone()) })
+        Some(ServerConnection { user, port, private })
+    }
+
+    #[must_use]
+    pub fn provisioning(&self) -> Option<&Server> { self.server.as_ref().filter(|server| !matches!(server, Server::Existing { .. })) }
+
+    pub(crate) fn refusals(&self, environment: &Environment) -> impl Iterator<Item = Refusal> {
+        let attached = || environment.subnets_for(&self.id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(&self.capacity)));
+        let required_user = |user: &UserName| (*user == UserName::default()).then_some((Field::User, By::NonRoot));
+        let binding = |native| (!native && !attached()).then_some((Field::Server, By::NetworkBinding));
+        let reasons = match (&self.capacity, self.server.as_ref()) {
+            (Capacity::Digitalocean(spec), Some(Server::Droplet { .. })) => [spec.region.as_deref().is_none_or(str::is_empty).then_some((Field::Server, By::Region)), None],
+            (Capacity::Hostinger(spec), Some(Server::Vps(_))) => [spec.data_center.is_none().then_some((Field::Server, By::DataCenter)), None],
+            (Capacity::Aws(_), Some(Server::Ec2(spec))) => [binding(spec.subnet.is_some()), None],
+            (Capacity::Google(_), Some(Server::Compute(spec))) => [required_user(&spec.user), binding(spec.network.is_some() || spec.subnetwork.is_some())],
+            (Capacity::Azure(_), Some(Server::VirtualMachine(spec))) => [required_user(&spec.user), None],
+            (Capacity::Ssh(_), Some(_)) => [Some((Field::Server, By::Provider)), None],
+            (Capacity::Incus(_), Some(Server::Incus(_))) | (_, Some(Server::Existing { .. }) | None) => [None, None],
+            (_, Some(Server::Droplet { .. } | Server::Ec2(_) | Server::Compute(_) | Server::VirtualMachine(_) | Server::Vps(_) | Server::Incus(_))) => [Some((Field::Server, By::Provider)), None],
+        };
+        reasons.into_iter().flatten().map(move |(field, by)| Refusal::Unhonored { subject: Box::new(Subject::from(&self.id)), field, by, within: Box::new(Subject::from(&environment.id)) })
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServerConnection<'server> {
+    pub user: Cow<'server, UserName>,
+    pub port: NonZero<u16>,
+    pub private: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(description = "A server that supplies a machine's declared provider capacity.")]
 pub enum Server {
@@ -72,6 +113,8 @@ pub enum Server {
         #[serde(default)]
         #[schemars(description = "Use a private address reachable from the engine.")]
         private: bool,
+        #[serde(default)]
+        policy: ExistingPolicy,
     },
     #[serde(rename = "digitalocean.droplet")]
     #[schemars(transform = builder(&["image"]))]
@@ -80,47 +123,136 @@ pub enum Server {
         image: String,
         #[schemars(description = "VPC UUID. Omit to use the regional default VPC.")]
         vpc: Option<String>,
+        #[schemars(description = "An existing subnet UUID. Omit when a declared subnet assigns this machine.")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subnet: Option<String>,
         #[serde(default)]
         ipv6: bool,
     },
+    #[serde(rename = "aws.instance")]
+    #[schemars(transform = builder(&["ami", "user"]))]
+    Ec2(aws::Launch),
+    #[serde(rename = "google.instance")]
+    #[schemars(transform = builder(&["image", "user"]))]
+    Compute(google::Launch),
+    #[serde(rename = "azure.vm")]
+    #[schemars(transform = builder(&["resourceGroup", "image", "networkInterface", "user"]))]
+    VirtualMachine(azure::Launch),
+    #[serde(rename = "hostinger.order")]
+    #[schemars(transform = builder(&["price", "template"]))]
+    Vps(hostinger::Launch),
+    #[serde(rename = "incus.instance")]
+    #[schemars(transform = builder(&["image"]))]
+    Incus(incus::Launch),
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ExistingPolicy {
+    #[default]
+    #[schemars(description = "Use the machine without acquiring provider ownership.")]
+    Observe,
+    #[schemars(description = "Adopt the observed machine under the environment's ownership.")]
+    Adopt,
+    #[schemars(description = "Adopt the observed machine and reconcile its declared provider size.")]
+    Resize,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(transform = Role::Builder { name: "retireMachine", module: "zirbana", positional: vec!["machine", "capacity", "providerId"] })]
+pub struct RetireMachine {
+    pub machine: Id<{ Kind::Machine }>,
+    #[schemars(description = "The account and location of the recorded machine.")]
+    pub capacity: Capacity,
+    #[schemars(description = "The native resource identity to retire. It must be recorded under this environment's ownership.")]
+    pub provider_id: String,
+    #[serde(default)]
+    pub storage: StorageDisposition,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageDisposition {
+    #[default]
+    Retain,
+    Delete,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "What a machine runs on: a server a vendor rents, or a machine a project owns.")]
 pub enum Capacity {
     #[serde(rename = "ssh")]
     #[schemars(description = "A machine a project owns, reached over SSH.")]
-    #[schemars(transform = Role::Builder { name: "ssh", module: "zirbana", positional: vec![] })]
+    #[schemars(transform = builder(&[]))]
     Ssh(Ssh),
     #[serde(rename = "digitalocean.server")]
     #[schemars(description = "A Droplet DigitalOcean rents, by its size and an optional region.")]
-    #[schemars(transform = Role::Builder { name: "server", module: "zirbana/digitalocean", positional: vec![] })]
+    #[schemars(transform = builder(&[]))]
     Digitalocean(digitalocean::Server),
     #[serde(rename = "aws.ec2")]
-    #[schemars(transform = Role::Builder { name: "ec2", module: "zirbana/aws", positional: vec![] })]
+    #[schemars(transform = builder(&[]))]
     Aws(aws::Ec2),
     #[serde(rename = "azure.virtualMachine")]
-    #[schemars(transform = Role::Builder { name: "virtualMachine", module: "zirbana/azure", positional: vec![] })]
+    #[schemars(transform = builder(&[]))]
     Azure(azure::VirtualMachine),
     #[serde(rename = "google.compute")]
-    #[schemars(transform = Role::Builder { name: "compute", module: "zirbana/google", positional: vec![] })]
+    #[schemars(transform = builder(&[]))]
     Google(google::Compute),
     #[serde(rename = "hostinger.vps")]
-    #[schemars(transform = Role::Builder { name: "vps", module: "zirbana/hostinger", positional: vec![] })]
+    #[schemars(transform = builder(&[]))]
     Hostinger(hostinger::Vps),
+    #[serde(rename = "incus.machine")]
+    #[schemars(transform = builder(&[]))]
+    Incus(incus::Machine),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ProviderScope<'machine> {
+    pub credential: Option<&'machine VariableName>,
+    pub location: ProviderLocation<'machine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ProviderLocation<'machine> {
+    Aws { region: &'machine str, zone: Option<&'machine str> },
+    Azure { subscription: &'machine str, region: &'machine str, zone: Option<&'machine str> },
+    Digitalocean { region: Option<&'machine str> },
+    Google { project: &'machine str, zone: &'machine str },
+    Hostinger { data_center: Option<NonZero<u64>> },
+    Incus { endpoint: &'machine incus::Endpoint, project: &'machine str },
 }
 
 impl Capacity {
     #[must_use]
     pub const fn credential(&self) -> Option<&'static [&'static [&'static str]]> {
         match self {
-            Self::Ssh(_) => None,
+            Self::Ssh(_) | Self::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. }) => None,
             Self::Digitalocean(_) => Some(digitalocean::CREDENTIAL),
             Self::Aws(_) => Some(aws::CREDENTIAL),
             Self::Azure(_) => Some(azure::CREDENTIAL),
             Self::Google(_) => Some(google::CREDENTIAL),
             Self::Hostinger(_) => Some(hostinger::CREDENTIAL),
+            Self::Incus(_) => Some(incus::CREDENTIAL),
         }
+    }
+
+    #[must_use]
+    pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
+
+    #[must_use]
+    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> {
+        let (credential, location) = match self {
+            Self::Ssh(_) => return None,
+            Self::Digitalocean(spec) => (&spec.credential, ProviderLocation::Digitalocean { region: spec.region.as_deref() }),
+            Self::Aws(spec) => (&spec.credential, ProviderLocation::Aws { region: &spec.region, zone: spec.zone.as_deref() }),
+            Self::Azure(spec) => (&spec.credential, ProviderLocation::Azure { subscription: &spec.subscription, region: &spec.region, zone: spec.zone.as_deref() }),
+            Self::Google(spec) => (&spec.credential, ProviderLocation::Google { project: &spec.project, zone: &spec.zone }),
+            Self::Hostinger(spec) => (&spec.credential, ProviderLocation::Hostinger { data_center: spec.data_center }),
+            Self::Incus(spec) => (&spec.credential, ProviderLocation::Incus { endpoint: &spec.endpoint, project: &spec.project }),
+        };
+        Some(ProviderScope { credential: credential.as_ref(), location })
     }
 }
 
@@ -142,6 +274,11 @@ impl fmt::Display for Capacity {
                 write!(f, "Hostinger VPS {}", vps.plan)?;
                 vps.data_center.map_or(Ok(()), |center| write!(f, " in data center {center}"))
             }
+            Self::Incus(machine) => write!(f, "Incus project {}", machine.project),
         }
     }
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+pub mod assets;

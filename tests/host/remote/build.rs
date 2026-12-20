@@ -1,43 +1,38 @@
-use bollard::models::ContainerCreateBody;
-use bollard::query_parameters::{CreateContainerOptions, LogsOptions};
-use futures::TryStreamExt;
-use zirbana_docker::{Project, dialed, labels};
-use zirbana_document::Base;
-use zirbana_image::{Build, Dockerfile};
+use zirbana_docker::endpoint::dialed;
+use zirbana_document::application::source::Base;
+use zirbana_image::recipe::{Build, Dockerfile};
+use zirbana_ssh::exec::Privilege;
 
-use crate::image::bases::{NODE, package, paths, read, served, stated};
+use crate::image::bases::{NODE, package, read, served, stated};
 use crate::remote::ssh::machine;
-use crate::support::{Cleanup, unique};
+use crate::support::container::run_image;
+use crate::support::unique;
 
 #[tokio::test]
-async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_through_a_forward_of_its_port() -> Result<(), Box<dyn core::error::Error>> {
-    let run = unique("host-remote-build");
+async fn the_remote_daemon_builds_and_runs_the_app_from_the_controllers_git_snapshot() -> Result<(), Box<dyn core::error::Error>> {
     let machine = machine().await?;
     let docker = dialed(&machine)?;
+    let proof = unique("node-resource");
+    let module = format!("const proof = {proof:?};\n");
     let (tag, wanted, image) = Box::pin(served(&docker, "node", NODE, async |snapshot| {
         let base = Base::Node(package("./apps/portfolio"));
-        let read = read(&docker, &base, snapshot).await?;
-        Ok((Dockerfile::from(&Build::Base { base: &base, closure: &read, file: Some(("apps/portfolio/zirbana/resources.js", "const proof = 1;\n")), served: None }), paths(&read)))
+        let closure = read(&docker, &base, snapshot).await?;
+        let recipe = Build::Base { base: &base, closure: &closure, file: Some(("apps/portfolio/zirbana/resources.js", &module)), served: None };
+        Ok((Dockerfile::from(&recipe), recipe.inputs()))
     }))
     .await?;
-    let cleanup = Cleanup::containers(&docker, vec![run.clone()]);
-    let ran = async {
+    let inspected = async {
         let held = stated(&docker, &tag).await?;
-        let trial = Project::Fixture { label: run.parse()?, home: None, scope: None };
-        let body = ContainerCreateBody { image: Some(tag.clone()), cmd: Some(vec!["dist/server.js".to_owned()]), labels: Some(labels(&trial)), ..ContainerCreateBody::default() };
-        docker.create_container(Some(CreateContainerOptions { name: Some(run.clone()), ..CreateContainerOptions::default() }), body).await?;
-        docker.start_container(&run, None).await?;
-        docker.wait_container(&run, None).try_collect::<Vec<_>>().await?;
-        let said = docker.logs(&run, Some(LogsOptions { stdout: true, ..LogsOptions::default() })).map_ok(|output| output.into_bytes().to_vec()).try_concat().await?;
-        Ok::<_, Box<dyn core::error::Error>>((held, String::from_utf8(said)?))
+        let native = machine.exec(["docker", "image", "inspect", "--format", "{{.Id}}", &tag], b"", Privilege::Login).await?;
+        let ran = run_image(&docker, &tag, &["dist/server.js"]).await?;
+        Ok::<_, Box<dyn core::error::Error>>((held, native, ran))
     }
     .await;
-    let cleaned = cleanup.closed().await;
     let untagged = image.closed().await;
-    let (held, said) = ran?;
-    cleaned?;
+    let (held, native, (used, status, stdout, stderr)) = inspected?;
     untagged?;
-    assert_eq!(held, wanted, "on Linux, the machine's image holds the id its solve answered and the engine's labels");
-    assert_eq!(said, "ui 1\n", "the image the machine's daemon built runs its app there");
+    assert_eq!(used.as_bytes(), native.trim_ascii(), "Docker ran the image ID observed on the SSH host");
+    assert_eq!(held, wanted, "the remote image records the scoped Git tree and reproducible creation time");
+    assert_eq!((status, stdout.as_slice(), stderr.as_slice()), (0, format!("ui {proof}\n").as_bytes(), b"".as_slice()), "the app ran with its workspace dependency and this build's generated module");
     Ok(())
 }

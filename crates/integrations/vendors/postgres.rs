@@ -4,9 +4,10 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana_document::Form;
+use zirbana_document::provider::Form;
 
-use crate::{Accounts, VendorsError};
+use crate::account::Accounts;
+use crate::error::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -44,14 +45,12 @@ impl fmt::Display for Catalog {
 fn release(name: &str) -> Option<NonZero<u16>> { name.split('.').next()?.parse().ok() }
 
 pub async fn observe(form: &Form, major: Option<NonZero<u16>>, accounts: &Accounts<'_>) -> Result<Option<Catalog>, VendorsError> {
+    let accounts = accounts.scope(form.credential_scope());
     let mut catalog = match form {
-        Form::AwsRds(target) => aws::observe(target, major, accounts).await?,
-        Form::AzurePostgres(target) => azure::observe(target, accounts.azure(form).await?).await?,
-        Form::GoogleCloudSql(target) => google::observe(target, accounts).await?,
-        Form::DigitaloceanPostgres(target) => {
-            let token = accounts.token(zirbana_document::digitalocean::CREDENTIAL, form)?;
-            digitalocean::observe(target, &crate::digitalocean::account(token)?).await?
-        }
+        Form::AwsRds(target) => aws::read(&target.region, &target.class, major, &accounts.aws(&target.region, form).await?).await?,
+        Form::AzurePostgres(target) => azure::read(&target.subscription, &target.region, &target.tier, &target.size, accounts.azure(form).await?).await?,
+        Form::GoogleCloudSql(target) => google::read(&target.project, &target.region, &target.tier, accounts.google(form).await?).await?,
+        Form::DigitaloceanPostgres(target) => digitalocean::read(&target.region, &target.size, &accounts.digitalocean(form)?).await?,
         Form::AwsObjectStorage(_) | Form::DigitaloceanSpaces(_) | Form::CloudflareR2 | Form::DopplerProject => return Ok(None),
     };
     match major {
@@ -64,7 +63,7 @@ pub async fn observe(form: &Form, major: Option<NonZero<u16>>, accounts: &Accoun
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-mod aws;
-mod azure;
-mod digitalocean;
-mod google;
+pub mod aws;
+pub mod azure;
+pub mod digitalocean;
+pub mod google;

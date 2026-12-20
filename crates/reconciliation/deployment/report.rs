@@ -4,38 +4,56 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana_docker::{Guest, ProjectObservation, Steps};
-use zirbana_document::postgres::{EngineRole, Extension, POOLER, Setting, Structure, engine_role};
-use zirbana_document::{
-    App, Attempts, Category, Days, Document, Duration, Environment, Form, Id, Keep, Kind, Member, Move, Name, Ready, Restart, Routing, Scheduling, Source, Start, Stop, Target, VariableName,
-    app_secret, interface, major, ports, processes,
-};
-use zirbana_image::Image;
-use zirbana_plan::{Home, Hosting, Instance, Placement, Resources, Routed, Run, Share, ShareKind, Work, bindings, needed};
-use zirbana_shares::postgres::{roles, worked};
-use zirbana_supervisor::Install;
+use zirbana_docker::guest::Guest;
+use zirbana_docker::rollout::{ProjectObservation, Steps};
+use zirbana_document::catalog::postgres::{EngineRole, Extension, POOLER, Setting, Structure, engine_role};
+use zirbana_document::application::{App, Once, app_secret};
+use zirbana_document::application::source::Source;
+use zirbana_document::catalog::{Member, Routing, interface, major, ports};
+use zirbana_document::category::Category;
+use zirbana_document::definition::Document;
+use zirbana_document::environment::{Environment, Move, Scheduling, Target, Visibility};
+use zirbana_document::identity::{Id, Kind, Owner, ProcessReference};
+use zirbana_document::measure::{Days, Duration};
+use zirbana_document::names::{Name, VariableName};
+use zirbana_document::process::{Attempts, Keep, Ready, Restart, Start, Stop};
+use zirbana_document::provider::Form;
+use zirbana_document::storage::{BackupPolicy, Bucket};
+use zirbana_image::acquisition::Image;
+use zirbana_plan::connection::{Binding, bindings, needed};
+use zirbana_plan::placement::{Candidates, Placement, Routed};
+use zirbana_plan::shares::{Home, Share, ShareKind, Work};
+use zirbana_plan::instances::{Hosting, Instance};
+use zirbana_plan::resources::Resources;
+use zirbana_plan::processes::Run;
+use crate::shares::worked;
+use zirbana_shares::postgres::roles;
+use zirbana_state::environment::StateBasis;
+use zirbana_supervisor::housekeeping::Install;
+use crate::services::SchemaInputs;
+use crate::application::image::BuildInput;
 
 use self::local::{Effects, effects, observed};
-use crate::Inventory;
+use crate::inventory::Inventory;
 use crate::application::process::{ProcessSettings, settings};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 pub struct Plan {
-    backend: Name,
-    environment: Name,
-    applications: BTreeMap<Name, Application>,
-    instances: Vec<Service>,
-    containers: Vec<Unit>,
-    daemons: Vec<Unit>,
+    pub backend: Name,
+    pub environment: Name,
+    pub applications: BTreeMap<Name, Application>,
+    pub instances: Vec<Service>,
+    pub containers: Vec<Unit>,
+    pub daemons: Vec<Unit>,
     #[serde(flatten)]
-    scope: Scope,
+    pub scope: Scope,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "scope", rename_all = "lowercase")]
-enum Scope {
+pub enum Scope {
     Local {
         apply: Effects,
         up: Vec<Name>,
@@ -43,7 +61,19 @@ enum Scope {
         observed: Option<BTreeMap<String, ObservedContainer>>,
     },
     Named {
-        scheduling: &'static str,
+        scheduling: Scheduling,
+        basis: Option<StateBasis>,
+        #[serde(rename = "sourceTree", skip_serializing_if = "Option::is_none")]
+        source_tree: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        schemas: Vec<Schema>,
+        ingress: Option<zirbana_document::environment::Ingress>,
+        #[serde(rename = "privatePaths")]
+        private_paths: zirbana_plan::network::Routes,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup: Option<Bucket>,
+        #[serde(rename = "backupPolicy", skip_serializing_if = "Option::is_none")]
+        backup_policy: Option<BackupPolicy>,
         routes: Vec<Route>,
         images: Vec<ResolvedImage>,
         #[serde(flatten)]
@@ -52,118 +82,127 @@ enum Scope {
 }
 
 #[derive(Debug, Serialize)]
-struct Application {
-    source: String,
-    access: Option<&'static str>,
-    needs: BTreeMap<String, Need>,
-    settings: BTreeMap<VariableName, SettingReference>,
-    processes: BTreeMap<Name, Process>,
+pub struct Schema {
+    pub instance: Name,
+    pub owner: Owner,
+    pub digest: String,
 }
 
 #[derive(Debug, Serialize)]
-struct Need {
-    category: String,
-    role: Option<String>,
-    variables: Vec<VariableName>,
-    instance: Option<Name>,
-    owner: Option<String>,
-    unresolved: Option<String>,
+pub struct Application {
+    pub source: String,
+    pub access: Option<&'static str>,
+    pub needs: BTreeMap<String, Need>,
+    pub settings: BTreeMap<VariableName, SettingReference>,
+    pub processes: BTreeMap<Name, Process>,
 }
 
 #[derive(Debug, Serialize)]
-struct SettingReference {
+pub struct Need {
+    pub category: Category,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessReference>,
+    pub role: Option<String>,
+    pub variables: Vec<VariableName>,
+    pub instance: Option<Name>,
+    pub owner: Option<String>,
+    pub unresolved: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SettingReference {
     source: &'static str,
-    input: Option<VariableName>,
+    pub input: Option<VariableName>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Process {
-    entry: Option<Vec<String>>,
-    port: Option<NonZero<u16>>,
-    published: Option<NonZero<u16>>,
-    once: bool,
+pub struct Process {
+    pub entry: Option<Vec<String>>,
+    pub port: Option<NonZero<u16>>,
+    pub published: Option<NonZero<u16>>,
+    pub once: Once,
     #[serde(flatten)]
-    limits: Limits,
-    on: BTreeMap<Name, NonZero<usize>>,
-    policy: Policy,
-    unavailable: Option<String>,
+    pub limits: Limits,
+    pub on: BTreeMap<Name, NonZero<usize>>,
+    pub policy: Policy,
+    pub unavailable: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
-struct Limits {
-    memory: Option<NonZero<u64>>,
-    cpus: Option<NonZero<u16>>,
-    gpus: Option<NonZero<u16>>,
-    files: Option<NonZero<u32>>,
+pub struct Limits {
+    pub memory: Option<NonZero<u64>>,
+    pub cpus: Option<NonZero<u16>>,
+    pub gpus: Option<NonZero<u16>>,
+    pub files: Option<NonZero<u32>>,
 }
 
 #[derive(Debug, Serialize)]
-struct Policy {
-    start: &'static str,
-    restart: String,
-    attempts: Option<NonZero<u32>>,
-    ready: Option<Ready<NonZero<u16>>>,
-    stop: Stopping,
+pub struct Policy {
+    pub start: Start,
+    pub restart: Restart,
+    pub attempts: Option<NonZero<u32>>,
+    pub ready: Option<Ready<NonZero<u16>>>,
+    pub stop: Stopping,
 }
 
 #[derive(Debug, Serialize)]
-struct Stopping {
-    signal: Option<String>,
-    within: Duration,
+pub struct Stopping {
+    pub signal: Option<zirbana_document::process::Signal>,
+    pub within: Duration,
 }
 
 #[derive(Debug, Serialize)]
-struct Unit {
-    name: Name,
-    on: Option<Name>,
-    port: Option<NonZero<u16>>,
-    image: Option<String>,
-    scope: Option<String>,
-    after: Vec<Name>,
+pub struct Unit {
+    pub name: Name,
+    pub on: Option<Name>,
+    pub port: Option<NonZero<u16>>,
+    pub image: Option<String>,
+    pub scope: Option<zirbana_document::host::Scope>,
+    pub after: Vec<Name>,
     #[serde(flatten)]
-    limits: Limits,
-    policy: Policy,
+    pub limits: Limits,
+    pub policy: Policy,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ObservedContainer {
-    status: Option<ContainerStateStatusEnum>,
-    health: Option<HealthStatusEnum>,
-    exit_code: Option<i64>,
-    ports: BTreeMap<String, Vec<core::net::SocketAddr>>,
+pub struct ObservedContainer {
+    pub status: Option<ContainerStateStatusEnum>,
+    pub health: Option<HealthStatusEnum>,
+    pub exit_code: Option<i64>,
+    pub ports: BTreeMap<String, Vec<core::net::SocketAddr>>,
 }
 
 #[derive(Debug, Serialize)]
-struct Service {
-    id: Option<Id<{ Kind::Instance }>>,
-    name: Name,
-    category: String,
-    on: Option<Name>,
-    form: Option<Form>,
-    member: Option<String>,
-    major: Option<NonZero<u16>>,
-    r#move: Option<&'static str>,
-    bridge: BTreeMap<NonZero<u16>, String>,
-    proxy: Option<Name>,
-    ready: BTreeMap<NonZero<u16>, Ready<NonZero<u16>>>,
-    shares: Vec<Owned>,
+pub struct Service {
+    pub id: Option<Id<{ Kind::Instance }>>,
+    pub name: Name,
+    pub category: Category,
+    pub on: Option<Name>,
+    pub form: Option<Form>,
+    pub member: Option<Member>,
+    pub major: Option<NonZero<u16>>,
+    pub r#move: Option<Move>,
+    pub bridge: BTreeMap<NonZero<u16>, String>,
+    pub proxy: Option<Name>,
+    pub ready: BTreeMap<NonZero<u16>, Ready<NonZero<u16>>>,
+    pub shares: Vec<Owned>,
 }
 
 #[derive(Debug, Serialize)]
-struct Owned {
-    owner: String,
-    name: String,
-    replicas: usize,
-    roles: BTreeMap<&'static str, Vec<String>>,
+pub struct Owned {
+    pub owner: String,
+    pub name: String,
+    pub replicas: usize,
+    pub roles: BTreeMap<&'static str, Vec<String>>,
     #[serde(flatten)]
-    kind: SharePolicy,
+    pub kind: SharePolicy,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-enum SharePolicy {
+pub enum SharePolicy {
     Database { extensions: BTreeSet<Extension>, settings: BTreeMap<String, Setting>, structure: Option<Structure>, queues: Vec<WorkHome>, streams: Vec<WorkHome> },
     Bucket { public: bool, expire: Option<Days>, lock: bool },
     Prefix,
@@ -171,30 +210,35 @@ enum SharePolicy {
 }
 
 #[derive(Debug, Serialize)]
-struct WorkHome {
-    name: String,
+pub struct WorkHome {
+    pub name: String,
     #[serde(flatten)]
-    home: Destination,
+    pub home: Destination,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
-enum Destination {
+pub enum Destination {
     Stored { retention: Duration, senders: Vec<String> },
     Forwarded { receiver: Name },
 }
 
 #[derive(Debug, Serialize)]
-struct Route {
-    name: String,
-    to: String,
+pub struct Route {
+    pub name: String,
+    pub to: String,
+    pub visibility: Visibility,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge: Option<zirbana_document::provider::cloudflare::Edge>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Debug, Serialize)]
-struct ResolvedImage {
-    reference: String,
-    registry: Option<String>,
-    digest: String,
+pub struct ResolvedImage {
+    pub reference: String,
+    pub registry: Option<String>,
+    pub digest: String,
 }
 
 #[derive(Debug, Default)]
@@ -206,23 +250,71 @@ pub struct Local<C = Option<Steps>> {
     pub containers: C,
     pub services: Vec<Name>,
     pub deferred_services: bool,
-    pub daemons: Vec<Vec<zirbana_supervisor::Change>>,
+    pub daemons: Vec<Vec<zirbana_supervisor::jobs::Change>>,
 }
 
 // --- [PROJECTION] ----------------------------------------------------------------------
 
 impl Plan {
-    pub(crate) fn server(&self, name: &Name) -> Option<&zirbana_vendors::compute::Instance> {
-        let Scope::Named { inventory, .. } = &self.scope else { return None };
-        inventory.machines.get(name)?.server.as_ref()
+    #[must_use]
+    pub const fn inventory(&self) -> Option<&Inventory> {
+        match &self.scope {
+            Scope::Named { inventory, .. } => Some(inventory),
+            Scope::Local { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn assets(&self) -> &[(zirbana_document::machine::assets::AssetKey, Option<zirbana_vendors::compute::assets::Resource>)] {
+        self.inventory().map_or(&[], |inventory| &inventory.assets)
+    }
+
+    #[must_use]
+    pub fn partial(&self) -> bool {
+        (match &self.scope {
+            Scope::Local { apply, .. } => apply.daemons.iter().chain(&apply.engine).any(|effect| effect.change == local::Action::Blocked),
+            Scope::Named { inventory, .. } => inventory.partial()
+        }) || self.applications.values().any(|app| app.needs.values().any(|need| need.unresolved.is_some()) || app.processes.values().any(|process| process.unavailable.is_some()))
+    }
+
+    pub(crate) fn record_inputs(&mut self, state: Option<StateBasis>, input: Option<&BuildInput>, definitions: &SchemaInputs) {
+        if let Scope::Named { basis, source_tree, schemas, .. } = &mut self.scope {
+            *basis = state;
+            *source_tree = input.map(|source| source.identity().0);
+            schemas.extend(definitions.digests().map(|(instance, owner, digest)| Schema {
+                instance: instance.clone(), owner: owner.clone(), digest: digest.to_owned()
+            }));
+        }
+    }
+
+    pub(crate) fn server(&self, name: &Name) -> Option<&zirbana_vendors::compute::Instance> { self.inventory()?.machines.get(name)?.server.as_ref() }
+
+    pub(crate) fn observe_local(&mut self, project: &ProjectObservation) {
+        if let Scope::Local { observed: evidence, .. } = &mut self.scope {
+            *evidence = Some(observed(project));
+        }
+    }
+
+    pub(crate) fn execute_local(&mut self, operations: &crate::services::Operations) {
+        if let Scope::Local { apply, .. } = &mut self.scope {
+            apply.executing(operations);
+        }
+    }
+
+    pub(crate) fn protected_scope(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let ingress = match &self.scope {
+            Scope::Named { scheduling, routes, ingress, private_paths, .. } => Some((scheduling, routes, ingress, private_paths)),
+            Scope::Local { .. } => None,
+        };
+        serde_json::to_vec(&(&self.instances, &self.containers, &self.daemons, ingress))
     }
 
     pub(crate) fn declaration(&self) -> Result<Vec<u8>, serde_json::Error> {
-        let images = match &self.scope {
-            Scope::Named { images, .. } => images.as_slice(),
-            Scope::Local { .. } => &[],
+        let deployment = match &self.scope {
+            Scope::Named { scheduling, routes, images, ingress, private_paths, .. } => Some((scheduling, routes, images, ingress, private_paths)),
+            Scope::Local { .. } => None,
         };
-        serde_json::to_vec(&(&self.backend, &self.environment, &self.applications, &self.instances, &self.containers, &self.daemons, images))
+        serde_json::to_vec(&(&self.backend, &self.environment, &self.applications, &self.instances, &self.containers, &self.daemons, deployment))
     }
 
     #[must_use]
@@ -231,21 +323,21 @@ impl Plan {
             .apps
             .iter()
             .map(|app| {
-                let processes = processes(app)
+                let processes = app.processes()
                     .map(|(name, process)| {
-                        let (ProcessSettings { port, published, ready, entry }, unavailable) = match settings(app, (&name, process)) {
+                        let (ProcessSettings { port, published, ready, entry }, unavailable) = match settings(app, (name, process)) {
                             Ok(settings) => (settings, None),
                             Err(error) => (ProcessSettings { port: process.port, published: None, entry: None, ready: None }, Some(error.to_string())),
                         };
-                        let restart = if process.once { Restart::Never } else { Restart::Always };
+                        let restart = if process.once.is_task() { Restart::Never } else { Restart::Always };
                         let keep = Keep { start: Start::Manual, restart, ready, stop: process.keep.stop, .. };
                         (
-                            name.into_owned(),
+                            name.clone(),
                             Process {
                                 entry,
                                 port,
                                 published,
-                                once: process.once,
+                                once: process.once.clone(),
                                 limits: Limits { memory: process.memory.map(|size| size.0), cpus: process.cpus, gpus: process.gpus, ..Limits::default() },
                                 on: BTreeMap::new(),
                                 policy: Policy::from(&keep),
@@ -281,24 +373,37 @@ impl Plan {
             })
             .collect();
         let (containers, daemons) = units(resources, |()| None);
-        let scope = Scope::Local { apply: effects(local, None), up, exec, observed: seen.map(observed) };
-        Self { backend: document.backend.clone(), environment: zirbana_document::literal!(Name, zirbana_document::LOCAL), applications, instances, containers, daemons, scope }
+        let scope = Scope::Local { apply: effects(local), up, exec, observed: seen.map(observed) };
+        Self { backend: document.backend.clone(), environment: zirbana_document::literal!(Name, zirbana_document::identity::LOCAL), applications, instances, containers, daemons, scope }
     }
 
     #[must_use]
-    pub fn named(document: &Document, environment: &Environment, placement: &Placement, images: &[Image], inventory: Inventory) -> Self {
+    pub fn named<'image>(document: &Document, environment: &Environment, placement: &Placement, images: impl IntoIterator<Item = &'image Image>, inventory: Inventory) -> Self {
+        Self::project(document, environment, placement, images, inventory, |on| Some(on.name().clone()), |on| on.iter().map(|(machine, &count)| (machine.name().clone(), count)).collect())
+    }
+
+    pub(crate) fn unplaced<'image>(document: &Document, environment: &Environment, placement: &Placement<Candidates, Candidates>, images: impl IntoIterator<Item = &'image Image>, inventory: Inventory) -> Self {
+        Self::project(document, environment, placement, images, inventory, |_| None, |_| BTreeMap::new())
+    }
+
+    fn project<'image, M, P>(
+        document: &Document,
+        environment: &Environment,
+        placement: &Placement<M, P>,
+        images: impl IntoIterator<Item = &'image Image>,
+        inventory: Inventory,
+        machine: impl Fn(&M) -> Option<Name>,
+        copies: impl Fn(&P) -> BTreeMap<Name, NonZero<usize>>,
+    ) -> Self {
         let mut runs = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for Run { process, entry, port, memory, cpus, gpus, on, keep } in &placement.processes {
+        for Run { process, entry, port, memory, cpus, gpus, on, keep, once } in &placement.processes {
             let row = Process {
                 entry: entry.as_ref().map(|words| words.iter().cloned().collect()),
                 port: *port,
                 published: None,
-                once: keep.restart == Restart::Never,
+                once: once.clone(),
                 limits: Limits { memory: memory.map(|size| size.0), cpus: *cpus, gpus: *gpus, ..Limits::default() },
-                on: match inventory.unscheduled {
-                    None => on.iter().map(|(machine, &count)| (machine.name().clone(), count)).collect(),
-                    Some(_) => BTreeMap::new(),
-                },
+                on: copies(on),
                 policy: Policy::from(keep),
                 unavailable: inventory.unscheduled.clone(),
             };
@@ -318,19 +423,13 @@ impl Plan {
             .iter()
             .map(|instance| {
                 let (member, on, form) = match &instance.placed.form {
-                    Hosting::Machine { member, on } => (Some(*member), Some(on.name().clone()), None),
+                    Hosting::Machine { member, on } => (Some(*member), machine(on), None),
                     Hosting::Vendor(form) => (None, None, Some(form.clone())),
                 };
-                let movement = instance.placed.r#move.map(|movement| match movement {
-                    Move::Physical => "physical",
-                    Move::Logical => "logical",
-                    Move::Copy => "copy",
-                    Move::Import => "import",
-                });
-                Service { r#move: movement, ..service(instance, member, on, form, instance.placed.major.or_else(|| member.map(major))) }
+                Service { r#move: instance.placed.r#move, ..service(instance, member, on, form, instance.placed.major.or_else(|| member.map(major))) }
             })
             .collect();
-        let (containers, daemons) = units(&placement.resources, |on| Some(on.name().clone()));
+        let (containers, daemons) = units(&placement.resources, machine);
         let routes = placement
             .routes
             .iter()
@@ -342,19 +441,24 @@ impl Plan {
                     Target::Container(container) => container.to_string(),
                     Target::Identity => "identity".to_owned(),
                 };
-                Route { name, to }
+                Route { name, to, visibility: route.visibility, timeout: route.timeout, edge: route.edge.clone() }
             })
             .sorted_unstable_by(|first, second| first.name.cmp(&second.name))
             .collect();
         let images = images
-            .iter()
+            .into_iter()
             .map(|image| ResolvedImage { reference: image.source.reference.clone(), registry: image.source.signer.as_ref().map(|signer| signer.host.to_string()), digest: image.digest.to_string() })
+            .sorted_unstable_by(|left, right| (&left.reference, &left.digest, &left.registry).cmp(&(&right.reference, &right.digest, &right.registry)))
             .collect();
-        let scheduling = match environment.scheduling {
-            Scheduling::Machine => "machine",
-            Scheduling::Cluster => "cluster",
+        let scope = Scope::Named {
+            scheduling: environment.scheduling,
+            routes, images, inventory,
+            ingress: environment.ingress.clone(),
+            private_paths: placement.paths().clone(),
+            basis: None, source_tree: None, schemas: Vec::new(),
+            backup: environment.backup.clone(),
+            backup_policy: environment.backup_policy,
         };
-        let scope = Scope::Named { scheduling, routes, images, inventory };
         Self { backend: document.backend.clone(), environment: environment.id.name().clone(), applications, instances, containers, daemons, scope }
     }
 }
@@ -362,16 +466,11 @@ impl Plan {
 impl From<&Keep<Start, Restart, NonZero<u16>>> for Policy {
     fn from(keep: &Keep<Start, Restart, NonZero<u16>>) -> Self {
         let Keep { start, restart, attempts, ready, stop: Stop { signal, within } } = keep;
-        let start = match start {
-            Start::Boot => "boot",
-            Start::Login => "login",
-            Start::Manual => "manual",
-        };
         let attempts = match attempts {
             Attempts::Unlimited => None,
             Attempts::Count(count) => Some(*count),
         };
-        Self { start, restart: restart.to_string(), attempts, ready: ready.clone(), stop: Stopping { signal: signal.map(|signal| signal.to_string()), within: *within } }
+        Self { start: *start, restart: *restart, attempts, ready: ready.clone(), stop: Stopping { signal: *signal, within: *within } }
     }
 }
 
@@ -379,16 +478,17 @@ fn application<P>(app: &App, processes: BTreeMap<Name, Process>, instances: &[In
     let source = match &app.source {
         Source::Files(files) => format!("files at {}", files.folder.display()),
         Source::Base(base) => format!("build at {}", base.folder().display()),
-        Source::Image(image) => image.reference.whole(),
+        Source::Image(image) => image.reference().whole(),
     };
     let needs = bindings(app, instances)
         .map(|(key, need, binding)| {
-            let (instance, owner, unresolved) = match binding {
-                Ok(binding) => (Some(binding.instance.name().clone()), Some(binding.share.owner.to_string()), None),
-                Err(error) => (None, None, Some(error.to_string())),
+            let (instance, owner, process, unresolved) = match binding {
+                Ok(Binding::Service(binding)) => (Some(binding.instance.name().clone()), Some(binding.share.owner.to_string()), None, None),
+                Ok(Binding::Process(target)) => (None, None, Some(target.clone()), None),
+                Err(error) => (None, None, None, Some(error.to_string())),
             };
             let role = need.client_type.map(|client| client.to_string()).or_else(|| need.request.queue_role().map(|role| role.to_string()));
-            (key.to_string(), Need { category: need.category.to_string(), role, variables: need.variables.into_iter().map(|(_, name)| name).collect(), instance, owner, unresolved })
+            (key.to_string(), Need { category: need.category, process, role, variables: need.variables.into_iter().map(|(_, name)| name).collect(), instance, owner, unresolved })
         })
         .collect();
     let overrides = environment.and_then(|environment| environment.settings.iter().find(|set| set.app == app.id));
@@ -397,9 +497,9 @@ fn application<P>(app: &App, processes: BTreeMap<Name, Process>, instances: &[In
         .iter()
         .map(|(key, setting)| {
             let reference = match setting {
-                zirbana_document::Setting::Secret => SettingReference { source: "input", input: Some(app_secret(&app.id, key)) },
-                zirbana_document::Setting::Plain(_) if overrides.is_some_and(|set| set.values.contains_key(key)) => SettingReference { source: "environment", input: None },
-                zirbana_document::Setting::Plain(_) => SettingReference { source: "declaration", input: None },
+                zirbana_document::application::Setting::Secret => SettingReference { source: "input", input: Some(app_secret(&app.id, key)) },
+                zirbana_document::application::Setting::Plain(_) if overrides.is_some_and(|set| set.values.contains_key(key)) => SettingReference { source: "environment", input: None },
+                zirbana_document::application::Setting::Plain(_) => SettingReference { source: "declaration", input: None },
             };
             (VariableName::from(key), reference)
         })
@@ -430,7 +530,7 @@ fn units<M, P>(resources: &Resources<M, P>, machine: impl Fn(&M) -> Option<Name>
             on: machine(&daemon.on),
             port: None,
             image: None,
-            scope: Some(daemon.scope.to_string()),
+            scope: Some(daemon.scope),
             after: daemon.after.iter().map(|id| id.name().clone()).collect(),
             limits: Limits { memory: daemon.limits.memory.map(|size| size.0), cpus: daemon.limits.cpus, files: daemon.limits.files, ..Limits::default() },
             policy: Policy::from(&daemon.keep),
@@ -440,14 +540,14 @@ fn units<M, P>(resources: &Resources<M, P>, machine: impl Fn(&M) -> Option<Name>
 }
 
 fn service<P>(instance: &Instance<P>, member: Option<Member>, on: Option<Name>, form: Option<Form>, major: Option<NonZero<u16>>) -> Service {
-    let ready = member.and_then(|member| zirbana_document::form(instance.category, member)).map_or_else(BTreeMap::new, |service| service.readiness());
+    let ready = member.and_then(|member| zirbana_document::catalog::form(instance.category, member)).map_or_else(BTreeMap::new, |service| service.readiness());
     Service {
         id: instance.declared().cloned(),
         name: instance.name().clone(),
-        category: instance.category.to_string(),
+        category: instance.category,
         on,
         form,
-        member: member.map(|member| member.to_string()),
+        member,
         major,
         r#move: None,
         bridge: BTreeMap::new(),
@@ -510,4 +610,4 @@ fn owned(share: &Share, postgres: bool) -> Owned {
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod display;
-mod local;
+pub mod local;

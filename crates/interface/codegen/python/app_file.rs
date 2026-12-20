@@ -4,18 +4,21 @@ use genco::lang::python;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsSnakeCase;
-use zirbana_document::{App, Need, Property, VariableName, given};
+use zirbana_document::application::{App, Need};
+use zirbana_document::catalog::{Member, Property};
+use zirbana_document::names::VariableName;
 
-use crate::property::{PropertyBinding, PropertyType, RESOURCES_HEADING, SettingBinding, form, malformed, reads, record, records, request, settings, unread, unset, valued};
+use crate::property::{Access, PropertyBinding, PropertyType, RESOURCES_HEADING, SettingBinding, fixture, form, malformed, record, records, unread, unset, valued};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[expect(clippy::literal_string_with_formatting_args, reason = "Each such literal is a hole of an f-string of the module this writes")]
-pub fn written(app: &App) -> Result<String, fmt::Error> {
+pub(crate) fn written(app: &App, access: Access<'_>) -> Result<String, fmt::Error> {
     let dataclass = &quote!(@$(python::import("dataclasses", "dataclass"))(frozen=True, slots=True, kw_only=True));
     let field = &python::import("dataclasses", "field");
     let fixed = &python::import("typing", "Final").qualified();
     let dumps = &python::import("json", "dumps");
+    let mapping = python::import("collections.abc", "Mapping");
     let spelled = |property: Property| AsSnakeCase(property.to_string()).to_string();
     let text = |name: &str, hidden: bool| if hidden { quote!($name: str = $field(repr=False)) } else { quote!($name: str) };
     let declared = |class: &str, need: &Need<'_>| {
@@ -24,7 +27,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
             match read {
                 PropertyType::Text => text(&name, hidden),
                 PropertyType::Port => quote!($name: int),
-                PropertyType::Word => quote!($name: $(python::import("typing", "Literal").qualified())[$(quoted(need.member.to_string()))]),
+                PropertyType::Word(member) => quote!($name: $(python::import("typing", "Literal").qualified())[$(quoted(member.to_string()))]),
                 PropertyType::Flag => quote!($name: bool),
             }
         });
@@ -41,20 +44,20 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 $role
         }
     };
-    let reader = |need: &Need<'_>, variable: &VariableName, read: PropertyType| match read {
+    let reader = |variable: &VariableName, read: PropertyType<Member>| match read {
         PropertyType::Text => quote!(text($(quoted(variable.to_string())))),
         PropertyType::Port => quote!(port($(quoted(variable.to_string())))),
-        PropertyType::Word => quote!(word($(quoted(variable.to_string())), $(quoted(need.member.to_string())))),
+        PropertyType::Word(member) => quote!(word($(quoted(variable.to_string())), $(quoted(member.to_string())))),
         PropertyType::Flag => quote!(flag($(quoted(variable.to_string())))),
     };
-    let given = given(app).collect::<Vec<_>>();
-    let needs = given.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need), need)).collect::<Vec<_>>();
-    let settings = settings(app).map(|SettingBinding { key, variable, hidden }| (AsSnakeCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
-    let reads = reads(&given, !settings.is_empty());
+    let needs = access.needs.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need), need)).collect::<Vec<_>>();
+    let fixtures = needs.iter().filter_map(|(name, class, need)| Some((name, class, fixture(need)?))).collect::<Vec<_>>();
+    let settings = access.settings.into_iter().map(|SettingBinding { key, variable, hidden }| (AsSnakeCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
+    let reads = access.readers;
     let typed = needs.iter().map(|(name, class, _)| quote!($name: $class));
     let typed = typed.chain(settings.iter().map(|(name, _, hidden)| text(name, *hidden))).collect::<Vec<_>>();
     let found = needs.iter().map(|(name, class, need)| {
-        let values = valued(need).map(|PropertyBinding { property, variable, read, hidden: _ }| (spelled(property), reader(need, variable, read)));
+        let values = valued(need).map(|PropertyBinding { property, variable, read, hidden: _ }| (spelled(property), reader(variable, read)));
         quote!($name=$class($(for (property, value) in values join (, ) => $property=$value)),)
     });
     let found = found.chain(settings.iter().map(|(name, variable, _)| quote!($name=text($(quoted(variable.to_string()))),)));
@@ -65,10 +68,11 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         quote!(return Resources())
     } else {
         quote! {
+            values = $(python::import("os", "environ")) if values is None else values
             refused: list[str] = []
             $['\n']
             def read(name: str, /) -> str | None:
-                if (value := $(python::import("os", "environ")).get(name)) is None:
+                if (value := values.get(name)) is None:
                     refused.append($(format!(r#"f"{}""#, unset("{name}"))))
                 return value
             $(if reads.iter().any(|held| !matches!(held, PropertyType::Text)) {
@@ -88,13 +92,13 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                     match read(name):
                         case None:
                             return 0
-                        case value if $(python::import("re", "fullmatch"))("[1-9][0-9]{0,4}", value) and int(value) <= 65535:
-                            return int(value)
+                        case value if $(python::import("re", "fullmatch"))("[1-9][0-9]{0,4}", value) and (port := int(value)) <= $(u16::MAX.to_string()):
+                            return port
                         case value:
                             malformed(name, value, $port)
                             return 0
             })
-            $(if reads.contains(&PropertyType::Word) {
+            $(if reads.contains(&PropertyType::Word(())) {
                 $['\n']
                 def word[Word: str](name: str, member: Word, /) -> Word:
                     if (value := read(name)) is not None and value != member:
@@ -123,13 +127,13 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         }
     };
     let tokens: python::Tokens = quote! {
-        $(for (class, need) in records(&given) => $(declared(&class, need))$['\n'])
+        $(for (class, need) in records(&access.needs) => $(declared(&class, need))$['\n'])
         $dataclass
         class Resources:
             $(for line in &typed => $line$['\r'])
             $(if typed.is_empty() { pass })
         $['\n']
-        def resources() -> Resources:
+        def resources(values: $mapping[str, str] | None = None, /) -> Resources:
             $body
         $['\n']
         $dataclass
@@ -139,14 +143,14 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         $['\n']
         $dataclass
         class Fixtures:
-            $(for (name, class, _) in &needs => $(name.as_str()): Fixture[$(class.as_str())]$['\r'])
-            $(if needs.is_empty() { pass })
+            $(for (name, class, _) in &fixtures => $(name.as_str()): Fixture[$(class.as_str())]$['\r'])
+            $(if fixtures.is_empty() { pass })
         $['\n']
-        $(if needs.is_empty() {
+        $(if fixtures.is_empty() {
             fixtures: $fixed = Fixtures()
         } else {
             fixtures: $fixed = Fixtures(
-                $(for (name, class, need) in &needs => $(name.as_str())=Fixture(request=$(quoted(request(need))), record=$(class.as_str())),$['\r'])
+                $(for (name, class, request) in &fixtures => $(name.as_str())=Fixture(request=$(quoted(request)), record=$(class.as_str())),$['\r'])
             )
         })
     };

@@ -1,24 +1,19 @@
-use std::io;
 use std::path::Path;
 use std::process::Command;
 
+use rstest::rstest;
 use tempfile::TempDir;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+use super::{Failure, ROOT, passed, typed};
 
-const DEFINITION: &str = "fixtures/definitions/queue-homes";
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[test]
-fn typescript_can_route_an_attached_process_and_cannot_route_a_plain_record() -> io::Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let source = fs_err::read_to_string(root.join("tests").join(DEFINITION).join("backend.ts"))?;
-    let used = "
+const TYPESCRIPT: &str = r#"
 route(shop.processes.web);
+place(shop.processes.web, { on: primary });
+receive(queue('invoices', { from: ledger }));
 // @ts-expect-error
 route({ port: 3000 });
+// @ts-expect-error
+place({ port: 3000 }, { on: primary });
 // @ts-expect-error
 route(shop.processes.absent);
 // @ts-expect-error
@@ -27,42 +22,37 @@ receive(queue());
 queue({ database: invoices });
 // @ts-expect-error
 queue('invoices', { database: ledger });
-";
-    let file = project.path().join("backend.ts");
-    fs_err::write(&file, format!("{source}{used}"))?;
-    let result = Command::new(root.join("node_modules/.bin/tsc")).args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext"]).arg(file).output()?;
-    assert!(
-        result.status.success(),
-        "the compiler should accept a process belonging to an app and reject the marked calls\n{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok(())
-}
+"#;
 
-#[test]
-fn python_routes_a_process_produced_by_an_app() -> io::Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let source = fs_err::read_to_string(root.join("tests").join(DEFINITION).join("backend.py"))?;
-    let used = r#"
+const PYTHON: &str = r#"
 from zirbana import Process
 
 route(shop["processes"]["web"])
+place(shop["processes"]["web"], on=primary)
+receive(queue("invoices", from_=ledger))
 plain: Process = {"port": 3000}
 route(plain)  # ty: ignore[invalid-argument-type]
+place(plain, on=primary)  # ty: ignore[invalid-argument-type]
 receive(queue())  # ty: ignore[invalid-argument-type]
 queue(database=invoices)  # ty: ignore[no-matching-overload]
 queue("invoices", database=ledger)  # ty: ignore[no-matching-overload]
 "#;
-    let file = project.path().join("backend.py");
-    fs_err::write(&file, format!("{source}{used}"))?;
-    let result = Command::new("ty").args(["check", "--project"]).arg(root).arg(file).output()?;
-    assert!(
-        result.status.success(),
-        "the checker should accept a process produced by an app and refuse the marked calls\n{}{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok(())
+
+#[rstest]
+#[case::typescript(include_str!("../fixtures/definitions/queue-homes/backend.ts"), "backend.ts", TYPESCRIPT, |_: &Path, file: &Path| {
+    passed(Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"))
+        .args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext"])
+        .arg(file))
+})]
+#[case::python(include_str!("../fixtures/definitions/queue-homes/backend.py"), "backend.py", PYTHON, |_: &Path, file: &Path| typed(&Path::new(ROOT).join("packages/python/zirbana/python"), &[file]))]
+fn sdk_consumers_distinguish_attached_processes_and_queue_forms(
+    #[case] definition: &str,
+    #[case] filename: &str,
+    #[case] consumer: &str,
+    #[case] compile: fn(&Path, &Path) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let file = project.path().join(filename);
+    fs_err::write(&file, format!("{definition}\n{consumer}"))?;
+    compile(project.path(), &file)
 }

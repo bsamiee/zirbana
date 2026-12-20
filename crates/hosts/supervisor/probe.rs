@@ -3,25 +3,27 @@ use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 
-use futures::{TryStreamExt, future, stream};
+use futures::{FutureExt, future};
 use http::header::HOST;
-use http::{Request, Response, StatusCode};
+use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
-use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
 use tokio_util::either::Either;
-use zirbana_document::{Http, HttpPath, Probe, Ready, Scope};
-use zirbana_ssh::SshError;
+use zirbana_document::host::Scope;
+use zirbana_document::process::{Http, HttpPath, Probe, Ready};
+use zirbana_ssh::error::SshError;
 
-use crate::control::{command, ran, succeeded};
-use crate::{Call, Endpoint, SupervisorError};
+use crate::endpoint::{command, ran, succeeded};
+use crate::error::Call;
+use crate::endpoint::Endpoint;
+use crate::error::SupervisorError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZero<u16>>) -> Result<(), SupervisorError> {
+pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZero<u16>>) -> Result<(), SupervisorError> {
     async fn reached(on: Endpoint<'_>, port: NonZero<u16>, path: Option<&HttpPath>) -> Result<(), SupervisorError> {
         let call = || Call::Probe { port };
         let [v4, v6] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].map(|address| SocketAddr::new(address, port.get()));
@@ -32,8 +34,8 @@ pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<
                 (Either::Left(stream), at)
             }
             Endpoint::Machine(machine) => {
-                let opened = match zirbana_ssh::direct(machine, v4).await {
-                    Err(SshError::ChannelOpen { host: _, address: _ }) => zirbana_ssh::direct(machine, v6).await.map(|stream| (stream, v6)),
+                let opened = match machine.direct_tcp(v4).await {
+                    Err(SshError::ChannelOpen { .. }) => machine.direct_tcp(v6).await.map(|stream| (stream, v6)),
                     opened => opened.map(|stream| (stream, v4)),
                 };
                 let (stream, at) = opened?;
@@ -44,16 +46,25 @@ pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<
             let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(String::new()).map_err(|source| SupervisorError::Request { call: call(), source })?;
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
             let exchange = async {
-                let (head, body) = sender.send_request(request).await?.into_parts();
-                Ok::<_, hyper::Error>(Response::from_parts(head, body.collect().await?.to_bytes()))
+                let answer = sender.send_request(request).await?;
+                let status = answer.status();
+                match status < StatusCode::BAD_REQUEST {
+                    true => Ok((status, String::new())),
+                    false => {
+                        let mut body = answer.into_body();
+                        let frame = body.frame().now_or_never().flatten().transpose()?;
+                        let body = frame.and_then(|frame| frame.into_data().ok()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+                        Ok::<_, hyper::Error>((status, body))
+                    }
+                }
             };
             let answer = match future::select(pin!(exchange), pin!(connection)).await {
                 future::Either::Left((answer, _)) => answer,
                 future::Either::Right((Err(closed), _)) => Err(closed),
                 future::Either::Right((Ok(()), pending)) => pending.await,
             };
-            let answer = answer.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
-            (answer.status() < StatusCode::BAD_REQUEST).ok_or_else(|| SupervisorError::Answered { call: call(), status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() })
+            let (status, body) = answer.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
+            (status < StatusCode::BAD_REQUEST).ok_or_else(|| SupervisorError::Answered { call: call(), status, body })
         } else {
             Ok(())
         }
@@ -71,36 +82,27 @@ pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<
                 Probe::Tcp(port) | Probe::Http(Http { port, path: _ }) => Call::Probe { port: *port },
                 Probe::Exec(exec) => Call::Command { command: format!("{:?}", executable(exec).as_std()) },
             };
-            let started = Instant::now();
-            let ends = started + within;
             let attempt = async || match probe {
                 Probe::Tcp(port) => reached(on, *port, None).await,
                 Probe::Http(Http { port, path }) => reached(on, *port, Some(path)).await,
                 Probe::Exec(exec) => succeeded(on, ran(on, &mut executable(exec), &[]).await?).map(drop),
             };
-            let stalled = || SupervisorError::Stalled { call: call.clone(), within };
-            stream::try_unfold(None, async |finished: Option<SupervisorError>| {
-                let trying = Instant::now();
-                let failure = match time::timeout_at(ends, attempt()).await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(failed)) => Some(failed),
-                    Err(Elapsed { .. }) => Some(finished.unwrap_or_else(stalled)),
-                };
-                let scheduled = failure.map(|last| {
-                    let now = Instant::now();
-                    (last, now, (now + started.elapsed()).min(ends - now.duration_since(trying)))
-                });
-                match scheduled {
-                    None => Ok(None),
-                    Some((last, now, next)) if next <= now => Err(SupervisorError::Missed { name: name.to_owned(), within, source: Box::new(last) }),
-                    Some((last, _, next)) => {
-                        time::sleep_until(next).await;
-                        Ok(Some(((), Some(last))))
+            let started = Instant::now();
+            let mut last = None;
+            let ready = time::timeout(within, async {
+                loop {
+                    match attempt().await {
+                        Ok(()) => break,
+                        Err(failed) => last = Some(failed),
                     }
+                    time::sleep(started.elapsed().min(within.saturating_sub(started.elapsed()))).await;
                 }
             })
-            .try_collect::<()>()
-            .await
+            .await;
+            ready.map_err(|_| {
+                let source = last.unwrap_or(SupervisorError::Stalled { call, within });
+                SupervisorError::Missed { name: name.to_owned(), within, source: Box::new(source) }
+            })
         }
     }
 }

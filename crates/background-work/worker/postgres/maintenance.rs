@@ -1,15 +1,15 @@
-use futures::future::{OptionFuture, join_all};
+use futures::future::{OptionFuture, join_all, try_join};
 use futures::stream::{self, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::types::Json;
 use sqlx::{Connection, FromRow, PgConnection, PgPool};
-use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::WorkerError;
-use crate::decisions::{LEASE, REST};
+use super::timed_out;
+use crate::error::WorkerError;
+use crate::leases::{LEASE, REST};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -42,21 +42,19 @@ struct Admitted {
 
 #[derive(Debug, Clone)]
 pub struct Mover {
-    pool: PgPool,
+    options: PgConnectOptions,
 }
 
 impl Mover {
     #[must_use]
-    pub fn new(options: PgConnectOptions) -> Self {
-        let options = options.options([("lock_timeout", REST.as_millis()), ("statement_timeout", LEASE.as_millis())]);
-        Self { pool: PgPoolOptions::new().max_connections(1).acquire_timeout(LEASE).connect_lazy_with(options) }
-    }
+    pub fn new(options: PgConnectOptions) -> Self { Self { options: options.options([("lock_timeout", REST.as_millis()), ("statement_timeout", LEASE.as_millis())]) } }
 
     pub async fn run(&self, homes: &[Self]) -> Result<(), WorkerError> {
-        let options = self.pool.connect_options();
-        let database = options.get_database();
+        let pool = self.pool();
+        let homes = homes.iter().map(Self::pool).collect::<Vec<_>>();
+        let database = self.options.get_database();
         loop {
-            match self.serve(&options, homes).await {
+            match self.serve(&pool, &homes).await {
                 Err(error) if error.transient() => tracing::warn!(database, %error, "PostgreSQL background work interrupted, retrying"),
                 Err(error) => return Err(error),
                 Ok(()) => {}
@@ -65,20 +63,23 @@ impl Mover {
         }
     }
 
-    async fn serve(&self, options: &PgConnectOptions, homes: &[Self]) -> Result<(), WorkerError> {
-        let mut leader = timeout(LEASE, PgConnection::connect_with(options)).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
-        let claimed = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(hashtextextended('zirbana.mover', 0))").fetch_one(&mut leader).await?;
+    fn pool(&self) -> PgPool { PgPoolOptions::new().max_connections(1).acquire_timeout(LEASE).connect_lazy_with(self.options.clone()) }
+
+    async fn serve(&self, pool: &PgPool, homes: &[PgPool]) -> Result<(), WorkerError> {
+        let (mut leader, claimed) = timeout(LEASE, async {
+            let mut leader = PgConnection::connect_with(&self.options).await?;
+            let claimed = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(hashtextextended('zirbana.mover', 0))").fetch_one(&mut leader).await?;
+            Ok::<_, sqlx::Error>((leader, claimed))
+        }).await.map_err(timed_out)??;
         if !claimed {
             return Ok(());
         }
-        let pending = Notify::new();
-        let links = join_all(homes.iter().map(|target| self.deliver(target, &pending)));
-        let local = async {
+        let links = async { Ok(join_all(homes.iter().map(|target| Self::deliver(pool, target))).await) };
+        let mut local = async || -> Result<(), WorkerError> {
             let mut upkeep = Instant::now();
             loop {
                 let due = Instant::now() >= upkeep;
-                let pass = self.advance(&mut leader, &pending, due);
-                let active = timeout(LEASE, pass).await.map_err(|_| sqlx::Error::PoolTimedOut)??;
+                let active = timeout(LEASE, Self::advance(pool, &mut leader, due)).await.map_err(timed_out)??;
                 if due {
                     upkeep = Instant::now() + LEASE;
                 }
@@ -87,15 +88,12 @@ impl Mover {
                 }
             }
         };
-        tokio::select! {
-            result = local => result,
-            _ = links, if !homes.is_empty() => Ok(()),
-        }
+        try_join(local(), links).await.map(drop)
     }
 
-    async fn deliver(&self, home: &Self, pending: &Notify) {
-        let source = self.pool.connect_options();
-        let receiver = home.pool.connect_options();
+    async fn deliver(pool: &PgPool, home: &PgPool) {
+        let source = pool.connect_options();
+        let receiver = home.connect_options();
         let database = source.get_database();
         let target = receiver.get_database();
         let mut upkeep = Instant::now();
@@ -104,12 +102,12 @@ impl Mover {
             let due = Instant::now() >= upkeep;
             let delivery = async {
                 if due {
-                    reopen(&self.pool, &home.pool).await?;
-                    retire(&self.pool, &home.pool).await?;
+                    reopen(pool, home).await?;
+                    retire(pool, home).await?;
                 }
-                transfer(&self.pool, &home.pool).await
+                transfer(pool, home).await
             };
-            match timeout(LEASE, delivery).await.unwrap_or_else(|_| Err(sqlx::Error::PoolTimedOut.into())) {
+            match timeout(LEASE, delivery).await.map_err(|elapsed| WorkerError::from(timed_out(elapsed))).and_then(core::convert::identity) {
                 Err(error) => {
                     if !failed {
                         tracing::error!(database, target, %error, "Outbox transfer interrupted");
@@ -129,34 +127,23 @@ impl Mover {
                     if conflicts > 0 {
                         tracing::error!(database, target, conflicts, "Outbox entries parked after conflicting receipts");
                     }
-                    if entries.is_empty() {
-                        tokio::select! {
-                            () = pending.notified() => {},
-                            () = tokio::time::sleep_until(upkeep) => {},
-                        }
-                    }
+                    OptionFuture::from(entries.is_empty().then(|| sleep(REST))).await;
                 }
             }
         }
     }
 
-    async fn advance(&self, leader: &mut PgConnection, pending: &Notify, due: bool) -> Result<bool, WorkerError> {
+    async fn advance(pool: &PgPool, leader: &mut PgConnection, due: bool) -> Result<bool, WorkerError> {
         const PENDING: &str = "SELECT zirbana.lift(),
-            ARRAY(SELECT h.stream FROM zirbana.head h WHERE EXISTS (SELECT FROM zirbana.intake i WHERE i.stream = h.stream)),
-            EXISTS (SELECT FROM zirbana.outbox WHERE acked_at IS NULL AND parked_at IS NULL)";
-        let (_, streams, sending) = sqlx::query_as::<_, (bool, Vec<String>, bool)>(PENDING).fetch_one(leader).await?;
-        let mut active = false;
-        for name in streams {
-            active |= append(&self.pool, &name).await? > 0;
-        }
-        if sending {
-            pending.notify_waiters();
-        }
-        if due {
-            sweep(&self.pool).await?;
-            trim(&self.pool).await?;
-        }
-        Ok(active)
+            ARRAY(SELECT h.stream FROM zirbana.head h WHERE EXISTS (SELECT FROM zirbana.intake i WHERE i.stream = h.stream) ORDER BY h.stream)";
+        let (_, streams) = sqlx::query_as::<_, (bool, Vec<String>)>(PENDING).fetch_one(leader).await?;
+        let appended = join_all(streams.iter().map(|name| append(pool, name))).await;
+        let upkeep = OptionFuture::from(due.then(async || {
+            let swept = sweep(pool).await;
+            let trimmed = trim(pool).await;
+            swept.and(trimmed).map(drop)
+        })).await.transpose();
+        appended.into_iter().collect::<Result<Vec<_>, _>>().and_then(|counts| upkeep.map(|_| counts.into_iter().any(|count| count > 0)))
     }
 }
 

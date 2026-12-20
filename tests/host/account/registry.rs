@@ -1,103 +1,92 @@
 use core::assert_matches;
-use core::num::NonZero;
-use std::env::{self, VarError};
+use core::time::Duration;
 use std::io;
 
 use bollard::errors::Error;
-use bollard::query_parameters::{InspectImageOptions, RemoveImageOptions};
-use nonempty_collections::NEVec;
-use oci_spec::OciSpecError;
-use oci_spec::distribution::{ParseError, Reference};
+use bollard::query_parameters::{CreateImageOptions, InspectImageOptions};
+use futures::TryStreamExt;
+use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
-use secrecy::SecretString;
-use zirbana_docker::{Docker, DockerError, reached};
-use zirbana_document::DOCKER_AUTH_CONFIG;
-use zirbana_image::{AuthConfig, AuthConfigError, Image, ImageError, ImageSource, RegistryAuth, acquire, inspect_images};
+use secrecy::ExposeSecret;
+use tokio::time::timeout;
+use uuid::Uuid;
+use zirbana_document::registry::Registry;
+use zirbana_image::acquisition::{RegistryAuth, acquire};
+use zirbana_image::error::ImageError;
+use zirbana_image::registry::AuthConfig;
 
-use crate::support::endpoint::docker_socket;
+use super::manifests::read;
+use super::{GHCR_PRIVATE, GHCR_REFUSED, configured, docker_credentials};
+use crate::support::endpoint::local_docker;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const REFERENCE: &str = "ghcr.io/bsamiee/zirbana-trial-private:1";
-
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-enum Unpulled {
-    #[error("`{DOCKER_AUTH_CONFIG}` is unset or no text, where it signs the read of `{REFERENCE}`")]
-    Unset { source: VarError },
-    #[error(transparent)]
-    Config(#[from] AuthConfigError),
-    #[error(transparent)]
-    Reference(#[from] ParseError),
-    #[error(transparent)]
-    Digest(#[from] OciSpecError),
-    #[error("the image could not be read or brought: {0:?}")]
-    Images(NEVec<ImageError>),
-    #[error("the registry answered `{REFERENCE}` with {answered:?}, where a read its host signs was wanted")]
-    Unsigned { answered: Option<Box<Image>> },
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-    #[error(transparent)]
-    Api(#[from] Error),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error("the refused auth config holds no credential")]
-    Unheld,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn signed() -> Result<(Docker, String, Image), Unpulled> {
-    let config = SecretString::from(env::var(DOCKER_AUTH_CONFIG).map_err(|source| Unpulled::Unset { source })?);
-    let reference = REFERENCE.parse::<Reference>()?;
-    let repository = format!("{}/{}", reference.registry(), reference.repository());
-    let mut pulls = inspect_images([&reference], Some(&config), NonZero::<usize>::MIN).await;
-    let found = pulls.remove(&reference).transpose().map_err(|error| Unpulled::Images(NEVec::new(error)))?.map(|found| found.image);
-    let docker = reached(&docker_socket()?)?;
-    match found {
-        Some(image) if image.source.signer.is_some() => Ok((docker, repository, image)),
-        answered => Err(Unpulled::Unsigned { answered: answered.map(Box::new) }),
-    }
-}
+const DEADLINE: Duration = Duration::from_secs(90);
 
 #[tokio::test]
-async fn a_signed_route_brings_a_private_image_at_its_digest() -> Result<(), Unpulled> {
-    let (docker, repository, image) = signed().await?;
-    let expected = format!("{repository}@{}", image.digest);
-    let unpulled = async || match docker.remove_image(&expected, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
-        Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
-        Err(error) => Err(error),
-    };
-    unpulled().await?;
-    let pulled = async {
-        acquire(&docker, &image).await.map_err(Unpulled::Images)?;
-        Ok::<_, Unpulled>(docker.inspect_image(&expected, None::<InspectImageOptions>).await?)
+async fn docker_holds_the_registry_digest_after_a_signed_pull() -> Result<(), Box<dyn core::error::Error>> {
+    let reference = GHCR_PRIVATE.parse::<Reference>()?;
+    let config = configured()?;
+    let docker = local_docker().await?.with_request_timeout(DEADLINE);
+    let registry = Registry::from(&reference);
+    let credential = config.expose_secret().parse::<AuthConfig>()?.auths.remove(&registry).ok_or_else(|| io::Error::other(format!("no credential configured for {registry}")))?;
+    let auth = docker_credentials(&credential);
+    let digest = docker
+        .inspect_registry_image(GHCR_PRIVATE, Some(auth.clone()))
+        .await?
+        .descriptor
+        .digest
+        .ok_or_else(|| io::Error::other(format!("Docker reported no registry digest for {reference}")))?
+        .parse::<Digest>()?;
+    let expected = format!("{}/{}@{digest}", reference.registry(), reference.repository());
+    let image = read(&reference, Some(&config)).await??.image;
+    let signed = Some(RegistryAuth { host: registry, credential });
+    assert_eq!((&image.name, &image.source.reference, &image.digest, &image.source.signer), (&expected, &expected, &digest, &signed));
+
+    let cached = docker.inspect_image(&expected, None::<InspectImageOptions>).await;
+    match cached {
+        Ok(_) => {
+            let options = CreateImageOptions { from_image: Some(expected.clone()), ..CreateImageOptions::default() };
+            let pulling = docker.create_image(Some(options), None, Some(auth)).try_collect::<Vec<_>>();
+            let replies = timeout(DEADLINE, pulling).await??;
+            let named = format!("Digest: {digest}");
+            assert!(replies.iter().any(|reply| reply.status.as_deref() == Some(named.as_str())), "{expected}: Docker reported {replies:?}");
+        }
+        Err(Error::DockerResponseServerError { status_code: 404, .. }) => (),
+        Err(other) => return Err(other.into()),
     }
-    .await;
-    unpulled().await?;
-    let held = pulled?;
-    let stated = held.repo_digests.iter().flatten().map(|written| written.parse::<Reference>()).collect::<Result<Vec<_>, _>>()?;
-    let ours = stated.iter().filter(|reference| format!("{}/{}", reference.registry(), reference.repository()) == repository);
-    let digests = ours.filter_map(Reference::digest).map(str::parse::<Digest>).collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(image.name, expected, "a mutable declaration becomes a digest-qualified pull and container selector");
-    assert!(digests.contains(&image.digest), "Docker holds `{expected}`, the digest its host's signed read answered, among {:?}", held.repo_digests);
+    timeout(DEADLINE, acquire(&docker, &image)).await?.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
+    let held = docker.inspect_image(&expected, None::<InspectImageOptions>).await?;
+    let found = held.repo_digests.into_iter().flatten().map(|entry| entry.parse::<Reference>()).collect::<Result<Vec<_>, _>>()?;
+    assert!(found.iter().any(|entry| entry.whole() == expected), "{expected} missing from Docker's repository digests {found:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_signed_route_whose_token_is_refused_fails_naming_the_image() -> Result<(), Unpulled> {
-    const UNHELD: &str = "ghcr.io/bsamiee/zirbana-trial-private:unheld";
-    let (docker, _, Image { digest, source, .. }) = signed().await?;
-    let RegistryAuth { host, credential: _ } = source.signer.ok_or(Unpulled::Unheld)?;
-    let held = r#"{"auths":{"ghcr.io":{"auth":"YnNhbWllZTpyZWZ1c2Vk"}}}"#.parse::<AuthConfig>()?;
-    let refused = RegistryAuth { host, credential: held.auths.into_values().next().ok_or(Unpulled::Unheld)? };
-    let route = ImageSource { reference: REFERENCE.to_owned(), signer: Some(refused) };
-    let failed = acquire(&docker, &Image { name: UNHELD.to_owned(), digest, source: route }).await;
-    assert_matches!(
-        &failed,
-        Err(failures) if matches!(failures.split_first(), (ImageError::Registry { image, source: _ }, []) if image == REFERENCE),
-        "a pull whose token the registry refuses fails as Docker's read of `{REFERENCE}`, and falls to no anonymous pull"
-    );
+async fn docker_preserves_the_registry_refusal_at_the_pinned_reference() -> Result<(), Box<dyn core::error::Error>> {
+    let reference = GHCR_PRIVATE.parse::<Reference>()?;
+    let config = configured()?;
+    let docker = local_docker().await?.with_request_timeout(DEADLINE);
+    let mut image = read(&reference, Some(&config)).await??.image;
+    let host = Registry::from(&reference);
+    let refused = GHCR_REFUSED.parse::<AuthConfig>()?.auths.remove(&host).ok_or_else(|| io::Error::other("the refusal fixture has no GHCR entry"))?;
+
+    image.name = format!("zirbana-trial-{}:unheld", Uuid::new_v4().simple());
+    image.source.signer = Some(RegistryAuth { host, credential: refused });
+    let repository = format!("{}/{}", reference.registry(), reference.repository());
+    let pinned = format!("{repository}@{}", image.digest);
+    let denied = format!("pull access denied for {repository}, repository does not exist or may require 'docker login'");
+    let failure = timeout(DEADLINE, acquire(&docker, &image)).await?;
+    assert_matches!(failure, Err(failures) if matches!(failures.split_first(), (ImageError::Registry { image, source }, [])
+        if image == &pinned && match source {
+            Error::DockerResponseServerError { status_code: 401 | 403, .. } => true,
+            Error::DockerResponseServerError { status_code: 404, message } => message == &denied,
+            Error::DockerStreamError { error } => error == &denied
+                || error.starts_with("unauthorized:")
+                || error.starts_with("denied:")
+                || error.ends_with(": unauthorized")
+                || error.ends_with(": denied")
+                || error.ends_with("401 Unauthorized")
+                || error.ends_with("403 Forbidden"),
+            _ => false,
+        }), "{pinned}");
     Ok(())
 }

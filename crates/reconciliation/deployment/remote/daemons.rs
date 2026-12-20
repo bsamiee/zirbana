@@ -9,18 +9,30 @@ use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::{NEBTreeSet, NEVec};
 use oci_spec::image::Arch;
-use zirbana_document::{By, Daemon, Document, Environment, Field, Id, Keep, Kind, Name, Os, Ready, Refusal, Restart, Scope, Start, Subject, Supervisor};
-use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_ssh::Connection;
-use zirbana_supervisor::{Act, Change, Endpoint, contents, found, housekeeping, installed, located, observed, placed, planned, prefixed, timed, timer};
+use zirbana_document::definition::Document;
+use zirbana_document::environment::Environment;
+use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::host::{Os, Scope, Supervisor};
+use zirbana_document::identity::{Id, Kind};
+use zirbana_document::local::Daemon;
+use zirbana_document::names::Name;
+use zirbana_document::process::{Keep, Ready, Restart, Start};
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_ssh::connection::Connection;
+use zirbana_ssh::exec::Privilege;
+use zirbana_supervisor::endpoint::Endpoint;
+use zirbana_supervisor::endpoint::{discover_programs, install_executable};
+use zirbana_supervisor::housekeeping::Install;
+use zirbana_supervisor::jobs::{Act, Change, prefixed, resolve_programs};
 
-use crate::{DeploymentError, DriverError, VERSION};
+use crate::error::{DeploymentError, DriverError};
+use crate::session::VERSION;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn install(connection: &Connection, machine: &Id<{ Kind::Machine }>) -> Result<PathBuf, DeploymentError> {
+pub(super) async fn install(connection: &Connection, machine: &Id<{ Kind::Machine }>, executable: &Path) -> Result<PathBuf, DeploymentError> {
     let (home, architecture) = destination(connection, machine).await?;
-    engine(connection, machine, &home, &architecture, Scope::System).await
+    engine(connection, machine, &home, &architecture, Scope::System, executable).await
 }
 
 pub(super) fn dependencies(environment: &Name, daemons: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>]) -> Result<(), DeploymentError> {
@@ -47,6 +59,7 @@ pub(super) async fn reconcile(
     machine: &Id<{ Kind::Machine }>,
     daemons: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
     bound: NonZero<usize>,
+    executable: &Path,
 ) -> Result<(), DeploymentError> {
     let environment = environment.id.name();
     let prefix = prefixed(&document.backend, environment);
@@ -61,7 +74,8 @@ pub(super) async fn reconcile(
     let wanted = mine.into_iter().map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();
     let (home, architecture) = destination(connection, machine).await?;
     let on = Endpoint::Machine(connection);
-    let (found, seen) = tokio::join!(found(on, Os::Linux.default_path(), &wanted, bound), observed(on, &home, &document.backend, environment, &wanted, bound));
+    let (found, seen) =
+        tokio::join!(discover_programs(on, Os::Linux.default_path(), &wanted, bound), zirbana_supervisor::jobs::observe_remote(connection, &home, &document.backend, environment, &wanted, bound));
     let (found, seen) = match (found, seen) {
         (Ok(found), Ok(seen)) => Ok((found, seen)),
         (Err(errors), Ok(_)) | (Ok(_), Err(errors)) => Err(errors),
@@ -70,8 +84,8 @@ pub(super) async fn reconcile(
             Err(errors)
         }
     }?;
-    let wanted = located(wanted, &found, &subject).map_err(refused)?;
-    let mut changes = planned(Os::Linux, &prefix, &home, &wanted, &seen, &subject)?.into_iter();
+    let wanted = resolve_programs(wanted, &found, &subject).map_err(refused)?;
+    let mut changes = zirbana_supervisor::jobs::plan(Os::Linux, &prefix, &home, &wanted, &seen, &subject)?.into_iter();
     let first = changes.next();
     let (removals, first) = match first {
         Some(stage) if stage.iter().all(|change| matches!(change.act, Act::Remove(_))) => (stage, None),
@@ -80,9 +94,9 @@ pub(super) async fn reconcile(
     let mut paired = BTreeMap::<String, Vec<Change>>::new();
     let retired = removals
         .into_iter()
-        .filter_map(|change| match after.get(&change.name) {
+        .filter_map(|change| match after.get(&change.job.name) {
             Some(_) => {
-                paired.entry(change.name.clone()).or_default().push(change);
+                paired.entry(change.job.name.clone()).or_default().push(change);
                 None
             }
             None => Some(change),
@@ -90,19 +104,19 @@ pub(super) async fn reconcile(
         .collect::<Vec<_>>();
     let stages = iter::once(retired).chain(first).chain(changes);
     let needed = wanted.iter().filter_map(|daemon| matches!(daemon.keep.ready, Some(Ready::Probe { .. })).then_some(daemon.scope)).collect::<BTreeSet<_>>();
-    stream::iter(needed).map(Ok).try_for_each(async |scope| engine(connection, machine, &home, &architecture, scope).await.map(drop)).await?;
+    stream::iter(needed).map(Ok).try_for_each(async |scope| engine(connection, machine, &home, &architecture, scope, executable).await.map(drop)).await?;
 
     let mut blocked = BTreeSet::new();
     let mut failures = Vec::new();
     for change in stages.flatten() {
-        let name = change.name.clone();
+        let name = change.job.name.clone();
         if after.get(&name).is_some_and(|before| !blocked.is_disjoint(before)) {
             blocked.insert(name);
             continue;
         }
         let mut actions = paired.remove(&name).unwrap_or_default();
         actions.push(change);
-        match zirbana_supervisor::reconcile(connection, &home, &name, &actions, &seen.loaded).await {
+        match zirbana_supervisor::jobs::apply_remote(connection, &home, &name, &actions, &seen).await {
             Ok(()) => (),
             Err(errors) => {
                 blocked.insert(name);
@@ -114,7 +128,7 @@ pub(super) async fn reconcile(
 }
 
 async fn destination(connection: &Connection, machine: &Id<{ Kind::Machine }>) -> Result<(PathBuf, Arch), DeploymentError> {
-    let answered = zirbana_ssh::succeeded(connection, ["sh", "-c", r#"printf '%s\n' "$HOME"; exec uname -sm"#], &[]).await?;
+    let answered = connection.exec(["sh", "-c", r#"printf '%s\n' "$HOME"; exec uname -sm"#], &[], Privilege::Login).await?;
     let unsupported =
         || DeploymentError::Unsupported { target: machine.name().clone(), reason: format!("needs a Linux home and a released engine architecture, got {:?}", String::from_utf8_lossy(&answered)) };
     let (home, platform) = core::str::from_utf8(&answered).ok().and_then(|text| text.split_once('\n')).ok_or_else(unsupported)?;
@@ -127,7 +141,7 @@ async fn destination(connection: &Connection, machine: &Id<{ Kind::Machine }>) -
     home.is_absolute().then_some((home, architecture)).ok_or_else(unsupported)
 }
 
-async fn engine(connection: &Connection, machine: &Id<{ Kind::Machine }>, home: &Path, architecture: &Arch, scope: Scope) -> Result<PathBuf, DeploymentError> {
+async fn engine(connection: &Connection, machine: &Id<{ Kind::Machine }>, home: &Path, architecture: &Arch, scope: Scope, executable: &Path) -> Result<PathBuf, DeploymentError> {
     const ACQUIRE: &str = r#"
         set -e
         path=$1 version=$2 release=$3
@@ -150,32 +164,24 @@ async fn engine(connection: &Connection, machine: &Id<{ Kind::Machine }>, home: 
     let on = Endpoint::Machine(connection);
     let scoped = EngineHome::new(scope, home);
     let copy = kept(scoped, Own::Engine { version: VERSION });
-    let raise: &[&str] = match scope {
-        Scope::User => &[],
-        Scope::System => &zirbana_ssh::RAISED,
+    let privilege = match scope {
+        Scope::User => Privilege::Login,
+        Scope::System => Privilege::Root,
     };
-    let present = zirbana_ssh::ran(connection, iter::chain(raise.iter().map(OsStr::new), [OsStr::new("test"), OsStr::new("-x"), copy.as_os_str()]), &[]).await?;
+    let test = [OsStr::new("test"), OsStr::new("-x"), copy.as_os_str()];
+    let present = connection.run(test, &[], privilege).await?;
     match present.status {
         0 => (),
-        1 if cfg!(target_os = "linux") && local == env::consts::ARCH => placed(on, scope, &(copy.clone(), env::current_exe()?)).await?,
+        1 if cfg!(target_os = "linux") && local == env::consts::ARCH => install_executable(on, scope, executable, &copy).await?,
         1 => {
-            let asset = format!("https://github.com/bsamiee/zirbana/releases/download/v{VERSION}/zirbana-linux-{cpu}");
+            let repository = env!("CARGO_PKG_REPOSITORY");
+            let asset = format!("{repository}/releases/download/v{VERSION}/zirbana-linux-{cpu}");
             let arguments = ["sh", "-c", ACQUIRE, "sh"].iter().map(OsStr::new).chain([copy.as_os_str(), OsStr::new(VERSION), OsStr::new(&asset)]);
-            zirbana_ssh::succeeded(connection, raise.iter().map(OsStr::new).chain(arguments), &[]).await?;
+            connection.exec(arguments, &[], privilege).await?;
         }
-        status =>
-            return Err(zirbana_ssh::SshError::Exited {
-                host: connection.host().to_owned(),
-                command: format!("test -x {}", copy.display()),
-                status,
-                said: String::from_utf8_lossy_owned(present.stderr),
-            }
-            .into()),
+        _ => drop(present.require_success(connection.host(), || format!("test -x {}", copy.display()))?),
     }
-    let files = timer(Os::Linux, scoped)?;
-    let held = contents(on, files.keys().map(PathBuf::as_path)).await?;
-    let state = timed(on, scope, &housekeeping(scoped)).await?;
-    let install = installed(scoped, false, files, &held, state);
-    zirbana_supervisor::changed(on, home, &install.timer).await?;
+    let install = Install::observe(on, scoped, false).await?;
+    install.timer.apply(on, home).await?;
     Ok(copy)
 }

@@ -3,7 +3,8 @@ use core::num::NonZero;
 
 use itertools::Itertools;
 use shlex::Quoter;
-use zirbana_document::{Probe, Ready};
+use zirbana_document::application::Once;
+use zirbana_document::process::{Probe, Ready};
 
 use super::{Application, Destination, Limits, ObservedContainer, Owned, Plan, Policy, Process, ResolvedImage, Route, Scope, Service, SharePolicy, Unit};
 
@@ -32,10 +33,35 @@ impl fmt::Display for Plan {
         self.instances.iter().try_for_each(|service| service.fmt(f))?;
         self.containers.iter().try_for_each(|unit| write!(f, "container {unit}"))?;
         self.daemons.iter().try_for_each(|unit| write!(f, "daemon {unit}"))?;
-        if let Scope::Named { scheduling, routes, images, inventory } = &self.scope {
+        if let Scope::Named { scheduling, routes, images, inventory, basis, source_tree, schemas, ingress, private_paths, backup, backup_policy } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
-            for Route { name, to } in routes {
-                writeln!(f, "route {name} to {to}")?;
+            if let Some(basis) = basis { writeln!(f, "State revision {basis}")?; }
+            if let Some(tree) = source_tree { writeln!(f, "Source tree {tree}")?; }
+            for schema in schemas { writeln!(f, "Schema {} on {} at {}", schema.owner, schema.instance, schema.digest)?; }
+            if let Some(gateway) = ingress {
+                write!(f, "Ingress on {}", gateway.machine)?;
+                if !gateway.addresses.is_empty() { write!(f, " at {}", gateway.addresses.iter().format(", "))?; }
+                if let Some(ttl) = gateway.ttl { write!(f, " with DNS TTL {ttl}s")?; }
+                writeln!(f)?;
+            }
+            for (from, to, path) in private_paths.iter() {
+                writeln!(f, "Private route via {} from {from} ({}) to {to} ({})", path.network, path.source, path.destination)?;
+            }
+            if let Some(bucket) = backup {
+                write!(f, "Backups to {}", bucket.name())?;
+                if let Some(policy) = backup_policy { write!(f, " every {}, retain {}", policy.every, policy.keep)?; }
+                writeln!(f)?;
+            }
+            for Route { name, to, visibility, timeout, edge } in routes {
+                write!(f, "{visibility} route {name} to {to}")?;
+                if let Some(zirbana_document::provider::cloudflare::Edge::Tunnel(tunnel)) = edge {
+                    f.write_str(" via Cloudflare Tunnel")?;
+                    if tunnel.cache { f.write_str(" with caching")?; }
+                }
+                if let Some(limit) = timeout {
+                    write!(f, " with a timeout of {limit}")?;
+                }
+                writeln!(f)?;
             }
             writeln!(f, "Inventory")?;
             for ResolvedImage { reference, registry, digest } in images {
@@ -84,6 +110,9 @@ impl fmt::Display for Application {
             if let Some(instance) = &need.instance {
                 write!(f, " on {instance}")?;
             }
+            if let Some(process) = &need.process {
+                write!(f, " from {process}")?;
+            }
             if let Some(reason) = &need.unresolved {
                 write!(f, " unresolved ({reason})")?;
             }
@@ -105,8 +134,12 @@ impl fmt::Display for Process {
             return writeln!(f, "cannot start ({reason})");
         }
         let command = self.entry.as_ref().map(|words| Quoter::new().allow_nul(true).join(words.iter().map(String::as_str))).transpose().map_err(|_| fmt::Error)?;
-        let schedule = if self.once { "once to completion" } else { "continuously" };
-        write!(f, "runs {} {schedule}", command.as_deref().unwrap_or("its image entry"))?;
+        write!(f, "runs {} ", command.as_deref().unwrap_or("its image entry"))?;
+        match &self.once {
+            Once::Continuous => f.write_str("continuously")?,
+            Once::Release => f.write_str("once per release")?,
+            Once::Seed { database } => write!(f, "when database {database} is created")?,
+        }
         if !self.on.is_empty() {
             let placement = self.on.iter().format_with(", ", |(machine, copies), line| line(&format_args!("{machine} ({copies})")));
             write!(f, " on {placement}")?;

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Observations</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { max-width: 70rem; margin: 2rem auto; padding: 0 1rem; }
+  form { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; }
+  label { display: grid; gap: .2rem; }
+  input, select, button { font: inherit; }
+  section { margin-block: 1rem; }
+  details { border-block-end: 1px solid GrayText; padding-block: .55rem; }
+  summary { cursor: pointer; overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>Observations</h1>
+<form>
+  <label>View <select name="view">
+    <option value="services">Service timings</option>
+    <option value="incidents">Incidents</option>
+    <option value="traces">Traces</option>
+    <option value="logs">Logs</option>
+    <option value="metrics">Metrics</option>
+  </select></label>
+  <label>From <input name="since" type="datetime-local"></label>
+  <label>Through <input name="until" type="datetime-local"></label>
+  <label>Namespace <input name="namespace"></label>
+  <label>Environment <input name="environment"></label>
+  <label>Service <input name="service"></label>
+  <label>Host <input name="host"></label>
+  <label>Deployment <input name="deployment"></label>
+  <label>Trace <input name="trace"></label>
+  <button>Apply filters</button>
+</form>
+<p role="status"></p>
+<section aria-label="Observation results"></section>
+<button type="button" hidden>Earlier batches</button>
+<script type="module">
+  const form = document.querySelector('form');
+  const status = document.querySelector('[role="status"]');
+  const results = document.querySelector('section');
+  const earlier = document.querySelector('button[hidden]');
+  const control = name => form.elements.namedItem(name);
+  let request, page;
+
+  function element(tag, content) {
+    const node = document.createElement(tag);
+    node.textContent = content;
+    return node;
+  }
+
+  function row(record) {
+    const detail = document.createElement('details');
+    const { service, batch, sequence, received, evidence, at, last, latest_trace } = record;
+    const subject = [record.namespace, service, record.method, record.route].filter(Boolean).join(' ');
+    const trace = latest_trace ?? record.span?.traceId ?? record.log?.traceId;
+    const ms = nanos => (nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 });
+    const title = batch ? `#${sequence} · ${batch.signal} · ${received}`
+      : evidence ? [record.kind ?? record.span?.name ?? record.log?.eventName, at ?? last, evidence].filter(Boolean).join(' · ')
+      : `${subject || 'Unknown service'} · ${record.requests} requests · ${record.failed} failed · p95 ${ms(record.p95_ns)} ms`;
+    detail.append(element('summary', title), element('pre', JSON.stringify(batch?.data ?? record, null, 2)));
+    if (trace) {
+      const open = element('button', 'Open trace');
+      open.type = 'button';
+      open.onclick = () => {
+        control('view').value = 'traces';
+        control('trace').value = trace;
+        load();
+      };
+      detail.append(open);
+    }
+    return detail;
+  }
+
+  async function load(cursor) {
+    request?.abort();
+    const pending = new AbortController();
+    request = pending;
+    status.textContent = 'Loading…';
+    earlier.hidden = true;
+    const values = new FormData(form);
+    const view = values.get('view');
+    values.delete('view');
+    const query = new URLSearchParams();
+    for (const [name, value] of values) {
+      if (value.trim()) query.set(name, ['since', 'until'].includes(name) ? new Date(value).toISOString() : value.trim());
+    }
+    if (cursor != null) {
+      for (const field of ['since', 'until', 'before']) query.set(field, page[field]);
+    }
+    try {
+      const response = await fetch(`query/${view}?${query}`, { signal: pending.signal });
+      if (!response.ok) throw new Error(await response.text());
+      const loaded = await response.json();
+      if (pending.signal.aborted) return;
+      page = loaded;
+      const rows = page.records.map(row);
+      results.replaceChildren(...(rows.length ? rows : [element('p', 'No observations matched.')]));
+      status.textContent = `${page.since} · ${page.until}`;
+      earlier.hidden = page.before == null;
+    } catch (error) {
+      if (pending.signal.aborted) return;
+      results.replaceChildren();
+      status.textContent = error.message;
+    }
+  }
+
+  form.onsubmit = event => { event.preventDefault(); load(); };
+  control('view').onchange = () => load();
+  earlier.onclick = () => load(page.before);
+  load();
+</script>

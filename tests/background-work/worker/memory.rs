@@ -1,12 +1,18 @@
 use core::assert_matches;
+use core::cell::RefCell;
+use core::future::pending;
+use core::num::NonZero;
 use core::time::Duration;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use rstest::rstest;
 use tokio::runtime::Builder;
+use tokio::sync::Notify;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_worker::{Answer, Cancel, Code, Lease, Opened, Operation, OperationKind, Outcome, Poll, PositiveDuration, Reason, Reply, Worker, WorkerError};
+use zirbana_worker::error::{Operation, OperationKind, WorkerError};
+use zirbana_worker::protocol::{Answer, Cancel, Lease, Outcome, Poll, PositiveDuration, Reason, Replay, Reply, Send, Stop, Waited};
+use zirbana_worker::worker::{Opened, Worker};
 use zirbana_worker_tests::{Failed, Memory, ONE, Opening, called, completed, decoded, memory, work};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -18,7 +24,7 @@ const EMPTY: &str = r#"{"payload":{}}"#;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn heard(worker: &Worker, poll: Poll, start: Instant) -> Result<(Answer, Duration), Failed> {
-    let answer = time::timeout(Duration::from_hours(1), worker.poll(poll)).await??;
+    let answer = time::timeout(Duration::from_mins(3), worker.poll(poll)).await??;
     Ok((answer, start.elapsed()))
 }
 
@@ -80,7 +86,7 @@ async fn replay_meeting_another_step_names_both_operations_by_kind_and_name() ->
     let renamed = called(&worker, &replay, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"refund"}}"#).await;
     let (charge, refund) = (Operation { kind: OperationKind::Step, name: "charge".to_owned() }, Operation { kind: OperationKind::Step, name: "refund".to_owned() });
     assert_matches!(
-        renamed, Err(Failed::Worker(WorkerError::Diverged { id: _, recorded, met })) if (&recorded, &met) == (&charge, &refund),
+        renamed, Err(Failed::Worker(WorkerError::Diverged { id, recorded, met })) if id == first.lease.id && (&recorded, &met) == (&charge, &refund),
         "a replay meeting `refund` where its run recorded `charge`"
     );
     Ok(())
@@ -122,13 +128,19 @@ async fn handler_is_cancelled_at_its_timeout_and_its_lease_decides_until_it_laps
     time::sleep_until(start + Duration::from_secs(29)).await;
     completed(&worker, &inside, Outcome::Failed).await?;
     time::sleep_until(start + Duration::from_secs(30)).await;
-    let late = completed(&worker, &lapsing, Outcome::Failed).await.map_err(|failure| failure.code());
+    let late = completed(&worker, &lapsing, Outcome::Failed).await;
     let step = called(&worker, &lapsing, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"charge"}}"#).await.map(drop);
     let again = work(&worker).await?;
     let dead = queue.dead().await?.into_iter().map(|envelope| envelope.lease.id).collect::<Vec<_>>();
-    assert_eq!((dead, late), (vec![inside.lease.id], Err(Some(Code::Lapsed))), "a failure at 29 s decides, and one as the lease ends at 30 s is refused");
-    assert_matches!(step, Err(Failed::Worker(WorkerError::Unheld { id: _, delivery: _ })), "a step on the lapsed delivery");
-    assert_eq!((again.lease.id, again.lease.attempt.get()), (lapsing.lease.id, 2), "the lapsed work read again at once");
+    assert_eq!(dead, [inside.lease.id], "a failure at 29 s settles a cancelled handler");
+    assert_matches!(late, Err(WorkerError::Unheld { id, delivery }) if id == lapsing.lease.id && delivery == lapsing.lease.delivery);
+    assert_matches!(
+        step,
+        Err(Failed::Worker(WorkerError::Unheld { id, delivery })) if id == lapsing.lease.id && delivery == lapsing.lease.delivery
+    );
+    assert_eq!((&again.lease.id, again.lease.attempt.get(), start.elapsed()), (&lapsing.lease.id, 2, Duration::from_secs(30)), "lapse makes only the abandoned job visible");
+    assert_ne!(again.lease.delivery, lapsing.lease.delivery, "redelivery must issue a new lease identity");
+    completed(&worker, &again, Outcome::Completed).await?;
     Ok(())
 }
 
@@ -158,15 +170,18 @@ async fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_
 #[tokio::test(start_paused = true)]
 async fn dead_work_stays_readable_for_its_queues_retention() -> Result<(), Failed> {
     let start = Instant::now();
-    let (worker, queue) = Memory.opened("").await?;
-    queue.send(decoded(EMPTY)?).await?;
+    let (worker, queue) = memory("")?;
+    let id = queue.send(decoded(r#"{"payload":73,"headers":{"tenant":"media"}}"#)?).await?;
     let held = work(&worker).await?;
     time::sleep(Duration::from_secs(1)).await;
     completed(&worker, &held, Outcome::Failed).await?;
     time::sleep_until(start + Duration::from_millis(604_800_999)).await;
-    let before = queue.dead().await?.len();
+    let before = queue.dead().await?;
+    assert_matches!(&before[..], [job] if job.lease.id == id && job.lease.attempt.get() == 1);
+    let found = before.iter().map(|job| (job.payload.get(), job.headers.get("dead").map(String::as_str), job.headers.get("tenant").map(String::as_str))).collect::<Vec<_>>();
+    assert_eq!(found, [("73", Some("failed"), Some("media"))], "retention starts at failure and preserves the failed work");
     time::sleep(Duration::from_millis(1)).await;
-    assert_eq!((before, queue.dead().await?.len()), (1, 0), "a millisecond, the timer's tick, before and as seven days pass from its failure at 1 s");
+    assert_eq!((queue.dead().await?.len(), queue.replay(id).await?), (0, Replay::Unavailable), "the retention boundary ends both inspection and replay");
     Ok(())
 }
 
@@ -200,12 +215,26 @@ async fn shutdown_answers_once_each_call_of_its_handlers_has_answered() -> Resul
 
 #[tokio::test(start_paused = true)]
 async fn schedule_over_a_memory_queue_enqueues_its_newest_slot_at_its_open() -> Result<(), Failed> {
-    let slot = match Worker::open(decoded(r#"{"source":{"schedule":{"cron":"* * * * *","into":{"store":"memory"}}}}"#)?)? {
-        Opened::Memory(worker, _queue) => decoded::<Timestamp>(work(&worker).await?.payload.get()).map_err(Failed::from),
+    let before = Timestamp::now();
+    let (worker, queue) = match Worker::open(decoded(r#"{"source":{"schedule":{"cron":"* * * * *","into":{"store":"memory"}}}}"#)?)? {
+        Opened::Memory(worker, queue) => Ok((worker, queue)),
         Opened::Postgres(_) => Err(Failed::WrongStore),
     }?;
-    let since = Timestamp::now().duration_since(slot);
-    assert_eq!((since.is_negative(), since < SignedDuration::from_mins(1)), (false, true), "the newest minute at or before now, {since:#} before it");
+    let job = work(&worker).await?;
+    let after = Timestamp::now();
+    let minute = |at: Timestamp| Timestamp::constant(at.as_second().div_euclid(60) * 60, 0);
+    let slot = job.decode::<Timestamp>()?;
+    assert_eq!(slot, minute(slot), "a cron occurrence belongs to a whole UTC minute");
+    assert!((minute(before)..=minute(after)).contains(&slot), "occurrence {slot} is outside the opening's wall-clock interval {before} to {after}");
+    completed(&worker, &job, Outcome::Completed).await?;
+
+    let sent = queue.send(Send::new(&73)?).await?;
+    let next = work(&worker).await?;
+    let next_wall = Timestamp::now();
+    let scheduled = next.decode::<Timestamp>().ok();
+    assert_matches!((next.lease.id == sent, scheduled), (true, None) | (false, Some(_)), "contacts the queue after the occurrence has settled",);
+    scheduled.into_iter().for_each(|scheduled| assert!((slot < scheduled) && (scheduled <= minute(next_wall)), "a later poll may observe a new calendar minute, never a duplicate of {slot}",));
+    completed(&worker, &next, Outcome::Completed).await?;
     Ok(())
 }
 
@@ -220,9 +249,11 @@ async fn work_left_unread_past_its_timeout_is_cancelled_and_handed_again_only_on
     drop(unread);
     let (answer, _) = heard(&worker, ONE, start).await?;
     let again = work(&worker).await?;
-    let lease = Lease { attempt: core::num::NonZero::<u32>::MIN, ..again.lease.clone() };
-    assert_eq!(cancelled(answer).map(|cancel| cancel.reason), Some(Reason::Timeout), "setup: the unread work's timeout at 2 s");
-    assert_eq!((again.lease.attempt.get(), start.elapsed()), (2, Duration::from_secs(30)), "work answered at 0 s and dropped unread at 3 s, read again as its lease of {lease:?} lapses");
+    assert_matches!(
+        answer,
+        Answer::Cancel(Cancel { lease, reason: Reason::Timeout }) if lease.id == again.lease.id && lease.attempt.get() == 1 && lease.delivery != again.lease.delivery
+    );
+    assert_eq!((again.lease.attempt.get(), start.elapsed()), (2, Duration::from_secs(30)), "dropping the unread answer preserves the original lease deadline");
     Ok(())
 }
 
@@ -269,6 +300,7 @@ async fn shutdown_cancels_running_work_at_its_grace_end_releases_it_and_answers_
     let running = work(&worker).await?;
     time::sleep(Duration::from_secs(1)).await;
     worker.shutdown(decoded(r#"{"grace":"5s"}"#)?);
+    worker.shutdown(decoded(r#"{"grace":"1s"}"#)?);
     let (answer, at) = heard(&worker, NONE, start).await?;
     let (ended, _) = heard(&worker, ONE, start).await?;
     let (later, _) = heard(&worker, ONE, start).await?;
@@ -329,7 +361,7 @@ async fn key_is_the_md5_of_its_job_and_name_written_as_a_uuid() -> Result<(), Fa
 #[test]
 fn worker_opened_outside_every_runtime_runs_on_the_cores_own() -> Result<(), Failed> {
     let (worker, queue) = memory("")?;
-    let awaiting = Builder::new_current_thread().build()?;
+    let awaiting = Builder::new_current_thread().enable_time().build()?;
     let (id, held) = awaiting.block_on(async { Ok::<_, Failed>((queue.send(decoded(EMPTY)?).await?, work(&worker).await?)) })?;
     assert_eq!(held.lease.id, id, "a send and a poll of a worker opened with no runtime current");
     Ok(())
@@ -343,7 +375,97 @@ fn worker_whose_runtime_shut_down_answers_its_poll_with_the_end_of_its_task() ->
         memory("")?
     };
     drop(opened);
-    let awaiting = Builder::new_current_thread().build()?;
+    let awaiting = Builder::new_current_thread().enable_time().build()?;
     assert_matches!(awaiting.block_on(worker.poll(ONE)), Err(WorkerError::Ended { source: Some(source) }) if source.is_cancelled(), "a poll once the runtime holding its task shut down");
+    Ok(())
+}
+
+// --- [REPLAY] --------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn dead_letter_replay_waits_for_its_key_then_restores_the_journal_and_attempt_budget() -> Result<(), Failed> {
+    let (worker, queue) = memory(r#","retry":{"attempts":1}"#)?;
+    let id = queue.send(decoded(r#"{"payload":"invoice 73","key":"invoice:73","headers":{"tenant":"media"}}"#)?).await?;
+    let first = work(&worker).await?;
+    let original = called(&worker, &first, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"reserve","result":"R3"}}"#).await?;
+    assert_matches!(original, Reply::Step { result: Some(result) } if result.get() == r#""R3""#);
+    completed(&worker, &first, Outcome::Retry { delay: None }).await?;
+
+    let successor = queue.send(decoded(r#"{"payload":"invoice 73 revised","key":"invoice:73"}"#)?).await?;
+    assert_eq!(queue.replay(id.clone()).await?, Replay::KeyInUse, "an active replacement owns the invoice key");
+    assert_matches!(queue.dead().await?.as_slice(), [failed] if failed.lease.id == id && failed.headers.get("dead").map(String::as_str) == Some("attempts"));
+    let current = work(&worker).await?;
+    assert_eq!(current.lease.id, successor, "refused replay leaves the replacement available");
+    completed(&worker, &current, Outcome::Completed).await?;
+
+    assert_eq!(queue.replay(id.clone()).await?, Replay::Queued, "the key becomes available after the replacement leaves");
+    assert_eq!(queue.replay(id.clone()).await?, Replay::Unavailable, "an already queued job cannot be replayed again");
+    let restored = work(&worker).await?;
+    assert_eq!((&restored.lease.id, restored.lease.attempt.get(), restored.decode::<&str>()?), (&id, 1, "invoice 73"), "the replay preserves the job and starts a fresh attempt budget");
+    assert_ne!(restored.lease.delivery, first.lease.delivery, "the failed attempt's delivery cannot be reused");
+    assert_eq!(restored.headers.get("tenant").map(String::as_str), Some("media"), "the original tenant reaches the restored handler");
+    assert_matches!(
+        called(&worker, &restored, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"reserve"}}"#).await?,
+        Reply::Step { result: Some(result) } if result.get() == r#""R3""#
+    );
+    completed(&worker, &restored, Outcome::Completed).await?;
+    assert_eq!(queue.dead().await?.len(), 0, "the restored job can complete without another dead letter");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn replayed_wait_uses_its_original_deadline_and_excludes_a_late_emission() -> Result<(), Failed> {
+    let start = Instant::now();
+    let (worker, queue) = memory("")?;
+    let id = queue.send(Send::new(&73)?).await?;
+    let first = work(&worker).await?;
+    let wait = r#"{"wait":{"id":"<id>","delivery":"<delivery>","name":"invoice:73","timeout":"2s"}}"#;
+    assert_matches!(called(&worker, &first, wait).await?, Reply::Wait(None));
+
+    let replay = work(&worker).await?;
+    assert_eq!((&replay.lease.id, replay.lease.attempt.get(), start.elapsed()), (&id, 1, Duration::from_secs(2)), "the original deadline resumes the same attempt");
+    time::sleep(Duration::from_millis(1)).await;
+    assert_matches!(worker.call(decoded(r#"{"emit":{"queue":"memory","name":"invoice:73","payload":"too late"}}"#)?).await?, Reply::Emit(0));
+    assert_matches!(called(&worker, &replay, &wait.replace("2s", "1h")).await?, Reply::Wait(Some(Waited::Timeout)));
+    completed(&worker, &replay, Outcome::Completed).await?;
+    assert_eq!(queue.dead().await?.len(), 0, "a decided timeout belongs to the replayed journal");
+    Ok(())
+}
+
+// --- [RUNNER] --------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn runner_waits_for_a_free_slot_recovers_from_handler_timeout_and_delivers_payload_errors() -> Result<(), Failed> {
+    let start = Instant::now();
+    let (worker, queue) = memory(r#","timeout":"2s""#)?;
+    let slow = queue.send(Send::new(&73_u32)?).await?;
+    let malformed = queue.send(Send::new(&"not a number")?).await?;
+    let stop = Notify::new();
+    let seen = RefCell::new(Vec::new());
+    let run = worker.run::<u32>(NonZero::<u16>::MIN, Stop::default(), stop.notified(), async |delivery| {
+        let envelope = delivery.envelope();
+        let payload = envelope.payload.as_ref().copied().map_err(serde_json::Error::classify);
+        let attempt = envelope.lease.attempt.get();
+        seen.borrow_mut().push((envelope.lease.clone(), payload, start.elapsed()));
+        match (payload, attempt) {
+            (Ok(73), 1) => pending::<Outcome>().await,
+            (Err(serde_json::error::Category::Data), _) => Outcome::Failed,
+            _ => {
+                stop.notify_one();
+                Outcome::Completed
+            }
+        }
+    });
+    time::timeout(Duration::from_secs(10), run).await??;
+
+    let seen = seen.into_inner();
+    let deliveries = seen.iter().map(|(lease, payload, at)| (lease.id.as_str(), lease.attempt.get(), *payload, *at)).collect::<Vec<_>>();
+    assert_eq!(
+        deliveries,
+        [(slow.as_str(), 1, Ok(73), Duration::ZERO), (malformed.as_str(), 1, Err(serde_json::error::Category::Data), Duration::from_secs(2)), (slow.as_str(), 2, Ok(73), Duration::from_secs(3)),],
+        "the only slot stays with the timed-out handler, then retries after its declared backoff",
+    );
+    assert_matches!(&seen[..], [(first, _, _), (_, _, _), (retry, _, _)] if first.delivery != retry.delivery);
+    assert_matches!(queue.dead().await, Err(WorkerError::Ended { source: None }));
     Ok(())
 }

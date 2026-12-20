@@ -8,22 +8,31 @@ use bollard::body_full;
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerWaitResponse, HostConfig, HostConfigLogConfig};
-use bollard::query_parameters::{AttachContainerOptions, InspectImageOptions, UploadToContainerOptions};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, UploadToContainerOptions};
 use futures::TryStreamExt;
-use futures::future::OptionFuture;
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use nodejs_semver::Version;
 use nonempty_collections::NEVec;
+use oci_spec::distribution::Reference;
+use oci_spec::image::Platform;
 use tokio::task;
 use validated::Validated;
-use zirbana_docker::{At, Docker, Project, archived, discarded, gone, labels, warned};
-use zirbana_document::{Base, Crate, Dotnet, Package};
-use zirbana_plan::{EngineHome, Own, kept};
+use zirbana_docker::archive::archived;
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::error::At;
+use zirbana_docker::project::{Project, labels};
+use zirbana_docker::rollout::{discarded, warned};
+use zirbana_document::application::source::{Base, Crate, Dotnet, Package};
 
-use crate::ImageError;
-use crate::acquisition::pull;
+use crate::acquisition::{Image, spell_platform};
 use crate::recipe::{REPO, quote};
+use crate::error::{Call, ImageError};
+
+static_toml::static_toml! {
+    #[static_toml(auto_doc = false)]
+    pub(crate) const IMAGES = include_toml!("images.toml");
+}
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,7 +54,7 @@ pub enum Tool {
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
+const DEBIAN: &str = IMAGES.debian;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -69,7 +78,7 @@ pub struct Images {
 
 #[derive(Debug)]
 pub struct Evaluation<'snapshot> {
-    pub image: &'static str,
+    pub image: &'snapshot str,
     pub files: BTreeMap<&'snapshot str, &'snapshot [u8]>,
     pub workdir: String,
     pub command: Vec<String>,
@@ -78,10 +87,10 @@ pub struct Evaluation<'snapshot> {
 impl Evaluation<'_> {
     #[must_use]
     #[expect(clippy::expect_used, reason = "RFC 8785 bytes of text alone under keys a map holds once: `serde_jcs` refuses only a number it cannot write and a repeated key")]
-    pub fn key(&self) -> String {
+    pub fn key(&self, platform: &Platform) -> String {
         let Self { image, files, workdir, command } = self;
         let files = files.iter().map(|(&path, bytes)| (path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>();
-        let hashed = serde_json::json!({ "image": image, "files": files, "workdir": workdir, "command": command });
+        let hashed = (image, files, workdir, command, platform);
         hex::encode(Hash::hash(&serde_jcs::to_vec(&hashed).expect("an evaluation's key over text alone")))
     }
 }
@@ -137,14 +146,13 @@ pub(crate) fn join_within(from: &str, relative: &str) -> Result<String, ImageErr
 
 pub(crate) fn join(folder: &str, name: &str) -> String { Path::new(folder).join(name).display().to_string() }
 
-pub(crate) fn find_above(folder: &str, file: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Option<String> {
-    Path::new(folder).ancestors().map(|above| above.display().to_string()).find(|above| snapshot.contains_key(&join(above, file)))
-}
-
-pub(crate) fn find_root(folder: &Path, lockfile: &'static str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<(String, String), ImageError> {
+pub(crate) fn find_root<'snapshot>(folder: &Path, lockfile: &'static str, snapshot: &'snapshot BTreeMap<String, Vec<u8>>) -> Result<(String, String, &'snapshot [u8]), ImageError> {
     let folder = spell_path(folder);
-    let root = find_above(&folder, lockfile, snapshot).ok_or_else(|| ImageError::Unlocked { folder: PathBuf::from(&folder), lockfile })?;
-    Ok((root, folder))
+    let (root, lock) = Path::new(&folder)
+        .ancestors()
+        .find_map(|root| snapshot.get(root.join(lockfile).to_str()?).map(|lock| (root.display().to_string(), lock.as_slice())))
+        .ok_or_else(|| ImageError::Unlocked { folder: PathBuf::from(&folder), lockfile })?;
+    Ok((root, folder, lock))
 }
 
 pub(crate) fn find_present(root: &str, names: &[&str], snapshot: &BTreeMap<String, Vec<u8>>) -> BTreeSet<String> {
@@ -168,26 +176,28 @@ where N: Ord + Clone {
     .collect()
 }
 
-pub async fn evaluate(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<ImageError>> {
-    let key = evaluation.key();
-    let stored = kept(home, Own::Reading { key: &key });
+pub async fn evaluate(docker: &Docker, cache: &Path, platform: &Platform, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<ImageError>> {
+    let reference = evaluation.image.parse::<Reference>().map_err(|source| ImageError::Reference { image: evaluation.image.to_owned(), source })?;
+    let digest = reference.digest().ok_or_else(|| ImageError::EvaluationPin { reference: reference.clone() })?;
+    let pinned = Image::pinned(&reference, Call::Manifest { reference: reference.whole() }.digest(digest.to_owned())?, None);
+    let stored = cache.join(evaluation.key(platform));
     match fs_err::tokio::read(&stored).await {
         Ok(held) => Ok(held),
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => {
             let Evaluation { image, files, workdir, command } = evaluation;
             let archive = archived(files.into_iter().map(|(path, bytes)| (Path::new(REPO).join(path), 0o644, 0, 0, bytes))).map_err(ImageError::from)?;
-            let missing = gone(docker.inspect_image(image, None::<InspectImageOptions>).await).map_err(ImageError::from)?.is_none();
-            OptionFuture::from(missing.then(|| pull(docker, image, None, None))).await.transpose()?;
+            let image_id = pinned.acquire_for(docker, platform).await?.id;
             let host_config = HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }), ..HostConfig::default() };
             let body = ContainerCreateBody {
-                image: Some(image.to_owned()),
+                image: Some(image_id.to_string()),
                 cmd: Some(command.clone()),
                 working_dir: Some(workdir),
                 labels: Some(labels(&Project::Helper)),
                 host_config: Some(host_config),
                 ..ContainerCreateBody::default()
             };
-            let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await.map_err(ImageError::from)?;
+            let options = CreateContainerOptions { name: None, platform: spell_platform(platform) };
+            let ContainerCreateResponse { id, warnings } = docker.create_container(Some(options), body).await.map_err(ImageError::from)?;
             warned(&id, warnings);
             let accumulate = async |(mut printed, mut said): (Vec<u8>, Vec<u8>), part| {
                 match part {
@@ -219,7 +229,7 @@ pub async fn evaluate(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluat
             };
             let printed = Validated::from(contained.await).map2(Validated::from(discarded(docker, &id).await.map_err(ImageError::from)), |stdout, ()| stdout).ok()?;
             let writing = task::spawn_blocking(move || -> Result<Vec<u8>, ImageError> {
-                zirbana_docker::staged(&stored, 0o644, printed.as_slice())?;
+                zirbana_docker::download::staged(&stored, 0o644, printed.as_slice())?;
                 Ok(printed)
             });
             Ok(writing.await.map_err(io::Error::from).map_err(ImageError::from)??)
@@ -230,7 +240,7 @@ pub async fn evaluate(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluat
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub(crate) mod dotnet;
+pub mod dotnet;
 
 pub(crate) mod node;
 

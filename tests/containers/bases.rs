@@ -1,18 +1,24 @@
 use core::cell::RefCell;
 use core::error::Error;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cargo_metadata::MetadataCommand;
+use futures::FutureExt;
 use nodejs_semver::{Range, Version};
 use nonempty_collections::nev;
+use oci_spec::distribution::Reference;
+use oci_spec::image::{Arch, Platform};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_document::{Base, Crate, Dotnet, Folder, Key, Package, Refusal};
-use zirbana_image::{Build, Closure, Dockerfile, Evaluation, ImageError, Images, Input, PackageManagerField, RollForward, Tool, hash_build, read_closure};
+use zirbana_document::application::source::{Base, Crate, Dotnet, Package};
+use zirbana_document::error::Refusal;
+use zirbana_document::names::{Folder, Key};
+use zirbana_image::closure::{Closure, Evaluation, Images, Input, PackageManagerField, Tool, read_closure};
+use zirbana_image::closure::dotnet::RollForward;
+use zirbana_image::error::ImageError;
+use zirbana_image::recipe::{Build, Dockerfile};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -40,36 +46,36 @@ fn snapshot<'text>(files: impl IntoIterator<Item = (&'text str, &'text str)>) ->
 
 fn set(paths: &[&str]) -> BTreeSet<String> { paths.iter().map(|&path| path.to_owned()).collect() }
 
-fn read(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>, answer: fn(&str) -> Option<&'static str>) -> Result<(Closure, BTreeSet<(&'static str, String, BTreeSet<String>)>), Read> {
-    let offered = RefCell::new(BTreeSet::new());
+fn read(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>, answer: fn(&[String]) -> Option<&'static str>) -> Result<(Closure, Vec<(String, BTreeSet<String>)>), Read> {
+    let offered = RefCell::new(Vec::new());
     let run = async |Evaluation { image, files, workdir, command }: Evaluation<'_>| {
-        offered.borrow_mut().insert((image, workdir, files.keys().map(|&path| path.to_owned()).collect()));
-        let words = command.join(" ");
-        answer(&words).map(|printed| printed.as_bytes().to_vec()).ok_or(Read::Ran { command: words })
+        let printed = answer(&command).ok_or_else(|| Read::Ran { command: format!("{command:?} in {image}") })?;
+        offered.borrow_mut().push((workdir, files.keys().map(|&path| path.to_owned()).collect()));
+        Ok::<_, Read>(printed.as_bytes().to_vec())
     };
-    let polled = pin!(read_closure(base, snapshot, run)).poll(&mut Context::from_waker(Waker::noop()));
-    match polled {
-        Poll::Ready(read) => Ok((read?, offered.into_inner())),
-        Poll::Pending => Err(Read::Waited),
-    }
+    let closure = read_closure(base, snapshot, run).now_or_never().ok_or(Read::Waited)??;
+    Ok((closure, offered.into_inner()))
 }
 
-fn ran(_: &str) -> Option<&'static str> { None }
+fn ran(_: &[String]) -> Option<&'static str> { None }
 
-fn uv(command: &str) -> Option<&'static str> {
+fn uv(command: &[String]) -> Option<&'static str> {
     const MEMBERS: &str = "/repo/services\n/repo/services/apps/ingest\n/repo/services/apps/web\n/repo/services/packages/lib\n/repo/services/packages/other\n";
-    match command.split_whitespace().collect::<Vec<_>>() {
+    match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["uv", "workspace", "list", "--paths"] => Some(MEMBERS),
-        ["uv", "export", "--package", "ingest", ..] => Some(include_str!("../fixtures/bases/uv-ingest.pylock.toml")),
-        ["uv", "export", "--package", "web", ..] => Some("lock-version = \"1.0\"\n\n[[packages]]\nname = \"lib\"\ndirectory = { path = \"packages/lib\", editable = true }\n"),
+        ["uv", "export", "--package", package, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"] => match *package {
+            "ingest" => Some(include_str!("../fixtures/bases/uv-ingest.pylock.toml")),
+            "web" => Some(include_str!("../fixtures/bases/uv-web.pylock.toml")),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-fn sdk(command: &str) -> Option<&'static str> {
-    match command {
-        restore if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("../fixtures/bases/dotnet-graph.json")),
-        preprocess if preprocess.contains("-preprocess") => Some(include_str!("../fixtures/bases/dotnet-preprocessed.xml")),
+fn sdk(command: &[String]) -> Option<&'static str> {
+    match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["sh", "-c", restore, "sh", "/repo/apps/api/Api.csproj"] if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("../fixtures/bases/dotnet-graph.json")),
+        ["sh", "-c", preprocess, "sh", "/repo/apps/api/Api.csproj", "/repo/libs/Shared/Shared.csproj"] if preprocess.contains("-preprocess") => Some(include_str!("../fixtures/bases/dotnet-preprocessed.xml")),
         _ => None,
     }
 }
@@ -147,28 +153,38 @@ fn stated(mut snapshot: BTreeMap<String, Vec<u8>>, files: &[(&str, &str)]) -> BT
 fn without(snapshot: BTreeMap<String, Vec<u8>>, path: &str) -> BTreeMap<String, Vec<u8>> { snapshot.into_iter().filter(|(held, _)| held != path).collect() }
 
 fn services() -> BTreeMap<String, Vec<u8>> {
-    snapshot([
-        ("services/pyproject.toml", "[project]\nname = \"studio\"\nversion = \"0.1.0\"\n\n[tool.uv.workspace]\nmembers = [\"apps/*\", \"packages/*\"]\n\n[tool.uv]\npackage = false\n"),
+    const DEPENDENCY: &str = "dependencies = [\"lib\"]\n\n[tool.uv.sources]\nlib = {workspace = true}\n";
+    const PACKAGED: &str = "\n[build-system]\nrequires = [\"uv_build>=0.14,<0.15\"]\nbuild-backend = \"uv_build\"\n";
+    const VIRTUAL: &str = "\n[tool.uv]\npackage = false\n";
+    let projects = [
+        ("pyproject.toml", "studio", "", concat!("\n[tool.uv.workspace]\nmembers = [\"apps/*\", \"packages/*\"]\n", "\n[tool.uv]\npackage = false\n")),
+        ("apps/ingest/pyproject.toml", "ingest", DEPENDENCY, PACKAGED),
+        ("apps/web/pyproject.toml", "web", DEPENDENCY, VIRTUAL),
+        ("packages/lib/pyproject.toml", "lib", "", PACKAGED),
+        ("packages/other/pyproject.toml", "other", "", PACKAGED),
+    ];
+    let files = snapshot([
         ("services/.python-version", "3.14\n"),
-        ("services/uv.lock", "version = 1\n"),
-        ("services/apps/ingest/pyproject.toml", "[project]\nname = \"ingest\"\n"),
+        ("services/uv.lock", include_str!("../fixtures/bases/uv-services.lock")),
         ("services/apps/ingest/src/ingest/__init__.py", "def main(): pass\n"),
-        ("services/apps/web/pyproject.toml", "[project]\nname = \"web\"\n"),
-        ("services/packages/lib/pyproject.toml", "[project]\nname = \"lib\"\n"),
-        ("services/packages/other/pyproject.toml", "[project]\nname = \"other\"\n"),
         ("services/README.md", "Not a manifest\n"),
         ("pyproject.toml", "[project]\nname = \"outside\"\n"),
-    ])
+    ]);
+    let manifests = projects.map(|(path, name, depends, tail)| {
+        (format!("services/{path}"), format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.14\"\n{depends}{tail}").into_bytes())
+    });
+    files.into_iter().chain(manifests).collect()
 }
 
 fn solution(global: Option<&str>) -> BTreeMap<String, Vec<u8>> {
     let files = [
         ("Directory.Build.props", "<Project />\n"),
-        ("apps/api/Api.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />\n"),
+        ("apps/api/Api.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include=\"../../libs/Shared/Shared.csproj\" /></ItemGroup></Project>\n"),
         ("apps/api/Program.cs", "return;\n"),
-        ("libs/Shared/Shared.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"../../build/common.targets\" /></Project>\n"),
-        ("libs/Other/Other.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />\n"),
+        ("libs/Shared/Shared.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><Import Project=\"../../build/common.targets\" /></Project>\n"),
+        ("libs/Other/Other.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><Import Project=\"../../build/unrelated.targets\" /></Project>\n"),
         ("build/common.targets", "<Project />\n"),
+        ("build/unrelated.targets", "<Project />\n"),
         ("notes.txt", "Not read\n"),
     ];
     snapshot(iter::chain(files, global.map(|text| ("global.json", text))))
@@ -285,11 +301,18 @@ snapshots:
     ])
 }
 
-fn tagged(reference: &str) -> Option<&str> { reference.split([':', '-', '@']).nth(1) }
-
-fn named(text: &str) -> BTreeSet<&str> {
-    let images = text.lines().filter_map(|line| line.strip_prefix("FROM ")).filter_map(|from| from.split_whitespace().find(|word| !word.starts_with("--")));
-    images.filter(|&image| image != "scratch").collect()
+fn named(text: &str, builder: bool) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("FROM "))
+        .filter_map(|from| {
+            let mut words = from.split_whitespace();
+            let (image, platform) = match words.next()? {
+                "--platform=$BUILDPLATFORM" => (words.next()?, true),
+                image => (image, false),
+            };
+            (platform == builder && image != "scratch").then(|| image.to_owned())
+        })
+        .collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -485,7 +508,8 @@ fn each_base_generates_its_dockerfile_and_pulls_each_image_it_names(
     let generated = Dockerfile::from(&Build::Base { base: &base?, closure: &read, file: Some(file), served: served.map(Path::new) });
     let mut instructions = generated.text.lines();
     recipe.iter().for_each(|&line| assert!(instructions.any(|actual| actual == line), "`{line}` in order within {}", generated.text));
-    assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
+    let native = [&generated.builder_images, &generated.target_images].map(|images| images.iter().map(Reference::whole).collect::<BTreeSet<_>>());
+    assert_eq!(native, [true, false].map(|builder| named(&generated.text, builder)), "each image a FROM line names is pulled on its requested platform");
     Ok(())
 }
 
@@ -493,21 +517,9 @@ fn each_base_generates_its_dockerfile_and_pulls_each_image_it_names(
 fn a_folder_of_files_is_copied_onto_the_file_server() {
     let generated = Dockerfile::from(&Build::Files { folder: Path::new("./apps/docs/public") });
     assert!(generated.text.lines().any(|line| line == r#"COPY --from=src ["apps/docs/public", "/public"]"#));
-    assert_eq!(generated.bases.len(), 1);
-    assert!(generated.bases.iter().any(|name| name.starts_with("ghcr.io/static-web-server/static-web-server:")));
-    assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
-}
-
-#[test]
-fn rebuild_hash_is_the_sha256_of_its_inputs_canonical_json() {
-    const CANONICAL: &str = concat!(
-        r#"{"dockerfile":"FROM scratch\n","env":{"API_URL":"https://api.example"},"#,
-        r#""trees":{"apps/portfolio":"4b825dc642cb6eb9a060e54bf8d69288fbee4904","pnpm-lock.yaml":"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"}}"#,
-    );
-    let env = BTreeMap::from([("API_URL".to_owned(), "https://api.example".to_owned())]);
-    let trees =
-        BTreeMap::from([("pnpm-lock.yaml".to_owned(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_owned()), ("apps/portfolio".to_owned(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned())]);
-    assert_eq!(hash_build("FROM scratch\n", &env, &trees), "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f", "SHA-256 of {CANONICAL}");
+    let images = generated.target_images.iter().map(Reference::whole).collect::<BTreeSet<_>>();
+    assert_matches!(&generated.target_images[..], [image] if image.registry() == "ghcr.io" && image.repository() == "static-web-server/static-web-server");
+    assert_eq!((generated.builder_images.len(), images), (0, named(&generated.text, false)));
 }
 
 #[rstest]
@@ -656,12 +668,12 @@ importers:
     sdk,
     "",
     [set(&["Directory.Build.props", "build/common.targets", "global.json"]), set(&["apps/api/Api.csproj", "libs/Shared/Shared.csproj"]), set(&["apps/api", "libs/Shared"]), set(&[])],
-    Some(("/repo", &["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "global.json", "libs/Other/Other.csproj", "libs/Shared/Shared.csproj"][..]))
+    Some(("/repo", &["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "build/unrelated.targets", "global.json", "libs/Other/Other.csproj", "libs/Shared/Shared.csproj"][..]))
 )]
 fn closure_of_an_app_is_its_root_files_every_manifest_and_the_source_it_reaches(
     #[case] base: Result<Base, Refusal>,
     #[case] snapshot: BTreeMap<String, Vec<u8>>,
-    #[case] answer: fn(&str) -> Option<&'static str>,
+    #[case] answer: fn(&[String]) -> Option<&'static str>,
     #[case] root: &str,
     #[case] paths: [BTreeSet<String>; 4],
     #[case] container: Option<(&str, &[&str])>,
@@ -669,8 +681,8 @@ fn closure_of_an_app_is_its_root_files_every_manifest_and_the_source_it_reaches(
     let (read, offered) = read(&base?, &snapshot, answer)?;
     let expected = (root.to_owned(), paths);
     assert_eq!((read.root.clone(), [read.files, read.manifests, read.sources, read.stubs]), expected, "root, root files, manifests, sources, and stubs");
-    let wanted = container.into_iter().map(|(workdir, held)| (read.images.build, workdir.to_owned(), set(held))).collect::<BTreeSet<_>>();
-    assert_eq!(offered, wanted, "a tool reads in a container of the base's build image at the workspace root, holding root files and manifests alone");
+    let wanted = container.into_iter().flat_map(|(workdir, held)| iter::repeat_n((workdir.to_owned(), set(held)), 2)).collect::<Vec<_>>();
+    assert_eq!(offered, wanted, "native evaluation sees only restore inputs, once for each tool operation");
     Ok(())
 }
 
@@ -736,7 +748,7 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     let folders = read.manifests.iter().map(|listed| listed.trim_end_matches("/Cargo.toml").to_owned()).collect::<BTreeSet<_>>();
     assert_eq!(read.sources, reached, "the sources are the path packages Cargo reaches from the app, through workspace, dev, and target tables");
     assert_eq!(folders, (&members | &reached).into_iter().filter(|member| !member.is_empty()).collect(), "the manifests are every member's but the root's");
-    assert_eq!((&read.files, &offered), (&set(&[".cargo/config.toml", "Cargo.lock", "Cargo.toml"]), &BTreeSet::new()), "the root files, read with no program run");
+    assert_eq!((&read.files, offered.as_slice()), (&set(&[".cargo/config.toml", "Cargo.lock", "Cargo.toml"]), &[][..]), "the root files, read with no program run");
     let part = TempDir::new()?;
     let kept = snapshot.iter().filter(|(path, _)| read.files.contains(*path) || read.manifests.contains(*path) || read.sources.iter().any(|source| path.starts_with(&format!("{source}/"))));
     written(&part, kept.map(|(path, bytes)| (path.as_str(), bytes.as_slice())).chain(read.stubs.iter().map(|stub| (stub.as_str(), &b""[..]))).collect())?;
@@ -836,7 +848,7 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
 fn closure_no_workspace_reads_is_refused_naming_its_cause(
     #[case] base: Result<Base, Refusal>,
     #[case] snapshot: BTreeMap<String, Vec<u8>>,
-    #[case] answer: fn(&str) -> Option<&'static str>,
+    #[case] answer: fn(&[String]) -> Option<&'static str>,
     #[case] refused: fn(&ImageError) -> bool,
 ) -> Result<(), Refusal> {
     let read = read(&base?, &snapshot, answer);
@@ -856,10 +868,15 @@ fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspace
         read(&node("./apps/portfolio")?, &stated(workspace(), &[("apps/portfolio/package.json", &app), ("package.json", &root)]), ran).map(|(closure, _)| closure.images)
     };
     let newest = read(None, None)?;
-    let newest_node = Version::parse(tagged(newest.build).ok_or("a tag of the newest Node pin")?)?;
+    let version = |image: &str| -> Result<Version, Box<dyn Error>> {
+        let reference: Reference = image.parse()?;
+        let tag = reference.tag().ok_or("an image version tag")?;
+        Ok(Version::parse(tag.strip_suffix("-trixie-slim").ok_or("the build image's variant")?)?)
+    };
+    let newest_node = version(newest.build)?;
     let below = format!("<{}", newest_node.major());
     let older = read(Some(&below), Some(">=0"))?;
-    let older_node = Version::parse(tagged(older.build).ok_or("a tag of the older Node pin")?)?;
+    let older_node = version(older.build)?;
     assert_eq!(read(Some(">=0"), None)?, older, "a stable range excludes the current alpha");
     assert!(older_node < newest_node && Range::parse(&below)?.satisfies(&older_node), "the app's range over the workspace's: {older:?}");
     assert_eq!(read(None, Some(&below))?, older, "the workspace's range where the app states none");
@@ -902,7 +919,8 @@ fn uv_project_its_export_installs_none_of_is_built_from_its_own_folder() -> Resu
 fn dotnet_sdk_is_the_band_global_json_rolls_forward_to(#[case] global: Option<&str>, #[case] band: [u64; 3]) -> Result<(), Box<dyn Error>> {
     let (Closure { images: Images { build, run: _, manager: _ }, root: _, files: _, manifests: _, sources: _, stubs: _, installed: _ }, _) =
         read(&project("./apps/api/Api.csproj")?, &solution(global), sdk)?;
-    let semver::Version { major, minor, patch, pre: _, build: _ } = semver::Version::parse(tagged(build).ok_or("a tag of the SDK pin")?)?;
+    let reference: Reference = build.parse()?;
+    let semver::Version { major, minor, patch, .. } = semver::Version::parse(reference.tag().ok_or("the SDK image's version")?)?;
     assert_eq!([major, minor, patch / 100], band, "the catalog pins SDK bands 10.0.4xx and 11.0.1xx, chosen by .NET's `rollForward` rules");
     Ok(())
 }
@@ -925,6 +943,10 @@ fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] glob
 #[case::the_command(evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list"]))]
 fn a_reading_is_kept_under_a_key_each_input_it_holds_changes(#[case] changed: Evaluation<'static>) {
     let listing = || evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]);
-    assert_eq!(listing().key(), listing().key(), "two evaluations built apart from equal parts share one key");
-    assert_ne!(changed.key(), listing().key(), "{changed:?} is read again");
+    let platform = Platform::default();
+    let mut other = platform.clone();
+    other.set_architecture(match platform.architecture() { Arch::ARM64 => Arch::Amd64, _ => Arch::ARM64 });
+    let key = listing().key(&platform);
+    assert_ne!(changed.key(&platform), key, "{changed:?} changes the evaluated inputs");
+    assert_ne!(listing().key(&other), key, "evaluation on another builder architecture must not reuse this key");
 }

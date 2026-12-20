@@ -1,167 +1,160 @@
 use core::assert_matches;
-use core::net::{Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use core::time::Duration;
-use std::io;
+use std::io::{self, ErrorKind};
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::FutureExt;
+use futures::future::OptionFuture;
+use nonempty_collections::nev;
 use rstest::rstest;
-use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{self, Instant};
-use zirbana_document::{Os, Ready, SYSTEM, Scope};
-use zirbana_supervisor::{Call, Endpoint, SupervisorError, answered};
+use zirbana_document::host::{SYSTEM, Scope};
+use zirbana_document::process::{Http, HttpPath, Probe, Ready};
+use zirbana_supervisor::endpoint::Endpoint;
+use zirbana_supervisor::error::{Call, SupervisorError};
+use zirbana_supervisor::probe::wait;
 
-use crate::support::daemon;
+use super::{headers, request_head};
 
-const NAME: &str = "zirbana.zirbana-trial-ready.local.web";
+const NAME: &str = "zirbana.trial-ready.local.web";
+const ENDPOINT: Endpoint<'static> = Endpoint::Here(SYSTEM);
+const PATH: &str = "/service/health?deep=true";
+const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 600\r\nContent-Length: 0\r\n\r\n";
 
-fn probe(ready: &Value) -> io::Result<Ready<NonZero<u16>>> {
-    let daemon = daemon(Os::Linux, "zirbana-trial-ready", &json!([{ "id": "daemon:web", "command": ["/bin/sleep", "600"], "keep": { "ready": ready } }]))?;
-    daemon.keep.ready.ok_or_else(|| io::Error::other("the row states a probe"))
-}
-
-async fn tried(ready: &Ready<NonZero<u16>>) -> Result<(), SupervisorError> { answered(Endpoint::Here(SYSTEM), Scope::User, NAME, ready).await }
-
-async fn unheld() -> io::Result<u16> { Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?.port()) }
-
-#[tokio::test]
-async fn tcp_probe_passes_on_a_connection_accepted() -> io::Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let ready = probe(&json!({ "tcp": listener.local_addr()?.port(), "within": "5s" }))?;
-    assert_matches!(tried(&ready).await, Ok(()), "a listener holds the port");
-    Ok(())
-}
-
-#[tokio::test]
-async fn tcp_probe_passes_on_a_listener_of_ipv6_loopback_alone() -> io::Result<()> {
-    let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await?;
-    let ready = probe(&json!({ "tcp": listener.local_addr()?.port(), "within": "3s" }))?;
-    assert_matches!(tried(&ready).await, Ok(()), "a listener of `[::1]` holds the port");
-    Ok(())
-}
-
-#[tokio::test]
-async fn tcp_probe_of_a_port_nothing_holds_fails_once_within_ends() -> io::Result<()> {
-    let port = unheld().await?;
-    let (ready, started) = (probe(&json!({ "tcp": port, "within": "1s" }))?, Instant::now());
-    let outcome = tried(&ready).await;
-    assert_matches!(
-        &outcome,
-        Err(SupervisorError::Missed { name, within, source: SupervisorError::Connect { call: Call::Probe { port: probed }, source: _ } })
-            if name == NAME && *within == Duration::from_secs(1) && probed.get() == port,
-        "the daemon, its port, and its one second"
-    );
-    assert!(started.elapsed() >= Duration::from_secs(1), "the probe is tried until `within` ends: {:?}", started.elapsed());
-    Ok(())
-}
-
-async fn http(answer: &str) -> io::Result<Result<(), SupervisorError>> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let ready = probe(&json!({ "http": format!(":{}/health", listener.local_addr()?.port()), "within": "1s" }))?;
-    let serving = stream::repeat(()).then(|()| listener.accept()).try_for_each(async |(stream, _)| {
-        let mut reader = BufReader::new(stream);
-        stream::try_unfold(&mut reader, async |request| {
-            let mut line = String::new();
-            io::Result::Ok((request.read_line(&mut line).await? > 2).then_some(((), request)))
-        })
-        .try_collect::<()>()
-        .await?;
-        reader.get_mut().write_all(answer.as_bytes()).await?;
-        reader.get_mut().shutdown().await
-    });
-    tokio::select! {
-        outcome = tried(&ready) => Ok(outcome),
-        served = serving => served.map(Ok),
-    }
+async fn health_request(listener: &TcpListener) -> io::Result<BufReader<TcpStream>> {
+    let mut peer = BufReader::new(listener.accept().await?.0);
+    let head = request_head(&mut peer).await?;
+    let authority = listener.local_addr()?.to_string();
+    assert_eq!(head.first().map(String::as_str), Some("GET /service/health?deep=true HTTP/1.1"));
+    assert_eq!(headers(&head, "host"), [authority.as_str()]);
+    Ok(peer)
 }
 
 #[rstest]
-#[case::no_content("HTTP/1.1 204 No Content\r\n\r\n")]
-#[case::redirect_not_followed("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n")]
+#[case::ipv4(Ipv4Addr::LOCALHOST.into())]
+#[case::ipv6(Ipv6Addr::LOCALHOST.into())]
 #[tokio::test]
-async fn http_probe_passes_below_400(#[case] answer: &str) -> io::Result<()> {
-    assert_matches!(http(answer).await?, Ok(()), "{answer:?}");
+async fn tcp_readiness_connects_to_the_listening_loopback_address(#[case] address: IpAddr) -> Result<(), Box<dyn core::error::Error>> {
+    let listener = TcpListener::bind((address, 0)).await?;
+    let ready = Ready::Probe { probe: Probe::Tcp(listener.local_addr()?.port().try_into()?), within: "3s".parse()? };
+    let (accepted, outcome) = time::timeout(Duration::from_secs(5), async { tokio::join!(listener.accept(), wait(ENDPOINT, Scope::User, NAME, &ready)) }).await?;
+    outcome?;
+    let (socket, _) = accepted?;
+    assert_eq!(socket.local_addr()?, listener.local_addr()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_readiness_preserves_connection_refused_until_its_deadline() -> Result<(), Box<dyn core::error::Error>> {
+    let v4 = TcpSocket::new_v4()?;
+    v4.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+    let port = NonZero::try_from(v4.local_addr()?.port())?;
+    let v6 = TcpSocket::new_v6()?;
+    v6.bind((Ipv6Addr::LOCALHOST, port.get()).into())?;
+    let within = "1s".parse()?;
+    let ready = Ready::Probe { probe: Probe::Tcp(port), within };
+    let started = Instant::now();
+    let outcome = time::timeout(Duration::from_secs(3), wait(ENDPOINT, Scope::User, NAME, &ready)).await?;
+    assert_matches!(
+        outcome,
+        Err(SupervisorError::Missed { name, within: elapsed, source })
+            if name == NAME && elapsed == Duration::from(within) && matches!(source.as_ref(), SupervisorError::Connect { call: Call::Probe { port: attempted }, source }
+                if *attempted == port && source.kind() == ErrorKind::ConnectionRefused)
+    );
+    assert!(started.elapsed() >= Duration::from(within));
     Ok(())
 }
 
 #[rstest]
-#[case::bad_request("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", 400)]
-#[case::unavailable("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 600\r\nContent-Length: 0\r\n\r\n", 503)]
+#[case::no_content(&[NO_CONTENT])]
+#[case::redirect_is_itself_ready(&[b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n".as_slice()])]
+#[case::ready_after_an_observed_refusal(&[UNAVAILABLE, NO_CONTENT])]
 #[tokio::test]
-async fn http_probe_names_an_answer_at_or_past_400(#[case] answer: &str, #[case] refused: u16) -> io::Result<()> {
-    let outcome = http(answer).await?;
-    assert_matches!(
-        &outcome,
-        Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Answered { call: Call::Probe { port: _ }, status, body: _ } })
-            if *within == Duration::from_secs(1) && status.as_u16() == refused,
-        "{outcome:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn probe_passes_once_a_late_listener_holds_the_port() -> io::Result<()> {
-    let port = unheld().await?;
-    let ready = probe(&json!({ "tcp": port, "within": "10s" }))?;
-    let late = async {
-        time::sleep(Duration::from_millis(1500)).await;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-        time::sleep(Duration::from_secs(10)).await;
-        drop(listener);
+async fn http_readiness_follows_the_status_from_the_requested_endpoint(#[case] replies: &[&[u8]]) -> Result<(), Box<dyn core::error::Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let ready = Ready::Probe { probe: Probe::Http(Http { port: listener.local_addr()?.port().try_into()?, path: HttpPath::from_static(PATH) }), within: "3s".parse()? };
+    let serving = async {
+        for reply in replies {
+            let mut peer = health_request(&listener).await?;
+            peer.get_mut().write_all(reply).await?;
+            peer.get_mut().shutdown().await?;
+        }
         io::Result::Ok(())
     };
-    tokio::select! {
-        outcome = tried(&ready) => {
-            assert_matches!(outcome, Ok(()), "the listener bound after the first try");
-        Ok(())
-        },
-        held = late => held,
-    }
+    let probing = async { wait(ENDPOINT, Scope::User, NAME, &ready).await.map_err(io::Error::other) };
+    time::timeout(Duration::from_secs(5), async { tokio::try_join!(serving, probing) }).await??;
+    Ok(())
 }
 
+#[rstest]
+#[case::no_response(None)]
+#[case::bad_request_before_a_stall(Some((b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".as_slice(), 400)))]
+#[case::service_unavailable_before_a_stall(Some((UNAVAILABLE, 503)))]
 #[tokio::test]
-async fn http_probe_of_a_listener_that_never_answers_stalls_once_within_ends() -> io::Result<()> {
+async fn http_deadline_closes_the_stalled_request_and_preserves_the_last_response(#[case] first: Option<(&[u8], u16)>) -> Result<(), Box<dyn core::error::Error>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let ready = probe(&json!({ "http": format!(":{}/health", listener.local_addr()?.port()), "within": "2s" }))?;
-    let accepted = stream::repeat(()).then(|()| listener.accept()).map_ok(|(socket, _)| socket).try_collect::<Vec<_>>();
-    tokio::select! {
-        outcome = tried(&ready) => {
-            assert_matches!(
-                &outcome,
-                Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Stalled { call: Call::Probe { port: _ }, within: _ } }) if *within == Duration::from_secs(2),
-                "a try that holds its connection open with no answer ends at `within`"
-            );
-            Ok(())
-        },
-        held = accepted => held.map(drop),
+    let port = NonZero::try_from(listener.local_addr()?.port())?;
+    let within = "1s".parse()?;
+    let ready = Ready::Probe { probe: Probe::Http(Http { port, path: HttpPath::from_static(PATH) }), within };
+    let serving = async {
+        OptionFuture::from(first.map(async |(reply, _)| {
+            let mut peer = health_request(&listener).await?;
+            peer.get_mut().write_all(reply).await?;
+            peer.get_mut().shutdown().await
+        }))
+        .await
+        .transpose()?;
+        let mut stalled = health_request(&listener).await?;
+        assert_eq!(stalled.read(&mut [0]).await?, 0, "the deadline closes the unanswered HTTP connection");
+        io::Result::Ok(())
+    };
+    let started = Instant::now();
+    let probing = async { io::Result::Ok(wait(ENDPOINT, Scope::User, NAME, &ready).await) };
+    let (_, outcome) = time::timeout(Duration::from_secs(3), async { tokio::try_join!(serving, probing) }).await??;
+    assert!(started.elapsed() >= Duration::from(within));
+    let failure = outcome.err().ok_or_else(|| io::Error::other("an unanswered request passed readiness"))?;
+    match first {
+        None => assert_matches!(
+            failure,
+            SupervisorError::Missed { name, within: elapsed, source } if name == NAME && elapsed == Duration::from(within)
+                && matches!(source.as_ref(), SupervisorError::Stalled { call: Call::Probe { port: attempted }, within: remaining } if *attempted == port && *remaining == elapsed)
+        ),
+        Some((_, received)) => assert_matches!(
+            failure,
+            SupervisorError::Missed { name, within: elapsed, source } if name == NAME && elapsed == Duration::from(within)
+                && matches!(source.as_ref(), SupervisorError::Answered { call: Call::Probe { port: attempted }, status, .. } if *attempted == port && status.as_u16() == received)
+        ),
     }
-}
-
-#[tokio::test]
-async fn exec_probe_slower_than_a_second_passes() -> io::Result<()> {
-    assert_matches!(tried(&probe(&json!({ "exec": ["/bin/sh", "-c", "sleep 2"], "within": "5s" }))?).await, Ok(()), "a try runs for what remains of `within`, not a second");
     Ok(())
 }
 
 #[tokio::test]
-async fn exec_probe_that_exits_1_fails_naming_its_command() -> io::Result<()> {
-    let words = ["/bin/sh", "-c", "exit 1"];
-    let outcome = tried(&probe(&json!({ "exec": words, "within": "1s" }))?).await;
+async fn an_exec_probe_can_use_more_than_one_second_of_its_deadline() -> Result<(), Box<dyn core::error::Error>> {
+    let ready = Ready::Probe { probe: Probe::Exec(nev!["/bin/sleep".to_owned(), "2".to_owned()]), within: "5s".parse()? };
+    wait(ENDPOINT, Scope::User, NAME, &ready).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exec_probe_preserves_the_failed_command_status_and_stderr() -> Result<(), Box<dyn core::error::Error>> {
+    let words = ["/bin/sh", "-c", "printf '%s\\n' 'index is rebuilding' >&2; exit 17"];
+    let command = format!("{:?}", std::process::Command::new(words[0]).args(&words[1..]));
+    let within = "1s".parse()?;
+    let ready = Ready::Probe { probe: Probe::Exec(nev![words[0].to_owned(), words[1].to_owned(), words[2].to_owned()]), within };
+    let outcome = time::timeout(Duration::from_secs(3), wait(ENDPOINT, Scope::User, NAME, &ready)).await?;
     assert_matches!(
-        &outcome,
-        Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Exited { command, status: 1, said: _ } })
-            if *within == Duration::from_secs(1) && command.ends_with(&format!("{:?}", std::process::Command::new(words[0]).args(&words[1..]))),
-        "{outcome:?}"
+        outcome,
+        Err(SupervisorError::Missed { name, within: elapsed, source }) if name == NAME && elapsed == Duration::from(within)
+            && matches!(source.as_ref(), SupervisorError::Exited { command: failed, status: 17, said } if failed == &command && said == "index is rebuilding\n")
     );
     Ok(())
 }
 
-#[tokio::test]
-async fn notify_waits_for_nothing() -> io::Result<()> {
-    let (ready, started) = (probe(&json!("notify"))?, Instant::now());
-    assert_matches!(tried(&ready).await, Ok(()));
-    assert!(started.elapsed() < Duration::from_secs(1), "no try is made: {:?}", started.elapsed());
-    Ok(())
+#[test]
+fn notify_leaves_readiness_to_the_native_supervisor() {
+    assert_matches!(wait(ENDPOINT, Scope::User, NAME, &Ready::Notify).now_or_never(), Some(Ok(())));
 }

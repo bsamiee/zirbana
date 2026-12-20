@@ -7,15 +7,16 @@ mod local;
 mod vendors;
 
 use core::assert_matches;
-use core::fmt::Debug;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use serde_json::json;
 use serde_path_to_error::Error;
-use zirbana_document::{Daemon, Document, DocumentError, Kind, Name, Refusal, Rule, Schema, Subject, WorkingDirectory, decoded};
+use zirbana_document::definition::{Document, Schema};
+use zirbana_document::error::{DocumentError, Refusal, Rule, Subject};
+use zirbana_document::identity::Kind;
+use zirbana_document::names::Name;
 
-pub(crate) fn decode(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
+pub(crate) fn decode(text: &str) -> Result<Document, DocumentError> { Document::validated(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
 
 pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
     match decode(text) {
@@ -28,23 +29,20 @@ pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Er
 #[track_caller]
 pub(crate) fn assert_refusals<T>(text: &str, check: impl FnOnce(&str) -> Result<Result<T, NEVec<Refusal>>, Error<serde_json::Error>>, want: &[Refusal], context: &str) {
     let ordered = |mut refusals: Vec<Refusal>| {
-        refusals.sort_by_cached_key(ToString::to_string);
+        refusals.sort_by_cached_key(|refusal| format!("{refusal:?}"));
         refusals
     };
-    let got = check(text).map(|checked| checked.map_or_else(|refusals| ordered(refusals.into()), |_| Vec::new()));
-    let want = ordered(want.to_vec());
-    assert_matches!(got, Ok(refused) if refused == want, "{context}: {text}\n  want: {want:?}");
+    let refused = check(text).map(|checked| checked.map_or_else(|refusals| ordered(refusals.into()), |_| Vec::new()));
+    assert_eq!(refused.map_err(|cause| cause.to_string()), Ok(ordered(want.to_vec())), "{context}: {text}");
 }
 
 #[track_caller]
-pub(crate) fn assert_refused_at<T>(text: &str, decoder: impl FnOnce(&str) -> Result<T, DocumentError>, path: &str, context: &str)
-where T: Debug {
-    let got = &decoder(text);
-    assert_matches!(got, Err(DocumentError::Shape(error)) if error.path().to_string() == path, "{context}: {text}\n  got:  {got:?}\n  want: refused at {path}");
-}
-
-pub(crate) fn directory(path: &str) -> Result<Option<WorkingDirectory>, Error<serde_json::Error>> {
-    serde_path_to_error::deserialize(json!({ "id": "daemon:cwd", "command": ["cwd"], "cwd": path })).map(|daemon: Daemon| daemon.cwd)
+fn assert_refused_at(text: &str, path: &str, reason: &str) {
+    let got = decode(text);
+    assert_matches!(
+        got, Err(DocumentError::Shape(error)) if error.path().to_string() == path && error.inner().to_string().starts_with(reason),
+        "{text}\nExpected {path}: {reason}"
+    );
 }
 
 pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }
@@ -91,7 +89,8 @@ fn backend_name_within_the_rule_is_kept_as_written(#[case] name: &str) -> Result
 #[case::hyphens_in_a_row(r#"{"schema":"<version>","backend":"xn--tools"}"#, "backend", Rule::Name, "xn--tools")]
 #[case::underscore(r#"{"schema":"<version>","backend":"to_ols"}"#, "backend", Rule::Name, "to_ols")]
 #[case::non_ascii(r#"{"schema":"<version>","backend":"töols"}"#, "backend", Rule::Name, "töols")]
-#[case::another_release(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema", Rule::Schema, "9.9.9")]
+#[case::another_release_with_the_same_prefix(r#"{"schema":"<version>.1","backend":"tools"}"#, "schema", Rule::Schema, "<version>.1")]
+#[case::empty_release(r#"{"schema":"","backend":"tools"}"#, "schema", Rule::Schema, "")]
 #[case::run_timeout_of_no_length(r#"{"schema":"<version>","backend":"tools","timeout":"0s"}"#, "timeout", Rule::Duration, "0s")]
 #[case::run_timeout_of_a_month(r#"{"schema":"<version>","backend":"tools","timeout":"1mo"}"#, "timeout", Rule::Duration, "1mo")]
 #[case::container_image_of_a_capital(
@@ -113,24 +112,24 @@ fn backend_name_within_the_rule_is_kept_as_written(#[case] name: &str) -> Result
     "Legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 )]
 fn refused_value_prints_its_path_and_its_refusal(#[case] text: &str, #[case] path: &str, #[case] rule: Rule, #[case] found: &str) {
-    let want = format!("{path}: {} at line ", Refusal::Value { rule, found: found.to_owned() });
-    let got = &decode(text);
-    assert_matches!(got, Err(error @ DocumentError::Shape(_)) if error.to_string().starts_with(&want), "{text}\n  got: {got:?}\n  want: {want}");
+    let found = found.replace("<version>", env!("CARGO_PKG_VERSION"));
+    let want = format!("{} at line ", Refusal::Value { rule, found });
+    assert_refused_at(text, path, &want);
 }
 
 #[rstest]
-#[case::unknown_key(r#"{"schema":"<version>","backend":"tools","extra":1}"#, "extra")]
-#[case::missing_schema(r#"{"backend":"tools"}"#, ".")]
-#[case::missing_backend(r#"{"schema":"<version>"}"#, ".")]
-#[case::input_after_the_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".")]
-#[case::document_as_a_list(r#"["<version>","tools"]"#, ".")]
-#[case::local_as_a_list(r#"{"schema":"<version>","backend":"tools","local":[null,[],[]]}"#, "local")]
-#[case::network_word_as_a_record(r#"{"schema":"<version>","backend":"tools","network":{"tailscale.tailnet":null}}"#, "network.tailscale.tailnet")]
-fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) { assert_refused_at(document, decode, path, "document"); }
+#[case::unknown_key(r#"{"schema":"<version>","backend":"tools","extra":1}"#, "extra", "unknown field `extra`")]
+#[case::missing_schema(r#"{"backend":"tools"}"#, ".", "missing field `schema`")]
+#[case::missing_backend(r#"{"schema":"<version>"}"#, ".", "missing field `backend`")]
+#[case::input_after_the_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".", "trailing characters")]
+#[case::document_as_a_list(r#"["<version>","tools"]"#, ".", "invalid type: sequence")]
+#[case::local_as_a_list(r#"{"schema":"<version>","backend":"tools","local":[null,[],[]]}"#, "local", "invalid type: sequence")]
+#[case::network_word_as_a_record(r#"{"schema":"<version>","backend":"tools","network":{"tailscale.tailnet":null}}"#, "network.tailscale.tailnet", "invalid type: null")]
+fn refused_document_names_the_path_and_cause(#[case] document: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(document, path, reason); }
 
 #[test]
-fn check_prints_every_refusal_of_one_pass_once_a_line_each() {
-    let document = r#"{"schema":"<version>","backend":"tools",
+fn semantic_refusal_keeps_the_declaration_and_reports_all_independent_causes() {
+    let text = r#"{"schema":"<version>","backend":"tools",
         "local":{
             "containers":[
                 {"id":"container:proxy","image":"proxy@sha256:0000000000000000000000000000000000000000000000000000000000000000"},
@@ -140,16 +139,22 @@ fn check_prints_every_refusal_of_one_pass_once_a_line_each() {
                 {"id":"daemon:loop","command":["loop"],"after":["daemon:loop"]}]},
         "apps":[{"id":"app:portal","source":{"files":{"folder":"public"}}},{"id":"app:portal","source":{"files":{"folder":"manual"}}}],
         "environments":[{"id":"environment:production","machines":[{"id":"machine:edge","capacity":{"ssh":{"host":"10.0.0.7"}}}]}]}"#;
-    let printed = decode(document).err().map(|refused| {
-        let mut lines = refused.to_string().lines().map(str::to_owned).collect::<Vec<_>>();
-        lines.sort_unstable();
-        lines
-    });
-    let want = [
+    let want_lines = [
         "`app:portal` is stated more than once, by the backend",
         "`container:proxy` is stated more than once, by `local`",
         "`daemon:loop` starts after itself, through `after`",
         "`daemon:sync` names `daemon:vpn`, which `local` does not hold",
     ];
-    assert_eq!(printed, Some(want.map(str::to_owned).to_vec()), "all independent refusals of the backend");
+    let outcome = decode(text);
+    let got = match &outcome {
+        Err(failure @ DocumentError::Rules { document, .. }) => {
+            let printed = failure.to_string();
+            let mut lines = printed.lines().map(str::to_owned).collect::<Vec<_>>();
+            lines.sort_unstable();
+            let retained = document.environments.iter().map(|environment| environment.id.to_string()).collect::<Vec<_>>();
+            Some((lines, retained))
+        }
+        _ => None,
+    };
+    assert_eq!(got, Some((want_lines.map(str::to_owned).to_vec(), vec!["environment:production".to_owned()])), "{outcome:?}");
 }

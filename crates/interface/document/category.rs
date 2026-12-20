@@ -16,6 +16,7 @@ pub enum Category {
     Identity,
     Mail,
     ReverseProxy,
+    Process,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]

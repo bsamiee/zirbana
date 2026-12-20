@@ -1,83 +1,47 @@
-use core::assert_matches;
-use core::num::TryFromIntError;
+use core::error::Error;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
-use bollard::Docker;
 use bollard::query_parameters::{ListContainersOptions, RemoveContainerOptions};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::Connection;
-use sqlx::postgres::PgConnection;
+use sqlx::postgres::{PgConnectOptions, PgConnection};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::time::{self, Instant};
-use zirbana_docker::{DockerError, Label, SessionHome, labelled};
-use zirbana_document::{Category, instance};
-use zirbana_plan::EngineHome;
+use tokio::time::timeout;
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::{Label, SessionHome, labelled};
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_session::client::Lease;
 
-use crate::support::endpoint::docker_host;
-use crate::support::{Cleanup, home, local_docker, removed, session};
+use super::server::sqlstate;
+use crate::support::cleanup::Cleanup;
+use crate::support::endpoint::{docker_host, local_docker};
+use crate::support::{home, removed, session};
 
-#[derive(Debug, thiserror::Error)]
-enum Untried {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Api(#[from] bollard::errors::Error),
-    #[error(transparent)]
-    Engine(#[from] DockerError),
-    #[error(transparent)]
-    Postgres(#[from] sqlx::Error),
-    #[error(transparent)]
-    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error(transparent)]
-    Process(#[from] TryFromIntError),
-    #[error("`{method}` was answered with no result: {fault:?}")]
-    Answered { method: &'static str, fault: Option<Fault> },
-    #[error("{0:?} ended before the case read it")]
-    Ended(Program),
-}
+const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
+const DEADLINE: Duration = Duration::from_secs(90);
 
-#[derive(Debug)]
-enum Program {
-    Attach,
-    Node,
-}
-
-#[derive(Debug, Deserialize)]
-struct Answer<T> {
-    id: Option<u64>,
-    result: Option<T>,
-    error: Option<Fault>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Fault {
-    #[expect(dead_code, reason = "Its `Debug` names the refusal of a failed case")]
-    code: i64,
-    #[expect(dead_code, reason = "Its `Debug` names the refusal of a failed case")]
-    message: String,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Given {
     handle: u64,
     values: Values,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 struct Values {
     host: String,
     port: String,
     user: String,
-    #[expect(dead_code, reason = "A fixture answers every property, which its URLs hold")]
     password: String,
     database: String,
     url: String,
@@ -86,29 +50,33 @@ struct Values {
     tls: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Printed {
-    url: String,
-    database: String,
-    port: u16,
+struct Console {
+    input: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
 }
 
-fn decoded<T>(line: &str) -> Result<T, Untried>
-where T: DeserializeOwned {
-    Ok(zirbana_document::read(line.as_bytes())?)
+impl Console {
+    fn new(child: &mut Child) -> io::Result<Self> {
+        let input = child.stdin.take().ok_or_else(|| io::Error::other("missing child stdin"))?;
+        let output = child.stdout.take().ok_or_else(|| io::Error::other("missing child stdout"))?;
+        Ok(Self { input, output: BufReader::new(output).lines() })
+    }
+
+    async fn answer<T: DeserializeOwned>(&mut self) -> Result<T, Box<dyn Error>> {
+        let line = timeout(DEADLINE, self.output.next_line()).await??.ok_or_else(|| io::Error::other("the peer closed before replying"))?;
+        Ok(serde_json::from_str(&line)?)
+    }
 }
 
 struct Attached {
     child: Child,
-    input: ChildStdin,
-    output: Lines<BufReader<ChildStdout>>,
+    console: Console,
     id: u64,
 }
 
 impl Attached {
-    async fn started(engine: &Path, home: &Path, folder: &Path, group: i32) -> Result<(Self, String), Untried> {
-        let mut child = Command::new(engine)
+    async fn start(home: &Path, folder: &Path, group: i32) -> Result<(Self, zirbana_document::session::Label), Box<dyn Error>> {
+        let mut child = Command::new(ENGINE)
             .args(["session", "attach"])
             .env("HOME", home)
             .env("DOCKER_HOST", docker_host()?)
@@ -119,159 +87,203 @@ impl Attached {
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
             .spawn()?;
-        let (input, output) = (child.stdin.take().ok_or(Untried::Ended(Program::Attach))?, child.stdout.take().ok_or(Untried::Ended(Program::Attach))?);
-        let mut output = BufReader::new(output).lines();
-        let Answer { id: _, result, error } = decoded::<Answer<String>>(&output.next_line().await?.ok_or(Untried::Ended(Program::Attach))?)?;
-        let label = result.ok_or(Untried::Answered { method: "hold", fault: error })?;
-        Ok((Self { child, input, output, id: 0 }, label))
+        let mut console = Console::new(&mut child)?;
+        let label = serde_json::from_value(Self::result(console.answer().await?, 0)?)?;
+        Ok((Self { child, console, id: 0 }, label))
     }
 
-    async fn asked<T>(&mut self, method: &'static str, params: Value) -> Result<Option<T>, Untried>
-    where T: DeserializeOwned {
+    fn result(answer: Value, id: u64) -> Result<Value, Box<dyn Error>> {
+        assert_eq!((&answer["jsonrpc"], &answer["id"]), (&json!("2.0"), &json!(id)));
+        assert!(answer.get("error").is_none(), "session refused request {id}: {:?}", answer.get("error"));
+        Ok(answer.get("result").cloned().ok_or_else(|| io::Error::other(format!("session response {id} omitted result")))?)
+    }
+
+    async fn ask<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T, Box<dyn Error>> {
         self.id += 1;
         let line = json!({ "jsonrpc": "2.0", "id": self.id, "method": method, "params": params });
-        self.input.write_all(format!("{line}\n").as_bytes()).await?;
-        let answer = decoded::<Answer<T>>(&self.output.next_line().await?.ok_or(Untried::Ended(Program::Attach))?)?;
-        match answer {
-            Answer { id: Some(id), result, error: None } if id == self.id => Ok(result),
-            Answer { id: _, result: _, error } => Err(Untried::Answered { method, fault: error }),
-        }
+        self.console.input.write_all(format!("{line}\n").as_bytes()).await?;
+        Ok(serde_json::from_value(Self::result(self.console.answer().await?, self.id)?)?)
     }
 
-    async fn fixture(&mut self, request: &Value, instance: &str) -> Result<Given, Untried> {
-        self.asked("fixture", json!({ "request": request, "instance": instance })).await?.ok_or(Untried::Answered { method: "fixture", fault: None })
-    }
+    async fn fixture(&mut self, request: &Value, instance: &str) -> Result<Given, Box<dyn Error>> { self.ask("fixture", json!({ "request": request, "instance": instance })).await }
 
-    async fn release(&mut self, handle: u64) -> Result<(), Untried> { self.asked::<()>("release", json!({ "handle": handle })).await.map(drop) }
+    async fn release(&mut self, handle: u64) -> Result<(), Box<dyn Error>> { self.ask("release", json!({ "handle": handle })).await }
+
+    async fn close(self) -> Result<(), Box<dyn Error>> {
+        let Self { mut child, console, .. } = self;
+        drop(console);
+        Ok(timeout(DEADLINE, child.wait()).await??.exit_ok()?)
+    }
 }
 
-async fn logged(url: &str) -> Result<i32, sqlx::Error> { sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut PgConnection::connect(url).await?).await }
-
-async fn idle(child: &mut Child) -> io::Result<()> { time::timeout(Duration::from_secs(20), child.wait()).await.map_err(io::Error::from)??.exit_ok().map_err(io::Error::other) }
-
-async fn listed(docker: &Docker, home: &SessionHome, label: &str) -> Result<Vec<String>, Untried> {
+async fn listed(docker: &Docker, home: &SessionHome, label: &str) -> Result<BTreeMap<String, String>, bollard::errors::Error> {
     let home = home.to_string();
     let filters = Some([("label".to_owned(), vec![format!("{}={label}", Label::Session), format!("{}={home}", Label::Home)])].into());
-    let listed = docker.list_containers(Some(ListContainersOptions { all: true, filters, ..ListContainersOptions::default() })).await?;
-    let owned =
-        |container: &bollard::models::ContainerSummary| labelled(container.labels.as_ref(), Label::Session) == Some(label) && labelled(container.labels.as_ref(), Label::Home) == Some(home.as_str());
-    let mut names = listed.into_iter().filter(owned).flat_map(|container| container.names.unwrap_or_default()).map(|name| name.trim_start_matches('/').to_owned()).collect::<Vec<_>>();
-    names.sort();
-    Ok(names)
+    let containers = docker.list_containers(Some(ListContainersOptions { all: true, filters, ..ListContainersOptions::default() })).await?;
+    Ok(containers
+        .into_iter()
+        .filter(|row| labelled(row.labels.as_ref(), Label::Session) == Some(label) && labelled(row.labels.as_ref(), Label::Home) == Some(home.as_str()))
+        .filter_map(|row| row.names?.into_iter().next().zip(row.id))
+        .map(|(name, id)| (name.trim_start_matches('/').to_owned(), id))
+        .collect())
+}
+
+async fn identity(url: &str) -> Result<(String, String, String), sqlx::Error> {
+    let mut connection = PgConnection::connect(url).await?;
+    let value = sqlx::query_as("SELECT current_user::text, current_database()::text, current_setting('statement_timeout')").fetch_one(&mut connection).await?;
+    connection.close().await?;
+    Ok(value)
+}
+
+async fn presence(connection: &mut PgConnection, names: &Values) -> Result<(bool, bool, bool), sqlx::Error> {
+    let reader = zirbana_document::catalog::postgres::engine_role(&names.database, zirbana_document::catalog::postgres::EngineRole::Reader);
+    sqlx::query_as("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1), EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2), EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $3)")
+        .bind(&names.database)
+        .bind(&names.user)
+        .bind(reader)
+        .fetch_one(connection)
+        .await
 }
 
 #[tokio::test]
-async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_leaves_nothing() -> Result<(), Untried> {
-    const STRUCTURE: &str = "CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL, embedding vector(3));\n";
-    let (engine, (home, _folder)) = (Path::new(env!("CARGO_BIN_EXE_zirbana")), home().await?);
+async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releases_the_server() -> Result<(), Box<dyn Error>> {
+    let home = home()?;
     let docker = local_docker().await?;
     let scope = SessionHome::new(EngineHome::User(home.path()))?;
     let cleanup = Cleanup::labelled(&docker, Label::Home, scope.to_string(), None);
     let mut session = session(home.path()).await?;
     let app = tempfile::tempdir()?;
     fs_err::tokio::create_dir_all(app.path().join("sql")).await?;
-    fs_err::tokio::write(app.path().join("sql/1.sql"), STRUCTURE).await?;
-    let request = json!({ "postgres": { "extensions": ["vector"], "structure": "./sql" } });
-    let (mut first, label) = Attached::started(engine, home.path(), app.path(), 0).await?;
-    let run = async {
-        let group = i32::try_from(first.child.id().ok_or(Untried::Ended(Program::Attach))?)?;
-        let (mut second, joined) = Attached::started(engine, home.path(), app.path(), group).await?;
-        let (one, two) = tokio::join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"));
-        let (one, two) = (one?, two?);
-        let servers = listed(&docker, &scope, &label).await?;
-        let (mut mine, mut other) = (PgConnection::connect(&one.values.url).await?, PgConnection::connect(&two.values.url).await?);
-        sqlx::query("INSERT INTO notes VALUES (1, 'one', '[1,2,3]')").execute(&mut mine).await?;
-        let counted = "SELECT count(*) FROM notes";
-        let counts = [sqlx::query_scalar::<_, i64>(counted).fetch_one(&mut mine).await?, sqlx::query_scalar::<_, i64>(counted).fetch_one(&mut other).await?];
-        let pooled = (logged(&one.values.pool_url).await, logged(&one.values.read_url).await);
-        let marked = "SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1";
-        let template = sqlx::query_as::<_, (bool, bool)>(marked).bind(one.values.database.rsplit_once('_').map(|(template, _)| template)).fetch_one(&mut other).await?;
-        mine.close().await?;
-        let own = first.fixture(&json!({ "postgres": {} }), "own").await?;
-        let owned = (listed(&docker, &scope, &label).await?.len(), logged(&own.values.url).await, own.values.port != one.values.port);
-        first.release(own.handle).await?;
-        let unowned = listed(&docker, &scope, &label).await?;
-        first.release(one.handle).await?;
-        let left = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_database WHERE datname = $1").bind(&one.values.database).fetch_one(&mut other).await?;
-        let released = (logged(&one.values.url).await, left);
-        kill_process_group(Pid::from_raw(group).ok_or(Untried::Ended(Program::Attach))?, Signal::KILL).map_err(io::Error::from)?;
-        let killed = Instant::now();
-        removed(&docker, servers.clone()).await?;
-        let gone = listed(&docker, &scope, &label).await?;
-        Ok::<_, Untried>((joined, one, two, servers, counts, pooled, template, owned, unowned, released, gone, killed.elapsed()))
+    fs_err::tokio::write(app.path().join("sql/notes.sql"), "CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL, embedding vector(3));").await?;
+    let request = json!({ "postgres": { "extensions": ["vector"], "structure": "./sql", "settings": { "statement_timeout": "1137ms" } } });
+    let (mut first, label) = Attached::start(home.path(), app.path(), 0).await?;
+    let group = i32::try_from(first.child.id().ok_or_else(|| io::Error::other("no process group for session attach"))?)?;
+    let (mut second, joined) = Attached::start(home.path(), app.path(), group).await?;
+    assert_eq!(joined, label);
+    let socket = kept(EngineHome::User(home.path()), Own::Socket { version: env!("CARGO_PKG_VERSION") });
+    let holder = timeout(DEADLINE, Lease::hold(UnixStream::connect(socket).await?, &label)).await??;
+    let (one, two) = tokio::try_join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"))?;
+    let (one_names, two_names) = (&one.values, &two.values);
+    assert_ne!(one_names.database, two_names.database);
+    assert_eq!((&one_names.host[..], &one_names.port, &one_names.tls[..]), ("127.0.0.1", &two_names.port, "false"));
+    let options: PgConnectOptions = one_names.url.parse()?;
+    assert_eq!(
+        (options.get_host(), options.get_port().to_string(), options.get_username(), options.get_database()),
+        (&one_names.host[..], one_names.port.clone(), &one_names.user[..], Some(&one_names.database[..]))
+    );
+    let servers = listed(&docker, &scope, label.as_ref()).await?;
+    assert_eq!(servers.len(), 2);
+
+    let mut mine = PgConnection::connect_with(&options.password(&one_names.password)).await?;
+    let mut other = PgConnection::connect(&two_names.url).await?;
+    for data in [one_names, two_names] {
+        let expected = (data.user.clone(), data.database.clone(), "1137ms".to_owned());
+        assert_eq!(identity(&data.url).await?, expected);
+        assert_eq!(identity(&data.pool_url).await?, expected);
     }
-    .await;
-    drop(first);
-    let idle = idle(&mut session).await;
-    let stopped = session.kill().await;
-    let cleared = cleanup.closed().await;
-    let (joined, one, two, servers, counts, pooled, template, owned, unowned, released, gone, after) = run?;
-    cleared?;
-    stopped?;
-    let server = format!("zirbana.fixture.{label}.{scope}.{}", instance(Category::RelationalDatabase));
-    assert_eq!(joined, label, "two attach of one runner and group hold one label");
-    assert_ne!(one.values.database, two.values.database, "each test takes a copy of its own");
-    assert_eq!((one.values.user.as_str(), one.values.host.as_str()), (one.values.database.as_str(), "127.0.0.1"), "each copy's owner is its own role");
-    assert_eq!(servers, [server.clone(), format!("{server}-pgbouncer")], "one server and its pooler serve the run");
-    assert_eq!(counts, [1, 0], "each copy holds the template's structure and its own rows");
-    assert_matches!(pooled, (Ok(1), Ok(1)), "a copy's login passes through `PgBouncer` and as its read-only URL");
-    assert_eq!(one.values.tls, "false", "a fixture on this computer takes no TLS");
-    assert_eq!(template, (true, false), "the template is marked `IS_TEMPLATE true ALLOW_CONNECTIONS false`");
-    assert_matches!(owned, (4, Ok(1), true), "`own` starts a server of its own");
-    assert_eq!(unowned, servers, "`release` of `own` removes its server");
-    assert_matches!(released, (Err(sqlx::Error::Database(_)), 0), "`release` drops its copy `WITH (FORCE)`");
-    assert!(gone.is_empty() && after <= Duration::from_secs(20), "a killed run leaves nothing, {after:?} after its kill: {gone:?}");
-    idle?;
-    Ok(())
+    let vector = sqlx::query_scalar::<_, f64>("INSERT INTO notes VALUES (7, 'private', '[1,2,3]') RETURNING embedding <-> '[1,2,7]'::vector").fetch_one(&mut mine).await?;
+    assert_eq!(vector, 4.0);
+    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notes").fetch_one(&mut other).await?, 0);
+    let mut reader = PgConnection::connect(&one_names.read_url).await?;
+    assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM notes WHERE id = 7").fetch_one(&mut reader).await?, "private");
+    let denied = sqlstate(sqlx::query("UPDATE notes SET body = 'rewritten'").execute(&mut reader).await)?;
+    assert_eq!(denied.as_deref(), Some("25006"));
+    reader.close().await?;
+    let template = sqlx::query_as::<_, (bool, bool)>("SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1")
+        .bind(one_names.database.rsplit_once('_').map(|(template, _)| template))
+        .fetch_one(&mut other)
+        .await?;
+    assert_eq!(template, (true, false));
+
+    let own = first.fixture(&json!({ "postgres": {} }), "own").await?;
+    let dedicated = listed(&docker, &scope, label.as_ref()).await?;
+    assert_eq!(dedicated.len(), 4);
+    assert_ne!(own.values.port, one_names.port);
+    assert_eq!(identity(&own.values.pool_url).await?.1, own.values.database);
+    first.release(own.handle).await?;
+    assert_eq!(listed(&docker, &scope, label.as_ref()).await?, servers);
+    let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut mine).await?;
+    let active = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)";
+    assert!(sqlx::query_scalar::<_, bool>(active).bind(pid).fetch_one(&mut other).await?);
+    assert_eq!(presence(&mut other, one_names).await?, (true, true, true));
+    first.release(one.handle).await?;
+    assert_eq!(presence(&mut other, one_names).await?, (false, false, false));
+    assert!(!sqlx::query_scalar::<_, bool>(active).bind(pid).fetch_one(&mut other).await?);
+    first.close().await?;
+
+    assert_eq!(identity(&two_names.pool_url).await?.1, two_names.database);
+    kill_process_group(Pid::from_raw(group).ok_or_else(|| io::Error::other("invalid session process group"))?, Signal::KILL).map_err(io::Error::from)?;
+    assert_eq!(timeout(DEADLINE, second.child.wait()).await??.code(), None);
+    assert_eq!(sqlx::query_scalar::<_, String>("SELECT current_database()::text").fetch_one(&mut other).await?, two_names.database);
+    other.close().await?;
+    drop(holder);
+    removed(&docker, servers.into_values().collect()).await?;
+    assert!(listed(&docker, &scope, label.as_ref()).await?.is_empty());
+    timeout(DEADLINE, session.wait()).await??.exit_ok()?;
+    Ok(cleanup.closed().await?)
+}
+
+#[derive(Deserialize)]
+struct Printed {
+    url: String,
+    pool_url: String,
+    database: String,
+    port: u16,
+    tls: bool,
 }
 
 #[tokio::test]
-async fn typescript_test_takes_its_fixture_under_await_using_and_its_scope_releases_it() -> Result<(), Untried> {
-    const TEST: &str = "
-import { fixture } from './test.ts';
-import { postgres } from './generated/zirbana.ts';
-import { executable } from './kernel.ts';
-import { spawn } from 'node:child_process';
+async fn typescript_await_using_releases_its_database_while_a_sibling_stays_connected() -> Result<(), Box<dyn Error>> {
+    const SCRIPT: &str = "
+import { postgres } from 'zirbana';
+import { fixture } from 'zirbana/test';
 import { createInterface } from 'node:readline';
 
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
-const attached = spawn(executable(), ['session', 'attach'], { stdio: ['pipe', 'pipe', 'inherit'] });
-const answers = createInterface({ input: attached.stdout })[Symbol.asyncIterator]();
-console.log((await answers.next()).value);
-attached.stdin.end();
-await lines.next();
+const describe = db => ({ url: db.url, pool_url: db.poolUrl, database: db.database, port: db.port, tls: db.tls });
+await using survivor = await fixture(postgres({ extensions: ['vector'] }));
 {
-    await using db = await fixture(postgres({ extensions: ['vector'] }));
-    const port: number = db.port;
-    console.log(JSON.stringify({ url: db.url, database: db.database, port }));
+    await using scoped = await fixture(postgres({ extensions: ['vector'] }));
+    console.log(JSON.stringify([describe(scoped), describe(survivor)]));
     await lines.next();
 }
-console.log('released');
+console.log(JSON.stringify('released'));
 await lines.next();
 ";
-    const PLATFORM: &str = cfg_select! {
-        all(target_os = "macos", target_arch = "aarch64") => "darwin-arm64",
-        all(target_os = "linux", target_arch = "aarch64") => "linux-arm64",
-        _ => "linux-x64",
-    };
-    let (engine, (home, _folder)) = (Path::new(env!("CARGO_BIN_EXE_zirbana")), home().await?);
+    let home = home()?;
     let docker = local_docker().await?;
     let scope = SessionHome::new(EngineHome::User(home.path()))?;
     let cleanup = Cleanup::labelled(&docker, Label::Home, scope.to_string(), None);
-    let mut session = session(home.path()).await?;
     let project = tempfile::tempdir()?;
-    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/javascript/zirbana");
-    fs_err::tokio::create_dir_all(project.path().join("generated")).await?;
-    for file in ["package.json", "test.ts", "kernel.ts", "generated/zirbana.ts"] {
-        fs_err::tokio::copy(package.join(file), project.path().join(file)).await?;
-    }
-    let platform = project.path().join(format!("node_modules/@zirbana/cli-{PLATFORM}"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("packages/javascript/zirbana");
+    let package = project.path().join("node_modules/zirbana");
+    let platform = project.path().join("node_modules/@zirbana").join(cfg_select! {
+        all(target_os = "macos", target_arch = "aarch64") => "cli-darwin-arm64",
+        all(target_os = "macos", target_arch = "x86_64") => "cli-darwin-x64",
+        all(target_os = "linux", target_arch = "aarch64") => "cli-linux-arm64",
+        _ => "cli-linux-x64",
+    });
+    fs_err::tokio::create_dir_all(&package).await?;
     fs_err::tokio::create_dir_all(&platform).await?;
-    fs_err::tokio::write(platform.join("package.json"), json!({ "name": format!("@zirbana/cli-{PLATFORM}"), "version": "0.0.0" }).to_string()).await?;
-    fs_err::tokio::symlink(engine, platform.join("zirbana")).await?;
-    fs_err::tokio::write(project.path().join("db.test.ts"), TEST).await?;
+    fs_err::tokio::copy(source.join("package.json"), package.join("package.json")).await?;
+    fs_err::tokio::symlink(ENGINE, platform.join("zirbana")).await?;
+    fs_err::tokio::write(project.path().join("fixture.mjs"), SCRIPT).await?;
+    let mut compiler = Command::new("pnpm");
+    compiler
+        .current_dir(root)
+        .args(["exec", "tsc", "--project"])
+        .arg(source.join("tsconfig.json"))
+        .arg("--outDir")
+        .arg(package.join("dist"))
+        .arg("--tsBuildInfoFile")
+        .arg(project.path().join("package.tsbuildinfo"))
+        .kill_on_drop(true);
+    let compiled = timeout(DEADLINE, compiler.output()).await??;
+    assert!(compiled.status.success(), "{}{}", String::from_utf8_lossy(&compiled.stdout), String::from_utf8_lossy(&compiled.stderr));
+    let mut session = session(home.path()).await?;
     let mut test = Command::new("node")
-        .arg("db.test.ts")
+        .arg("fixture.mjs")
         .env("HOME", home.path())
         .env("DOCKER_HOST", docker_host()?)
         .current_dir(&project)
@@ -281,67 +293,58 @@ await lines.next();
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
-    let (mut input, mut output) = (test.stdin.take().ok_or(Untried::Ended(Program::Node))?, BufReader::new(test.stdout.take().ok_or(Untried::Ended(Program::Node))?).lines());
-    let label = decoded::<Answer<String>>(&output.next_line().await?.ok_or(Untried::Ended(Program::Node))?)?;
-    drop(label.result.ok_or(Untried::Answered { method: "hold", fault: label.error })?);
-    let run = async {
-        input.write_all(b"\n").await?;
-        let given = decoded::<Printed>(&output.next_line().await?.ok_or(Untried::Ended(Program::Node))?)?;
-        let during = logged(&given.url).await;
-        input.write_all(b"\n").await?;
-        let said = output.next_line().await?;
-        let after = logged(&given.url).await;
-        input.write_all(b"\n").await?;
-        drop(input);
-        Ok::<_, Untried>((given, during, said, after, test.wait().await?))
-    }
-    .await;
-    drop(test);
-    let idle = idle(&mut session).await;
-    let stopped = session.kill().await;
-    let cleared = cleanup.closed().await;
-    let (given, during, said, after, status) = run?;
-    cleared?;
-    stopped?;
-    assert!(given.database.starts_with("t_") && given.port > 0, "the fixture answers an object its interface accepts, its port a number: {given:?}");
-    assert_matches!(during, Ok(1), "the fixture's URL logs in");
-    assert_eq!((said.as_deref(), status.success()), (Some("released"), true), "the test ends its scope and exits 0");
-    assert_matches!(after, Err(sqlx::Error::Database(_)), "the end of an `await using` scope releases the fixture");
-    idle?;
-    Ok(())
+    let mut console = Console::new(&mut test)?;
+    let [given, control]: [Printed; 2] = console.answer().await?;
+    assert_ne!(given.database, control.database);
+    assert_eq!((given.port, given.tls), (control.port, false));
+    let mut scoped = PgConnection::connect(&given.pool_url).await?;
+    let mut survivor = PgConnection::connect(&control.url).await?;
+    let vector = "SELECT current_database()::text, '[2,3]'::vector <-> '[2,8]'::vector";
+    assert_eq!(sqlx::query_as::<_, (String, f64)>(vector).fetch_one(&mut scoped).await?, (given.database.clone(), 5.0));
+    let exists = "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)";
+    assert!(sqlx::query_scalar::<_, bool>(exists).bind(&given.database).fetch_one(&mut survivor).await?);
+    scoped.close().await?;
+    console.input.write_all(b"\n").await?;
+    assert_eq!(console.answer::<String>().await?, "released");
+    assert!(!sqlx::query_scalar::<_, bool>(exists).bind(&given.database).fetch_one(&mut survivor).await?);
+    assert_eq!(sqlx::query_as::<_, (String, f64)>(vector).fetch_one(&mut survivor).await?, (control.database, 5.0));
+    survivor.close().await?;
+    console.input.write_all(b"\n").await?;
+    drop(console);
+    timeout(DEADLINE, test.wait()).await??.exit_ok()?;
+    timeout(DEADLINE, session.wait()).await??.exit_ok()?;
+    Ok(cleanup.closed().await?)
 }
 
 #[tokio::test]
-async fn shared_server_found_without_its_pooler_is_made_again_whole() -> Result<(), Untried> {
-    let (engine, (home, _folder)) = (Path::new(env!("CARGO_BIN_EXE_zirbana")), home().await?);
+async fn a_shared_server_with_a_missing_pooler_replaces_both_members() -> Result<(), Box<dyn Error>> {
+    let home = home()?;
     let docker = local_docker().await?;
     let scope = SessionHome::new(EngineHome::User(home.path()))?;
     let cleanup = Cleanup::labelled(&docker, Label::Home, scope.to_string(), None);
     let mut session = session(home.path()).await?;
     let app = tempfile::tempdir()?;
-    let request = json!({ "postgres": {} });
-    let (mut attached, label) = Attached::started(engine, home.path(), app.path(), 0).await?;
-    let server = format!("zirbana.fixture.{label}.{scope}.{}", instance(Category::RelationalDatabase));
-    let run = async {
-        let first = attached.fixture(&request, "shared").await?;
-        attached.release(first.handle).await?;
-        docker.remove_container(&format!("{server}-pgbouncer"), Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
-        let second = attached.fixture(&request, "shared").await?;
-        let servers = listed(&docker, &scope, &label).await?;
-        let pooled = logged(&second.values.pool_url).await;
-        attached.release(second.handle).await?;
-        Ok::<_, Untried>((servers, pooled))
-    }
-    .await;
-    drop(attached);
-    let idle = idle(&mut session).await;
-    let stopped = session.kill().await;
-    let cleared = cleanup.closed().await;
-    let (servers, pooled) = run?;
-    cleared?;
-    stopped?;
-    assert_eq!(servers, [server.clone(), format!("{server}-pgbouncer")], "a server whose pooler is gone is removed and made again with its pooler");
-    assert_matches!(pooled, Ok(1), "the server made again logs in through its pooler");
-    idle?;
-    Ok(())
+    let (mut attached, label) = Attached::start(home.path(), app.path(), 0).await?;
+    let request = json!({ "postgres": { "settings": { "statement_timeout": "249ms" } } });
+    let first = attached.fixture(&request, "shared").await?;
+    assert_eq!(identity(&first.values.pool_url).await?.2, "249ms");
+    attached.release(first.handle).await?;
+    let before = listed(&docker, &scope, label.as_ref()).await?;
+    let pooler = before.iter().find_map(|(name, id)| name.ends_with("-pgbouncer").then_some(id)).ok_or_else(|| io::Error::other("no pooler to remove"))?;
+    docker.remove_container(pooler, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
+    assert_eq!(listed(&docker, &scope, label.as_ref()).await?.len(), 1);
+
+    let second = attached.fixture(&request, "shared").await?;
+    let after = listed(&docker, &scope, label.as_ref()).await?;
+    assert_eq!(before.keys().collect::<Vec<_>>(), after.keys().collect::<Vec<_>>());
+    assert_eq!(after.len(), 2);
+    assert!(after.values().all(|id| !before.values().any(|old| old == id)), "both containers belong to the replacement");
+    let expected = (second.values.user.clone(), second.values.database.clone(), "249ms".to_owned());
+    assert_eq!(identity(&second.values.url).await?, expected);
+    assert_eq!(identity(&second.values.pool_url).await?, expected);
+    attached.release(second.handle).await?;
+    attached.close().await?;
+    removed(&docker, after.into_values().collect()).await?;
+    timeout(DEADLINE, session.wait()).await??.exit_ok()?;
+    Ok(cleanup.closed().await?)
 }

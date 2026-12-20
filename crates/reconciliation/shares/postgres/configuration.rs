@@ -2,11 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::stream::{self, TryStreamExt};
 use itertools::Itertools;
+use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use zirbana_document::postgres::{Setting, setting_names};
+use zirbana_document::catalog::postgres::installation::Installation;
+use zirbana_document::catalog::postgres::{Setting, setting_names};
 
 use super::server::{SUPERUSER, issued, refused};
-use crate::SharesError;
+use crate::error::SharesError;
 
 pub(super) const PENDING_SETTINGS: &str = "|settings";
 
@@ -50,7 +52,7 @@ enum Scope {
 
 async fn scoped<'declared>(connection: &mut PgConnection, database: &str, settings: &'declared BTreeMap<String, Setting>) -> Result<BTreeMap<String, (&'declared Setting, Scope)>, SharesError> {
     let invalid = |reason| SharesError::DatabaseConfiguration { database: database.to_owned(), reason };
-    let declarations = setting_names(settings).map_err(invalid)?;
+    let declarations = setting_names(settings).map_err(|source| invalid(source.to_string()))?;
     let rejected = refused(SUPERUSER, database);
     let names = declarations.keys().map(String::as_str).collect::<Vec<_>>();
     let known = async |session: &mut PgConnection| sqlx::query_as::<_, (String, String)>(SETTINGS).bind(&names).fetch_all(session).await.map(|rows| rows.into_iter().collect::<BTreeMap<_, _>>());
@@ -132,12 +134,11 @@ pub(super) async fn configured(connection: &mut PgConnection, database: &str, se
         transaction.rollback().await.map_err(rejected)?;
         return Ok(waiting);
     }
-    let removed = current.keys().any(|name| !desired.contains_key(name));
-    if removed {
-        let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I RESET ALL', $1::text)").bind(database);
+    for name in current.keys().filter(|&name| !desired.contains_key(name)) {
+        let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I RESET %I', $1::text, $2::text)").bind(database).bind(name);
         issued(&mut transaction, reset).await.map_err(&rejected)?;
     }
-    for (name, value) in desired.into_iter().filter(|(name, value)| removed || current.get(name) != Some(value)) {
+    for (name, value) in desired.into_iter().filter(|(name, value)| current.get(name) != Some(value)) {
         let statement = match scopes.get(&name) {
             Some((_, Scope::Session)) => sqlx::query_scalar(APPLY).bind(database).bind(name).bind(value),
             _ => sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I SET %I TO %L', $1::text, $2::text, $3::text)").bind(database).bind(name).bind(value),
@@ -162,4 +163,87 @@ pub(super) async fn pending(connection: &mut PgConnection, database: &str, waiti
     .bind(PENDING_SETTINGS)
     .bind(waiting);
     issued(connection, mark).await
+}
+
+pub const OBSERVE: &str = "
+WITH files AS MATERIALIZED (SELECT * FROM pg_catalog.pg_file_settings),
+managed AS (SELECT lower(name) AS key, setting FROM files
+    WHERE sourcefile = current_setting('config_file') AND name IS NOT NULL AND setting IS NOT NULL)
+SELECT json_build_object(
+    'system', (pg_control_system()).system_identifier,
+    'declared', coalesce((SELECT json_object_agg(key, setting) FROM managed WHERE key <> 'zirbana.revision'), '{}'),
+    'contexts', (SELECT json_object_agg(lower(name), context) FROM pg_settings),
+    'overrides', coalesce((SELECT json_agg(lower(name)) FROM files WHERE sourcefile = current_setting('data_directory') || '/postgresql.auto.conf' AND name IS NOT NULL), '[]'),
+    'pending', coalesce((SELECT json_agg(lower(name)) FROM pg_settings WHERE pending_restart), '[]'),
+    'loaded', coalesce((SELECT setting = current_setting('zirbana.revision', true) FROM managed WHERE key = 'zirbana.revision'), false)
+        AND NOT EXISTS (SELECT FROM files WHERE error IS NOT NULL)
+)";
+
+pub const RELOAD: &str = "
+DO $reload$
+DECLARE reason text;
+BEGIN
+    SELECT string_agg(format('%s:%s %s %s', sourcefile, sourceline, name, error), E'\n')
+    INTO reason FROM pg_file_settings WHERE error IS NOT NULL;
+    IF reason IS NOT NULL THEN RAISE EXCEPTION '%', reason; END IF;
+    IF NOT pg_reload_conf() THEN RAISE EXCEPTION 'PostgreSQL could not reload configuration'; END IF;
+END
+$reload$";
+
+pub const LOADED: &str = "
+SELECT coalesce(bool_and(setting = current_setting('zirbana.revision', true) AND applied), false)
+FROM pg_file_settings WHERE sourcefile = current_setting('config_file') AND name = 'zirbana.revision'";
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Configuration {
+    system: u64,
+    declared: BTreeMap<String, String>,
+    contexts: BTreeMap<String, String>,
+    overrides: BTreeSet<String>,
+    pending: BTreeSet<String>,
+    loaded: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Changes {
+    pub reload: BTreeSet<String>,
+    pub restart: BTreeSet<String>,
+    pub loaded: bool,
+}
+
+impl Changes {
+    pub fn plan(answer: &[u8], server: &str, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<Self, SharesError> {
+        let Configuration { system, declared, contexts, overrides, mut pending, loaded } = zirbana_document::wire::read(answer)
+            .map_err(|source| SharesError::Undecoded { call: crate::error::Call::Postgres { role: SUPERUSER.to_owned(), database: SUPERUSER.to_owned() }, source })?;
+        let invalid = |reason| SharesError::ServerConfiguration { server: server.to_owned(), reason };
+        match expected {
+            Some(previous) if previous != system => return Err(invalid(format!("cluster {system} differs from recorded cluster {previous}"))),
+            _ => (),
+        }
+        let replaced = overrides.iter().filter(|name| name.as_str() == "zirbana.revision" || desired.contains_key(*name)).join(", ");
+        if !replaced.is_empty() {
+            return Err(invalid(format!("postgresql.auto.conf overrides {replaced}")));
+        }
+        let changed = desired.keys().merge(declared.keys()).dedup().filter(|key| declared.get(*key) != desired.get(*key));
+        let unsupported = changed
+            .clone()
+            .filter(|name| match contexts.get(*name).map(String::as_str) {
+                Some("internal") => desired.contains_key(*name),
+                None => desired.contains_key(*name) && !name.contains('.'),
+                Some(_) => false,
+            })
+            .join(", ");
+        if !unsupported.is_empty() {
+            return Err(invalid(format!("cannot configure {unsupported}")));
+        }
+        let (reload, mut restart): (BTreeSet<_>, _) = changed.cloned().partition(|name| {
+            contexts.get(name).is_some_and(|context| context != "postmaster")
+                && !matches!(name.as_str(), "session_preload_libraries" | "local_preload_libraries")
+                && !Installation::worker_restart_settings().contains(&name.as_str())
+        });
+        pending.append(&mut restart);
+        Ok(Self { reload, restart: pending, loaded })
+    }
 }

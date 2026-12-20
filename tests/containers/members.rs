@@ -6,7 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_document::{Category, Generated, Keep, Member, Name, Probe, Ready, Refusal, Service, ServiceMode, form, ports};
+use zirbana_document::catalog::{Member, Service, ServiceMode, form, ports};
+use zirbana_document::category::Category;
+use zirbana_document::error::Refusal;
+use zirbana_document::names::Name;
+use zirbana_document::process::{Keep, Probe, Ready};
+use zirbana_document::secret::Generated;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -47,7 +52,7 @@ enum Failure {
 
 fn kept(secrets: [(Generated, &str); 4]) -> BTreeMap<Generated, SecretString> { secrets.into_iter().map(|(secret, text)| (secret, text.into())).collect() }
 
-fn decoded(keep: &str) -> Result<Keep, Failure> { Ok(zirbana_document::read::<Keep>(keep.as_bytes())?) }
+fn decoded(keep: &str) -> Result<Keep, Failure> { Ok(zirbana_document::wire::read::<Keep>(keep.as_bytes())?) }
 
 fn files(unit: &Service) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error> {
     unit.uploads.iter().map(|upload| Ok((upload.path, (upload.uid, upload.gid), core::str::from_utf8(upload.bytes.expose_secret())?))).collect()
@@ -109,7 +114,7 @@ fn each_form_starts_its_units_in_order_its_server_over_the_secrets_it_draws_and_
         None => assert_matches!(&server.ready, Ready::Probe { probe: Probe::Exec(args), .. } if args.first() == "psql" && args.iter().any(|arg| arg == "--host=/var/run/postgresql")),
     }
     assert_eq!((server.volume, server.user), (Some(volume), None), "{category} of {member}: its server's volume and user");
-    assert_eq!((server.volume, server.variables), (stated.volume(), plain), "{category} of {member}: the volume its form states, and its plain variables");
+    assert_eq!(server.variables, plain, "{category} of {member}: environment settings independent of credentials");
     assert!(server.command.iter().any(|word| word == argument), "{category} of {member} runs with `{argument}`");
     assert_eq!((Some(variables), files(server)?), (want, uploads.iter().copied().collect()), "{category} of {member}: variables and files");
     let drawn = read.iter().map(|(_, secret)| *secret).collect::<BTreeSet<_>>();
@@ -150,8 +155,11 @@ fn pgbouncer_runs_as_postgres_at_its_hard_file_limit_routing_each_database_to_it
     let files = files(pgbouncer)?;
     assert!(files.contains(&("/etc/pgbouncer/userlist.txt", POSTGRES, "\"postgres\" \"k3Rq\"\"8Zt\"\"\"\"V1\"\n")), "the auth file doubles each quote: {files:?}");
     assert!(files.contains(&(LIMITS, POSTGRES, "")), "an empty limits file is there at the first start, which a missing include fails: {files:?}");
-    let ini = files.iter().find_map(|&(path, owner, text)| (path == INI && owner == POSTGRES).then(|| text.lines().collect::<Vec<_>>()));
-    let (rows, last) = ini.as_ref().map_or((false, None), |lines| (ROWS.iter().all(|row| lines.contains(row)), lines.last().copied()));
-    assert_eq!((rows, last), (true, Some("%include /etc/pgbouncer/limits.ini")), "the ini holds each stated row and includes the limits file last: {files:?}");
+    let ini = files.iter().find_map(|&(path, owner, text)| (path == INI && owner == POSTGRES).then_some(text)).ok_or(Failure::Unpooled)?;
+    let (body, last) = ini.trim_end().rsplit_once('\n').ok_or(Failure::Unpooled)?;
+    let settings = body.lines().filter_map(|line| line.split_once(" = ")).collect::<BTreeMap<_, _>>();
+    let expected = ROWS.into_iter().filter_map(|line| line.split_once(" = ")).collect::<BTreeMap<_, _>>();
+    assert_eq!(expected.keys().map(|key| (*key, settings.get(key).copied())).collect::<BTreeMap<_, _>>(), expected.into_iter().map(|(key, value)| (key, Some(value))).collect());
+    assert_eq!(last, "%include /etc/pgbouncer/limits.ini");
     Ok(())
 }

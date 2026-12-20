@@ -11,10 +11,10 @@ use serde::Serialize;
 use sqlx::{Acquire, AssertSqlSafe, Connection, PgConnection};
 use tokio::sync::{Mutex, OnceCell};
 use validated::Validated;
-use zirbana_document::postgres::{Extension, Setting};
+use zirbana_document::catalog::postgres::{Extension, Setting};
 
 use super::server::{SUPERUSER, admin, databases, refused};
-use crate::SharesError;
+use crate::error::SharesError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -65,8 +65,10 @@ impl Catalogs {
                 let mut transaction = Connection::begin(connection).await.map_err(&rejected)?;
                 let applied: String = sqlx::query_scalar("SELECT pg_catalog.set_config($1, $2, true)").bind(CONTROL_PATH).bind(path).fetch_one(&mut *transaction).await.map_err(&rejected)?;
                 let changes = read(&mut transaction, &applied).await;
-                let rolled_back = transaction.rollback().await.map_err(&rejected);
-                changes.and_then(|changes| rolled_back.map(|()| changes))
+                match (changes, transaction.rollback().await) {
+                    (Err(source), Err(rollback)) => Err(SharesError::ExtensionRollback { database: database.to_owned(), source: Box::new(source), rollback: Box::new(rollback) }),
+                    (result, rolled_back) => result.and_then(|changes| rolled_back.map(|()| changes).map_err(rejected)),
+                }
             }
         }
     }
@@ -198,35 +200,41 @@ impl<'request> Plan<'request, '_> {
     }
 
     fn order(&self, requested: &'request BTreeSet<Extension>) -> Result<Vec<ExtensionChange>, String> {
-        fn visit<'request>(
-            plan: &Plan<'request, '_>,
-            name: &'request str,
-            active: &mut BTreeSet<&'request str>,
-            done: &mut BTreeSet<&'request str>,
-            ordered: &mut Vec<ExtensionChange>,
-        ) -> Result<(), String> {
-            if done.contains(name) || (active.contains(name) && plan.held.contains_key(name)) {
-                return Ok(());
-            }
-            active.insert(name).then_some(()).ok_or_else(|| format!("cyclic PostgreSQL extension requirement at {name}"))?;
-            if let Some(version) = plan.target(name)? {
-                for dependency in plan.requirements(name, version)? {
-                    visit(plan, dependency, active, done, ordered)?;
-                }
-                ordered.push(ExtensionChange { name: name.to_owned(), installed: plan.held.get(name).cloned(), version: version.to_owned(), dependency: !plan.selected.contains_key(name) });
-            }
-            active.remove(name);
-            done.insert(name);
-            Ok(())
+        enum Visit<'request> {
+            Resolve(&'request str),
+            Ready { name: &'request str, version: &'request str },
         }
-
-        let mut active = BTreeSet::new();
-        let mut done = BTreeSet::new();
+        let (mut active, mut done) = (BTreeSet::new(), BTreeSet::new());
         let mut ordered = Vec::new();
-        requested
+        let mut pending = requested
             .iter()
             .sorted_by_key(|extension| (self.held.contains_key(extension.name()), extension.version().is_none()))
-            .try_for_each(|extension| visit(self, extension.name(), &mut active, &mut done, &mut ordered))?;
+            .rev()
+            .map(|extension| Visit::Resolve(extension.name()))
+            .collect::<Vec<_>>();
+        while let Some(visit) = pending.pop() {
+            match visit {
+                Visit::Resolve(name) if done.contains(name) || (active.contains(name) && self.held.contains_key(name)) => {}
+                Visit::Resolve(name) => {
+                    (!active.contains(name)).then_some(()).ok_or_else(|| format!("cyclic PostgreSQL extension requirement at {name}"))?;
+                    match self.target(name)? {
+                        Some(version) => {
+                            active.insert(name);
+                            pending.push(Visit::Ready { name, version });
+                            pending.extend(self.requirements(name, version)?.into_iter().rev().map(Visit::Resolve));
+                        }
+                        None => {
+                            done.insert(name);
+                        }
+                    }
+                }
+                Visit::Ready { name, version } => {
+                    active.remove(name);
+                    done.insert(name);
+                    ordered.push(ExtensionChange { name: name.to_owned(), installed: self.held.get(name).cloned(), version: version.to_owned(), dependency: !self.selected.contains_key(name) });
+                }
+            }
+        }
         Ok(ordered)
     }
 }
@@ -407,9 +415,11 @@ pub(super) async fn reconcile(connection: &mut PgConnection, database: &str, req
                     let _pin = pins.remove(name);
                 }
                 Err(failed) => {
-                    if attempt.rollback().await.is_err() {
-                        return Err(failed);
-                    }
+                    let settled = attempt.rollback().await;
+                    let failed = match settled {
+                        Ok(()) => failed,
+                        Err(rollback) => return Err(SharesError::ExtensionRollback { database: database.to_owned(), source: Box::new(failed), rollback: Box::new(rollback) }),
+                    };
                     deferred.push(change);
                     failure.get_or_insert(failed);
                 }

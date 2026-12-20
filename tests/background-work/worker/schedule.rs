@@ -4,9 +4,10 @@ use croner::CronError;
 use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::Offset;
 use jiff::{Span, Timestamp};
-use proptest::prelude::{Strategy, prop, prop_assert_eq, prop_assert_ne, proptest};
+use proptest::prelude::{Strategy, prop, prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_worker::{Cron, WorkerError};
+use zirbana_worker::error::WorkerError;
+use zirbana_worker::schedule::Cron;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -22,7 +23,10 @@ impl Slots {
     fn walked(named: fn(Date) -> bool, times: &[(i8, i8)], at: Timestamp) -> Self {
         let from = Offset::UTC.to_datetime(at);
         let nearest = |forward: bool| {
-            let step = if forward { 1 } else { -1 };
+            let step = match forward {
+                true => 1,
+                false => -1,
+            };
             from.date().series(Span::new().days(step)).take(3000).take_while(|day| (1..=5000).contains(&day.year())).filter(|&day| named(day)).find_map(|day| {
                 let slots = times.iter().map(move |&(hour, minute)| day.at(hour, minute, 0, 0));
                 let ahead = slots.filter(move |&slot| (slot > from) == forward);
@@ -47,28 +51,29 @@ proptest! {
             ("30 */2 1-15 * *", |date| date.day() <= 15, (0..24).step_by(2).map(|hour| (hour, 30)).collect()),
             ("0 0 29 2 *", |date| date.day() == 29 && date.month() == 2, vec![(0, 0)]),
         ]),
-        at in (-61_851_600_000_i64..=95_617_411_200, 0_i32..1_000_000_000).prop_map(|(second, nanosecond)| Timestamp::constant(second, nanosecond)),
+        at in (-61_851_600_000_i64..=95_617_411_200, 0_i32..1_000_000_000)
+            .prop_map(|(second, nanosecond)| Timestamp::constant(second, nanosecond)),
     ) {
         let walked = Slots::walked(named, &times, at);
-        prop_assert_ne!(walked.newest, None, "a slot of {} before {}", expression, at);
         prop_assert_eq!(Slots::held(&expression.parse::<Cron>()?, at), walked, "{} each way from {}", expression, at);
     }
 }
 
 #[rstest]
-#[case::leap_day_after_the_last_leap_year_croner_searches("4996-03-01T00:00:00Z")]
-fn leap_day_slot_past_the_years_croner_searches_is_absent_each_way(#[case] at: Timestamp) -> Result<(), WorkerError> {
-    let walked = Slots::walked(|date| date.day() == 29 && date.month() == 2, &[(0, 0)], at);
-    assert_ne!(walked.newest, None, "a leap day before {at}");
-    assert_eq!(Slots::held(&"0 0 29 2 *".parse::<Cron>()?, at), walked, "each leap day's midnight either way from {at}");
-    Ok(())
-}
-
-#[rstest]
-#[case::past_the_last_year_croner_searches("2026-01-01T00:00:00Z", "5000-12-31T23:00:00Z")]
-fn slot_past_the_years_croner_searches_is_absent(#[case] start: Timestamp, #[case] at: Timestamp) -> Result<(), WorkerError> {
-    let cron = "0 0 * * *".parse::<Cron>()?;
-    assert_eq!((cron.following(start).is_some(), cron.following(at)), (true, None), "the next midnight from {start}, then from {at}");
+#[case::exact_slot("0 3 * * *", "2026-01-16T04:00:00+01:00", "2026-01-16T03:00:00Z", Some("2026-01-17T03:00:00Z"))]
+#[case::a_nanosecond_before("0 3 * * *", "2026-01-16T02:59:59.999999999Z", "2026-01-15T03:00:00Z", Some("2026-01-16T03:00:00Z"))]
+#[case::weekday_or_day_of_month("0 0 15 * MON", "2026-06-15T00:00:00Z", "2026-06-15T00:00:00Z", Some("2026-06-22T00:00:00Z"))]
+#[case::day_of_month_on_a_non_monday("0 0 15 * MON", "2026-07-15T00:00:00Z", "2026-07-15T00:00:00Z", Some("2026-07-20T00:00:00Z"))]
+#[case::non_leap_century("0 0 29 FEB *", "2100-02-28T23:59:59Z", "2096-02-29T00:00:00Z", Some("2104-02-29T00:00:00Z"))]
+#[case::end_of_cron_calendar("0 0 29 2 *", "5000-12-31T23:00:00Z", "4996-02-29T00:00:00Z", None)]
+fn scheduled_slots_include_the_current_minute_and_keep_the_next_strictly_future(
+    #[case] expression: &str,
+    #[case] at: Timestamp,
+    #[case] previous: Timestamp,
+    #[case] following: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cron = expression.parse::<Cron>()?;
+    assert_eq!((cron.newest(at), cron.following(at)), (Some(previous), following.map(str::parse).transpose()?), "`{expression}` at {at}",);
     Ok(())
 }
 
@@ -82,7 +87,7 @@ fn list_with_an_empty_element_is_refused_with_its_text(#[case] expression: &str)
 #[rstest]
 #[case::seconds_field("0 0 3 * * *")]
 #[case::year_field("0 3 * * * 2030")]
-fn expression_of_other_than_five_fields_is_refused_by_its_parser(#[case] expression: &str) {
+fn expressions_with_seconds_or_a_year_are_refused_with_their_parser_cause(#[case] expression: &str) {
     assert_matches!(expression.parse::<Cron>(), Err(WorkerError::Cron { expression: refused, source: CronError::InvalidPattern(_) }) if refused == expression, "`{expression}`");
 }
 

@@ -1,96 +1,61 @@
 use core::error::Error;
 use core::num::NonZero;
 use core::{assert_matches, iter};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
 
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
-use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::operation::get_object::GetObjectOutput;
-use aws_sdk_s3::primitives::{ByteStream, ByteStreamError};
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_types::SdkConfig;
-use futures::{TryStreamExt, stream};
+use bollard::models::ExecConfig;
+use futures::{StreamExt, TryStreamExt, stream};
 use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use nonempty_collections::NEVec;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use redis::aio::MultiplexedConnection;
 use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError};
+use rstest::rstest;
 use secrecy::ExposeSecret;
-use tokio::process::Command;
-use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
-use zirbana_docker::{Docker, DockerError, Formed, Label, PartLifetime, changed, fronts, observe_daemon, observe_project, parts, project, published, ready};
-use zirbana_document::seaweedfs::REGION;
-use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routing, ServiceMode, form, interface};
-use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
-use zirbana_plan::BucketPolicy;
-use zirbana_shares::seaweedfs::Action;
+use zirbana_deployment::error::DriverError;
+use zirbana_deployment::execution::apply_containers;
+use zirbana_deployment::shares::{SharePlan, ShareRequests, apply_shares, plan_shares};
+use zirbana_docker::container::{Formed, PartLifetime, fronts, parts, published};
+use zirbana_docker::endpoint::{Docker, observe_daemon};
+use zirbana_docker::error::DockerError;
+use zirbana_docker::project::{Label, Project, name, project};
+use zirbana_docker::readiness::ready;
+use zirbana_docker::rollout::{changed, observe_project};
+use zirbana_document::catalog::seaweedfs::REGION;
+use zirbana_document::catalog::{Member, Routing, ServiceMode, form, interface, ports};
+use zirbana_document::category::Category;
+use zirbana_document::names::Name;
+use zirbana_document::secret::Generated;
+use zirbana_image::acquisition::{Image, acquire, select_acquisitions};
+use zirbana_shares::error::{Call, SharesError};
+use zirbana_shares::redis::{Access, Change};
+use zirbana_shares::seaweedfs::{Action, BucketPolicy};
 use zirbana_shares::traefik::fronted;
-use zirbana_shares::valkey::{Access, Acl};
-use zirbana_shares::{Call, Procedure, SharesError, Steps, Wanted};
-use zirbana_state::{CredentialKind, CredentialRequest, Instance, ShareCredentials, StateError, assign_ports, draw_credentials, draw_secrets, update};
+use zirbana_state::error::StateError;
+use zirbana_state::file::update;
+use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 
-use crate::support::endpoint::docker_host;
-use crate::support::{Cleanup, local_docker, unique};
-
-#[derive(Debug, thiserror::Error)]
-enum Unstarted {
-    #[error("drivers failed: {0:?}")]
-    Drivers(NEVec<DriverError>),
-    #[error("Docker failed: {0:?}")]
-    Dockers(NEVec<DockerError>),
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-    #[error(transparent)]
-    Image(#[from] ImageError),
-    #[error(transparent)]
-    Store(#[from] StateError),
-    #[error(transparent)]
-    Driver(#[from] DriverError),
-    #[error(transparent)]
-    Shares(#[from] SharesError),
-    #[error(transparent)]
-    Refusal(#[from] Refusal),
-    #[error(transparent)]
-    Valkey(#[from] RedisError),
-    #[error(transparent)]
-    Api(#[from] bollard::errors::Error),
-    #[error(transparent)]
-    Http(#[from] hyper::http::Error),
-    #[error(transparent)]
-    Sent(#[from] hyper_util::client::legacy::Error),
-    #[error(transparent)]
-    Body(#[from] hyper::Error),
-    #[error(transparent)]
-    S3(#[from] Box<aws_sdk_s3::Error>),
-    #[error(transparent)]
-    Iam(#[from] Box<aws_sdk_iam::Error>),
-    #[error(transparent)]
-    Stream(#[from] ByteStreamError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
-
-impl From<NEVec<DriverError>> for Unstarted {
-    fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
-}
-
-impl From<NEVec<DockerError>> for Unstarted {
-    fn from(value: NEVec<DockerError>) -> Self { Self::Dockers(value) }
-}
+use crate::support::cleanup::Cleanup;
+use crate::support::endpoint::local_docker;
+use crate::support::unique;
 
 struct Case<'case> {
     docker: &'case Docker,
     folder: &'case Path,
+    project: Project,
     backend: Name,
     instance: Name,
     category: Category,
@@ -98,87 +63,90 @@ struct Case<'case> {
 }
 
 impl Case<'_> {
-    async fn started(&self, asks: &[(&str, CredentialKind)]) -> Result<(Instance, zirbana_docker::Wanted), Unstarted> {
+    async fn started(&self, asks: &[(&str, CredentialKind)]) -> Result<(Instance, zirbana_docker::container::Wanted), Box<dyn Error>> {
         const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
-        let Self { docker, folder, backend, instance, category, member } = self;
-        let project = project(backend, &Name::try_new("local")?);
-        let seen = observe_project(docker, &project, BOUND).await?;
+        let Self { docker, folder, project, backend, instance, category, member } = self;
+        let seen = observe_project(docker, project, BOUND).await.map_err(super::diagnostics)?;
         let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
-        let (proxy, fronting) = interface(Category::ReverseProxy).instance;
-        let proxied = matches!(interface(*category).routing, Routing::Proxied).then(|| (zirbana_document::instance(proxy), proxy, fronting));
-        let wanting = iter::chain([(instance.clone(), *category, *member)], proxied).collect::<Vec<_>>();
-        let forms = wanting.iter().map(|(name, kind, held)| Ok((name.clone(), form(*kind, *held).ok_or_else(|| io::Error::other(format!("the catalog gives {held} no machine form")))?)));
-        let forms = forms.collect::<Result<Vec<_>, io::Error>>()?;
-        let volumes = forms.iter().map(|(name, _)| format!("zirbana.{backend}.local.{name}")).collect::<Vec<_>>();
-        let (owned, drawing, asked) = (instance.clone(), forms.clone(), asks.iter().map(|&(spelling, holds)| (spelling.to_owned(), holds)).collect::<Vec<_>>());
-        let (record, ()) = update(folder, backend, move |record| {
+        let front = matches!(interface(*category).routing, Routing::Proxied)
+            .then(|| interface(Category::ReverseProxy).instance.ok_or_else(|| io::Error::other("the catalog has no reverse proxy instance")))
+            .transpose()?
+            .map(|(kind, member)| (zirbana_document::catalog::instance(kind), kind, member));
+        let forms = iter::chain([(instance.clone(), *category, *member)], front)
+            .map(|(instance, kind, member)| {
+                let settings = form(kind, member).ok_or_else(|| io::Error::other(format!("the catalog gives {member} no {kind} machine form")))?;
+                let volume = settings.volume().map(|_| name(project, &instance));
+                Ok::<_, io::Error>((instance, kind, member, settings, volume))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (record, ()) = update(folder, backend, |record| {
             let requests =
-                iter::zip(&drawing, &volumes).map(|((name, stated), volume)| CredentialRequest { instance: name.clone(), volume: stated.volume().map(|_| volume.as_str()), secrets: stated.secrets() });
-            let drawn = draw_secrets(record, &requests.collect::<Vec<_>>(), &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
-            let units = drawing.iter().map(|(name, stated)| {
-                let secrets = drawn.instances.get(name).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other(format!("the store drew no record of {name}")))?;
-                let services = stated.services(name, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret {name} reads: {missing:?}")))?;
-                Ok::<_, io::Error>(services.into_iter().map(|unit| (name, unit.port)).collect::<Vec<_>>())
-            });
-            let ports = units.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<Vec<_>>();
-            let asking = asked.iter().map(|(spelling, holds)| (spelling.as_str(), *holds));
-            Ok((draw_credentials(assign_ports(drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asking, UnwrapErr(SysRng)), ()))
+                forms.iter().map(|(instance, _, _, settings, volume)| CredentialRequest { instance: instance.clone(), volume: volume.as_deref(), secrets: settings.secrets() }).collect::<Vec<_>>();
+            let drawn = draw_secrets(record, &requests, &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
+            let ports = forms.iter().flat_map(|(instance, _, member, _, _)| ports(*member).iter().map(move |&port| (instance, port)));
+            let (bound, _) = assign_ports(drawn, ports, &publishing, &BTreeSet::new())?;
+            Ok((draw_credentials(bound, instance, asks.iter().copied(), UnwrapErr(SysRng)), ()))
         })
         .await?;
         let daemon = observe_daemon(docker).await?;
-        let pinned = wanting.iter().map(|(_, _, held)| Image::resolve(*held)).collect::<Vec<_>>();
-        let formed = iter::zip(&wanting, iter::zip(&forms, &pinned)).map(|((name, kind, held), ((_, stated), pin))| {
-            let kept = record.instances.get(name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))?;
-            let services = stated.services(name, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret {name} reads: {missing:?}")))?;
-            Ok::<_, io::Error>(Formed { instance: name.clone(), image: pin.selector(), category: *kind, member: *held, services, ports: &kept.ports })
-        });
-        let formed = formed.collect::<Result<Vec<_>, _>>()?;
-        let (flags, upload) = fronted(&fronts(&formed)?)?;
-        let machines = parts(&project, formed, &[], &daemon, &flags, &upload, PartLifetime::Durable)?;
+        let pinned = forms.iter().map(|(_, _, member, _, _)| Image::resolve(*member)).collect::<Vec<_>>();
+        let formed = forms
+            .into_iter()
+            .zip(&pinned)
+            .map(|((instance, category, member, settings, _), pin)| {
+                let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other(format!("the store kept no record of {instance}")))?;
+                let services = settings.services(&instance, ServiceMode::Deployed, &kept.secrets).map_err(super::diagnostics)?;
+                Ok::<_, io::Error>(Formed { instance, image: pin.selector(), category, member, services, ports: &kept.ports })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (flags, upload) = fronted(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+        let machines = parts(project, formed, &[], &daemon, &flags, &upload, PartLifetime::Durable).map_err(super::diagnostics)?;
         let gated = machines.iter().flatten().find(|wanted| wanted.name == self.container()).cloned().ok_or_else(|| io::Error::other("the parts hold no container of the instance"))?;
-        let steps = zirbana_docker::planned(&project, &[], &machines, &seen)?;
-        let applying =
-            applied::<_, _, DriverError>(async |pulled| acquire(docker, &pulled).await, async |change| Box::pin(changed(docker, change)).await, BOUND, select_acquisitions(&steps, &pinned), steps);
-        Box::pin(applying).await?;
+        let steps = zirbana_docker::rollout::planned(project, &[], &machines, &seen)?;
+        let applying = apply_containers::<_, _, DriverError>(
+            async |pulled| acquire(docker, &pulled).await,
+            async |change| Box::pin(changed(docker, change)).await,
+            BOUND,
+            select_acquisitions(&steps, &pinned),
+            steps,
+        );
+        Box::pin(applying).await.map_err(super::diagnostics)?;
         Ok((record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?, gated))
     }
 
-    async fn plan(&self, held: &Instance, wanted: &[&str]) -> Result<Steps, Unstarted> {
-        let (owner, none) = (Owner::App { app: "app:portfolio".parse()?, key: "share".parse()? }, BTreeSet::new());
-        let bucket = (self.category == Category::ObjectStorage).then(BucketPolicy::default);
-        let settings = BTreeMap::new();
-        let wanted = wanted
-            .iter()
-            .map(|spelling| Wanted { owner: &owner, spelling, extensions: &none, settings: &settings, folder: None, replicas: 1, work: &[], sender_replicas: const { &BTreeMap::new() }, bucket })
-            .collect::<Vec<_>>();
-        let local = project(&self.backend, &Name::try_new("local")?);
-        Ok(plan_shares(&Procedure::try_from(self.member)?, self.docker, &local, &self.instance, held, &wanted, NonZero::<usize>::MIN).await?)
+    async fn plan(&self, held: &Instance, wanted: &[&str]) -> Result<SharePlan, Box<dyn Error>> {
+        let requested = match self.member {
+            Member::Valkey | Member::Redis => ShareRequests::KeyValue(wanted.to_vec()),
+            Member::Seaweedfs => ShareRequests::Seaweedfs(wanted.iter().map(|&name| (name, BucketPolicy::default())).collect()),
+            member => return Err(SharesError::Unshared { member }.into()),
+        };
+        Ok(plan_shares(requested, self.docker, &self.project, &self.instance, held, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?)
     }
 
-    async fn made(&self, held: &Instance, wanted: &[&str]) -> Result<Steps, Unstarted> {
+    async fn made(&self, held: &Instance, wanted: &[&str]) -> Result<SharePlan, Box<dyn Error>> {
         let steps = self.plan(held, wanted).await?;
-        apply_shares(self.docker, &project(&self.backend, &Name::try_new("local")?), &self.instance, held, &steps).await?;
+        apply_shares(self.docker, &self.project, &self.instance, held, &steps).await.map_err(super::diagnostics)?;
         Ok(steps)
     }
 
-    fn container(&self) -> String { format!("zirbana.{}.local.{}", self.backend, self.instance) }
-}
+    fn container(&self) -> String { name(&self.project, &self.instance) }
 
-fn port_of(held: &Instance, port: u16) -> io::Result<u16> {
-    NonZero::new(port).and_then(|container| held.ports.get(&container)).map(|loopback| loopback.get()).ok_or_else(|| io::Error::other(format!("no port kept for {port}")))
+    fn port(&self, held: &Instance) -> io::Result<u16> {
+        let [port] = ports(self.member) else { return Err(io::Error::other(format!("{} must have one service listener", self.member))) };
+        held.ports.get(port).map(|loopback| loopback.get()).ok_or_else(|| io::Error::other(format!("no port kept for {port}")))
+    }
+
+    async fn command(&self, words: &[&str], env: Option<Vec<String>>) -> Result<Vec<u8>, DockerError> {
+        self.docker.output(&self.container(), ExecConfig { cmd: Some(words.iter().copied().map(str::to_owned).collect()), env, ..ExecConfig::default() }).await
+    }
 }
 
 fn kept(held: &Instance, share: &str, word: Generated) -> io::Result<String> {
     let text = match (held.shares.get(share), word) {
-        (Some(ShareCredentials::Login { password } | ShareCredentials::Migrated { password, migrator: _ }), Generated::Password) => Some(password),
-        (Some(ShareCredentials::Key { id, secret: _ }), Generated::AccessKeyId) => Some(id),
-        (Some(ShareCredentials::Key { id: _, secret }), Generated::SecretAccessKey) => Some(secret),
-        (
-            Some(ShareCredentials::Login { password: _ } | ShareCredentials::Migrated { password: _, migrator: _ }),
-            Generated::AccessKeyId | Generated::SecretAccessKey | Generated::KeyEncryptionKey,
-        )
-        | (Some(ShareCredentials::Key { id: _, secret: _ }), Generated::Password | Generated::KeyEncryptionKey)
-        | (None, Generated::Password | Generated::AccessKeyId | Generated::SecretAccessKey | Generated::KeyEncryptionKey) => None,
+        (Some(ShareCredentials::Login { password } | ShareCredentials::Migrated { password, .. }), Generated::Password) => Some(password),
+        (Some(ShareCredentials::Key { id, .. }), Generated::AccessKeyId) => Some(id),
+        (Some(ShareCredentials::Key { secret, .. }), Generated::SecretAccessKey) => Some(secret),
+        _ => None,
     };
     text.map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other(format!("no secret {word} of {share}")))
 }
@@ -189,15 +157,6 @@ async fn login(port: u16, user: &str, password: &str) -> Result<MultiplexedConne
     client.get_multiplexed_async_connection().await
 }
 
-async fn code(connection: &mut MultiplexedConnection, words: &[&str]) -> Result<Option<String>, RedisError> {
-    let (name, arguments) = words.split_first().ok_or_else(|| RedisError::from(io::Error::other("no command")))?;
-    match redis::cmd(name).arg(arguments).query_async::<redis::Value>(connection).await {
-        Ok(_) => Ok(None),
-        Err(refused) if refused.code().is_some() => Ok(refused.code().map(str::to_owned)),
-        Err(failed) => Err(failed),
-    }
-}
-
 async fn logged(port: u16, user: &str, password: &str) -> Result<bool, RedisError> {
     match login(port, user, password).await {
         Ok(_) => Ok(true),
@@ -206,127 +165,173 @@ async fn logged(port: u16, user: &str, password: &str) -> Result<bool, RedisErro
     }
 }
 
-fn users(set: &[&str], off: &[&str]) -> Steps {
-    let changes = set.iter().map(|&user| Acl { user: user.to_owned(), access: Access::Set }).chain(off.iter().map(|&user| Acl { user: user.to_owned(), access: Access::Delete }));
-    Steps::Users(changes.collect())
+fn users(set: &[&str], off: &[&str]) -> SharePlan {
+    let changes = set.iter().map(|&user| Change { user: user.to_owned(), access: Access::Set }).chain(off.iter().map(|&user| Change { user: user.to_owned(), access: Access::Delete }));
+    SharePlan::Users(changes.collect())
 }
 
+#[rstest]
+#[case::redis(Member::Redis, "redis-cli", "REDISCLI_AUTH")]
+#[case::valkey(Member::Valkey, "valkey-cli", "VALKEYCLI_AUTH")]
 #[tokio::test]
-async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry_saves_them() -> Result<(), Box<dyn Error>> {
-    let (docker, folder, host) = (local_docker().await?, tempfile::tempdir()?, docker_host()?);
+async fn cache_grants_survive_a_failed_acl_save_and_retry(#[case] member: Member, #[case] program: &str, #[case] auth: &str) -> Result<(), Box<dyn Error>> {
+    let (docker, folder) = (local_docker().await?, tempfile::tempdir()?);
     let backend = Name::try_new(unique("host-cache"))?;
-    let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-cache")?, category: Category::Cache, member: Member::Valkey };
-    let cleanup = Cleanup::labelled(&docker, Label::Project, format!("{backend}.local"), None);
+    let project = project(&backend, &Name::try_new("local")?);
+    let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
+    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("cache")?, category: Category::Cache, member };
     let outcome = async {
-        let (held, gated) = case.started(&[("portfolio_cache", CredentialKind::Login), ("shop_cache", CredentialKind::Login)]).await?;
-        let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_cache", Generated::Password)?);
-        let first = case.made(&held, &["portfolio_cache", "shop_cache"]).await?;
-        let second = case.plan(&held, &["portfolio_cache", "shop_cache"]).await?;
-        let mut user = login(port, "portfolio_cache", &password).await?;
-        let commands =
-            [&["SET", "portfolio_cache:a", "kept"][..], &["PUBLISH", "portfolio_cache:c", "x"], &["INFO", "replication"], &["SET", "shop_cache:a", "x"], &["CONFIG", "GET", "*"], &["FLUSHALL"]];
-        let reached =
-            stream::unfold((commands.into_iter(), &mut user), async |(mut pending, connection)| Some((code(connection, pending.next()?).await, (pending, connection)))).try_collect::<Vec<_>>().await?;
-        let probe = async |wrong: Option<&str>| {
-            let wrong = wrong.map(|text| format!("VALKEYCLI_AUTH={text}"));
-            let mut exec = Command::new("docker");
-            exec.env("DOCKER_HOST", &host).arg("exec").args(wrong.iter().flat_map(|variable| ["-e", variable.as_str()])).args([case.container().as_str(), "valkey-cli", "-e", "ping"]);
-            exec.stdout(Stdio::null()).stderr(Stdio::null()).status().await.map(|status| status.code())
+        let [owner, peer] = ["portfolio_cache", "shop_cache"];
+        let both = [owner, peer];
+        let (held, gated) = case.started(&[(owner, CredentialKind::Login), (peer, CredentialKind::Login)]).await?;
+        let port = case.port(&held)?;
+        let password = kept(&held, owner, Generated::Password)?;
+        let peer_password = kept(&held, peer, Generated::Password)?;
+        let first = case.made(&held, &both).await?;
+        assert_eq!(first, users(&both, &[]));
+        assert_eq!(case.plan(&held, &both).await?, SharePlan::Users(Vec::new()));
+
+        let own_key = format!("{owner}:a");
+        let peer_key = format!("{peer}:a");
+        let mut user = login(port, owner, &password).await?;
+        let mut other = login(port, peer, &peer_password).await?;
+        let make = |key: &str, value: &str| {
+            let mut command = redis::cmd("SET");
+            command.arg(key).arg(value);
+            command
         };
-        let (bare, authed) = (probe(Some("not-the-default-password")).await?, probe(None).await?);
-        let admin = held.secrets.get(&Generated::Password).map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other("no default password"))?;
-        docker.restart_container(&case.container(), None).await?;
-        ready(&docker, &gated).await.map_err(Unstarted::Dockers)?;
-        let restarted = logged(port, "portfolio_cache", &password).await?;
-        let after_restart = case.plan(&held, &["portfolio_cache", "shop_cache"]).await?;
-        let mut default = login(port, "default", &admin).await?;
-        code(&mut default, &["SET", "portfolio_cache:a", "kept"]).await?;
-        code(&mut default, &["ACL", "SETUSER", "portfolio_cache", ">not-the-records"]).await?;
-        let stale = case.made(&held, &["portfolio_cache", "shop_cache"]).await?;
-        let hand = logged(port, "portfolio_cache", "not-the-records").await?;
-        let retire = case.made(&held, &["shop_cache"]).await?;
-        let retired = logged(port, "portfolio_cache", &password).await?;
-        let value = redis::cmd("GET").arg("portfolio_cache:a").query_async::<Option<String>>(&mut default).await?;
-        let back = case.made(&held, &["portfolio_cache", "shop_cache"]).await?;
-        let returned = logged(port, "portfolio_cache", &password).await?;
-        let shop = kept(&held, "shop_cache", Generated::Password)?;
-        let writable =
-            async |mode: &str| Command::new("docker").env("DOCKER_HOST", &host).args(["exec", case.container().as_str(), "chmod", mode, "/data"]).status().await.map(|status| status.success());
-        let retiring = case.plan(&held, &["portfolio_cache"]).await?;
-        let sealed = writable("a-w").await?;
-        let unsaved = apply_shares(case.docker, &project(&case.backend, &Name::try_new("local")?), &case.instance, &held, &retiring).await;
-        let opened = writable("u+w").await?;
-        let again = case.made(&held, &["portfolio_cache"]).await?;
-        docker.restart_container(&case.container(), None).await?;
-        ready(&docker, &gated).await.map_err(Unstarted::Dockers)?;
-        let reloaded = logged(port, "shop_cache", &shop).await?;
-        let saved = (retiring, (sealed, opened), unsaved, again, reloaded);
-        Ok::<_, Unstarted>((first, second, reached, (bare, authed), (restarted, after_restart), (stale, hand), (retire, retired, value, back, returned), saved))
+        assert_eq!(make(&own_key, "kept").query_async::<String>(&mut user).await?, "OK");
+        assert_eq!(make(&peer_key, "peer").query_async::<String>(&mut other).await?, "OK");
+        assert_eq!(redis::cmd("PUBLISH").arg(format!("{owner}:events")).arg("notice").query_async::<u64>(&mut user).await?, 0);
+        let replication = redis::cmd("INFO").arg("replication").query_async::<String>(&mut user).await?;
+        assert!(replication.lines().any(|line| line == "role:master"), "the share may read replication information");
+        let denied = [vec!["GET", &peer_key], vec!["SET", &peer_key, "changed"], vec!["PUBLISH", "shop_cache:events", "notice"], vec!["CONFIG", "GET", "appendonly"], vec!["FLUSHALL"]];
+        let refused = stream::iter(denied)
+            .then(async |words| {
+                let (command, arguments) = words.split_first().ok_or_else(|| io::Error::other("empty command"))?;
+                let mut connection = user.clone();
+                let response = redis::cmd(command).arg(arguments).query_async::<redis::Value>(&mut connection).await;
+                Ok::<_, io::Error>(response.err().and_then(|error| error.code().map(str::to_owned)))
+            })
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(refused, vec![Some("NOPERM".to_owned()); 5], "{member} refused cross-share and administrative operations");
+        assert_eq!(redis::cmd("GET").arg(&peer_key).query_async::<String>(&mut other).await?, "peer", "a denied write or flush preserves the peer's data");
+
+        let probe = [program, "-e", "ping"];
+        assert_matches!(case.command(&probe, Some(vec![format!("{auth}=wrong")])).await, Err(DockerError::Exited { status: 1, .. }));
+        assert_eq!(str::from_utf8(&case.command(&probe, None).await?)?.trim(), "PONG");
+        let admin = held.secrets.get(&Generated::Password).ok_or_else(|| io::Error::other("the cache has no administrator credential"))?.expose_secret();
+        let restart = async || {
+            docker.restart_container(&case.container(), None).await?;
+            ready(&docker, &gated).await.map_err(super::diagnostics)?;
+            Ok::<_, Box<dyn Error>>(())
+        };
+        restart().await?;
+        assert_eq!(case.plan(&held, &both).await?, SharePlan::Users(Vec::new()), "the native ACL file restores both grants after restart");
+        assert!(logged(port, owner, &password).await?);
+        let mut default = login(port, "default", admin).await?;
+        assert_eq!(make(&own_key, "kept").query_async::<String>(&mut default).await?, "OK");
+        let edited = "temporary-acl-password";
+        assert_eq!(redis::cmd("ACL").arg("SETUSER").arg(owner).arg(format!(">{edited}")).query_async::<String>(&mut default).await?, "OK");
+        assert!(logged(port, owner, edited).await?, "the handwritten password worked before repair");
+        assert_eq!(case.made(&held, &both).await?, users(&[owner], &[]));
+        assert_eq!((logged(port, owner, edited).await?, logged(port, owner, &password).await?), (false, true));
+
+        assert_eq!(case.made(&held, &[peer]).await?, users(&[], &[owner]));
+        assert!(!logged(port, owner, &password).await?);
+        assert_eq!(case.made(&held, &both).await?, users(&[owner], &[]));
+        let mut returned = login(port, owner, &password).await?;
+        assert_eq!(redis::cmd("GET").arg(&own_key).query_async::<String>(&mut returned).await?, "kept", "retiring a user preserves its keyspace");
+
+        let retiring = case.plan(&held, &[owner]).await?;
+        assert_eq!(retiring, users(&[], &[peer]));
+        case.command(&["chmod", "a-w", "/data"], None).await?;
+        let unsaved = apply_shares(&docker, &case.project, &case.instance, &held, &retiring).await;
+        case.command(&["chmod", "u+w", "/data"], None).await?;
+        let failed = unsaved.as_ref().err().map(|failures| failures.split_first());
+        assert_matches!(
+            failed,
+            Some((DriverError::Shares(SharesError::Redis { call: Call::Redis { user, command: "ACL SAVE" }, source }), []))
+                if user == "default" && source.code() == Some("ERR"),
+            "a retirement reports the native ACL SAVE failure",
+        );
+        assert!(!logged(port, peer, &peer_password).await?, "the in-memory retirement already took effect");
+        let acl = case.command(&["cat", "/data/users.acl"], None).await?;
+        let saved_peer = format!("user {peer} ");
+        assert!(str::from_utf8(&acl)?.lines().any(|line| line.starts_with(&saved_peer)), "the failed save leaves the former peer access on disk");
+        assert_eq!(case.made(&held, &[owner]).await?, SharePlan::Users(Vec::new()), "a retry saves the current ACL even when no further changes are needed");
+        restart().await?;
+        assert_eq!((logged(port, peer, &peer_password).await?, logged(port, owner, &password).await?), (false, true));
+        Ok::<_, Box<dyn Error>>(())
     }
     .await;
     let swept = cleanup.closed().await;
-    let (first, second, reached, probes, restart, hand, lifecycle, saved) = outcome?;
+    outcome?;
     swept?;
-    assert_eq!((first, second), (users(&["portfolio_cache", "shop_cache"], &[]), Steps::Users(Vec::new())), "two users made and saved, then nothing");
-    let refused = Some("NOPERM".to_owned());
-    assert_eq!(reached, [None, None, None, refused.clone(), refused.clone(), refused], "its prefix, its channels, and `INFO`, and no other key, admin, or dangerous command");
-    assert_eq!(probes, (Some(1), Some(0)), "`valkey-cli -e ping` exits 1 under a wrong password and 0 under the default user's");
-    assert_eq!(restart, (true, Steps::Users(Vec::new())), "Docker's restart keeps each saved user");
-    assert_eq!(hand, (users(&["portfolio_cache"], &[]), false), "a hand-added password is stale, and `reset` drops it");
-    assert_eq!(
-        lifecycle,
-        (users(&[], &["portfolio_cache"]), false, Some("kept".to_owned()), users(&["portfolio_cache"], &[]), true),
-        "retired with its keys kept, and asked again logging in with its record's password"
-    );
-    let (retiring, writable, unsaved, again, reloaded) = saved;
-    assert_matches!(
-        &unsaved,
-        Err(failures) if matches!(failures.split_first(), (DriverError::Shares(SharesError::Valkey { call: Call::Valkey { user, command: "ACL SAVE" }, source: _ }), []) if user == "default"),
-        "a retire whose `ACL SAVE` failed on an unwritable `/data` fails naming the save"
-    );
-    assert_eq!(
-        (retiring, writable, again, reloaded),
-        (users(&[], &["shop_cache"]), (true, true), Steps::Users(Vec::new()), false),
-        "that retire plans nothing again, and the empty carry saves it, so a restart keeps `shop_cache` off"
-    );
     Ok(())
 }
 
+#[rstest]
 #[tokio::test]
-async fn kept_datas_user_and_keys_outlive_a_restart_and_a_recreate_of_their_own_instance() -> Result<(), Box<dyn Error>> {
+async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreation(#[values(Member::Valkey, Member::Redis)] member: Member) -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (local_docker().await?, tempfile::tempdir()?);
     let backend = Name::try_new(unique("host-key-value"))?;
-    let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-kv")?, category: Category::KeyValue, member: Member::Valkey };
-    let cleanup = Cleanup::labelled(&docker, Label::Project, format!("{backend}.local"), None);
+    let project = project(&backend, &Name::try_new("local")?);
+    let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
+    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("sessions")?, category: Category::KeyValue, member };
     let outcome = async {
-        let (held, gated) = case.started(&[("portfolio_sessions", CredentialKind::Login)]).await?;
-        let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_sessions", Generated::Password)?);
-        let first = case.made(&held, &["portfolio_sessions"]).await?;
-        let mut user = login(port, "portfolio_sessions", &password).await?;
-        code(&mut user, &["SET", "portfolio_sessions:lock", "held"]).await?;
-        docker.restart_container(&case.container(), None).await?;
-        ready(&docker, &gated).await.map_err(Unstarted::Dockers)?;
-        let mut after = login(port, "portfolio_sessions", &password).await?;
-        let restarted = redis::cmd("GET").arg("portfolio_sessions:lock").query_async::<Option<String>>(&mut after).await?;
-        zirbana_docker::discarded(&docker, &case.container()).await?;
-        let (again, _) = case.started(&[("portfolio_sessions", CredentialKind::Login)]).await?;
-        let mut restored = login(port_of(&again, 6379)?, "portfolio_sessions", &password).await?;
-        let recreated = redis::cmd("GET").arg("portfolio_sessions:lock").query_async::<Option<String>>(&mut restored).await?;
-        let next = case.plan(&again, &["portfolio_sessions"]).await?;
-        Ok::<_, Unstarted>((first, restarted, next, recreated))
+        let user = "portfolio_sessions";
+        let key = format!("{user}:lock");
+        let requests = [(user, CredentialKind::Login)];
+        let (held, gated) = case.started(&requests).await?;
+        let port = case.port(&held)?;
+        let password = kept(&held, user, Generated::Password)?;
+        let container = case.container();
+        assert_eq!(case.made(&held, &[user]).await?, users(&[user], &[]));
+        let inspect = async || {
+            let observed = docker.inspect_container(&container, None).await?;
+            let id = observed.id.ok_or_else(|| io::Error::other("Docker omitted the instance ID"))?;
+            let volume = observed
+                .mounts
+                .into_iter()
+                .flatten()
+                .find_map(|mount| match mount.destination.as_deref() {
+                    Some("/data") => mount.name,
+                    _ => None,
+                })
+                .ok_or_else(|| io::Error::other("Docker shows no volume at /data"))?;
+            Ok::<_, Box<dyn Error>>((id, volume))
+        };
+        let previous = inspect().await?;
+        let mut writer = login(port, user, &password).await?;
+        assert_eq!(redis::cmd("SET").arg(&key).arg("held").query_async::<String>(&mut writer).await?, "OK");
+        assert_eq!(redis::cmd("WAITAOF").arg((1, 0, 5000)).query_async::<(u64, u64)>(&mut writer).await?, (1, 0), "{member} acknowledges the write on its local append-only file");
+        drop(writer);
+        docker.restart_container(&container, None).await?;
+        ready(&docker, &gated).await.map_err(super::diagnostics)?;
+        assert_eq!(inspect().await?, previous);
+        let mut after = login(port, user, &password).await?;
+        assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut after).await?, "held");
+        zirbana_docker::rollout::discarded(&docker, &container).await?;
+        let (again, _) = case.started(&requests).await?;
+        let replacement = inspect().await?;
+        assert_ne!(replacement.0, previous.0);
+        assert_eq!((case.port(&again)?, replacement.1), (port, previous.1), "recreating the instance retains its port and data volume");
+        let mut restored = login(port, user, &password).await?;
+        assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut restored).await?, "held");
+        assert_eq!(case.plan(&again, &[user]).await?, SharePlan::Users(Vec::new()), "the replacement restored the saved user without reconciliation");
+        Ok::<_, Box<dyn Error>>(())
     }
     .await;
     let swept = cleanup.closed().await;
-    let (first, restarted, next, recreated) = outcome?;
+    outcome?;
     swept?;
-    let made = users(&["portfolio_sessions"], &[]);
-    assert_eq!((first, restarted), (made, Some("held".to_owned())), "a kept data's user and its key across its instance's restart");
-    assert_eq!((next, recreated), (Steps::Users(Vec::new()), Some("held".to_owned())), "recreation keeps the saved user and its keys");
     Ok(())
 }
 
 #[tokio::test]
-async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_again() -> Result<(), Box<dyn Error>> {
+async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_losing_data() -> Result<(), Box<dyn Error>> {
     fn clients(endpoint: &str, id: &str, secret: &str) -> (aws_sdk_s3::Client, aws_sdk_iam::Client) {
         let shared = SdkConfig::builder()
             .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https())
@@ -339,78 +344,79 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
             .build();
         (aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).build()), aws_sdk_iam::Client::new(&shared))
     }
-    fn status<O, E, F>(answer: Result<O, SdkError<E, HttpResponse>>, failed: impl FnOnce(SdkError<E, HttpResponse>) -> F) -> Result<(u16, Option<O>), F> {
-        match answer {
-            Ok(output) => Ok((200, Some(output))),
-            Err(SdkError::ServiceError(context)) => Ok((context.raw().status().as_u16(), None)),
-            Err(other) => Err(failed(other)),
+
+    fn refusal<O, E: ProvideErrorMetadata + core::fmt::Debug>(reply: Result<O, SdkError<E, HttpResponse>>) -> (u16, Option<String>)
+    where O: core::fmt::Debug {
+        match reply {
+            Err(SdkError::ServiceError(context)) => (context.raw().status().as_u16(), context.err().code().map(str::to_owned)),
+            other => panic!("expected a native service refusal, received {other:?}"),
         }
     }
-    fn s3<E>(failure: SdkError<E, HttpResponse>) -> Box<aws_sdk_s3::Error>
-    where aws_sdk_s3::Error: From<SdkError<E, HttpResponse>> {
-        Box::new(aws_sdk_s3::Error::from(failure))
-    }
-    async fn text(answer: Option<GetObjectOutput>) -> Result<String, ByteStreamError> {
-        match answer {
-            Some(output) => Ok(String::from_utf8_lossy(&output.body.collect().await?.into_bytes()).into_owned()),
-            None => Ok(String::new()),
-        }
-    }
+
     let (docker, folder) = (local_docker().await?, tempfile::tempdir()?);
     let backend = Name::try_new(unique("host-bucket"))?;
-    let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
-    let cleanup = Cleanup::labelled(&docker, Label::Project, format!("{backend}.local"), None);
+    let project = project(&backend, &Name::try_new("local")?);
+    let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
+    let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
     let outcome = async {
-        let (held, _) = case.started(&[("portfolio-files", CredentialKind::Key), ("shop-files", CredentialKind::Key)]).await?;
-        let endpoint = format!("http://127.0.0.1:{}", port_of(&held, 8333)?);
-        let id = kept(&held, "portfolio-files", Generated::AccessKeyId)?;
-        let (share, iam) = clients(&endpoint, &id, &kept(&held, "portfolio-files", Generated::SecretAccessKey)?);
-        let word = |generated| held.secrets.get(&generated).map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other(format!("no {generated} kept")));
-        let (admin, _) = clients(&endpoint, &word(Generated::AccessKeyId)?, &word(Generated::SecretAccessKey)?);
-        let put = async |bucket: &str, object: &str| status(share.put_object().bucket(bucket).key(object).body(ByteStream::from_static(b"kept")).send().await, s3).map(|(code, _)| code);
-        let plain = Client::builder(TokioExecutor::new()).build_http::<String>();
-        let unsigned = plain.request(Request::get(&endpoint).body(String::new())?).await?.status().as_u16();
-        let first = case.made(&held, &["portfolio-files", "shop-files"]).await?;
-        let second = case.plan(&held, &["portfolio-files", "shop-files"]).await?;
-        let own = put("portfolio-files", "a.txt").await?;
-        let read = status(share.get_object().bucket("portfolio-files").key("a.txt").send().await, s3)?;
-        let read = (read.0, text(read.1).await?);
-        let other = put("shop-files", "a.txt").await?;
-        let deleted = status(share.delete_bucket().bucket("portfolio-files").send().await, s3)?.0;
-        let created = status(iam.create_user().user_name("intruder").send().await, |failure| Box::new(aws_sdk_iam::Error::from(failure)))?.0;
-        let retire = case.made(&held, &["shop-files"]).await?;
-        let retired = put("portfolio-files", "b.txt").await?;
-        let objects = status(admin.get_object().bucket("portfolio-files").key("a.txt").send().await, s3)?;
-        let objects = (objects.0, text(objects.1).await?);
-        let back = case.made(&held, &["portfolio-files", "shop-files"]).await?;
-        let enabled = put("portfolio-files", "c.txt").await?;
-        Ok::<_, Unstarted>((unsigned, first, second, (own, read, other, deleted, created), (retire, retired, objects, back, enabled), id))
+        let [owner, peer] = ["portfolio-files", "shop-files"];
+        let declared = [owner, peer];
+        let (held, _) = case.started(&declared.map(|bucket| (bucket, CredentialKind::Key))).await?;
+        let endpoint = format!("http://127.0.0.1:{}", case.port(&held)?);
+        let key = kept(&held, owner, Generated::AccessKeyId)?;
+        let peer_key = kept(&held, peer, Generated::AccessKeyId)?;
+        let (share, iam) = clients(&endpoint, &key, &kept(&held, owner, Generated::SecretAccessKey)?);
+        let (other, _) = clients(&endpoint, &peer_key, &kept(&held, peer, Generated::SecretAccessKey)?);
+        let word = |generated| held.secrets.get(&generated).map(ExposeSecret::expose_secret).ok_or_else(|| io::Error::other(format!("no {generated} kept")));
+        let (admin, directory) = clients(&endpoint, word(Generated::AccessKeyId)?, word(Generated::SecretAccessKey)?);
+        let unsigned = Client::builder(TokioExecutor::new()).build_http::<String>().request(Request::get(&endpoint).body(String::new())?).await?;
+        assert_eq!(unsigned.status(), StatusCode::FORBIDDEN, "the gateway refuses an unsigned bucket listing");
+
+        case.made(&held, &declared).await?;
+        assert_eq!(case.plan(&held, &declared).await?, SharePlan::Buckets(Vec::new()), "each bucket and its user converge together");
+        let keys = async |user: &str| {
+            let listing = directory.list_access_keys().user_name(user).send().await?;
+            Ok::<_, Box<dyn Error>>(listing.access_key_metadata().iter().map(|metadata| (metadata.access_key_id().map(str::to_owned), metadata.status().cloned())).collect::<Vec<_>>())
+        };
+        let before = keys(owner).await?;
+        assert_eq!(before, [(Some(key.clone()), Some(StatusType::Active))]);
+
+        let object = "a.txt";
+        let expected = b"original portfolio contents";
+        share.put_object().bucket(owner).key(object).body(ByteStream::from_static(expected)).send().await?;
+        other.put_object().bucket(peer).key(object).body(ByteStream::from_static(b"independent shop contents")).send().await?;
+        let own = share.get_object().bucket(owner).key(object).send().await?;
+        assert_eq!(own.body.collect().await?.into_bytes().as_ref(), expected);
+        let forbidden = (StatusCode::FORBIDDEN.as_u16(), Some("AccessDenied".to_owned()));
+        assert_eq!(refusal(share.get_object().bucket(peer).key(object).send().await), forbidden, "a peer object's contents are outside this identity's grants");
+        assert_eq!(refusal(share.put_object().bucket(peer).key(object).body(ByteStream::from_static(b"foreign write")).send().await), forbidden);
+        assert_eq!(refusal(share.delete_bucket().bucket(owner).send().await), forbidden, "object access cannot delete the bucket");
+        let forbidden_identity = refusal(iam.create_user().user_name("intruder").send().await);
+        assert_matches!(forbidden_identity, (403, Some(code)) if matches!(code.as_str(), "AccessDenied" | "AccessDeniedException"));
+        let peer_read = other.get_object().bucket(peer).key(object).send().await?;
+        assert_eq!(peer_read.body.collect().await?.into_bytes().as_ref(), b"independent shop contents");
+
+        let modify = |status| SharePlan::Buckets(vec![Action::UpdateAccessKey { user: owner.to_owned(), key: key.clone(), status }]);
+        assert_eq!(case.made(&held, &[peer]).await?, modify(StatusType::Inactive));
+        assert_eq!(keys(owner).await?, [(Some(key.clone()), Some(StatusType::Inactive))], "the same IAM key remains present and inactive");
+        assert_eq!(keys(peer).await?, [(Some(peer_key), Some(StatusType::Active))]);
+        assert_eq!(
+            refusal(share.put_object().bucket(owner).key(object).body(ByteStream::from_static(b"retired key write")).send().await),
+            (403, Some("InvalidAccessKeyId".to_owned())),
+            "SeaweedFS rejects the inactive access key before authorizing the write"
+        );
+        let preserved = admin.get_object().bucket(owner).key(object).send().await?;
+        assert_eq!(preserved.body.collect().await?.into_bytes().as_ref(), expected);
+        assert_eq!(case.made(&held, &declared).await?, modify(StatusType::Active));
+        assert_eq!(keys(owner).await?, before, "the original key is reactivated");
+        let restored = share.get_object().bucket(owner).key(object).send().await?;
+        assert_eq!(restored.body.collect().await?.into_bytes().as_ref(), expected);
+        share.put_object().bucket(owner).key("restored.txt").body(ByteStream::from_static(b"original credential")).send().await?;
+        Ok::<_, Box<dyn Error>>(())
     }
     .await;
     let swept = cleanup.closed().await;
-    let (unsigned, first, second, reach, lifecycle, identifier) = outcome?;
+    outcome?;
     swept?;
-    let shares = ["portfolio-files", "shop-files"].map(str::to_owned);
-    let made = shares.iter().flat_map(|share| {
-        [
-            Action::CreateBucket { bucket: share.clone() },
-            Action::CreateUser { user: share.clone() },
-            Action::CreateAccessKey { user: share.clone() },
-            Action::PutUserPolicy { user: share.clone(), policy: zirbana_shares::seaweedfs::policy(share, false) },
-        ]
-    });
-    assert_eq!(unsigned, StatusCode::FORBIDDEN.as_u16(), "an unsigned request is refused");
-    assert_eq!((first, second), (Steps::Buckets(made.collect()), Steps::Buckets(Vec::new())), "each bucket before its identity, then nothing");
-    let (own, (read, body), other, deleted, created) = reach;
-    let (allowed, denied) = (StatusCode::OK.as_u16(), StatusCode::FORBIDDEN.as_u16());
-    assert_eq!((own, read, body.as_str(), other, deleted, created), (allowed, allowed, "kept", denied, denied, denied), "its own bucket's objects alone");
-    let (retire, retired, (kept_status, kept_body), back, enabled) = lifecycle;
-    let (user, key) = ("portfolio-files".to_owned(), identifier);
-    let calls = (
-        Steps::Buckets(vec![Action::UpdateAccessKey { user: user.clone(), key: key.clone(), status: StatusType::Inactive }]),
-        Steps::Buckets(vec![Action::UpdateAccessKey { user, key, status: StatusType::Active }]),
-    );
-    assert_eq!((retire, back), calls, "its record's key retired, then enabled again");
-    assert_eq!((retired, kept_status, kept_body.as_str(), enabled), (denied, allowed, "kept", allowed), "an inactive key refused, its objects kept, and enabled again");
     Ok(())
 }

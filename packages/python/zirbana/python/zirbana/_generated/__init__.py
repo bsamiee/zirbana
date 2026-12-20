@@ -1,9 +1,10 @@
 # --- [DECLARATIONS] --------------------------------------------------------------------
 
 from collections.abc import Callable, Mapping, Sequence
+from types import EllipsisType
 from typing import Literal, NewType, NotRequired, ReadOnly, TypedDict, cast, overload
 from zirbana import _kernel
-from zirbana._generated import _version
+from zirbana._generated import _version, cloudflare, github
 
 AppId = NewType("AppId", str)
 
@@ -19,6 +20,33 @@ MachineId = NewType("MachineId", str)
 
 ZoneId = NewType("ZoneId", str)
 
+class Acme(TypedDict):
+    directory: NotRequired[str | None]
+    """The ACME directory URL. Omit it to use the ingress provider's default."""
+    email: str
+    """Contact address for the ACME account."""
+
+class AddressAttachment(TypedDict):
+    interface: NotRequired[str | None]
+    """Provider interface identity when the machine has no unique primary interface."""
+    machine: MachineId
+
+type AddressFamily = Literal["ipv4", "ipv6"]
+
+type AddressSource = AddressSourceAllocateAddress | AddressSourceAdoptAddress
+
+class AddressSourceAllocateAddress(TypedDict):
+    allocateAddress: AddressSourceAllocateAddressFields
+
+class AddressSourceAllocateAddressFields(TypedDict):
+    family: AddressFamily
+
+class AddressSourceAdoptAddress(TypedDict):
+    adoptAddress: AddressSourceAdoptAddressFields
+
+class AddressSourceAdoptAddressFields(TypedDict):
+    id: str
+
 class App(TypedDict):
     """An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs."""
 
@@ -33,12 +61,28 @@ class App(TypedDict):
     source: Source
     """What the engine builds this app's image from."""
 
+type Asset = AssetDisk | AssetDiskSnapshot | AssetReservedAddress | AssetMachineImage
+
+class AssetDisk(TypedDict):
+    disk: Disk
+
+class AssetDiskSnapshot(TypedDict):
+    diskSnapshot: DiskSnapshot
+
+class AssetReservedAddress(TypedDict):
+    reservedAddress: ReservedAddress
+
+class AssetMachineImage(TypedDict):
+    machineImage: MachineImage
+
 type Attempts = Literal["unlimited"] | int
 """How many starts a supervisor tries: a count, or no limit."""
 
 class AwsEc2(TypedDict):
     """An EC2 instance type in an AWS region."""
 
+    credential: NotRequired[str | None]
+    """Prefix of the credential variables for this account."""
     instanceType: str
     """The EC2 instance type, such as `c8g.large`."""
     region: str
@@ -46,23 +90,42 @@ class AwsEc2(TypedDict):
     zone: NotRequired[str | None]
     """An Availability Zone in that region. Omit it to discover all zone offerings."""
 
+class AwsLaunch(TypedDict):
+    """Provision an EC2 instance in the selected subnet from the specified AMI."""
+
+    ami: str
+    private: NotRequired[bool]
+    publicIp: NotRequired[bool | None]
+    """Assign a public IPv4 address. Omit to inherit the subnet setting."""
+    securityGroups: NotRequired[Sequence[str]]
+    sshKey: NotRequired[str | None]
+    subnet: NotRequired[str | None]
+    """An existing subnet ID. Omit when a declared subnet assigns this machine."""
+    user: UserName
+    """The SSH login provided by the selected AMI."""
+
 class AwsObjectStorage(TypedDict):
     """Amazon S3 for app object storage in an AWS region."""
 
+    credential: NotRequired[str | None]
     region: str
     """The AWS region."""
 
 type _AwsRdsClass = str
+type _AwsRdsCredential = str
 type _AwsRdsRegion = str
-AwsRds = TypedDict("AwsRds", {"class": _AwsRdsClass, "region": _AwsRdsRegion})
+AwsRds = TypedDict("AwsRds", {"class": _AwsRdsClass, "credential": NotRequired[_AwsRdsCredential | None], "region": _AwsRdsRegion})
 """Amazon RDS for PostgreSQL in an AWS region."""
 
 class AwsS3(TypedDict):
     bucket: str
+    credential: NotRequired[str | None]
+    """Prefix for this bucket's AWS credentials."""
     region: NotRequired[str | None]
     """AWS region. When omitted the AWS SDK resolves the region."""
 
 class AzureDnsZone(TypedDict):
+    credential: NotRequired[str | None]
     id: ZoneId
     """The identity of the zone, including its domain."""
     resourceGroup: str
@@ -71,6 +134,7 @@ class AzureDnsZone(TypedDict):
 class AzureFlexibleServer(TypedDict):
     """Azure Database for PostgreSQL Flexible Server in a subscription and region."""
 
+    credential: NotRequired[str | None]
     region: str
     """The Azure location name."""
     size: str
@@ -80,9 +144,22 @@ class AzureFlexibleServer(TypedDict):
     tier: str
     """The Flexible Server SKU tier."""
 
+class AzureLaunch(TypedDict):
+    """Provision a virtual machine with a caller-selected image and network interface."""
+
+    image: AzureVmImage
+    networkInterface: str
+    """The ARM resource ID of an existing network interface."""
+    private: NotRequired[bool]
+    resourceGroup: str
+    user: UserName
+    """Administrator username required by Azure for the VM."""
+
 class AzureVirtualMachine(TypedDict):
     """An Azure virtual machine size in a subscription and location."""
 
+    credential: NotRequired[str | None]
+    """Prefix of the credential variables for this account."""
     region: str
     """The Azure location name to query."""
     size: str
@@ -92,11 +169,36 @@ class AzureVirtualMachine(TypedDict):
     zone: NotRequired[str | None]
     """A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings."""
 
+type AzureVmImage = AzureVmImageId | AzureVmImageMarketplace
+"""An Azure image resource ID or a version of a platform image."""
+
+class AzureVmImageId(TypedDict):
+    id: str
+
+class AzureVmImageMarketplace(TypedDict):
+    marketplace: AzureVmImageMarketplaceFields
+
+class AzureVmImageMarketplaceFields(TypedDict):
+    offer: str
+    publisher: str
+    sku: str
+    version: str
+
 class BackblazeB2(TypedDict):
     """A bucket of Backblaze B2 a person named, in the region its key's account fixes, held as written for Backblaze to refuse."""
 
     bucket: str
     """Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account."""
+    credential: NotRequired[str | None]
+    """Prefix of the credential variables for this account."""
+
+class BackupPolicy(TypedDict):
+    """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
+
+    every: Duration
+    """Time between scheduled backup attempts for one database."""
+    keep: int
+    """Number of completed recovery copies kept for each database."""
 
 type Base = BaseNode | BasePython | BaseDotnet | BaseRust
 """A project folder on a named base, which the engine builds by its package manager's own recipe."""
@@ -148,7 +250,7 @@ type _BucketS3CompatibleS3Compatible = S3Compatible
 BucketS3Compatible = TypedDict("BucketS3Compatible", {"s3.compatible": _BucketS3CompatibleS3Compatible})
 """An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match."""
 
-type Capacity = CapacitySsh | CapacityDigitaloceanServer | CapacityAwsEc2 | CapacityAzureVirtualMachine | CapacityGoogleCompute | CapacityHostingerVps
+type Capacity = CapacitySsh | CapacityDigitaloceanServer | CapacityAwsEc2 | CapacityAzureVirtualMachine | CapacityGoogleCompute | CapacityHostingerVps | CapacityIncusMachine
 """What a machine runs on: a server a vendor rents, or a machine a project owns."""
 
 class CapacitySsh(TypedDict):
@@ -172,15 +274,21 @@ CapacityGoogleCompute = TypedDict("CapacityGoogleCompute", {"google.compute": _C
 type _CapacityHostingerVpsHostingerVps = HostingerVps
 CapacityHostingerVps = TypedDict("CapacityHostingerVps", {"hostinger.vps": _CapacityHostingerVpsHostingerVps})
 
+type _CapacityIncusMachineIncusMachine = IncusMachine
+CapacityIncusMachine = TypedDict("CapacityIncusMachine", {"incus.machine": _CapacityIncusMachineIncusMachine})
+
 class CloudflareR2(TypedDict):
     """A Cloudflare R2 bucket reached with native S3 credentials."""
 
     bucket: str
     """Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account."""
+    credential: NotRequired[str | None]
+    """Prefix of the R2 endpoint and credential variables for this account."""
 
 class CloudflareZone(TypedDict):
     account: NotRequired[str | None]
     """The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain."""
+    credential: NotRequired[str | None]
     id: ZoneId
     """The identity of the zone, including its domain."""
 
@@ -250,6 +358,7 @@ type Days = str
 class DigitaloceanPostgres(TypedDict):
     """DigitalOcean Managed PostgreSQL in a DigitalOcean region."""
 
+    credential: NotRequired[str | None]
     region: str
     """The DigitalOcean region slug."""
     size: str
@@ -258,6 +367,8 @@ class DigitaloceanPostgres(TypedDict):
 class DigitaloceanServer(TypedDict):
     """A Droplet size and its optional region, resolved from DigitalOcean's current offerings."""
 
+    credential: NotRequired[str | None]
+    """Prefix of the credential variables for this account."""
     region: NotRequired[str | None]
     """A region slug. Omit it to discover the size in every offered region."""
     size: str
@@ -266,8 +377,70 @@ class DigitaloceanServer(TypedDict):
 class DigitaloceanSpaces(TypedDict):
     """DigitalOcean Spaces for app object storage in a DigitalOcean region."""
 
+    credential: NotRequired[str | None]
     region: str
     """The Spaces region slug."""
+
+class DigitaloceanZone(TypedDict):
+    credential: NotRequired[str | None]
+    id: ZoneId
+
+class Disk(TypedDict):
+    attachment: NotRequired[DiskAttachment | None]
+    """Attach the disk to this machine after verifying native ownership and locality."""
+    credential: NotRequired[str | None]
+    """Credential prefix for this disk. Omit to use the account selected by its scope."""
+    name: str
+    placement: NotRequired[DiskPlacement | None]
+    scope: MachineId
+    """Machine capacity declaration identifying this disk's provider and location. The disk can outlive the machine."""
+    source: DiskSource
+
+class DiskAttachment(TypedDict):
+    machine: MachineId
+    slot: NotRequired[DiskSlot | None]
+
+type DiskPlacement = DiskPlacementResourceGroup | DiskPlacementStoragePool
+
+class DiskPlacementResourceGroup(TypedDict):
+    resourceGroup: str
+
+class DiskPlacementStoragePool(TypedDict):
+    storagePool: str
+
+type DiskSlot = DiskSlotDevice | DiskSlotLun
+
+class DiskSlotDevice(TypedDict):
+    device: str
+
+class DiskSlotLun(TypedDict):
+    lun: int
+
+class DiskSnapshot(TypedDict):
+    name: str
+    source: SnapshotSource
+
+type DiskSource = DiskSourceNewDisk | DiskSourceAdoptDisk | DiskSourceRestoreDisk
+
+class DiskSourceNewDisk(TypedDict):
+    newDisk: DiskSourceNewDiskFields
+
+class DiskSourceNewDiskFields(TypedDict):
+    size: Size
+
+class DiskSourceAdoptDisk(TypedDict):
+    adoptDisk: DiskSourceAdoptDiskFields
+
+class DiskSourceAdoptDiskFields(TypedDict):
+    id: str
+    size: NotRequired[Size | None]
+
+class DiskSourceRestoreDisk(TypedDict):
+    restoreDisk: DiskSourceRestoreDiskFields
+
+class DiskSourceRestoreDiskFields(TypedDict):
+    size: Size
+    snapshot: str
 
 class Docker(TypedDict):
     """Docker of this computer, as a writer departs from the engine's own choices."""
@@ -289,6 +462,8 @@ class Document(TypedDict):
     """Apps of the backend, each of which every environment runs unless it narrows its apps."""
     backend: str
     """Name of the backend, which marks everything made for it."""
+    delivery: NotRequired[github.Delivery | None]
+    """How a code host promotes revisions and manages previews for this backend."""
     environments: NotRequired[Sequence[Environment]]
     """Environments of the backend beside `local`."""
     forms: NotRequired[Sequence[Form]]
@@ -301,15 +476,13 @@ class Document(TypedDict):
     """Release that printed this document."""
     state: NotRequired[Bucket | None]
     """An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host."""
+    telemetry: NotRequired[Telemetry | None]
+    """Default OpenTelemetry export destination for application processes."""
     timeout: NotRequired[Duration | None]
     """How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
 
     Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
     """
-
-class DomainZone(TypedDict):
-    id: ZoneId
-    """The identity of the zone, including its domain."""
 
 class Dotnet(TypedDict):
     """A .NET project file, and how its build departs from `dotnet publish`."""
@@ -336,6 +509,8 @@ class Environment(TypedDict):
     """Apps of the backend that run here, at least one: every app unless stated."""
     backup: NotRequired[Bucket | None]
     """Bucket every stateful part of this environment backs up into, where the plan warns of none."""
+    backupPolicy: NotRequired[BackupPolicy | None]
+    """Scheduled backup frequency and retained copies."""
     containers: NotRequired[Sequence[Container]]
     """Containers of this environment."""
     daemons: NotRequired[Sequence[Daemon]]
@@ -344,10 +519,14 @@ class Environment(TypedDict):
     """Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`."""
     id: EnvironmentId
     """Identity of this environment: `environment:` and the name its writer chose, which is never `local`."""
+    ingress: NotRequired[Ingress | None]
+    """Stable entry point for routes in this environment."""
     instances: NotRequired[Sequence[Instance]]
     """Instances that need their own values, each replacing the instance its member derives here."""
     label: NotRequired[str | None]
     """Name prefixing each of its names, so it shares a zone and a list of routes with another environment."""
+    machineAssets: NotRequired[Sequence[Asset]]
+    """Disks, snapshots, addresses, and images owned independently of any machine."""
     machines: NotRequired[Sequence[Machine]]
     """Machines this environment places things on, each stated whole here and in no other environment."""
     members: NotRequired[Sequence[Member]]
@@ -358,16 +537,30 @@ class Environment(TypedDict):
     """Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records."""
     postgres: NotRequired[Mapping[str, PostgresSetting]]
     """Server-start settings for PostgreSQL instances on machines in this environment."""
+    retireMachines: NotRequired[Sequence[RetireMachine]]
+    """Recorded machines to retire. Omitting a machine from the deployment never retires it."""
     routes: NotRequired[Sequence[Route]]
     """Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives."""
     scheduling: NotRequired[Scheduling]
     """Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated."""
+    secretConfig: NotRequired[str | None]
+    """Name of the selected secrets configuration. When omitted the environment's own name is used."""
     settings: NotRequired[Sequence[Override]]
     """Values of an app's plain settings here, one row per app."""
+    telemetry: NotRequired[Telemetry | None]
+    """Override the telemetry collector for this environment."""
     window: NotRequired[Window | None]
     """Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated."""
     zone: NotRequired[Zone | None]
     """Zone its routes, its directory, and its mail answer under, where a route names no zone of its own."""
+
+type ExistingPolicy = Literal["observe", "adopt", "resize"]
+
+class Exporter(TypedDict):
+    endpoint: str
+    """Exact endpoint for this signal, including its complete path for OTLP over HTTP."""
+    protocol: NotRequired[OtlpProtocol | None]
+    """Transport for this signal. Inherits the collector protocol when omitted."""
 
 type Extension = str | ExtensionNameVersion
 """An extension name from the server catalog, optionally pinned to a PostgreSQL extension version."""
@@ -402,9 +595,26 @@ FormAwsObjectStorage = TypedDict("FormAwsObjectStorage", {"aws.objectStorage": _
 type _FormDigitaloceanSpacesDigitaloceanSpaces = DigitaloceanSpaces
 FormDigitaloceanSpaces = TypedDict("FormDigitaloceanSpaces", {"digitalocean.spaces": _FormDigitaloceanSpacesDigitaloceanSpaces})
 
+class GitHubDelivery(TypedDict):
+    """GitHub delivery settings. An omitted repository and branch use the repository origin and its default branch."""
+
+    branch: NotRequired[str | None]
+    """Production branch, using the repository's default when omitted."""
+    drift: NotRequired[str | None]
+    """Cron schedule for GitHub Actions to inspect drift and expire previews."""
+    preview: NotRequired[PreviewPolicy | None]
+    """Isolated deployments for open pull requests and when to retire them."""
+    production: EnvironmentId
+    """Environment to promote after a revision reaches the production branch."""
+    repository: NotRequired[Repository | None]
+    """Repository owned by the named GitHub user or organization."""
+    runner: NotRequired[str | None]
+    """GitHub Actions runner label for the workflow."""
+
 class GoogleCloudSql(TypedDict):
     """Cloud SQL for PostgreSQL in a Google Cloud project and region."""
 
+    credential: NotRequired[str | None]
     project: str
     """The Google Cloud project ID."""
     region: str
@@ -415,6 +625,8 @@ class GoogleCloudSql(TypedDict):
 class GoogleCompute(TypedDict):
     """A Compute Engine machine type in a Google Cloud project and zone."""
 
+    credential: NotRequired[str | None]
+    """Prefix of the credential variables for this account."""
     machineType: str
     """The Compute Engine machine type name."""
     project: str
@@ -423,15 +635,41 @@ class GoogleCompute(TypedDict):
     """The Compute Engine zone to query."""
 
 class GoogleDnsZone(TypedDict):
+    credential: NotRequired[str | None]
     id: ZoneId
     """The identity of the zone, including its domain."""
     managedZone: str
     """The managed zone name or ID inside the project."""
     project: str
 
+class GoogleLaunch(TypedDict):
+    """Provision a Compute Engine instance and boot disk on a selected network."""
+
+    externalIp: NotRequired[bool]
+    image: str
+    """The source image resource path for the boot disk."""
+    network: NotRequired[str | None]
+    """An existing network resource path. Omit when a subnetwork identifies its network."""
+    private: NotRequired[bool]
+    subnetwork: NotRequired[str | None]
+    user: UserName
+    """The SSH user enrolled through instance metadata."""
+
+class HostingerLaunch(TypedDict):
+    """Order and set up a prepaid VPS in the selected data center."""
+
+    paymentMethod: NotRequired[int | None]
+    postInstallScript: NotRequired[int | None]
+    price: str
+    """The catalog price item ID including the selected currency and prepaid term."""
+    template: int
+    user: NotRequired[UserName]
+
 class HostingerVps(TypedDict):
     """A VPS plan in the Hostinger billing catalog."""
 
+    credential: NotRequired[str | None]
+    """Prefix of the credential variables for this account."""
     dataCenter: NotRequired[int | None]
     """The VPS data center ID. Omit it to discover every VPS data center the account can see."""
     plan: str
@@ -453,6 +691,46 @@ class Image(TypedDict):
 
     reference: str
     """The image, named by digest."""
+
+type IncusEndpoint = IncusEndpointUnix | IncusEndpointHttps
+
+class IncusEndpointUnix(TypedDict):
+    unix: str
+
+class IncusEndpointHttps(TypedDict):
+    https: str
+
+class IncusLaunch(TypedDict):
+    """Provision a virtual machine from an Incus image."""
+
+    image: str
+    """The image fingerprint or alias."""
+    network: NotRequired[str | None]
+    pool: NotRequired[str | None]
+    private: NotRequired[bool | None]
+    """Use the guest's private address. Omit for the usual Incus private network."""
+    profiles: NotRequired[Sequence[str]]
+    remote: NotRequired[str | None]
+    user: NotRequired[UserName]
+
+class IncusMachine(TypedDict):
+    """Capacity borrowed from an Incus project."""
+
+    cpus: NotRequired[int | None]
+    credential: NotRequired[str | None]
+    endpoint: IncusEndpoint
+    memoryBytes: NotRequired[int | None]
+    """VM memory limit in bytes."""
+    project: str
+
+class Ingress(TypedDict):
+    addresses: NotRequired[Sequence[str]]
+    """Stable IPv4 and IPv6 addresses. An empty list asks for the machine's observed public addresses."""
+    certificates: NotRequired[Acme | None]
+    machine: MachineId
+    """The machine holding the stable route endpoint."""
+    ttl: NotRequired[int | None]
+    """Time to live for managed DNS records, in seconds."""
 
 class Instance(TypedDict):
     """An instance a writer names, for a part that needs its own values."""
@@ -529,6 +807,8 @@ class Local(TypedDict):
     """Programs the supervisor of this computer runs directly."""
     docker: NotRequired[Docker]
     """Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts."""
+    members: NotRequired[Sequence[Member]]
+    """Service engines to use on this computer in place of catalog defaults."""
     postgres: NotRequired[Mapping[str, PostgresSetting]]
     """Server-start settings for PostgreSQL instances on this computer."""
 
@@ -550,11 +830,26 @@ class Machine(TypedDict):
     server: NotRequired[Server | None]
     """An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering."""
 
-type Member = Literal["rustfs"]
+class MachineImage(TypedDict):
+    machine: MachineId
+    """A stopped machine whose boot image is captured."""
+    name: str
+
+type Member = Literal["redis", "rustfs"]
 """A member of the catalog that serves its category in place of the category's default."""
 
 type Move = Literal["physical", "logical", "copy", "import"]
 """How a stateful instance moves to another machine or form, from the closed set a writer states one from."""
+
+class Nat(TypedDict):
+    address: NotRequired[str | None]
+    """An allocated, unassigned public IPv4 address from the provider account."""
+    existing: NotRequired[str | None]
+    """Native identity of an existing NAT gateway to adopt."""
+    size: NotRequired[int | None]
+    """Provider plan capacity, for providers that require a sized gateway."""
+    uplink: NotRequired[Ipv4Net | None]
+    """A separate provider subnet with public egress when the gateway must live outside this private subnet."""
 
 type Network = NetworkTailscaleTailnet | NetworkNetbirdNetwork
 """Private access over an existing overlay. Independent of cloud and container networking."""
@@ -563,14 +858,53 @@ type _NetworkTailscaleTailnetFields = NetworkTailscaleTailnetFields
 NetworkTailscaleTailnet = TypedDict("NetworkTailscaleTailnet", {"tailscale.tailnet": _NetworkTailscaleTailnetFields})
 
 class NetworkTailscaleTailnetFields(TypedDict):
+    credential: NotRequired[str | None]
     tailnet: str
 
 type _NetworkNetbirdNetworkFields = NetworkNetbirdNetworkFields
 NetworkNetbirdNetwork = TypedDict("NetworkNetbirdNetwork", {"netbird.network": _NetworkNetbirdNetworkFields})
 
 class NetworkNetbirdNetworkFields(TypedDict):
+    credential: NotRequired[str | None]
     endpoint: str
     """Management API root, including its API path. Hosted and self-managed endpoints use the same contract."""
+
+type NetworkProvider = NetworkProviderAwsVpc | NetworkProviderAzureVirtualNetwork | NetworkProviderDigitaloceanVpc | NetworkProviderGoogleVpc
+"""The provider, account and location of a private network. Supply an existing network ID to adopt it."""
+
+type _NetworkProviderAwsVpcFields = NetworkProviderAwsVpcFields
+NetworkProviderAwsVpc = TypedDict("NetworkProviderAwsVpc", {"aws.vpc": _NetworkProviderAwsVpcFields})
+
+class NetworkProviderAwsVpcFields(TypedDict):
+    credential: NotRequired[str | None]
+    existing: NotRequired[str | None]
+    region: str
+
+type _NetworkProviderAzureVirtualNetworkFields = NetworkProviderAzureVirtualNetworkFields
+NetworkProviderAzureVirtualNetwork = TypedDict("NetworkProviderAzureVirtualNetwork", {"azure.virtualNetwork": _NetworkProviderAzureVirtualNetworkFields})
+
+class NetworkProviderAzureVirtualNetworkFields(TypedDict):
+    credential: NotRequired[str | None]
+    existing: NotRequired[str | None]
+    region: str
+    resourceGroup: str
+    subscription: str
+
+type _NetworkProviderDigitaloceanVpcFields = NetworkProviderDigitaloceanVpcFields
+NetworkProviderDigitaloceanVpc = TypedDict("NetworkProviderDigitaloceanVpc", {"digitalocean.vpc": _NetworkProviderDigitaloceanVpcFields})
+
+class NetworkProviderDigitaloceanVpcFields(TypedDict):
+    credential: NotRequired[str | None]
+    existing: NotRequired[str | None]
+    region: str
+
+type _NetworkProviderGoogleVpcFields = NetworkProviderGoogleVpcFields
+NetworkProviderGoogleVpc = TypedDict("NetworkProviderGoogleVpc", {"google.vpc": _NetworkProviderGoogleVpcFields})
+
+class NetworkProviderGoogleVpcFields(TypedDict):
+    credential: NotRequired[str | None]
+    existing: NotRequired[str | None]
+    project: str
 
 class Objects(TypedDict):
     """A bucket an app requests by its name, or by how its objects are served and kept, each option set with the engine's admin key and held by every form of object storage."""
@@ -583,6 +917,10 @@ class Objects(TypedDict):
     """Name of the bucket, under which the backend owns it."""
     public: NotRequired[bool]
     """Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated."""
+
+type Once = bool | Seed
+
+type OtlpProtocol = Literal["grpc", "http/protobuf", "http/json"]
 
 class Override(TypedDict):
     """Values of one app's plain settings in an environment."""
@@ -633,6 +971,12 @@ class Postgres(TypedDict):
 type PostgresSetting = str | int | bool
 """A PostgreSQL setting. Use text for units, lists, decimal values and other PostgreSQL syntax."""
 
+class PreviewPolicy(TypedDict):
+    environment: EnvironmentId
+    """Named environment to use as the preview template."""
+    lifetime: Duration
+    """Maximum lifetime from pull request creation."""
+
 class Process(TypedDict):
     """A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits."""
 
@@ -646,8 +990,8 @@ class Process(TypedDict):
     """When a copy counts as ready, and how it stops: ready once started unless stated."""
     memory: NotRequired[Size | None]
     """Memory one copy needs, and may hold: no limit unless stated."""
-    once: NotRequired[bool]
-    """Whether it runs once per release, to completion, in place of running continuously: `false` unless stated."""
+    once: NotRequired[Once]
+    """Run continuously, once per release, or once for the database named by an app-local PostgreSQL request."""
     port: NotRequired[int | None]
     """Port it listens on, which a route reaches: none unless stated, so no route reaches it."""
 
@@ -659,15 +1003,12 @@ class ProcessReference(TypedDict):
     process: str
     """Its name under that app's `processes`."""
 
-class Queue(TypedDict):
-    """A queue an app requests by its name, its retention, its database, or more, each stated with a value: the backend's where it states a name, and its app's alone otherwise."""
-
-    database: NotRequired[str | RequestPostgres]
-    """The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own."""
-    name: NotRequired[ReadOnly[str]]
-    """Name of the queue, under which the backend owns it."""
-    retention: NotRequired[Duration]
-    """How long finished and dead work is kept: 7 days unless stated."""
+type _QueueDatabase = str | RequestPostgres
+type _QueueFrom = str | RequestPostgres
+type _QueueName = str
+type _QueueRetention = Duration
+Queue = TypedDict("Queue", {"database": NotRequired[_QueueDatabase], "from": NotRequired[_QueueFrom], "name": NotRequired[ReadOnly[_QueueName]], "retention": NotRequired[_QueueRetention]})
+"""A queue an app requests by its name, its retention, its database, or more, each stated with a value: the backend's where it states a name, and its app's alone otherwise."""
 
 class QueueName(Queue):
     name: ReadOnly[str]
@@ -718,8 +1059,12 @@ type Redirect = str
 type Renew = Literal["activity"]
 """What renews an expiring container's time."""
 
-type Request = RequestPostgres | RequestBucket | Literal["cache", "kv", "queue"] | RequestStream | RequestQueue | RequestReceive | RequestIdentity
-"""A share of a part an app requests: unnamed, it is private to its app, and a named bucket or queue belongs to the backend."""
+class Repository(TypedDict):
+    name: str
+    owner: str
+
+type Request = RequestPostgres | RequestBucket | Literal["cache", "kv", "queue"] | RequestStream | RequestQueue | RequestReceive | RequestIdentity | ProcessReference
+"""A service share or process reference. An unnamed share is private to its app. A named bucket or queue belongs to the backend."""
 
 class RequestPostgres(TypedDict):
     """A PostgreSQL database."""
@@ -751,12 +1096,31 @@ class RequestIdentity(TypedDict):
 
     identity: Identity
 
+class ReservedAddress(TypedDict):
+    attachment: NotRequired[AddressAttachment | None]
+    credential: NotRequired[str | None]
+    name: str
+    resource_group: NotRequired[str | None]
+    """Azure resource group for the public address. Omit elsewhere."""
+    scope: MachineId
+    """Machine capacity identifying the provider and location of this address."""
+    source: AddressSource
+
 type Restart = Literal["never", "on-failure", "always"]
 """Whether a kept thing starts again after it exits."""
+
+class RetireMachine(TypedDict):
+    capacity: Capacity
+    """The account and location of the recorded machine."""
+    machine: MachineId
+    providerId: str
+    """The native resource identity to retire. It must be recorded under this environment's ownership."""
+    storage: NotRequired[StorageDisposition]
 
 class Route(TypedDict):
     """A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory."""
 
+    edge: NotRequired[cloudflare.Edge | None]
     path: NotRequired[str | None]
     """Path from `/` it answers under, every path below it included: `/` unless stated."""
     subdomain: NotRequired[str | None]
@@ -765,10 +1129,12 @@ class Route(TypedDict):
     """What it reaches, at that thing's `port`."""
     timeout: NotRequired[Duration | None]
     """How long the reverse proxy waits for an answer: its member's own unless stated."""
+    visibility: NotRequired[Visibility]
     zone: NotRequired[Zone | None]
     """Zone it answers under, where it is another than its environment's."""
 
 class Route53Zone(TypedDict):
+    credential: NotRequired[str | None]
     hostedZone: str
     """The Route 53 hosted zone ID, which distinguishes zones with the same domain."""
     id: ZoneId
@@ -778,6 +1144,8 @@ class Route53Zone(TypedDict):
 
 class S3Compatible(TypedDict):
     bucket: str
+    credential: NotRequired[str | None]
+    """Prefix for this bucket's S3 credentials."""
     endpoint: str
     region: str
 
@@ -787,7 +1155,13 @@ type Scheduling = Literal["machine", "cluster"]
 type Scope = Literal["user", "system"]
 """Whose supervisor runs a daemon."""
 
-type Server = ServerExisting | ServerDigitaloceanDroplet
+class Seed(TypedDict):
+    seed: SeedTarget
+
+class SeedTarget(TypedDict):
+    database: str | RequestPostgres
+
+type Server = ServerExisting | ServerDigitaloceanDroplet | ServerAwsInstance | ServerGoogleInstance | ServerAzureVm | ServerHostingerOrder | ServerIncusInstance
 """A server that supplies a machine's declared provider capacity."""
 
 class ServerExisting(TypedDict):
@@ -796,6 +1170,7 @@ class ServerExisting(TypedDict):
 class ServerExistingFields(TypedDict):
     id: str
     """The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID."""
+    policy: NotRequired[ExistingPolicy]
     port: NotRequired[int]
     private: NotRequired[bool]
     """Use a private address reachable from the engine."""
@@ -808,8 +1183,25 @@ class ServerDigitaloceanDropletFields(TypedDict):
     image: str
     """An image slug or numeric ID in the declared region."""
     ipv6: NotRequired[bool]
+    subnet: NotRequired[str | None]
+    """An existing subnet UUID. Omit when a declared subnet assigns this machine."""
     vpc: NotRequired[str | None]
     """VPC UUID. Omit to use the regional default VPC."""
+
+type _ServerAwsInstanceAwsInstance = AwsLaunch
+ServerAwsInstance = TypedDict("ServerAwsInstance", {"aws.instance": _ServerAwsInstanceAwsInstance})
+
+type _ServerGoogleInstanceGoogleInstance = GoogleLaunch
+ServerGoogleInstance = TypedDict("ServerGoogleInstance", {"google.instance": _ServerGoogleInstanceGoogleInstance})
+
+type _ServerAzureVmAzureVm = AzureLaunch
+ServerAzureVm = TypedDict("ServerAzureVm", {"azure.vm": _ServerAzureVmAzureVm})
+
+type _ServerHostingerOrderHostingerOrder = HostingerLaunch
+ServerHostingerOrder = TypedDict("ServerHostingerOrder", {"hostinger.order": _ServerHostingerOrderHostingerOrder})
+
+type _ServerIncusInstanceIncusInstance = IncusLaunch
+ServerIncusInstance = TypedDict("ServerIncusInstance", {"incus.instance": _ServerIncusInstanceIncusInstance})
 
 type Setting = SettingSetting | Literal["secret"]
 """A setting an app reads: a plain value with its default, or a secret the secret store holds."""
@@ -824,6 +1216,22 @@ type Signal = Literal["HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM", "WIN
 
 type Size = str
 """A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`)."""
+
+type SnapshotSource = SnapshotSourceCopyDisk | SnapshotSourceAdoptSnapshot
+
+class SnapshotSourceCopyDisk(TypedDict):
+    copyDisk: SnapshotSourceCopyDiskFields
+
+class SnapshotSourceCopyDiskFields(TypedDict):
+    disk: str
+
+class SnapshotSourceAdoptSnapshot(TypedDict):
+    adoptSnapshot: SnapshotSourceAdoptSnapshotFields
+
+class SnapshotSourceAdoptSnapshotFields(TypedDict):
+    credential: NotRequired[str | None]
+    id: str
+    scope: MachineId
 
 type Source = SourceFiles | SourceImage | Base
 """What an app's image is built from: a project folder on a named base, a folder of files, or an image by digest."""
@@ -854,7 +1262,7 @@ type Start = Literal["boot", "login", "manual"]
 class StaticRoute(TypedDict):
     to: IpNet
     via: MachineId
-    """The next hop, a machine attached to this subnet."""
+    """The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet."""
 
 class Steady(TypedDict):
     """How an app process is kept, as its writer departs from no probe and a stop's own defaults.
@@ -875,6 +1283,8 @@ class Stop(TypedDict):
     within: NotRequired[Duration]
     """How long it may take to exit before it is killed: 10 seconds unless stated."""
 
+type StorageDisposition = Literal["retain", "delete"]
+
 class Stream(TypedDict):
     """How long a stream keeps an entry no group read, each send trimming by it."""
 
@@ -891,8 +1301,29 @@ class Structure(TypedDict):
 
 class Subnet(TypedDict):
     cidr: IpNet
+    existing: NotRequired[str | None]
+    """Native identity of an existing subnet to adopt."""
+    location: NotRequired[str | None]
+    """Provider availability zone or region for this subnet."""
     machines: NotRequired[Sequence[MachineId]]
+    nat: NotRequired[Nat | None]
+    """Managed IPv4 outbound translation for this subnet, with an optional fixed address."""
     routes: NotRequired[Sequence[StaticRoute]]
+
+class Telemetry(TypedDict):
+    endpoint: str
+    """Collector base URL. HTTP exporters append the path for each signal."""
+    logs: NotRequired[Exporter | None]
+    metrics: NotRequired[Exporter | None]
+    protocol: NotRequired[OtlpProtocol | None]
+    """Export transport. Defaults to OTLP over HTTP with binary protobuf."""
+    traces: NotRequired[Exporter | None]
+
+class Tunnel(TypedDict):
+    cache: NotRequired[bool]
+    """Enable Cloudflare caching where the origin's response permits it."""
+    credential: NotRequired[str | None]
+    """Credential prefix for the account managing this tunnel."""
 
 type UserName = str
 """Name of a user of a host: one a daemon runs as, or one a machine is reached as."""
@@ -901,7 +1332,12 @@ class VirtualNetwork(TypedDict):
     blocks: Sequence[IpNet]
     """Disjoint IPv4 or IPv6 CIDR blocks in this routing domain."""
     name: str
+    peers: NotRequired[Sequence[str]]
+    """Other networks in this environment with an explicit peering relationship. One declaration owns each pair."""
+    provider: NotRequired[NetworkProvider | None]
     subnets: NotRequired[Sequence[Subnet]]
+
+type Visibility = Literal["public", "private"]
 
 type Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 """A day of the week, by its first three letters."""
@@ -926,7 +1362,7 @@ type _ZoneCloudflareZoneCloudflareZone = CloudflareZone
 ZoneCloudflareZone = TypedDict("ZoneCloudflareZone", {"cloudflare.zone": _ZoneCloudflareZoneCloudflareZone})
 """A Cloudflare zone, resolved by exact domain and optional account."""
 
-type _ZoneDigitaloceanZoneDigitaloceanZone = DomainZone
+type _ZoneDigitaloceanZoneDigitaloceanZone = DigitaloceanZone
 ZoneDigitaloceanZone = TypedDict("ZoneDigitaloceanZone", {"digitalocean.zone": _ZoneDigitaloceanZoneDigitaloceanZone})
 """A DNS domain in the DigitalOcean account authorized by the credential."""
 
@@ -945,18 +1381,31 @@ ZoneAzureDns = TypedDict("ZoneAzureDns", {"azure.dns": _ZoneAzureDnsAzureDns})
 class ZoneExternalZone(TypedDict):
     """An externally managed domain, observed through DNS without a provider credential."""
 
-    externalZone: DomainZone
+    externalZone: ZoneExternalZoneFields
+
+class ZoneExternalZoneFields(TypedDict):
+    id: ZoneId
+    """The identity of the zone, including its domain."""
+
+def acme(email: str, /, *, directory: str | None | EllipsisType = ...) -> Acme:
+    return _kernel.written({"email": email, **({"directory": None if directory is None else directory} if not (isinstance(directory, EllipsisType)) else {})})
+
+def allocate_address(family: AddressFamily, /) -> AddressSourceAllocateAddress:
+    return _kernel.written({"allocateAddress": {"family": family}})
+
+def adopt_address(id: str, /) -> AddressSourceAdoptAddress:
+    return _kernel.written({"adoptAddress": {"id": id}})
 
 class AppProcesses(App):
     processes: ReadOnly[Mapping[str, _kernel.Row[ProcessReference]]]
 
 @overload
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = None, processes: Mapping[str, Process], settings: Mapping[str, Setting] | None = None) -> AppProcesses:
+def app(name: str, source: Source, /, *, needs: Mapping[str, Request | _kernel.Row[ProcessReference]] | None = None, processes: Mapping[str, Process], settings: Mapping[str, Setting] | None = None) -> AppProcesses:
     ...
 @overload
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
+def app(name: str, source: Source, /, *, needs: Mapping[str, Request | _kernel.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     ...
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
+def app(name: str, source: Source, /, *, needs: Mapping[str, Request | _kernel.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     """An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
 
     Args:
@@ -966,9 +1415,21 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = N
         processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
         settings: Each setting this app reads, under its key.
     """
-    return _kernel.written({"id": AppId(_kernel.named("app", name, "app", "name")), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"needs": _kernel.keyed(needs, needs, [[None, "queue", "database"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"]])} if needs is not None else {}), **({"processes": cast(Mapping[str, _kernel.Row[ProcessReference]], _kernel.attach(processes, lambda key: {"app": AppId(_kernel.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if processes is not None else {}), **({"settings": settings} if settings is not None else {})})
+    return _kernel.written({"id": AppId(_kernel.named("app", name, "app", "name")), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"needs": _kernel.keyed(_kernel.project(needs), needs, [[None, "queue", "database"], [None, "queue", "from"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"], [None, "receive", "queue", "queue", "from"]])} if not (needs is None) else {}), **({"processes": cast(Mapping[str, _kernel.Row[ProcessReference]], _kernel.attach(_kernel.keyed(processes, needs, [[None, "once", "seed", "database"]]), lambda key: {"app": AppId(_kernel.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if not (processes is None) else {}), **({"settings": settings} if not (settings is None) else {})})
 
-def node(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseNode:
+def disk(name: str, scope: Machine, source: DiskSource, /, *, attachment: DiskAttachment | None | EllipsisType = ..., credential: str | None | EllipsisType = ..., placement: DiskPlacement | None | EllipsisType = ...) -> AssetDisk:
+    return _kernel.written({"disk": {"name": name, "scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "disk", "scope")), "source": source, **({"attachment": None if attachment is None else attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {}), **({"placement": None if placement is None else placement} if not (isinstance(placement, EllipsisType)) else {})}})
+
+def disk_snapshot(name: str, source: SnapshotSource, /) -> AssetDiskSnapshot:
+    return _kernel.written({"diskSnapshot": {"name": name, "source": source}})
+
+def reserved_address(name: str, scope: Machine, source: AddressSource, /, *, attachment: AddressAttachment | None | EllipsisType = ..., credential: str | None | EllipsisType = ..., resource_group: str | None | EllipsisType = ...) -> AssetReservedAddress:
+    return _kernel.written({"reservedAddress": {"name": name, "scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "reserved_address", "scope")), "source": source, **({"attachment": None if attachment is None else attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {}), **({"resource_group": None if resource_group is None else resource_group} if not (isinstance(resource_group, EllipsisType)) else {})}})
+
+def machine_image(name: str, machine: Machine, /) -> AssetMachineImage:
+    return _kernel.written({"machineImage": {"name": name, "machine": cast(MachineId, _kernel.refer(machine, _kernel.Accepted(kinds=("machine",)), "machine_image", "machine"))}})
+
+def node(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseNode:
     """A package folder of a pnpm workspace.
 
     Args:
@@ -977,9 +1438,9 @@ def node(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return _kernel.written({"node": {"folder": folder, **({"build": build} if build is not None else {}), **({"cache": cache} if cache is not None else {}), **({"env": env} if env is not None else {})}})
+    return _kernel.written({"node": {"folder": folder, **({"build": None if build is None else build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
-def python(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BasePython:
+def python(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BasePython:
     """A project folder of a uv workspace.
 
     Args:
@@ -988,9 +1449,9 @@ def python(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequenc
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return _kernel.written({"python": {"folder": folder, **({"build": build} if build is not None else {}), **({"cache": cache} if cache is not None else {}), **({"env": env} if env is not None else {})}})
+    return _kernel.written({"python": {"folder": folder, **({"build": None if build is None else build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
-def dotnet(project: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
+def dotnet(project: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
     """A .NET project file.
 
     Args:
@@ -999,9 +1460,9 @@ def dotnet(project: str, /, *, build: Sequence[str] | None = None, cache: Sequen
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return _kernel.written({"dotnet": {"project": project, **({"build": build} if build is not None else {}), **({"cache": cache} if cache is not None else {}), **({"env": env} if env is not None else {})}})
+    return _kernel.written({"dotnet": {"project": project, **({"build": None if build is None else build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
-def rust(folder: str, /, *, bin: str | None = None, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseRust:
+def rust(folder: str, /, *, bin: str | None | EllipsisType = ..., build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseRust:
     """A crate folder of a Cargo workspace.
 
     Args:
@@ -1011,15 +1472,19 @@ def rust(folder: str, /, *, bin: str | None = None, build: Sequence[str] | None 
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return _kernel.written({"rust": {"folder": folder, **({"bin": bin} if bin is not None else {}), **({"build": build} if build is not None else {}), **({"cache": cache} if cache is not None else {}), **({"env": env} if env is not None else {})}})
+    return _kernel.written({"rust": {"folder": folder, **({"bin": None if bin is None else bin} if not (isinstance(bin, EllipsisType)) else {}), **({"build": None if build is None else build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def file(file: str, /) -> BinaryFile:
     """A file the engine uploads, by its path."""
     return _kernel.written({"file": file})
 
-def s3_compatible(bucket: str, /, *, endpoint: str, region: str) -> BucketS3Compatible:
-    """An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match."""
-    return _kernel.written({"s3.compatible": {"bucket": bucket, "endpoint": endpoint, "region": region}})
+def s3_compatible(bucket: str, /, *, credential: str | None | EllipsisType = ..., endpoint: str, region: str) -> BucketS3Compatible:
+    """An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match.
+
+    Args:
+        credential: Prefix for this bucket's S3 credentials.
+    """
+    return _kernel.written({"s3.compatible": {"bucket": bucket, **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {}), "endpoint": endpoint, "region": region}})
 
 def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> CapacitySsh:
     """A machine a project owns, reached over SSH.
@@ -1029,9 +1494,9 @@ def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> 
         port: TCP port of its SSH server: 22 unless stated.
         user: User it is reached as: `root` unless stated.
     """
-    return _kernel.written({"ssh": {"host": host, **({"port": port} if port is not None else {}), **({"user": user} if user is not None else {})}})
+    return _kernel.written({"ssh": {"host": host, **({"port": port} if not (port is None) else {}), **({"user": user} if not (user is None) else {})}})
 
-def container(name: str, /, *, command: Sequence[str] | None = None, env: Mapping[str, str] | None = None, image: str, keep: Keep | None = None, lifetime: Lifetime | None = None, logs: Logs | None = None, port: int | None = None) -> Container:
+def container(name: str, /, *, command: Sequence[str] | None | EllipsisType = ..., env: Mapping[str, str] | None = None, image: str, keep: Keep | None = None, lifetime: Lifetime | None = None, logs: Logs | None = None, port: int | None | EllipsisType = ...) -> Container:
     """A Docker container for any purpose, with a lifetime.
 
     Args:
@@ -1044,9 +1509,9 @@ def container(name: str, /, *, command: Sequence[str] | None = None, env: Mappin
         logs: Its output, which Docker's `json-file` driver writes and rotates.
         port: Port it listens on, which a route to it and a `ready` probe naming no port reach.
     """
-    return _kernel.written({"id": ContainerId(_kernel.named("container", name, "container", "name")), **({"command": command} if command is not None else {}), **({"env": env} if env is not None else {}), "image": image, **({"keep": keep} if keep is not None else {}), **({"lifetime": lifetime} if lifetime is not None else {}), **({"logs": logs} if logs is not None else {}), **({"port": port} if port is not None else {})})
+    return _kernel.written({"id": ContainerId(_kernel.named("container", name, "container", "name")), **({"command": None if command is None else command} if not (isinstance(command, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), "image": image, **({"keep": keep} if not (keep is None) else {}), **({"lifetime": lifetime} if not (lifetime is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"port": None if port is None else port} if not (isinstance(port, EllipsisType)) else {})})
 
-def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: WorkingDirectory | None = None, env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None = None, user: UserName | None = None) -> Daemon:
+def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: WorkingDirectory | None | EllipsisType = ..., env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None | EllipsisType = ..., user: UserName | None | EllipsisType = ...) -> Daemon:
     """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
 
     Args:
@@ -1062,51 +1527,74 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
         scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
         user: User it runs as, under system scope: root unless stated.
     """
-    return _kernel.written({"id": DaemonId(_kernel.named("daemon", name, "daemon", "name")), **({"after": cast(Sequence[DaemonId], _kernel.refer(after, _kernel.Accepted(each=_kernel.Accepted(kinds=("daemon",))), "daemon", "after"))} if after is not None else {}), **({"binary": binary} if binary is not None else {}), "command": command, **({"cwd": cwd} if cwd is not None else {}), **({"env": env} if env is not None else {}), **({"keep": keep} if keep is not None else {}), **({"limits": limits} if limits is not None else {}), **({"logs": logs} if logs is not None else {}), **({"scope": scope} if scope is not None else {}), **({"user": user} if user is not None else {})})
+    return _kernel.written({"id": DaemonId(_kernel.named("daemon", name, "daemon", "name")), **({"after": cast(Sequence[DaemonId], _kernel.refer(after, _kernel.Accepted(each=_kernel.Accepted(kinds=("daemon",))), "daemon", "after"))} if not (after is None) else {}), **({"binary": binary} if not (binary is None) else {}), "command": command, **({"cwd": None if cwd is None else cwd} if not (isinstance(cwd, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), **({"keep": keep} if not (keep is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"scope": None if scope is None else scope} if not (isinstance(scope, EllipsisType)) else {}), **({"user": None if user is None else user} if not (isinstance(user, EllipsisType)) else {})})
 
-def backend(backend: str, /, *, apps: Sequence[App] | None = None, environments: Sequence[Environment] | None = None, forms: Sequence[Form] | None = None, local: Local | None = None, network: Network | None = None, state: Bucket | None = None, timeout: Duration | None = None) -> Document:
+def new_disk(size: Size, /) -> DiskSourceNewDisk:
+    return _kernel.written({"newDisk": {"size": size}})
+
+def adopt_disk(id: str, /, *, size: Size | None | EllipsisType = ...) -> DiskSourceAdoptDisk:
+    return _kernel.written({"adoptDisk": {"id": id, **({"size": None if size is None else size} if not (isinstance(size, EllipsisType)) else {})}})
+
+def restore_disk(snapshot: str, size: Size, /) -> DiskSourceRestoreDisk:
+    return _kernel.written({"restoreDisk": {"snapshot": snapshot, "size": size}})
+
+def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: github.Delivery | None | EllipsisType = ..., environments: Sequence[Environment] | None = None, forms: Sequence[Form] | None = None, local: Local | None = None, network: Network | None | EllipsisType = ..., state: Bucket | None | EllipsisType = ..., telemetry: Telemetry | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Document:
     """One backend as its definition printed it, holding what its writer stated and nothing else.
 
     Args:
         backend: Name of the backend, which marks everything made for it.
         apps: Apps of the backend, each of which every environment runs unless it narrows its apps.
+        delivery: How a code host promotes revisions and manages previews for this backend.
         environments: Environments of the backend beside `local`.
         forms: Default hosted services for environments. Each environment may override a category or slot.
         local: This computer, an environment every backend has whether or not it is stated.
         network: Private connectivity shared across machines and CI.
         state: An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host.
+        telemetry: Default OpenTelemetry export destination for application processes.
         timeout: How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
 
             Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
     """
-    return _kernel.written({"backend": backend, **({"apps": apps} if apps is not None else {}), **({"environments": environments} if environments is not None else {}), **({"forms": forms} if forms is not None else {}), **({"local": local} if local is not None else {}), **({"network": network} if network is not None else {}), "schema": _version.version, **({"state": state} if state is not None else {}), **({"timeout": timeout} if timeout is not None else {})}, _kernel.Declared)
+    return _kernel.written({"backend": backend, **({"apps": apps} if not (apps is None) else {}), **({"delivery": None if delivery is None else delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"environments": environments} if not (environments is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": None if network is None else network} if not (isinstance(network, EllipsisType)) else {}), "schema": _version.version, **({"state": None if state is None else state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": None if telemetry is None else telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": None if timeout is None else timeout} if not (isinstance(timeout, EllipsisType)) else {})}, _kernel.Declared)
 
-def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Bucket | None = None, containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, instances: Sequence[Instance] | None = None, label: str | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, settings: Sequence[Override] | None = None, window: Window | None = None, zone: Zone | None = None) -> Environment:
+def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, ingress: Ingress | None | EllipsisType = ..., instances: Sequence[Instance] | None = None, label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
     """An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.
 
     Args:
         name: Identity of this environment: `environment:` and the name its writer chose, which is never `local`.
         apps: Apps of the backend that run here, at least one: every app unless stated.
         backup: Bucket every stateful part of this environment backs up into, where the plan warns of none.
+        backup_policy: Scheduled backup frequency and retained copies.
         containers: Containers of this environment.
         daemons: Programs a host's supervisor runs here.
         forms: Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`.
+        ingress: Stable entry point for routes in this environment.
         instances: Instances that need their own values, each replacing the instance its member derives here.
         label: Name prefixing each of its names, so it shares a zone and a list of routes with another environment.
+        machine_assets: Disks, snapshots, addresses, and images owned independently of any machine.
         machines: Machines this environment places things on, each stated whole here and in no other environment.
         members: Member serving each category in place of the catalog's default.
         networks: Private address spaces, subnet membership and static routes. Each network has its own routing table.
         place: Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records.
         postgres: Server-start settings for PostgreSQL instances on machines in this environment.
+        retire_machines: Recorded machines to retire. Omitting a machine from the deployment never retires it.
         routes: Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.
         scheduling: Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated.
+        secret_config: Name of the selected secrets configuration. When omitted the environment's own name is used.
         settings: Values of an app's plain settings here, one row per app.
+        telemetry: Override the telemetry collector for this environment.
         window: Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated.
         zone: Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.
     """
-    return _kernel.written({"id": EnvironmentId(_kernel.named("environment", name, "environment", "name")), **({"apps": cast(Sequence[AppId], _kernel.refer(apps, _kernel.Accepted(each=_kernel.Accepted(kinds=("app",))), "environment", "apps"))} if apps is not None else {}), **({"backup": backup} if backup is not None else {}), **({"containers": containers} if containers is not None else {}), **({"daemons": daemons} if daemons is not None else {}), **({"forms": forms} if forms is not None else {}), **({"instances": instances} if instances is not None else {}), **({"label": label} if label is not None else {}), **({"machines": machines} if machines is not None else {}), **({"members": members} if members is not None else {}), **({"networks": networks} if networks is not None else {}), **({"place": place} if place is not None else {}), **({"postgres": postgres} if postgres is not None else {}), **({"routes": routes} if routes is not None else {}), **({"scheduling": scheduling} if scheduling is not None else {}), **({"settings": settings} if settings is not None else {}), **({"window": window} if window is not None else {}), **({"zone": zone} if zone is not None else {})})
+    return _kernel.written({"id": EnvironmentId(_kernel.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], _kernel.refer(apps, _kernel.Accepted(each=_kernel.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": None if backup is None else backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": None if backup_policy is None else backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"containers": containers} if not (containers is None) else {}), **({"daemons": daemons} if not (daemons is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"ingress": None if ingress is None else ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"instances": instances} if not (instances is None) else {}), **({"label": None if label is None else label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"machines": machines} if not (machines is None) else {}), **({"members": members} if not (members is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": None if secret_config is None else secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": None if telemetry is None else telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": None if window is None else window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": None if zone is None else zone} if not (isinstance(zone, EllipsisType)) else {})})
 
-def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], name: str, /, *, major: int | None = None, move: Move | None = None, serves: Sequence[InstanceServesItemQueue | App] | None = None) -> Instance:
+def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None | EllipsisType = ...) -> Exporter:
+    return _kernel.written({"endpoint": endpoint, **({"protocol": None if protocol is None else protocol} if not (isinstance(protocol, EllipsisType)) else {})})
+
+def ingress(machine: Machine, /, *, addresses: Sequence[str] | None = None, certificates: Acme | None | EllipsisType = ..., ttl: int | None | EllipsisType = ...) -> Ingress:
+    return _kernel.written({"machine": cast(MachineId, _kernel.refer(machine, _kernel.Accepted(kinds=("machine",)), "ingress", "machine")), **({"addresses": addresses} if not (addresses is None) else {}), **({"certificates": None if certificates is None else certificates} if not (isinstance(certificates, EllipsisType)) else {}), **({"ttl": None if ttl is None else ttl} if not (isinstance(ttl, EllipsisType)) else {})})
+
+def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], name: str, /, *, major: int | None | EllipsisType = ..., move: Move | None | EllipsisType = ..., serves: Sequence[InstanceServesItemQueue | App] | None | EllipsisType = ...) -> Instance:
     """An instance a writer names, for a part that needs its own values.
 
     Args:
@@ -1116,26 +1604,26 @@ def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket]
         move: Method of the move a change of its machine or form takes, in place of the method the plan derives.
         serves: Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.
     """
-    return _kernel.written({"part": cast(Part, _kernel.refer(part, _kernel.Accepted(builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "instance", "part")), "id": InstanceId(_kernel.named("instance", name, "instance", "name")), **({"major": major} if major is not None else {}), **({"move": move} if move is not None else {}), **({"serves": cast(Sequence[InstanceServesItemQueue | AppId], _kernel.refer(serves, _kernel.Accepted(each=_kernel.Accepted(kinds=("app",), tags=("queue",))), "instance", "serves"))} if serves is not None else {})})
+    return _kernel.written({"part": cast(Part, _kernel.refer(part, _kernel.Accepted(builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "instance", "part")), "id": InstanceId(_kernel.named("instance", name, "instance", "name")), **({"major": None if major is None else major} if not (isinstance(major, EllipsisType)) else {}), **({"move": None if move is None else move} if not (isinstance(move, EllipsisType)) else {}), **({"serves": None if serves is None else cast(Sequence[InstanceServesItemQueue | AppId], _kernel.refer(serves, _kernel.Accepted(each=_kernel.Accepted(kinds=("app",), tags=("queue",))), "instance", "serves"))} if not (isinstance(serves, EllipsisType)) else {})})
 
 def ephemeral() -> Literal["ephemeral"]:
     """Removed when it stops, or when its session's last connection closes."""
     return _kernel.written("ephemeral")
 
-def expiring(time: Duration, /, *, renew: Renew | None = None) -> LifetimeExpiring:
+def expiring(time: Duration, /, *, renew: Renew | None | EllipsisType = ...) -> LifetimeExpiring:
     """Removed once a time passes, which a stated condition renews.
 
     Args:
         time: Time until it is removed.
         renew: What renews that time.
     """
-    return _kernel.written({"expiring": {"time": time, **({"renew": renew} if renew is not None else {})}})
+    return _kernel.written({"expiring": {"time": time, **({"renew": None if renew is None else renew} if not (isinstance(renew, EllipsisType)) else {})}})
 
 def stable() -> Literal["stable"]:
     """Removed by a stated act of a person alone."""
     return _kernel.written("stable")
 
-def machine(name: str, capacity: Capacity, /, *, server: Server | None = None) -> Machine:
+def machine(name: str, capacity: Capacity, /, *, server: Server | None | EllipsisType = ...) -> Machine:
     """A machine of an environment, and what it runs on.
 
     Args:
@@ -1143,11 +1631,18 @@ def machine(name: str, capacity: Capacity, /, *, server: Server | None = None) -
         capacity: What it runs on: a server a vendor rents, or a machine a project owns.
         server: An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.
     """
-    return _kernel.written({"id": MachineId(_kernel.named("machine", name, "machine", "name")), "capacity": capacity, **({"server": server} if server is not None else {})})
+    return _kernel.written({"id": MachineId(_kernel.named("machine", name, "machine", "name")), "capacity": capacity, **({"server": None if server is None else server} if not (isinstance(server, EllipsisType)) else {})})
+
+def redis() -> Literal["redis"]:
+    """Use Redis for cache and durable key-value storage."""
+    return _kernel.written("redis")
 
 def rustfs() -> Literal["rustfs"]:
     """The member `rustfs`, for object storage."""
     return _kernel.written("rustfs")
+
+def nat(*, address: str | None | EllipsisType = ..., existing: str | None | EllipsisType = ..., size: int | None | EllipsisType = ..., uplink: Ipv4Net | None | EllipsisType = ...) -> Nat:
+    return _kernel.written({**({"address": None if address is None else address} if not (isinstance(address, EllipsisType)) else {}), **({"existing": None if existing is None else existing} if not (isinstance(existing, EllipsisType)) else {}), **({"size": None if size is None else size} if not (isinstance(size, EllipsisType)) else {}), **({"uplink": None if uplink is None else uplink} if not (isinstance(uplink, EllipsisType)) else {})})
 
 def override(app: App, values: Mapping[str, str], /) -> Override:
     """Values of one app's plain settings in an environment.
@@ -1158,7 +1653,7 @@ def override(app: App, values: Mapping[str, str], /) -> Override:
     """
     return _kernel.written({"app": cast(AppId, _kernel.refer(app, _kernel.Accepted(kinds=("app",)), "override", "app")), "values": values})
 
-def place(thing: _kernel.Row[ProcessReference] | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | Form | None = None, replicas: int | None = None) -> Place:
+def place(thing: _kernel.Row[ProcessReference] | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | Form | None | EllipsisType = ..., replicas: int | None | EllipsisType = ...) -> Place:
     """Where a thing of an environment runs, and how many copies run.
 
     Args:
@@ -1166,9 +1661,9 @@ def place(thing: _kernel.Row[ProcessReference] | Container | Daemon | Instance |
         on: Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated.
         replicas: How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated.
     """
-    return _kernel.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, _kernel.refer(thing, _kernel.Accepted(kinds=("container", "daemon", "instance"), rows=True, builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "place", "thing")), **({"on": cast(MachineId | Sequence[MachineId] | Form, _kernel.refer(on, _kernel.Accepted(kinds=("machine",), words=("cloudflare.r2", "doppler.project"), tags=("aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"), each=_kernel.Accepted(kinds=("machine",))), "place", "on"))} if on is not None else {}), **({"replicas": replicas} if replicas is not None else {})})
+    return _kernel.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, _kernel.refer(thing, _kernel.Accepted(kinds=("container", "daemon", "instance"), rows=True, builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "place", "thing")), **({"on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, _kernel.refer(on, _kernel.Accepted(kinds=("machine",), words=("cloudflare.r2", "doppler.project"), tags=("aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"), each=_kernel.Accepted(kinds=("machine",))), "place", "on"))} if not (isinstance(on, EllipsisType)) else {}), **({"replicas": None if replicas is None else replicas} if not (isinstance(replicas, EllipsisType)) else {})})
 
-def postgres(*, extensions: Sequence[Extension] | None = None, settings: Mapping[str, PostgresSetting] | None = None, structure: str | Structure | None = None) -> RequestPostgres:
+def postgres(*, extensions: Sequence[Extension] | None = None, settings: Mapping[str, PostgresSetting] | None = None, structure: str | Structure | None | EllipsisType = ...) -> RequestPostgres:
     """A PostgreSQL database.
 
     Args:
@@ -1176,9 +1671,9 @@ def postgres(*, extensions: Sequence[Extension] | None = None, settings: Mapping
         settings: Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.
         structure: Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
     """
-    return _kernel.written({"postgres": {**({"extensions": extensions} if extensions is not None else {}), **({"settings": settings} if settings is not None else {}), **({"structure": structure} if structure is not None else {})}})
+    return _kernel.written({"postgres": {**({"extensions": extensions} if not (extensions is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"structure": None if structure is None else structure} if not (isinstance(structure, EllipsisType)) else {})}})
 
-def bucket(name: str | None = None, /, *, expire: Days | None = None, lock: bool | None = None, public: bool | None = None) -> RequestBucket:
+def bucket(name: str | None = None, /, *, expire: Days | None | EllipsisType = ..., lock: bool | None = None, public: bool | None = None) -> RequestBucket:
     """A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
 
     Args:
@@ -1187,7 +1682,7 @@ def bucket(name: str | None = None, /, *, expire: Days | None = None, lock: bool
         lock: Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
         public: Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
     """
-    return _kernel.written({"bucket": {**({"name": name} if name is not None else {}), **({"expire": expire} if expire is not None else {}), **({"lock": lock} if lock is not None else {}), **({"public": public} if public is not None else {})}})
+    return _kernel.written({"bucket": {**({"name": name} if not (name is None) else {}), **({"expire": None if expire is None else expire} if not (isinstance(expire, EllipsisType)) else {}), **({"lock": lock} if not (lock is None) else {}), **({"public": public} if not (public is None) else {})}})
 
 def cache() -> Literal["cache"]:
     """Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels."""
@@ -1203,7 +1698,7 @@ def stream(*, retention: Duration | None = None) -> RequestStream:
     Args:
         retention: How long an entry no group read is kept: 7 days unless stated.
     """
-    return _kernel.written({"stream": {**({"retention": retention} if retention is not None else {})}})
+    return _kernel.written({"stream": {**({"retention": retention} if not (retention is None) else {})}})
 
 class RequestQueueName(RequestQueue):
     queue: ReadOnly[QueueName]
@@ -1212,7 +1707,7 @@ class RequestQueueName(RequestQueue):
 def queue() -> Literal["queue"]:
     """A queue its app alone holds, kept at its default retention."""
 @overload
-def queue(name: str, /, *, retention: Duration | None = None) -> RequestQueueName:
+def queue(name: str, /, *, from_: RequestPostgres | None = None, retention: Duration | None = None) -> RequestQueueName:
     ...
 @overload
 def queue(*, database: RequestPostgres, retention: Duration | None = None) -> RequestQueue:
@@ -1223,35 +1718,39 @@ def queue(*, database: RequestPostgres | None = None, retention: Duration) -> Re
 @overload
 def queue(*, database: RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
     ...
-def queue(name: str | None = None, /, *, database: RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
+def queue(name: str | None = None, /, *, database: RequestPostgres | None = None, from_: RequestPostgres | None = None, retention: Duration | None = None) -> Literal["queue"] | RequestQueue:
     """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
 
     Args:
         name: Name of the queue, under which the backend owns it.
         database: The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own.
+        from_: The sender app's own PostgreSQL request, as its value or key. Required when the app has more than one PostgreSQL request. A receiver chooses its database independently.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
-    return _kernel.written("queue" if name is None and database is None and retention is None else {"queue": {**({"name": name} if name is not None else {}), **({"database": database} if database is not None else {}), **({"retention": retention} if retention is not None else {})}})
+    return _kernel.written("queue" if name is None and database is None and from_ is None and retention is None else {"queue": {**({"name": name} if not (name is None) else {}), **({"database": database} if not (database is None) else {}), **({"from": from_} if not (from_ is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
 
-def receive(queue: ReceiveQueue, /, *, database: RequestPostgres | None = None) -> RequestReceive:
+def receive(queue: ReceiveQueue, /, *, database: RequestPostgres | None | EllipsisType = ...) -> RequestReceive:
     """A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.
 
     Args:
         queue: The queue, as `needs` prints its value.
         database: The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key.
     """
-    return _kernel.written({"receive": {"queue": queue, **({"database": database} if database is not None else {})}})
+    return _kernel.written({"receive": {"queue": queue, **({"database": None if database is None else database} if not (isinstance(database, EllipsisType)) else {})}})
 
-def identity(*, callback: str | None = None, native: Sequence[Redirect] | None = None) -> RequestIdentity:
+def identity(*, callback: str | None | EllipsisType = ..., native: Sequence[Redirect] | None = None) -> RequestIdentity:
     """The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it states one.
 
     Args:
         callback: Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app.
         native: Redirects of a native client, given a client of its own where it lists one: none unless stated.
     """
-    return _kernel.written({"identity": {**({"callback": callback} if callback is not None else {}), **({"native": native} if native is not None else {})}})
+    return _kernel.written({"identity": {**({"callback": None if callback is None else callback} if not (isinstance(callback, EllipsisType)) else {}), **({"native": native} if not (native is None) else {})}})
 
-def route(target: _kernel.Row[ProcessReference] | Container | Callable[..., RequestIdentity], /, *, path: str | None = None, subdomain: str | None = None, timeout: Duration | None = None, zone: Zone | None = None) -> Route:
+def retire_machine(machine: Machine, capacity: Capacity, provider_id: str, /, *, storage: StorageDisposition | None = None) -> RetireMachine:
+    return _kernel.written({"machine": cast(MachineId, _kernel.refer(machine, _kernel.Accepted(kinds=("machine",)), "retire_machine", "machine")), "capacity": capacity, "providerId": provider_id, **({"storage": storage} if not (storage is None) else {})})
+
+def route(target: _kernel.Row[ProcessReference] | Container | Callable[..., RequestIdentity], /, *, edge: cloudflare.Edge | None | EllipsisType = ..., path: str | None | EllipsisType = ..., subdomain: str | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ..., visibility: Visibility | None = None, zone: Zone | None | EllipsisType = ...) -> Route:
     """A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory.
 
     Args:
@@ -1261,10 +1760,10 @@ def route(target: _kernel.Row[ProcessReference] | Container | Callable[..., Requ
         timeout: How long the reverse proxy waits for an answer: its member's own unless stated.
         zone: Zone it answers under, where it is another than its environment's.
     """
-    return _kernel.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], _kernel.refer(target, _kernel.Accepted(kinds=("container",), rows=True, builders=((identity, "identity"),)), "route", "target")), **({"path": path} if path is not None else {}), **({"subdomain": subdomain} if subdomain is not None else {}), **({"timeout": timeout} if timeout is not None else {}), **({"zone": zone} if zone is not None else {})})
+    return _kernel.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], _kernel.refer(target, _kernel.Accepted(kinds=("container",), rows=True, builders=((identity, "identity"),)), "route", "target")), **({"edge": None if edge is None else edge} if not (isinstance(edge, EllipsisType)) else {}), **({"path": None if path is None else path} if not (isinstance(path, EllipsisType)) else {}), **({"subdomain": None if subdomain is None else subdomain} if not (isinstance(subdomain, EllipsisType)) else {}), **({"timeout": None if timeout is None else timeout} if not (isinstance(timeout, EllipsisType)) else {}), **({"visibility": visibility} if not (visibility is None) else {}), **({"zone": None if zone is None else zone} if not (isinstance(zone, EllipsisType)) else {})})
 
-def existing(id: str, /, *, port: int | None = None, private: bool | None = None, user: UserName | None = None) -> ServerExisting:
-    return _kernel.written({"existing": {"id": id, **({"port": port} if port is not None else {}), **({"private": private} if private is not None else {}), **({"user": user} if user is not None else {})}})
+def existing(id: str, /, *, policy: ExistingPolicy | None = None, port: int | None = None, private: bool | None = None, user: UserName | None = None) -> ServerExisting:
+    return _kernel.written({"existing": {"id": id, **({"policy": policy} if not (policy is None) else {}), **({"port": port} if not (port is None) else {}), **({"private": private} if not (private is None) else {}), **({"user": user} if not (user is None) else {})}})
 
 def setting(setting: str, /) -> SettingSetting:
     """A plain value, with its default."""
@@ -1274,14 +1773,20 @@ def secret() -> Literal["secret"]:
     """A value never written in code."""
     return _kernel.written("secret")
 
-def files(folder: str, from_: Base | None = None, /) -> SourceFiles:
+def copy_disk(disk: str, /) -> SnapshotSourceCopyDisk:
+    return _kernel.written({"copyDisk": {"disk": disk}})
+
+def adopt_snapshot(scope: Machine, id: str, /, *, credential: str | None | EllipsisType = ...) -> SnapshotSourceAdoptSnapshot:
+    return _kernel.written({"adoptSnapshot": {"scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "adopt_snapshot", "scope")), "id": id, **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {})}})
+
+def files(folder: str, from_: Base | None | EllipsisType = ..., /) -> SourceFiles:
     """A folder served as it is.
 
     Args:
         folder: Folder served, from the repository's root, or inside the output of `from`.
         from_: Base whose build writes the folder.
     """
-    return _kernel.written({"files": {"folder": folder, **({"from": from_} if from_ is not None else {})}})
+    return _kernel.written({"files": {"folder": folder, **({"from": None if from_ is None else from_} if not (isinstance(from_, EllipsisType)) else {})}})
 
 def image(reference: str, /) -> SourceImage:
     """An image built by a consumer's own means.
@@ -1294,11 +1799,14 @@ def image(reference: str, /) -> SourceImage:
 def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
     return _kernel.written({"to": to, "via": cast(MachineId, _kernel.refer(via, _kernel.Accepted(kinds=("machine",)), "static_route", "via"))})
 
-def subnet(cidr: IpNet, /, *, machines: Sequence[Machine] | None = None, routes: Sequence[StaticRoute] | None = None) -> Subnet:
-    return _kernel.written({"cidr": cidr, **({"machines": cast(Sequence[MachineId], _kernel.refer(machines, _kernel.Accepted(each=_kernel.Accepted(kinds=("machine",))), "subnet", "machines"))} if machines is not None else {}), **({"routes": routes} if routes is not None else {})})
+def subnet(cidr: IpNet, /, *, existing: str | None | EllipsisType = ..., location: str | None | EllipsisType = ..., machines: Sequence[Machine] | None = None, nat: Nat | None | EllipsisType = ..., routes: Sequence[StaticRoute] | None = None) -> Subnet:
+    return _kernel.written({"cidr": cidr, **({"existing": None if existing is None else existing} if not (isinstance(existing, EllipsisType)) else {}), **({"location": None if location is None else location} if not (isinstance(location, EllipsisType)) else {}), **({"machines": cast(Sequence[MachineId], _kernel.refer(machines, _kernel.Accepted(each=_kernel.Accepted(kinds=("machine",))), "subnet", "machines"))} if not (machines is None) else {}), **({"nat": None if nat is None else nat} if not (isinstance(nat, EllipsisType)) else {}), **({"routes": routes} if not (routes is None) else {})})
 
-def vpc(name: str, blocks: Sequence[IpNet], /, *, subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
-    return _kernel.written({"name": name, "blocks": blocks, **({"subnets": subnets} if subnets is not None else {})})
+def telemetry(endpoint: str, /, *, logs: Exporter | None | EllipsisType = ..., metrics: Exporter | None | EllipsisType = ..., protocol: OtlpProtocol | None | EllipsisType = ..., traces: Exporter | None | EllipsisType = ...) -> Telemetry:
+    return _kernel.written({"endpoint": endpoint, **({"logs": None if logs is None else logs} if not (isinstance(logs, EllipsisType)) else {}), **({"metrics": None if metrics is None else metrics} if not (isinstance(metrics, EllipsisType)) else {}), **({"protocol": None if protocol is None else protocol} if not (isinstance(protocol, EllipsisType)) else {}), **({"traces": None if traces is None else traces} if not (isinstance(traces, EllipsisType)) else {})})
+
+def vpc(name: str, blocks: Sequence[IpNet], /, *, peers: Sequence[str] | None = None, provider: NetworkProvider | None | EllipsisType = ..., subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
+    return _kernel.written({"name": name, "blocks": blocks, **({"peers": peers} if not (peers is None) else {}), **({"provider": None if provider is None else provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})
 
 def external_zone(domain: str, /) -> ZoneExternalZone:
     """An externally managed domain, observed through DNS without a provider credential.

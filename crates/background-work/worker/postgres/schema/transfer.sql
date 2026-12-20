@@ -18,10 +18,15 @@ begin
                and o.parked_at is null) then
         return envelope;
     end if;
-    for sent in select o.position, o.id, o.queue, q.stream, o.message, o.headers, o.key, o.event, o.delay, o.sent_at, o.digest
-                from zirbana.outbox o join zirbana.queue q on q.name = o.queue
-                where o.acked_at is null and o.parked_at is null and o.queue in (select json_array_elements_text(take.homed->'queues'))
-                order by o.position loop
+    for sent in with ready as (
+                    select o.position, o.id, o.queue, q.stream, o.message, o.headers, o.key, o.event, o.delay, o.sent_at, o.digest,
+                           row_number() over (partition by o.queue order by o.position) as turn,
+                           dense_rank() over (order by o.queue) - 1 as route
+                    from zirbana.outbox o join zirbana.queue q on q.name = o.queue
+                    where o.acked_at is null and o.parked_at is null and o.queue in (select json_array_elements_text(take.homed->'queues'))
+                ), ranked as (select r.*, max(r.route) over () + 1 as routes from ready r)
+                select r.* from ranked r
+                order by r.turn, (r.route + r.routes - (take.homed->>'accepted')::bigint % r.routes) % r.routes loop
         built := json_build_object('id', sent.id, 'queue', sent.queue, 'stream', sent.stream, 'message', sent.message, 'headers', sent.headers::jsonb, 'key', sent.key,
                                    'event', sent.event, 'delay', sent.delay, 'sent_at', sent.sent_at, 'digest', encode(sent.digest, 'hex'), 'sequence', sent.position);
         bytes := octet_length(built::text) + case when cardinality(taken) > 0 then 1 else 0 end;

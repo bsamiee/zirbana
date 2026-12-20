@@ -3,12 +3,12 @@ use std::collections::BTreeMap;
 use bytesize::{GIB, MIB};
 use futures::{TryStreamExt, future};
 use google_cloud_auth::credentials::Credentials;
-use google_cloud_compute_v1::client::{MachineTypes, Projects, Regions, Zones};
-use google_cloud_compute_v1::model::MachineType;
+use google_cloud_compute_v1::client::{MachineTypes, Projects, Regions, Reservations, Zones};
 use google_cloud_compute_v1::model::deprecation_status::State;
 use google_cloud_compute_v1::model::machine_type::Architecture;
 use google_cloud_compute_v1::model::quota::Metric;
 use google_cloud_compute_v1::model::zone::Status;
+use google_cloud_compute_v1::model::{MachineType, reservation};
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_monitoring_v3::client::MetricService;
 use google_cloud_monitoring_v3::model::TimeInterval;
@@ -18,12 +18,12 @@ use itertools::Itertools;
 use jiff::SignedDuration;
 use oci_spec::image::Arch;
 use reqwest::StatusCode;
-use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use zirbana_document::google::Compute;
+use zirbana_document::provider::google::Compute;
 
-use crate::capacity::{Availability, Hardware, Location, Offering, Place, Quota, Storage};
-use crate::{Provider, VendorsError, sdk};
+use crate::capacity::{Availability, Hardware, Location, Offering, Place, Quota, QuotaScope, ReservedStock, Storage};
+use crate::account::Provider;
+use crate::error::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -35,13 +35,13 @@ enum Pool {
 struct Family {
     metric: &'static str,
     dimension: &'static str,
-    name: &'static str,
+    name: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn cpu_pool(series: &str) -> Result<Option<Pool>, VendorsError> {
-    let dimension = |name| Pool::Family(Family { metric: "cpus_per_vm_family", dimension: "vm_family", name });
+    let dimension = |name: &str| Pool::Family(Family { metric: "cpus_per_vm_family", dimension: "vm_family", name: name.to_ascii_uppercase() });
     let pool = match series {
         "n1" | "e2" | "f1" | "g1" | "custom" => Pool::Legacy(Metric::Cpus),
         "n2" => Pool::Legacy(Metric::N2Cpus),
@@ -54,22 +54,8 @@ fn cpu_pool(series: &str) -> Result<Option<Pool>, VendorsError> {
         "m1" => Pool::Legacy(Metric::M1Cpus),
         "m2" => Pool::Legacy(Metric::M2Cpus),
         "m3" => Pool::Legacy(Metric::M3Cpus),
-        "c3d" => dimension("C3D"),
-        "c4" => dimension("C4"),
-        "c4a" => dimension("C4A"),
-        "c4d" => dimension("C4D"),
-        "c4n" => dimension("C4N"),
-        "h3" => dimension("H3"),
-        "h4d" => dimension("H4D"),
+        "c3d" | "c4" | "c4a" | "c4d" | "c4n" | "h3" | "h4d" | "n4" | "n4a" | "n4d" | "x4" | "x5" | "z3" | "z4d" | "z4m" => dimension(series),
         "m4" | "m4n" => dimension("M4"),
-        "n4" => dimension("N4"),
-        "n4a" => dimension("N4A"),
-        "n4d" => dimension("N4D"),
-        "x4" => dimension("X4"),
-        "x5" => dimension("X5"),
-        "z3" => dimension("Z3"),
-        "z4d" => dimension("Z4D"),
-        "z4m" => dimension("Z4M"),
         "a2" | "a3" | "a4" | "a4x" | "a5x" | "g2" | "g4" => return Ok(None),
         _ => return Err(sdk(Provider::Google, "identify the Compute Engine CPU quota")(format!("no quota mapping for {series}"))),
     };
@@ -77,7 +63,7 @@ fn cpu_pool(series: &str) -> Result<Option<Pool>, VendorsError> {
 }
 
 fn gpu_pool(series: &str, sku: &str, gpus: u32) -> Result<Option<Pool>, VendorsError> {
-    let dimension = |name| Pool::Family(Family { metric: "gpus_per_gpu_family", dimension: "gpu_family", name });
+    let dimension = |name: &str| Pool::Family(Family { metric: "gpus_per_gpu_family", dimension: "gpu_family", name: name.to_owned() });
     let pool = match (series, gpus) {
         (_, 0) => return Ok(None),
         ("a2", _) if sku.starts_with("a2-ultragpu-") => Pool::Legacy(Metric::NvidiaA10080GbGpus),
@@ -91,13 +77,13 @@ fn gpu_pool(series: &str, sku: &str, gpus: u32) -> Result<Option<Pool>, VendorsE
     Ok(Some(pool))
 }
 
-fn recorded(rows: &[google_cloud_compute_v1::model::Quota], metric: &Metric, scope: &str, required: u64) -> Option<Result<Quota, VendorsError>> {
+fn recorded(rows: &[google_cloud_compute_v1::model::Quota], metric: &Metric, scope: &QuotaScope, required: u64) -> Option<Result<Quota, VendorsError>> {
     let row = rows.iter().find(|row| row.metric.as_ref() == Some(metric))?;
     let name = metric.name().unwrap_or_default();
     let used = row.usage.and_then(|usage| usage.ceil().to_u64());
     let limit = row.limit.and_then(|limit| limit.to_u64());
     Some(match (used, limit) {
-        (Some(used), Some(limit)) => Ok(Quota { scope: scope.to_owned(), name: name.to_owned(), used, limit, required }),
+        (Some(used), Some(limit)) => Ok(Quota { scope: scope.clone(), name: name.to_owned(), used, limit, required }),
         (used, limit) => {
             let evidence = match (used, limit) {
                 (Some(used), _) => format!("usage is {used}, limit unreported"),
@@ -118,7 +104,7 @@ async fn family_quota(credential: Credentials, project: &str, region: &str, fami
     let timestamp = |time: jiff::Timestamp| Timestamp::new(time.as_second(), time.subsec_nanosecond()).map_err(sdk(provider, "convert the quota sample time"));
     let interval = TimeInterval::new().set_start_time(timestamp(start)?).set_end_time(timestamp(now)?);
     let resource = format!("projects/{project}");
-    let scope = format!("google/{project}/{region}");
+    let scope = QuotaScope { account: project.to_owned(), region: Some(region.to_owned()) };
     let read = async |measurement: &str| {
         let filter = format!(
             "project={project:?} AND resource.type=\"compute.googleapis.com/Location\" AND resource.labels.location={region:?} \
@@ -201,7 +187,42 @@ pub(crate) fn hardware(found: &MachineType) -> Hardware {
     }
 }
 
-pub(super) async fn observe(machine: &Compute, credential: Credentials) -> Result<Offering, VendorsError> {
+async fn reserved(credential: Credentials, project: &str, zone: &str, sku: &str) -> Result<Vec<ReservedStock>, VendorsError> {
+    let provider = Provider::Google;
+    let client = Reservations::builder().with_credentials(credential).build().await.map_err(sdk(provider, "open the Compute Engine reservations client"))?;
+    let rows = client.list().set_project(project).set_zone(zone).by_item().into_stream().try_collect::<Vec<_>>().await.map_err(sdk(provider, "observe available Compute Engine reservation slots"))?;
+    let observed = jiff::Timestamp::now();
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let matched_zone = row.zone.as_deref()?.rsplit('/').next()? == zone;
+            let held = row.specific_reservation?;
+            let configuration = held.instance_properties?;
+            let applicable = row.status == Some(reservation::Status::Ready)
+                && matched_zone
+                && !row.specific_reservation_required.unwrap_or_default()
+                && configuration.machine_type.as_deref() == Some(sku)
+                && configuration.guest_accelerators.is_empty()
+                && configuration.local_ssds.is_empty()
+                && configuration.min_cpu_platform.is_none()
+                && row.resource_policies.is_empty()
+                && row.confidential_compute_type.is_none();
+            applicable
+                .then(|| {
+                    Some(ReservedStock {
+                        reservation: row.name?,
+                        account: project.to_owned(),
+                        zone: zone.to_owned(),
+                        available: u32::try_from(held.assured_count?).ok()?.saturating_sub(u32::try_from(held.in_use_count?).ok()?),
+                        observed,
+                    })
+                })
+                .flatten()
+        })
+        .collect())
+}
+
+pub async fn observe(machine: &Compute, credential: Credentials) -> Result<Offering, VendorsError> {
     let provider = Provider::Google;
     let machine_type = specification(credential.clone(), &machine.project, &machine.zone, &machine.machine_type);
     let zone = async {
@@ -220,44 +241,22 @@ pub(super) async fn observe(machine: &Compute, credential: Credentials) -> Resul
     let Some(found) = machine_type? else {
         zone?;
         return Ok(Offering {
-            provider,
-            sku: machine.machine_type.clone(),
-            vcpus: None,
-            sustained_vcpus: None,
-            catalog_free_tier_eligible: None,
-            memory_bytes: None,
-            gpus: None,
-            architectures: Vec::new(),
-            quotas: Vec::new(),
-            unresolved: Vec::new(),
-            storage: None,
             places: [Place { location, id, availability: Availability::Unavailable }].into(),
-            prices: Vec::new(),
-            pricing_unresolved: Vec::new(),
+            ..Offering::new(provider, machine.machine_type.clone())
         });
     };
     let sku = found.name.as_deref().unwrap_or(&machine.machine_type);
     let series = sku.split_once('-').map_or(sku, |(series, _)| series);
     let cpu = cpu_pool(series);
-    let Hardware { vcpus, memory_bytes, gpus, architectures, .. } = hardware(&found);
+    let hardware = hardware(&found);
+    let vcpus = hardware.vcpus;
     let gpus = match (found.accelerators.as_slice(), &cpu) {
         ([], Ok(None)) => None,
-        _ => gpus,
+        _ => hardware.gpus,
     };
-    let storage = found.bundled_local_ssds.as_ref().and_then(|disks| {
-        let count = u64::try_from(disks.partition_count?).ok()?;
-        let per_disk = match (series, sku.ends_with("-metal")) {
-            ("a5x", _) => 12_000,
-            ("a4x", _) | ("c4" | "c4d", true) | ("z3", false) => 3_000,
-            ("z3", true) => 6_000,
-            ("z4d", false) => 3_500,
-            ("z4d", true) => 7_000,
-            ("z4m", _) => 14_000,
-            _ => 375,
-        };
-        count.checked_mul(per_disk)?.checked_mul(GIB).map(Storage::Local)
+    let storage = found.maximum_persistent_disks_size_gb.and_then(|maximum| {
+        Some(Storage::AttachmentLimit { total_bytes: u64::try_from(maximum).ok()?.checked_mul(GIB)?, devices: found.maximum_persistent_disks.and_then(|count| u32::try_from(count).ok()) })
     });
-    let catalog_free_tier_eligible = region.map(|region| sku == "e2-micro" && matches!(region, "us-west1" | "us-central1" | "us-east1"));
     let on_demand = match (series, gpus) {
         ("a4" | "a4x" | "a5x", _) => Some(false),
         ("a3", _) if sku.starts_with("a3-ultragpu-") => Some(false),
@@ -271,17 +270,10 @@ pub(super) async fn observe(machine: &Compute, credential: Credentials) -> Resul
         (Some(Status::Up), None | Some(State::Active | State::Deprecated), Some(true)) => Availability::Offered,
         _ => Availability::Unconfirmed,
     };
-    let sustained_vcpus = match sku {
-        "e2-micro" => Some(Decimal::new(25, 2)),
-        "e2-small" | "g1-small" => Some(Decimal::new(5, 1)),
-        "e2-medium" => Some(Decimal::ONE),
-        "f1-micro" => Some(Decimal::new(2, 1)),
-        _ => None,
-    };
     let project_name = project.as_ref().ok().and_then(|project| project.name.as_deref()).filter(|name| !name.is_empty());
     let global_cpus = vcpus.filter(|_| !matches!(&cpu, Ok(None)));
     let global = project.as_ref().ok().zip(project_name).filter(|_| availability != Availability::Unavailable).into_iter().flat_map(|(project, project_name)| {
-        let scope = format!("google/{project_name}");
+        let scope = QuotaScope { account: project_name.to_owned(), region: None };
         [global_cpus.map(|cpus| (Metric::CpusAllRegions, u64::from(cpus))), gpus.filter(|gpus| *gpus > 0).map(|gpus| (Metric::GpusAllRegions, u64::from(gpus)))]
             .into_iter()
             .flatten()
@@ -292,7 +284,7 @@ pub(super) async fn observe(machine: &Compute, credential: Credentials) -> Resul
         let region = region.ok_or_else(|| sdk(provider, "identify the Compute Engine zone's region")("the provider did not report a region"))?;
         let client = Regions::builder().with_credentials(credential.clone()).build().await.map_err(sdk(provider, "open the Regions client"))?;
         let response = client.get().set_project(project_name).set_region(region).send().await.map_err(sdk(provider, "read regional quotas"))?;
-        let scope = format!("google/{project_name}/{region}");
+        let scope = QuotaScope { account: project_name.to_owned(), region: Some(region.to_owned()) };
         let legacy = |metric: &Metric, required| {
             recorded(&response.quotas, metric, &scope, required)
                 .unwrap_or_else(|| Err(sdk(provider, "read a regional Compute Engine quota")(format!("{scope} did not report {}", metric.name().unwrap_or_default()))))
@@ -315,9 +307,10 @@ pub(super) async fn observe(machine: &Compute, credential: Credentials) -> Resul
         .await;
         Ok::<_, VendorsError>(core::iter::once(instance).chain(quotas.into_iter().filter_map(Result::transpose)).collect::<Vec<_>>())
     };
-    let regional = match availability {
-        Availability::Offered | Availability::Listed | Availability::Unconfirmed => regional.await,
-        Availability::Unavailable => Ok(Vec::new()),
+    let (regional, stock) = match (availability, project_name) {
+        (Availability::Unavailable, _) => (Ok(Vec::new()), Ok(Vec::new())),
+        (_, Some(project)) => future::join(regional, reserved(credential.clone(), project, &machine.zone, sku)).await,
+        (_, None) => (regional.await, Ok(Vec::new())),
     };
     let (quotas, failures): (Vec<_>, Vec<_>) = global.chain(regional.unwrap_or_else(|error| vec![Err(error)])).partition_result();
     let unresolved = zone
@@ -326,7 +319,17 @@ pub(super) async fn observe(machine: &Compute, credential: Credentials) -> Resul
         .into_iter()
         .chain(project.as_ref().err())
         .chain(&failures)
+        .chain(stock.as_ref().err())
         .map(ToString::to_string)
+        .chain(
+            found
+                .bundled_local_ssds
+                .as_ref()
+                .and_then(|disks| disks.partition_count)
+                .filter(|&count| count > 0)
+                .map(|count| format!("Compute Engine reports {count} local SSD partitions with no capacity per partition")),
+        )
+        .chain((found.is_shared_cpu == Some(true)).then(|| "Compute Engine reports shared vCPUs without a sustained capacity guarantee".to_owned()))
         .chain(match on_demand {
             Some(false) => Some(format!("{sku} does not support standard on-demand provisioning")),
             None => Some(format!("The published machine family and observed GPU count did not establish {sku}'s on-demand eligibility")),
@@ -334,19 +337,13 @@ pub(super) async fn observe(machine: &Compute, credential: Credentials) -> Resul
         })
         .collect();
     Ok(Offering {
-        provider,
-        sku: sku.to_owned(),
-        vcpus,
-        sustained_vcpus,
-        catalog_free_tier_eligible,
-        memory_bytes,
-        gpus,
-        architectures,
+        hardware: Hardware { gpus, ..hardware },
         quotas,
+        reserved_stock: stock.unwrap_or_default(),
         unresolved,
         storage,
         places: [Place { location, id, availability }].into(),
-        prices: Vec::new(),
         pricing_unresolved: vec!["Compute Engine's machine type does not identify Cloud Billing SKUs for this configuration".to_owned()],
+        ..Offering::new(provider, sku.to_owned())
     })
 }

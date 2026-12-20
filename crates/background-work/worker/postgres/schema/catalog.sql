@@ -14,7 +14,7 @@ with managed as (
     join pg_type y on y.oid = a.atttypid
     left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
 ), parts as (
-    select 0 as priority, 'type' as kind, y.typname as parent, '' as name,
+    select 'type' as kind, y.typname as parent, '' as name,
            jsonb_build_array(y.typtype, format_type(y.typbasetype, y.typtypmod), y.typnotnull, y.typdefault,
                array(select e.enumlabel from pg_enum e where e.enumtypid = y.oid order by e.enumsortorder),
                array(select pg_get_constraintdef(c.oid) from pg_constraint c where c.contypid = y.oid order by c.conname))::text as definition,
@@ -22,9 +22,9 @@ with managed as (
     from pg_type y join pg_namespace n on n.oid = y.typnamespace
     where n.nspname = $1 and y.typname = any($2) and y.typtype in ('d', 'e')
     union all
-    select 1, 'table', t.name, '', jsonb_build_array(t.relpersistence, pg_get_partkeydef(t.oid))::text, null, null from managed t
+    select 'table', t.name, '', jsonb_build_array(t.relpersistence, pg_get_partkeydef(t.oid))::text, null, null from managed t
     union all
-    select 2, 'column', c.name, c.attname, jsonb_build_array(c.spelling, c.collation, c.attidentity, c.attgenerated,
+    select 'column', c.name, c.attname, jsonb_build_array(c.spelling, c.collation, c.attidentity, c.attgenerated,
                case when c.attgenerated <> '' then c.value end)::text,
            format('alter table %I.%s add column %s %s%s%s%s%s', $1, c.quoted, c.attquoted, c.spelling,
                case when c.collation is not null then ' collate ' || c.collation else '' end,
@@ -34,37 +34,37 @@ with managed as (
                case when c.attnotnull then ' not null' else '' end), null
     from columns c
     union all
-    select 3, 'default', c.name, c.attname, coalesce(c.value, ''),
+    select 'default', c.name, c.attname, coalesce(c.value, ''),
            format('alter table %I.%s alter column %s %s', $1, c.quoted, c.attquoted, coalesce('set default ' || c.value, 'drop default')), null
     from columns c where c.attgenerated = '' and c.attidentity = ''
     union all
-    select 4, 'nullability', c.name, c.attname, jsonb_build_array(c.attnotnull, c.validated)::text,
+    select 'nullability', c.name, c.attname, jsonb_build_array(c.attnotnull, c.validated)::text,
            format('alter table %I.%s alter column %s %s not null', $1, c.quoted, c.attquoted, case when c.attnotnull then 'set' else 'drop' end), null
     from columns c
     union all
-    select case when c.contype = 'f' then 7 else 5 end, case when c.contype = 'f' then 'foreign key' else 'constraint' end, t.name, c.conname,
+    select case when c.contype = 'f' then 'foreign key' else 'constraint' end, t.name, c.conname,
            jsonb_build_array(pg_get_constraintdef(c.oid), c.convalidated, c.conenforced)::text,
            format('alter table %I.%s add constraint %I %s', $1, t.quoted, c.conname, pg_get_constraintdef(c.oid)),
            format('alter table %I.%s drop constraint %I', $1, t.quoted, c.conname)
     from managed t join pg_constraint c on c.conrelid = t.oid
     where c.contype in ('c', 'p', 'u', 'f', 'x') and c.conparentid = 0
     union all
-    select 6, 'index', t.name, i.relname, jsonb_build_array(pg_get_indexdef(i.oid), x.indisvalid, x.indisready)::text,
+    select 'index', t.name, i.relname, jsonb_build_array(pg_get_indexdef(i.oid), x.indisvalid, x.indisready)::text,
            pg_get_indexdef(i.oid), format('drop index %I.%I', $1, i.relname)
     from managed t join pg_index x on x.indrelid = t.oid join pg_class i on i.oid = x.indexrelid
     where not exists (select from pg_constraint c where c.conindid = i.oid and c.conrelid = t.oid)
     union all
-    select 8, 'routine', p.proname, oidvectortypes(p.proargtypes),
+    select 'routine', p.proname, oidvectortypes(p.proargtypes),
            concat(pg_get_functiondef(p.oid), (select bool_or(a.grantee = 0 and a.privilege_type = 'EXECUTE')
                 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a)),
            null, null
     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = $1 and p.prokind = 'f'
     union all
-    select 9, 'trigger', t.name, g.tgname, concat(pg_get_triggerdef(g.oid), g.tgenabled), null, null
+    select 'trigger', t.name, g.tgname, concat(pg_get_triggerdef(g.oid), g.tgenabled), null, null
     from managed t join pg_trigger g on g.tgrelid = t.oid where not g.tgisinternal
     union all
-    select 10, 'history', c.relname, '', c.relkind::text, null, null
+    select 'history', c.relname, '', c.relkind::text, null, null
     from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = 'migrations'
 )
-select priority, kind, parent, name, definition, added, removed from parts order by priority, kind, parent, name
+select kind, parent, name, definition, added, removed from parts

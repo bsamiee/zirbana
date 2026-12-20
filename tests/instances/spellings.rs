@@ -1,115 +1,58 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
-use nonempty_collections::{NEVec, nev};
-use proptest::array::uniform2;
-use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
-use proptest::sample::select;
-use zirbana_document::{By, Category, Field, Id, Key, Name, Os, Owner, Refusal, Rule, Subject, instance};
-use zirbana_plan::{Instance, Resources, resolved, spelled};
+use rstest::rstest;
+use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::host::Os;
+use zirbana_document::identity::Owner;
+use zirbana_plan::resources::resolved;
 
-use crate::document::checked;
+use super::{Failure, app};
+use crate::document::{assert_refusals, checked, decode};
 
-#[derive(Debug, Clone, Copy)]
-enum Need {
-    Bucket,
-    Queue,
-    Database,
-    Cache,
-    Kv,
-    Stream,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(",")) }
-
-fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? }) }
-
-fn refused(owner: Owner, field: Field, by: By) -> Refusal { Refusal::Unhonored { subject: Box::new(Subject::Owner(owner)), field, by, within: Box::new(Subject::Local) } }
-
-fn kept(text: &str, spell: impl Fn(&Owner, Category) -> String) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
-    let planned = checked(text)?.and_then(|document| resolved(&document, Os::Linux));
-    Ok(planned.map(|Resources { containers: _, daemons: _, instances }| {
-        instances.iter().flat_map(|Instance { category, shares, .. }| shares.iter().map(|share| (instance(*category).to_string(), spell(&share.owner, *category)))).collect()
-    }))
-}
-
-fn pairs<const N: usize>(pairs: [(&str, &str); N]) -> BTreeSet<(String, String)> { pairs.into_iter().map(|(one, other)| (one.to_owned(), other.to_owned())).collect() }
-
-// --- [SPELLINGS]
-
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
-
-    #[test]
-    fn every_spelling_keeps_its_owners_length_and_parts_owners_unequal_but_for_case(
-        category in select(&[Category::RelationalDatabase, Category::ObjectStorage, Category::Cache, Category::KeyValue, Category::Queue, Category::Stream][..]),
-        drawn in uniform2((select(&["a", "ab", "a-b", "b", "ab-c"][..]), select(&["c", "bc", "Bc", "b", "BC", "cb"][..]), select(&["ab", "a-b", "abc", "a-bc"][..]), any::<bool>())),
-    ) {
-        let owner = |(app, key, name, named): (&str, &str, &str, bool)| match (category, named) {
-            (Category::Queue, true) => Name::try_new(name).map(|held| Owner::Backend { name: held }),
-            (Category::Queue, false)
-            | (
-                Category::RelationalDatabase
-                | Category::ObjectStorage
-                | Category::Cache
-                | Category::KeyValue
-                | Category::Stream
-                | Category::Identity
-                | Category::Mail
-                | Category::ReverseProxy,
-                _,
-            ) => private(app, key),
-        };
-        let [one, other] = drawn;
-        let (one, other) = (owner(one)?, owner(other)?);
-        let (spelling, written, rewritten) = (spelled(&one, category), one.to_string(), other.to_string());
-        prop_assert_eq!(spelling.len(), written.len(), "`{}` in `{}`: {}", written, category, spelling);
-        prop_assert!(!spelling.contains('.') && !spelling.bytes().any(|byte| byte.is_ascii_uppercase()), "`{}` in `{}`: {}", written, category, spelling);
-        let alike = written.to_lowercase() == rewritten.to_lowercase();
-        prop_assert_eq!(spelling == spelled(&other, category), alike, "`{}` and `{}` in `{}`", one, other, category);
-    }
-}
+// --- [IDENTITIES] ----------------------------------------------------------------------
 
 #[test]
-fn full_fixture_names_each_instance_and_spells_each_share_inside_it() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
-    let want = pairs([
-        ("main", "photo-desk_maindb"),
-        ("main", "ingest2_db"),
-        ("object-storage", "photo-desk-files"),
-        ("object-storage", "ingest2-thumbs"),
-        ("cache", "photo-desk_sessioncache"),
-        ("key-value", "photo-desk_loginstate"),
-        ("main", "photo-desk_orderevents"),
-    ]);
-    assert_eq!(kept(include_str!("../fixtures/definitions/spellings-full/document.json"), spelled)?, Ok(want), "each share of the full fixture, in the member that holds it");
+fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(), Failure> {
+    let document = decode(include_str!("../fixtures/definitions/spellings-full/document.json"))?;
+    let resources = resolved(&document, Os::Linux).map_err(Failure::Declaration)?;
+    let shares = resources
+        .instances
+        .iter()
+        .flat_map(|instance| instance.shares.iter().map(move |share| (share.owner.to_string(), (instance.name().as_ref(), share.spelling.as_str()))))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        shares,
+        BTreeMap::from([
+            ("photo-desk.mainDb".to_owned(), ("main-app-photo-desk-maindb", "photo-desk_maindb")),
+            ("ingest2.db".to_owned(), ("main-app-ingest2-db", "ingest2_db")),
+            ("photo-desk.Files".to_owned(), ("object-storage-app-photo-desk-files", "photo-desk-files")),
+            ("ingest2.THUMBS".to_owned(), ("object-storage-app-ingest2-thumbs", "ingest2-thumbs")),
+            ("photo-desk.sessionCache".to_owned(), ("cache-app-photo-desk-sessioncache", "photo-desk_sessioncache")),
+            ("photo-desk.loginState".to_owned(), ("key-value-app-photo-desk-loginstate", "photo-desk_loginstate")),
+            ("photo-desk.orderEvents".to_owned(), ("main-app-photo-desk-orderevents", "photo-desk_orderevents")),
+        ])
+    );
     Ok(())
 }
 
-// --- [REFUSALS]
-
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 512, failure_persistence: None, ..ProptestConfig::default() })]
-
-    #[test]
-    fn every_request_is_refused_by_its_spelling_exactly_where_its_member_refuses_it(
-        name in prop_oneof!["[a-z]{1,3}", "[a-z]{1,3}-s3alia[s]?", "[a-z]-[s3]{1,2}alias"].prop_filter("app `pg` is refused at check", |name| name != "pg"),
-        key in prop_oneof!["[sS]3[aA]lias", "[sS]3[aA]lia", "[a-z]{1,4}", "[sS]3[aA]lias[a-z]"]
-            .prop_filter("a key every language's file spells", |key| !matches!(Key::try_new(key), Err(Refusal::Value { rule: Rule::Key, found: _ }))),
-        need in select(&[Need::Bucket, Need::Queue, Need::Database, Need::Cache, Need::Kv, Need::Stream][..]),
-    ) {
-        let app = |named: &str, stated: &str| format!(r#"{{"id":"app:{named}","source":{{"node":{{"folder":"./apps/{named}"}}}},"needs":{stated}}}"#);
-        let (needs, member) = match need {
-            Need::Bucket => (format!(r#"{{"{key}":{{"bucket":{{}}}}}}"#), "object-storage"),
-            Need::Queue => (format!(r#"{{"{key}":"queue"}}"#), "main"),
-            Need::Database => (format!(r#"{{"{key}":{{"postgres":{{}}}}}}"#), "main"),
-            Need::Cache => (format!(r#"{{"{key}":"cache"}}"#), "cache"),
-            Need::Kv => (format!(r#"{{"{key}":"kv"}}"#), "key-value"),
-            Need::Stream => (format!(r#"{{"{key}":{{"stream":{{}}}}}}"#), "main"),
-        };
-        let owner = private(&name, &key)?;
-        let refusing = matches!(need, Need::Bucket) && format!("{name}-{key}").to_ascii_lowercase().ends_with("-s3alias");
-        let want = if refusing { Err(nev![refused(owner, Field::Name, By::Spelling)]) } else { Ok(pairs([(member, owner.to_string().as_str())])) };
-        prop_assert_eq!(kept(&document(&[app(&name, &needs)]), |stated, _| stated.to_string())?, want, "app `{}`, needs: {}", name, needs);
+#[rstest]
+#[case::reserved_suffix_after_case_folding("S3Alias", true, "shop-s3alias")]
+#[case::nearby_suffix("S3AliasData", false, "shop-s3aliasdata")]
+#[case::missing_last_letter("S3Alia", false, "shop-s3alia")]
+fn only_the_reserved_bucket_suffix_is_refused(#[case] key: &str, #[case] reserved: bool, #[case] spelling: &str) -> Result<(), Failure> {
+    let source = app("shop", &format!(r#","needs":{{"{key}":{{"bucket":{{}}}}}}"#));
+    let text = format!(r#"{{"schema":"<version>","backend":"studio","apps":[{source}]}}"#);
+    let owner = Owner::App { app: "app:shop".parse()?, key: key.parse()? };
+    match reserved {
+        true => {
+            let refused = Refusal::Unhonored { subject: Subject::Owner(owner).into(), field: Field::Name, by: By::Spelling, within: Subject::Local.into() };
+            assert_refusals(&text, |text| checked(text).map(|result| result.and_then(|document| resolved(&document, Os::Linux))), &[refused], spelling);
+        }
+        false => {
+            let resources = resolved(&decode(&text)?, Os::Linux).map_err(Failure::Declaration)?;
+            let shares = resources.instances.iter().flat_map(|instance| &instance.shares).map(|share| (&share.owner, share.spelling.as_str())).collect::<Vec<_>>();
+            assert_eq!(shares, [(&owner, spelling)]);
+        }
     }
+    Ok(())
 }

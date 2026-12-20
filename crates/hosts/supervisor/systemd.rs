@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use core::{iter, mem};
+use core::{fmt, iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -11,12 +11,18 @@ use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use tokio::process::Command;
 use validated::Validated;
-use zirbana_document::{Attempts, CommandLine, Daemon, Keep, Limits, Os, Program, Ready, Restart, Scope, Size, Start, Stop};
-use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, kept};
+use zirbana_document::host::{Os, Scope};
+use zirbana_document::local::{CommandLine, Daemon, Limits, Program};
+use zirbana_document::measure::Size;
+use zirbana_document::process::{Attempts, Keep, Ready, Restart, Start, Stop};
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::keep::HOUSEKEEPING_MINUTES;
 
-use crate::control::{command, failed, laid, ran, removed, succeeded};
-use crate::daemon::{Act, Change, File, Filed, Kind, Shown, State, decode_status, filed, folder, text};
-use crate::{Call, Endpoint, SupervisorError};
+use crate::endpoint::{command, failed, laid, ran, removed, succeeded};
+use crate::jobs::{Act, Change, File, Filed, JobKey, Kind, Shown, State, Status, folder, job_path, text};
+use crate::error::Call;
+use crate::endpoint::Endpoint;
+use crate::error::SupervisorError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,7 +74,6 @@ pub(crate) fn files(
     } = daemon;
     let held = kept(home, Own::Environment { name });
     let copy = text(kept(home, Own::Engine { version: env!("CARGO_PKG_VERSION") }))?;
-    let directive = |value: &str| (!continued(value) && !value.contains(['\n', '\r', '\0'])).then(|| value.replace('%', "%%")).ok_or_else(|| SupervisorError::Broken { value: value.to_owned() });
     let (environment, cwd, user) = (directive(&text(held.clone())?)?, directive(cwd)?, user.as_ref().map(|user| directive(user.as_ref())).transpose()?);
     let line = iter::chain([word(program.as_ref(), Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))).format(" ");
     let ordered = after.iter().flat_map(|before| ["After", "Wants"].map(|key| format!("{key}={prefix}{}.service", before.name())));
@@ -119,12 +124,12 @@ pub(crate) fn files(
     let stated = env.iter().map(|(key, value)| (key.as_ref(), value.as_str()));
     let variables = iter::chain([("PATH", Os::Linux.default_path())], stated).collect::<BTreeMap<_, _>>();
     let variables = variables.into_iter().format_with("", |(key, value), emit| emit(&format_args!("{key}={}\n", word(value, Position::Variable))));
-    let unit = filed(Os::Linux, home, name, *start);
+    let unit = job_path(Os::Linux, home, name, *start);
     let unit = (unit, File { kind: Kind::Service, bytes: sections.into_iter().flatten().join("\n").into_bytes() });
     Ok(BTreeMap::from([unit, (held, File { kind: Kind::Environment, bytes: variables.to_string().into_bytes() })]))
 }
 
-pub(crate) fn parsed(unit: &str) -> Filed {
+pub(crate) fn parsed(unit: &str) -> Option<Filed> {
     const WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
     fn unquoted(line: &str) -> Vec<String> {
         let line = line.trim_start_matches(['@', '-', ':', '+', '!']);
@@ -169,7 +174,8 @@ pub(crate) fn parsed(unit: &str) -> Filed {
                 .map(|(_, value)| unquoted(value.trim_start_matches(WHITESPACE))),
         })
     });
-    Filed { logs: None, words: commands.flatten().flatten().collect() }
+    let words = commands.flatten().flatten().collect();
+    (!unit.trim_ascii_end().ends_with('\\')).then_some(Filed { logs: None, words })
 }
 
 pub(crate) fn link(os: Os, home: EngineHome<'_>, name: &str) -> Option<PathBuf> {
@@ -181,20 +187,53 @@ pub(crate) fn link(os: Os, home: EngineHome<'_>, name: &str) -> Option<PathBuf> 
 
 pub(crate) fn timer<'line>(folder: &Path, name: &str, scope: Scope, tended: impl Iterator<Item = &'line str>) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
     const WRAPPER: &str = r#"test -e "$5" || { rm -f "$2" "$3" "$4"; systemctl "$1" stop "$0"; exec systemctl "$1" daemon-reload; }; shift 4; exec "$@""#;
-    const TIMERS: &str = "timers.target";
+    let (timer, service) = timer_files(folder, name);
     let unit = format!("{name}.timer");
-    let [timer, service] = [Kind::Timer, Kind::Service].map(|kind| folder.join(format!("{name}.{}", <&str>::from(kind))));
     let manager = match scope {
         Scope::User => "--user",
         Scope::System => "--system",
     };
-    let removed = [text(timer.clone())?, text(service.clone())?, text(folder.join(format!("{TIMERS}.wants")).join(&unit))?];
+    let removed = [text(timer.clone())?, text(service.clone())?, text(folder.join(format!("{TIMERS_TARGET}.wants")).join(&unit))?];
     let wrapped = iter::chain(["-c", WRAPPER, &unit, manager], removed.iter().map(String::as_str)).map(|argument| word(argument, Position::Argument));
-    let line = iter::chain([word("/bin/sh", Position::Program)], wrapped).chain(tended.map(|argument| word(argument, Position::Argument))).format(" ");
-    Ok(BTreeMap::from([
-        (timer, File { kind: Kind::Timer, bytes: format!("[Timer]\nOnCalendar=*:0/{HOUSEKEEPING_MINUTES}\nPersistent=true\n\n[Install]\nWantedBy={TIMERS}\n").into_bytes() }),
-        (service, File { kind: Kind::Service, bytes: format!("[Service]\nType=oneshot\nExecStart=:{line}\nNice=1\nIOSchedulingClass=idle\n").into_bytes() }),
-    ]))
+    let command = iter::chain([word("/bin/sh", Position::Program)], wrapped).chain(tended.map(|argument| word(argument, Position::Argument)));
+    Ok(rendered_timer(timer, service, command, format_args!("OnCalendar=*:0/{HOUSEKEEPING_MINUTES}\n"), "Nice=1\nIOSchedulingClass=idle\n"))
+}
+
+const TIMERS_TARGET: &str = "timers.target";
+
+pub(crate) fn scheduled(
+    folder: &Path,
+    name: &str,
+    CommandLine { program, arguments }: &CommandLine,
+    cwd: Option<&str>,
+    calendar: impl fmt::Display,
+) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
+    let (timer, service) = timer_files(folder, name);
+    let directory = cwd.map(directive).transpose()?.map_or_else(String::new, |value| format!("WorkingDirectory={value}\n"));
+    Ok(rendered_timer(timer, service, iter::chain([word(program.as_ref(), Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))), calendar, &directory))
+}
+
+pub(crate) fn timer_paths(folder: &Path, name: &str) -> impl Iterator<Item = PathBuf> {
+    let (timer, service) = timer_files(folder, name);
+    let enabled = folder.join(format!("{TIMERS_TARGET}.wants")).join(timer.file_name().unwrap_or_default());
+    [timer, service, enabled].into_iter()
+}
+
+fn timer_files(folder: &Path, name: &str) -> (PathBuf, PathBuf) {
+    let [timer, service] = [Kind::Timer, Kind::Service].map(|kind| folder.join(format!("{name}.{}", <&str>::from(kind))));
+    (timer, service)
+}
+
+fn directive(value: &str) -> Result<String, SupervisorError> {
+    (!continued(value) && !value.contains(['\n', '\r', '\0'])).then(|| value.replace('%', "%%")).ok_or_else(|| SupervisorError::Broken { value: value.to_owned() })
+}
+
+fn rendered_timer(timer: PathBuf, service: PathBuf, command: impl Iterator<Item = String>, calendar: impl fmt::Display, options: &str) -> BTreeMap<PathBuf, File> {
+    let line = command.format(" ");
+    BTreeMap::from([
+        (timer, File { kind: Kind::Timer, bytes: format!("[Timer]\n{calendar}Persistent=true\n\n[Install]\nWantedBy={TIMERS_TARGET}\n").into_bytes() }),
+        (service, File { kind: Kind::Service, bytes: format!("[Service]\nType=oneshot\nExecStart=:{line}\n{options}").into_bytes() }),
+    ])
 }
 
 fn continued(line: &str) -> bool { !line.bytes().rev().take_while(|&byte| byte == b'\\').count().is_multiple_of(2) }
@@ -231,7 +270,7 @@ pub(crate) async fn observed(
     prefix: &str,
     held: &BTreeMap<PathBuf, Vec<u8>>,
     bound: NonZero<usize>,
-) -> Result<(BTreeMap<(String, Scope), Shown>, Option<u64>, BTreeSet<Scope>), NEVec<SupervisorError>> {
+) -> Result<(BTreeMap<JobKey, Shown>, Option<u64>, BTreeSet<Scope>), NEVec<SupervisorError>> {
     async fn ceiling(on: Endpoint<'_>) -> Result<Option<u64>, SupervisorError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "lowercase")]
@@ -275,14 +314,14 @@ pub(crate) async fn observed(
             };
             Ok((names, nofile, false))
         } else {
-            Ok((BTreeSet::new(), None, matches!((on, scope), (Endpoint::Machine(_), Scope::User))))
+            Ok((BTreeSet::new(), None, true))
         }
     };
     let (user, system) = future::join(scoped(Scope::User), scoped(Scope::System)).await;
     let ((user, nofile, user_offline), (system, _, system_offline)) = Validated::from(user).map2(Validated::from(system), |user, system| (user, system)).ok()?;
     let offline = [(Scope::User, user_offline), (Scope::System, system_offline)].into_iter().filter_map(|(scope, offline)| offline.then_some(scope)).collect();
     let names = user.into_iter().map(|name| (name, Scope::User)).chain(system.into_iter().map(|name| (name, Scope::System)));
-    let read = stream::iter(names).map(async |(name, scope)| read_status(on, scope, &name).await.map(|answer| ((name, scope), answer)));
+    let read = stream::iter(names).map(async |(name, scope)| read_status(on, scope, &name).await.map(|answer| (JobKey::new(name, scope), answer)));
     let loaded = read.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?;
     Ok((loaded, nofile, offline))
 }
@@ -290,7 +329,7 @@ pub(crate) async fn observed(
 pub(crate) async fn read_status(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<Shown, SupervisorError> {
     let properties = "--property=MainPID,ExecMainCode,ExecMainStatus,NeedDaemonReload,DropInPaths";
     let (_, answer) = ran(on, systemctl(on, scope, Scope::User).args(["show", properties]).arg(format!("{name}.service")), &[]).await?;
-    decode_status(Os::Linux, name, answer.status, &String::from_utf8_lossy(&answer.stdout))
+    decode_status(name, answer.status, &String::from_utf8_lossy(&answer.stdout))
 }
 
 pub(crate) async fn timed(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<Option<State>, SupervisorError> {
@@ -305,13 +344,13 @@ pub(crate) async fn timed(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<
     if managed(on, scope).await? { Ok(Some(if loaded("is-active").await? && loaded("is-enabled").await? { State::Loaded } else { State::Unloaded })) } else { Ok(None) }
 }
 
-pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> Result<(), SupervisorError> {
-    let Change { name, scope, act, upload: _, ready: _ } = change;
+pub(crate) async fn apply(on: Endpoint<'_>, home: &Path, change: &Change) -> Result<(), SupervisorError> {
+    let Change { job: JobKey { name, scope }, act, .. } = change;
     let scoped = EngineHome::new(*scope, home);
     let (written, removal) = match act {
         Act::Load(files) | Act::Reload(files) | Act::Write(files) => (Some(files), None),
         Act::Remove(paths) => (None, Some(paths)),
-        Act::Unchanged => (None, None),
+        Act::Unchanged | Act::Blocked(_) => (None, None),
     };
     let mut kinds = iter::chain(written.into_iter().flat_map(BTreeMap::values).map(|file| Some(file.kind)), removal.into_iter().flatten().map(|path| Kind::of(path)));
     let ticking = kinds.any(|kind| matches!(kind, Some(Kind::Timer)));
@@ -319,7 +358,7 @@ pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> R
     let running = match (on, *scope, act) {
         (Endpoint::Machine(_), Scope::User, Act::Load(_) | Act::Reload(_)) | (_, _, Act::Write(_) | Act::Remove(_)) => managed(on, *scope).await?,
         (_, _, Act::Load(_) | Act::Reload(_)) => true,
-        (_, _, Act::Unchanged) => false,
+        (_, _, Act::Unchanged | Act::Blocked(_)) => false,
     };
     let offline = matches!((on, *scope), (Endpoint::Machine(_), Scope::User)) && !running;
     let (done, stopped): (&[u32], &[u32]) = (&[0], &[0, 5]);
@@ -330,15 +369,10 @@ pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> R
         (Act::Remove(_), false) => &[(&["stop", &unit], stopped)],
         (Act::Load(_), true) => &[(&["daemon-reload"], done), (&["enable", "--now", &unit], done)],
         (Act::Reload(_), true) => &[(&["daemon-reload"], done), (&["restart", &unit], done)],
-        (Act::Write(_), true) | (Act::Unchanged, _) => &[],
-        (Act::Remove(_), true) => &[(&["disable", "--now", &unit], done)],
+        (Act::Write(_), true) | (Act::Unchanged | Act::Blocked(_), _) => &[],
+        (Act::Remove(_), true) => &[(&["stop", &unit], stopped)],
     };
-    OptionFuture::from(written.map(async |files| {
-        laid(on, home, change, files).await?;
-        OptionFuture::from((!ticking).then(|| removed(on, *scope, [drop_ins(scoped, name)]))).await.transpose().map(drop)
-    }))
-    .await
-    .transpose()?;
+    OptionFuture::from(written.map(|files| laid(on, home, change, files))).await.transpose()?;
     OptionFuture::from((offline && written.is_some()).then(async || {
         let mut reenable = command(on, Scope::User, "env");
         reenable.args(["SYSTEMD_OFFLINE=1", "systemctl", "--user", "--no-reload", "reenable", &unit]);
@@ -354,11 +388,13 @@ pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> R
         })
         .await?;
     if let Some(paths) = removal {
-        let owned = iter::chain([kept(scoped, Own::Uploads { name })], (!ticking).then(|| drop_ins(scoped, name)));
-        removed(on, *scope, iter::chain(paths.iter().cloned(), owned)).await?;
+        removed(on, *scope, iter::chain(paths.iter().cloned(), [kept(scoped, Own::Uploads { name })])).await?;
         if running {
             succeeded(on, ran(on, systemctl(on, *scope, *scope).arg("daemon-reload"), &[]).await?)?;
-            reset(on, *scope, &unit).await
+            match ticking {
+                true => Ok(()),
+                false => reset(on, *scope, &unit).await,
+            }
         } else {
             Ok(())
         }
@@ -393,7 +429,7 @@ async fn units(on: Endpoint<'_>, scope: Scope, pattern: &str) -> Result<BTreeMap
     }
     let (command, answer) = ran(on, systemctl(on, scope, Scope::User).args(["list-units", "--all", "--output=json", pattern]), &[]).await?;
     let listed = succeeded(on, (command.clone(), answer))?;
-    let units: Vec<Unit> = zirbana_document::read(&listed.stdout).map_err(|source| SupervisorError::Undecoded { call: Call::Command { command }, source })?;
+    let units: Vec<Unit> = zirbana_document::wire::read(&listed.stdout).map_err(|source| SupervisorError::Undecoded { call: Call::Command { command }, source })?;
     Ok(units.into_iter().map(|Unit { name, active }| (name, active)).collect())
 }
 
@@ -412,3 +448,25 @@ fn systemctl(on: Endpoint<'_>, scope: Scope, by: Scope) -> Command {
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 pub(crate) mod recovery;
+
+pub fn decode_status(name: &str, exit: u32, output: &str) -> Result<Shown, SupervisorError> {
+    let properties = output.lines().filter_map(|line| line.split_once('=')).collect::<BTreeMap<_, _>>();
+    let failed = || SupervisorError::Status { supervisor: zirbana_document::host::Supervisor::Systemd, label: name.to_owned(), exit, output: output.to_owned() };
+    let pid = properties.get("MainPID").and_then(|text| text.parse::<u32>().ok());
+    let code = properties.get("ExecMainCode").and_then(|text| text.parse::<u8>().ok());
+    let result = properties.get("ExecMainStatus").and_then(|text| text.parse::<u8>().ok());
+    let status = match (exit, pid.map(NonZero::new), code, result) {
+        (0, Some(Some(pid)), Some(_), Some(_)) => Some(Status::Running { pid }),
+        (0, Some(None), Some(0), Some(_)) => Some(Status::Unloaded),
+        (0, Some(None), Some(1), Some(code)) => Some(Status::Exited { code }),
+        (0, Some(None), Some(2 | 3), Some(signal)) => NonZero::new(signal).map(|signal| Status::Signalled { signal }),
+        _ => None,
+    }.ok_or_else(failed)?;
+    let reload = match properties.get("NeedDaemonReload").copied() {
+        Some("yes") => true,
+        Some("no") | None => false,
+        Some(_) => return Err(failed()),
+    };
+    let drop_ins = properties.get("DropInPaths").into_iter().flat_map(|paths| paths.split_whitespace()).map(PathBuf::from).collect();
+    Ok(Shown { status, reload, drop_ins })
+}

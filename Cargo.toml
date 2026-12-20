@@ -4,8 +4,10 @@
 name = "zirbana-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Plan and operate a backend from one declaration"
-publish = false
+include = ["cli/", "LICENSE", "README.md"]
 autotests = false
 
 [[bin]]
@@ -26,8 +28,8 @@ test = false
 [dependencies]
 zirbana-deployment.workspace = true
 zirbana-document.workspace = true
+zirbana-metrics = { workspace = true, features = ["receiver"] }
 zirbana-plan.workspace = true
-zirbana-session.workspace = true
 zirbana-state.workspace = true
 zirbana-supervisor.workspace = true
 bollard.workspace = true
@@ -35,9 +37,15 @@ clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
 derive_more.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
-itertools.workspace = true
-jiff = { workspace = true, features = ["std"] }
+futures = { workspace = true, features = ["std"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
+octocrab.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls"] }
+rmcp.workspace = true
+rustix.workspace = true
+schemars.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -46,8 +54,11 @@ strum.workspace = true
 sysexits.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 age.workspace = true
@@ -57,7 +68,6 @@ aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
-futures = { workspace = true, features = ["std"] }
 hex.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 hyper.workspace = true
@@ -70,10 +80,8 @@ proptest.workspace = true
 rand = { workspace = true, features = ["std_rng", "sys_rng"] }
 rcgen.workspace = true
 redis.workspace = true
-reqwest = { workspace = true, features = ["json"] }
 rstest.workspace = true
 russh.workspace = true
-rustix.workspace = true
 semver.workspace = true
 serde_with.workspace = true
 sqlx.workspace = true
@@ -85,7 +93,7 @@ zirbana-codegen.workspace = true
 zirbana-docker.workspace = true
 zirbana-image.workspace = true
 zirbana-machine.workspace = true
-zirbana-metrics.workspace = true
+zirbana-session.workspace = true
 zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
@@ -104,28 +112,33 @@ default-members = [".", "crates/*/*", "tests/background-work/worker", "xtask"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/bsamiee/zirbana"
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
+
+[workspace.metadata]
+image-platforms = ["linux/amd64", "linux/arm64"]
 
 [workspace.dependencies]
 # --- [MEMBERS]
 
-zirbana-codegen = { path = "crates/interface/codegen" }
-zirbana-deployment = { path = "crates/reconciliation/deployment" }
-zirbana-docker = { path = "crates/containers/docker" }
-zirbana-document = { path = "crates/interface/document" }
-zirbana-image = { path = "crates/containers/image" }
-zirbana-machine = { path = "crates/hosts/machine" }
-zirbana-metrics = { path = "crates/observation/metrics" }
-zirbana-plan = { path = "crates/reconciliation/plan" }
-zirbana-session = { path = "crates/interface/session" }
-zirbana-shares = { path = "crates/reconciliation/shares" }
-zirbana-ssh = { path = "crates/hosts/ssh" }
-zirbana-state = { path = "crates/reconciliation/state" }
-zirbana-supervisor = { path = "crates/hosts/supervisor" }
-zirbana-terminal = { path = "crates/hosts/terminal" }
-zirbana-vendors = { path = "crates/integrations/vendors" }
-zirbana-worker = { path = "crates/background-work/worker" }
+zirbana-codegen = { path = "crates/interface/codegen", version = "=0.0.0" }
+zirbana-deployment = { path = "crates/reconciliation/deployment", version = "=0.0.0" }
+zirbana-docker = { path = "crates/containers/docker", version = "=0.0.0" }
+zirbana-document = { path = "crates/interface/document", version = "=0.0.0" }
+zirbana-image = { path = "crates/containers/image", version = "=0.0.0" }
+zirbana-machine = { path = "crates/hosts/machine", version = "=0.0.0" }
+zirbana-metrics = { path = "crates/observation/metrics", version = "=0.0.0" }
+zirbana-plan = { path = "crates/reconciliation/plan", version = "=0.0.0" }
+zirbana-session = { path = "crates/interface/session", version = "=0.0.0" }
+zirbana-shares = { path = "crates/reconciliation/shares", version = "=0.0.0" }
+zirbana-ssh = { path = "crates/hosts/ssh", version = "=0.0.0" }
+zirbana-state = { path = "crates/reconciliation/state", version = "=0.0.0" }
+zirbana-supervisor = { path = "crates/hosts/supervisor", version = "=0.0.0" }
+zirbana-terminal = { path = "crates/hosts/terminal", version = "=0.0.0" }
+zirbana-vendors = { path = "crates/integrations/vendors", version = "=0.0.0" }
+zirbana-worker = { path = "crates/background-work/worker", version = "=0.0.0" }
 zirbana-worker-tests = { path = "tests/background-work/worker" }
 
 # --- [ERRORS]
@@ -179,6 +192,7 @@ validated = { version = "1.0.0", default-features = false }
 # --- [TIME_AND_SIZE]
 
 bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+axum = { version = "0.8.9", default-features = false }
 bytesize = { version = "2.7.0", default-features = false }
 croner = { version = "5.0.1", default-features = false, features = ["jiff"] }
 jiff = { version = "1.0.3", default-features = false, features = ["alloc"] }
@@ -192,13 +206,13 @@ ignore = { version = "0.4.35", default-features = false }
 
 # --- [GIT]
 
-gix = { version = "0.91.0", default-features = false, features = ["sha1", "status"] }
+gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "status"] }
+gix-hash = { version = "0.29.0", default-features = false, features = ["sha1", "sha256"] }
+octocrab = { version = "=0.55.6", default-features = false, features = ["default-client", "rustls", "rustls-aws-lc-rs", "timeout"] }
 
 # --- [BUILD]
 
 cargo_metadata = { version = "0.23.1", default-features = false }
-proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
-syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit"] }
 
 # --- [DOCKER]
 
@@ -213,7 +227,8 @@ regex-syntax = { version = "0.8.12", default-features = false }
 
 bollard-buildkit-proto = { version = "0.10.0", default-features = false }
 prost = { version = "0.14.6", default-features = false }
-tonic = { version = "0.14.9", default-features = false }
+tonic = { version = "0.14.11", default-features = false }
+tonic-types = { version = "0.14.11", default-features = false }
 tower-service = { version = "0.3.3", default-features = false }
 
 # --- [SSH]
@@ -254,6 +269,7 @@ google-cloud-auth = { version = "1.20.0", default-features = false, features = [
 google-cloud-compute-v1 = { version = "4.3.0", default-features = false, features = ["instances", "machine-types", "projects", "regions", "zones", "default-rustls-provider"] }
 google-cloud-dns-v1 = { version = "2.3.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-gax = { version = "1.16.0", default-features = false, features = ["unstable-stream"] }
+google-cloud-lro = { version = "1.12.0", default-features = false }
 google-cloud-monitoring-v3 = { version = "1.15.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-sql-v1 = { version = "=2.14.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-wkt = { version = "1.12.0", default-features = false }
@@ -266,13 +282,17 @@ rust_decimal = { version = "1.43.0", default-features = false, features = ["serd
 
 aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
 aws-sdk-cloudwatch = { version = "1.149.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-costexplorer = { version = "1.147.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-ec2 = { version = "1.291.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-iam = { version = "1.140.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-pricing = { version = "=1.130.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-rds = { version = "=1.171.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-route53 = { version = "1.143.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-s3-transfer = { version = "1.0.0", default-features = false, features = ["sdk-v1"] }
 aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-servicequotas = { version = "1.128.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+chrono = { version = "0.4.46", default-features = false }
 aws-smithy-http-client = { version = "1.5.3", default-features = false }
 aws-types = { version = "1.7.0", default-features = false }
 
@@ -285,6 +305,7 @@ tar = { version = "0.4.46", default-features = false }
 # --- [HOST]
 
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
+socket2 = { version = "0.6.7", default-features = false }
 sysctl = { version = "0.7.1", default-features = false }
 
 # --- [RANDOM]
@@ -293,14 +314,16 @@ rand = { version = "0.10.4", default-features = false, features = ["alloc"] }
 
 # --- [ENCRYPTION]
 
-age = { git = "https://github.com/str4d/rage", rev = "11c93ccd835302b94cacda33c480dc0327ac40b6", default-features = false }
+age = { version = "0.13.0", default-features = false, features = ["legacy"] }
 
 # --- [MANIFESTS]
 
 cargo-util-schemas = { version = "0.15.0", default-features = false }
 nodejs-semver = { version = "8.0.0", default-features = false, features = ["serde"] }
 serde-saphyr = { version = "3.0.0-rc.1", default-features = false, features = ["deserialize"] }
+static-toml = "1.3.0"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+toml_edit = { version = "0.25.22", default-features = false, features = ["display", "parse"] }
 
 # --- [HASH]
 
@@ -323,14 +346,15 @@ tokio-util = { version = "0.7.20", default-features = false, features = ["codec"
 # --- [SESSION]
 
 jsonrpsee-types = { version = "0.26.2", default-features = false }
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io"] }
 sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 
 # --- [EVENTS]
 
+prometheus-client = { version = "0.26.0", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-proto = { version = "0.33.1", default-features = false }
 opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
-opentelemetry_sdk = { version = "0.33.1", default-features = false }
 
 tracing = { version = "0.1.44", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
@@ -563,10 +587,3 @@ lto = "fat"
 codegen-units = 1
 overflow-checks = true
 panic = "abort"
-
-# --- [PATCHES] --------------------------------------------------------------------------
-
-[patch.crates-io]
-sqlx = { git = "https://github.com/transact-rs/sqlx", rev = "af2b683a30" }
-sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "af2b683a30" }
-sqlx-postgres = { git = "https://github.com/transact-rs/sqlx", rev = "af2b683a30" }

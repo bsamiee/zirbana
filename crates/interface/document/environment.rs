@@ -1,4 +1,5 @@
 use core::iter;
+use core::net::IpAddr;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,28 +7,43 @@ use std::path::Path;
 
 use itertools::Itertools;
 use nonempty_collections::{NEBTreeSet, NEVec};
-use petgraph::algo::tarjan_scc;
-use petgraph::graph::{DiGraph, NodeIndex};
 use schemars::transform::Transform;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::{self, MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{Error, IntoDeserializer, MapAccess, SeqAccess, Unexpected};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{DeserializeAs, MapPreventDuplicates, SetPreventDuplicates, serde_as};
+use strum::VariantArray;
 
-use crate::decode::{duplicates, unhonored};
-use crate::tagged::ExternallyTagged;
-use crate::{
-    App, Binary, Bucket, By, Category, Container, Daemon, Document, Domain, Duration, Field, Form, HttpPath, Id, Key, Kind, Lifetime, Machine, MemberOverride, Name, Named, Owner, Part,
-    ProcessReference, Program, ROOT_KEY, Refusal, Request, Restart, Role, Row, Rule, Secret, Served, Setting, Subject, Tagged, Text, Thing, VariableName, Zone, ZoneId, grouped, hosted, literal,
-    machine_key, repeated, shared,
-};
+use crate::definition::{cycles, duplicates, unhonored};
+use crate::machine::RetireMachine;
+use crate::wire::ExternallyTagged;
+use crate::literal;
+use crate::application::{App, ROOT_KEY, Setting, machine_key};
+use crate::catalog::MemberOverride;
+use crate::category::{Category, Part, Served};
+use crate::contract::Role;
+use crate::definition::Document;
+use crate::dns::Zone;
+use crate::error::{By, Field, Refusal, Row, Rule, Subject, grouped, repeated};
+use crate::identity::{Id, Kind, Owner, ProcessReference, Thing, ZoneId};
+use crate::local::{Binary, Container, Daemon};
+use crate::machine::{Capacity, Machine};
+use crate::measure::Duration;
+use crate::names::{Domain, Key, Name, VariableName};
+use crate::process::{HttpPath, Lifetime, Restart};
+use crate::provider::Form;
+use crate::secret::Secret;
+use crate::service::{Named, Request, shared};
+use crate::storage::{BackupPolicy, Bucket};
+use crate::wire::{Tagged, Text};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[schemars(description = "How an environment places what runs on its machines.")]
 #[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum Scheduling {
     #[schemars(description = "Docker Engine on each machine, the engine placing each thing on one machine with no scheduler.")]
     #[default]
@@ -36,9 +52,10 @@ pub enum Scheduling {
     Cluster,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[schemars(description = "How a stateful instance moves to another machine or form, from the closed set a writer states one from.")]
 #[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum Move {
     #[schemars(description = "A physical standby of the source, promoted.")]
     Physical,
@@ -82,7 +99,7 @@ pub enum Weekday {
 pub struct Environment {
     #[schemars(description = "Server-start settings for PostgreSQL instances on machines in this environment.")]
     #[serde(default)]
-    pub postgres: BTreeMap<String, crate::postgres::Setting> = BTreeMap::new(),
+    pub postgres: BTreeMap<String, crate::catalog::postgres::Setting> = BTreeMap::new(),
     #[schemars(description = "Identity of this environment: `environment:` and the name its writer chose, which is never `local`.")]
     #[schemars(transform = Role::Identity)]
     pub id: Id<{ Kind::Environment }>,
@@ -93,20 +110,32 @@ pub struct Environment {
     #[schemars(description = "Machines this environment places things on, each stated whole here and in no other environment.")]
     #[serde(default)]
     pub machines: Vec<Machine> = Vec::new(),
+    #[schemars(description = "Disks, snapshots, addresses, and images owned independently of any machine.")]
+    #[serde(default, rename = "machineAssets")]
+    pub machine_assets: crate::machine::assets::MachineAssets = crate::machine::assets::MachineAssets(Vec::new()),
+    #[schemars(description = "Recorded machines to retire. Omitting a machine from the deployment never retires it.")]
+    #[serde(default, rename = "retireMachines")]
+    pub retire_machines: Vec<RetireMachine> = Vec::new(),
     #[schemars(description = "Private address spaces, subnet membership and static routes. Each network has its own routing table.")]
     #[serde(default)]
-    pub networks: Vec<crate::VirtualNetwork> = Vec::new(),
+    pub networks: Vec<crate::network::VirtualNetwork> = Vec::new(),
     #[schemars(description = "Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated.")]
     #[serde(default)]
     pub scheduling: Scheduling = Scheduling::Machine,
     #[schemars(description = "Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`.")]
     #[serde(default)]
     pub forms: Vec<Form> = Vec::new(),
+    #[schemars(description = "Name of the selected secrets configuration. When omitted the environment's own name is used.")]
+    #[serde(rename = "secretConfig")]
+    pub secret_config: Option<Name> = None,
     #[schemars(description = "Member serving each category in place of the catalog's default.")]
     #[serde(default)]
     pub members: Vec<MemberOverride> = Vec::new(),
     #[schemars(description = "Bucket every stateful part of this environment backs up into, where the plan warns of none.")]
     pub backup: Option<Bucket> = None,
+    #[schemars(description = "Scheduled backup frequency and retained copies.")]
+    #[serde(rename = "backupPolicy")]
+    pub backup_policy: Option<BackupPolicy> = None,
     #[schemars(description = "Instances that need their own values, each replacing the instance its member derives here.")]
     #[serde(default)]
     pub instances: Vec<Instance> = Vec::new(),
@@ -120,6 +149,10 @@ pub struct Environment {
     #[schemars(description = "Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.")]
     #[serde(default)]
     pub routes: Vec<Route> = Vec::new(),
+    #[schemars(description = "Stable entry point for routes in this environment.")]
+    pub ingress: Option<Ingress> = None,
+    #[schemars(description = "Override the telemetry collector for this environment.")]
+    pub telemetry: Option<crate::telemetry::Telemetry> = None,
     #[schemars(description = "Values of an app's plain settings here, one row per app.")]
     #[serde(default)]
     pub settings: Vec<Override> = Vec::new(),
@@ -132,6 +165,15 @@ pub struct Environment {
     #[schemars(description = "Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, \
         recorded and printed by every plan, unless stated.")]
     pub window: Option<Window> = None,
+}
+
+impl Environment {
+    #[must_use]
+    pub fn secret_configuration(&self) -> &Name { self.secret_config.as_ref().unwrap_or_else(|| self.id.name()) }
+
+    pub fn subnets_for<'environment>(&'environment self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'environment crate::network::VirtualNetwork, &'environment crate::network::Subnet)> {
+        self.networks.iter().flat_map(move |network| network.subnets.iter().filter(move |subnet| subnet.machines.contains(machine)).map(move |subnet| (network, subnet)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
@@ -304,6 +346,42 @@ pub struct Route {
     pub timeout: Option<Duration> = None,
     #[schemars(description = "Zone it answers under, where it is another than its environment's.")]
     pub zone: Option<Zone> = None,
+    #[serde(default)]
+    pub visibility: Visibility = Visibility::Public,
+    pub edge: Option<crate::provider::cloudflare::Edge> = None,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, VariantArray, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display(rename_all = "lowercase")]
+pub enum Visibility {
+    #[default]
+    Public,
+    Private,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = Role::Builder { name: "ingress", module: "zirbana", positional: vec!["machine"] })]
+pub struct Ingress {
+    #[schemars(description = "The machine holding the stable route endpoint.")]
+    pub machine: Id<{ Kind::Machine }>,
+    #[schemars(description = "Stable IPv4 and IPv6 addresses. An empty list asks for the machine's observed public addresses.")]
+    #[serde(default)]
+    pub addresses: Vec<IpAddr>,
+    #[schemars(description = "Time to live for managed DNS records, in seconds.")]
+    pub ttl: Option<NonZero<u32>>,
+    pub certificates: Option<Acme>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = Role::Builder { name: "acme", module: "zirbana", positional: vec!["email"] })]
+pub struct Acme {
+    #[schemars(description = "Contact address for the ACME account.")]
+    pub email: String,
+    #[schemars(with = "Option<String>", description = "The ACME directory URL. Omit it to use the ingress provider's default.")]
+    pub directory: Option<url::Url>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,11 +409,10 @@ impl<'de> Tagged<'de> for Target {
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: Error {
-        match (Part::deserialize(word.into_deserializer()), word.parse()) {
-            (Ok(Part::Identity), _) => Ok(Self::Identity),
-            (Ok(Part::Postgres | Part::Bucket | Part::Cache | Part::Kv | Part::Stream), _) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
-            (Err(value::Error { .. }), Ok(container)) => Ok(Self::Container(container)),
-            (Err(value::Error { .. }), Err(refused)) => Err(E::custom::<Refusal>(refused)),
+        match Part::deserialize(word.into_deserializer()) {
+            Ok(Part::Identity) => Ok(Self::Identity),
+            Ok(Part::Postgres | Part::Bucket | Part::Cache | Part::Kv | Part::Stream) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
+            Err(value::Error { .. }) => word.parse().map(Self::Container).map_err(E::custom::<Refusal>),
         }
     }
 
@@ -380,13 +457,13 @@ pub fn answered(environment: &Environment, route: &Route) -> Result<Option<(Zone
         .as_ref()
         .or(environment.zone.as_ref())
         .map(|zone| {
-            let subdomain = match (&environment.label, &route.subdomain, &route.target) {
-                (None, Some(subdomain), Target::Process(_) | Target::Container(_) | Target::Identity) => Some(subdomain.clone()),
-                (None, None, Target::Identity) => Some(literal!(Domain, "auth")),
-                (None, None, Target::Process(_) | Target::Container(_)) => None,
-                (Some(label), Some(subdomain), Target::Process(_) | Target::Container(_) | Target::Identity) => Some(Domain::try_new(format!("{label}-{subdomain}"))?),
-                (Some(label), None, Target::Identity) => Some(Domain::try_new(format!("auth-{label}"))?),
-                (Some(label), None, Target::Process(_) | Target::Container(_)) => Some(Domain::try_new(label.as_ref())?),
+            let subdomain = match (&environment.label, &route.subdomain, matches!(route.target, Target::Identity)) {
+                (None, Some(subdomain), _) => Some(subdomain.clone()),
+                (None, None, true) => Some(literal!(Domain, "auth")),
+                (None, None, false) => None,
+                (Some(label), Some(subdomain), _) => Some(Domain::try_new(format!("{label}-{subdomain}"))?),
+                (Some(label), None, true) => Some(Domain::try_new(format!("auth-{label}"))?),
+                (Some(label), None, false) => Some(Domain::try_new(label.as_ref())?),
             };
             Ok((zone.id().clone(), subdomain))
         })
@@ -397,28 +474,24 @@ pub(crate) fn kept<'environment>(within: &'environment Subject, containers: &'en
     let repeats = iter::chain(duplicates(containers.iter().map(|container| &container.id), within.clone()), duplicates(daemons.iter().map(|daemon| &daemon.id), within.clone()));
     let restarting = containers.iter().filter(|container| container.lifetime == Lifetime::Ephemeral && container.keep.restart.is_some_and(|restart| restart != Restart::Never));
     let restarts = restarting.map(|container| unhonored(Subject::from(&container.id), Field::Restart, By::Ephemeral, within));
-    let renamed = daemons.iter().filter_map(|daemon| match (&daemon.binary, &daemon.command.program) {
-        (Binary::File(file), Program::Bare(program)) if Path::new(file).file_name().is_none_or(|name| name != &**program) =>
-            Some(unhonored(Subject::from(&daemon.id), Field::Program(program.to_string()), By::Upload, within)),
-        (Binary::File(_) | Binary::Present, Program::Bare(_) | Program::Absolute(_)) => None,
+    let renamed = daemons.iter().filter_map(|daemon| match (&daemon.binary, daemon.command.program.bare()) {
+        (Binary::File(file), Some(program)) if Path::new(file).file_name().is_none_or(|name| name != program) =>
+            Some(unhonored(Subject::from(&daemon.id), Field::Program(program.to_owned()), By::Upload, within)),
+        (_, _) => None,
     });
     let after = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| (&daemon.id, &daemon.after)));
     let undeclared = after.iter().flat_map(|(&daemon, ids)| {
         ids.iter().filter(|&id| !after.contains_key(id)).map(move |&id| Refusal::Unresolved { subject: Subject::from(daemon), names: Subject::from(id), within: Box::new(within.clone()) })
     });
-    let ids = after.keys().copied().collect::<Vec<_>>();
-    let positions = ids.iter().enumerate().map(|(at, &id)| (id, at)).collect::<BTreeMap<_, _>>();
-    let edges = after.values().enumerate().flat_map(|(from, next)| next.iter().filter_map(|id| positions.get(id)).map(move |&to| (from, to)));
-    let graph = DiGraph::<(), (), usize>::from_edges(edges);
-    let looped = tarjan_scc(&graph).into_iter().filter(|part| part.len() > 1 || part.iter().any(|&node| graph.contains_edge(node, node)));
-    let looped = looped.flatten().map(NodeIndex::index).collect::<BTreeSet<_>>();
-    let cycles = looped.into_iter().filter_map(|at| ids.get(at)).map(|&daemon| Refusal::Cycle { daemon: daemon.clone(), within: Box::new(within.clone()) });
-    let ordering = undeclared.chain(cycles).collect::<Vec<_>>();
+    let edges = after.iter().flat_map(|(&daemon, ids)| ids.iter().map(move |&id| (daemon.name(), id.name())));
+    let looped = cycles(edges);
+    let ordering =
+        undeclared.chain(after.keys().filter(|daemon| looped.contains(daemon.name())).map(|&daemon| Refusal::Cycle { daemon: daemon.clone(), within: Box::new(within.clone()) })).collect::<Vec<_>>();
     repeats.chain(ordering).chain(restarts).chain(renamed)
 }
 
 pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
-    let Document { schema: _, backend: _, network: _, state: _, forms: _, local: _, apps, environments, timeout: _ } = document;
+    let Document { apps, environments, .. } = document;
     let declared = apps.iter().map(|app| (&app.id, app)).collect::<BTreeMap<_, _>>();
     let requested = apps.iter().flat_map(|app| app.needs.values()).filter_map(shared).collect::<BTreeSet<_>>();
     let root = HttpPath::from_static("/");
@@ -428,7 +501,7 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
     let process_of = |environment: &Environment, subject: Subject, reference: &ProcessReference| {
         let app = found(&declared, environment, &subject, &reference.app);
         app.and_then(|app| {
-            crate::processes(app).find_map(|(name, process)| (*name == reference.process).then_some(process)).ok_or_else(|| Refusal::Unresolved {
+            app.process(&reference.process).ok_or_else(|| Refusal::Unresolved {
                 subject,
                 names: Subject::Process(reference.clone()),
                 within: Box::new(Subject::from(&app.id)),
@@ -443,11 +516,16 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
             let (answering, misnamed): (Vec<_>, Vec<_>) = environment.routes.iter().map(|route| answered(environment, route).map(|name| (route, name))).partition_result();
             let zoneless = answering.iter().any(|(_, name)| name.is_none()).then(|| unhonored(within.clone(), Field::Routes, By::NoZone, &Subject::Backend));
             let addressed = answering.into_iter().filter_map(|(route, name)| name.map(|(zone, subdomain)| (route, zone, subdomain))).collect::<Vec<_>>();
-            let has_port = |process: &crate::Process| process.port.is_some();
+            let edge = addressed.iter().filter_map(|routed| {
+                let route = routed.0;
+                let zone = route.zone.as_ref().or(environment.zone.as_ref());
+                (route.edge.is_some() && !(route.visibility == Visibility::Public && matches!(zone, Some(Zone::Cloudflare(_)))))
+                    .then(|| unhonored(address(routed), Field::Edge, By::TunnelAuthority, &within))
+            });
             let unported = addressed.iter().filter_map(|routed| {
                 let at = address(routed);
                 let ported = match &routed.0.target {
-                    Target::Process(reference) => process_of(environment, at.clone(), reference).map(has_port),
+                    Target::Process(reference) => process_of(environment, at.clone(), reference).map(|process| process.serving_port().is_some()),
                     Target::Container(id) if let Some(port) = containers.get(id) => Ok(port.is_some()),
                     Target::Container(id) => Err(Refusal::Unresolved { subject: at.clone(), names: Subject::from(id), within: Box::new(within.clone()) }),
                     Target::Identity => Ok(true),
@@ -458,15 +536,20 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
                     Err(refused) => Some(refused),
                 }
             });
-            let directories = addressed.iter().filter(|(route, _, _)| matches!(route.target, Target::Identity)).map(|(_, zone, subdomain)| (zone, subdomain)).collect::<BTreeSet<_>>();
-            let hosts = repeated(addressed.iter().map(|routed| ((&routed.1, &routed.2), address(routed))));
+            let directories =
+                addressed.iter().filter(|(route, _, _)| matches!(route.target, Target::Identity)).map(|(route, zone, subdomain)| (route.visibility, zone, subdomain)).collect::<BTreeSet<_>>();
+            let hosts = repeated(addressed.iter().map(|routed| ((routed.0.visibility, &routed.1, &routed.2), address(routed))));
             let claimed = hosts.into_iter().filter(|(host, _)| directories.contains(host));
-            let claimed = claimed.map(|((zone, subdomain), by)| Refusal::Duplicate { subject: Subject::from(Row::Route { zone: zone.clone(), subdomain: subdomain.clone(), path: None }), by });
-            let routed = zoneless.into_iter().chain(misnamed).chain(unported).chain(claimed).collect::<Vec<_>>();
+            let claimed = claimed.map(|((_, zone, subdomain), by)| Refusal::Duplicate { subject: Subject::from(Row::Route { zone: zone.clone(), subdomain: subdomain.clone(), path: None }), by });
+            let routed = zoneless.into_iter().chain(misnamed).chain(edge).chain(unported).chain(claimed).collect::<Vec<_>>();
+            let overlapping_routes = Visibility::VARIANTS.iter().flat_map(|visibility| {
+                let listening = addressed.iter().filter(move |(route, _, _)| &route.visibility == visibility).map(address);
+                duplicates(listening, within.clone())
+            });
             let rows = duplicates(environment.instances.iter().map(|instance| &instance.id), within.clone())
                 .chain(duplicates(environment.place.iter().map(|row| Subject::from(Row::Place { thing: row.thing.clone() })), within.clone()))
                 .chain(duplicates(environment.settings.iter().map(|row| Subject::from(Row::Override { app: row.app.clone() })), within.clone()))
-                .chain(duplicates(addressed.iter().map(address), within.clone()));
+                .chain(overlapping_routes);
             let names = addressed.iter().map(|(_, zone, subdomain)| ((zone.clone(), subdomain.clone()), within.clone())).collect::<Vec<_>>();
             let listed = environment.apps.iter().flatten().collect::<BTreeSet<_>>().into_iter().filter_map(|app| found(&declared, environment, &within, app).err());
             let declaring = kept(&within, &environment.containers, &environment.daemons).chain(listed);
@@ -483,6 +566,20 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
             let daemons = environment.daemons.iter().map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
             let instances = environment.instances.iter().map(|instance| (&instance.id, instance.part)).collect::<BTreeMap<_, _>>();
             let machines = environment.machines.iter().map(|machine| &machine.id).collect::<BTreeSet<_>>();
+            let ingress = environment.ingress.as_ref().filter(|ingress| !machines.contains(&ingress.machine)).map(|ingress| Refusal::Unresolved {
+                subject: within.clone(),
+                names: Subject::from(&ingress.machine),
+                within: Box::new(within.clone()),
+            });
+            let retiring = environment.retire_machines.iter();
+            let retirements = duplicates(retiring.clone().map(|retired| &retired.machine), within.clone()).chain(retiring.filter_map(|retired| {
+                let by = match (machines.contains(&retired.machine), &retired.capacity) {
+                    (true, _) => By::Retired,
+                    (false, Capacity::Ssh(_)) => By::Provider,
+                    (false, _) => return None,
+                };
+                Some(unhonored(Subject::from(&retired.machine), Field::RetireMachine, by, &within))
+            }));
             let placing = environment.place.iter().flat_map(|Place { thing, on, replicas: _ }| {
                 let row = Subject::from(Row::Place { thing: thing.clone() });
                 let lacked = |absent: Subject| Refusal::Unresolved { subject: row.clone(), names: absent, within: Box::new(within.clone()) };
@@ -500,10 +597,10 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
                     Some(On::Form(_)) | None => BTreeSet::new(),
                 };
                 let outside = stated.into_iter().filter(|&machine| !machines.contains(machine)).map(|machine| lacked(Subject::from(machine)));
-                let service = of.map(|category| Served::Category(crate::interface(category).instance.0));
+                let service = of.and_then(|category| crate::catalog::interface(category).instance).map(|(category, _)| Served::Category(category));
                 let unheld = match (on, thing, service) {
                     (Some(On::Form(_)), Thing::Instance(_), None) => None,
-                    (Some(On::Form(form)), _, placement) if placement != Some(hosted(form).serves) => Some(form.clone()),
+                    (Some(On::Form(form)), _, placement) if placement != Some(form.serves()) => Some(form.clone()),
                     (Some(On::Form(_) | On::Machines(_)) | None, _, _) => None,
                 };
                 let unheld = unheld.map(|form| unhonored(row.clone(), Field::On, By::Form(Box::new(form)), &within));
@@ -521,8 +618,8 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
                 Ok((app, subject, key, None)) => Some(Refusal::Unresolved { subject, names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
             });
             let placed = serving.chain(placing).chain(settings);
-            let servers = environment.machines.iter().filter_map(|machine| machine.conflict(&within));
-            let refusals = declaring.chain(servers).chain(crate::network::broken(environment)).chain(placed).chain(routed).chain(rows).collect::<Vec<_>>();
+            let servers = environment.machines.iter().flat_map(|machine| machine.refusals(environment));
+            let refusals = declaring.chain(servers).chain(retirements).chain(ingress).chain(crate::network::broken(environment)).chain(placed).chain(routed).chain(rows).collect::<Vec<_>>();
             (names, refusals)
         })
         .unzip();

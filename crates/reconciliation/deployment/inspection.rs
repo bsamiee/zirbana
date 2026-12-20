@@ -1,0 +1,161 @@
+use core::fmt;
+use core::num::NonZero;
+use std::collections::BTreeMap;
+
+use itertools::Itertools;
+use jiff::Timestamp;
+use serde::Serialize;
+use zirbana_document::application::ROOT_KEY;
+use zirbana_document::definition::Document;
+use zirbana_document::names::Name;
+use zirbana_state::address::StateUnit;
+use zirbana_state::bucket::{Holder, Revision};
+use zirbana_state::bucket::legacy::ImportStatus;
+use zirbana_state::environment::{Allocation, DeploymentIdentity, EnvironmentObservation, EnvironmentState, StateBasis};
+use zirbana_state::error::StateError;
+use zirbana_state::journal::{Journal, OperationOutcome};
+use zirbana_state::record::Ownership;
+use zirbana_vendors::doppler::{Config, Secrets};
+
+use crate::inventory::access_inputs;
+use crate::host::store;
+use crate::remote::Storage;
+use crate::error::DeploymentError;
+use crate::host::{Host, Run};
+
+mod receipts;
+mod repair;
+
+pub use repair::{Adopted, RepairReport, adopt, repair};
+
+// --- [STATE] ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct Inspection {
+    pub backend: Name,
+    pub environment: Name,
+    pub state: State,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum State {
+    Recorded(Box<Recorded>),
+    Absent { holder: Option<Holder> },
+    OtherLayout { bucket: String, object: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Recorded {
+    pub basis: StateBasis,
+    pub holder: Option<Holder>,
+    pub revisions: Vec<Revision>,
+    pub pending: Option<DeploymentIdentity>,
+    pub applied: Option<DeploymentIdentity>,
+    pub servers: BTreeMap<Name, Allocation>,
+    pub hosts: BTreeMap<Name, String>,
+    pub volumes: BTreeMap<Name, Name>,
+    pub instances: BTreeMap<Name, Instance>,
+    pub journal: Journal,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Instance {
+    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
+    pub system_identifier: Option<u64>,
+    pub volume_created_at: Option<Timestamp>,
+    pub ownership: Option<Box<Ownership>>,
+}
+
+impl Recorded {
+    fn from_state(state: EnvironmentState, revisions: Vec<Revision>, holder: Option<Holder>) -> Result<Self, StateError> {
+        let basis = state.basis()?;
+        let journal = state.journal().clone();
+        let EnvironmentState { servers, hosts, volumes, record, pending, applied, .. } = state;
+        let instances = record
+            .instances
+            .into_iter()
+            .map(|(name, instance)| {
+                let (ports, system_identifier, volume_created_at, ownership) = (instance.ports, instance.system_identifier, instance.volume_created_at, instance.ownership);
+                (name, Instance { ports, system_identifier, volume_created_at, ownership })
+            })
+            .collect();
+        Ok(Self { basis, holder, revisions, pending, applied, servers, hosts, volumes, instances, journal })
+    }
+}
+
+impl fmt::Display for Inspection {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "State of {}.{}", self.backend, self.environment)?;
+        let (recorded, holder) = match &self.state {
+            State::Absent { holder } => (None, holder),
+            State::Recorded(recorded) => (Some(recorded.as_ref()), &recorded.holder),
+            State::OtherLayout { bucket, object } => return writeln!(out, "Another state layout holds `{object}` in `{bucket}`"),
+        };
+        holder.iter().try_for_each(|held| writeln!(out, "Held by {} on {} since {} for `{}`", held.user, held.host, held.started, held.command))?;
+        let Some(recorded) = recorded else { return writeln!(out, "No recorded state") };
+        writeln!(out, "State basis {}", recorded.basis)?;
+        for (label, identity) in [("Pending", &recorded.pending), ("Applied", &recorded.applied)] {
+            identity.iter().try_for_each(|value| writeln!(out, "{label} release {} ({})", value.revision, value.fingerprint))?;
+        }
+        recorded.revisions.iter().try_for_each(|revision| writeln!(out, "Committed revision {revision}"))?;
+        for (name, allocation) in &recorded.servers {
+            writeln!(out, "Machine {name} provider allocation {}", allocation.id.as_deref().unwrap_or("pending"))?;
+        }
+        recorded.hosts.keys().try_for_each(|name| writeln!(out, "Machine {name} has a recorded SSH identity"))?;
+        recorded.volumes.iter().try_for_each(|(instance, machine)| writeln!(out, "Instance {instance} on {machine}"))?;
+        for (id, operation) in recorded.journal.iter().sorted_by_key(|(_, operation)| operation.at()) {
+            write!(out, "{} {id} · {} · ", operation.at(), operation.request())?;
+            match operation.outcome() {
+                Some(OperationOutcome::Applied) => write!(out, "applied")?,
+                Some(OperationOutcome::Rejected { reason }) => write!(out, "rejected ({reason})")?,
+                None => write!(out, "pending")?,
+            }
+            writeln!(out, " · {} native receipts", operation.receipts().len())?;
+        }
+        Ok(())
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
+    run.bounded(async || {
+        let storage = stored(document, host, environment).await?;
+        let state = match storage.at(&document.backend).inspect(environment).await {
+            Ok(EnvironmentObservation { state: Some(state), revisions, holder }) => State::Recorded(Box::new(Recorded::from_state(state, revisions, holder)?)),
+            Ok(EnvironmentObservation { state: None, holder, .. }) => State::Absent { holder },
+            Err(StateError::Occupied { bucket, object }) => State::OtherLayout { bucket, object },
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), state })
+    })
+    .await
+}
+
+pub async fn import(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<ImportStatus, DeploymentError> {
+    let storage = run.bounded(async || stored(document, host, environment).await).await?;
+    let Storage::Bucket(bucket) = storage else { return Err(DeploymentError::FileState { backend: document.backend.clone() }) };
+    let owner = host.claimant(format_args!("state import {environment}"))?;
+    Ok(bucket.0.import_legacy(&StateUnit::Environment(environment.clone()), &bucket.1, &owner).await?)
+}
+
+async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<Storage, DeploymentError> {
+    let empty = || Secrets { names: BTreeMap::new(), docker_auth_config: None };
+    let held = match (document.state.as_ref(), document.environment(environment)) {
+        (None, _) => empty(),
+        (Some(_), Some(named)) => access_inputs(document, named, host).await.0,
+        (Some(_), None) => match (std::env::var(ROOT_KEY).ok(), host.doppler_token.as_ref()) {
+            (Some(root), _) => Secrets { names: BTreeMap::from([(ROOT_KEY.to_owned(), root.into())]), docker_auth_config: None },
+            (None, Some(token)) => (Config { project: document.backend.clone(), name: environment.clone() }).download(token).await?,
+            (None, None) => empty(),
+        },
+    };
+    Storage::load(document, host, &held).await
+}
+
+pub async fn unlock(run: &mut Run, document: &Document, unit: &StateUnit) -> Result<Option<Holder>, DeploymentError> {
+    let state = document.state.as_ref().ok_or_else(|| DeploymentError::FileState { backend: document.backend.clone() })?;
+    run.bounded(async || Ok(store(&document.backend, state).await?.unlock(unit.clone()).await?)).await
+}

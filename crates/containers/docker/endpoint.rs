@@ -2,14 +2,15 @@ use core::net::{IpAddr, Ipv4Addr};
 use core::num::{NonZero, ParseIntError};
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
+use core::time::Duration;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bollard::errors::Error;
+use bollard::models::{NetworkInspect, SystemInfo, SystemVersion};
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
-use bollard_stubs::models::{NetworkInspect, SystemInfo, SystemVersion};
 use futures::channel::oneshot::Receiver;
 use futures::future;
 use hyper::client::conn::http1;
@@ -22,12 +23,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
 use tokio_util::either::Either;
 use tokio_util::task::AbortOnDropHandle;
-use zirbana_document::Os;
-use zirbana_plan::{EngineHome, Own, Subfolder, kept};
-use zirbana_ssh::{Connection, SshError};
+use zirbana_document::host::Os;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
+use zirbana_ssh::connection::Connection;
+use zirbana_ssh::error::SshError;
 
-use crate::DockerError;
-use crate::convergence::gone;
+use crate::error::DockerError;
+use crate::rollout::gone;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -80,33 +82,43 @@ pub struct Docker {
 impl Docker {
     #[must_use]
     pub const fn reach(&self) -> &Reach { &self.reach }
+
+    #[must_use]
+    pub fn with_request_timeout(self, timeout: Duration) -> Self { Self { api: self.api.with_timeout(timeout), ..self } }
 }
 
 struct Dial<S> {
     stream: S,
-    ended: Option<Receiver<SshError>>,
+    ended: Option<Receiver<Result<(), SshError>>>,
     input_closed: bool,
+    output_closed: bool,
+    shutdown_error: Option<io::Error>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Dial<S> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let before = buffer.filled().len();
-        let read = ready!(Pin::new(&mut self.stream).poll_read(cx, buffer));
-        match (&self.ended, &read) {
-            (None, _) => Poll::Ready(read),
-            (Some(_), Ok(())) if buffer.filled().len() != before || before == buffer.capacity() => Poll::Ready(read),
-            (Some(_), _) => {
-                if read.is_ok() {
-                    drop(ready!(self.as_mut().poll_shutdown(cx)));
-                }
-                let ended = match self.ended.as_mut() {
-                    Some(ended) => ready!(Pin::new(ended).poll(cx)).map_or(read, |error| Err(io::Error::other(error))),
-                    None => read,
-                };
-                self.ended = None;
-                Poll::Ready(ended)
-            }
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
+        if !self.output_closed {
+            let before = buffer.filled().len();
+            ready!(Pin::new(&mut self.stream).poll_read(cx, buffer))?;
+            if buffer.filled().len() != before {
+                return Poll::Ready(Ok(()));
+            }
+            self.output_closed = true;
+        }
+        if !self.input_closed {
+            self.shutdown_error = ready!(self.as_mut().poll_shutdown(cx)).err();
+            self.input_closed = true;
+        }
+        let Some(ended) = self.ended.as_mut() else { return Poll::Ready(Ok(())) };
+        let status = ready!(Pin::new(ended).poll(cx));
+        self.ended = None;
+        Poll::Ready(match status {
+            Ok(outcome) => outcome.map_err(io::Error::other).and(self.shutdown_error.take().map_or(Ok(()), Err)),
+            Err(canceled) => Err(io::Error::new(ErrorKind::ConnectionAborted, canceled)),
+        })
     }
 }
 
@@ -174,8 +186,8 @@ pub async fn opened(reach: &Reach) -> Result<impl AsyncRead + AsyncWrite + Unpin
             Ok(Either::Left(stream))
         }
         Reach::Machine(machine) => {
-            let (stream, ended) = zirbana_ssh::exec_stdio(machine, ["docker", "system", "dial-stdio"]).await?;
-            Ok(Either::Right(Dial { stream, ended: Some(ended), input_closed: false }))
+            let (stream, ended) = machine.exec_stdio(["docker", "system", "dial-stdio"]).await?;
+            Ok(Either::Right(Dial { stream, ended: Some(ended), input_closed: false, output_closed: false, shutdown_error: None }))
         }
     }
 }

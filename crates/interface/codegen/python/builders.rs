@@ -12,14 +12,15 @@ use validated::Validated;
 
 use super::shapes::shapes;
 use super::types::{child, docstring, dotted, home, identity, named, narrowed, returned, spelled, spoken, typed, variant};
-use crate::description::{self, Builder, Count, Description, KERNEL, Made, Module, Naming, ParameterKind, Step, Tag, Taken};
-use crate::schema::{Field, Node, Shape};
-use crate::{BuilderFault, CodegenError, FieldFault, NameFault};
+use crate::declaration::{self, Builder, Bindings, KERNEL, Made, Module, Naming, ParameterKind, Step, Tag};
+use crate::declaration::schema::{Field, Node, Shape};
+use crate::error::{BuilderFault, CodegenError, FieldFault, NameFault};
+
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 struct Scope<'read, 'description> {
-    read: &'read Description<'description>,
+    read: &'read Bindings<'description>,
     module: &'read Module<'description>,
     built: &'read Builder<'description>,
     called: String,
@@ -33,6 +34,7 @@ struct Parameter<'read, 'description> {
     spelled: String,
     lines: Vec<Cow<'read, str>>,
     required: bool,
+    nullable: bool,
     ty: python::Tokens,
 }
 
@@ -57,12 +59,12 @@ fn accepting(scope: &Scope<'_, '_>, step: &Step<'_, '_>) -> python::Tokens {
         }
     }
 
-    let Step { item: _, count: _, taken: _, kinds, rows, builders, words, tags, listed: _ } = step;
+    let Step { kinds, rows, builders, words, tags, .. } = step;
     let listing = |held: &[&str]| tuple(&held.iter().map(|&word| quote!($(quoted(word)))).collect::<Vec<_>>());
     let uncalled = builders.iter().map(|uncalled| quote!(($(named(scope.module, Some(uncalled.module), spelled(uncalled.builder.name))), $(quoted(uncalled.word)))));
     let each = step.nested(scope.read);
     let parts = [
-        (!kinds.is_empty()).then(|| quote!(kinds=$(listing(&kinds.keys().copied().collect::<Vec<_>>())))),
+        (!kinds.is_empty()).then(|| quote!(kinds=$(listing(&kinds.iter().copied().collect::<Vec<_>>())))),
         rows.then(|| quote!($("rows=True"))),
         (!builders.is_empty()).then(|| quote!(builders=$(tuple(&uncalled.collect::<Vec<_>>())))),
         (!words.is_empty()).then(|| quote!(words=$(listing(words)))),
@@ -81,10 +83,10 @@ fn named_call(scope: &Scope<'_, '_>, naming: Naming<'_, '_>) -> python::Tokens {
 fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>]) -> python::Tokens {
     fn printed(scope: &Scope<'_, '_>, field: &str, placed: &Field<'_>, parameter: &str) -> python::Tokens {
         fn stepped(scope: &Scope<'_, '_>, field: &str, placed: &Field<'_>, parameter: &str) -> Option<python::Tokens> {
-            let step = description::step(scope.read, &placed.node)?;
-            let accepts = match (step.taken, step.count) {
-                (Taken::Uncalled, Count::One | Count::List) | (Taken::Thing | Taken::Row | Taken::Among, Count::One) => accepting(scope, &step),
-                (Taken::Thing | Taken::Row | Taken::Among, Count::List) => quote!($(kernel(scope, "Accepted"))(each=$(accepting(scope, &step)))),
+            let step = declaration::step(scope.read, &placed.node)?;
+            let accepts = match step.list {
+                false => accepting(scope, &step),
+                true => quote!($(kernel(scope, "Accepted"))(each=$(accepting(scope, &step)))),
             };
             let at = quote!($(quoted(&scope.qualified)), $(quoted(spelled(field))));
             let (cast, typed) = (python::import("typing", "cast"), accepted(scope, &placed.node, false, field));
@@ -94,16 +96,21 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
         let built = scope.built;
         let paths = |paths: &[Vec<Option<&str>>]| quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => None }))])]);
         let keyed = built.keyed.iter().filter(|keyed| keyed.field == field);
-        let initial = stepped(scope, field, placed, parameter).unwrap_or_else(|| quote!($parameter));
+        let projected = (!declaration::projected_map(scope.read, &placed.node).is_empty()).then(|| quote!($(kernel(scope, "project"))($parameter)));
+        let initial = projected.or_else(|| stepped(scope, field, placed, parameter)).unwrap_or_else(|| quote!($parameter));
         let through = keyed.fold(initial, |printed, keyed| quote!($(kernel(scope, "keyed"))($printed, $(spelled(keyed.by)), $(paths(&keyed.paths)))));
-        match built.attached.iter().find(|attach| attach.field == field) {
+        let converted = match built.attached.iter().find(|attach| attach.field == field) {
             None => through,
             Some(attach) => {
-                let own = description::naming(&built.made).map(|naming| named_call(scope, naming));
+                let own = declaration::naming(&built.made).map(|naming| named_call(scope, naming));
                 let reference = quote!(lambda key: {$(quoted(attach.identity)): $own, $(quoted(attach.name)): key});
                 let attached = quote!($(kernel(scope, "attach"))($through, $reference, $(quoted(&scope.qualified)), $(quoted(spelled(field)))));
                 quote!($(python::import("typing", "cast"))($(accepted(scope, &placed.node, false, field)), $attached))
             }
+        };
+        match placed.nullable {
+            false => converted,
+            true => quote!(None if $parameter is None else $converted),
         }
     }
 
@@ -115,14 +122,18 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
                 ParameterKind::Argument | ParameterKind::Option => {
                     let parameter = spelled(entry.key);
                     let field = quote!($(quoted(entry.key)): $(printed(scope, entry.key, &entry.field, &parameter)));
-                    if entry.field.required { field } else { quote!(**({$field} if $parameter is not None else {})) }
+                    match &entry.field {
+                        Field { required: true, .. } => field,
+                        Field { required: false, nullable, .. } => quote!(**({$field} if not ($(omitted(&parameter, *nullable))) else {})),
+                    }
                 }
                 ParameterKind::Kernel(fill) => quote!($(quoted(entry.key)): $(python::import(format!("{}._generated", scope.module.package), "_version")).$(fill.to_string())),
             });
             let record = quote!({$(for entry in entries join (, ) => $entry)});
             let tagged = match (tag, positional.first()) {
-                (Some(Tag { key: tag, word: Some(_) }), Some(_)) => {
-                    let absent = iter::chain(positional, options).map(|parameter| quote!($(&parameter.spelled) is None));
+                (Some(Tag { key: tag, word: Some(_) }), Some(first)) => {
+                    let needs_argument = fields.iter().any(|field| field.key == first.field && field.field.required);
+                    let absent = iter::chain(positional, options.iter().filter(|_| !needs_argument)).map(|parameter| omitted(&parameter.spelled, parameter.nullable));
                     quote!($(quoted(*tag)) if $(for test in absent join ($[' ']and$[' ']) => $test) else {$(quoted(*tag)): $record})
                 }
                 (Some(Tag { key: tag, word: _ }), _) => quote!({$(quoted(*tag)): $record}),
@@ -135,9 +146,21 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
 
 // --- [SIGNATURES]
 
+fn omitted(parameter: &str, nullable: bool) -> python::Tokens {
+    match nullable {
+        false => quote!($parameter is None),
+        true => quote!(isinstance($parameter, $(python::import("types", "EllipsisType")))),
+    }
+}
+
 fn stated(parameter: &Parameter<'_, '_>, present: bool) -> python::Tokens {
-    let Parameter { field: _, spelled, lines: _, required, ty } = parameter;
-    if *required || present { quote!($spelled: $ty) } else { quote!($spelled: $ty | None = None) }
+    let Parameter { spelled, required, nullable, ty, .. } = parameter;
+    match (*required || present, *nullable) {
+        (true, false) => quote!($spelled: $ty),
+        (true, true) => quote!($spelled: $ty | None),
+        (false, false) => quote!($spelled: $ty | None = None),
+        (false, true) => quote!($spelled: $ty | None | $(python::import("types", "EllipsisType")) = ...),
+    }
 }
 
 fn signature(positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>], present: &[String]) -> Vec<python::Tokens> {
@@ -162,12 +185,12 @@ fn docs<'text>(scope: &'text Scope<'_, '_>, every: &'text [&Parameter<'_, '_>]) 
     summary.into_iter().flat_map(|summary| iter::chain(summary.lines().map(Cow::Borrowed), entries.clone().into_iter().flatten())).collect()
 }
 
-fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) -> Result<(Vec<String>, python::Tokens), NEVec<CodegenError>> {
+fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>) -> Result<(Vec<String>, python::Tokens), NEVec<CodegenError>> {
     fn overloaded(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>]) -> (python::Tokens, Vec<String>) {
         let Scope { read, module, built, called, qualified: _, owner, context } = scope;
         let overload = python::import("typing", "overload");
         let returns = returned(read, module, built);
-        let fields = description::placing(&built.made);
+        let fields = declaration::placing(&built.made);
         let optional = built.attached.iter().filter_map(|attach| fields.iter().find(|entry| entry.key == attach.field && !entry.field.required));
         let optional = optional.collect::<Vec<_>>();
         let all = (optional.len() > 1).then_some(optional.as_slice());
@@ -212,6 +235,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
         let body = |lines: Vec<Cow<'_, str>>| if lines.is_empty() { quote!(...) } else { docstring(lines) };
         let returns = returned(read, module, built);
         let literal = quote!($(python::import("typing", "Literal"))[$(quoted(key))]);
+        let needs_argument = declaration::placing(&built.made).iter().any(|entry| entry.key == first.field && entry.field.required);
         let narrows = read.narrowed.get(context.as_str()).is_some_and(|sets| sets.contains(&BTreeSet::from([first.field])));
         let narrowing = built.form.as_ref().filter(|_| narrows).map(|member| {
             let base = variant(built.shape, member);
@@ -224,18 +248,21 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
             (class, declared)
         });
         let taking = narrowing.as_ref().map_or_else(|| returns.clone(), |(class, _)| quote!($class));
-        let keywords = signature(positional, options, &[]).into_iter().skip(2).collect::<Vec<_>>();
-        let excluded = description::exclusive(read, built, first.field);
+        let excluded = declaration::exclusive(read, built, first.field);
         let named_options = options.iter().filter(|parameter| Some(parameter.field) != excluded).map(|parameter| stated(parameter, false)).collect::<Vec<_>>();
-        let alone = options.iter().map(|option| {
-            let given = signature(positional, options, slice::from_ref(&option.spelled)).into_iter().skip(2);
+        let independent = options.iter().filter(|parameter| !declaration::requires_argument(read, built, parameter.field, first.field)).collect::<Vec<_>>();
+        let keywords = |take: Option<&str>| iter::once(quote!(*))
+            .chain(independent.iter().map(move |parameter| stated(parameter, take == Some(parameter.field)))).collect::<Vec<_>>();
+        let alone = independent.iter().filter(|_| !needs_argument).map(|option| {
+            let given = keywords(Some(option.field));
             quote! {
                 @$(&overload)
                 def $called($(for keyword in given join (, ) => $keyword)) -> $(&returns):
                     ...
             }
         });
-        let widened = options.first().map(|_| {
+        let widened = independent.first().filter(|_| !needs_argument).map(|_| {
+            let keywords = keywords(None);
             quote! {
                 @$(&overload)
                 def $called($(for keyword in &keywords join (, ) => $keyword)) -> $(&literal) | $(&returns):
@@ -249,7 +276,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
             def $called() -> $(&literal):
                 $(body(said.iter().flat_map(|text| text.lines()).map(Cow::Borrowed).collect()))
             @$(&overload)
-            def $called($(&first.spelled): $(&first.ty), /$(if !named_options.is_empty() => , *$(for option in named_options => , $option))) -> $(&taking):
+            def $called($(stated(first, true)), /$(if !named_options.is_empty() => , *$(for option in named_options => , $option))) -> $(&taking):
                 ...
             $(for declared in alone => $declared$['\r'])
             $widened
@@ -261,7 +288,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
     }
 
     fn refused(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>]) -> Result<(), NEVec<CodegenError>> {
-        let Builder { name, doc: _, shape: _, owner: _, root: _, form: _, made, keyed: _, attached } = scope.built;
+        let Builder { name, doc: _, shape: _, owner: _, root: _, form: _, made, attached, .. } = scope.built;
         let refusal = |field: &str, fault| CodegenError::Field { builder: (*name).to_owned(), field: field.to_owned(), fault };
         let every = iter::chain(positional, options);
         let builder = (!spoken(&scope.called)).then(|| CodegenError::Builder { builder: (*name).to_owned(), fault: BuilderFault::Unspelled });
@@ -269,7 +296,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
         let bound = every.clone().filter(|parameter| parameter.spelled == KERNEL).map(|parameter| refusal(parameter.field, FieldFault::Collides));
         let collided = every.map(|parameter| (parameter.field, parameter.spelled.as_str())).duplicates_by(|(_, spelled)| *spelled).next();
         let collided = collided.map(|(repeated, _)| refusal(repeated, FieldFault::Collides));
-        let left = |field: &str| description::placing(made).iter().any(|entry| entry.key == field && !entry.field.required);
+        let left = |field: &str| declaration::placing(made).iter().any(|entry| entry.key == field && !entry.field.required);
         let optional = attached.iter().map(|attach| attach.field).filter(|field| left(field));
         let unattached = optional.filter(|field| !spoken(field)).map(|field| refusal(field, FieldFault::Unattached));
         let refusals = iter::chain(builder, unspelled).chain(bound).chain(collided).chain(unattached).collect();
@@ -277,22 +304,22 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
     }
 
     fn parameters<'read, 'description>(scope: &Scope<'read, 'description>) -> [Vec<Parameter<'read, 'description>>; 2] {
-        let unit = description::said(&scope.built.made);
-        description::passed(&scope.built.made).map(|passed| {
+        let unit = declaration::said(&scope.built.made);
+        scope.built.parameters().map(|passed| {
             let taken = passed.into_iter().map(|entry| {
                 let (spelled, required, ty) = match entry.kind {
                     ParameterKind::Name { word: _, part } => (spelled(part), true, quote!(str)),
                     ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) =>
                         (spelled(entry.key), entry.field.required && unit.is_none(), accepted(scope, &entry.field.node, true, entry.key)),
                 };
-                Parameter { field: entry.key, spelled, lines: description::lines(&entry.field.node), required, ty }
+                Parameter { field: entry.key, spelled, lines: declaration::lines(&entry.field.node), required, nullable: entry.field.nullable, ty }
             });
             taken.collect()
         })
     }
 
-    fn scoped<'read, 'description>(read: &'read Description<'description>, module: &'read Module<'description>, built: &'read Builder<'description>) -> Scope<'read, 'description> {
-        let Builder { name, doc: _, shape, owner: _, root: _, form, made, keyed: _, attached: _ } = built;
+    fn scoped<'read, 'description>(read: &'read Bindings<'description>, module: &'read Module<'description>, built: &'read Builder<'description>) -> Scope<'read, 'description> {
+        let Builder { name, doc: _, shape, owner: _, root: _, form, made, .. } = built;
         let called = spelled(name);
         let qualified = module.vendor().map_or_else(|| called.clone(), |vendor| format!("{vendor}.{called}"));
         let (owner, context) = match (made, form.as_ref().map(|member| (member, &member.shape))) {
@@ -326,7 +353,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
     let scope = scoped(read, module, built);
     let [positional, options] = parameters(&scope);
     refused(&scope, &positional, &options)?;
-    let (declared, classes) = match (description::said(&built.made), positional.first()) {
+    let (declared, classes) = match (declaration::said(&built.made), positional.first()) {
         (Some(unit), Some(first)) => worded_unit(&scope, unit, &positional, &options, first),
         (Some(_) | None, _) => overloaded(&scope, &positional, &options),
     };
@@ -335,8 +362,8 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
 
 // --- [MODULES]
 
-pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<CodegenError>> {
-    fn file(read: &Description<'_>, module: &Module<'_>, builders: &[Builder<'_>]) -> Result<Vec<(PathBuf, String)>, NEVec<CodegenError>> {
+pub(crate) fn modules(read: &Bindings<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<CodegenError>> {
+    fn file(read: &Bindings<'_>, module: &Module<'_>, builders: &[Builder<'_>]) -> Result<Vec<(PathBuf, String)>, NEVec<CodegenError>> {
         const HEADER: &str = "# --- [DECLARATIONS] --------------------------------------------------------------------\n\n";
         let identity_names = || read.identities.values().filter(|kind| home(read, kind.shape) == Some(module)).map(|kind| identity(kind.word));
         let identities = identity_names().map(|name| {

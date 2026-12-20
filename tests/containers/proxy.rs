@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use serde_json::Value;
-use zirbana_document::Name;
-use zirbana_shares::traefik::routers;
+use zirbana_document::names::Name;
+use zirbana_shares::traefik::BucketRoutes;
 
 use super::Failure;
 
@@ -11,7 +11,7 @@ use super::Failure;
 #[test]
 fn each_unlocked_bucket_is_exempted_at_its_own_path_and_under_it() -> Result<(), Failure> {
     let front = Name::try_new("object-storage")?;
-    let written = routers(None, [(&front, "media"), (&front, "exports")])?.ok_or(Failure::Unfronted)?;
+    let written = BucketRoutes::new([(&front, "media"), (&front, "exports")]).configuration(None)?.ok_or(Failure::Unfronted)?;
     let config: Value = toml::from_slice(&written)?;
     let routes = config.pointer("/http/routers").and_then(Value::as_object).ok_or(Failure::Unfronted)?;
     let routing =
@@ -30,10 +30,15 @@ fn each_unlocked_bucket_is_exempted_at_its_own_path_and_under_it() -> Result<(),
 }
 
 #[test]
-fn no_unlocked_bucket_writes_an_empty_file_and_a_file_read_back_unchanged_writes_none() -> Result<(), Failure> {
+fn bucket_route_changes_remove_stale_exemptions_and_converge_after_the_write() -> Result<(), Failure> {
     let front = Name::try_new("object-storage")?;
-    let written = routers(None, [(&front, "media")])?;
-    let unchanged = routers(written.as_deref(), [(&front, "media")])?;
-    assert_eq!((routers(None, [])?, unchanged), (Some(Vec::new()), None), "an empty set of unlocked buckets, then `media` read back as written");
+    let media = BucketRoutes::new([(&front, "media")]);
+    let written = media.configuration(None)?.ok_or(Failure::Unfronted)?;
+    let empty = BucketRoutes::new([]);
+    let removed = empty.configuration(Some(&written))?.ok_or(Failure::Unfronted)?;
+    assert_eq!(
+        (media.configuration(Some(&written))?, removed.as_slice(), empty.configuration(Some(&removed))?, empty.configuration(None)?),
+        (None, &[][..], None, Some(Vec::new())),
+    );
     Ok(())
 }

@@ -1,17 +1,21 @@
 use core::hash::BuildHasher;
 use core::iter;
+use core::num::NonZero;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use bollard_stubs::models::{ContainerCreateBody, NetworkCreateRequest};
+use bollard::models::{ContainerCreateBody, ContainerSummary, NetworkCreateRequest};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nev};
-use zirbana_document::{Name, Refusal, Service};
-use zirbana_plan::{EngineHome, OWN, Own, Subfolder, kept};
+use zirbana_document::catalog::Service;
+use zirbana_document::error::Refusal;
+use zirbana_document::identity::{Id, Kind};
+use zirbana_document::names::Name;
+use zirbana_plan::folder::{EngineHome, OWN, Own, Subfolder, kept};
 
-use crate::DockerError;
+use crate::error::DockerError;
 use crate::container::suffixed;
 use crate::resources::cleared;
 
@@ -31,6 +35,7 @@ pub enum Label {
     Renew,
     Time,
     Deadline,
+    Expiry,
     Session,
     Home,
     Engine,
@@ -38,6 +43,8 @@ pub enum Label {
     Tree,
     Build,
     Application,
+    Release,
+    Ingress,
     Member,
     Cutover,
 }
@@ -54,15 +61,40 @@ pub enum Project {
     Backend { backend: Name, environment: Name },
     #[display(
         "{}.{label}{}{}",
-        zirbana_document::FIXTURE,
+        zirbana_document::session::FIXTURE,
         home.iter().format_with("", |home, write| write(&format_args!(".{home}"))),
         scope.iter().format_with("", |scope, write| write(&format_args!(".{scope}")))
     )]
-    Fixture { label: zirbana_document::Label, home: Option<SessionHome>, scope: Option<String> },
+    Fixture { label: zirbana_document::session::Label, home: Option<SessionHome>, scope: Option<String> },
     #[display("{}", HELPER)]
     Helper,
     #[display("registry")]
     Registry,
+}
+
+impl Project {
+    #[must_use]
+    pub fn current_container(&self, held: &ContainerSummary) -> bool {
+        let labels = held.labels.as_ref();
+        if !belongs(labels, self) {
+            return false;
+        }
+        let Some(logical) = labelled(labels, Label::Name) else { return false };
+        let names = held.names.iter().flatten().map(|name| name.trim_start_matches('/'));
+        match labelled(labels, Label::Application) {
+            Some(process) if labelled(labels, Label::Session).is_some() && !logical.starts_with(OWN) => {
+                let prefix = format!("{OWN}{self}.app.{process}");
+                names.into_iter().any(|name| name == prefix || name.strip_prefix(&prefix).and_then(|suffix| suffix.strip_prefix('.')).is_some_and(|id| id.parse::<NonZero<usize>>().is_ok()))
+            }
+            _ if logical.starts_with(OWN) => names.into_iter().any(|actual| actual == logical),
+            _ => self.container_address(labels).is_some_and(|expected| names.into_iter().any(|actual| actual == expected)),
+        }
+    }
+
+    pub(crate) fn container_address(&self, labels: Option<&HashMap<String, String>>) -> Option<String> {
+        let logical = labelled(labels, Label::Name)?.parse::<Id<{ Kind::Container }>>().ok()?;
+        belongs(labels, self).then(|| name(self, logical.name()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]

@@ -1,10 +1,10 @@
 use core::iter;
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::Ipv4Addr;
+use core::num::NonZero;
 use core::pin::pin;
 use core::task::{Context, Poll};
 use std::collections::{BTreeMap, HashMap};
 
-use bollard::query_parameters::InspectImageOptions;
 use bollard_buildkit_proto::moby::buildkit::v1::control_client::ControlClient;
 use bollard_buildkit_proto::moby::buildkit::v1::{Exporter, SolveRequest, SolveResponse, StatusRequest};
 use bollard_buildkit_proto::pb::file_action::Action;
@@ -18,7 +18,7 @@ use hyper::http::uri::Scheme;
 use hyper::{Request, Response, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use itertools::Itertools;
-use oci_spec::image::{ANNOTATION_REVISION, Arch, Digest, Os, Platform, Sha256Digest};
+use oci_spec::image::{ANNOTATION_REVISION, Digest, Platform, Sha256Digest};
 use prost::Message;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
@@ -27,15 +27,16 @@ use tonic::body::Body;
 use tower_service::Service;
 use url::form_urlencoded::byte_serialize;
 use url::{Host, Url};
-use zirbana_docker::{Docker, HOST_NAME, Label, Reach, gone, opened};
-use zirbana_document::{SOURCE, SOURCE_DATE_EPOCH};
-use zirbana_ssh::{SshError, Unforwarded, forwarded};
+use zirbana_docker::endpoint::{Docker, HOST_NAME, Reach, opened};
+use zirbana_docker::project::Label;
+use zirbana_document::application::source::{SOURCE, SOURCE_DATE_EPOCH};
+use zirbana_ssh::error::SshError;
 
-use crate::acquisition::{pull, spell_platform};
+use crate::acquisition::{observe_image, pull, spell_platform};
 use crate::recipe::Dockerfile;
 use crate::repository::RepositoryServer;
 use crate::snapshot::{Snapshot, build_ref};
-use crate::{Call, ImageError};
+use crate::error::{Call, ImageError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -47,7 +48,6 @@ pub struct App<'app> {
     pub snapshot: &'app Snapshot,
     pub served: &'app RepositoryServer,
     pub env: &'app BTreeMap<String, String>,
-    pub rebuild: &'app str,
     pub name: &'app str,
 }
 
@@ -69,20 +69,20 @@ impl Service<Request<Body>> for Connection {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn build(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError> {
-    let App { dockerfile: Dockerfile { text, bases }, builder, platform, snapshot, served, env, rebuild, name } = *app;
+    let App { dockerfile, builder, platform, snapshot, served, env, name } = *app;
+    let rebuild = dockerfile.identity(env, snapshot, builder, platform);
     let (host, route) = match docker.reach() {
         Reach::Guest { socket: _, lima: _, limactl: _ } => (Host::Domain("host.lima.internal"), None),
         Reach::Socket(_) => (Host::Ipv4(Ipv4Addr::LOCALHOST), None),
         Reach::Machine(machine) => {
-            let local = SocketAddr::from((Ipv4Addr::LOCALHOST, served.port));
-            let route = match forwarded(machine, served.port.into(), local).await {
-                Err(SshError::Forward { reason: Unforwarded::Held, .. }) => forwarded(machine, 0, local).await?,
+            let route = match machine.forward(served.address, NonZero::new(served.address.port())).await {
+                Err(SshError::Forward { .. }) => machine.forward(served.address, None).await?,
                 route => route?,
             };
             (Host::Ipv4(Ipv4Addr::LOCALHOST), Some(route))
         }
     };
-    let port = route.as_ref().map_or_else(|| u32::from(served.port), zirbana_ssh::Forward::port);
+    let port = route.as_ref().map_or_else(|| served.address.port(), |scope| scope.port().get());
     #[expect(clippy::expect_used, reason = "`git://` with the engine's own host and its served port is an absolute URL")]
     let mut source = Url::parse(&format!("git://{host}:{port}")).expect("a URL of the served repository");
     #[expect(clippy::expect_used, reason = "A `git://` URL holding a host is a base, whose path takes segments")]
@@ -97,11 +97,11 @@ pub async fn build(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError>
     let arguments =
         iter::chain(env.iter().map(|(key, value)| (key.clone(), value.clone())), [(SOURCE.to_owned(), source.into()), (SOURCE_DATE_EPOCH.to_owned(), snapshot.epoch.as_second().to_string())]);
     let labels = iter::chain(
-        [(Label::Tree.to_string(), snapshot.tree.to_string()), (Label::Build.to_string(), rebuild.to_owned())],
+        [(Label::Tree.to_string(), snapshot.tree.to_string()), (Label::Build.to_string(), rebuild.digest().to_owned())],
         snapshot.revision.map(|revision| (ANNOTATION_REVISION.to_owned(), revision.to_string())),
     );
     let attributes = arguments.map(|(key, value)| (format!("build-arg:{key}"), value)).chain(labels.map(|(key, value)| (format!("label:{key}"), value)));
-    let solved = Box::pin(solve(docker, text, bases.iter().copied(), builder, platform, attributes, name)).await;
+    let solved = Box::pin(solve(docker, dockerfile, builder, platform, attributes, name)).await;
     let closed = match route {
         Some(route) => route.close().await,
         None => Ok(()),
@@ -117,37 +117,23 @@ pub async fn build(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError>
 
 pub async fn solve(
     docker: &Docker,
-    dockerfile: &str,
-    bases: impl IntoIterator<Item = &str>,
+    dockerfile: &Dockerfile,
     builder: &Platform,
     platform: &Platform,
     attributes: impl IntoIterator<Item = (String, String)>,
     name: &str,
 ) -> Result<Digest, ImageError> {
-    let platforms = iter::once(builder).chain((spell_platform(builder) != spell_platform(platform)).then_some(platform));
-    stream::iter(bases.into_iter().unique().map(Ok))
-        .try_for_each(async |base| {
-            let inspected = gone(docker.inspect_image(base, Some(InspectImageOptions { manifests: true, platform: None })).await)?;
-            let stored = |wanted: &Platform| {
-                let matches = |os: Option<&str>, arch: Option<&str>, variant: Option<&str>| {
-                    os.is_some_and(|os| Os::from(os) == *wanted.os())
-                        && arch.is_some_and(|arch| Arch::from(arch) == *wanted.architecture())
-                        && wanted.variant().as_deref().is_none_or(|wanted| variant == Some(wanted))
-                };
-                inspected.as_ref().is_some_and(|image| match &image.manifests {
-                    Some(manifests) => manifests
-                        .iter()
-                        .filter(|manifest| manifest.available)
-                        .filter_map(|manifest| manifest.image_data.as_ref())
-                        .any(|data| matches(data.platform.os.as_deref(), data.platform.architecture.as_deref(), data.platform.variant.as_deref())),
-                    None => matches(image.os.as_deref(), image.architecture.as_deref(), image.variant.as_deref()),
-                })
-            };
-            let missing = platforms.clone().filter(|required| !stored(required));
-            stream::iter(missing.map(Ok)).try_for_each(async |wanted| pull(docker, base, Some(wanted), None).await).await
+    let bases = dockerfile.builder_images.iter().zip(iter::repeat(builder)).chain(dockerfile.target_images.iter().zip(iter::repeat(platform)));
+    stream::iter(bases.unique_by(|(base, wanted)| (*base, spell_platform(wanted))).map(Ok))
+        .try_for_each(async |(reference, wanted)| {
+            let base = reference.whole();
+            match observe_image(docker, &base, Some(wanted)).await? {
+                Some(_) => Ok(()),
+                None => pull(docker, &base, Some(wanted), None).await,
+            }
         })
         .await?;
-    let mkfile = FileActionMkFile { path: "/Dockerfile".to_owned(), mode: 0o644, data: dockerfile.as_bytes().to_vec(), owner: None, timestamp: -1 };
+    let mkfile = FileActionMkFile { path: "/Dockerfile".to_owned(), mode: 0o644, data: dockerfile.text.as_bytes().to_vec(), owner: None, timestamp: -1 };
     let action = FileAction { input: -1, secondary_input: -1, output: 0, action: Some(Action::Mkfile(mkfile)) };
     let file = Op { constraints: Some(WorkerConstraints::default()), op: Some(op::Op::File(FileOp { actions: vec![action] })), ..Op::default() }.encode_to_vec();
     let made = hash(&file).to_string();
@@ -185,28 +171,20 @@ pub async fn solve(
             }
             Ok::<_, tonic::Status>(())
         };
-        let mut solve = pin!(client.solve(request));
-        let answer = tokio::select! {
-            result = reports => {
-                if let Err(error) = result {
-                    tracing::warn!(build = name, %error, "BuildKit stopped sending progress");
-                }
-                solve.await
-            }
-            result = &mut solve => result,
-        };
+        let (answer, reports) = tokio::join!(client.solve(request), reports);
+        reports.unwrap_or_else(|error| tracing::warn!(build = name, %error, "BuildKit stopped sending progress"));
         answer.map(tonic::Response::into_inner).map_err(|source| {
             let output = String::from_utf8_lossy(&last).trim_end().into();
             ImageError::Unsolved { name: name.to_owned(), output, source: Box::new(source) }
         })
     };
-    let SolveResponse { exporter_response } = match future::select(pin!(answered), pin!(connection)).await {
+    let SolveResponse { mut exporter_response } = match future::select(pin!(answered), pin!(connection)).await {
         Either::Left((answered, _)) => answered,
         Either::Right((Ok(()), answering)) => answering.await,
         Either::Right((Err(source), _)) => Err(exchanged(source)),
     }?;
-    let digest = exporter_response.get("containerimage.digest").ok_or_else(|| ImageError::Unanswered { subject: name.to_owned() })?;
-    digest.parse::<Digest>().map_err(|source| ImageError::Misdigested { call: call(), found: digest.clone(), source })
+    let digest = exporter_response.remove("containerimage.digest").ok_or_else(|| ImageError::Unanswered { subject: name.to_owned() })?;
+    call().digest(digest)
 }
 
 pub(crate) fn hash(bytes: &[u8]) -> Digest {

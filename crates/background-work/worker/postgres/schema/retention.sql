@@ -80,7 +80,7 @@ begin
     for emission in select e.queue, e.name, pg_column_size(e.*) as size from zirbana.event e join zirbana.queue q on q.name = e.queue
                     where e.at < clock_timestamp() - q.retention
                       and not exists (select from zirbana.op o join zirbana.job j on j.id = o.job
-                                      where j.queue = e.queue and o.kind = 'wait' and o.phase = 'pending' and o.name = e.name)
+                                      where j.queue = e.queue and j.state = 'waiting' and o.kind = 'wait' and o.phase = 'pending' and o.name = e.name)
                     order by e.at loop
         exit when spent > 0 and spent + emission.size > budget;
         queues := queues || emission.queue;

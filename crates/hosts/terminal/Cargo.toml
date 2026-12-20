@@ -2,8 +2,9 @@
 name = "zirbana-terminal"
 version.workspace = true
 edition.workspace = true
-description = "Cancellable standard input and output and scoped operating system terminal modes"
-publish = false
+license.workspace = true
+repository.workspace = true
+description = "Cancellable Unix standard streams and scoped terminal modes"
 
 [lib]
 path = "lib.rs"

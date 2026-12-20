@@ -7,10 +7,10 @@ import {written} from "../../kernel.ts";
  *
  * @param bucket Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.
  */
-function b2(bucket: string): {
+function b2(bucket: string, options: Omit<import("../zirbana.ts").BackblazeB2, "bucket"> = {}): {
     readonly "backblaze.b2": import("../zirbana.ts").BackblazeB2;
 } {
-    return written({ "backblaze.b2": { bucket: bucket } });
+    return written({ "backblaze.b2": { ...options, bucket: bucket } });
 }
 
 export const backblaze: { readonly b2: typeof b2 } = { b2 };

@@ -1,23 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsUpperCamelCase;
-use zirbana_document::{App, Key, Name, Need, Property, QueueRole, Setting, Source, VariableName, secret};
+use zirbana_document::application::{App, Need, Setting};
+use zirbana_document::application::source::Source;
+use zirbana_document::catalog::{Member, Property, secret};
+use zirbana_document::names::{Key, Name, VariableName};
+use zirbana_document::service::{QueueRole, Request};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PropertyType {
+pub(crate) enum PropertyType<T = ()> {
     Text,
     Port,
-    Word,
+    Word(T),
     Flag,
 }
 
-impl From<Property> for PropertyType {
-    fn from(value: Property) -> Self {
-        match value {
+impl PropertyType<Member> {
+    const fn read(property: Property, member: Option<Member>) -> Option<Self> {
+        Some(match property {
             Property::Port => Self::Port,
-            Property::Store => Self::Word,
+            Property::Store => match member {
+                Some(member) => Self::Word(member),
+                None => return None,
+            },
             Property::Tls => Self::Flag,
             Property::Host
             | Property::User
@@ -43,6 +50,15 @@ impl From<Property> for PropertyType {
             | Property::ClientSecret
             | Property::Callback
             | Property::Scopes => Self::Text,
+        })
+    }
+
+    pub(crate) const fn kind(self) -> PropertyType {
+        match self {
+            Self::Text => PropertyType::Text,
+            Self::Port => PropertyType::Port,
+            Self::Word(_) => PropertyType::Word(()),
+            Self::Flag => PropertyType::Flag,
         }
     }
 }
@@ -56,7 +72,7 @@ pub(crate) const RESOURCES_HEADING: &str = "--- [RESOURCES] --------------------
 pub(crate) struct PropertyBinding<'app> {
     pub(crate) property: Property,
     pub(crate) variable: &'app VariableName,
-    pub(crate) read: PropertyType,
+    pub(crate) read: PropertyType<Member>,
     pub(crate) hidden: bool,
 }
 
@@ -68,16 +84,27 @@ pub(crate) struct SettingBinding<'app> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) struct Access<'app> {
+    pub(crate) needs: Vec<(&'app Key, Need<'app>)>,
+    pub(crate) settings: Vec<SettingBinding<'app>>,
+    pub(crate) readers: BTreeSet<PropertyType>,
+}
+
+impl<'app> From<&'app App> for Access<'app> {
+    fn from(app: &'app App) -> Self {
+        let needs = app.given().collect::<Vec<_>>();
+        let settings = settings(app).collect::<Vec<_>>();
+        let readers = needs.iter().flat_map(|(_, need)| valued(need)).map(|binding| binding.read.kind());
+        let readers = readers.chain((!settings.is_empty()).then_some(PropertyType::Text)).collect();
+        Self { needs, settings, readers }
+    }
+}
+
 pub(crate) fn valued<'need>(need: &'need Need<'_>) -> impl Iterator<Item = PropertyBinding<'need>> {
-    need.variables.iter().map(|(property, variable)| PropertyBinding { property: *property, variable, read: PropertyType::from(*property), hidden: secret(*property) })
+    need.variables.iter().filter_map(|&(property, ref variable)| Some(PropertyBinding { property, variable, read: PropertyType::read(property, need.member)?, hidden: secret(property) }))
 }
 
-pub(crate) fn reads(needs: &[(&Key, Need<'_>)], settings: bool) -> BTreeSet<PropertyType> {
-    let properties = needs.iter().flat_map(|(_, need)| need.variables.iter()).map(|&(property, _)| PropertyType::from(property));
-    properties.chain(settings.then_some(PropertyType::Text)).collect()
-}
-
-pub(crate) fn settings(app: &App) -> impl Iterator<Item = SettingBinding<'_>> {
+fn settings(app: &App) -> impl Iterator<Item = SettingBinding<'_>> {
     app.settings.iter().filter_map(|(key, setting)| {
         let hidden = matches!(setting, Setting::Secret);
         (!hidden || !matches!(app.source, Source::Files(_))).then(|| SettingBinding { key, variable: VariableName::from(key), hidden })
@@ -85,7 +112,9 @@ pub(crate) fn settings(app: &App) -> impl Iterator<Item = SettingBinding<'_>> {
 }
 
 #[expect(clippy::expect_used, reason = "A request holds text, numbers, words, and UTF-8 folders alone, each of which JSON writes")]
-pub(crate) fn request(need: &Need<'_>) -> String { serde_json::to_string(&*need.request).expect("a request in its document form") }
+pub(crate) fn fixture(need: &Need<'_>) -> Option<String> {
+    (!matches!(need.request.as_ref(), Request::Process(_))).then(|| serde_json::to_string(need.request.as_ref()).expect("a request in its document form"))
+}
 
 pub(crate) fn record(need: &Need<'_>) -> String {
     let category = AsUpperCamelCase(need.category.to_string());
@@ -105,6 +134,6 @@ pub(crate) const fn form(read: PropertyType) -> Option<&'static str> {
     match read {
         PropertyType::Port => Some("a port from 1 to 65535"),
         PropertyType::Flag => Some("true or false"),
-        PropertyType::Text | PropertyType::Word => None,
+        PropertyType::Text | PropertyType::Word(()) => None,
     }
 }

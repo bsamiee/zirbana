@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use gix::bstr::ByteSlice;
 use hmac_sha256::Hash;
 use sysctl::{Ctl, Sysctl};
@@ -19,13 +19,14 @@ use tokio::process::Command;
 use tokio::task::JoinError;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::{ImageError, Snapshot};
+use crate::error::ImageError;
+use crate::snapshot::Snapshot;
 
 // --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct RepositoryServer {
-    pub port: u16,
+    pub address: SocketAddr,
     pub path: String,
     accepting: AbortOnDropHandle<()>,
 }
@@ -65,14 +66,17 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
             let daemon = ["daemon", "--inetd", "--export-all", "--strict-paths"];
             Command::new("git").args(daemon).arg(&interpolated).arg(&repository).stdin(OwnedFd::from(stream)).stdout(output).stderr(Stdio::null()).kill_on_drop(true).spawn()
         };
-        let incoming = stream::unfold(listener, async |socket| Some((socket.accept().await, socket)));
+        let incoming = stream::try_unfold(listener, async |socket| socket.accept().await.map(|(connection, _)| Some((connection, socket))));
         incoming
-            .map(|connection| connection.and_then(|(stream, _)| session(stream.into_std()?)))
-            .for_each_concurrent(capacity.get(), async |started| match started {
-                Ok(mut daemon) => daemon.wait().await.map_or_else(|error| tracing::warn!(error = %Report::new(&error), "git daemon ended"), drop),
-                Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
+            .try_for_each_concurrent(capacity.get(), async |connection| {
+                match connection.into_std().and_then(session) {
+                    Ok(mut daemon) => daemon.wait().await.map_or_else(|error| tracing::warn!(error = %Report::new(&error), "git daemon ended"), drop),
+                    Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
+                }
+                Ok(())
             })
-            .await;
+            .await
+            .unwrap_or_else(|error| tracing::warn!(error = %Report::new(&error), "repository listener stopped"));
     }
     let repository = fs_err::tokio::canonicalize(&snapshot.repository).await?;
     let digest = Hash::hash(repository.as_os_str().as_bytes());
@@ -99,14 +103,15 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
                     }}
                     _ => false,
                 };
-                Ok::<_, io::Error>((!shared).then_some((port, listener)))
+                Ok::<_, io::Error>((!shared).then_some(listener))
             })
             .transpose()
             .map(Option::flatten)
     });
     let available = candidates.filter_map(|result| core::future::ready(result.transpose()));
-    let (port, listener) = core::pin::pin!(available).next().await.transpose()?.ok_or(io::ErrorKind::AddrInUse).map_err(io::Error::from)?;
+    let listener = core::pin::pin!(available).next().await.transpose()?.ok_or(io::ErrorKind::AddrInUse).map_err(io::Error::from)?;
+    let address = listener.local_addr()?;
     let capacity = std::thread::available_parallelism()?;
     let accepting = AbortOnDropHandle::new(tokio::spawn(accepted(listener, repository, capacity)));
-    Ok(RepositoryServer { port, path, accepting })
+    Ok(RepositoryServer { address, path, accepting })
 }

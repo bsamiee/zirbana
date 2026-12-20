@@ -1,7 +1,7 @@
 use nutype::nutype;
-use oci_spec::distribution::{ParseError, Reference};
+use oci_spec::distribution::Reference;
 
-use crate::{Refusal, Rule};
+use crate::error::{Refusal, Rule};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -14,20 +14,7 @@ pub const HUB_KEY: &str = "https://index.docker.io/v1/";
 pub struct Registry(String);
 
 fn registered(host: &str) -> Result<(), Refusal> {
-    match format!("{host}/zirbana").parse::<Reference>() {
-        Ok(reference) if reference.registry() == host => Ok(()),
-        Ok(_)
-        | Err(
-            ParseError::DigestInvalidFormat
-            | ParseError::DigestInvalidLength
-            | ParseError::DigestUnsupported
-            | ParseError::NameContainsUppercase
-            | ParseError::NameEmpty
-            | ParseError::NameTooLong
-            | ParseError::ReferenceInvalidFormat
-            | ParseError::TagInvalidFormat,
-        ) => Err(Refusal::Value { rule: Rule::Registry, found: host.to_owned() }),
-    }
+    format!("{host}/a").parse::<Reference>().is_ok_and(|reference| reference.registry() == host).ok_or_else(|| Refusal::Value { rule: Rule::Registry, found: host.to_owned() })
 }
 
 impl From<&Reference> for Registry {

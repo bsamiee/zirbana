@@ -1,5 +1,7 @@
 mod emit;
 mod exec;
+mod mcp;
+mod observation;
 mod plan;
 mod session;
 mod tend;
@@ -10,10 +12,12 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Seek};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Output};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 
 use rustix::process::{Pid, Signal, kill_process_group};
+use tempfile::TempDir;
 use tokio::time::Instant;
 
 // --- [PROCESSES] -----------------------------------------------------------------------
@@ -30,23 +34,30 @@ struct Process {
     child: Child,
     group: Option<Group>,
     stdout: Option<File>,
-    stderr: File,
+    stderr: Option<File>,
 }
 
 impl Process {
-    fn start(command: &mut Command, stdout: Option<File>) -> io::Result<Self> { Self::spawn(command, stdout, true) }
+    fn start(command: &mut Command, stdout: Option<File>) -> io::Result<Self> { Self::spawn(command, stdout, true, true) }
 
-    fn session(command: &mut Command) -> io::Result<Self> { Self::spawn(command, None, false) }
+    fn captured(command: &mut Command) -> io::Result<Output> { Self::start(command, Some(tempfile::tempfile()?))?.output() }
 
-    fn spawn(command: &mut Command, stdout: Option<File>, grouped: bool) -> io::Result<Self> {
-        let stderr = tempfile::tempfile()?;
+    fn session(command: &mut Command) -> io::Result<Self> { Self::spawn(command, Some(tempfile::tempfile()?), false, true) }
+
+    fn detached(command: &mut Command) -> io::Result<Self> { Self::spawn(command, None, false, false) }
+
+    fn spawn(command: &mut Command, stdout: Option<File>, grouped: bool, capture_errors: bool) -> io::Result<Self> {
+        let stderr = capture_errors.then(tempfile::tempfile).transpose()?;
         if let Some(file) = &stdout {
             command.stdout(file.try_clone()?);
+        }
+        if let Some(file) = &stderr {
+            command.stderr(file.try_clone()?);
         }
         if grouped {
             command.process_group(0);
         }
-        let child = command.stderr(stderr.try_clone()?).spawn()?;
+        let child = command.spawn()?;
         let group = grouped.then(|| Group(Pid::from_child(&child)));
         Ok(Self { child, group, stdout, stderr })
     }
@@ -62,7 +73,8 @@ impl Process {
             Ok(bytes)
         };
         let stdout = self.stdout.as_mut().map(read).transpose()?.unwrap_or_default();
-        Ok(Output { status, stdout, stderr: read(&mut self.stderr)? })
+        let stderr = self.stderr.as_mut().map(read).transpose()?.unwrap_or_default();
+        Ok(Output { status, stdout, stderr })
     }
 }
 
@@ -74,6 +86,43 @@ impl Drop for Process {
         }
         drop(self.child.wait());
     }
+}
+
+// --- [PROJECTS] -------------------------------------------------------------------------
+
+struct Project {
+    root: TempDir,
+    home: TempDir,
+}
+
+impl Project {
+    fn new(definition: &str) -> io::Result<Self> {
+        let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+        let home = TempDir::new_in("/tmp")?;
+        fs_err::write(root.path().join("backend.ts"), definition.replace("<version>", env!("CARGO_PKG_VERSION")))?;
+        Ok(Self { root, home })
+    }
+
+    fn command(&self) -> Command {
+        let mut command = engine(self.home.path());
+        command.current_dir(self.root.path());
+        command
+    }
+
+    fn path(&self) -> &Path { self.root.path() }
+}
+
+fn engine(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
+    command
+        .current_dir(home)
+        .env("HOME", home)
+        .env("DOCKER_HOST", format!("unix://{}", home.join("docker.sock").display()))
+        .env_remove("DOCKER_CONTEXT")
+        .env_remove("ZIRBANA_LOG")
+        .env_remove("ZIRBANA_STARTED")
+        .stdin(Stdio::null());
+    command
 }
 
 // --- [SOCKETS] -------------------------------------------------------------------------

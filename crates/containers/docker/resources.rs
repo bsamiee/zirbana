@@ -1,10 +1,17 @@
-use bollard::models::{ContainerUpdateBody, HostConfig};
+use bollard::models::{ContainerUpdateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 macro_rules! resources {
     (updated: $($updated:ident),+; devices: $($device:ident),+; fixed: $($fixed:ident),+) => {
-        pub(crate) fn cleared(host: HostConfig) -> HostConfig { HostConfig { restart_policy: None, memory_swap: None, $($updated: None,)+ $($device: None,)+ ..host } }
+        pub(crate) fn cleared(host: HostConfig) -> HostConfig { HostConfig { restart_policy: None, memory_swap: None, pids_limit: None, $($updated: None,)+ $($device: None,)+ ..host } }
+
+        pub(crate) fn matches_fixed(wanted: &HostConfig, held: &HostConfig) -> bool {
+            fn requested<T: PartialEq>(wanted: Option<&T>, held: Option<&T>) -> bool {
+                wanted.is_none_or(|value| held == Some(value))
+            }
+            $(requested(wanted.$fixed.as_ref(), held.$fixed.as_ref()))&&+
+        }
 
         pub(crate) fn updated(wanted: &HostConfig, held: &HostConfig) -> Option<Option<ContainerUpdateBody>> {
             fn differing<T>(wanted: Option<&T>, held: Option<&T>) -> Option<Option<T>>
@@ -18,28 +25,39 @@ macro_rules! resources {
             where T: Clone + PartialEq {
                 let (wanted, held) = (wanted.unwrap_or_default(), held.unwrap_or_default());
                 held.iter().all(|current| wanted.iter().any(|declared| same_device(current, declared)))
-                    .then(|| (wanted != held).then(|| wanted.to_vec()))
+                    .then(|| wanted.iter().any(|declared| !held.contains(declared)).then(|| wanted.to_vec()))
             }
-            let ContainerUpdateBody { restart_policy: _, memory_swap: _, $($updated: _,)+ $($device: _,)+ $($fixed: _),+ } = ContainerUpdateBody::default();
+            let ContainerUpdateBody { restart_policy: _, memory_swap: _, pids_limit: _, $($updated: _,)+ $($device: _,)+ $($fixed: _),+ } = ContainerUpdateBody::default();
             let default_swap = wanted.memory.filter(|&limit| limit > 0).and_then(|limit| limit.checked_mul(2));
             let wanted_swap = wanted.memory_swap.filter(|&limit| limit != 0).or(default_swap);
             let memory_swap = differing(wanted_swap.as_ref(), held.memory_swap.as_ref())?;
+            let finite = |limit: &i64| !matches!(*limit, -1 | 0);
+            let wanted_pids = wanted.pids_limit.filter(finite);
+            let pids_limit = (wanted_pids != held.pids_limit.filter(finite)).then_some(wanted_pids.unwrap_or(-1));
             let resources = ContainerUpdateBody {
                 memory_swap,
+                pids_limit,
                 $($updated: differing(wanted.$updated.as_ref(), held.$updated.as_ref())?,)+
                 $($device: devices(wanted.$device.as_deref(), held.$device.as_deref(), |current, declared| current.path == declared.path)?,)+
                 ..ContainerUpdateBody::default()
             };
-            let changed = resources != ContainerUpdateBody::default() || wanted.restart_policy != held.restart_policy;
+            let effective = |policy: Option<&RestartPolicy>| {
+                let name = policy.and_then(|policy| policy.name).filter(|name| *name != RestartPolicyNameEnum::EMPTY).unwrap_or(RestartPolicyNameEnum::NO);
+                let retries = (name == RestartPolicyNameEnum::ON_FAILURE).then(|| policy?.maximum_retry_count).flatten().unwrap_or_default();
+                (name, retries)
+            };
+            let (mode, retries) = effective(wanted.restart_policy.as_ref());
+            let restarting = (mode, retries) != effective(held.restart_policy.as_ref());
+            let changed = resources != ContainerUpdateBody::default() || restarting;
+            let restart_policy = restarting.then_some(RestartPolicy { name: Some(mode), maximum_retry_count: Some(retries) });
             let memory_swap = resources.memory.and(wanted_swap).or(resources.memory_swap);
-            Some(changed.then(|| ContainerUpdateBody { restart_policy: wanted.restart_policy.clone(), memory_swap, ..resources }))
+            Some(changed.then_some(ContainerUpdateBody { restart_policy, memory_swap, ..resources }))
         }
     };
 }
 
 resources! {
-    updated: cpu_shares, memory, blkio_weight, cpu_period, cpu_quota, cpu_realtime_period, cpu_realtime_runtime, cpuset_cpus, cpuset_mems, memory_reservation, nano_cpus,
-        pids_limit;
+    updated: cpu_shares, memory, blkio_weight, cpu_period, cpu_quota, cpu_realtime_period, cpu_realtime_runtime, cpuset_cpus, cpuset_mems, memory_reservation, nano_cpus;
     devices: blkio_weight_device, blkio_device_read_bps, blkio_device_write_bps, blkio_device_read_iops, blkio_device_write_iops;
     fixed: cgroup_parent, devices, device_cgroup_rules, device_requests, memory_swappiness, oom_kill_disable, init, ulimits, cpu_count, cpu_percent, io_maximum_iops, io_maximum_bandwidth
 }

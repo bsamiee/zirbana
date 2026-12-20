@@ -9,11 +9,13 @@ use rsdo::types::{AccountGetResponseAccountStatus, DropletsListType, SizesListRe
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde::Deserialize;
-use zirbana_document::digitalocean::Server;
+use zirbana_document::provider::digitalocean::Server;
 
-use crate::capacity::{Availability, Charge, Location, Offering, Period, Place, Price, PriceScope, Quota, Storage};
-use crate::digitalocean::{account, catalog};
-use crate::{Provider, VendorsError, client, pages, requested, sdk};
+use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, Storage};
+use crate::digitalocean::{account, catalog, team_id};
+use crate::account::Provider;
+use crate::error::{VendorsError, sdk};
+use crate::http::{client, collect_pages, pages, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -79,51 +81,36 @@ async fn prices(size: &SizesListResponseSizesItem, v5: Option<&str>) -> Result<(
         None => ("https://api.digitalocean.com/v2/catalog/skus", vec![format!("size_slug={}", size.slug)]),
     };
     let filters = filters.iter().map(|filter| ("filter", filter.as_str())).collect::<Vec<_>>();
-    let mut token: Option<String> = None;
-    let mut seen = BTreeSet::new();
-    let mut prices = Vec::new();
-    let mut unresolved = Vec::new();
-    loop {
+    let provider = Provider::Digitalocean;
+    Ok(collect_pages(provider, None, async |token: Option<String>| {
         let cursor = token.as_deref().map(|token| ("page_token", token));
         let query = filters.iter().copied().chain(cursor).collect::<Vec<_>>();
-        let call = client.get(url).query(&query);
-        let catalog = match requested::<CatalogPage>(Provider::Digitalocean, call).await {
-            Ok(result) => result,
-            Err(error) => {
-                unresolved.push(error.to_string());
-                break;
-            }
-        };
-        for sku in catalog
+        let page = requested::<CatalogPage>(provider, client.get(url).query(&query)).await?;
+        let quotes = page
             .skus
             .into_iter()
             .filter(|sku| matches!(sku.group.id.as_str(), "droplet-shared" | "droplet-dedicated" | "droplet-v5") || (sku.group.id.starts_with("gpu-droplet-") && sku.group.id != "gpu-droplet-spot"))
-        {
-            let capped = matches!(sku.group.id.as_str(), "droplet-shared" | "droplet-dedicated");
-            for price in sku.prices {
-                let quote =
-                    |amount, charge, period| Price { product: sku.sku.clone(), scope: PriceScope::Public, currency: price.currency.clone(), amount, charge, period, count: 1, first_amount: None };
-                match price.unit.as_str() {
-                    "ITEM_PER_SECOND" => prices.push(quote(price.rate, Charge::Usage, Period::Second)),
-                    "ITEM_PER_HOUR" => prices.push(quote(price.rate, Charge::Usage, Period::Hour)),
-                    unit => unresolved.push(format!("DigitalOcean did not report a time-based rate for {} ({unit})", sku.sku)),
-                }
-                prices.extend(price.monthly_cap.filter(|_| capped).map(|amount| quote(amount, Charge::Cap, Period::Month)));
-            }
-        }
-        match catalog.next_page_token {
-            Some(next) if !next.is_empty() && seen.insert(next.clone()) => token = Some(next),
-            Some(_) => {
-                unresolved.push("DigitalOcean returned an empty or repeated price catalog cursor".to_owned());
-                break;
-            }
-            None => break,
-        }
-    }
-    Ok((prices, unresolved))
+            .flat_map(|sku| {
+                let capped = matches!(sku.group.id.as_str(), "droplet-shared" | "droplet-dedicated");
+                sku.prices.into_iter().flat_map(move |price| {
+                    let quote = |amount, charge, period| Price::public(sku.sku.clone(), price.currency.clone(), amount, charge, period);
+                    let rate = match price.unit.as_str() {
+                        "ITEM_PER_SECOND" => Ok(quote(price.rate, Charge::Usage, Period::Second)),
+                        "ITEM_PER_HOUR" => Ok(quote(price.rate, Charge::Usage, Period::Hour)),
+                        unit => Err(format!("DigitalOcean did not report a time-based rate for {} ({unit})", sku.sku)),
+                    };
+                    let cap = price.monthly_cap.filter(|_| capped).map(|amount| Ok(quote(amount, Charge::Cap, Period::Month)));
+                    core::iter::once(rate).chain(cap)
+                })
+            })
+            .collect();
+        let next = page.next_page_token.map(|next| (!next.is_empty()).then_some(Some(next)).ok_or_else(|| "DigitalOcean returned an empty price catalog cursor".to_owned()));
+        Ok((quotes, next.transpose()))
+    })
+    .await)
 }
 
-pub(super) async fn observe(server: &Server, token: &str) -> Result<Offering, VendorsError> {
+pub async fn observe(server: &Server, token: &str) -> Result<Offering, VendorsError> {
     let provider = Provider::Digitalocean;
     let client = account(token)?;
     let sizes = catalog(async |page, limit| {
@@ -154,7 +141,7 @@ pub(super) async fn observe(server: &Server, token: &str) -> Result<Offering, Ve
     let limits = async {
         let mut url = reqwest::Url::parse(client.baseurl()).and_then(|base| base.join("v2/account/resource_limits")).map_err(sdk(provider, "address team resource limits"))?;
         url.query_pairs_mut().append_pair("resources", resource);
-        let http = crate::client()?;
+        let http = crate::http::client()?;
         pages(provider, &http, Some(token), url, |page: &mut Limits| page.links.take()?.pages?.next).try_collect::<Vec<_>>().await
     };
     let droplets = client.droplets_list(None, None, Some(NonZero::<u64>::MIN), None, Some(kind));
@@ -165,7 +152,7 @@ pub(super) async fn observe(server: &Server, token: &str) -> Result<Offering, Ve
     let errors = errors.into_iter().flatten().map(ToString::to_string);
     let account = team.as_ref().ok().and_then(Option::as_ref);
     let locked = account.is_some_and(|owner| matches!(owner.status, AccountGetResponseAccountStatus::Locked));
-    let scope = account.and_then(|owner| owner.team.as_ref()?.uuid.as_deref()).filter(|id| !id.is_empty()).map(|id| format!("digitalocean/team/{id}"));
+    let scope = account.and_then(team_id).map(|id| QuotaScope { account: id.to_owned(), region: None });
     let limit = limits.as_ref().ok().into_iter().flatten().flat_map(|page| &page.resources).find(|row| row.resource == resource).map(|row| row.maximum);
     let used = droplets.as_ref().ok().and_then(|list| list.meta.total.try_into().ok());
     let quota = scope.as_ref().zip(limit).zip(used).map(|((scope, limit), used)| Quota { scope: scope.clone(), name: resource.to_owned(), used, limit, required: 1 });
@@ -181,16 +168,7 @@ pub(super) async fn observe(server: &Server, token: &str) -> Result<Offering, Ve
         let bundled = size.gpu_info.is_none();
         prices.extend([(size.price_hourly, Charge::Usage, Period::Hour), (size.price_monthly, Charge::Cap, Period::Month)].into_iter().filter_map(|(amount, charge, period)| {
             let amount = Decimal::from_f32(amount)?;
-            (amount > Decimal::ZERO && (bundled || charge == Charge::Usage)).then(|| Price {
-                product: size.slug.clone(),
-                scope: PriceScope::Public,
-                currency: "USD".to_owned(),
-                amount,
-                charge,
-                period,
-                count: 1,
-                first_amount: None,
-            })
+            (amount > Decimal::ZERO && (bundled || charge == Charge::Usage)).then(|| Price::public(size.slug.clone(), "USD".to_owned(), amount, charge, period))
         }));
     }
     pricing_unresolved.extend((prices.is_empty() && pricing_unresolved.is_empty()).then(|| "The public DigitalOcean catalog did not report a price for this Droplet size".to_owned()));
@@ -237,19 +215,13 @@ pub(super) async fn observe(server: &Server, token: &str) -> Result<Offering, Ve
         .map(Storage::Included);
     let architectures = v5.map(|_| Arch::Amd64).into_iter().collect();
     Ok(Offering {
-        provider,
-        sku: size.slug,
-        vcpus: size.vcpus.try_into().ok(),
-        sustained_vcpus: None,
-        catalog_free_tier_eligible: None,
-        memory_bytes,
-        gpus,
-        architectures,
+        hardware: Hardware { vcpus: size.vcpus.try_into().ok(), memory_bytes, gpus, architectures, ..Hardware::default() },
         quotas,
         unresolved,
         storage,
         places,
         prices,
         pricing_unresolved,
+        ..Offering::new(provider, size.slug)
     })
 }

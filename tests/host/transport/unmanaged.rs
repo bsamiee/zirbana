@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
 
-use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::fs::Permissions;
@@ -8,91 +7,99 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use futures::{StreamExt, TryStreamExt, stream};
 use serde_json::json;
-use zirbana_document::{Name, Os, Scope};
-use zirbana_plan::EngineHome;
-use zirbana_supervisor::{Act, Change, Endpoint, changed, files, found, housekeeping, prefixed, timer};
+use tempfile::TempDir;
+use zirbana_document::host::{Os, Scope};
+use zirbana_supervisor::endpoint::{Endpoint, discover_programs};
+use zirbana_supervisor::jobs::{Act, Change, File, JobKey, Kind};
 
-use crate::support::{daemon, daemons};
+use crate::support::daemons;
 
 #[tokio::test]
-async fn each_unqualified_program_is_the_first_file_its_scope_runs() -> io::Result<()> {
-    let root = tempfile::Builder::new().prefix("zirbana-trial-path-").tempdir()?;
-    let at = |folder: &str| root.path().join(folder);
-    stream::iter([("locked", 0o755), ("nested/syncd", 0o755), ("plain", 0o755), ("others", 0o755), ("bin", 0o755)])
-        .then(async |(folder, mode)| {
-            fs_err::tokio::create_dir_all(at(folder)).await?;
-            fs_err::tokio::set_permissions(at(folder), Permissions::from_mode(mode)).await
-        })
-        .try_collect::<()>()
-        .await?;
-    stream::iter([("locked/syncd", 0o755), ("plain/syncd", 0o644), ("others/syncd", 0o011), ("bin/syncd", 0o755)])
-        .then(async |(file, mode)| {
-            fs_err::tokio::write(at(file), "#!/bin/sh\n").await?;
-            fs_err::tokio::set_permissions(at(file), Permissions::from_mode(mode)).await
-        })
-        .try_collect::<()>()
-        .await?;
-    fs_err::tokio::set_permissions(at("locked"), Permissions::from_mode(0o000)).await?;
-    let folders = ["locked", "nested", "plain", "others", "bin"].map(|folder| at(folder).display().to_string()).join(":");
+async fn program_discovery_uses_the_first_runnable_file_for_each_scope() -> Result<(), Box<dyn core::error::Error>> {
+    let root = TempDir::new()?;
+    let at = |path: &str| root.path().join(path);
+    let folders = ["locked", "nested", "plain", "others", "bin"];
+    folders.iter().try_for_each(|folder| fs_err::create_dir(at(folder)))?;
+    fs_err::create_dir(at("nested/syncd"))?;
+    [("locked/syncd", 0o755), ("plain/syncd", 0o644), ("others/syncd", 0o011), ("others/uploaded", 0o755), ("others/standalone", 0o755), ("bin/syncd", 0o700)].into_iter().try_for_each(
+        |(file, mode)| {
+            let file = at(file);
+            fs_err::write(&file, "#!/bin/sh\n")?;
+            fs_err::set_permissions(&file, Permissions::from_mode(mode))
+        },
+    )?;
+    fs_err::set_permissions(at("locked"), Permissions::from_mode(0o000))?;
+    let path = folders.map(|folder| at(folder).display().to_string()).join(":");
     let rows = json!([
         { "id": "daemon:sync", "command": ["syncd"] },
         { "id": "daemon:root", "command": ["syncd"], "scope": "system" },
-        { "id": "daemon:net", "command": ["netd"] },
-        { "id": "daemon:uploaded", "command": ["syncd"], "binary": { "file": "./bin/syncd" } },
-        { "id": "daemon:stated", "command": [at("bin/syncd")] },
+        { "id": "daemon:missing", "command": ["netd"] },
+        { "id": "daemon:uploaded", "command": ["uploaded"], "binary": { "file": "./bin/uploaded" } },
+        { "id": "daemon:stated", "command": [at("bin/standalone")] },
     ]);
-    let searched = found(Endpoint::Here(Os::Macos), &folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")));
-    fs_err::tokio::set_permissions(at("locked"), Permissions::from_mode(0o755)).await?;
-    let want = BTreeMap::from([((Scope::User, "syncd".to_owned()), at("bin/syncd")), ((Scope::System, "syncd".to_owned()), at("others/syncd"))]);
-    assert_eq!(searched?, want, "`PATH` {folders}");
+    let searched = discover_programs(Endpoint::Here(Os::Macos), &path, &daemons(Os::Macos, "studio", &rows)?, NonZero::<usize>::MIN).await;
+    fs_err::set_permissions(at("locked"), Permissions::from_mode(0o755))?;
+    let searched = searched.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
+    assert_eq!(searched, BTreeMap::from([((Scope::User, "syncd".to_owned()), at("bin/syncd")), ((Scope::System, "syncd".to_owned()), at("others/syncd"))]));
     Ok(())
 }
 
 #[tokio::test]
-async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::Result<()> {
-    let home = tempfile::Builder::new().prefix("zirbana-trial-unmanaged-").tempdir()?;
+async fn systemd_without_a_manager_replaces_and_removes_only_the_requested_files() -> Result<(), Box<dyn core::error::Error>> {
+    let home = TempDir::new()?;
     let path = home.path();
-    let manual = daemon(Os::Linux, "zirbana-trial-path", &json!([{ "id": "daemon:sync", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]))?;
-    let prefix = prefixed(&Name::try_new("zirbana-trial-path").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
-    let timed = housekeeping(EngineHome::User(path));
-    let writes = [
-        (timed.as_str(), timer(Os::Linux, EngineHome::User(path)).map_err(io::Error::other)?),
-        ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path).map_err(io::Error::other)?),
+    let units = path.join(".config/systemd/user");
+    let variables = path.join(".zirbana/daemons");
+    let foreign = units.join("unrelated.service");
+    fs_err::create_dir_all(&units)?;
+    fs_err::write(&foreign, "other owner\n")?;
+    let foreign_mode = fs_err::metadata(&foreign)?.permissions().mode() & 0o777;
+    let service = units.join("zirbana.studio.local.sync.service");
+    fs_err::write(&service, "old values\n")?;
+    fs_err::set_permissions(&service, Permissions::from_mode(0o600))?;
+    let changes = [
+        (
+            "zirbana.studio.local.sync",
+            vec![
+                (service, Kind::Service, 0o644, b"[Service]\nExecStart=/bin/true\n".as_slice()),
+                (variables.join("zirbana.studio.local.sync.env"), Kind::Environment, 0o600, b"REGION=central\n".as_slice()),
+            ],
+        ),
+        (
+            "zirbana.tend.trial",
+            vec![
+                (units.join("zirbana.tend.trial.service"), Kind::Service, 0o644, b"[Service]\nType=oneshot\nExecStart=/bin/true\n".as_slice()),
+                (units.join("zirbana.tend.trial.timer"), Kind::Timer, 0o644, b"[Timer]\nOnCalendar=hourly\n".as_slice()),
+            ],
+        ),
     ];
-    stream::iter(&writes)
-        .then(async |(name, files)| {
-            changed(Endpoint::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None, ready: None })
-                .await
-                .map_err(io::Error::other)
-        })
-        .try_collect::<()>()
-        .await?;
-    let folders = [".config/systemd/user", ".zirbana/daemons", ".zirbana/logs"].map(|folder| path.join(folder));
-    let listed = move || -> io::Result<BTreeMap<PathBuf, u32>> {
-        let entries = folders.iter().map(fs_err::read_dir).collect::<io::Result<Vec<_>>>()?;
-        entries.into_iter().flatten().map(|entry| entry.and_then(|entry| Ok((entry.path(), entry.metadata()?.permissions().mode() & 0o777)))).collect()
+    let observed = || {
+        [&units, &variables]
+            .into_iter()
+            .map(fs_err::read_dir)
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                let entry = entry?;
+                let file = entry.path();
+                Ok((file.clone(), (entry.metadata()?.permissions().mode() & 0o777, fs_err::read(&file)?)))
+            })
+            .collect::<io::Result<BTreeMap<PathBuf, (u32, Vec<u8>)>>>()
     };
-    let units = [(format!("{timed}.service"), 0o644), (format!("{timed}.timer"), 0o644), ("zirbana.zirbana-trial-path.local.sync.service".to_owned(), 0o644)];
-    let want = iter::chain(units.map(|(file, mode)| (path.join(".config/systemd/user").join(file), mode)), [(path.join(".zirbana/daemons/zirbana.zirbana-trial-path.local.sync.env"), 0o600)]);
-    let written = tokio::task::spawn_blocking(listed.clone()).await.map_err(io::Error::from)??;
-    assert_eq!(written, want.collect(), "each file at its mode, the `logs` folder made, and no staged file left");
-    stream::iter(writes.iter().flat_map(|(_, files)| files))
-        .then(async |(file, held)| {
-            assert_eq!(fs_err::tokio::read(file).await?, held.bytes, "the written bytes of {}", file.display());
-            Ok::<(), io::Error>(())
-        })
-        .try_collect::<()>()
-        .await?;
-    stream::iter(&writes)
-        .then(async |(name, files)| {
-            changed(Endpoint::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None, ready: None })
-                .await
-                .map_err(io::Error::other)
-        })
-        .try_collect::<()>()
-        .await?;
-    assert_eq!(tokio::task::spawn_blocking(listed).await.map_err(io::Error::from)??, BTreeMap::new(), "a removal removes each file it names");
+    let change = |name: &str, act| Change { job: JobKey::new(name.to_owned(), Scope::User), act, upload: None, ready: None };
+    let endpoint = Endpoint::Here(Os::Linux);
+    for (name, files) in &changes {
+        let files = files.iter().map(|(file, kind, _, contents)| (file.clone(), File { kind: *kind, bytes: contents.to_vec() })).collect();
+        change(name, Act::Write(files)).apply(endpoint, path).await?;
+    }
+    let untouched = BTreeMap::from([(foreign, (foreign_mode, b"other owner\n".to_vec()))]);
+    let written = changes.iter().flat_map(|(_, files)| files).map(|(file, _, mode, contents)| (file.clone(), (*mode, contents.to_vec()))).chain(untouched.clone()).collect();
+    assert_eq!(observed()?, written);
+    for (name, files) in changes {
+        change(name, Act::Remove(files.into_iter().map(|(file, _, _, _)| file).collect())).apply(endpoint, path).await?;
+    }
+    assert_eq!(observed()?, untouched);
     Ok(())
 }

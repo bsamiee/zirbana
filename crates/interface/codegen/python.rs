@@ -8,6 +8,6 @@ pub(crate) mod types;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use app_file::written;
-pub use builders::modules;
-pub use placement::{CONFIG, Packages, packages};
+pub(crate) use app_file::written;
+pub(crate) use builders::modules;
+pub use placement::{PYPROJECT, Packages, packages};

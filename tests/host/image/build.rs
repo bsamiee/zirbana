@@ -1,82 +1,114 @@
 use core::assert_matches;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 
 use bollard::errors::Error;
 use bollard::query_parameters::InspectImageOptions;
-use futures::{StreamExt, TryStreamExt, stream};
+use oci_spec::image::{Digest, Sha256Digest};
 use rstest::rstest;
 use tempfile::TempDir;
-use tokio::process::Command;
-use zirbana_docker::observe_daemon;
-use zirbana_image::{App, Build, Dockerfile, ImageError, Snapshot, build, serve_repository, snapshot, solve};
+use zirbana_docker::endpoint::observe_daemon;
+use zirbana_image::error::ImageError;
+use zirbana_image::recipe::{Build, Dockerfile};
+use zirbana_image::repository::serve_repository;
+use zirbana_image::snapshot::WorkingTree;
+use zirbana_image::solve::{App, build, solve};
 
-use crate::image::bases::{Trial, ran};
-use crate::support::{Cleanup, local_docker, unique};
-
-async fn committed() -> Result<(TempDir, Snapshot), Trial> {
-    let home = TempDir::new()?;
-    stream::iter([("apps/docs/public/index.html", &b"<p>docs</p>\n"[..]), ("notes.txt", b"outside the folder served\n")])
-        .then(async |(path, bytes)| {
-            let file = home.path().join(path);
-            fs_err::tokio::create_dir_all(file.parent().unwrap_or_else(|| home.path())).await?;
-            fs_err::tokio::write(file, bytes).await
-        })
-        .try_collect::<()>()
-        .await?;
-    let git_command = |arguments: &[&str]| {
-        let mut command = Command::new("git");
-        command.current_dir(&home).args(arguments);
-        command
-    };
-    ran(&mut git_command(&["init", "--quiet"])).await?;
-    ran(&mut git_command(&["add", "--all"])).await?;
-    ran(&mut git_command(&["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "files"])).await?;
-    let taken = snapshot(home.path(), home.path(), Vec::new()).await?;
-    Ok((home, taken))
-}
+use crate::image::bases::Trial;
+use crate::image::{commit, git, git_tree};
+use crate::support::cleanup::Cleanup;
+use crate::support::endpoint::local_docker;
+use crate::support::unique;
 
 #[tokio::test]
-async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Box<dyn core::error::Error>> {
-    async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
-        let files = Build::Files { folder: Path::new("./apps/docs/public") };
-        let (file, held) = (Dockerfile::from(&files), serve_repository(taken).await?);
-        let docker = local_docker().await?;
-        let platform = observe_daemon(&docker).await?.platform;
-        let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
-        Ok(build(&docker, &app).await?.to_string())
-    }
-    let (_committed, taken) = committed().await?;
+async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> Result<(), Box<dyn core::error::Error>> {
+    let home = TempDir::new()?;
+    let repository = home.path().join("source");
+    let folder = "apps/docs/public";
+    let served_file = repository.join(folder).join("index.html");
+    let outside = repository.join("notes.txt");
+    fs_err::tokio::create_dir_all(repository.join(folder)).await?;
+    fs_err::tokio::write(&served_file, b"<p>original</p>\n").await?;
+    fs_err::tokio::write(&outside, b"developer notes\n").await?;
+    commit(&repository).await?;
+    let revision = git(&repository, &["rev-parse", "HEAD"]).await?;
+    let independent_index = home.path().join("git-index");
+    let tree = git_tree(&repository, &independent_index, [folder]).await?;
+
     let docker = local_docker().await?;
-    let repository = unique("host-build");
-    let [once, twice] = ["once", "twice"].map(|tag| format!("{repository}:{tag}"));
-    let cleanup = Cleanup::images(&docker, vec![once.clone(), twice.clone()]);
-    let outcome = async { Ok::<_, Trial>((filed(&taken, &once).await?, filed(&taken, &twice).await?)) }.await;
-    let cleaned = cleanup.closed().await;
-    let (first, second) = outcome?;
-    cleaned?;
-    assert_eq!(second, first, "the epoch and the rewritten layer times make one input one image");
+    let platform = observe_daemon(&docker).await?.platform;
+    let repository_name = unique("host-build");
+    let [first, repeat, changed] = ["first", "repeat", "changed"].map(|tag| format!("{repository_name}:{tag}"));
+    let cleanup = Cleanup::images(&docker, vec![first.clone(), repeat.clone(), changed.clone()]);
+    let recipe = Build::Files { folder: Path::new(folder) };
+    let dockerfile = Dockerfile::from(&recipe);
+    let cache = home.path().join("snapshots");
+    let build_tag = async |name: &str| {
+        let taken = WorkingTree::capture(&cache, &repository).await?.scoped(recipe.inputs()).await?;
+        let served = serve_repository(&taken).await?;
+        let app = App { dockerfile: &dockerfile, builder: &platform, platform: &platform, snapshot: &taken, served: &served, env: &BTreeMap::new(), name };
+        let exported = build(&docker, &app).await;
+        served.close().await.map_err(io::Error::from)?;
+        let exported = exported?;
+        let inspected = docker.inspect_image(name, None::<InspectImageOptions>).await?;
+        let labels = inspected.config.and_then(|config| config.labels).ok_or_else(|| io::Error::other(format!("Docker states no image labels for {name}")))?;
+        let read_label = |key: &str| labels.get(key).cloned().ok_or_else(|| io::Error::other(format!("Docker states no {key} label for {name}")));
+        let created = inspected.created.ok_or_else(|| io::Error::other(format!("Docker states no creation time for {name}")))?.parse::<jiff::Timestamp>().map_err(io::Error::other)?.as_second();
+        Ok::<_, Trial>((
+            exported,
+            inspected.id.ok_or_else(|| io::Error::other(format!("Docker states no image ID for {name}")))?.parse::<Digest>().map_err(io::Error::other)?,
+            read_label("zirbana.build")?.parse::<Sha256Digest>().map_err(io::Error::other)?,
+            read_label("zirbana.tree")?,
+            labels.get("org.opencontainers.image.revision").cloned(),
+            created,
+        ))
+    };
+    let outcomes = async {
+        let original = build_tag(&first).await?;
+        fs_err::tokio::write(&outside, b"new developer notes outside the declared source folder\n").await?;
+        git(&repository, &["-c", "user.name=Trial", "-c", "user.email=trial@example.com", "commit", "-qam", "new notes"]).await?;
+        let next_revision = git(&repository, &["rev-parse", "HEAD"]).await?;
+        let repeated = build_tag(&repeat).await?;
+        fs_err::tokio::write(&served_file, b"<p>modified</p>\n").await?;
+        let changed_tree = git_tree(&repository, &independent_index, [folder]).await?;
+        Ok::<_, Trial>((original, repeated, build_tag(&changed).await?, next_revision, changed_tree))
+    }
+    .await;
+    cleanup.closed().await?;
+    let (original, repeated, replacement, next_revision, changed_tree) = outcomes?;
+    assert_ne!(revision, next_revision, "the control changes the project's Git revision");
+    assert_eq!(original, repeated, "a commit outside the served folder preserves the tagged image and build identity");
+    let epoch = jiff::Timestamp::UNIX_EPOCH.as_second();
+    assert_eq!((original.3, original.4, original.5), (tree, None, epoch), "the first image records the scoped Git tree at the reproducible epoch");
+    assert_eq!((replacement.3, replacement.4, replacement.5), (changed_tree, None, epoch), "the working-copy image records the new scoped Git tree and keeps the reproducible epoch");
+    assert_ne!(replacement.2, original.2, "the build identity follows the changed input tree");
+    assert_ne!(replacement.1, original.1, "Docker observes a different image for the change");
+    assert_ne!(replacement.0, original.0, "BuildKit exports a different manifest for the change");
     Ok(())
 }
 
 const BUSYBOX: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
 #[rstest]
-#[case::secret_mount("RUN --mount=type=secret,id=token true")]
-#[case::failing_step("RUN false")]
+#[case::required_build_input("RUN --mount=type=secret,id=fixture-input,required=true true", "no active sessions", None)]
+#[case::program_exit("RUN printf 'fixture refused the build\\n' >&2; exit 17", "exit code: 17", Some("fixture refused the build"))]
 #[tokio::test]
-async fn a_build_refused_answers_its_refusal_and_names_no_image(#[case] step: &str) -> Result<(), Box<dyn core::error::Error>> {
+async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag(#[case] step: &str, #[case] cause: &str, #[case] diagnostic: Option<&str>) -> Result<(), Box<dyn core::error::Error>> {
     let name = unique("host-refused-build");
     let docker = local_docker().await?;
     let cleanup = Cleanup::images(&docker, vec![name.clone()]);
     let platform = observe_daemon(&docker).await?.platform;
-    let refused = solve(&docker, &format!("FROM {BUSYBOX}\n{step}\n"), [BUSYBOX], &platform, &platform, HashMap::new(), &name).await;
+    let dockerfile = Dockerfile { text: format!("FROM {BUSYBOX}\n{step}\n"), builder_images: Vec::new(), target_images: vec![BUSYBOX.parse()?] };
+    let refused = solve(&docker, &dockerfile, &platform, &platform, [], &name).await;
     let named = docker.inspect_image(&name, None::<InspectImageOptions>).await.map(drop);
     cleanup.closed().await?;
     assert_matches!(
-        (&refused, named),
-        (Err(ImageError::Unsolved { name: wanted, .. }), Err(Error::DockerResponseServerError { status_code: 404, message: _ })) if wanted == &name,
-        "a solve with no session refuses a secret mount as it refuses a failing step, by `BuildKit`'s status, and names no image: {refused:?}"
+        &refused,
+        Err(ImageError::Unsolved { name: wanted, output, source })
+            if wanted == &name && source.message().contains(cause) && diagnostic.is_none_or(|wanted| output.as_ref() == wanted),
+        "{step} must reach BuildKit and report {cause} and {diagnostic:?}"
     );
+    assert_matches!(named, Err(Error::DockerResponseServerError { status_code: 404, .. }), "Docker must report the failed build's tag absent");
     Ok(())
 }

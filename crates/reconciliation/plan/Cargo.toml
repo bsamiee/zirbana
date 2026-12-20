@@ -2,8 +2,9 @@
 name = "zirbana-plan"
 version.workspace = true
 edition.workspace = true
-description = "Resolution, placement, connection values, the engine's folder layout, and state units; pure"
-publish = false
+license.workspace = true
+repository.workspace = true
+description = "Resolve workloads, service shares and connections before deployment"
 
 [lib]
 path    = "lib.rs"
@@ -15,13 +16,16 @@ bench   = false # No benchmark exists, so no harness builds
 derive_more = { workspace = true, features = ["display", "from_str"] }
 hex.workspace = true
 hmac-sha256.workspace = true
-itertools.workspace = true
+ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_alloc"] }
 microlp.workspace = true
 num-integer.workspace = true
 num-traits.workspace = true
 nonempty-collections.workspace = true
 petgraph = { workspace = true, features = ["graphmap", "std"] }
+rust_decimal.workspace = true
 secrecy.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 url.workspace = true
 zirbana-document.workspace = true

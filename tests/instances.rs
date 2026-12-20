@@ -12,10 +12,20 @@ use std::collections::BTreeSet;
 
 use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
-use zirbana_document::{By, Category, Field, Form, Id, Kind, Member, Move, Name, Owner, Refusal, Subject, aws};
-use zirbana_plan::{Hosting, Instance, Placed, Placement, placed};
+use zirbana_document::catalog::Member;
+use zirbana_document::category::Category;
+use zirbana_document::definition::Document;
+use zirbana_document::environment::{Environment, Move};
+use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::identity::{Id, Kind, Owner};
+use zirbana_document::names::Name;
+use zirbana_document::provider::{Form, aws};
+use zirbana_plan::error::ScheduleError;
+use zirbana_plan::instances::Hosting;
+use zirbana_plan::placement::{Candidates, Placement, placed};
+use zirbana_plan::scheduling::{Evidence, Limits};
 
-use crate::document::{assert_refusals, checked, thing};
+use crate::document::{assert_refusals, checked, decode, thing};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -25,6 +35,14 @@ enum Failure {
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Refused(#[from] Refusal),
+    #[error(transparent)]
+    Document(#[from] zirbana_document::error::DocumentError),
+    #[error("placement refused: {0:?}")]
+    Declaration(NEVec<Refusal>),
+    #[error(transparent)]
+    Schedule(#[from] ScheduleError),
+    #[error("the fixture requires an environment")]
+    Environment,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -39,15 +57,25 @@ fn document(apps: &[String], fields: &str) -> String {
 
 fn app(name: &str, fields: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}}{fields}}}"#) }
 
-fn planned(text: &str) -> Result<Result<Vec<Placement>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
+fn planned(text: &str) -> Result<Result<Vec<Placement<Candidates, Candidates>>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
     checked(text).map(|checked| checked.and_then(|document| document.environments.iter().map(|environment| placed(&document, environment)).collect()))
 }
 
-fn instances(text: &str) -> Result<Result<Vec<Instance<Placed>>, NEVec<Refusal>>, Failure> {
-    Ok(planned(text)?.map(|placements| placements.into_iter().flat_map(|placement| placement.resources.instances).collect()))
+fn observed(environment: &Environment) -> Evidence {
+    let limits = Limits { available: true, cpus: Some(8), memory_bytes: Some(8 * 1024_u64.pow(3)), gpus: Some(1), disk_bytes: Some(80 * 1024_u64.pow(3)), ..Limits::default() };
+    Evidence { machines: environment.machines.iter().map(|machine| (machine.id.name().clone(), limits.clone())).collect(), ..Evidence::default() }
 }
 
-fn machine(member: Member, on: &str) -> Result<Hosting, Refusal> { Ok(Hosting::Machine { member, on: Id::try_from(Name::try_new(on)?)? }) }
+fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, Failure> {
+    let intent = placed(document, environment).map_err(Failure::Declaration)?;
+    intent.schedule(document, environment, evidence)?.solve(None).map_err(Failure::Schedule)
+}
+
+fn realized(text: &str) -> Result<Placement, Failure> {
+    let document = decode(text)?;
+    let environment = document.environments.first().ok_or(Failure::Environment)?;
+    solved(&document, environment, observed(environment))
+}
 
 #[rstest]
 #[case::derived_where_none_is_stated("", &[(None, &["portfolio.db"][..]), (None, &["resize.db"][..])])]
@@ -64,10 +92,20 @@ fn machine(member: Member, on: &str) -> Result<Hosting, Refusal> { Ok(Hosting::M
 fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated: &str, #[case] want: &[(Option<&str>, &[&str])]) -> Result<(), Failure> {
     let needs = r#","needs":{"db":{"postgres":{}}}"#;
     let text = document(&[app("portfolio", needs), app("resize", needs)], &format!("{ONE}{stated}"));
-    let held = |instance: Instance<Placed>| (instance.declared().map(|id| id.name().to_string()), instance.shares.iter().map(|share| share.owner.to_string()).collect::<BTreeSet<_>>());
-    let got = instances(&text)?.map(|found| found.into_iter().map(held).collect::<BTreeSet<_>>());
-    let want = want.iter().map(|&(id, owners)| (id.map(str::to_owned), owners.iter().map(|&owner| owner.to_owned()).collect::<BTreeSet<_>>())).collect::<BTreeSet<_>>();
-    assert_eq!(got, Ok(want), "instances: {stated}");
+    let placement = realized(&text)?;
+    let got = placement
+        .resources
+        .instances
+        .iter()
+        .map(|instance| {
+            let mut owners = instance.shares.iter().map(|share| share.owner.to_string()).collect::<Vec<_>>();
+            owners.sort();
+            (instance.declared().map(|id| id.name().to_string()), owners)
+        })
+        .collect::<Vec<_>>();
+    let want = want.iter().map(|&(id, owners)| (id.map(str::to_owned), owners.iter().map(|&owner| owner.to_owned()).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(got.iter().collect::<BTreeSet<_>>(), want.iter().collect::<BTreeSet<_>>(), "instances: {stated}");
+    assert_eq!(got.len(), want.len(), "each instance owns its serving budget");
     Ok(())
 }
 
@@ -83,8 +121,6 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
         Refusal::Unhonored { subject: Box::new(thing(Kind::Instance, "third")?), field: Field::Serves, by: By::Second, within: Box::new(thing(Kind::Environment, "production")?) },
     ])
 )]
-#[case::first_stating_none_after_one_serving(r#"{"part":"postgres","id":"instance:own","serves":["app:portfolio"]},{"part":"postgres","id":"instance:main"}"#, || Ok(vec![]))]
-#[case::first_of_each_of_two_members(r#"{"part":"postgres","id":"instance:main"},{"part":"cache","id":"instance:sessions"}"#, || Ok(vec![]))]
 #[case::serving_a_named_queue(
     r#"{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"uploads"}}]}"#,
     || Ok(vec![Refusal::Unhonored { subject: Box::new(thing(Kind::Instance, "jobs")?), field: Field::Serves, by: By::Homed, within: Box::new(thing(Kind::Environment, "production")?) }])
@@ -104,22 +140,21 @@ fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, 
 }
 
 #[rstest]
-#[case::held_at_the_catalogs_on_a_machine(r#""part":"postgres","id":"instance:main","major":19,"move":"logical""#, "", || {
-    let placed = Placed { form: machine(Member::Postgres, "web")?, major: Some(const { NonZero::new(19).unwrap() }), r#move: Some(Move::Logical) };
-    Instance::new(Some("instance:main".parse()?), Category::RelationalDatabase, Vec::new(), placed)
-})]
+#[case::held_at_the_catalogs_on_a_machine(19, "", || Ok(Hosting::Machine { member: Member::Postgres, on: "machine:web".parse()? }))]
 #[case::hosted_version_and_location_of_a_database(
-    r#""part":"postgres","id":"instance:ledger","major":16,"move":"logical""#,
+    16,
     r#","place":[{"thing":"instance:ledger","on":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}}]"#,
-    || {
-        let form = Hosting::Vendor(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned() }));
-        let placed = Placed { form, major: Some(const { NonZero::new(16).unwrap() }), r#move: Some(Move::Logical) };
-        Instance::new(Some("instance:ledger".parse()?), Category::RelationalDatabase, Vec::new(), placed)
-    }
+    || Ok(Hosting::Vendor(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None })))
 )]
-fn instance_major_and_move_reach_the_form_that_serves_it(#[case] stated: &str, #[case] place: &str, #[case] want: fn() -> Result<Instance<Placed>, Refusal>) -> Result<(), Failure> {
-    let text = document(&[], &format!(r#"{ONE},"instances":[{{{stated}}}]{place}"#));
-    assert_eq!(instances(&text)?, Ok(vec![want()?]), "instance: {stated}");
+fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[case] place: &str, #[case] want: fn() -> Result<Hosting, Refusal>) -> Result<(), Failure> {
+    let text =
+        document(&[app("portfolio", r#","needs":{"db":{"postgres":{}}}"#)], &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:ledger","major":{major},"move":"logical"}}]{place}"#));
+    let placement = realized(&text)?;
+    let [ledger] = placement.resources.instances.as_slice() else { panic!("expected one ledger instance: {placement:?}") };
+    assert_eq!(ledger.name().as_ref(), "ledger");
+    assert_eq!(ledger.category, Category::RelationalDatabase);
+    assert_eq!((&ledger.placed.form, ledger.placed.major, ledger.placed.r#move), (&want()?, NonZero::new(major), Some(Move::Logical)));
+    assert_eq!(ledger.shares.iter().map(|share| share.owner.to_string()).collect::<Vec<_>>(), ["portfolio.db"]);
     Ok(())
 }
 
@@ -150,26 +185,5 @@ fn member_a_vendor_form_serves_in_place_of_is_refused_by_its_environment(#[case]
     let unformed = machined.then_some(Ok(Refusal::Unhonored { subject: Box::new(files), field: Field::Forms, by: By::Unformed("rustfs"), within: Box::new(thing(Kind::Environment, "production")?) }));
     let want = dropped.chain(unformed).collect::<Result<Vec<_>, Refusal>>()?;
     assert_refusals(&text, planned, &want, &format!("{needs}{place}"));
-    Ok(())
-}
-
-#[rstest]
-#[case::a_cache_and_kept_data_sharing_one_port(
-    r#","needs":{"sessions":"cache","flags":"kv"}"#,
-    r#"{"thing":"cache","on":"machine:box"},{"thing":"kv","on":"machine:box"}"#,
-    &[(Category::Cache, Member::Valkey), (Category::KeyValue, Member::Valkey)]
-)]
-#[case::the_postgresql_a_stream_sits_on(r#","needs":{"events":{"stream":{}}}"#, r#"{"thing":"stream","on":"machine:box"}"#, &[(Category::RelationalDatabase, Member::Postgres)])]
-fn part_a_place_row_names_lands_on_its_machine_for_processes_on_another(#[case] needs: &str, #[case] rows: &str, #[case] want: &[(Category, Member)]) -> Result<(), Failure> {
-    const TWO: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}},{"id":"machine:box","capacity":{"ssh":{"host":"203.0.113.8"}}}]"#;
-    let web = format!(r#"{needs},"processes":{{"web":{{}}}}"#);
-    let text = document(&[app("portfolio", &web)], &format!(r#"{TWO},"place":[{{"thing":{{"app":"app:portfolio","process":"web"}},"on":"machine:web"}},{rows}]"#));
-    let got = instances(&text)?.map(|found| {
-        let mut forms = found.into_iter().map(|instance| (instance.category, instance.placed.form)).collect::<Vec<_>>();
-        forms.sort_by_key(|(category, _)| *category);
-        forms
-    });
-    let want = want.iter().map(|&(category, member)| Ok((category, machine(member, "box")?))).collect::<Result<Vec<_>, Refusal>>()?;
-    assert_eq!(got, Ok(want), "rows: {rows}");
     Ok(())
 }

@@ -1,10 +1,14 @@
 use core::iter;
 use core::num::NonZero;
 
-use zirbana_document::Supervisor::{Docker, Launchd, Systemd};
-use zirbana_document::{Attempts, By, Container, Daemon, Field, Http, Keep, Lifetime, Limits, Os, Probe, Ready, Refusal, Restart, Scope, Signal, Start, Subject, Supervisor, Thing};
+use zirbana_document::host::Supervisor::{Docker, Launchd, Systemd};
+use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::host::{Os, Scope, Supervisor};
+use zirbana_document::identity::Thing;
+use zirbana_document::local::{Container, Daemon, Limits};
+use zirbana_document::process::{Attempts, Http, Keep, Lifetime, Probe, Ready, Restart, Signal, Start};
 
-use crate::resolution::split;
+use crate::resources::split;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -23,23 +27,29 @@ pub(crate) fn supervised(supervisor: Supervisor, keep: Keep<Start, Restart>, por
         (Attempts::Count(_), Restart::OnFailure) | (Attempts::Unlimited, Restart::Never | Restart::OnFailure | Restart::Always) => false,
     };
     let signalled = keep.stop.signal.is_some_and(|signal| signal != Signal::Term);
-    let ported = |probe: Probe| match probe {
-        Probe::Http(Http { port: stated, path }) => stated.or(port).map(|reached| Probe::Http(Http { port: reached, path })),
-        Probe::Tcp(at) => Some(Probe::Tcp(at)),
-        Probe::Exec(command) => Some(Probe::Exec(command)),
-    };
-    let ready = match keep.ready {
-        None => Some(None),
-        Some(Ready::Notify) => Some(Some(Ready::Notify)),
-        Some(Ready::Probe { probe: stated, within }) => ported(stated).map(|probe| Some(Ready::Probe { probe, within })),
-    };
-    let unported = ready.is_none();
+    let ready = keep
+        .ready
+        .map(|ready| -> Result<_, ()> {
+            match ready {
+                Ready::Notify => Ok(Ready::Notify),
+                Ready::Probe { probe, within } => {
+                    let probe = match probe {
+                        Probe::Http(Http { port: stated, path }) => Probe::Http(Http { port: stated.or(port).ok_or(())?, path }),
+                        Probe::Tcp(at) => Probe::Tcp(at),
+                        Probe::Exec(command) => Probe::Exec(command),
+                    };
+                    Ok(Ready::Probe { probe, within })
+                }
+            }
+        })
+        .transpose();
+    let unported = ready.is_err();
     let rows = match supervisor {
         Docker => vec![(Field::Start, restarted), (Field::Attempts, counted), (Field::Ready, notified || unported)],
         Launchd => vec![(Field::Attempts, matches!(keep.attempts, Attempts::Count(_))), (Field::Ready, notified || unported), (Field::Signal, signalled)],
         Systemd => vec![(Field::Ready, unported)],
     };
-    let resolved = ready.map(|probed| Keep { ready: probed, ..keep });
+    let resolved = ready.ok().map(|ready| Keep { ready, ..keep });
     (resolved, rows.into_iter().filter_map(move |(field, refused)| refused.then_some((field, By::Supervisor(supervisor)))))
 }
 

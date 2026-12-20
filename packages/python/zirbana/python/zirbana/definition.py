@@ -18,6 +18,7 @@ if __name__ == "__main__":
         case _:
             sys.exit("no definition named: the engine starts this runner with the file it runs as its last argument")
     sys.dont_write_bytecode = True
+    root = Path.cwd()
     module = sys.modules[definition.stem] = types.ModuleType(definition.stem)
     module.__file__ = str(definition.resolve())
     try:
@@ -37,9 +38,9 @@ if __name__ == "__main__":
         case held:
             sys.exit(f"`{definition}` declares {len(held)} backends, {', '.join(f'`{name}`' for name, _ in held)}, where a definition declares one")
     try:
-        document, sites = _kernel.stated(backend)
+        document, sites = _kernel.stated(backend, root)
         texts = {"document.json": json.dumps(document, allow_nan=False), "written.json": json.dumps(sites)}
-    except (TypeError, ValueError) as error:
+    except (RecursionError, TypeError, ValueError) as error:
         sys.exit(f"`{definition}` declares a backend JSON cannot hold: {error}")
     for name, text in texts.items():
         with Path(folder, name).open("x", encoding="utf-8") as file:

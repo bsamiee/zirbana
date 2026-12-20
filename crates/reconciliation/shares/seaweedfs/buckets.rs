@@ -4,11 +4,10 @@ use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycl
 use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
 use serde_json::{Value, json};
 use validated::Validated;
-use zirbana_document::Days;
-use zirbana_plan::BucketPolicy;
+use zirbana_document::measure::Days;
 
-use super::Action;
-use crate::{Call, SharesError};
+use super::{Action, BucketPolicy};
+use crate::error::{Call, SharesError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -39,7 +38,7 @@ impl Configuration {
                 output
                     .policy
                     .ok_or_else(|| SharesError::Incomplete { call: call(), field: "Policy" })
-                    .and_then(|text| zirbana_document::read(text.as_bytes()).map(Some).map_err(|source| SharesError::Undecoded { call: call(), source }))
+                    .and_then(|text| zirbana_document::wire::read(text.as_bytes()).map(Some).map_err(|source| SharesError::Undecoded { call: call(), source }))
             }
             Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("NoSuchBucketPolicy") => Ok(None),
             Err(source) => Err(failed(bucket, "GetBucketPolicy")(source.into())),
@@ -47,12 +46,9 @@ impl Configuration {
         Validated::from(policy).map2(Validated::from(lifecycle), |policy, lifecycle| Some(Self { policy, lifecycle }))
     }
 
-    pub(super) fn actions(&self, bucket: &str, policy: BucketPolicy) -> Validated<Vec<Action>, SharesError> {
-        Validated::from(self.public(bucket, Some(policy.public))).map2(Validated::from(self.expiry(bucket, policy.expire)), |public, lifecycle| public.into_iter().chain(lifecycle).collect())
-    }
-
-    pub(super) fn retired(&self, bucket: &str) -> Validated<Vec<Action>, SharesError> {
-        Validated::from(self.public(bucket, None)).map2(Validated::from(self.expiry(bucket, None)), |public, lifecycle| public.into_iter().chain(lifecycle).collect())
+    pub(super) fn changes(&self, bucket: &str, policy: Option<BucketPolicy>) -> Validated<Vec<Action>, SharesError> {
+        Validated::from(self.public(bucket, policy.map(|wanted| wanted.public)))
+            .map2(Validated::from(self.expiry(bucket, policy.and_then(|wanted| wanted.expire))), |public, lifecycle| public.into_iter().chain(lifecycle).collect())
     }
 
     fn public(&self, bucket: &str, public: Option<bool>) -> Result<Option<Action>, SharesError> {

@@ -2,46 +2,337 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeMap;
 
 use aws_sdk_ec2::Client;
+use aws_sdk_ec2::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_ec2::types::{
-    InstanceIpv6Address, InstanceNetworkInterface, InstanceNetworkInterfaceAssociation, InstancePrivateIpAddress, InstanceStateName, IpSource, Ipv6AddressAttribute, Reservation,
+    AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, Filter, InstanceIpv6Address, InstanceNetworkInterface, InstanceNetworkInterfaceAssociation, InstanceNetworkInterfaceSpecification,
+    InstancePrivateIpAddress, InstanceStateName, InstanceType, IpSource, Ipv6AddressAttribute, ResourceType, Subnet, Tag, TagSpecification,
 };
 use aws_types::SdkConfig;
+use aws_types::request_id::RequestId;
+use base64::Engine;
 use futures::future::{self, OptionFuture};
 use ipnet::Ipv6Net;
 use itertools::{Either, Itertools};
-use zirbana_document::aws::Ec2;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zirbana_document::machine::StorageDisposition;
+use zirbana_document::provider::aws::{Ec2, Launch};
 
-use super::Instance;
+use super::{ALLOCATION_LABEL, AllocationError, Instance, PowerState, cloud_init};
 use crate::capacity::{Hardware, aws};
-use crate::{Provider, VendorsError, sdk};
+use crate::account::Provider;
+use crate::error::{VendorsError, sdk};
+
+pub mod addresses;
+pub mod storage;
+
+// --- [ALLOCATION] -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub id: String,
+    pub reservation: Option<String>,
+    pub request: Option<String>,
+}
+
+impl Receipt {
+    #[must_use]
+    pub fn id(&self) -> &str { &self.id }
+}
+
+pub async fn allocate(spec: &Ec2, launch: &Launch, name: &str, identity: Uuid, public_key: &str, attachment: Option<(&str, &str)>, config: SdkConfig) -> Result<Receipt, AllocationError> {
+    let provider = Provider::Aws;
+    let client = client(spec, &config).map_err(AllocationError::Rejected)?;
+    let subnet = subnet(&client, spec, launch, attachment).await.map_err(AllocationError::Rejected)?;
+    let response = client.describe_images().image_ids(&launch.ami).send().await.map_err(sdk(provider, "read the EC2 boot image")).map_err(AllocationError::Rejected)?;
+    let root = response
+        .images()
+        .iter()
+        .find(|image| image.image_id() == Some(launch.ami.as_str()) && image.root_device_type() == Some(&DeviceType::Ebs))
+        .and_then(|image| image.root_device_name())
+        .ok_or_else(|| AllocationError::Rejected(sdk(provider, "resolve the EC2 boot device")(format!("{} has no reported EBS root device", launch.ami))))?;
+    let user_data = launch.ssh_key.is_none().then(|| base64::engine::general_purpose::STANDARD.encode(cloud_init(&launch.user, public_key)));
+    let interface = InstanceNetworkInterfaceSpecification::builder()
+        .device_index(0)
+        .subnet_id(subnet)
+        .set_associate_public_ip_address(launch.public_ip)
+        .set_groups((!launch.security_groups.is_empty()).then(|| launch.security_groups.clone()))
+        .delete_on_termination(true)
+        .build();
+    let token = identity.to_string();
+    let created = client
+        .run_instances()
+        .client_token(&token)
+        .image_id(&launch.ami)
+        .instance_type(InstanceType::from(spec.instance_type.as_str()))
+        .min_count(1)
+        .max_count(1)
+        .network_interfaces(interface)
+        .tag_specifications(
+            TagSpecification::builder()
+                .resource_type(ResourceType::Instance)
+                .tags(Tag::builder().key("Name").value(name).build())
+                .tags(Tag::builder().key(ALLOCATION_LABEL).value(&token).build())
+                .build(),
+        )
+        .block_device_mappings(BlockDeviceMapping::builder().device_name(root).ebs(EbsBlockDevice::builder().delete_on_termination(false).build()).build())
+        .set_key_name(launch.ssh_key.clone())
+        .set_user_data(user_data)
+        .send()
+        .await
+        .map_err(|error| {
+            let rejected = matches!(error, SdkError::ConstructionFailure(_))
+                || matches!(
+                    error.as_service_error().and_then(ProvideErrorMetadata::code),
+                    Some("AuthFailure" | "UnauthorizedOperation" | "InvalidParameter" | "InvalidParameterValue" | "InsufficientInstanceCapacity" | "InstanceLimitExceeded" | "VcpuLimitExceeded")
+                );
+            let error = sdk(provider, "launch the EC2 instance")(error);
+            match rejected {
+                true => AllocationError::Rejected(error),
+                false => AllocationError::Unconfirmed(error),
+            }
+        })?;
+    let id = match created.instances() {
+        [instance] => instance.instance_id(),
+        _ => None,
+    }
+    .ok_or_else(|| AllocationError::Unconfirmed(sdk(provider, "read the EC2 launch receipt")(format!("no single instance ID for request {token}"))))?;
+    Ok(Receipt { id: id.to_owned(), reservation: created.reservation_id().map(str::to_owned), request: created.request_id().map(str::to_owned) })
+}
+
+async fn subnet<'a>(client: &Client, spec: &Ec2, launch: &'a Launch, attachment: Option<(&str, &'a str)>) -> Result<&'a str, VendorsError> {
+    let provider = Provider::Aws;
+    let declared = launch.subnet.as_deref();
+    let id = match (declared, attachment) {
+        (Some(id), Some((_, bound))) if id != bound => Err(sdk(provider, "resolve the EC2 launch subnet")(format!("declared subnet {id} differs from prepared subnet {bound}"))),
+        (Some(id), _) | (None, Some((_, id))) => Ok(id),
+        (None, None) => Err(sdk(provider, "resolve the EC2 launch subnet")("no explicit subnet or prepared network attachment")),
+    }?;
+    let response = client.describe_subnets().subnet_ids(id).send().await.map_err(sdk(provider, "read the EC2 launch subnet"))?;
+    let found = response.subnets().iter().find(|subnet| subnet.subnet_id() == Some(id)).ok_or_else(|| sdk(provider, "read the EC2 launch subnet")(format!("{id} was absent from the response")))?;
+    let wanted_vpc = attachment.map(|(vpc, _)| vpc);
+    let () = (wanted_vpc.is_none_or(|vpc| found.vpc_id() == Some(vpc))
+        && spec.zone.as_deref().is_none_or(|zone| [Subnet::availability_zone_id(found), Subnet::availability_zone(found)].contains(&Some(zone))))
+    .then_some(())
+    .ok_or_else(|| sdk(provider, "match the EC2 launch subnet")(format!("{id} is in {:?}/{:?}, expected VPC {wanted_vpc:?} and zone {:?}", found.vpc_id(), found.availability_zone(), spec.zone)))?;
+    Ok(id)
+}
+
+pub async fn recover(spec: &Ec2, identity: Uuid, config: SdkConfig) -> Result<Option<Receipt>, VendorsError> {
+    let token = identity.to_string();
+    let client = client(spec, &config)?;
+    let reservations = client
+        .describe_instances()
+        .filters(Filter::builder().name("client-token").values(&token).build())
+        .into_paginator()
+        .items()
+        .send()
+        .try_collect()
+        .await
+        .map_err(sdk(Provider::Aws, "recover the EC2 launch"))?;
+    let mut found =
+        reservations.iter().flat_map(|reservation| reservation.instances().iter().filter(|instance| instance.client_token() == Some(token.as_str())).map(move |instance| (reservation, instance)));
+    match (found.next(), found.next()) {
+        (None, None) => Ok(None),
+        (Some((reservation, instance)), None) => {
+            let id = instance.instance_id().ok_or_else(|| sdk(Provider::Aws, "identify the recovered EC2 instance")(format!("no instance ID for request {token}")))?;
+            match instance.state().and_then(|state| state.name()) {
+                Some(InstanceStateName::ShuttingDown | InstanceStateName::Terminated) => Err(sdk(Provider::Aws, "recover a live EC2 allocation")(format!("{id} for request {token} was terminated"))),
+                _ => {
+                    let _zone = location(spec, instance)?;
+                    require_owner(instance, id, identity)?;
+                    Ok(Some(Receipt { id: id.to_owned(), reservation: reservation.reservation_id().map(str::to_owned), request: None }))
+                }
+            }
+        }
+        _ => Err(sdk(Provider::Aws, "recover the EC2 launch")(format!("more than one instance has client token {token}"))),
+    }
+}
+
+fn location<'a>(spec: &Ec2, instance: &'a aws_sdk_ec2::types::Instance) -> Result<Option<&'a str>, VendorsError> {
+    let placement = instance.placement();
+    let zone_id = placement.and_then(aws_sdk_ec2::types::Placement::availability_zone_id);
+    let zone_name = placement.and_then(aws_sdk_ec2::types::Placement::availability_zone);
+    match spec.zone.as_deref() {
+        Some(wanted) if zone_id != Some(wanted) && zone_name != Some(wanted) => Err(sdk(Provider::Aws, "match the EC2 instance's Availability Zone")(format!(
+            "{} is in {}, expected {wanted}",
+            instance.instance_id().unwrap_or("the returned instance"),
+            zone_id.or(zone_name).unwrap_or("an unreported zone")
+        ))),
+        _ => Ok(zone_id.or(zone_name)),
+    }
+}
+
+fn client(spec: &Ec2, config: &SdkConfig) -> Result<Client, VendorsError> {
+    let region = config.region().map(|region| region.as_ref());
+    (region == Some(spec.region.as_str()))
+        .then(|| Client::new(config))
+        .ok_or_else(|| sdk(Provider::Aws, "match the EC2 client region")(format!("configured region {region:?}, expected {}", spec.region)))
+}
 
 // --- [OPERATIONS] -----------------------------------------------------------------------
 
+pub async fn adopt(spec: &Ec2, id: &str, ownership: Uuid, config: SdkConfig) -> Result<Option<String>, VendorsError> {
+    let client = client(spec, &config)?;
+    let current = existing(&client, id).await?;
+    let () = location(spec, &current).map(|_| ())?;
+    let ownership = ownership.to_string();
+    match owner(&current) {
+        Some(tag) if tag.value() == Some(ownership.as_str()) => Ok(None),
+        Some(tag) => Err(sdk(Provider::Aws, "adopt the EC2 instance")(format!("{id} already has recorded owner {:?}", tag.value()))),
+        None => {
+            let response = client.create_tags().resources(id).tags(Tag::builder().key(ALLOCATION_LABEL).value(ownership).build()).send().await.map_err(sdk(Provider::Aws, "adopt the EC2 instance"))?;
+            request_id(&response, id).map(Some)
+        }
+    }
+}
+
+pub async fn adopted(spec: &Ec2, id: &str, ownership: Uuid, config: SdkConfig) -> Result<bool, VendorsError> {
+    let current = existing(&client(spec, &config)?, id).await?;
+    let () = location(spec, &current).map(|_| ())?;
+    Ok(owner(&current).and_then(Tag::value) == Some(ownership.to_string().as_str()))
+}
+
+fn owner(current: &aws_sdk_ec2::types::Instance) -> Option<&Tag> { current.tags().iter().find(|tag| tag.key() == Some(ALLOCATION_LABEL)) }
+
+pub async fn power(spec: &Ec2, (id, ownership): (&str, Uuid), running: bool, config: SdkConfig) -> Result<Option<String>, VendorsError> {
+    let provider = Provider::Aws;
+    let client = client(spec, &config)?;
+    let current = owned(spec, &client, id, ownership).await?;
+    let state = current.state().and_then(|state| state.name());
+    match (state, running) {
+        (Some(InstanceStateName::Running | InstanceStateName::Pending), true) | (Some(InstanceStateName::Stopped | InstanceStateName::Stopping), false) => Ok(None),
+        (Some(InstanceStateName::Stopped), true) => {
+            let response = client.start_instances().instance_ids(id).send().await.map_err(sdk(provider, "start the EC2 instance"))?;
+            request_id(&response, id).map(Some)
+        }
+        (Some(InstanceStateName::Running), false) => {
+            let () = persistent_storage(&client, spec, &current).await?;
+            let response = client.stop_instances().instance_ids(id).send().await.map_err(sdk(provider, "stop the EC2 instance"))?;
+            request_id(&response, id).map(Some)
+        }
+        _ => Err(sdk(provider, "change the EC2 instance's power state")(format!("{id} is {state:?}"))),
+    }
+}
+
+pub async fn resize(spec: &Ec2, (id, ownership): (&str, Uuid), config: SdkConfig) -> Result<Option<String>, VendorsError> {
+    let provider = Provider::Aws;
+    let client = client(spec, &config)?;
+    let current = owned(spec, &client, id, ownership).await?;
+    let kind = current.instance_type().map(InstanceType::as_str);
+    match current.state().and_then(|state| state.name()) {
+        _ if kind == Some(&spec.instance_type) => Ok(None),
+        Some(InstanceStateName::Stopped) if current.root_device_type() == Some(&DeviceType::Ebs) => {
+            let response = client
+                .modify_instance_attribute()
+                .instance_id(id)
+                .instance_type(AttributeValue::builder().value(&spec.instance_type).build())
+                .send()
+                .await
+                .map_err(sdk(provider, "resize the stopped EC2 instance"))?;
+            request_id(&response, id).map(Some)
+        }
+        state => Err(sdk(provider, "resize the EC2 instance")(format!("{id} needs an EBS-backed boot disk and stopped state, found {state:?}"))),
+    }
+}
+
+pub async fn retire(spec: &Ec2, (id, ownership): (&str, Uuid), storage: StorageDisposition, config: SdkConfig) -> Result<Option<String>, VendorsError> {
+    let provider = Provider::Aws;
+    let client = client(spec, &config)?;
+    match find(&client, id).await? {
+        None => Ok(None),
+        Some(current) => {
+            let () = location(spec, &current).map(|_| ())?;
+            let state = current.state().and_then(|state| state.name());
+            let delete = storage == StorageDisposition::Delete;
+            match state {
+                Some(InstanceStateName::Terminated) => Ok(None),
+                Some(InstanceStateName::ShuttingDown) => require_owner(&current, id, ownership).map(|()| None),
+                Some(InstanceStateName::Stopped)
+                    if current.root_device_type() == Some(&DeviceType::Ebs)
+                        && current.block_device_mappings().iter().all(|mapping| mapping.ebs().and_then(|ebs| ebs.delete_on_termination()) == Some(delete)) =>
+                {
+                    let () = require_owner(&current, id, ownership)?;
+                    let () = OptionFuture::from((!delete).then(|| persistent_storage(&client, spec, &current))).await.transpose()?.unwrap_or_default();
+                    let response = client.terminate_instances().instance_ids(id).send().await.map_err(sdk(provider, "retire the stopped EC2 instance"))?;
+                    request_id(&response, id).map(Some)
+                }
+                _ => Err(sdk(provider, "retire the EC2 instance")(format!("{id} needs a stopped EBS-backed instance whose volume delete settings agree with {storage:?}"))),
+            }
+        }
+    }
+}
+
+async fn persistent_storage(client: &Client, spec: &Ec2, instance: &aws_sdk_ec2::types::Instance) -> Result<(), VendorsError> {
+    let operation = sdk(Provider::Aws, "preserve EC2 storage");
+    let kind = instance.instance_type().ok_or_else(|| operation("the instance type is absent".to_owned()))?;
+    let hardware = aws::specification(client, kind, &spec.region).await?;
+    (instance.root_device_type() == Some(&DeviceType::Ebs) && hardware.instance_storage_supported() == Some(false))
+        .then_some(())
+        .ok_or_else(|| operation(format!("{kind} does not establish persistent-only storage")))
+}
+
+pub async fn retired(spec: &Ec2, (id, ownership): (&str, Uuid), config: SdkConfig) -> Result<bool, VendorsError> {
+    match find(&client(spec, &config)?, id).await? {
+        None => Ok(true),
+        Some(instance) => {
+            let () = location(spec, &instance).map(|_| ())?;
+            match instance.state().and_then(|state| state.name()) {
+                Some(InstanceStateName::Terminated) => Ok(true),
+                _ => require_owner(&instance, id, ownership).map(|()| false),
+            }
+        }
+    }
+}
+
+fn request_id(response: &impl RequestId, instance: &str) -> Result<String, VendorsError> {
+    response.request_id().map(str::to_owned).ok_or_else(|| sdk(Provider::Aws, "read the EC2 mutation receipt")(format!("{instance} has no EC2 request ID")))
+}
+
+pub async fn find(client: &Client, id: &str) -> Result<Option<aws_sdk_ec2::types::Instance>, VendorsError> {
+    let error = sdk(Provider::Aws, "describe the EC2 instance");
+    match client.describe_instances().instance_ids(id).send().await {
+        Ok(response) => {
+            let found = response.reservations.into_iter().flatten().flat_map(|reservation| reservation.instances.into_iter().flatten());
+            found
+                .exactly_one()
+                .ok()
+                .filter(|instance| instance.instance_id() == Some(id))
+                .map(Some)
+                .ok_or_else(|| sdk(Provider::Aws, "identify the EC2 instance")(format!("no single instance matches {id} in the successful response")))
+        }
+        Err(source) if source.as_service_error().and_then(ProvideErrorMetadata::code) == Some("InvalidInstanceID.NotFound") => Ok(None),
+        Err(source) => Err(error(source)),
+    }
+}
+
+async fn existing(client: &Client, id: &str) -> Result<aws_sdk_ec2::types::Instance, VendorsError> {
+    find(client, id).await?.ok_or_else(|| VendorsError::MissingInstance { provider: Provider::Aws, id: id.to_owned() })
+}
+
+async fn owned(spec: &Ec2, client: &Client, id: &str, ownership: Uuid) -> Result<aws_sdk_ec2::types::Instance, VendorsError> {
+    let instance = existing(client, id).await?;
+    location(spec, &instance)?;
+    require_owner(&instance, id, ownership)?;
+    Ok(instance)
+}
+
+fn require_owner(instance: &aws_sdk_ec2::types::Instance, id: &str, ownership: Uuid) -> Result<(), VendorsError> {
+    (owner(instance).and_then(Tag::value) == Some(ownership.to_string().as_str()))
+        .then_some(())
+        .ok_or_else(|| sdk(Provider::Aws, "observe EC2 instance ownership")(format!("{id} does not belong to {ownership}")))
+}
+
 pub(super) async fn observe(spec: &Ec2, id: &str, config: SdkConfig) -> Result<Instance, VendorsError> {
     let provider = Provider::Aws;
-    let region = config.region().ok_or_else(|| sdk(provider, "read the EC2 client region")("no AWS region resolved"))?.as_ref().to_owned();
-    let client = Client::new(&config);
-    let response = client.describe_instances().instance_ids(id).send().await.map_err(sdk(provider, "describe the EC2 instance"))?;
-    let found = response
-        .reservations()
-        .iter()
-        .flat_map(Reservation::instances)
-        .filter(|instance| instance.instance_id() == Some(id))
-        .exactly_one()
-        .map_err(|_| sdk(provider, "identify the EC2 instance")(format!("AWS did not return exactly one instance with ID {id}")))?;
+    let client = client(spec, &config)?;
+    let region = spec.region.clone();
+    let found = existing(&client, id).await?;
     let missing = |field| sdk(provider, "read EC2 instance details")(format!("{id} has no {field}"));
     let instance_id = found.instance_id().ok_or_else(|| missing("instance ID"))?;
     let status = found.state().and_then(|state| state.name()).ok_or_else(|| missing("state"))?;
     let size = found.instance_type().ok_or_else(|| missing("instance type"))?;
-    let placement = found.placement();
-    let zone_id = placement.and_then(|place| place.availability_zone_id());
-    let zone_name = placement.and_then(|place| place.availability_zone());
-    let zone = zone_id.or(zone_name);
-    let () = match spec.zone.as_deref() {
-        Some(wanted) if zone_id != Some(wanted) && zone_name != Some(wanted) =>
-            Err(sdk(provider, "match the EC2 instance's Availability Zone")(format!("{id} is in {}, expected {wanted}", zone.unwrap_or("an unreported zone")))),
-        _ => Ok(()),
-    }?;
+    let zone = location(spec, &found)?;
     let nics = found.network_interfaces();
     let secondary = nics.iter().flat_map(InstanceNetworkInterface::private_ip_addresses);
     let association = nics.iter().filter_map(|nic| nic.association()).chain(secondary.clone().filter_map(InstancePrivateIpAddress::association));
@@ -110,7 +401,12 @@ pub(super) async fn observe(spec: &Ec2, id: &str, config: SdkConfig) -> Result<I
     Ok(Instance {
         id: instance_id.to_owned(),
         state: status.as_str().to_owned(),
-        running: status == &InstanceStateName::Running,
+        power: match status {
+            InstanceStateName::Running => PowerState::Running,
+            InstanceStateName::Stopped => PowerState::Stopped,
+            InstanceStateName::Pending | InstanceStateName::Stopping | InstanceStateName::ShuttingDown => PowerState::Transitioning,
+            _ => PowerState::Unknown,
+        },
         region,
         zone: zone.map(str::to_owned),
         size: size.as_str().to_owned(),

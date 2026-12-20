@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
@@ -5,7 +6,6 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Stdio;
 
-use bollard::Docker;
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, NetworkCreateRequest, VolumeCreateRequest};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions};
@@ -15,139 +15,157 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
-use zirbana_deployment::DeploymentError;
-use zirbana_docker::{DockerError, Label, session_labels};
-use zirbana_plan::EngineHome;
+use zirbana_deployment::session::VERSION;
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::{Label, session_labels};
+use zirbana_document::session;
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_session::client::Lease;
 
-use crate::support::endpoint::docker_host;
-use crate::support::{Cleanup, home, local_docker, removed, session, unique};
+use crate::support::cleanup::Cleanup;
+use crate::support::endpoint::{docker_host, local_docker};
+use crate::support::{home, removed, unique};
+
+const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+const WAIT: Duration = Duration::from_secs(30);
+const GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
-struct Answer {
-    result: zirbana_document::Label,
+struct Acknowledgement {
+    jsonrpc: String,
+    id: u64,
+    result: session::Label,
 }
 
-#[derive(Debug, thiserror::Error)]
-enum Untried {
-    #[error(transparent)]
-    Api(#[from] Error),
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-    #[error(transparent)]
-    Deployment(#[from] DeploymentError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Answer(#[from] serde_path_to_error::Error<serde_json::Error>),
-}
-
-async fn attached(engine: &Path, home: &Path) -> Result<(Child, zirbana_document::Label), Untried> {
-    let mut attach = Command::new(engine)
+async fn attach(engine: &Path, home: &Path) -> Result<(Child, session::Label), Box<dyn core::error::Error>> {
+    let mut child = Command::new(engine)
         .args(["session", "attach"])
         .env("HOME", home)
         .env("DOCKER_HOST", docker_host()?)
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
-    let mut line = String::new();
-    BufReader::new(attach.stdout.take().ok_or_else(|| io::Error::other("attach has no stdout"))?).read_line(&mut line).await?;
-    let Answer { result: label } = zirbana_document::read(line.as_bytes())?;
-    Ok((attach, label))
+    let stdout = child.stdout.take().ok_or_else(|| io::Error::other("attach opened no acknowledgement stream"))?;
+    let line = time::timeout(WAIT, BufReader::new(stdout).lines().next_line()).await??.ok_or_else(|| io::Error::other("attach exited before returning a lease"))?;
+    let Acknowledgement { jsonrpc, id, result } = zirbana_document::wire::read(line.as_bytes())?;
+    assert_eq!((jsonrpc.as_str(), id), ("2.0", 0), "session attach forwards the JSON-RPC hold acknowledgement");
+    Ok((child, result))
 }
 
-async fn made(docker: &Docker, name: &str, labels: &HashMap<String, String>) -> Result<Option<String>, Error> {
-    const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-    docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-    docker.create_network(NetworkCreateRequest { name: name.to_owned(), labels: Some(labels.clone()), ..NetworkCreateRequest::default() }).await?;
-    docker.create_volume(VolumeCreateRequest { name: Some(name.to_owned()), labels: Some(labels.clone()), ..VolumeCreateRequest::default() }).await?;
+async fn allocate(docker: &Docker, name: &str, labels: HashMap<String, String>) -> Result<String, Box<dyn core::error::Error>> {
+    let (network, volume) = tokio::join!(
+        docker.create_network(NetworkCreateRequest { name: name.to_owned(), labels: Some(labels.clone()), ..NetworkCreateRequest::default() }),
+        docker.create_volume(VolumeCreateRequest { name: Some(name.to_owned()), labels: Some(labels.clone()), ..VolumeCreateRequest::default() })
+    );
+    network?;
+    volume?;
     let body = ContainerCreateBody {
-        image: Some(BASE.to_owned()),
-        cmd: Some(vec!["sleep".to_owned(), "600".to_owned()]),
-        labels: Some(labels.clone()),
+        image: Some(IMAGE.to_owned()),
+        cmd: Some(["sleep", "600"].map(str::to_owned).into()),
+        labels: Some(labels),
         volumes: Some(vec!["/anonymous".to_owned()]),
         ..ContainerCreateBody::default()
     };
-    docker.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
-    docker.start_container(name, None).await?;
-    let mounts = docker.inspect_container(name, None).await?.mounts.unwrap_or_default();
-    Ok(mounts.into_iter().find(|mount| mount.destination.as_deref() == Some("/anonymous")).and_then(|mount| mount.name))
+    let container = docker.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
+    docker.start_container(&container.id, None).await?;
+    Ok(docker
+        .inspect_container(&container.id, None)
+        .await?
+        .mounts
+        .into_iter()
+        .flatten()
+        .find_map(|mount| match mount.destination.as_deref() {
+            Some("/anonymous") => mount.name,
+            _ => None,
+        })
+        .ok_or_else(|| io::Error::other(format!("{name} has no anonymous volume")))?)
 }
 
-async fn held(docker: &Docker, name: &str) -> Result<[bool; 3], Error> {
-    let found = |found: Result<(), Error>| match found {
+async fn present(docker: &Docker, name: &str, anonymous: &str) -> Result<[bool; 4], Error> {
+    let found = |answer: Result<(), Error>| match answer {
         Ok(()) => Ok(true),
-        Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(false),
+        Err(Error::DockerResponseServerError { status_code: 404, .. }) => Ok(false),
         Err(error) => Err(error),
     };
-    Ok([found(docker.inspect_container(name, None).await.map(drop))?, found(docker.inspect_network(name, None).await.map(drop))?, found(docker.inspect_volume(name).await.map(drop))?])
+    let (container, network, volume, anonymous) = tokio::join!(docker.inspect_container(name, None), docker.inspect_network(name, None), docker.inspect_volume(name), docker.inspect_volume(anonymous));
+    Ok([found(container.map(drop))?, found(network.map(drop))?, found(volume.map(drop))?, found(anonymous.map(drop))?])
+}
+
+async fn release(docker: &Docker, name: &str, anonymous: &str) -> Result<(), Box<dyn core::error::Error>> {
+    removed(docker, vec![name.to_owned()]).await?;
+    let mut interval = time::interval(Duration::from_millis(50));
+    time::timeout(WAIT, async {
+        loop {
+            interval.tick().await;
+            match present(docker, name, anonymous).await? {
+                [false, false, false, false] => break Ok::<_, Error>(()),
+                _ => (),
+            }
+        }
+    })
+    .await
+    .map_err(|error| io::Error::other(format!("container, network and volumes of {name} still exist: {error}")))??;
+    Ok(())
 }
 
 #[tokio::test]
-async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(), Untried> {
-    let name = unique("host-session");
-    let others = [format!("{name}-other-label"), format!("{name}-other-engine"), format!("{name}-other-home")];
-    let (engine, (home, _folder)) = (Path::new(env!("CARGO_BIN_EXE_zirbana")), home().await?);
-    let docker = local_docker().await?;
-    let names = core::iter::once(name.clone()).chain(others.iter().cloned()).collect::<Vec<_>>();
+async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its_resources() -> Result<(), Box<dyn core::error::Error>> {
+    let (docker, home, other_home) = (local_docker().await?, home()?, tempfile::tempdir()?);
+    let engine = Path::new(env!("CARGO_BIN_EXE_zirbana"));
+    let base = unique("host-session");
+    let [owned, peer, version, foreign] = ["owned", "peer", "version", "foreign"].map(|kind| format!("{base}-{kind}"));
+    let names = [&owned, &peer, &version, &foreign].map(String::clone).to_vec();
     let cleanup = Cleanup::named(&docker, names.clone(), names.clone(), names, Vec::new());
-    let mut session = session(home.path()).await?;
-    let run = async {
-        let hold = async |label: &zirbana_document::Label| {
-            let (connection, _) = time::timeout(Duration::from_secs(20), zirbana_deployment::held(home.path(), label)).await.map_err(io::Error::from)??;
-            Ok::<_, Untried>(connection)
-        };
-        let (mut attach, label) = attached(engine, home.path()).await?;
+    docker.create_image(Some(CreateImageOptions { from_image: Some(IMAGE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+    let mut server = crate::support::session(home.path()).await?;
+    let result = async {
         let session_home = EngineHome::User(home.path());
+        let socket = kept(session_home, Own::Socket { version: VERSION });
+        let hold = async |label: &session::Label| {
+            let connection = tokio::net::UnixStream::connect(&socket).await?;
+            Lease::hold(connection, label).await.map_err(io::Error::other)
+        };
+        let (mut attach, label) = attach(engine, home.path()).await?;
+        let same = time::timeout(WAIT, hold(&label)).await??;
+        let peer_label = session::Label::try_new(format!("{label}-other")).map_err(io::Error::other)?;
+        let other = time::timeout(WAIT, hold(&peer_label)).await??;
         let marks = session_labels(session_home, label.as_ref())?;
-        let anonymous = made(&docker, &name, &marks).await?;
-        let peer_label = zirbana_document::Label::try_new(format!("{label}-other")).map_err(io::Error::other)?;
-        let peer = hold(&peer_label).await?;
-        made(&docker, &others[0], &session_labels(session_home, peer_label.as_ref())?).await?;
-        let different = marks.into_iter().chain([(Label::Engine.to_string(), "0.0.1-trial".to_owned())]).collect();
-        made(&docker, &others[1], &different).await?;
-        let other_home = tempfile::tempdir()?;
-        made(&docker, &others[2], &session_labels(EngineHome::User(other_home.path()), label.as_ref())?).await?;
-        let before = held(&docker, &name).await?;
-        let group = attach.id().ok_or_else(|| io::Error::other("attach ended before its kill")).and_then(|id| i32::try_from(id).map_err(io::Error::other))?;
-        kill_process_group(Pid::from_raw(group).ok_or_else(|| io::Error::other("attach has no process id"))?, Signal::KILL).map_err(io::Error::from)?;
-        let killed = Instant::now();
-        let status = attach.wait().await?;
-        removed(&docker, vec![name.clone()]).await?;
-        let gone = killed.elapsed();
-        let settled = hold(&label).await?;
-        let active = held(&docker, &others[0]).await?;
-        let left = held(&docker, &name).await?;
-        let unmounted = match futures::future::OptionFuture::from(anonymous.as_ref().map(|volume| docker.inspect_volume(volume))).await {
-            Some(Err(Error::DockerResponseServerError { status_code: 404, message: _ })) => Ok(true),
-            Some(Err(error)) => Err(error),
-            Some(Ok(_)) | None => Ok(false),
-        }?;
-        drop(settled);
-        drop(peer);
-        removed(&docker, vec![others[0].clone()]).await?;
-        let exited = time::timeout(Duration::from_secs(20), session.wait()).await.map_err(io::Error::from)??;
-        let before_exit = killed.elapsed();
-        let released = held(&docker, &others[0]).await?;
-        let elsewhere = [held(&docker, &others[1]).await?, held(&docker, &others[2]).await?];
-        Ok::<_, Untried>((before, status, gone, exited, before_exit, (active, released, elsewhere), left, unmounted))
+        let versioned = marks.clone().into_iter().chain([(Label::Engine.to_string(), "0.0.1-trial".to_owned())]).collect();
+        let peer_marks = session_labels(session_home, peer_label.as_ref())?;
+        let foreign_marks = session_labels(EngineHome::User(other_home.path()), label.as_ref())?;
+        let (first, second, third, fourth) =
+            tokio::join!(allocate(&docker, &owned, marks), allocate(&docker, &peer, peer_marks), allocate(&docker, &version, versioned), allocate(&docker, &foreign, foreign_marks));
+        let (first, second, third, fourth) = (first?, second?, third?, fourth?);
+        assert_eq!(present(&docker, &owned, &first).await?, [true; 4]);
+        assert_eq!(present(&docker, &peer, &second).await?, [true; 4]);
+        let pid = attach.id().and_then(|id| i32::try_from(id).ok()).and_then(Pid::from_raw).ok_or_else(|| io::Error::other("attach exited before its process group could be killed"))?;
+        kill_process_group(pid, Signal::KILL).map_err(io::Error::from)?;
+        assert_eq!(time::timeout(WAIT, attach.wait()).await??.signal(), Some(Signal::KILL.as_raw()));
+        drop(other);
+        release(&docker, &peer, &second).await?;
+        assert_eq!(present(&docker, &owned, &first).await?, [true; 4], "the second lease for the killed attacher's label survives another label's cleanup");
+        let disconnected = Instant::now();
+        drop(same);
+        release(&docker, &owned, &first).await?;
+        assert!(disconnected.elapsed() >= GRACE, "last-holder cleanup observed before the declared grace expired");
+        assert!(time::timeout(WAIT, server.wait()).await??.success(), "the idle session server exits after its final cleanup");
+        assert_matches!(tokio::net::UnixStream::connect(&socket).await, Err(error) if error.kind() == io::ErrorKind::NotFound);
+        assert_eq!(present(&docker, &version, &third).await?, [true; 4], "cleanup preserves objects of a different engine version");
+        assert_eq!(present(&docker, &foreign, &fourth).await?, [true; 4], "cleanup preserves the same label in a different home");
+        Ok::<_, Box<dyn core::error::Error>>(())
     }
     .await;
-    let stopped = session.kill().await;
+    let status = match server.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => server.kill().await,
+        Err(error) => Err(error),
+    };
     let cleaned = cleanup.closed().await;
-    let (before, status, gone, exited, before_exit, (active, released, elsewhere), left, unmounted) = run?;
+    result?;
+    status?;
     cleaned?;
-    stopped?;
-    assert_eq!(before, [true; 3], "the container, network and volume hold the label before the kill");
-    assert_eq!(status.signal(), Some(9), "attach ended by the caller group's SIGKILL");
-    assert!(gone >= Duration::from_secs(2), "the session holds its objects until the lease expires, removing them after {gone:?}");
-    assert!(exited.success() && before_exit >= gone, "the idle session exits after cleanup, after {before_exit:?}");
-    assert_eq!(active, [true; 3], "resources for another live label survive the killed caller's cleanup");
-    assert_eq!(released, [false; 3], "the peer's resources are removed after its hold closes");
-    assert_eq!(elsewhere, [[true; 3]; 2], "resources for another engine version or home survive shutdown");
-    assert_eq!(left, [false; 3], "the session's container, network and named volume are removed");
-    assert!(unmounted, "the container went with its anonymous volume");
     Ok(())
 }

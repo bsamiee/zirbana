@@ -3,7 +3,6 @@ from collections.abc import Callable, Mapping, Sequence
 import copy
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain
 import os
 from pathlib import Path, PurePath
 import traceback
@@ -122,6 +121,10 @@ def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], 
             raise _refused(builder, field, "a map of rows", rows)
 
 
+def project[Wire](values: Mapping[str, Wire | Row[Wire]], /) -> Mapping[str, Wire]:
+    return frozendict((key, value.reference if isinstance(value, Row) else value) for key, value in values.items())
+
+
 def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> object:
     match value:
         case [*items] if accepted.each is not None:
@@ -163,21 +166,34 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
     return cast("V", reduce(at, paths, value))
 
 
-def stated(value: object, path: tuple[object, ...] = (), above: frozenset[int] = frozenset(), /) -> tuple[object, tuple[_Site, ...]]:
-    own = ((path, os.path.relpath(value.site[0]), value.site[1]),) if isinstance(value, _Written) and value.site is not None else ()
-    match value:
-        case Mapping() | [*_] if id(value) in above:
-            raise ValueError(f"the value at `{''.join(f'[{step!r}]' for step in path)}` holds itself")
-        case Mapping():
-            held = tuple((key, *stated(item, (*path, key), above | {id(value)})) for key, item in value.items())
-            return frozendict((key, document) for key, document, _ in held), (*own, *chain.from_iterable(sites for *_, sites in held))
-        case [*items]:
-            walked = tuple(stated(item, (*path, index), above | {id(value)}) for index, item in enumerate(items))
-            return tuple(document for document, _ in walked), (*own, *chain.from_iterable(sites for _, sites in walked))
-        case _:
-            return value, own
+def stated(value: object, root: Path, /) -> tuple[object, list[_Site]]:
+    active: set[int] = set()
+    sites: list[_Site] = []
+
+    def walk(node: object, path: tuple[object, ...]) -> object:
+        match node:
+            case _Written(site=(file, line)):
+                sites.append((path, os.path.relpath(file, root), line))
+        match node:
+            case Mapping() | [*_]:
+                identity = id(node)
+                if identity in active:
+                    raise ValueError(f"the value at `{''.join(f'[{step!r}]' for step in path)}` holds itself")
+                active.add(identity)
+                try:
+                    return (
+                        frozendict((key, walk(item, (*path, key))) for key, item in node.items())
+                        if isinstance(node, Mapping)
+                        else tuple(walk(item, (*path, index)) for index, item in enumerate(node))
+                    )
+                finally:
+                    active.remove(identity)
+            case _:
+                return node
+
+    return walk(value, ()), sites
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------
 
-__all__ = ["Accepted", "Declared", "Row", "attach", "keyed", "named", "refer", "stated", "written"]
+__all__ = ["Accepted", "Declared", "Row", "attach", "keyed", "named", "project", "refer", "stated", "written"]

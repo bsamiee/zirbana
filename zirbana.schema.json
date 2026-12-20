@@ -16,6 +16,17 @@
       "type": "string",
       "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
     },
+    "delivery": {
+      "description": "How a code host promotes revisions and manages previews for this backend.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Delivery"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "environments": {
       "description": "Environments of the backend beside `local`.",
       "type": "array",
@@ -64,6 +75,17 @@
         }
       ]
     },
+    "telemetry": {
+      "description": "Default OpenTelemetry export destination for application processes.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Telemetry"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "timeout": {
       "description": "How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.\n\nUnstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.",
       "anyOf": [
@@ -91,6 +113,125 @@
     }
   },
   "$defs": {
+    "Acme": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "The ACME directory URL. Omit it to use the ingress provider's default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "email": {
+          "description": "Contact address for the ACME account.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "email"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "acme",
+          "positional": [
+            "email"
+          ]
+        }
+      }
+    },
+    "AddressAttachment": {
+      "type": "object",
+      "properties": {
+        "interface": {
+          "description": "Provider interface identity when the machine has no unique primary interface.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine": {
+          "$ref": "#/$defs/Id_machine"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "machine"
+      ]
+    },
+    "AddressFamily": {
+      "type": "string",
+      "enum": [
+        "ipv4",
+        "ipv6"
+      ]
+    },
+    "AddressSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "allocateAddress": {
+              "type": "object",
+              "properties": {
+                "family": {
+                  "$ref": "#/$defs/AddressFamily"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "family"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "allocateAddress"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "allocateAddress",
+              "positional": [
+                "family"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "adoptAddress": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "adoptAddress"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "adoptAddress",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        }
+      ]
+    },
     "App": {
       "description": "An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.",
       "type": "object",
@@ -155,6 +296,100 @@
         }
       }
     },
+    "Asset": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "disk": {
+              "$ref": "#/$defs/Disk"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "disk"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "disk",
+              "positional": [
+                "name",
+                "scope",
+                "source"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "diskSnapshot": {
+              "$ref": "#/$defs/DiskSnapshot"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "diskSnapshot"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "diskSnapshot",
+              "positional": [
+                "name",
+                "source"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reservedAddress": {
+              "$ref": "#/$defs/ReservedAddress"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "reservedAddress"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "reservedAddress",
+              "positional": [
+                "name",
+                "scope",
+                "source"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "machineImage": {
+              "$ref": "#/$defs/MachineImage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "machineImage"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "machineImage",
+              "positional": [
+                "name",
+                "machine"
+              ]
+            }
+          }
+        }
+      ]
+    },
     "Attempts": {
       "description": "How many starts a supervisor tries: a count, or no limit.",
       "anyOf": [
@@ -174,6 +409,14 @@
       "description": "An EC2 instance type in an AWS region.",
       "type": "object",
       "properties": {
+        "credential": {
+          "description": "Prefix of the credential variables for this account.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "instanceType": {
           "description": "The EC2 instance type, such as `c8g.large`.",
           "type": "string"
@@ -196,10 +439,66 @@
         "region"
       ]
     },
+    "AwsLaunch": {
+      "description": "Provision an EC2 instance in the selected subnet from the specified AMI.",
+      "type": "object",
+      "properties": {
+        "ami": {
+          "type": "string"
+        },
+        "private": {
+          "type": "boolean",
+          "default": false
+        },
+        "publicIp": {
+          "description": "Assign a public IPv4 address. Omit to inherit the subnet setting.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "securityGroups": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sshKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subnet": {
+          "description": "An existing subnet ID. Omit when a declared subnet assigns this machine.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user": {
+          "description": "The SSH login provided by the selected AMI.",
+          "$ref": "#/$defs/UserName"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ami",
+        "user"
+      ]
+    },
     "AwsObjectStorage": {
       "description": "Amazon S3 for app object storage in an AWS region.",
       "type": "object",
       "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "region": {
           "description": "The AWS region.",
           "type": "string"
@@ -218,6 +517,13 @@
           "description": "The RDS database instance class.",
           "type": "string"
         },
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "region": {
           "description": "The AWS region.",
           "type": "string"
@@ -235,6 +541,14 @@
         "bucket": {
           "type": "string"
         },
+        "credential": {
+          "description": "Prefix for this bucket's AWS credentials.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "region": {
           "description": "AWS region. When omitted the AWS SDK resolves the region.",
           "type": [
@@ -251,6 +565,13 @@
     "AzureDnsZone": {
       "type": "object",
       "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "id": {
           "description": "The identity of the zone, including its domain.",
           "$ref": "#/$defs/ZoneId",
@@ -274,6 +595,13 @@
       "description": "Azure Database for PostgreSQL Flexible Server in a subscription and region.",
       "type": "object",
       "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "region": {
           "description": "The Azure location name.",
           "type": "string"
@@ -299,10 +627,49 @@
         "size"
       ]
     },
+    "AzureLaunch": {
+      "description": "Provision a virtual machine with a caller-selected image and network interface.",
+      "type": "object",
+      "properties": {
+        "image": {
+          "$ref": "#/$defs/AzureVmImage"
+        },
+        "networkInterface": {
+          "description": "The ARM resource ID of an existing network interface.",
+          "type": "string"
+        },
+        "private": {
+          "type": "boolean",
+          "default": false
+        },
+        "resourceGroup": {
+          "type": "string"
+        },
+        "user": {
+          "description": "Administrator username required by Azure for the VM.",
+          "$ref": "#/$defs/UserName"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "resourceGroup",
+        "image",
+        "networkInterface",
+        "user"
+      ]
+    },
     "AzureVirtualMachine": {
       "description": "An Azure virtual machine size in a subscription and location.",
       "type": "object",
       "properties": {
+        "credential": {
+          "description": "Prefix of the credential variables for this account.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "region": {
           "description": "The Azure location name to query.",
           "type": "string"
@@ -330,6 +697,56 @@
         "size"
       ]
     },
+    "AzureVmImage": {
+      "description": "An Azure image resource ID or a version of a platform image.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "marketplace": {
+              "type": "object",
+              "properties": {
+                "offer": {
+                  "type": "string"
+                },
+                "publisher": {
+                  "type": "string"
+                },
+                "sku": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "publisher",
+                "offer",
+                "sku",
+                "version"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "marketplace"
+          ]
+        }
+      ]
+    },
     "BackblazeB2": {
       "description": "A bucket of Backblaze B2 a person named, in the region its key's account fixes, held as written for Backblaze to refuse.",
       "type": "object",
@@ -337,11 +754,40 @@
         "bucket": {
           "description": "Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.",
           "type": "string"
+        },
+        "credential": {
+          "description": "Prefix of the credential variables for this account.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
         }
       },
       "additionalProperties": false,
       "required": [
         "bucket"
+      ]
+    },
+    "BackupPolicy": {
+      "description": "An explicit schedule and retention policy for database recovery copies in the selected bucket.",
+      "type": "object",
+      "properties": {
+        "every": {
+          "description": "Time between scheduled backup attempts for one database.",
+          "$ref": "#/$defs/Duration"
+        },
+        "keep": {
+          "description": "Number of completed recovery copies kept for each database.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "every",
+        "keep"
       ]
     },
     "Base": {
@@ -680,6 +1126,25 @@
               "positional": []
             }
           }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "incus.machine": {
+              "$ref": "#/$defs/IncusMachine"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "incus.machine"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/incus",
+              "name": "machine",
+              "positional": []
+            }
+          }
         }
       ]
     },
@@ -690,6 +1155,14 @@
         "bucket": {
           "description": "Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.",
           "type": "string"
+        },
+        "credential": {
+          "description": "Prefix of the R2 endpoint and credential variables for this account.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
         }
       },
       "additionalProperties": false,
@@ -706,6 +1179,13 @@
             "string",
             "null"
           ]
+        },
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
         },
         "id": {
           "description": "The identity of the zone, including its domain.",
@@ -953,10 +1433,42 @@
       "description": "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it.",
       "type": "string"
     },
+    "Delivery": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "github.delivery": {
+              "$ref": "#/$defs/GitHubDelivery"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "github.delivery"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/github",
+              "name": "delivery",
+              "positional": [
+                "production"
+              ]
+            }
+          }
+        }
+      ]
+    },
     "DigitaloceanPostgres": {
       "description": "DigitalOcean Managed PostgreSQL in a DigitalOcean region.",
       "type": "object",
       "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "region": {
           "description": "The DigitalOcean region slug.",
           "type": "string"
@@ -976,6 +1488,14 @@
       "description": "A Droplet size and its optional region, resolved from DigitalOcean's current offerings.",
       "type": "object",
       "properties": {
+        "credential": {
+          "description": "Prefix of the credential variables for this account.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "region": {
           "description": "A region slug. Omit it to discover the size in every offered region.",
           "type": [
@@ -997,6 +1517,13 @@
       "description": "DigitalOcean Spaces for app object storage in a DigitalOcean region.",
       "type": "object",
       "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "region": {
           "description": "The Spaces region slug.",
           "type": "string"
@@ -1005,6 +1532,284 @@
       "additionalProperties": false,
       "required": [
         "region"
+      ]
+    },
+    "DigitaloceanZone": {
+      "type": "object",
+      "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "id": {
+          "$ref": "#/$defs/ZoneId",
+          "x-zirbana": "identity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "Disk": {
+      "type": "object",
+      "properties": {
+        "attachment": {
+          "description": "Attach the disk to this machine after verifying native ownership and locality.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiskAttachment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "credential": {
+          "description": "Credential prefix for this disk. Omit to use the account selected by its scope.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiskPlacement"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "description": "Machine capacity declaration identifying this disk's provider and location. The disk can outlive the machine.",
+          "$ref": "#/$defs/Id_machine"
+        },
+        "source": {
+          "$ref": "#/$defs/DiskSource"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "scope",
+        "source"
+      ]
+    },
+    "DiskAttachment": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "$ref": "#/$defs/Id_machine"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiskSlot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "machine"
+      ]
+    },
+    "DiskPlacement": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "resourceGroup": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "resourceGroup"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "storagePool": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "storagePool"
+          ]
+        }
+      ]
+    },
+    "DiskSlot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "device": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "device"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "lun": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "lun"
+          ]
+        }
+      ]
+    },
+    "DiskSnapshot": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+        },
+        "source": {
+          "$ref": "#/$defs/SnapshotSource"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "source"
+      ]
+    },
+    "DiskSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "newDisk": {
+              "type": "object",
+              "properties": {
+                "size": {
+                  "$ref": "#/$defs/Size"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "size"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "newDisk"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "newDisk",
+              "positional": [
+                "size"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "adoptDisk": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "size": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Size"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "adoptDisk"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "adoptDisk",
+              "positional": [
+                "id"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "restoreDisk": {
+              "type": "object",
+              "properties": {
+                "size": {
+                  "$ref": "#/$defs/Size"
+                },
+                "snapshot": {
+                  "type": "string",
+                  "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "snapshot",
+                "size"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "restoreDisk"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "restoreDisk",
+              "positional": [
+                "snapshot",
+                "size"
+              ]
+            }
+          }
+        }
       ]
     },
     "Docker": {
@@ -1054,20 +1859,6 @@
           "type": "string",
           "const": "login"
         }
-      ]
-    },
-    "DomainZone": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "description": "The identity of the zone, including its domain.",
-          "$ref": "#/$defs/ZoneId",
-          "x-zirbana": "identity"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "id"
       ]
     },
     "Dotnet": {
@@ -1121,6 +1912,29 @@
       "description": "A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.",
       "type": "string"
     },
+    "Edge": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "cloudflare.tunnel": {
+              "$ref": "#/$defs/Tunnel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "cloudflare.tunnel"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/cloudflare",
+              "name": "tunnel",
+              "positional": []
+            }
+          }
+        }
+      ]
+    },
     "Environment": {
       "description": "An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.",
       "type": "object",
@@ -1141,6 +1955,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Bucket"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backupPolicy": {
+          "description": "Scheduled backup frequency and retained copies.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackupPolicy"
             },
             {
               "type": "null"
@@ -1174,6 +1999,17 @@
           "$ref": "#/$defs/Id_environment",
           "x-zirbana": "identity"
         },
+        "ingress": {
+          "description": "Stable entry point for routes in this environment.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ingress"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "instances": {
           "description": "Instances that need their own values, each replacing the instance its member derives here.",
           "type": "array",
@@ -1189,9 +2025,18 @@
           ],
           "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
         },
+        "machineAssets": {
+          "description": "Disks, snapshots, addresses, and images owned independently of any machine.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Asset"
+          }
+        },
         "machines": {
           "description": "Machines this environment places things on, each stated whole here and in no other environment.",
           "type": "array",
+          "default": [],
           "items": {
             "$ref": "#/$defs/Machine"
           }
@@ -1226,6 +2071,14 @@
           },
           "default": {}
         },
+        "retireMachines": {
+          "description": "Recorded machines to retire. Omitting a machine from the deployment never retires it.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RetireMachine"
+          }
+        },
         "routes": {
           "description": "Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.",
           "type": "array",
@@ -1235,7 +2088,16 @@
         },
         "scheduling": {
           "description": "Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated.",
-          "$ref": "#/$defs/Scheduling"
+          "$ref": "#/$defs/Scheduling",
+          "default": "machine"
+        },
+        "secretConfig": {
+          "description": "Name of the selected secrets configuration. When omitted the environment's own name is used.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
         },
         "settings": {
           "description": "Values of an app's plain settings here, one row per app.",
@@ -1243,6 +2105,17 @@
           "items": {
             "$ref": "#/$defs/Override"
           }
+        },
+        "telemetry": {
+          "description": "Override the telemetry collector for this environment.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Telemetry"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "window": {
           "description": "Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated.",
@@ -1277,6 +2150,58 @@
           "name": "environment",
           "positional": [
             "id"
+          ]
+        }
+      }
+    },
+    "ExistingPolicy": {
+      "oneOf": [
+        {
+          "description": "Use the machine without acquiring provider ownership.",
+          "type": "string",
+          "const": "observe"
+        },
+        {
+          "description": "Adopt the observed machine under the environment's ownership.",
+          "type": "string",
+          "const": "adopt"
+        },
+        {
+          "description": "Adopt the observed machine and reconcile its declared provider size.",
+          "type": "string",
+          "const": "resize"
+        }
+      ]
+    },
+    "Exporter": {
+      "type": "object",
+      "properties": {
+        "endpoint": {
+          "description": "Exact endpoint for this signal, including its complete path for OTLP over HTTP.",
+          "type": "string"
+        },
+        "protocol": {
+          "description": "Transport for this signal. Inherits the collector protocol when omitted.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OtlpProtocol"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "endpoint"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "otlp",
+          "positional": [
+            "endpoint"
           ]
         }
       }
@@ -1473,10 +2398,77 @@
         }
       ]
     },
+    "GitHubDelivery": {
+      "description": "GitHub delivery settings. An omitted repository and branch use the repository origin and its default branch.",
+      "type": "object",
+      "properties": {
+        "branch": {
+          "description": "Production branch, using the repository's default when omitted.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "drift": {
+          "description": "Cron schedule for GitHub Actions to inspect drift and expire previews.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "preview": {
+          "description": "Isolated deployments for open pull requests and when to retire them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PreviewPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "production": {
+          "description": "Environment to promote after a revision reaches the production branch.",
+          "$ref": "#/$defs/Id_environment"
+        },
+        "repository": {
+          "description": "Repository owned by the named GitHub user or organization.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Repository"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runner": {
+          "description": "GitHub Actions runner label for the workflow.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "production"
+      ]
+    },
     "GoogleCloudSql": {
       "description": "Cloud SQL for PostgreSQL in a Google Cloud project and region.",
       "type": "object",
       "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "project": {
           "description": "The Google Cloud project ID.",
           "type": "string"
@@ -1501,6 +2493,14 @@
       "description": "A Compute Engine machine type in a Google Cloud project and zone.",
       "type": "object",
       "properties": {
+        "credential": {
+          "description": "Prefix of the credential variables for this account.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "machineType": {
           "description": "The Compute Engine machine type name.",
           "type": "string"
@@ -1524,6 +2524,13 @@
     "GoogleDnsZone": {
       "type": "object",
       "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "id": {
           "description": "The identity of the zone, including its domain.",
           "$ref": "#/$defs/ZoneId",
@@ -1544,10 +2551,98 @@
         "managedZone"
       ]
     },
+    "GoogleLaunch": {
+      "description": "Provision a Compute Engine instance and boot disk on a selected network.",
+      "type": "object",
+      "properties": {
+        "externalIp": {
+          "type": "boolean",
+          "default": false
+        },
+        "image": {
+          "description": "The source image resource path for the boot disk.",
+          "type": "string"
+        },
+        "network": {
+          "description": "An existing network resource path. Omit when a subnetwork identifies its network.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "private": {
+          "type": "boolean",
+          "default": false
+        },
+        "subnetwork": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user": {
+          "description": "The SSH user enrolled through instance metadata.",
+          "$ref": "#/$defs/UserName"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "image",
+        "user"
+      ]
+    },
+    "HostingerLaunch": {
+      "description": "Order and set up a prepaid VPS in the selected data center.",
+      "type": "object",
+      "properties": {
+        "paymentMethod": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
+        "postInstallScript": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
+        "price": {
+          "description": "The catalog price item ID including the selected currency and prepaid term.",
+          "type": "string"
+        },
+        "template": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "user": {
+          "$ref": "#/$defs/UserName",
+          "default": "root"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "price",
+        "template"
+      ]
+    },
     "HostingerVps": {
       "description": "A VPS plan in the Hostinger billing catalog.",
       "type": "object",
       "properties": {
+        "credential": {
+          "description": "Prefix of the credential variables for this account.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "dataCenter": {
           "description": "The VPS data center ID. Omit it to discover every VPS data center the account can see.",
           "type": [
@@ -1671,6 +2766,175 @@
       "required": [
         "reference"
       ]
+    },
+    "IncusEndpoint": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "unix": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "unix"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "https": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "https"
+          ]
+        }
+      ]
+    },
+    "IncusLaunch": {
+      "description": "Provision a virtual machine from an Incus image.",
+      "type": "object",
+      "properties": {
+        "image": {
+          "description": "The image fingerprint or alias.",
+          "type": "string"
+        },
+        "network": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "private": {
+          "description": "Use the guest's private address. Omit for the usual Incus private network.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "profiles": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "remote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user": {
+          "$ref": "#/$defs/UserName",
+          "default": "root"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "image"
+      ]
+    },
+    "IncusMachine": {
+      "description": "Capacity borrowed from an Incus project.",
+      "type": "object",
+      "properties": {
+        "cpus": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "endpoint": {
+          "$ref": "#/$defs/IncusEndpoint"
+        },
+        "memoryBytes": {
+          "description": "VM memory limit in bytes.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
+        "project": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "endpoint",
+        "project"
+      ]
+    },
+    "Ingress": {
+      "type": "object",
+      "properties": {
+        "addresses": {
+          "description": "Stable IPv4 and IPv6 addresses. An empty list asks for the machine's observed public addresses.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        },
+        "certificates": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Acme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "machine": {
+          "description": "The machine holding the stable route endpoint.",
+          "$ref": "#/$defs/Id_machine"
+        },
+        "ttl": {
+          "description": "Time to live for managed DNS records, in seconds.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "machine"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "ingress",
+          "positional": [
+            "machine"
+          ]
+        }
+      }
     },
     "Instance": {
       "description": "An instance a writer names, for a part that needs its own values.",
@@ -1976,6 +3240,13 @@
           "description": "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.",
           "$ref": "#/$defs/Docker"
         },
+        "members": {
+          "description": "Service engines to use on this computer in place of catalog defaults.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Member"
+          }
+        },
         "postgres": {
           "description": "Server-start settings for PostgreSQL instances on this computer.",
           "type": "object",
@@ -2000,7 +3271,8 @@
         },
         "maxSize": {
           "description": "Size at which a file rotates: 50 MB unless stated.",
-          "$ref": "#/$defs/Size"
+          "$ref": "#/$defs/Size",
+          "default": "50000000"
         }
       },
       "additionalProperties": false
@@ -2046,9 +3318,39 @@
         }
       }
     },
+    "MachineImage": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "description": "A stopped machine whose boot image is captured.",
+          "$ref": "#/$defs/Id_machine"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "machine"
+      ]
+    },
     "Member": {
       "description": "A member of the catalog that serves its category in place of the category's default.",
       "oneOf": [
+        {
+          "description": "Use Redis for cache and durable key-value storage.",
+          "type": "string",
+          "const": "redis",
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "redis",
+              "positional": []
+            }
+          }
+        },
         {
           "description": "The member `rustfs`, for object storage.",
           "type": "string",
@@ -2088,6 +3390,54 @@
         }
       ]
     },
+    "Nat": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "An allocated, unassigned public IPv4 address from the provider account.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "ipv4"
+        },
+        "existing": {
+          "description": "Native identity of an existing NAT gateway to adopt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "Provider plan capacity, for providers that require a sized gateway.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
+        "uplink": {
+          "description": "A separate provider subnet with public egress when the gateway must live outside this private subnet.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ipv4Net"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "nat",
+          "positional": []
+        }
+      }
+    },
     "Network": {
       "description": "Private access over an existing overlay. Independent of cloud and container networking.",
       "oneOf": [
@@ -2097,6 +3447,13 @@
             "tailscale.tailnet": {
               "type": "object",
               "properties": {
+                "credential": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
                 "tailnet": {
                   "type": "string"
                 }
@@ -2127,6 +3484,13 @@
             "netbird.network": {
               "type": "object",
               "properties": {
+                "credential": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
                 "endpoint": {
                   "description": "Management API root, including its API path. Hosted and self-managed endpoints use the same contract.",
                   "type": "string"
@@ -2148,6 +3512,193 @@
               "name": "network",
               "positional": [
                 "endpoint"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "NetworkProvider": {
+      "description": "The provider, account and location of a private network. Supply an existing network ID to adopt it.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "aws.vpc": {
+              "type": "object",
+              "properties": {
+                "credential": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "existing": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "region": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "region"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "aws.vpc"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/aws",
+              "name": "vpc",
+              "positional": [
+                "region"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "azure.virtualNetwork": {
+              "type": "object",
+              "properties": {
+                "credential": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "existing": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "region": {
+                  "type": "string"
+                },
+                "resourceGroup": {
+                  "type": "string"
+                },
+                "subscription": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "subscription",
+                "resourceGroup",
+                "region"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "azure.virtualNetwork"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/azure",
+              "name": "virtualNetwork",
+              "positional": [
+                "subscription",
+                "resourceGroup",
+                "region"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "digitalocean.vpc": {
+              "type": "object",
+              "properties": {
+                "credential": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "existing": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "region": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "region"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "digitalocean.vpc"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/digitalocean",
+              "name": "vpc",
+              "positional": [
+                "region"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "google.vpc": {
+              "type": "object",
+              "properties": {
+                "credential": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "existing": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "project": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "project"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "google.vpc"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/google",
+              "name": "vpc",
+              "positional": [
+                "project"
               ]
             }
           }
@@ -2184,6 +3735,24 @@
         }
       },
       "additionalProperties": false
+    },
+    "Once": {
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/Seed"
+        }
+      ]
+    },
+    "OtlpProtocol": {
+      "type": "string",
+      "enum": [
+        "grpc",
+        "http/protobuf",
+        "http/json"
+      ]
     },
     "Override": {
       "description": "Values of one app's plain settings in an environment.",
@@ -2430,6 +3999,24 @@
         }
       ]
     },
+    "PreviewPolicy": {
+      "type": "object",
+      "properties": {
+        "environment": {
+          "description": "Named environment to use as the preview template.",
+          "$ref": "#/$defs/Id_environment"
+        },
+        "lifetime": {
+          "description": "Maximum lifetime from pull request creation.",
+          "$ref": "#/$defs/Duration"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "environment",
+        "lifetime"
+      ]
+    },
     "Process": {
       "description": "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits.",
       "type": "object",
@@ -2481,11 +4068,12 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "once": {
-          "description": "Whether it runs once per release, to completion, in place of running continuously: `false` unless stated.",
-          "type": "boolean",
+          "description": "Run continuously, once per release, or once for the database named by an app-local PostgreSQL request.",
+          "$ref": "#/$defs/Once",
           "default": false
         },
         "port": {
@@ -2537,6 +4125,17 @@
             }
           }
         },
+        "from": {
+          "description": "The sender app's own PostgreSQL request, as its value or key. Required when the app has more than one PostgreSQL request. A receiver chooses its database independently.",
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9]*$",
+          "x-zirbana": {
+            "key": {
+              "field": "needs",
+              "tag": "postgres"
+            }
+          }
+        },
         "name": {
           "description": "Name of the queue, under which the backend owns it.",
           "type": "string",
@@ -2548,6 +4147,11 @@
         }
       },
       "additionalProperties": false,
+      "dependentRequired": {
+        "from": [
+          "name"
+        ]
+      },
       "minProperties": 1,
       "not": {
         "required": [
@@ -2681,9 +4285,25 @@
         }
       ]
     },
+    "Repository": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "owner",
+        "name"
+      ]
+    },
     "Request": {
-      "description": "A share of a part an app requests: unnamed, it is private to its app, and a named bucket or queue belongs to the backend.",
-      "oneOf": [
+      "description": "A service share or process reference. An unnamed share is private to its app. A named bucket or queue belongs to the backend.",
+      "anyOf": [
         {
           "description": "A PostgreSQL database.",
           "type": "object",
@@ -2835,10 +4455,59 @@
           }
         },
         {
+          "$ref": "#/$defs/ProcessReference"
+        },
+        {
           "description": "A queue its app alone holds, kept at its default retention.",
           "type": "string",
           "const": "queue"
         }
+      ]
+    },
+    "ReservedAddress": {
+      "type": "object",
+      "properties": {
+        "attachment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AddressAttachment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+        },
+        "resource_group": {
+          "description": "Azure resource group for the public address. Omit elsewhere.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "description": "Machine capacity identifying the provider and location of this address.",
+          "$ref": "#/$defs/Id_machine"
+        },
+        "source": {
+          "$ref": "#/$defs/AddressSource"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "scope",
+        "source"
       ]
     },
     "Restart": {
@@ -2861,10 +4530,57 @@
         }
       ]
     },
+    "RetireMachine": {
+      "type": "object",
+      "properties": {
+        "capacity": {
+          "description": "The account and location of the recorded machine.",
+          "$ref": "#/$defs/Capacity"
+        },
+        "machine": {
+          "$ref": "#/$defs/Id_machine"
+        },
+        "providerId": {
+          "description": "The native resource identity to retire. It must be recorded under this environment's ownership.",
+          "type": "string"
+        },
+        "storage": {
+          "$ref": "#/$defs/StorageDisposition",
+          "default": "retain"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "machine",
+        "capacity",
+        "providerId"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "retireMachine",
+          "positional": [
+            "machine",
+            "capacity",
+            "providerId"
+          ]
+        }
+      }
+    },
     "Route": {
       "description": "A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory.",
       "type": "object",
       "properties": {
+        "edge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Edge"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "path": {
           "description": "Path from `/` it answers under, every path below it included: `/` unless stated.",
           "type": [
@@ -2909,6 +4625,10 @@
             }
           ]
         },
+        "visibility": {
+          "$ref": "#/$defs/Visibility",
+          "default": "public"
+        },
         "zone": {
           "description": "Zone it answers under, where it is another than its environment's.",
           "anyOf": [
@@ -2938,6 +4658,13 @@
     "Route53Zone": {
       "type": "object",
       "properties": {
+        "credential": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
         "hostedZone": {
           "description": "The Route 53 hosted zone ID, which distinguishes zones with the same domain.",
           "type": "string"
@@ -2966,6 +4693,14 @@
       "properties": {
         "bucket": {
           "type": "string"
+        },
+        "credential": {
+          "description": "Prefix for this bucket's S3 credentials.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
         },
         "endpoint": {
           "type": "string"
@@ -3011,6 +4746,37 @@
         }
       ]
     },
+    "Seed": {
+      "type": "object",
+      "properties": {
+        "seed": {
+          "$ref": "#/$defs/SeedTarget"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "seed"
+      ]
+    },
+    "SeedTarget": {
+      "type": "object",
+      "properties": {
+        "database": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9]*$",
+          "x-zirbana": {
+            "key": {
+              "field": "needs",
+              "tag": "postgres"
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "database"
+      ]
+    },
     "Server": {
       "description": "A server that supplies a machine's declared provider capacity.",
       "oneOf": [
@@ -3023,6 +4789,10 @@
                 "id": {
                   "description": "The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID.",
                   "type": "string"
+                },
+                "policy": {
+                  "$ref": "#/$defs/ExistingPolicy",
+                  "default": "observe"
                 },
                 "port": {
                   "type": "integer",
@@ -3037,7 +4807,8 @@
                   "default": false
                 },
                 "user": {
-                  "$ref": "#/$defs/UserName"
+                  "$ref": "#/$defs/UserName",
+                  "default": "root"
                 }
               },
               "additionalProperties": false,
@@ -3074,6 +4845,13 @@
                   "type": "boolean",
                   "default": false
                 },
+                "subnet": {
+                  "description": "An existing subnet UUID. Omit when a declared subnet assigns this machine.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "vpc": {
                   "description": "VPC UUID. Omit to use the regional default VPC.",
                   "type": [
@@ -3096,6 +4874,117 @@
             "builder": {
               "module": "zirbana/digitalocean",
               "name": "droplet",
+              "positional": [
+                "image"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "aws.instance": {
+              "$ref": "#/$defs/AwsLaunch"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "aws.instance"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/aws",
+              "name": "instance",
+              "positional": [
+                "ami",
+                "user"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "google.instance": {
+              "$ref": "#/$defs/GoogleLaunch"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "google.instance"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/google",
+              "name": "instance",
+              "positional": [
+                "image",
+                "user"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "azure.vm": {
+              "$ref": "#/$defs/AzureLaunch"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "azure.vm"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/azure",
+              "name": "vm",
+              "positional": [
+                "resourceGroup",
+                "image",
+                "networkInterface",
+                "user"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hostinger.order": {
+              "$ref": "#/$defs/HostingerLaunch"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "hostinger.order"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/hostinger",
+              "name": "order",
+              "positional": [
+                "price",
+                "template"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "incus.instance": {
+              "$ref": "#/$defs/IncusLaunch"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "incus.instance"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana/incus",
+              "name": "instance",
               "positional": [
                 "image"
               ]
@@ -3160,6 +5049,83 @@
     "Size": {
       "description": "A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).",
       "type": "string"
+    },
+    "SnapshotSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "copyDisk": {
+              "type": "object",
+              "properties": {
+                "disk": {
+                  "type": "string",
+                  "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "disk"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "copyDisk"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "copyDisk",
+              "positional": [
+                "disk"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "adoptSnapshot": {
+              "type": "object",
+              "properties": {
+                "credential": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "scope": {
+                  "$ref": "#/$defs/Id_machine"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "scope",
+                "id"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "adoptSnapshot"
+          ],
+          "x-zirbana": {
+            "builder": {
+              "module": "zirbana",
+              "name": "adoptSnapshot",
+              "positional": [
+                "scope",
+                "id"
+              ]
+            }
+          }
+        }
+      ]
     },
     "Source": {
       "description": "What an app's image is built from: a project folder on a named base, a folder of files, or an image by digest.",
@@ -3233,7 +5199,8 @@
         },
         "user": {
           "description": "User it is reached as: `root` unless stated.",
-          "$ref": "#/$defs/UserName"
+          "$ref": "#/$defs/UserName",
+          "default": "root"
         }
       },
       "additionalProperties": false,
@@ -3268,7 +5235,7 @@
           "$ref": "#/$defs/IpNet"
         },
         "via": {
-          "description": "The next hop, a machine attached to this subnet.",
+          "description": "The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet.",
           "$ref": "#/$defs/Id_machine"
         }
       },
@@ -3324,7 +5291,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "within": {
           "description": "How long it may take to exit before it is killed: 10 seconds unless stated.",
@@ -3333,6 +5301,13 @@
         }
       },
       "additionalProperties": false
+    },
+    "StorageDisposition": {
+      "type": "string",
+      "enum": [
+        "retain",
+        "delete"
+      ]
     },
     "Stream": {
       "description": "How long a stream keeps an entry no group read, each send trimming by it.",
@@ -3373,12 +5348,37 @@
         "cidr": {
           "$ref": "#/$defs/IpNet"
         },
+        "existing": {
+          "description": "Native identity of an existing subnet to adopt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "description": "Provider availability zone or region for this subnet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "machines": {
           "type": "array",
           "default": [],
           "items": {
             "$ref": "#/$defs/Id_machine"
           }
+        },
+        "nat": {
+          "description": "Managed IPv4 outbound translation for this subnet, with an optional fixed address.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Nat"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "routes": {
           "type": "array",
@@ -3402,6 +5402,88 @@
         }
       }
     },
+    "Telemetry": {
+      "type": "object",
+      "properties": {
+        "endpoint": {
+          "description": "Collector base URL. HTTP exporters append the path for each signal.",
+          "type": "string"
+        },
+        "logs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exporter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metrics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exporter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "protocol": {
+          "description": "Export transport. Defaults to OTLP over HTTP with binary protobuf.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OtlpProtocol"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "traces": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Exporter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "endpoint"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "telemetry",
+          "positional": [
+            "endpoint"
+          ]
+        }
+      }
+    },
+    "Tunnel": {
+      "type": "object",
+      "properties": {
+        "cache": {
+          "description": "Enable Cloudflare caching where the origin's response permits it.",
+          "type": "boolean",
+          "default": false
+        },
+        "credential": {
+          "description": "Credential prefix for the account managing this tunnel.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        }
+      },
+      "additionalProperties": false
+    },
     "UserName": {
       "description": "Name of a user of a host: one a daemon runs as, or one a machine is reached as.",
       "type": "string"
@@ -3420,6 +5502,24 @@
         "name": {
           "type": "string",
           "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+        },
+        "peers": {
+          "description": "Other networks in this environment with an explicit peering relationship. One declaration owns each pair.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
+          }
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkProvider"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "subnets": {
           "type": "array",
@@ -3444,6 +5544,13 @@
           ]
         }
       }
+    },
+    "Visibility": {
+      "type": "string",
+      "enum": [
+        "public",
+        "private"
+      ]
     },
     "Weekday": {
       "description": "A day of the week, by its first three letters.",
@@ -3554,7 +5661,7 @@
           "type": "object",
           "properties": {
             "digitalocean.zone": {
-              "$ref": "#/$defs/DomainZone"
+              "$ref": "#/$defs/DigitaloceanZone"
             }
           },
           "additionalProperties": false,
@@ -3642,7 +5749,18 @@
           "type": "object",
           "properties": {
             "externalZone": {
-              "$ref": "#/$defs/DomainZone"
+              "type": "object",
+              "properties": {
+                "id": {
+                  "description": "The identity of the zone, including its domain.",
+                  "$ref": "#/$defs/ZoneId",
+                  "x-zirbana": "identity"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id"
+              ]
             }
           },
           "additionalProperties": false,

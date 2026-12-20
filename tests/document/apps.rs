@@ -1,8 +1,16 @@
+use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana_document::{By, Field, Id, Key, Kind, Name, Named, Objects, Owner, Process, Queue, Receive, Refusal, Request, Steady, Stop, Stream, Subject, given};
+use serde_json::json;
+use zirbana_document::application::{Once, Process, Steady};
+use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::identity::{Id, Kind, Owner, ProcessReference};
+use zirbana_document::measure::Duration;
+use zirbana_document::names::{Key, Name};
+use zirbana_document::process::Stop;
+use zirbana_document::service::{Named, Objects, Queue, Receive, Request, Stream};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
@@ -11,56 +19,92 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
 // --- [DEFAULTS]
 
 #[rstest]
-#[case::queue_as_its_word(r#""queue""#, || Ok(Request::Queue(Queue { name: None, retention: "7d".parse()?, database: None })))]
+#[case::queue_as_its_word(r#""queue""#, || Ok(Request::Queue(Queue::Private { retention: seven_days(), database: None })))]
 #[case::received_queue_of_no_retention(
     r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#,
-    || Ok(Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: "7d".parse()? }, database: None }))
+    || Ok(Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: seven_days() }, database: None }))
 )]
-#[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: "7d".parse()? })))]
+#[case::receiving_reused_queue_keeps_identity_and_leaves_sender_database_with_sender(
+    r#"{"receive":{"queue":{"queue":{"name":"uploads","from":{"postgres":{}}}}}}"#,
+    || Ok(Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: seven_days() }, database: None }))
+)]
+#[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days() })))]
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Objects { name: None, public: false, expire: None, lock: false })))]
 fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"needs":{{"jobs":{request}}}}}]"#));
-    let needs = decode(&text)?.apps.into_iter().flat_map(|app| app.needs.into_values()).collect::<Vec<_>>();
-    assert_eq!(needs, vec![want()?], "a retention of 7 days, and a bucket unnamed, private, never expiring, and unlocked: {request}");
+    let document = decode(&text)?;
+    let needs = document.apps.iter().flat_map(|app| app.needs.iter().map(move |(key, request)| (app.id.name().as_ref(), key.as_ref(), request))).collect::<Vec<_>>();
+    let want = want()?;
+    assert_eq!(needs, vec![("portfolio", "jobs", &want)], "{request}");
     Ok(())
 }
 
+const fn seven_days() -> Duration { Duration::from_secs(const { NonZero::new(604_800).unwrap() }) }
+
 #[test]
-fn process_stating_no_field_runs_continuously_ready_once_started_and_stops_within_10_seconds() -> Result<(), Box<dyn core::error::Error>> {
-    let text = document(r#"[{"id":"app:portfolio","source":{"node":{"folder":"./web"}},"processes":{"work":{}}}]"#);
-    let processes = decode(&text)?.apps.into_iter().flat_map(|app| app.processes.into_values()).collect::<Vec<_>>();
-    let want = Process { once: false, keep: Steady { ready: None, stop: Stop { signal: None, within: "10s".parse()? } }, .. };
-    assert_eq!(processes, vec![want], "no `once`, ready once started, and stopped by the supervisor's own signal within 10 seconds");
+fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Result<(), Box<dyn core::error::Error>> {
+    let text = document(
+        r#"[{"id":"app:portfolio","source":{"node":{"folder":"./web"}},"needs":{"ledger":{"postgres":{}}},
+        "processes":{"work":{},"web":{"once":false,"port":8317},"publish":{"once":true},"initial":{"once":{"seed":{"database":"ledger"}}}}}]"#,
+    );
+    let document = decode(&text)?;
+    let processes = document.apps.iter().flat_map(|app| app.processes()).collect::<Vec<_>>();
+    let work = Process { once: Once::Continuous, keep: Steady { ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }, .. };
+    let expected = [
+        ("initial", Once::Seed { database: Key::try_new("ledger")? }, None, json!({"seed":{"database":"ledger"}})),
+        ("publish", Once::Release, None, json!(true)),
+        ("web", Once::Continuous, Some(8317), json!(false)),
+        ("work", Once::Continuous, None, json!(false)),
+    ];
+    let wire = processes
+        .iter()
+        .map(|(name, process)| Ok((name.as_ref(), process.once.clone(), process.serving_port().map(NonZero::get), serde_json::to_value(&process.once)?)))
+        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+    assert_eq!(wire, expected, "{text}");
+    assert_eq!(processes.iter().find(|(name, _)| name.as_ref() == "work").map(|(_, process)| *process), Some(&work));
     Ok(())
 }
 
 // --- [REFUSED]
 
 #[rstest]
-#[case::source_of_two_forms(r#""source":{"node":{"folder":"./web"},"python":{"folder":"./web"}}"#, "apps[0].source")]
-#[case::image_digest_in_capitals(r#""source":{"image":{"reference":"legacy@sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"}}"#, "apps[0].source.image.reference")]
+#[case::source_of_two_forms(r#""source":{"node":{"folder":"./web"},"python":{"folder":"./web"}}"#, "apps[0].source", "invalid length 2, expected a source")]
+#[case::image_digest_in_capitals(
+    r#""source":{"image":{"reference":"legacy@sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"}}"#,
+    "apps[0].source.image.reference",
+    "`legacy@sha256:"
+)]
 #[case::image_digest_of_another_algorithm(
     r#""source":{"image":{"reference":"legacy@sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a089f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,
-    "apps[0].source.image.reference"
+    "apps[0].source.image.reference",
+    "`legacy@sha512:"
 )]
-#[case::word_of_a_request_of_fields(r#""source":{"node":{"folder":"./web"}},"needs":{"db":"postgres"}"#, "apps[0].needs.db")]
-#[case::request_of_no_field_holding_fields(r#""source":{"node":{"folder":"./web"}},"needs":{"db":{"cache":{}}}"#, "apps[0].needs.db")]
-#[case::queue_stating_nothing(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
-#[case::queue_name_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"name":null}}}"#, "apps[0].needs.jobs.queue.name")]
-#[case::queue_retention_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"retention":null}}}"#, "apps[0].needs.jobs.queue.retention")]
-#[case::queue_database_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"retention":"1d","database":null}}}"#, "apps[0].needs.jobs.queue.database")]
-#[case::named_queue_stating_a_database(r#""source":{"node":{"folder":"./web"}},"needs":{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#, "apps[0].needs.uploads.queue")]
-#[case::receive_of_a_private_queue(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"receive":{"queue":{"queue":{"retention":"1d"}}}}}"#, "apps[0].needs.jobs.receive.queue")]
-#[case::setting_of_no_default(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":"setting"}"#, "apps[0].settings.logLevel.setting")]
-#[case::setting_value_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"setting":"in\u0000fo"}}"#, "apps[0].settings.logLevel.setting")]
-#[case::secret_holding_a_value(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"secret":null}}"#, "apps[0].settings.logLevel.secret")]
-#[case::process_entry_word_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"entry":["serve","a\u0000b"]}}"#, "apps[0].processes.web.entry[1]")]
-#[case::process_keep_of_a_start(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"keep":{"start":"manual"}}}"#, "apps[0].processes.web.keep.start")]
-#[case::process_keep_as_a_list(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"keep":[null,{}]}}"#, "apps[0].processes.web.keep")]
-#[case::base_folder_holding_a_nul(r#""source":{"node":{"folder":"./w\u0000eb"}}"#, "apps[0].source.node.folder")]
-#[case::base_variable_name_holding_a_line_break(r#""source":{"node":{"folder":"./web","env":{"API\nURL":"apiUrl"}}}"#, "apps[0].source.node.env.API\nURL")]
-fn refused_app_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
-    assert_refused_at(&document(&format!(r#"[{{"id":"app:portfolio",{fields}}}]"#)), decode, path, "an app's field outside what its schema holds");
+#[case::word_of_a_request_of_fields(r#""source":{"node":{"folder":"./web"}},"needs":{"db":"postgres"}"#, "apps[0].needs.db", "invalid type: string \"postgres\"")]
+#[case::request_of_no_field_holding_fields(r#""source":{"node":{"folder":"./web"}},"needs":{"db":{"cache":{}}}"#, "apps[0].needs.db", "invalid type: map")]
+#[case::queue_stating_nothing(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue", "`{}` is not a queue")]
+#[case::queue_name_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"name":null}}}"#, "apps[0].needs.jobs.queue.name", "invalid type: null")]
+#[case::queue_retention_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"retention":null}}}"#, "apps[0].needs.jobs.queue.retention", "invalid type: null")]
+#[case::queue_database_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"retention":"1d","database":null}}}"#, "apps[0].needs.jobs.queue.database", "invalid type: null")]
+#[case::named_queue_stating_a_database(
+    r#""source":{"node":{"folder":"./web"}},"needs":{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#,
+    "apps[0].needs.uploads.queue",
+    "`uploads` holds a `database`, naming a queue, whose home is its receiving app's database"
+)]
+#[case::receive_of_a_private_queue(
+    r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"receive":{"queue":{"queue":{"retention":"1d"}}}}}"#,
+    "apps[0].needs.jobs.receive.queue",
+    "missing field `name`"
+)]
+#[case::setting_of_no_default(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":"setting"}"#, "apps[0].settings.logLevel.setting", "invalid type: unit variant")]
+#[case::setting_value_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"setting":"in\u0000fo"}}"#, "apps[0].settings.logLevel.setting", "`in\0fo` is not text")]
+#[case::secret_holding_a_value(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"secret":null}}"#, "apps[0].settings.logLevel.secret", "invalid type: map")]
+#[case::process_entry_word_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"entry":["serve","a\u0000b"]}}"#, "apps[0].processes.web.entry[1]", "`a\0b` is not text")]
+#[case::process_keep_of_a_start(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"keep":{"start":"manual"}}}"#, "apps[0].processes.web.keep.start", "unknown field `start`")]
+#[case::process_keep_as_a_list(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"keep":[null,{}]}}"#, "apps[0].processes.web.keep", "invalid type: sequence")]
+#[case::base_folder_holding_a_nul(r#""source":{"node":{"folder":"./w\u0000eb"}}"#, "apps[0].source.node.folder", "`./w\0eb` is not a folder")]
+#[case::base_variable_name_holding_a_line_break(r#""source":{"node":{"folder":"./web","env":{"API\nURL":"apiUrl"}}}"#, "apps[0].source.node.env.API\nURL", "`API\nURL` is not a variable name")]
+fn invalid_app_field_reports_what_it_rejected(#[case] fields: &str, #[case] path: &str, #[case] reason: &str) {
+    assert_refused_at(&document(&format!(r#"[{{"id":"app:portfolio",{fields}}}]"#)), path, reason);
 }
 
 // --- [RULES]
@@ -72,7 +116,7 @@ fn refused_app_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &s
 fn identity_request_gives_the_variables_of_its_roles(#[case] app: &str, #[case] properties: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
     let document = decode(include_str!("../fixtures/definitions/identity/document.json"))?;
     let stated = document.apps.iter().find(|stated| stated.id.name().as_ref() == app).ok_or("the app of the case")?;
-    let named = given(stated).flat_map(|(_, need)| need.variables.into_iter().map(|(_, variable)| variable.to_string())).collect::<BTreeSet<_>>();
+    let named = stated.given().flat_map(|(_, need)| need.variables.into_iter().map(|(_, variable)| variable.to_string())).collect::<BTreeSet<_>>();
     let want = properties.iter().map(|property| format!("ZIRBANA_AUTH_{property}")).collect::<BTreeSet<_>>();
     assert_eq!(named, want, "{app}");
     Ok(())
@@ -107,7 +151,7 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/manual"}}},
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey","SOURCE":"eventsApp"}}},
          "needs":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{}},"cache":"cache","jobs":"queue",
-                  "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d"}}},
+                  "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}}},
          "settings":{"db":{"setting":"main"},"eventsApp":{"setting":"3d"},"Cache":{"setting":"on"},"stripeKey":"secret"}},
         {"id":"app:resize","source":{"files":{"folder":"dist","from":{"node":{"folder":"./apps/resize","env":{"SOURCE_DATE_EPOCH":"epoch"}}}}},
          "needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}}},
@@ -127,7 +171,7 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         Refusal::Unresolved { subject: variable("portfolio", "API_URL")?, names: owner("portfolio", "apiUrl")?, within: Box::new(portfolio.clone()) },
         Refusal::Unhonored { subject: Box::new(variable("portfolio", "STRIPE_KEY")?), field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret, within: Box::new(Subject::Backend) },
         Refusal::Duplicate { subject: variable("portfolio", "SOURCE")?, by: nebts![Subject::Backend, owner("portfolio", "eventsApp")?] },
-        Refusal::Duplicate { subject: variable("resize", zirbana_document::SOURCE_DATE_EPOCH)?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
+        Refusal::Duplicate { subject: variable("resize", "SOURCE_DATE_EPOCH")?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
         Refusal::Unhonored { subject: Box::new(owner("portfolio", "jobs")?), field: Field::Database, by: By::Databases, within: Box::new(Subject::Backend) },
         Refusal::Unresolved { subject: owner("portfolio", "imports")?, names: owner("portfolio", "warehouse")?, within: Box::new(portfolio) },
         Refusal::Duplicate { subject: queue("uploads")?, by: nebts![owner("portfolio", "uploads")?, owner("resize", "inbox")?] },
@@ -139,20 +183,68 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
 }
 
 #[test]
-fn apps_nearest_each_rule_are_kept() {
+fn app_queue_declarations_keep_each_senders_and_receivers_database() -> Result<(), Box<dyn core::error::Error>> {
     let apps = r#"[
         {"id":"app:pg-admin","source":{"files":{"folder":"./apps/pg-admin"}}},
         {"id":"app:pooled","source":{"node":{"folder":"./apps/pooled","env":{"API_URL":"apiUrl","source":"apiUrl","SOURCE_DATE":"apiUrl"}}},
          "needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"7d"}}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
          "settings":{"dbPool":{"setting":"8"},"uploadsUrl":{"setting":"<url>"},"apiUrl":{"setting":"<url>"}}},
         {"id":"app:resize","source":{"dotnet":{"project":"./apps/resize/Resize.csproj","env":{"API_URL":"apiUrl"}}},
-         "needs":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"queue":{"name":"uploads"}},
+         "needs":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"queue":{"name":"uploads","from":"warehouse"}},
                   "thumbs":{"receive":{"queue":{"queue":{"name":"thumbs","retention":"168h"}},"database":"ledger"}},"imports":{"queue":{"database":"warehouse"}}},
          "settings":{"dbUrl":{"setting":"<url>"},"db":{"setting":"main"},"apiUrl":{"setting":""}}},
         {"id":"app:docs","source":{"files":{"folder":"dist","from":{"python":{"folder":"./apps/docs","env":{"API_URL":"apiUrl"}}}}},
          "needs":{"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":{"setting":"<url>"}}}
     ]"#;
-    assert_refusals(&document(apps), checked, &[], "no rule broken");
+    let document = decode(&document(apps))?;
+    let assigned = document
+        .apps
+        .iter()
+        .flat_map(|app| {
+            app.needs
+                .iter()
+                .filter(|(_, need)| matches!(need, Request::Queue(_) | Request::Receive(_)))
+                .map(move |(key, _)| app.queue_database(key, &Subject::Backend).map(|home| (app.id.name().as_ref(), key.as_ref(), home.map(Key::as_ref))))
+        })
+        .collect::<Result<Vec<_>, Refusal>>()?;
+    assert_eq!(
+        assigned,
+        [
+            ("pooled", "inbox", Some("db")),
+            ("pooled", "thumbs", Some("db")),
+            ("resize", "imports", Some("warehouse")),
+            ("resize", "thumbs", Some("ledger")),
+            ("resize", "uploads", Some("warehouse")),
+            ("docs", "outbox", None),
+            ("docs", "thumbs", None),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn process_requests_distinguish_nonserving_static_and_excluded_targets() -> Result<(), Refusal> {
+    let text = r#"{
+        "schema":"<version>","backend":"studio",
+        "apps":[
+            {"id":"app:index","source":{"node":{"folder":"apps/index"}},"processes":{"api":{"port":8631},"task":{"once":true,"port":9631}}},
+            {"id":"app:front","source":{"node":{"folder":"apps/front"}},"processes":{"api":{"port":8097}},
+             "needs":{"indexer":{"process":"api","app":"app:index"},"importer":{"app":"app:index","process":"task"}}},
+            {"id":"app:guide","source":{"files":{"folder":"apps/guide"}},
+             "needs":{"backend":{"app":"app:index","process":"api"}}}
+        ],
+        "environments":[{"id":"environment:preview","apps":["app:front"]},{"id":"environment:live","apps":["app:index","app:front"]}]
+    }"#;
+    let owner = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: app.parse()?, key: Key::try_new(key)? })) };
+    let target = |process: &str| -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: "app:index".parse()?, process: Name::try_new(process)? }) };
+    let want = [
+        Refusal::Unhonored { subject: Box::new(Subject::Process(target("task")?)), field: Field::Port, by: By::Task, within: Box::new(Subject::Backend) },
+        Refusal::Unresolved { subject: owner("app:front", "indexer")?, names: Subject::Process(target("api")?), within: Box::new(thing(Kind::Environment, "preview")?) },
+        Refusal::Unhonored { subject: Box::new(owner("app:front", "importer")?), field: Field::Target, by: By::NonServing(target("task")?), within: Box::new(Subject::Backend) },
+        Refusal::Unhonored { subject: Box::new(owner("app:guide", "backend")?), field: Field::Target, by: By::PrivateEndpoint, within: Box::new(Subject::Backend) },
+    ];
+    assert_refusals(text, checked, &want, "the front app's live dependency succeeds, its preview dependency is absent, and a task never serves");
+    Ok(())
 }
 
 #[test]

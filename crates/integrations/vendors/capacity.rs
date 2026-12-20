@@ -1,14 +1,17 @@
 use core::fmt;
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use bytesize::ByteSize;
 use itertools::Itertools;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
-use serde::Serialize;
-use zirbana_document::Capacity;
+use serde::{Deserialize, Serialize};
+use zirbana_document::machine::Capacity;
+use zirbana_document::names::VariableName;
 
-use crate::{Accounts, Provider, VendorsError};
+use crate::account::{Accounts, Provider};
+use crate::error::VendorsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -69,6 +72,7 @@ pub enum Location {
     Region,
     Zone { region: Option<String> },
     DataCenter { country: Option<String> },
+    Project,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -76,6 +80,7 @@ pub enum Location {
 pub enum Storage {
     Included(u64),
     Local(u64),
+    AttachmentLimit { total_bytes: u64, devices: Option<u32> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -87,7 +92,7 @@ pub struct Place {
     pub availability: Availability,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,6 +111,24 @@ impl Hardware {
     pub(super) fn unread(error: &VendorsError) -> Self { Self { read_error: Some(error.to_string()), ..Self::default() } }
 }
 
+impl fmt::Display for Hardware {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.vcpus {
+            Some(count) => write!(f, "{count} vCPUs"),
+            None => f.write_str("vCPUs unreported"),
+        }?;
+        match self.memory_bytes {
+            Some(bytes) => write!(f, ", {} memory", ByteSize::b(bytes).display().iec()),
+            None => f.write_str(", memory unreported"),
+        }?;
+        self.gpus.iter().try_for_each(|gpus| write!(f, ", {gpus} GPUs"))?;
+        if !self.architectures.is_empty() {
+            write!(f, ", {}", self.architectures.iter().format("/"))?;
+        }
+        self.read_error.iter().try_for_each(|reason| write!(f, ", hardware unavailable ({reason})"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Price {
@@ -117,6 +140,24 @@ pub struct Price {
     pub period: Period,
     pub count: u32,
     pub first_amount: Option<Decimal>,
+}
+
+impl Price {
+    fn public(product: String, currency: String, amount: Decimal, charge: Charge, period: Period) -> Self {
+        Self { product, scope: PriceScope::Public, currency, amount, charge, period, count: 1, first_amount: None }
+    }
+
+    #[must_use]
+    pub fn unit_rate(&self) -> Option<Decimal> {
+        let seconds = match (self.charge, self.period) {
+            (Charge::Usage, Period::Second) => Duration::from_secs(1),
+            (Charge::Usage, Period::Hour) => Duration::from_hours(1),
+            (Charge::Usage, Period::Day) => Duration::from_hours(24),
+            (Charge::Usage, Period::Week) => Duration::from_hours(7 * 24),
+            _ => return None,
+        };
+        self.amount.checked_div(Decimal::from(self.count) * Decimal::from(seconds.as_secs()))
+    }
 }
 
 impl fmt::Display for Price {
@@ -132,9 +173,23 @@ impl fmt::Display for Price {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaScope {
+    pub account: String,
+    pub region: Option<String>,
+}
+
+impl fmt::Display for QuotaScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.account)?;
+        self.region.iter().try_for_each(|region| write!(f, "/{region}"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quota {
-    pub scope: String,
+    pub scope: QuotaScope,
     pub name: String,
     pub used: u64,
     pub limit: u64,
@@ -143,18 +198,40 @@ pub struct Quota {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReservedStock {
+    pub reservation: String,
+    pub account: String,
+    pub zone: String,
+    pub available: u32,
+    pub observed: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostResources {
+    pub architecture: String,
+    pub cpu_threads: u64,
+    pub memory_bytes: u64,
+    pub used_memory_bytes: u64,
+    pub observed: jiff::Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Offering {
     pub provider: Provider,
-    pub sku: String,
-    pub vcpus: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sustained_vcpus: Option<Decimal>,
+    pub account: Option<VariableName>,
+    pub sku: String,
+    #[serde(flatten)]
+    pub hardware: Hardware,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_free_tier_eligible: Option<bool>,
-    pub memory_bytes: Option<u64>,
-    pub gpus: Option<u32>,
-    pub architectures: Vec<Arch>,
     pub quotas: Vec<Quota>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reserved_stock: Vec<ReservedStock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_resources: Option<HostResources>,
     pub unresolved: Vec<String>,
     pub storage: Option<Storage>,
     pub places: BTreeSet<Place>,
@@ -164,38 +241,55 @@ pub struct Offering {
 }
 
 impl Offering {
+    fn new(provider: Provider, sku: String) -> Self {
+        Self {
+            provider,
+            sku,
+            account: None,
+            hardware: Hardware::default(),
+            catalog_free_tier_eligible: None,
+            quotas: Vec::new(),
+            reserved_stock: Vec::new(),
+            host_resources: None,
+            unresolved: Vec::new(),
+            storage: None,
+            places: BTreeSet::new(),
+            prices: Vec::new(),
+            pricing_unresolved: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub fn unavailable(&self) -> bool { !self.places.is_empty() && self.places.iter().all(|place| place.availability == Availability::Unavailable) }
 }
 
 impl fmt::Display for Offering {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.sku)?;
-        match self.vcpus {
-            Some(count) => write!(f, ", {count} vCPU"),
-            None => f.write_str(", vCPUs unreported"),
-        }?;
-        if let Some(sustained) = self.sustained_vcpus {
-            write!(f, " ({sustained} sustained on shared CPUs)")?;
-        }
+        write!(f, "{}, {}", self.sku, self.hardware)?;
         if self.catalog_free_tier_eligible == Some(true) {
             f.write_str(", eligible SKU for the free tier")?;
         }
-        match self.memory_bytes {
-            Some(bytes) => write!(f, ", {} memory", ByteSize::b(bytes).display().iec()),
-            None => f.write_str(", memory unreported"),
-        }?;
-        if let Some(gpus) = self.gpus {
-            write!(f, ", {gpus} GPUs")?;
-        }
-        if !self.architectures.is_empty() {
-            write!(f, ", {}", self.architectures.iter().format("/"))?;
-        }
         self.quotas.iter().try_for_each(|quota| write!(f, ", {} {}/{} in use, {} required", quota.name, quota.used, quota.limit, quota.required))?;
+        self.reserved_stock.iter().try_for_each(|stock| write!(f, ", reservation {} has {} available in {} at {}", stock.reservation, stock.available, stock.zone, stock.observed))?;
+        self.host_resources.iter().try_for_each(|host| {
+            write!(
+                f,
+                ", responding host {} has {} CPU threads and {} of {} memory in use at {}",
+                host.architecture,
+                host.cpu_threads,
+                ByteSize::b(host.used_memory_bytes).display().iec(),
+                ByteSize::b(host.memory_bytes).display().iec(),
+                host.observed
+            )
+        })?;
         self.unresolved.iter().try_for_each(|reason| write!(f, ", unknown: {reason}"))?;
         match self.storage {
             Some(Storage::Included(bytes)) => write!(f, ", {} included storage", ByteSize::b(bytes).display().iec()),
             Some(Storage::Local(bytes)) => write!(f, ", {} local storage", ByteSize::b(bytes).display().iec()),
+            Some(Storage::AttachmentLimit { total_bytes, devices }) => {
+                write!(f, ", up to {} attached storage", ByteSize::b(total_bytes).display().iec())?;
+                devices.iter().try_for_each(|devices| write!(f, " across {devices} disks"))
+            }
             None => f.write_str(", storage unreported"),
         }?;
         if self.places.is_empty() {
@@ -208,6 +302,7 @@ impl fmt::Display for Offering {
                 Location::Zone { region: None } => write!(f, ", zone {}", place.id),
                 Location::DataCenter { country: Some(country) } => write!(f, ", data center {} ({country})", place.id),
                 Location::DataCenter { country: None } => write!(f, ", data center {}", place.id),
+                Location::Project => write!(f, ", project {}", place.id),
             }?;
             write!(f, " {}", place.availability)
         })?;
@@ -222,21 +317,24 @@ impl fmt::Display for Offering {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn observe(capacity: &Capacity, accounts: &Accounts<'_>) -> Result<Option<Offering>, VendorsError> {
+    let accounts = accounts.scope(capacity.credential_scope());
     let offered = match capacity {
         Capacity::Ssh(_) => return Ok(None),
         Capacity::Aws(machine) => aws::observe(machine, accounts.aws(&machine.region, capacity).await?).await,
         Capacity::Google(machine) => google::observe(machine, accounts.google(capacity).await?).await,
         Capacity::Azure(machine) => azure::observe(machine, accounts.azure(capacity).await?).await,
-        Capacity::Digitalocean(machine) => digitalocean::observe(machine, accounts.token(zirbana_document::digitalocean::CREDENTIAL, capacity)?).await,
-        Capacity::Hostinger(machine) => hostinger::observe(machine, accounts.token(zirbana_document::hostinger::CREDENTIAL, capacity)?).await,
+        Capacity::Digitalocean(machine) => digitalocean::observe(machine, accounts.token(zirbana_document::provider::digitalocean::CREDENTIAL, capacity)?).await,
+        Capacity::Hostinger(machine) => hostinger::observe(machine, accounts.token(zirbana_document::provider::hostinger::CREDENTIAL, capacity)?).await,
+        Capacity::Incus(machine) => incus::observe(machine, &accounts.incus(machine)?).await,
     };
-    offered.map(Some)
+    offered.map(|offering| Some(Offering { account: accounts.prefix().cloned(), ..offering }))
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub(crate) mod aws;
-pub(crate) mod azure;
-mod digitalocean;
-pub(crate) mod google;
-mod hostinger;
+pub mod aws;
+pub mod azure;
+pub mod digitalocean;
+pub mod google;
+pub mod hostinger;
+pub mod incus;

@@ -1,6 +1,7 @@
-import { createRequire, findPackageJSON } from 'node:module';
+import { createRequire } from 'node:module';
+import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspect } from 'node:util';
+import { getCallSites, inspect } from 'node:util';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,19 +24,15 @@ type Accepted = {
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const manifestPath = findPackageJSON(import.meta.url);
-if (manifestPath === undefined) throw new TypeError('The Zirbana package requires a manifest');
-
-const manifest: unknown = createRequire(import.meta.url)(manifestPath);
-if (typeof manifest !== 'object' || manifest === null || !('version' in manifest) || typeof manifest.version !== 'string') {
-    throw new TypeError('The Zirbana manifest requires a version string');
-}
+const manifest: { readonly name: string; readonly version: string } = createRequire(import.meta.url)('#manifest');
 
 export const version: string = manifest.version;
 
 export const reference: unique symbol = Symbol('reference');
 
-export const called: unique symbol = Symbol.for('zirbana.called');
+export const called: unique symbol = Symbol.for(`${manifest.name}.called`);
+
+const packageDirectory = fileURLToPath(new URL('.', import.meta.url));
 
 const alternatives = new Intl.ListFormat('en', { type: 'disjunction' });
 
@@ -51,6 +48,9 @@ const hiding = Object.defineProperty({}, 'toJSON', {
 });
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+export const executable = (): string =>
+    fileURLToPath(import.meta.resolve(`@${manifest.name}/cli-${process.platform}-${process.arch}/${manifest.name}`));
 
 export const sealed = <const Fields extends object>(fields: Fields, secret: ReadonlyArray<keyof Fields>): Fields => {
     Reflect.setPrototypeOf(
@@ -89,13 +89,13 @@ const identity = (value: unknown, word: string): string | undefined => {
     return typeof id === 'string' && id.startsWith(`${word}:`) ? id : undefined;
 };
 
-export const executable = (): string =>
-    fileURLToPath(import.meta.resolve(`@zirbana/cli-${process.platform}-${process.arch}/zirbana`));
-
 export function written<Value>(value: Value): Value {
     if (!held(value)) return value;
-    const stack = new Error();
-    return Object.defineProperty(value, called, { value: () => stack });
+    const site = getCallSites({ sourceMap: true }).values().map(({ scriptName, lineNumber }) => [
+        scriptName.startsWith('file:') ? fileURLToPath(scriptName) : scriptName,
+        lineNumber,
+    ] as const).find(([file, line]) => isAbsolute(file) && relative(packageDirectory, file).split(sep, 1)[0] === '..' && line > 0);
+    return Object.defineProperty(value, called, { value: site });
 }
 
 export function distinct<Word extends string>(word: Word): Distinct<Word> {
@@ -119,6 +119,15 @@ export function attach<Rows extends { readonly [key: string]: object }, Referenc
         return [key, Object.defineProperty({ ...row }, reference, { value: of(key) })] as const;
     });
     return Object.fromEntries(attached) as Attached<Rows, Reference>;
+}
+
+export function project<Wire>(
+    values: Readonly<Record<string, Wire | { readonly [reference]: Wire }>>,
+): Readonly<Record<string, Wire>> {
+    return Object.fromEntries(Object.entries(values).map(([key, value]) => [
+        key,
+        held(value) && reference in value ? value[reference] : value,
+    ]));
 }
 
 export function keyed<Value>(value: Value, keys: { readonly [key: string]: unknown } | undefined, paths: ReadonlyArray<ReadonlyArray<string | null>>): Value {

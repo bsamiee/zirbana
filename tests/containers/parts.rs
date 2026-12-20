@@ -3,19 +3,33 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::slice;
 
-use bollard_stubs::models::{Network, NetworkCreateRequest, PortBinding, Volume, VolumeCreateRequest};
+use bollard_stubs::models::{Network, NetworkCreateRequest, Volume, VolumeCreateRequest};
 use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use zirbana_docker::{
-    Change, Daemon, DockerError, Formed, Gate, Gateway, Held, Holder, PartLifetime, Project, ProjectObservation, SessionHome, Steps, Store, Wanted, fronts, parts, planned, published,
-};
-use zirbana_document::traefik::FRONTS;
-use zirbana_document::{
-    Category, Container, Duration, Generated, Http, HttpPath, Keep, Kind, Label, Member, Name, Os, Probe, Ready, Refusal, Restart, Rule, Service, Signal, Start, Stop, Subject, Upload, read,
-};
-use zirbana_image::{Image, select_acquisitions};
-use zirbana_plan::{EngineHome, InstancePort};
+use tempfile::TempDir;
+use zirbana_docker::container::{Formed, Gate, PartLifetime, Wanted, fronts, parts, published};
+use zirbana_docker::endpoint::{Daemon, Gateway, Store};
+use zirbana_docker::error::{DockerError, Held, Holder};
+use zirbana_docker::project::{Project, SessionHome};
+use zirbana_docker::readiness;
+use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
+use zirbana_document::catalog::traefik::FRONTS;
+use zirbana_document::catalog::{Member, Service, Upload};
+use zirbana_document::category::Category;
+use zirbana_document::error::{Refusal, Rule, Subject};
+use zirbana_document::host::Os;
+use zirbana_document::identity::Kind;
+use zirbana_document::local::Container;
+use zirbana_document::measure::Duration;
+use zirbana_document::names::Name;
+use zirbana_document::process::{Http, HttpPath, Keep, Probe, Ready, Restart, Signal, Start, Stop};
+use zirbana_document::secret::Generated;
+use zirbana_document::session::Label;
+use zirbana_document::wire::read;
+use zirbana_image::acquisition::{Image, select_acquisitions};
+use zirbana_plan::connection::InstancePort;
+use zirbana_plan::folder::EngineHome;
 use zirbana_shares::traefik::fronted;
 
 use super::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, platform, row, search, tools};
@@ -73,8 +87,13 @@ fn formed<'record>(instance: &str, category: Category, member: Member, units: NE
     Ok(Formed { instance: Name::try_new(instance)?, image: Image::resolve(member).selector(), category, member, services: units, ports })
 }
 
-fn assembled(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep<Start, Restart, NonZero<u16>>>]) -> Result<Result<Vec<NEVec<Wanted>>, NEVec<DockerError>>, Failure> {
-    let (flags, upload) = fronted(&fronts(&formed)?)?;
+fn assembled(
+    home: &TempDir,
+    project: &Project,
+    formed: Vec<Formed<'_>>,
+    containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
+) -> Result<Result<Vec<NEVec<Wanted>>, NEVec<DockerError>>, Failure> {
+    let (flags, upload) = fronted(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
     Ok(parts(
         project,
         formed,
@@ -82,18 +101,19 @@ fn assembled(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
         &Daemon { platform: platform("amd64")?, store: Store::Containerd, loopback: true, gateway: Gateway::Bridge(BRIDGE.into()) },
         &flags,
         &upload,
-        PartLifetime::Session(EngineHome::System),
+        PartLifetime::Session(EngineHome::User(home.path())),
     ))
 }
 
 fn parted(
+    home: &TempDir,
     instance: &str,
     units: NEVec<Service>,
     ports: &[(NonZero<u16>, u16)],
     containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
 ) -> Result<Result<NEVec<Wanted>, NEVec<DockerError>>, Failure> {
     let ports = kept(ports);
-    match assembled(&tools()?, vec![formed(instance, Category::Cache, Member::Valkey, units, &ports)?], containers)? {
+    match assembled(home, &tools()?, vec![formed(instance, Category::Cache, Member::Valkey, units, &ports)?], containers)? {
         Ok(machines) => Ok(Ok(machines.into_iter().next().ok_or(Failure::Machineless)?)),
         Err(refusals) => Ok(Err(refusals)),
     }
@@ -103,12 +123,13 @@ fn parted(
 
 #[test]
 fn service_units_keep_their_own_ports_mounts_and_readiness() -> Result<(), Failure> {
+    let home = TempDir::new()?;
     let pool = pooler();
     let files = pool.uploads.clone();
-    let units = Vec::from(parted("cache", nev![server(), pool], &[(SERVED, 49155), (POOLED, 49156)], &[])??);
+    let units = Vec::from(parted(&home, "cache", nev![server(), pool], &[(SERVED, 49155), (POOLED, 49156)], &[])??);
     let [database, proxy] = units.as_slice() else { return Err(Failure::Machineless) };
     let image = Image::resolve(Member::Valkey).selector();
-    let home = SessionHome::new(EngineHome::System)?.to_string();
+    let fingerprint = SessionHome::new(EngineHome::User(home.path()))?.to_string();
     let digest = image.digest.to_string();
     for (unit, alias, port, published, stop) in [(database, "cache", SERVED, "49155", 30), (proxy, "cache-pooler", POOLED, "49156", 10)] {
         let body = &unit.body;
@@ -117,14 +138,17 @@ fn service_units_keep_their_own_ports_mounts_and_readiness() -> Result<(), Failu
         assert_matches!(bindings, Some([binding]) if binding.host_ip.as_deref() == Some("127.0.0.1") && binding.host_port.as_deref() == Some(published));
         assert_eq!(unit.name, format!("zirbana.{PROJECT}.{alias}"));
         assert_eq!(unit.image, image);
-        assert_eq!(unit.gate, Some(Gate { within: Ready::within(), probe: Probe::Tcp(port) }));
+        let gate = Gate { within: Ready::within(), probe: Probe::Tcp(port) };
+        assert_eq!(unit.gate, Some(gate.clone()));
         assert_eq!(body.stop_timeout, Some(stop));
         assert_eq!(host.auto_remove, Some(true));
         assert_eq!(host.log_config, Some(logs()));
         let labels = body.labels.as_ref().ok_or(Failure::Machineless)?;
+        let persisted = labels.get("zirbana.probe").map(|probe| probe.parse::<Ready<NonZero<u16>>>()).transpose()?;
+        assert_eq!(persisted, Some(Ready::Probe { within: gate.within, probe: gate.probe }), "readiness restored for {alias}");
         for (key, expected) in [
             ("zirbana.project", PROJECT),
-            ("zirbana.home", &home),
+            ("zirbana.home", &fingerprint),
             ("zirbana.session", PROJECT),
             ("zirbana.name", &format!("container:{alias}")),
             ("zirbana.lifetime", "ephemeral"),
@@ -137,7 +161,6 @@ fn service_units_keep_their_own_ports_mounts_and_readiness() -> Result<(), Failu
     let main = database.body.labels.as_ref().ok_or(Failure::Machineless)?;
     let side = proxy.body.labels.as_ref().ok_or(Failure::Machineless)?;
     assert_eq!([main, side].map(|labels| labels.get("zirbana.member").map(String::as_str)), [Some("valkey"), None]);
-    assert_matches!([main, side].map(|labels| labels.get("zirbana.readiness")), [Some(main), Some(side)] if main != side);
     let mounts = database.body.host_config.as_ref().and_then(|host| host.mounts.as_deref());
     assert_matches!(mounts, Some([mount]) if mount.source.as_deref() == Some("zirbana.tools.local.cache") && mount.target.as_deref() == Some("/data"));
     assert!(proxy.body.host_config.as_ref().is_some_and(|host| host.mounts.is_none()));
@@ -149,45 +172,33 @@ fn service_units_keep_their_own_ports_mounts_and_readiness() -> Result<(), Failu
 }
 
 #[test]
-fn object_storage_sits_on_its_own_network_unpublished_and_the_proxy_publishes_its_kept_port_from_both_networks() -> Result<(), Failure> {
-    let (stored, none) = (kept(&[(S3, 49160)]), BTreeMap::new());
-    let formed =
-        vec![formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?, formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?];
-    let made = assembled(&tools()?, formed, &[])??;
-    let reached = made.iter().map(|machine| {
-        let (unit, host) = (machine.first(), machine.first().body.host_config.clone().unwrap_or_default());
-        let joined = unit.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flat_map(HashMap::keys)).cloned().collect::<BTreeSet<_>>();
-        (unit.name.clone(), host.network_mode, joined, host.port_bindings)
-    });
-    let loopback = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some("49160".to_owned()) };
-    let want = vec![
-        ("zirbana.tools.local.object-storage".to_owned(), Some("zirbana.tools.local.object-storage".to_owned()), BTreeSet::from(["zirbana.tools.local.object-storage".to_owned()]), None),
-        (
-            "zirbana.tools.local.reverse-proxy".to_owned(),
-            Some("zirbana.tools.local".to_owned()),
-            BTreeSet::from(["zirbana.tools.local".to_owned(), "zirbana.tools.local.object-storage".to_owned()]),
-            Some(HashMap::from([("49160/tcp".to_owned(), Some(vec![loopback]))])),
-        ),
-    ];
-    assert_eq!(reached.collect::<Vec<_>>(), want, "object storage's S3 port kept at 49160, behind the reverse proxy");
-    Ok(())
-}
-
-#[test]
-fn object_stores_share_a_proxy_without_sharing_a_listener_or_upstream() -> Result<(), Failure> {
+fn object_stores_share_the_proxy_with_independent_networks_listeners_and_upstreams() -> Result<(), Failure> {
+    let home = TempDir::new()?;
     let (stored, archived, none) = (kept(&[(S3, 49160)]), kept(&[(S3, 49161)]), BTreeMap::new());
     let formed = vec![
         formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?,
         formed("archive", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &archived)?,
         formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?,
     ];
-    let assembled = assembled(&tools()?, formed, &[])??;
-    let proxy = assembled.last().map(NEVec::first).ok_or(Failure::Containers(0))?;
+    let assembled = assembled(&home, &tools()?, formed, &[])??;
+    let [primary, secondary, proxy] = assembled.as_slice() else { return Err(Failure::Containers(assembled.len())) };
+    let requested = [("object-storage", "49160", primary.first()), ("archive", "49161", secondary.first())];
+    let proxy = proxy.first();
+    let networks = |unit: &Wanted| unit.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flat_map(HashMap::keys)).cloned().collect::<BTreeSet<_>>();
+    let upstreams = requested.iter().map(|(name, _, _)| format!("zirbana.{PROJECT}.{name}"));
+    assert_eq!(networks(proxy), upstreams.chain([format!("zirbana.{PROJECT}")]).collect());
     let command = proxy.body.cmd.as_deref().unwrap_or_default();
     let ports = proxy.body.host_config.as_ref().and_then(|host| host.port_bindings.as_ref()).ok_or(Failure::Unfronted)?;
     let upload = proxy.uploads.iter().find(|upload| upload.path == FRONTS).ok_or(Failure::Unfronted)?;
     let config: Value = toml::from_slice(upload.bytes.expose_secret())?;
-    for (name, port) in [("object-storage", "49160"), ("archive", "49161")] {
+    assert_eq!(ports.len(), 2, "one published port for each backend");
+    for (name, port, backend) in requested {
+        let network = format!("zirbana.{PROJECT}.{name}");
+        let host = backend.body.host_config.as_ref().ok_or(Failure::Machineless)?;
+        assert_eq!(
+            (backend.name.as_str(), networks(backend), host.network_mode.as_deref(), host.port_bindings.as_ref()),
+            (network.as_str(), BTreeSet::from([network.clone()]), Some(network.as_str()), None)
+        );
         let option = format!("--entryPoints.{name}.address=:");
         let listener = command.iter().filter_map(|arg| arg.strip_prefix(&option)).collect::<Vec<_>>();
         assert_eq!(listener, [port], "{name}'s listener");
@@ -208,19 +219,20 @@ fn object_stores_share_a_proxy_without_sharing_a_listener_or_upstream() -> Resul
 
 #[test]
 fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_name() -> Result<(), Failure> {
+    let home = TempDir::new()?;
     let unported = nev![InstancePort { instance: Name::try_new("cache")?, port: SERVED }, InstancePort { instance: Name::try_new("cache-pooler")?, port: POOLED }];
-    let got = parted("cache", nev![server(), pooler()], &[], &[])?;
+    let got = parted(&home, "cache", nev![server(), pooler()], &[], &[])?;
     assert_matches!(got, Err(failures) if matches!(failures.split_first(), (DockerError::Unported { ports }, []) if *ports == unported), "both ports kept by no record");
     let thing = |kind, name: &str| Name::try_new(name).map(move |named| Subject::Thing { kind, name: named });
     let duplicate = nev![Refusal::Duplicate { subject: thing(Kind::Container, "cache-pooler")?, by: nebts![thing(Kind::Container, "cache-pooler")?, thing(Kind::Instance, "cache")?] }];
     assert_matches!(
-        parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[row("cache-pooler", "", Os::Linux)?, row("cache-replica", "", Os::Linux)?])?,
+        parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[row("cache-pooler", "", Os::Linux)?, row("cache-replica", "", Os::Linux)?])?,
         Err(failures) if matches!(failures.split_first(), (DockerError::Refused(refused), []) if *refused == duplicate),
         "a declared container under the pooler's name, and one under no name of the part"
     );
     let long = nev![Refusal::Value { rule: Rule::Name, found: format!("{}-pooler", "c".repeat(57)) }];
     assert_matches!(
-        parted(&"c".repeat(57), nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?,
+        parted(&home, &"c".repeat(57), nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?,
         Err(failures) if matches!(failures.split_first(), (DockerError::Refused(refused), []) if *refused == long),
         "an instance of 57 letters, whose pooler's name holds 64"
     );
@@ -229,8 +241,23 @@ fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_n
 
 #[test]
 fn part_printed_for_debugging_names_its_variables_and_shows_none_of_their_secrets() -> Result<(), Failure> {
-    let printed = format!("{:?}", parted("cache", nev![server()], &[(SERVED, 49155)], &[])??);
-    assert_eq!((printed.contains("VALKEYCLI_AUTH"), printed.contains(PASSWORD)), (true, false), "{printed}");
+    let home = TempDir::new()?;
+    let first = parted(&home, "cache", nev![server()], &[(SERVED, 49155)], &[])??;
+    let second = parted(
+        &home,
+        "cache",
+        nev![Service { env: BTreeMap::from([(Generated::Password, ("VALKEYCLI_AUTH", SecretString::from("another-fixture-password")))]), ..server() }],
+        &[(SERVED, 49155)],
+        &[],
+    )??;
+    let fetch = |wanted: &Wanted| wanted.body.env.clone().unwrap_or_default();
+    assert_eq!([fetch(first.first()), fetch(second.first())], [vec![format!("VALKEYCLI_AUTH={PASSWORD}")], vec!["VALKEYCLI_AUTH=another-fixture-password".to_owned()]]);
+    let print = |wanted: &Wanted| format!("{wanted:?}");
+    [first.first(), second.first()].into_iter().for_each(|container| {
+        let rendered = print(container);
+        assert!(rendered.contains("VALKEYCLI_AUTH"));
+        assert!(!rendered.contains(PASSWORD) && !rendered.contains("another-fixture-password"));
+    });
     Ok(())
 }
 
@@ -245,9 +272,10 @@ fn created_networks(steps: Steps) -> impl Iterator<Item = NetworkCreateRequest> 
 
 #[test]
 fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Result<(), Failure> {
+    let home = TempDir::new()?;
     let search = search("", Os::Linux)?;
-    let cache = parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
-    let queue = parted("queue", nev![server()], &[(SERVED, 49157)], &[])??;
+    let cache = parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
+    let queue = parted(&home, "queue", nev![server()], &[(SERVED, 49157)], &[])??;
     let valkey = Image::resolve(Member::Valkey);
     let volume = |instance: &str| {
         let identity = format!("container:{instance}");
@@ -257,7 +285,7 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
         }
     };
     let first = Image::from_reference(IMAGE, "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081");
-    let helper = Image::from_reference(PIN, "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93");
+    let helper = Image::from_reference(PIN, readiness::DIGEST);
     let pulls = vec![first.clone(), valkey.clone(), helper];
     let want = Steps {
         prepared: vec![volume("cache"), volume("queue")],
@@ -265,7 +293,7 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
             vec![Change::Create(Box::new(cache.first().clone())), Change::Create(Box::new(queue.first().clone())), Change::Create(Box::new(search.clone()))],
             vec![Change::Create(Box::new(cache.last().clone()))],
         ],
-        dependencies: zirbana_docker::Dependencies { previous: BTreeMap::from([(cache.last().name.clone(), cache.first().name.clone())]), ..zirbana_docker::Dependencies::default() },
+        dependencies: zirbana_docker::rollout::Dependencies { previous: BTreeMap::from([(cache.last().name.clone(), cache.first().name.clone())]), ..zirbana_docker::rollout::Dependencies::default() },
         ..Steps::default()
     };
     let parts = [cache, queue];
@@ -277,11 +305,12 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
 
 #[test]
 fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_another_does() -> Result<(), Failure> {
-    let cache = parted("cache", nev![server()], &[(SERVED, 49155)], &[])??;
+    let home = TempDir::new()?;
+    let cache = parted(&home, "cache", nev![server()], &[(SERVED, 49155)], &[])??;
     let held = |pairs: HashMap<String, String>| Volume { name: "zirbana.tools.local.cache".to_owned(), labels: pairs, ..Volume::default() };
     let own = held(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:cache")]));
     let valkey = Image::resolve(Member::Valkey);
-    let pulls = vec![valkey.clone(), Image::from_reference(PIN, "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93")];
+    let pulls = vec![valkey.clone(), Image::from_reference(PIN, readiness::DIGEST)];
     let steps = planned(&tools()?, &[], slice::from_ref(&cache), &ProjectObservation { networks: vec![owned()], volumes: vec![own], ..ProjectObservation::default() })?;
     assert_eq!((select_acquisitions(&steps, [&valkey]), steps.prepared), (pulls, Vec::new()), "the volume its project holds takes no create");
     let want = nev![Held { name: "zirbana.tools.local.cache".to_owned(), holder: Holder::Volume }];
@@ -292,14 +321,15 @@ fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_ano
 
 #[test]
 fn a_network_is_scoped_to_a_session_only_when_every_part_has_that_session() -> Result<(), Failure> {
-    let cache = parted("cache", nev![server()], &[(SERVED, 49155)], &[])??;
+    let home = TempDir::new()?;
+    let cache = parted(&home, "cache", nev![server()], &[(SERVED, 49155)], &[])??;
     let created = |steps| created_networks(steps).filter_map(|network| network.labels).collect::<Vec<_>>();
-    let home = SessionHome::new(EngineHome::System)?;
-    let fingerprint = home.to_string();
-    let (laptop, ports) = (Project::Fixture { label: read::<Label>(br#""laptop""#)?, home: Some(home), scope: None }, kept(&[(SERVED, 49155)]));
+    let session_home = SessionHome::new(EngineHome::User(home.path()))?;
+    let fingerprint = session_home.to_string();
+    let (laptop, ports) = (Project::Fixture { label: read::<Label>(br#""laptop""#)?, home: Some(session_home), scope: None }, kept(&[(SERVED, 49155)]));
     let fixture_project = format!("fixture.laptop.{fingerprint}");
     let sessioned = |project, session| labels([("zirbana.project", project), ("zirbana.session", session), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())]);
-    let held = assembled(&laptop, vec![formed("cache", Category::Cache, Member::Valkey, nev![server()], &ports)?], &[])??;
+    let held = assembled(&home, &laptop, vec![formed("cache", Category::Cache, Member::Valkey, nev![server()], &ports)?], &[])??;
     let fixture = planned(&laptop, &[], &held, &ProjectObservation::default())?;
     assert_eq!(created(fixture), [sessioned(&fixture_project, "laptop")], "a fixture's project of one part, which its session holds");
     let alone = planned(&tools()?, &[], slice::from_ref(&cache), &ProjectObservation::default())?;
@@ -312,13 +342,14 @@ fn a_network_is_scoped_to_a_session_only_when_every_part_has_that_session() -> R
 
 #[test]
 fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_while_a_session_held_part_joins_it() -> Result<(), Failure> {
+    let home = TempDir::new()?;
     let (stored, none) = (kept(&[(S3, 49160)]), BTreeMap::new());
     let formed =
         vec![formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?, formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?];
-    let made = assembled(&tools()?, formed, &[])??;
+    let made = assembled(&home, &tools()?, formed, &[])??;
     let created = created_networks(planned(&tools()?, &[], &made, &ProjectObservation::default())?).map(|network| (network.name, network.labels));
-    let home = SessionHome::new(EngineHome::System)?.to_string();
-    let sessioned = labels([("zirbana.project", PROJECT), ("zirbana.session", PROJECT), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", home.as_str())]);
+    let fingerprint = SessionHome::new(EngineHome::User(home.path()))?.to_string();
+    let sessioned = labels([("zirbana.project", PROJECT), ("zirbana.session", PROJECT), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())]);
     let want = BTreeMap::from([("zirbana.tools.local".to_owned(), Some(sessioned.clone())), ("zirbana.tools.local.object-storage".to_owned(), Some(sessioned))]);
     assert_eq!(created.collect::<BTreeMap<_, _>>(), want, "the project's network and object storage's own");
     let fronted =
@@ -339,7 +370,8 @@ fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_whi
 
 #[test]
 fn ports_held_parts_publish_are_the_host_ports_their_records_keep() -> Result<(), Failure> {
-    let cache = parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
+    let home = TempDir::new()?;
+    let cache = parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
     let held = cache.iter().chain([&search("", Os::Linux)?]).map(holding).collect::<Vec<_>>();
     assert_eq!(published(&held).into_iter().map(NonZero::get).collect::<BTreeSet<_>>(), BTreeSet::from([49155, 49156]), "the cache's two units beside `search`, which publishes none");
     Ok(())

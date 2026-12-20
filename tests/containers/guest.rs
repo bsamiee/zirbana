@@ -9,8 +9,16 @@ use nonempty_collections::nev;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zirbana_docker::{DockerError, Guest, agent, file, guest, steps};
-use zirbana_document::{Docker, Restart, Scope, Size, Start};
+use zirbana_docker::access::RELEASE;
+use zirbana_docker::endpoint::endpoint;
+use zirbana_docker::error::DockerError;
+use zirbana_docker::guest::{Guest, agent, file, guest, steps};
+use zirbana_document::host::Scope;
+use zirbana_document::host::Os;
+use zirbana_document::local::Docker;
+use zirbana_document::measure::Size;
+use zirbana_document::process::{Restart, Start};
+use zirbana_plan::folder::EngineHome;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -39,14 +47,34 @@ fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Vec<u8> {
 
 #[test]
 fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+    #[derive(Deserialize, Debug, PartialEq, Eq)]
+    #[serde(rename_all = "camelCase")]
+    struct Forward {
+        guest_socket: String,
+        host_socket: String,
+    }
+    #[derive(Deserialize)]
+    struct Configuration {
+        base: String,
+        param: BTreeMap<String, String>,
+        provision: Vec<Value>,
+        #[serde(rename = "portForwards")]
+        port_forwards: Vec<Forward>,
+    }
     let installer = "#!/bin/sh\necho \"install $1 $2\"\n";
-    let guest: Value = zirbana_document::read(file(&Docker::default(), installer).as_bytes())?;
+    let Configuration { base, param, provision, port_forwards } = zirbana_document::wire::read(file(&Docker::default(), installer).as_bytes())?;
     assert_eq!(
-        (guest.get("base").and_then(Value::as_str), guest.pointer("/param/release").and_then(Value::as_str), guest.get("portForwards")),
-        (Some("template:_images/debian-13"), Some("29.10.2"), Some(&json!([{"guestSocket":"/var/run/docker.sock","hostSocket":"{{.Dir}}/sock/docker.sock"}])))
+        (base.as_str(), param, port_forwards.as_slice()),
+        (
+            "template:_images/debian-13",
+            BTreeMap::from([("release".into(), RELEASE.to_string())]),
+            &[Forward { guest_socket: "/var/run/docker.sock".into(), host_socket: "{{.Dir}}/sock/docker.sock".into() }][..],
+        )
     );
-    let provisions = guest.get("provision").and_then(Value::as_array).map(Vec::as_slice);
-    assert_matches!(provisions, Some([install, setup, socket, ..])
+    let [forward] = &port_forwards[..] else { panic!("one forward for Docker") };
+    let rendered = forward.host_socket.replace("{{.Dir}}", "/Users/dev/.zirbana/lima/zirbana");
+    assert_eq!(Path::new(&rendered), endpoint(Os::Macos, EngineHome::User(Path::new(HOME))));
+    assert_matches!(provision.as_slice(), [install, setup, socket]
         if install == &json!({"content":installer,"mode":"data","path":"/usr/local/lib/zirbana/install.sh","permissions":"755"})
             && setup.get("mode").and_then(Value::as_str) == Some("system")
             && socket == &json!({
@@ -72,7 +100,7 @@ fn guest_size_is_stated_in_whole_mebibytes_or_left_to_lima(
         #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
         memory: Option<String>,
     }
-    let Sized { cpus: written, memory: bytes } = zirbana_document::read(file(&stated, "").as_bytes())?;
+    let Sized { cpus: written, memory: bytes } = zirbana_document::wire::read(file(&stated, "").as_bytes())?;
     assert_eq!((written, bytes.as_deref()), (cpus, memory), "stated {stated:?}");
     Ok(())
 }
@@ -153,7 +181,7 @@ fn mac_home_past_55_bytes_is_refused_where_the_guest_is_acted_on() {
     let home = |length: usize| format!("/Users/{}", "x".repeat(length - "/Users/".len()));
     let (longest, past) = (home(55), home(56));
     assert_matches!(guest(&Docker::default(), Path::new(&longest), None, true), Ok(Some(Guest::Make)), "{longest}");
-    assert_matches!(guest(&Docker::default(), Path::new(&past), None, true), Err(DockerError::Home { home: _, bytes: 56, longest: 55 }), "{past}");
+    assert_matches!(guest(&Docker::default(), Path::new(&past), None, true), Err(DockerError::Home { home, bytes: 56, longest: 55 }) if home == Path::new(&past), "{past}");
     assert_matches!(guest(&Docker::default(), Path::new(&past), None, false), Ok(None), "{past}, with no Docker needed and no guest made");
 }
 

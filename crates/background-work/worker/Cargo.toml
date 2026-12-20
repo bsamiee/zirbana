@@ -2,15 +2,16 @@
 name = "zirbana-worker"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.100" # Newest stable release, which a consumer's app builds it on, so clippy's MSRV lints refuse a newer API on the engine's nightly
-description = "Background work of any program: poll and complete on serialized messages, stores, decisions, and the typed Rust API over them"
-publish = false
+rust-version = "1.100"
+description = "Background jobs, durable steps, schedules and stream consumers for Rust programs"
+license.workspace = true
+repository.workspace = true
 
 [lib]
-path    = "lib.rs"
-test    = false # Every test reads the crate from its own suite package as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
 
 [features]
 postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:tracing"]

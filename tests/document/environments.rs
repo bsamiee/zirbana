@@ -1,11 +1,17 @@
 use core::str::FromStr;
+use std::collections::BTreeSet;
 
 use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana_document::{
-    By, Capacity, Domain, Environment, Field, Form, HttpPath, Key, Kind, Machine, Name, Owner, Part, ProcessReference, Refusal, Row, Rule, Scheduling, Secret, Subject, Thing, VariableName, Weekday,
-    ZoneId, aws,
-};
+use zirbana_document::category::Part;
+use zirbana_document::environment::{Environment, Scheduling, Weekday, answered};
+use zirbana_document::error::{By, Field, Refusal, Row, Rule, Subject};
+use zirbana_document::identity::{Kind, Owner, ProcessReference, Thing, ZoneId};
+use zirbana_document::machine::{Capacity, Machine};
+use zirbana_document::names::{Domain, Key, Name, VariableName};
+use zirbana_document::process::HttpPath;
+use zirbana_document::provider::{Form, aws};
+use zirbana_document::secret::Secret;
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
@@ -65,23 +71,35 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
 // --- [DECODE]
 
 #[rstest]
-#[case::empty_apps(r#""apps":[]"#, "environments[0].apps")]
-#[case::scheduling_as_a_record(r#""scheduling":{"machine":null}"#, "environments[0].scheduling.machine")]
-#[case::label_of_two_hyphens(r#""label":"pr--7""#, "environments[0].label")]
-#[case::part_of_a_queue(r#""instances":[{"part":"queue","id":"instance:main"}]"#, "environments[0].instances[0].part")]
-#[case::move_outside_its_words(r#""instances":[{"part":"postgres","id":"instance:main","move":"dump"}]"#, "environments[0].instances[0].move")]
-#[case::serves_empty(r#""instances":[{"part":"postgres","id":"instance:main","serves":[]}]"#, "environments[0].instances[0].serves")]
-#[case::serves_a_queue_of_no_name(r#""instances":[{"part":"postgres","id":"instance:main","serves":[{"queue":{"retention":"1d"}}]}]"#, "environments[0].instances[0].serves[0]")]
-#[case::serves_a_second_key(r#""instances":[{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"uploads"},"cache":{}}]}]"#, "environments[0].instances[0].serves[0]")]
-#[case::on_of_no_machine(r#""place":[{"thing":"bucket","on":[]}]"#, "environments[0].place[0].on")]
-#[case::on_a_whole_machine(r#""place":[{"thing":"bucket","on":@web}]"#, "environments[0].place[0].on.id")]
-#[case::set_value_holding_a_nul(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"wa\u0000rn"}}]"#, "environments[0].settings[0].values.logLevel")]
-#[case::ssh_user_holding_a_nul(r#""machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","user":"de\u0000ploy"}}}]"#, "environments[0].machines[0].capacity.ssh.user")]
-#[case::set_key_repeated(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn","logLevel":"error"}}]"#, "environments[0].settings[0].values")]
-#[case::window_of_equal_hours(r#""window":{"weekdays":["mon"],"start":3,"end":3}"#, "environments[0].window")]
-#[case::window_past_the_last_hour(r#""window":{"weekdays":["mon"],"start":23,"end":24}"#, "environments[0].window")]
-#[case::window_weekday_repeated(r#""window":{"weekdays":["sat","sat"],"start":2,"end":4}"#, "environments[0].window.weekdays")]
-fn value_outside_its_shape_is_refused_at_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&production(fields), decode, path, "refused at decode, at its path"); }
+#[case::empty_apps(r#""apps":[]"#, "environments[0].apps", "Given collection was empty")]
+#[case::scheduling_as_a_record(r#""scheduling":{"machine":null}"#, "environments[0].scheduling.machine", "invalid type: map, expected a bare word")]
+#[case::label_of_two_hyphens(r#""label":"pr--7""#, "environments[0].label", "`pr--7` is not a name")]
+#[case::part_of_a_queue(r#""instances":[{"part":"queue","id":"instance:main"}]"#, "environments[0].instances[0].part", "unknown variant `queue`")]
+#[case::move_outside_its_words(r#""instances":[{"part":"postgres","id":"instance:main","move":"dump"}]"#, "environments[0].instances[0].move", "unknown variant `dump`")]
+#[case::serves_empty(r#""instances":[{"part":"postgres","id":"instance:main","serves":[]}]"#, "environments[0].instances[0].serves", "Given collection was empty")]
+#[case::serves_a_queue_of_no_name(
+    r#""instances":[{"part":"postgres","id":"instance:main","serves":[{"queue":{"retention":"1d"}}]}]"#,
+    "environments[0].instances[0].serves[0]",
+    "missing field `name`"
+)]
+#[case::serves_a_second_key(
+    r#""instances":[{"part":"postgres","id":"instance:main","serves":[{"queue":{"name":"uploads"},"cache":{}}]}]"#,
+    "environments[0].instances[0].serves[0]",
+    "invalid length 2, expected an app's identity"
+)]
+#[case::on_of_no_machine(r#""place":[{"thing":"bucket","on":[]}]"#, "environments[0].place[0].on", "Given collection was empty")]
+#[case::on_a_whole_machine(r#""place":[{"thing":"bucket","on":@web}]"#, "environments[0].place[0].on.id", "unknown variant `id`")]
+#[case::set_value_holding_a_nul(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"wa\u0000rn"}}]"#, "environments[0].settings[0].values.logLevel", "`wa\0rn` is not text")]
+#[case::ssh_user_holding_a_nul(
+    r#""machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","user":"de\u0000ploy"}}}]"#,
+    "environments[0].machines[0].capacity.ssh.user",
+    "`de\0ploy` is not a user name"
+)]
+#[case::set_key_repeated(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn","logLevel":"error"}}]"#, "environments[0].settings[0].values", "invalid entry: found duplicate key")]
+#[case::window_of_equal_hours(r#""window":{"weekdays":["mon"],"start":3,"end":3}"#, "environments[0].window", "`3 to 3` is not a window")]
+#[case::window_past_the_last_hour(r#""window":{"weekdays":["mon"],"start":23,"end":24}"#, "environments[0].window", "`23 to 24` is not a window")]
+#[case::window_weekday_repeated(r#""window":{"weekdays":["sat","sat"],"start":2,"end":4}"#, "environments[0].window.weekdays", "invalid entry: found duplicate value")]
+fn invalid_environment_field_reports_what_it_rejected(#[case] fields: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(&production(fields), path, reason); }
 
 #[test]
 fn window_closing_past_midnight_and_a_machine_of_no_user_keep_what_was_stated() -> Result<(), Box<dyn core::error::Error>> {
@@ -91,7 +109,7 @@ fn window_closing_past_midnight_and_a_machine_of_no_user_keep_what_was_stated() 
         .first()
         .and_then(|Machine { capacity, .. }| match capacity {
             Capacity::Ssh(ssh) => Some(ssh),
-            Capacity::Digitalocean(_) | Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Hostinger(_) => None,
+            Capacity::Digitalocean(_) | Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Hostinger(_) | Capacity::Incus(_) => None,
         })
         .ok_or("one owned machine")?;
     let window = environment.window.as_ref().ok_or("a window")?;
@@ -126,7 +144,7 @@ fn window_closing_past_midnight_and_a_machine_of_no_user_keep_what_was_stated() 
     r#""place":[{"thing":"postgres","on":{"aws.objectStorage":{"region":"us-east-2"}}}]"#,
     || Ok(vec![Refusal::Unhonored {
         subject: Box::new(row(Thing::Part(Part::Postgres))), field: Field::On,
-        by: By::Form(Box::new(Form::AwsObjectStorage(aws::ObjectStorage { region: "us-east-2".to_owned() }))),
+        by: By::Form(Box::new(Form::AwsObjectStorage(aws::ObjectStorage { region: "us-east-2".to_owned(), credential: None }))),
         within: Box::new(production_id()?)
     }])
 )]
@@ -271,7 +289,7 @@ fn scope_breaking_a_rule_is_refused_by_that_scope(#[case] local: Option<&str>, #
 }
 
 #[test]
-fn environments_at_the_edge_of_each_rule_are_kept() {
+fn labeled_and_unlabeled_environments_keep_their_routes_on_one_zone() -> Result<(), Box<dyn core::error::Error>> {
     let environments = r#"[
         {"id":"environment:production","zone":@com,"machines":[@web,@box],
          "instances":[{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:jobs","serves":["app:portfolio",{"queue":{"name":"uploads","retention":"3d"}}]}],
@@ -289,5 +307,33 @@ fn environments_at_the_edge_of_each_rule_are_kept() {
          "routes":[{"target":{"app":"app:portfolio","process":"web"},"path":"/"},{"target":"identity"},{"target":"container:search","subdomain":"auth"}],
          "settings":[{"app":"app:portfolio","values":{"logLevel":"debug"}}]}
     ]"#;
-    assert_refusals(&backend(Some(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}"#), environments), checked, &[], "no rule broken");
+    let document = decode(&backend(Some(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}"#), environments))?;
+    let addresses = document
+        .environments
+        .iter()
+        .flat_map(|environment| {
+            environment.routes.iter().map(move |route| {
+                answered(environment, route).map(|answer| {
+                    let address = answer.map(|(zone, subdomain)| (zone.to_string(), subdomain.map(|domain| domain.to_string())));
+                    (environment.id.name().as_ref(), address, route.path.as_ref().map(AsRef::as_ref))
+                })
+            })
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let expected = [
+        ("production", None, None),
+        ("production", None, Some("/shop")),
+        ("production", Some("www"), Some("/blog")),
+        ("production", Some("www"), None),
+        ("production", Some("login"), None),
+        ("production", Some("auth"), None),
+        ("staging", Some("staging"), Some("/")),
+        ("staging", Some("auth-staging"), None),
+        ("staging", Some("staging-auth"), None),
+    ]
+    .into_iter()
+    .map(|(environment, subdomain, path)| (environment, Some(("zone:example.com".to_owned(), subdomain.map(str::to_owned))), path))
+    .collect::<BTreeSet<_>>();
+    assert_eq!(addresses, expected);
+    Ok(())
 }

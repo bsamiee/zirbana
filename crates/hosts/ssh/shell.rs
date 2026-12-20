@@ -1,16 +1,19 @@
 use core::{future, iter};
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
+use std::os::fd::AsFd;
 use std::process::ExitCode;
 
 use russh::{ChannelMsg, Pty, Sig};
 use rustix::process::Signal;
 use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex, Termios, Winsize};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use zirbana_terminal::{Terminal, stderr, stdin, stdout};
+use zirbana_terminal::streams::{reader, write_output, writer};
+use zirbana_terminal::terminal::Terminal;
 
-use crate::exec::{quote, session};
-use crate::{Connection, SshError, Unended};
+use crate::exec::{Completion, quote, session};
+use crate::error::{TerminalOperation, Unended};
+use crate::connection::Connection;
+use crate::error::SshError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -21,15 +24,15 @@ impl Connection {
             [] => "login shell".to_owned(),
             [_, ..] => String::from_utf8_lossy(&line).into_owned(),
         };
-        let failed = |action| move |source| SshError::ShellIo { host: self.host().to_owned(), action, source };
-        let unended = |reason| SshError::Unended { host: self.host().to_owned(), command: describe(), reason };
-        let mut terminal = Terminal::open().map_err(failed("read terminal settings"))?;
-        let mut input = stdin().map_err(failed("read standard input"))?;
-        let mut output = Some(stdout().map_err(failed("write standard output"))?);
-        let mut errors = Some(stderr().map_err(failed("write standard error"))?);
+        let failed = |operation| move |source| SshError::ShellIo { host: self.host().to_owned(), operation, source };
+        let unended = |reason| SshError::Unended { host: self.host().to_owned(), command: describe(), reason, said: String::new() };
+        let mut terminal = Terminal::open().map_err(failed(TerminalOperation::Open))?;
+        let mut input = reader(io::stdin().as_fd()).map_err(failed(TerminalOperation::Input))?;
+        let mut output = Some(writer(io::stdout().as_fd()).map_err(failed(TerminalOperation::Output))?);
+        let mut errors = Some(writer(io::stderr().as_fd()).map_err(failed(TerminalOperation::Errors))?);
         let (mut read, write) = session(self).await?;
         if let Some(settings) = &mut terminal {
-            let [cols, rows, width, height] = dimensions(settings.size().map_err(failed("read terminal size"))?);
+            let [cols, rows, width, height] = dimensions(settings.size().map_err(failed(TerminalOperation::Size))?);
             let term = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_owned());
             write.request_pty(true, &term, cols, rows, width, height, &modes(settings.settings())).await?;
             loop {
@@ -39,7 +42,7 @@ impl Connection {
                     Some(_) => (),
                 }
             }
-            settings.raw().map_err(failed("set terminal raw mode"))?;
+            settings.raw().map_err(failed(TerminalOperation::Raw))?;
         }
         match command {
             [] => write.request_shell(true).await?,
@@ -48,35 +51,39 @@ impl Connection {
         let sending = async {
             match write.data(&mut input).await {
                 Ok(()) => match write.eof().await {
-                    Ok(()) | Err(russh::Error::SendError) => (),
+                    Ok(()) | Err(russh::Error::SendError | russh::Error::Disconnect) => (),
                     Err(error) => return Err(error.into()),
                 },
+                Err(russh::Error::SendError | russh::Error::Disconnect) => (),
                 Err(russh::Error::IO(error)) if error.kind() == ErrorKind::BrokenPipe => (),
                 Err(error) => return Err(error.into()),
             }
             future::pending::<Result<ExitCode, SshError>>().await
         };
         let receiving = async {
-            let mut exit = None;
+            let displayed = |written: io::Result<()>, operation| written.or_else(|error| (error.kind() == ErrorKind::BrokenPipe).then_some(()).ok_or(error)).map_err(failed(operation));
+            let mut completion = Completion::Open;
             while let Some(message) = read.wait().await {
                 match message {
-                    ChannelMsg::Data { data } => display(&mut output, &data).await.map_err(failed("write standard output"))?,
-                    ChannelMsg::ExtendedData { data, ext: 1 } => display(&mut errors, &data).await.map_err(failed("write standard error"))?,
-                    ChannelMsg::ExitStatus { exit_status } => exit = Some(Ok(ExitCode::from(exit_status.to_le_bytes()[0]))),
-                    ChannelMsg::ExitSignal { signal_name, .. } => {
-                        exit = Some(signalled(&signal_name).map_or_else(|| Err(SshError::Signalled { host: self.host().to_owned(), command: describe(), signal: signal_name }), Ok));
-                    }
+                    ChannelMsg::Data { data } => displayed(write_output(&mut output, &data).await, TerminalOperation::Output)?,
+                    ChannelMsg::ExtendedData { data, ext: 1 } => displayed(write_output(&mut errors, &data).await, TerminalOperation::Errors)?,
                     ChannelMsg::Failure => return Err(unended(Unended::Refused)),
                     ChannelMsg::Close => break,
-                    _ => (),
+                    message => completion = completion.record(message),
                 }
             }
-            exit.unwrap_or_else(|| Err(unended(Unended::Statusless)))
+            match completion.result(self.host(), describe, &[]) {
+                Ok(status) => u8::try_from(status).map(ExitCode::from).map_err(|_| SshError::ExitRange { host: self.host().to_owned(), command: describe(), status }),
+                Err(failure) => match &failure {
+                    SshError::Signalled { signal, .. } => signalled(signal).ok_or(failure),
+                    _ => Err(failure),
+                },
+            }
         };
         let resizing = async {
             let Some(terminal) = &mut terminal else { return future::pending::<Result<ExitCode, SshError>>().await };
             loop {
-                let [cols, rows, width, height] = dimensions(terminal.resized().await.map_err(failed("read changed terminal size"))?);
+                let [cols, rows, width, height] = dimensions(terminal.resized().await.map_err(failed(TerminalOperation::Resize))?);
                 match write.window_change(cols, rows, width, height).await {
                     Ok(()) => (),
                     Err(russh::Error::SendError) => return future::pending().await,
@@ -85,22 +92,6 @@ impl Connection {
             }
         };
         tokio::select! { biased; result = receiving => result, result = sending => result, result = resizing => result }
-    }
-}
-
-async fn display(output: &mut Option<impl AsyncWrite + Unpin>, packet: &[u8]) -> io::Result<()> {
-    let Some(writer) = output else { return Ok(()) };
-    let written = async {
-        writer.write_all(packet).await?;
-        writer.flush().await
-    }
-    .await;
-    match written {
-        Err(error) if error.kind() == ErrorKind::BrokenPipe => {
-            *output = None;
-            Ok(())
-        }
-        outcome => outcome,
     }
 }
 

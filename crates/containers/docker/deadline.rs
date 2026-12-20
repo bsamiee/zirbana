@@ -1,13 +1,16 @@
 use core::hash::BuildHasher;
+use core::pin::pin;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bollard::container::{AttachContainerResults, LogOutput};
+use bollard::errors::Error;
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig};
 use bollard::query_parameters::{AttachContainerOptions, CreateImageOptions, InspectImageOptions};
-use bollard_stubs::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig};
 use futures::future::OptionFuture;
 use futures::{TryStreamExt, future};
+use hmac_sha256::Hash;
 use ipnet::IpNet;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -15,14 +18,19 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde::de::IgnoredAny;
 use tokio::task;
 use validated::Validated;
-use zirbana_document::{Duration, Logs, read};
+use zirbana_document::identity::{Id, Kind};
+use zirbana_document::local::Logs;
+use zirbana_document::measure::Duration;
+use zirbana_document::process::Lifetime;
+use zirbana_document::wire::read;
+use zirbana_plan::folder::{EngineHome, Own, kept};
 
-use crate::DockerError;
 use crate::container::{log_config, unchecked};
-use crate::convergence::{discarded, gone, identified, inspect_container, warned};
+use crate::rollout::{discarded, gone, identified, inspect_container, warned};
 use crate::download::staged;
 use crate::endpoint::Docker;
 use crate::project::{Label, Project, labelled, labels};
+use crate::error::{At, DockerError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -30,6 +38,28 @@ use crate::project::{Label, Project, labelled, labels};
 pub struct Record {
     pub deadline: Timestamp,
     pub accepted: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub struct Expiry(String);
+
+impl Expiry {
+    #[must_use]
+    pub fn declared(project: &Project, id: &Id<{ Kind::Container }>, lifetime: Lifetime) -> Option<Self> {
+        let Lifetime::Expiring { time, renew } = lifetime else { return None };
+        let renewal = renew.map(|renew| renew.to_string()).unwrap_or_default();
+        let identity = format!("{project}\n{id}\n{time}\n{renewal}");
+        Some(Self(hex::encode(Hash::hash(identity.as_bytes()))))
+    }
+
+    #[must_use]
+    pub fn record(&self, home: EngineHome<'_>) -> PathBuf { kept(home, Own::Deadline { id: &format!(".expiry.{self}") }) }
+
+    pub(crate) fn observed(labels: Option<&HashMap<String, String>>) -> Option<Self> {
+        let identity = labelled(labels, Label::Expiry)?;
+        hex::decode_to_slice(identity, &mut [0; 32]).ok()?;
+        Some(Self(identity.to_owned()))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -71,9 +101,15 @@ pub async fn held(file: &Path) -> Result<Option<Record>, DockerError> {
     }
 }
 
+pub(crate) async fn stored(file: PathBuf, record: &Record) -> Result<(), DockerError> {
+    let bytes = serde_json::to_vec(record)?;
+    let wrote = task::spawn_blocking(move || staged(&file, 0o600, bytes.as_slice())).await;
+    Ok(wrote.map_err(io::Error::from)??)
+}
+
 pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Record>, NEVec<DockerError>> {
     async fn accepted(docker: &Docker, id: &str) -> Result<u64, DockerError> {
-        const COUNTER: &str = "registry.k8s.io/kube-proxy:v1.38.0-beta.0@sha256:31d8eda976fba14e22fb0c1863b728b70d9f23e0b8be635ff2613f6d2d16b930";
+        const COUNTER: &str = crate::readiness::IMAGES.kube_proxy;
         const COUNTED: &str = r#"for link in /sys/class/net/*; do link=${link##*/}; [ "$link" = lo ] || devices="${devices:+$devices, }\"$link\""; done
 {
     echo 'add table netdev zirbana'
@@ -142,7 +178,27 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             let attached = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
             let AttachContainerResults { output, input: _ } = docker.attach_container(&helper, Some(attached)).await?;
             docker.start_container(&helper, None).await?;
-            let printed = output.map_ok(|said| LogOutput::into_bytes(said).to_vec()).try_concat().await?;
+            let (printed, stderr) = output
+                .try_fold((Vec::new(), Vec::new()), async |(mut stdout, mut stderr), frame| {
+                    match frame {
+                        LogOutput::StdErr { message } => stderr.extend(message),
+                        other => stdout.extend(other.into_bytes()),
+                    }
+                    Ok((stdout, stderr))
+                })
+                .await?;
+            let status = pin!(docker.wait_container(&helper, None)).try_next().await;
+            match status {
+                Ok(Some(finished)) if finished.status_code == 0 => Ok(()),
+                Ok(Some(finished)) =>
+                    Err(DockerError::Exited { at: At::Container(helper.clone()), command: "nft".to_owned(), status: finished.status_code, said: String::from_utf8_lossy(&stderr).into_owned() }),
+                Err(Error::DockerContainerWaitError { error, code }) => {
+                    let said = [&error, String::from_utf8_lossy(&stderr).trim()].into_iter().filter(|line| !line.is_empty()).join("\n");
+                    Err(DockerError::Exited { at: At::Container(helper.clone()), command: "nft".to_owned(), status: code, said })
+                }
+                Ok(None) => Err(DockerError::Unanswered { subject: helper.clone() }),
+                Err(source) => Err(source.into()),
+            }?;
             let listing = read::<Listing>(&printed).map_err(|source| DockerError::Counted { container: id.to_owned(), said: String::from_utf8_lossy(&printed).trim_end().to_owned(), source })?;
             Ok::<_, DockerError>(listing.nftables.1.counter.packets)
         };
@@ -155,11 +211,7 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
     let (sampled, record) = future::join(OptionFuture::from(sampling), held(file)).await;
     let (accepted, record) = Validated::from(sampled.transpose()).map2(Validated::from(record), |count, kept| (count, kept)).ok()?;
     if let Some(next) = renewal(record.as_ref(), container, accepted, now)? {
-        #[expect(clippy::expect_used, reason = "`Record` holds a `Timestamp`, which serializes through `collect_str`, and a `u64`, and `serde_json` writes either into a `Vec<u8>` for every value")]
-        let bytes = serde_json::to_vec(&next).expect("a record of plain fields");
-        let path = file.to_owned();
-        let wrote = task::spawn_blocking(move || staged(&path, 0o600, bytes.as_slice())).await;
-        wrote.map_err(io::Error::from).flatten().map_err(DockerError::from)?;
+        stored(file.to_owned(), &next).await?;
         Ok(Some(next))
     } else {
         Ok(None)

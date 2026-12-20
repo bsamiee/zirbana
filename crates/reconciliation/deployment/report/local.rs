@@ -4,29 +4,51 @@ use std::collections::BTreeMap;
 
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use serde::Serialize;
-use zirbana_docker::{Guest, Label, ProjectObservation, Steps, labelled};
-use zirbana_image::Image;
-use zirbana_supervisor::Install;
+use zirbana_docker::guest::Guest;
+use zirbana_docker::project::{Label, labelled};
+use zirbana_docker::rollout::{ProjectObservation, Steps};
+use zirbana_image::acquisition::Image;
+use zirbana_supervisor::housekeeping::Install;
 
 use super::{Local, ObservedContainer};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
-pub(super) struct Effects {
-    guest: Option<&'static str>,
-    restarted: Vec<Effect>,
-    engine: Vec<Effect>,
-    containers: Option<Vec<Effect>>,
-    services: Vec<Effect>,
-    daemons: Vec<Effect>,
+pub struct Effects {
+    pub guest: Option<Action>,
+    pub restarted: Vec<Effect>,
+    pub engine: Vec<Effect>,
+    pub containers: Option<Vec<Effect>>,
+    pub services: Vec<Effect>,
+    pub daemons: Vec<Effect>,
 }
 
 #[derive(Debug, Serialize)]
-struct Effect {
-    kind: &'static str,
-    name: String,
-    change: &'static str,
+pub struct Effect {
+    pub kind: Resource,
+    pub name: String,
+    pub change: Action,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Resource { Engine, Timer, Container, Service, Daemon, Network, Volume, Image }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display(rename_all = "lowercase")]
+pub enum Action {
+    Create, Recreate, Replace, Start, Restart, Update, Probe, Remove, Unchanged, Pull, Load, Reload, Write,
+    #[display("edit and start")]
+    EditAndStart,
+    #[display("blocked by supervisor overrides")]
+    Blocked,
+    #[display("reconcile shares")]
+    Reconcile,
+    #[display("reconcile once Docker and published ports are known")]
+    Deferred,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -64,53 +86,58 @@ pub(super) fn observed(seen: &ProjectObservation) -> BTreeMap<String, ObservedCo
         .collect()
 }
 
-pub(super) fn effects<C>(local: &Local<C>, operations: Option<&crate::services::Operations>) -> Effects
+pub(super) fn effects<C>(local: &Local<C>) -> Effects
 where for<'any> &'any C: Into<Option<&'any Steps>> {
     let Local { guest, restarted, install, acquisitions, containers, services, deferred_services, daemons } = local;
     let row = |kind, name, change| Effect { kind, name, change };
-    let action = |act: &zirbana_supervisor::Act| match act {
-        zirbana_supervisor::Act::Load(_) => "load",
-        zirbana_supervisor::Act::Reload(_) => "reload",
-        zirbana_supervisor::Act::Write(_) => "write",
-        zirbana_supervisor::Act::Unchanged => "unchanged",
-        zirbana_supervisor::Act::Remove(_) => "remove",
+    let action = |act: &zirbana_supervisor::jobs::Act| match act {
+        zirbana_supervisor::jobs::Act::Load(_) => Action::Load,
+        zirbana_supervisor::jobs::Act::Reload(_) => Action::Reload,
+        zirbana_supervisor::jobs::Act::Write(_) => Action::Write,
+        zirbana_supervisor::jobs::Act::Unchanged => Action::Unchanged,
+        zirbana_supervisor::jobs::Act::Remove(_) => Action::Remove,
+        zirbana_supervisor::jobs::Act::Blocked(_) => Action::Blocked,
     };
     let engine = install
         .iter()
         .flat_map(|Install { version, differs, timer }| {
-            [row("engine", format!("{version} {}", timer.scope), if *differs { "write" } else { "unchanged" }), row("timer", timer.name.clone(), action(&timer.act))]
+            [row(Resource::Engine, format!("{version} {}", timer.job.scope), if *differs { Action::Write } else { Action::Unchanged }), row(Resource::Timer, timer.job.name.clone(), action(&timer.act))]
         })
         .collect();
     let guest = guest.as_ref().map(|guest| match guest {
-        Guest::Made { running: true, edits: Some(_) } => "restart",
-        Guest::Made { running: true, edits: None } => "unchanged",
-        Guest::Made { running: false, edits: Some(_) } => "edit and start",
-        Guest::Make | Guest::Made { running: false, edits: None } => "start",
+        Guest::Made { running: true, edits: Some(_) } => Action::Restart,
+        Guest::Made { running: true, edits: None } => Action::Unchanged,
+        Guest::Made { running: false, edits: Some(_) } => Action::EditAndStart,
+        Guest::Make | Guest::Made { running: false, edits: None } => Action::Start,
     });
-    let restarted = restarted.iter().map(|name| row("container", name.clone(), "restart")).collect();
-    let (acquisitions, stepped): (&[Image], Option<&Steps>) = operations.map_or_else(|| (acquisitions.as_slice(), containers.into()), |running| (running.images.as_slice(), Some(&running.steps)));
-    let actions = stepped.map(|Steps { prepared, waves, cleared, .. }| {
+    let restarted = restarted.iter().map(|name| row(Resource::Container, name.clone(), Action::Restart)).collect();
+    let actions = containers.into().map(|steps| actions(acquisitions, steps));
+    let services = services.iter().map(|name| row(Resource::Service, name.to_string(), if *deferred_services { Action::Deferred } else { Action::Reconcile })).collect();
+    let daemons = daemons.iter().flatten().map(|change| row(Resource::Daemon, change.job.name.clone(), action(&change.act))).collect();
+    Effects { guest, restarted, engine, containers: actions, services, daemons }
+}
+
+fn actions(acquisitions: &[Image], Steps { prepared, waves, cleared, .. }: &Steps) -> Vec<Effect> {
+    let row = |kind, name, change| Effect { kind, name, change };
         let changes = prepared.iter().chain(waves.iter().flatten()).chain(cleared).map(|change| {
-            use zirbana_docker::Change;
+            use zirbana_docker::rollout::Change;
             let (kind, name, act) = match change {
-                Change::Group(group) => return row("service", group.name().to_owned(), "replace"),
-                Change::CreateNetwork(network) => ("network", &network.name, "create"),
-                Change::RemoveNetwork { name, .. } => ("network", name, "remove"),
-                Change::CreateVolume { name, .. } => ("volume", name, "create"),
-                Change::Create(made) => ("container", &made.name, "create"),
-                Change::Recreate { wanted, .. } => ("container", &wanted.name, "recreate"),
-                Change::Start { wanted, .. } => ("container", &wanted.name, "start"),
-                Change::Update { name, .. } => ("container", name, "update"),
-                Change::Unchanged { name } | Change::Probe { name, .. } => ("container", name, "unchanged"),
-                Change::Remove { name, .. } => ("container", name, "remove"),
+                Change::Group(group) => return row(Resource::Service, group.name().to_owned(), Action::Replace),
+                Change::CreateNetwork(network) => (Resource::Network, &network.name, Action::Create),
+                Change::RemoveNetwork { name, .. } => (Resource::Network, name, Action::Remove),
+                Change::CreateVolume { name, .. } => (Resource::Volume, name, Action::Create),
+                Change::Create(made) => (Resource::Container, &made.name, Action::Create),
+                Change::Recreate { wanted, .. } => (Resource::Container, &wanted.name, Action::Recreate),
+                Change::Start { wanted, .. } => (Resource::Container, &wanted.name, Action::Start),
+                Change::Update { name, .. } => (Resource::Container, name, Action::Update),
+                Change::Unchanged { name } => (Resource::Container, name, Action::Unchanged),
+                Change::Probe { name, .. } => (Resource::Container, name, Action::Probe),
+                Change::Remove { name, .. } => (Resource::Container, name, Action::Remove),
             };
             row(kind, name.clone(), act)
         });
-        acquisitions.iter().map(|image| row("image", image.source.to_string(), "pull")).chain(changes).collect()
-    });
-    let services = services.iter().map(|name| row("service", name.to_string(), if *deferred_services { "reconcile once Docker and published ports are known" } else { "reconcile shares" })).collect();
-    let daemons = daemons.iter().flatten().map(|change| row("daemon", change.name.clone(), action(&change.act))).collect();
-    Effects { guest, restarted, engine, containers: actions, services, daemons }
+        acquisitions.iter().map(|image| row(Resource::Image, image.source.to_string(), Action::Pull)).chain(changes).collect()
+
 }
 
 // --- [DISPLAY] -------------------------------------------------------------------------
@@ -118,11 +145,13 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
 impl<C> fmt::Display for Local<C>
 where for<'local> &'local C: Into<Option<&'local Steps>>
 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { effects(self, None).fmt(f) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { effects(self).fmt(f) }
 }
 
-impl Local {
-    pub(crate) fn applying(&self, operations: &crate::services::Operations) -> impl fmt::Display { effects(self, Some(operations)) }
+impl Effects {
+    pub(super) fn executing(&mut self, operations: &crate::services::Operations) {
+        self.containers = Some(actions(&operations.images, &operations.steps));
+    }
 }
 
 impl fmt::Display for Effects {

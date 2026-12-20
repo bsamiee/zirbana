@@ -8,9 +8,9 @@ use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::time::Instant;
 
-use crate::decisions::{Cause, LEASE, Next, Settlement, Status, key};
-use crate::messages::{Attempts, Call, Envelope, Lease, PositiveDuration, Reply, Send, Waited};
-use crate::{Operation, OperationKind, WorkerError};
+use crate::leases::{Cause, LEASE, Next, Settlement, Status, key};
+use crate::protocol::{Attempts, Call, Envelope, Lease, PositiveDuration, Replay, Reply, Send, Waited};
+use crate::error::{Operation, OperationKind, WorkerError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -22,22 +22,21 @@ enum Phase {
 
 #[derive(Debug)]
 struct Op {
-    kind: OperationKind,
-    name: String,
+    operation: Operation,
     phase: Phase,
 }
 
 #[derive(Debug)]
 enum State {
-    Waiting { visible: Instant, delivery: Option<(String, Instant)> },
-    Finished { cause: Option<Cause> },
+    Waiting { visible: Instant, delivery: Option<String> },
+    Finished { at: Instant, cause: Option<Cause> },
 }
 
 impl State {
     const fn visible(&self) -> Option<Instant> {
         match self {
             Self::Waiting { visible, delivery: _ } => Some(*visible),
-            Self::Finished { cause: _ } => None,
+            Self::Finished { .. } => None,
         }
     }
 }
@@ -136,7 +135,7 @@ impl Memory {
                 }
                 Some((Some(attempt), job)) => {
                     let until = now + LEASE;
-                    job.state = State::Waiting { visible: until, delivery: Some((delivery.clone(), until)) };
+                    job.state = State::Waiting { visible: until, delivery: Some(delivery.clone()) };
                     self.visible.insert((until, job.issued), id.clone());
                     let lease = Lease { id, delivery, attempt };
                     Some(Envelope { lease, enqueued: job.enqueued, headers: job.headers.clone(), payload: job.payload.clone() })
@@ -152,26 +151,23 @@ impl Memory {
 
     pub(crate) fn renew(&mut self, leases: Vec<Lease>, now: Instant) -> Vec<(Lease, Status)> {
         let renewed = |memory: &mut Self, lease: &Lease| {
-            let job = memory.held(lease, now)?;
-            let issued = job.issued;
-            match &mut job.state {
-                State::Waiting { visible, delivery: Some((_, until)) } => {
-                    let previous = mem::replace(visible, now + LEASE);
-                    *until = *visible;
-                    let renewed = *visible;
-                    memory.visible.remove(&(previous, issued));
-                    memory.visible.insert((renewed, issued), lease.id.clone());
-                    Some(())
-                }
-                State::Waiting { visible: _, delivery: None } | State::Finished { cause: _ } => None,
-            }
+            let job = memory.held(&lease.id, &lease.delivery, now)?;
+            let State::Waiting { visible, .. } = &mut job.state else { return None };
+            let (issued, renewed) = (job.issued, now + LEASE);
+            let prior = mem::replace(visible, renewed);
+            memory.visible.remove(&(prior, issued));
+            memory.visible.insert((renewed, issued), lease.id.clone());
+            Some(())
         };
-        leases.into_iter().map(|lease| (renewed(self, &lease).map_or(Status::Lost, |()| Status::Applied), lease)).map(|(status, lease)| (lease, status)).collect()
+        leases.into_iter().map(|lease| {
+            let status = renewed(self, &lease).map_or(Status::Lost, |()| Status::Applied);
+            (lease, status)
+        }).collect()
     }
 
     pub(crate) fn settle(&mut self, settlements: Vec<Settlement>, now: Instant) -> Vec<(Settlement, Status)> {
         let settled = |memory: &mut Self, end: &Settlement| {
-            let job = memory.held(&end.lease, now)?;
+            let job = memory.held(&end.lease.id, &end.lease.delivery, now)?;
             let unread = job.ops.len() > job.replayed;
             let next = match end.next {
                 Next::Done if unread => Next::Dead(Cause::Diverged),
@@ -184,7 +180,10 @@ impl Memory {
             }
             Some(())
         };
-        settlements.into_iter().map(|end| (settled(self, &end).map_or(Status::Lost, |()| Status::Applied), end)).map(|(status, end)| (end, status)).collect()
+        settlements.into_iter().map(|end| {
+            let status = settled(self, &end).map_or(Status::Lost, |()| Status::Applied);
+            (end, status)
+        }).collect()
     }
 
     // --- [JOURNAL]
@@ -224,18 +223,14 @@ impl Memory {
         now: Instant,
         decide: impl FnOnce(Option<Instant>) -> Result<Option<Instant>, Reply>,
     ) -> Result<Reply, WorkerError> {
-        let lease = Lease { id: id.to_owned(), delivery: delivery.to_owned(), attempt: NonZero::<u32>::MIN };
-        let job = self.held(&lease, now).ok_or_else(|| WorkerError::Unheld { id: lease.id, delivery: lease.delivery })?;
+        let job = self.held(id, delivery, now).ok_or_else(|| WorkerError::Unheld { id: id.to_owned(), delivery: delivery.to_owned() })?;
         let at = job.replayed;
-        let recorded = match job.ops.get_mut(at) {
-            Some(op) if op.kind != kind || op.name != name =>
-                Err(WorkerError::Diverged { id: id.to_owned(), recorded: Operation { kind: op.kind, name: op.name.clone() }, met: Operation { kind, name: name.to_owned() } }),
-            Some(op) => Ok(Some(mem::replace(&mut op.phase, Phase::Pending { deadline: None }))),
-            None => Ok(None),
-        }?;
-        let decided = match recorded {
-            Some(Phase::Completed(reply)) => Err(reply),
-            Some(Phase::Pending { deadline }) => decide(Some(deadline.unwrap_or(now))),
+        let operation = Operation { kind, name: name.to_owned() };
+        let decided = match job.ops.get(at) {
+            Some(Op { operation: prior, .. }) if *prior != operation =>
+                return Err(WorkerError::Diverged { id: id.to_owned(), recorded: prior.clone(), met: operation }),
+            Some(Op { phase: Phase::Completed(reply), .. }) => Err(reply.clone()),
+            Some(Op { phase: Phase::Pending { deadline }, .. }) => decide(*deadline),
             None => decide(None),
         };
         let (phase, answer, due) = match decided {
@@ -251,7 +246,7 @@ impl Memory {
         };
         job.replayed += usize::from(matches!(phase, Phase::Completed(_)));
         job.attempt -= u32::from(due.is_some());
-        let op = Op { kind, name: name.to_owned(), phase };
+        let op = Op { operation, phase };
         match job.ops.get_mut(at) {
             Some(held) => *held = op,
             None => job.ops.push(op),
@@ -267,12 +262,13 @@ impl Memory {
                 let event = entry.key();
                 let waiting = self.jobs.iter().filter(|(_, job)| {
                     let suspended = matches!(job.state, State::Waiting { visible: _, delivery: None });
-                    suspended && job.ops.iter().any(|op| op.kind == OperationKind::Wait && &op.name == event && matches!(op.phase, Phase::Pending { deadline: _ }))
+                    suspended && job.ops.iter().any(|op| op.operation.kind == OperationKind::Wait && &op.operation.name == event && matches!(op.phase, Phase::Pending { .. }))
                 });
-                let woken = waiting.map(|(id, _)| id.clone()).collect::<Vec<_>>();
+                let woken = waiting.filter_map(|(id, job)| Some((id.clone(), job.state.visible()?.min(now)))).collect::<Vec<_>>();
+                let count = woken.len();
                 entry.insert((now, payload));
-                woken.iter().for_each(|id| self.wake(id, now));
-                woken.len()
+                woken.into_iter().for_each(|(id, at)| self.wake(&id, at));
+                count
             }
         }
     }
@@ -283,14 +279,34 @@ impl Memory {
         self.sweep(now);
         let dead = self.finished.values().filter_map(|id| self.jobs.get(id).map(|job| (id, job)));
         let enveloped = dead.filter_map(|(id, job)| match job.state {
-            State::Finished { cause: Some(cause) } => {
+            State::Finished { cause: Some(cause), .. } => {
                 let headers = iter::chain(job.headers.clone(), [("dead".to_owned(), cause.to_string())]).collect();
                 let attempt = NonZero::new(job.attempt)?;
                 Some(Envelope { lease: Lease { id: id.clone(), delivery: String::new(), attempt }, enqueued: job.enqueued, headers, payload: job.payload.clone() })
             }
-            State::Finished { cause: None } | State::Waiting { visible: _, delivery: _ } => None,
+            State::Finished { cause: None, .. } | State::Waiting { visible: _, delivery: _ } => None,
         });
         enveloped.collect()
+    }
+
+    pub(crate) fn replay(&mut self, id: &str, now: Instant) -> Replay {
+        self.sweep(now);
+        match self.jobs.get_mut(id) {
+            Some(Job { issued, key, attempt, state: State::Finished { at, cause: Some(_) }, replayed, .. }) => {
+                match key.as_ref().and_then(|key| self.keys.get(key)) {
+                    Some(_) => Replay::KeyInUse,
+                    None => {
+                        self.keys.extend(key.iter().map(|key| (key.clone(), id.to_owned())));
+                        self.finished.remove(&(*at, *issued));
+                        *attempt = 0;
+                        *replayed = 0;
+                        self.wake(id, now);
+                        Replay::Queued
+                    }
+                }
+            }
+            Some(_) | None => Replay::Unavailable,
+        }
     }
 
     // --- [TRANSITIONS]
@@ -300,8 +316,8 @@ impl Memory {
         self.issued.to_string()
     }
 
-    fn held(&mut self, lease: &Lease, now: Instant) -> Option<&mut Job> {
-        self.jobs.get_mut(&lease.id).filter(|job| matches!(&job.state, State::Waiting { visible: _, delivery: Some((held, until)) } if *held == lease.delivery && *until > now))
+    fn held(&mut self, id: &str, delivery: &str, now: Instant) -> Option<&mut Job> {
+        self.jobs.get_mut(id).filter(|job| matches!(&job.state, State::Waiting { visible, delivery: Some(held) } if held == delivery && *visible > now))
     }
 
     fn wake(&mut self, id: &str, at: Instant) {
@@ -315,8 +331,8 @@ impl Memory {
     fn finish(&mut self, id: &str, cause: Option<Cause>, now: Instant) {
         self.jobs.get_mut(id).into_iter().for_each(|job| {
             job.state.visible().into_iter().for_each(|previous| drop(self.visible.remove(&(previous, job.issued))));
-            job.state = State::Finished { cause };
-            job.key.take().into_iter().for_each(|key| drop(self.keys.remove(&key)));
+            job.state = State::Finished { at: now, cause };
+            job.key.as_ref().into_iter().for_each(|key| drop(self.keys.remove(key)));
             self.finished.insert((now, job.issued), id.to_owned());
         });
     }
@@ -329,8 +345,8 @@ impl Memory {
                 .values()
                 .filter(|job| matches!(job.state, State::Waiting { visible: _, delivery: _ }))
                 .flat_map(|job| &job.ops)
-                .filter(|op| op.kind == OperationKind::Wait && matches!(op.phase, Phase::Pending { deadline: _ }))
-                .map(|op| op.name.as_str())
+                .filter(|op| op.operation.kind == OperationKind::Wait && matches!(op.phase, Phase::Pending { .. }))
+                .map(|op| op.operation.name.as_str())
                 .collect::<BTreeSet<_>>();
             self.events.retain(|name, (at, _)| *at >= horizon || awaited.contains(name.as_str()));
             mem::replace(&mut self.finished, kept).into_values().for_each(|id| drop(self.jobs.remove(&id)));

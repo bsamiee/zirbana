@@ -4,23 +4,23 @@ use std::collections::BTreeSet;
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::quoted;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 
 use super::body::body;
 use super::{Site, accepted, comment, differs, kept, kernel_path, key, named, omitted, picked, record, returns, typed, worded};
-use crate::description::{self, Builder, ParameterKind, RecordField};
-use crate::schema::{Field, Shape};
+use crate::declaration::{self, Builder, ParameterKind, RecordField};
+use crate::declaration::schema::{Field, Shape};
 
 // --- [SIGNATURES]
 
 fn documented(built: &Builder<'_>) -> js::Tokens {
-    let [arguments, _] = description::passed(&built.made);
+    let [arguments, _] = built.parameters();
     let parameters = arguments.iter().filter_map(|entry| {
         let parameter = match entry.kind {
             ParameterKind::Name { word: _, part } => part,
             ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => entry.key,
         };
-        let lines = description::lines(&entry.field.node);
+        let lines = declaration::lines(&entry.field.node);
         (!lines.is_empty()).then(|| format!("@param {parameter} {}", lines.join("\n")))
     });
     let parameters = parameters.collect::<Vec<_>>();
@@ -31,7 +31,7 @@ fn documented(built: &Builder<'_>) -> js::Tokens {
 fn options_shape(site: Site<'_, '_>, built: &Builder<'_>, options: &[&RecordField<'_>], narrowed: &[&str]) -> Option<(js::Tokens, bool)> {
     fn field_entry<'field>(site: Site<'_, '_>, entry: &'field RecordField<'field>, narrowed: &[&str]) -> (&'field str, Vec<Cow<'field, str>>, bool, js::Tokens) {
         let required = entry.field.required;
-        (entry.key, description::lines(&entry.field.node), required, accepted(site, entry.key, &entry.field, narrowed))
+        (entry.key, declaration::lines(&entry.field.node), required, accepted(site, entry.key, &entry.field, narrowed))
     }
 
     options.first()?;
@@ -39,7 +39,7 @@ fn options_shape(site: Site<'_, '_>, built: &Builder<'_>, options: &[&RecordFiel
     let built_shape = built.owner.filter(|owner| !site.named.contains(owner)).and_then(|owner| {
         let inherited = options.iter().filter(|entry| !narrowed.contains(&entry.key) && !differs(site.read, &entry.field.node)).map(|entry| entry.key).collect::<BTreeSet<_>>();
         inherited.first()?;
-        let dropped = description::placing(&built.made).iter().map(|entry| entry.key).filter(|field| !inherited.contains(field)).collect::<Vec<_>>();
+        let dropped = declaration::placing(&built.made).iter().map(|entry| entry.key).filter(|field| !inherited.contains(field)).collect::<Vec<_>>();
         let overrides = options.iter().filter(|entry| !inherited.contains(entry.key)).map(|entry| field_entry(site, entry, narrowed)).collect::<Vec<_>>();
         let base = if dropped.is_empty() { named(site, owner) } else { omitted(&named(site, owner), dropped) };
         Some(if overrides.is_empty() { base } else { quote!($base & $(record(overrides))) })
@@ -57,23 +57,33 @@ pub(super) fn function(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&s
     fn worded_unit(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>, unit: (&str, Option<&str>), argument: &str, placed: &Field<'_>) -> js::Tokens {
         let (name, (tag, said)) = (built.name, unit);
         let exported = if site.module.vendor().is_none() { "export " } else { "" };
-        let [_, options] = description::passed(&built.made);
+        let [_, options] = built.parameters();
         let (returns, documented, value, tagged) = (returns(site, built), documented(built), body(site, built), worded(site, tag));
         let ty = accepted(site, argument, placed, &[]);
         let shape = options_shape(site, built, &options, &[]).map(|(taken, _)| taken);
         let declared = shape.as_ref().zip(alias).map(|(taken, alias_name)| quote!(type $alias_name = $taken;));
         let taken = alias.filter(|_| shape.is_some()).map_or_else(|| shape.clone(), |alias_name| Some(quote!($alias_name)));
-        let named_options = taken.as_ref().map(|options_ty| match description::exclusive(site.read, built, argument) {
+        let named_options = taken.as_ref().map(|options_ty| match declaration::exclusive(site.read, built, argument) {
             Some(field) => quote!($options_ty & { readonly $(key(field))?: never }),
             None => quote!($options_ty),
         });
-        let alone = taken.as_ref().filter(|_| !options.is_empty()).map(|options_ty| {
-            let clauses = options.iter().map(|entry| quote!(Required<Pick<$options_ty, $(quoted(entry.key))>>));
-            let present = if options.len() == 1 { quote!($(for clause in clauses => $clause)) } else { quote!(($(for clause in clauses join ($[' ']|$[' ']) => $clause))) };
+        let (dependent, independent): (Vec<_>, Vec<_>) = options.iter().map(|entry| entry.key).partition_map(|field| {
+            match declaration::requires_argument(site.read, built, field, argument) {
+                true => Either::Left(field),
+                false => Either::Right(field),
+            }
+        });
+        let options_only = taken.as_ref().filter(|_| !placed.required).map(|ty| match dependent.as_slice() {
+            [] => ty.clone(),
+            fields => quote!($ty & { $(for &field in fields => readonly $(key(field))?: never;) }),
+        });
+        let alone = options_only.as_ref().filter(|_| !independent.is_empty()).map(|options_ty| {
+            let clauses = independent.iter().map(|&field| quote!(Required<Pick<$options_ty, $(quoted(field))>>));
+            let present = if independent.len() == 1 { quote!($(for clause in clauses => $clause)) } else { quote!(($(for clause in clauses join ($[' ']|$[' ']) => $clause))) };
             quote!($(exported)function $name(options: $options_ty & $present): $(&returns);)
         });
-        let widened = taken.as_ref().map(|options_ty| quote!($(exported)function $name(options: $options_ty): $(&tagged) | $(&returns);));
-        let rebound = taken.as_ref().map(|_| quote!(if (typeof $argument === "object"$(if placed.nullable => $[' ']&& $argument !== null)) [$argument, options] = [undefined, $argument];));
+        let widened = options_only.as_ref().map(|options_ty| quote!($(exported)function $name(options: $options_ty): $(&tagged) | $(&returns);));
+        let rebound = options_only.map(|_| quote!(if (typeof $argument === "object"$(if placed.nullable => $[' ']&& $argument !== null)) [$argument, options] = [undefined, $argument];));
         let inner = built.form.iter().find_map(|node| match &node.shape {
             Shape::Record(entries) => entries.get(tag),
             Shape::Null
@@ -96,7 +106,7 @@ pub(super) fn function(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&s
             $(exported)function $name($argument: $(&ty)$(if let Some(options_ty) = &named_options { , options?: $options_ty })): $filled;
             $alone
             $widened
-            $(exported)function $name($argument?: $(&ty)$(if let Some(options_ty) = &taken { $[' ']| $options_ty, options: $options_ty = {} })): $(&tagged) | $(&returns) {
+            $(exported)function $name($argument?: $(&ty)$(if let Some(options_ty) = &taken { $(if !placed.required { $[' ']| $options_ty }), options: $options_ty = {} })): $(&tagged) | $(&returns) {
                 $rebound
                 $value
             }
@@ -104,7 +114,7 @@ pub(super) fn function(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&s
     }
 
     fn structured(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>) -> js::Tokens {
-        let [arguments, options] = description::passed(&built.made);
+        let [arguments, options] = built.parameters();
         let name = built.name;
         let exported = if site.module.vendor().is_none() { "export " } else { "" };
         let documented = documented(built);
@@ -191,8 +201,8 @@ pub(super) fn function(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&s
         }
     }
 
-    let [arguments, _] = description::passed(&built.made);
-    match (description::said(&built.made), arguments.first()) {
+    let [arguments, _] = built.parameters();
+    match (declaration::said(&built.made), arguments.first()) {
         (Some(unit), Some(argument)) => worded_unit(site, built, alias, unit, argument.key, &argument.field),
         (Some(_) | None, _) => structured(site, built, alias),
     }

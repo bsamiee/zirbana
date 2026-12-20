@@ -58,8 +58,9 @@ dependencies = [
 
 [[package]]
 name = "age"
-version = "0.12.1"
-source = "git+https://github.com/str4d/rage?rev=11c93ccd835302b94cacda33c480dc0327ac40b6#11c93ccd835302b94cacda33c480dc0327ac40b6"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95f35d5e320f07d2c0119da5394661991ec1044b79501ba52df3605b3da22b28"
 dependencies = [
  "age-core",
  "base64 0.23.1",
@@ -78,8 +79,9 @@ dependencies = [
  "pin-project",
  "rand 0.10.5",
  "rust-embed",
+ "salsa20",
  "scrypt",
- "sha2",
+ "sha2 0.11.3",
  "sha3",
  "subtle",
  "x25519-dalek",
@@ -88,8 +90,9 @@ dependencies = [
 
 [[package]]
 name = "age-core"
-version = "0.12.0"
-source = "git+https://github.com/str4d/rage?rev=11c93ccd835302b94cacda33c480dc0327ac40b6#11c93ccd835302b94cacda33c480dc0327ac40b6"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fec8d9af92971545a2b51441bc3d88350efc5ef4b66ab09217fb6837f44c577"
 dependencies = [
  "base64ct",
  "bech32",
@@ -101,7 +104,7 @@ dependencies = [
  "nom 8.0.0",
  "rand 0.10.5",
  "secrecy",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -401,6 +404,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-s3-transfer"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37aed0b1349a8635f3960460e53d8ac71e96ea7fe44a0a9a2379f01303777cc0"
+dependencies = [
+ "arc-swap",
+ "aws-config",
+ "aws-runtime",
+ "aws-sdk-s3",
+ "aws-smithy-checksums",
+ "aws-smithy-dns",
+ "aws-smithy-execution",
+ "aws-smithy-http-client",
+ "aws-smithy-managed-http",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "bytes-utils",
+ "crossbeam-skiplist",
+ "crossbeam-utils",
+ "fastrand 2.5.0",
+ "futures-util",
+ "http-body",
+ "libc",
+ "nix",
+ "parking_lot 0.12.5",
+ "path-clean",
+ "pin-project-lite",
+ "rustix",
+ "same-file",
+ "smallvec",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "aws-sdk-cloudwatch"
 version = "1.149.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -425,6 +469,29 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
+name = "aws-sdk-costexplorer"
+version = "1.147.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db4ee590ab012df9232b7ebd52f5649fffbd60a7c6647b93558ee752793bec43"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand 2.5.0",
  "regex-lite",
  "tracing",
 ]
@@ -585,7 +652,7 @@ dependencies = [
  "lru",
  "percent-encoding",
  "regex-lite",
- "sha2",
+ "sha2 0.11.3",
  "tracing",
  "url",
 ]
@@ -697,14 +764,19 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "bytes",
+ "crypto-bigint",
+ "ecdsa",
  "form_urlencoded",
  "hex",
  "hmac 0.13.0",
  "http",
+ "p256",
  "percent-encoding",
- "sha2",
+ "sha2 0.11.3",
+ "subtle",
  "time",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -749,7 +821,7 @@ dependencies = [
  "md-5",
  "pin-project-lite",
  "sha1 0.11.0",
- "sha2",
+ "sha2 0.11.3",
  "tracing",
 ]
 
@@ -772,6 +844,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-smithy-dns"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8d4cc6a9bf53a98c27bb389ab33c6440e3261c3f23ff74885187b301a9098b5"
+dependencies = [
+ "aws-smithy-runtime-api",
+ "hickory-resolver",
+ "tokio",
+]
+
+[[package]]
 name = "aws-smithy-eventstream"
 version = "0.61.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -780,6 +863,16 @@ dependencies = [
  "aws-smithy-types",
  "bytes",
  "crc32fast",
+]
+
+[[package]]
+name = "aws-smithy-execution"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0fc59ba849ab38686e8a8513464e6ce9a0f23c702c37a278cd6c0f9b9ca63e0"
+dependencies = [
+ "aws-smithy-topology",
+ "tokio",
 ]
 
 [[package]]
@@ -839,6 +932,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-smithy-managed-http"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3d1cecb90e8b5bc45e44ad370e895df1f9a6cc85fb31d6f08c139d120e7685b"
+dependencies = [
+ "aws-smithy-execution",
+ "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "fastrand 2.5.0",
+]
+
+[[package]]
 name = "aws-smithy-observability"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -870,6 +976,7 @@ checksum = "9a0aa448e497e9ca19e484e9625861669e3ab69b783d74e6899948f8cecf3936"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-http",
+ "aws-smithy-http-client",
  "aws-smithy-observability",
  "aws-smithy-runtime-api",
  "aws-smithy-schema",
@@ -921,6 +1028,15 @@ dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "http",
+]
+
+[[package]]
+name = "aws-smithy-topology"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ba5cdde3eed0cd2022010e955af328b2daee891d3093073d1b8f8709973e554"
+dependencies = [
+ "many_cpus",
 ]
 
 [[package]]
@@ -981,10 +1097,13 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -992,7 +1111,11 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1226,7 +1349,7 @@ checksum = "144e573728da132683b9488acd528274c790e07fc06ff81ee29f9d8f8b1041e0"
 dependencies = [
  "blowfish",
  "pbkdf2 0.13.0",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1740,6 +1863,15 @@ checksum = "7c74b8349d32d297c9134b8c88677813a227df8f779daa29bfc29c183fe3dca6"
 
 [[package]]
 name = "convert_case"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec182b0ca2f35d8fc196cf3404988fd8b8c739a4d270ff118a398feb0cbec1ca"
+dependencies = [
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
@@ -1809,6 +1941,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "cpulist"
+version = "1.1.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "416f10a61d69c088d7a49da0992f93886fc6f475da48b2329e900ecdde50cfed"
+dependencies = [
+ "itertools 0.16.0",
+ "new_zealand",
+ "ohno",
 ]
 
 [[package]]
@@ -1894,6 +2037,16 @@ version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-skiplist"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df29de440c58ca2cc6e587ec3d22347551a32435fbde9d2bff64e78a9ffa151b"
+dependencies = [
+ "crossbeam-epoch",
  "crossbeam-utils",
 ]
 
@@ -2300,6 +2453,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
+name = "dtoa"
+version = "1.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c3cf4824e2d5f025c7b531afcb2325364084a16806f6d47fbc1f5fbd9960590"
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2346,7 +2505,7 @@ dependencies = [
  "ed25519",
  "rand_core 0.10.1",
  "serde",
- "sha2",
+ "sha2 0.11.3",
  "signature",
  "subtle",
  "zeroize",
@@ -2649,6 +2808,12 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "folo_ffi"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69f23613736875af86b64a6d01eb250229c931baa9f3befbdae33f83c9d43666"
 
 [[package]]
 name = "foreign-types"
@@ -3219,6 +3384,7 @@ dependencies = [
  "gix-macros",
  "gix-utils",
  "sha1dc",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -3792,7 +3958,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -4062,6 +4228,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4106,11 +4281,21 @@ dependencies = [
 
 [[package]]
 name = "hashlink"
-version = "0.12.3"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
 dependencies = [
- "hashbrown 0.17.2",
+ "hashbrown 0.16.1",
+]
+
+[[package]]
+name = "heapless"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -4169,6 +4354,7 @@ dependencies = [
  "prefix-trie",
  "rand 0.10.5",
  "ring",
+ "serde",
  "thiserror 2.0.21",
  "tinyvec",
  "tracing",
@@ -4194,6 +4380,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "rand 0.10.5",
  "resolv-conf",
+ "serde",
  "smallvec",
  "system-configuration",
  "thiserror 2.0.21",
@@ -4242,6 +4429,7 @@ checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
 dependencies = [
  "aead",
  "chacha20poly1305",
+ "curve25519-dalek",
  "hkdf",
  "hybrid-array",
  "ml-kem",
@@ -4249,12 +4437,13 @@ dependencies = [
  "p384",
  "p521",
  "rand_core 0.10.1",
- "sha2",
+ "sha2 0.11.3",
  "sha3",
  "shake",
  "subtle",
  "turboshake",
  "x-wing",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -4298,6 +4487,16 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+]
+
+[[package]]
+name = "http-serde"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f056c8559e3757392c8d091e796416e4649d8e49e88b8d76df6c002f05027fd"
+dependencies = [
+ "http",
+ "serde",
 ]
 
 [[package]]
@@ -4375,6 +4574,7 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
+ "log",
  "rustls",
  "rustls-native-certs",
  "tokio",
@@ -4783,6 +4983,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4813,10 +5022,12 @@ dependencies = [
  "jiff-core 1.1.1",
  "jiff-static 1.1.1",
  "jiff-tzdb-platform 1.0.0",
+ "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -5082,6 +5293,7 @@ version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
+ "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -5156,6 +5368,35 @@ dependencies = [
  "cc",
  "libc",
  "pkg-config",
+]
+
+[[package]]
+name = "many_cpus"
+version = "2.4.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e9198cbdce622962e6ed4613fe33aada710a51548f7a926eb92b6a8bdbaf038"
+dependencies = [
+ "many_cpus_impl",
+]
+
+[[package]]
+name = "many_cpus_impl"
+version = "2.4.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aca8183316dce060bfd11c2c99d098bc00ce686e1c6f0db00f1be11f3b2dc7b"
+dependencies = [
+ "cpulist",
+ "derive_more",
+ "foldhash 0.2.0",
+ "folo_ffi",
+ "heapless",
+ "itertools 0.15.0",
+ "libc",
+ "new_zealand",
+ "nonempty",
+ "rand 0.10.5",
+ "smallvec",
+ "windows",
 ]
 
 [[package]]
@@ -5385,6 +5626,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
+name = "new_zealand"
+version = "1.0.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e3896fb6ae31a58bd9b3644722ced19c83b32ae380d441ea242ba8e4e0abd58"
+
+[[package]]
 name = "nix"
 version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5580,7 +5827,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tower",
@@ -5607,6 +5854,78 @@ dependencies = [
  "strum 0.27.2",
  "strum_macros 0.27.2",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "octocrab"
+version = "0.55.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06299e7811ad1381cb4efb31417b86e890203a3e99b735ecae62abe52ef3cdba"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "bytes",
+ "cargo_metadata",
+ "cfg-if",
+ "futures",
+ "getrandom 0.2.17",
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "http-body",
+ "http-body-util",
+ "http-serde",
+ "hyper",
+ "hyper-rustls",
+ "hyper-timeout",
+ "hyper-util",
+ "jiff 1.1.1",
+ "percent-encoding",
+ "pin-project",
+ "reqwest 0.13.5",
+ "rustls",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "snafu",
+ "tokio",
+ "tower",
+ "tower-http",
+ "url",
+ "web-time",
+]
+
+[[package]]
+name = "ohno"
+version = "0.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c95e897d481f32f97d545789383effbe1ced9e9ddeaae0ef1d38327d229ac69d"
+dependencies = [
+ "ohno_macros",
+ "typeid",
+]
+
+[[package]]
+name = "ohno_macros"
+version = "0.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fc22ab93ce1fd5ec95e065320ee4debf24349e19b19192767ab83b004738064"
+dependencies = [
+ "ohno_macros_impl",
+]
+
+[[package]]
+name = "ohno_macros_impl"
+version = "0.5.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab8fd31071be9d00b7cba5c5be4bbd8bb853cfaeaf275fd1f310436c42a44f0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5723,9 +6042,14 @@ version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
 dependencies = [
+ "base64 0.22.1",
+ "const-hex",
  "opentelemetry",
  "opentelemetry_sdk",
  "prost",
+ "serde",
+ "tonic",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -5775,7 +6099,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -5789,7 +6113,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -5803,7 +6127,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -5819,7 +6143,7 @@ dependencies = [
  "futures",
  "log",
  "rand 0.10.5",
- "sha2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "windows",
@@ -5891,6 +6215,18 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
+name = "path-clean"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17359afc20d7ab31fdb42bb844c8b3bb1dabd7dcf7e68428492da7f16966fcef"
 
 [[package]]
 name = "pbkdf2"
@@ -6007,7 +6343,7 @@ dependencies = [
  "pbkdf2 0.13.0",
  "rand_core 0.10.1",
  "scrypt",
- "sha2",
+ "sha2 0.11.3",
  "spki",
 ]
 
@@ -6155,6 +6491,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc-macro-error"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da25490ff9892aab3fcf7c36f08cfb902dd3e71ca0f9f9517bea02a73a5ce38c"
+dependencies = [
+ "proc-macro-error-attr",
+ "proc-macro2",
+ "quote",
+ "syn 1.0.109",
+ "version_check",
+]
+
+[[package]]
+name = "proc-macro-error-attr"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1be40180e52ecc98ad80b184934baf3d0d29f979574e439af5a55274b35f869"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "version_check",
+]
+
+[[package]]
 name = "proc-macro-error-attr3"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6261,6 +6621,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-client"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f021d42d29841d029b61b45a25a7ef94feaf1d744913e59665103333a56045b8"
+dependencies = [
+ "dtoa",
+ "itoa",
+ "parking_lot 0.12.5",
+ "prometheus-client-derive-encode",
+]
+
+[[package]]
+name = "prometheus-client-derive-encode"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01e34894696ff94f64a20c2c373a6440903e9c2789a303d68ec6e6f953f890e4"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "proptest"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6293,7 +6676,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -6786,6 +7169,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmcp"
+version = "3.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0bd0df65c02a8f9ea22a93879a9dffb1636f1ec5fb248b932067c1f2d7e7e50"
+dependencies = [
+ "futures",
+ "indexmap 2.15.0",
+ "jiff 1.1.1",
+ "libc",
+ "pastey",
+ "percent-encoding",
+ "pin-project-lite",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unicode-general-category",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "rsa"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6800,7 +7208,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2",
+ "sha2 0.11.3",
  "signature",
  "spki",
  "zeroize",
@@ -6912,7 +7320,7 @@ dependencies = [
  "scrypt",
  "sec1",
  "sha1 0.11.0",
- "sha2",
+ "sha2 0.11.3",
  "sha3",
  "signature",
  "spki",
@@ -6981,7 +7389,7 @@ version = "8.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
- "sha2",
+ "sha2 0.11.3",
  "walkdir",
 ]
 
@@ -7045,6 +7453,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -7233,7 +7642,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2 0.13.0",
  "salsa20",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -7456,6 +7865,15 @@ dependencies = [
 
 [[package]]
 name = "serde_spanned"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "serde_spanned"
 version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
@@ -7571,6 +7989,17 @@ name = "sha1dc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c5b0ebf6537e3e8db8bb7d21ecb6d7399738c953c757945c6b95e46c4e95df7b"
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
 
 [[package]]
 name = "sha2"
@@ -7696,6 +8125,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "snafu"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e84b3f4eacbf3a1ce05eac6763b4d629d60cbc94d632e4092c54ade71f1e1a2"
+dependencies = [
+ "snafu-derive",
+]
+
+[[package]]
+name = "snafu-derive"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7754,7 +8204,8 @@ dependencies = [
 [[package]]
 name = "sqlx"
 version = "0.9.1"
-source = "git+https://github.com/transact-rs/sqlx?rev=af2b683a30#af2b683a30e0612656f3ccbf04aa05851586202d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edb1dddfbdfe5fb99dba0541a87b2edb8adbd59e45815db22d32d4fbbb8813dd"
 dependencies = [
  "sqlx-core",
  "sqlx-macros",
@@ -7766,7 +8217,8 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.9.1"
-source = "git+https://github.com/transact-rs/sqlx?rev=af2b683a30#af2b683a30e0612656f3ccbf04aa05851586202d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08f9787cc5aff062567dea2205f8ae37a617b04342633ab4f74944858ea6072"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -7779,7 +8231,7 @@ dependencies = [
  "futures-intrusive",
  "futures-io",
  "futures-util",
- "hashbrown 0.17.2",
+ "hashbrown 0.16.1",
  "hashlink",
  "indexmap 2.15.0",
  "log",
@@ -7788,7 +8240,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
@@ -7801,7 +8253,8 @@ dependencies = [
 [[package]]
 name = "sqlx-macros"
 version = "0.9.1"
-source = "git+https://github.com/transact-rs/sqlx?rev=af2b683a30#af2b683a30e0612656f3ccbf04aa05851586202d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf62c58a1e7fd6031ee684eee21d07572f5aebe71c273a01ae4f04eeeba47c47"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7813,7 +8266,8 @@ dependencies = [
 [[package]]
 name = "sqlx-macros-core"
 version = "0.9.1"
-source = "git+https://github.com/transact-rs/sqlx?rev=af2b683a30#af2b683a30e0612656f3ccbf04aa05851586202d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1ff75c9d609ac84aa8a3e0d92b5c0c54bf541a7f70db492fb40c9a4bea792c8"
 dependencies = [
  "cfg-if",
  "dotenvy",
@@ -7824,7 +8278,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "sqlx-core",
  "sqlx-mysql",
  "sqlx-postgres",
@@ -7837,7 +8291,8 @@ dependencies = [
 [[package]]
 name = "sqlx-mysql"
 version = "0.9.1"
-source = "git+https://github.com/transact-rs/sqlx?rev=af2b683a30#af2b683a30e0612656f3ccbf04aa05851586202d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19eeb93b96eb10a3a59dfb436f3daf87d2fc41168ed9e9dc153ec8257dd6a761"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",
@@ -7853,7 +8308,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sha1 0.11.0",
- "sha2",
+ "sha2 0.11.3",
  "sqlx-core",
  "thiserror 2.0.21",
  "tracing",
@@ -7862,7 +8317,8 @@ dependencies = [
 [[package]]
 name = "sqlx-postgres"
 version = "0.9.1"
-source = "git+https://github.com/transact-rs/sqlx?rev=af2b683a30#af2b683a30e0612656f3ccbf04aa05851586202d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0e9e02f764a1fe640eeefc8eb33eeddd274204654ec9f2db8ff851a1dee2364"
 dependencies = [
  "atoi",
  "base64 0.22.1",
@@ -7884,7 +8340,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "smallvec",
  "sqlx-core",
  "stringprep",
@@ -7896,7 +8352,8 @@ dependencies = [
 [[package]]
 name = "sqlx-sqlite"
 version = "0.9.1"
-source = "git+https://github.com/transact-rs/sqlx?rev=af2b683a30#af2b683a30e0612656f3ccbf04aa05851586202d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88b6b78a34ddcb1db4046d462db8f79cee811019d7297b99fca8fac5de26672e"
 dependencies = [
  "atoi",
  "flume",
@@ -7982,7 +8439,7 @@ dependencies = [
  "rsa",
  "sec1",
  "sha1 0.11.0",
- "sha2",
+ "sha2 0.11.3",
  "signature",
  "ssh-cipher",
  "ssh-encoding",
@@ -7994,6 +8451,20 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "static-toml"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4df9e050de84b640ece7b8959a4a040600598c15f007bb39a7eeefe52f7a8cf"
+dependencies = [
+ "convert_case 0.6.0",
+ "proc-macro-error",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "toml 0.8.23",
+]
 
 [[package]]
 name = "stringprep"
@@ -8056,6 +8527,16 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "syn"
+version = "1.0.109"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b64191b275b66ffe2469e8af2c1cfe3bafa67b529ead792a6d0160888b4237"
+dependencies = [
+ "proc-macro2",
+ "unicode-ident",
+]
 
 [[package]]
 name = "syn"
@@ -8388,17 +8869,38 @@ dependencies = [
 
 [[package]]
 name = "toml"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+dependencies = [
+ "serde",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
+]
+
+[[package]]
+name = "toml"
 version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap 2.15.0",
  "serde_core",
- "serde_spanned",
- "toml_datetime",
+ "serde_spanned 1.1.3",
+ "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
  "toml_writer",
- "winnow",
+ "winnow 1.0.5",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -8411,13 +8913,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_edit"
+version = "0.22.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+dependencies = [
+ "indexmap 2.15.0",
+ "serde",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
+ "toml_write",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.22+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
+dependencies = [
+ "indexmap 2.15.0",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_parser",
+ "toml_writer",
+ "winnow 1.0.5",
+]
+
+[[package]]
 name = "toml_parser"
 version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
- "winnow",
+ "winnow 1.0.5",
 ]
+
+[[package]]
+name = "toml_write"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "toml_writer"
@@ -8469,6 +9004,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-types"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f68be3fbf54710917e84ef13628b1ac0fdf106947d95308633c7c3560f770b6"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8502,6 +9048,7 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
  "url",
 ]
 
@@ -8756,6 +9303,12 @@ name = "unicode-bom"
 version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7eec5d1121208364f6793f7d2e222bf75a915c19557537745b195b253dd64217"
+
+[[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
 
 [[package]]
 name = "unicode-ident"
@@ -9042,6 +9595,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
+ "serde",
  "wasm-bindgen",
 ]
 
@@ -9265,6 +9819,15 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
@@ -9347,9 +9910,21 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winnow"
+version = "0.7.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "winreg"
@@ -9438,20 +10013,25 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "atomic-write-file",
+ "cargo_metadata",
  "clap",
  "fs-err",
  "ignore",
  "nonempty-collections",
  "oci-spec",
- "proc-macro2",
  "schemars 1.2.3",
+ "secrecy",
+ "semver",
  "serde_json",
- "serde_path_to_error",
- "syn 3.0.10",
  "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
  "validated",
  "zirbana-codegen",
  "zirbana-document",
+ "zirbana-image",
 ]
 
 [[package]]
@@ -9645,22 +10225,25 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
- "itertools",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "jsonrpsee-types",
  "nodejs-semver",
  "nonempty-collections",
  "oci-client",
  "oci-spec",
+ "octocrab",
  "plist",
  "proptest",
  "rand 0.10.5",
  "rcgen",
  "redis",
  "reqwest 0.13.5",
+ "rmcp",
  "rstest",
  "russh",
  "rustix",
+ "schemars 1.2.3",
  "secrecy",
  "semver",
  "serde",
@@ -9675,8 +10258,11 @@ dependencies = [
  "thiserror 2.0.21",
  "tiny_http",
  "tokio",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
+ "tracing",
  "tracing-subscriber",
+ "uuid",
  "zirbana-codegen",
  "zirbana-deployment",
  "zirbana-docker",
@@ -9701,15 +10287,14 @@ dependencies = [
  "derive_more",
  "genco",
  "heck",
- "itertools",
- "jsonc-parser",
+ "itertools 0.15.0",
  "nonempty-collections",
  "petgraph",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
- "sysexits",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "validated",
@@ -9720,23 +10305,36 @@ dependencies = [
 name = "zirbana-deployment"
 version = "0.0.0"
 dependencies = [
- "age",
  "atomic-write-file",
+ "aws-s3-transfer",
+ "aws-sdk-s3",
  "backon",
+ "base64 0.22.1",
  "bollard",
+ "bytes",
  "bytesize",
  "cargo_metadata",
  "derive_more",
  "fs-err",
  "futures",
+ "gix",
  "hex",
  "hmac-sha256",
- "itertools",
+ "ipnet",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "jsonrpsee-types",
  "nonempty-collections",
  "oci-spec",
+ "octocrab",
+ "opentelemetry",
+ "opentelemetry-proto",
+ "opentelemetry-semantic-conventions",
+ "percent-encoding",
  "rand 0.10.5",
+ "reqwest 0.13.5",
+ "russh",
+ "rust_decimal",
  "rustix",
  "secrecy",
  "semver",
@@ -9744,12 +10342,18 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "serde_path_to_error",
+ "serde_with",
  "shlex",
+ "sqlx",
+ "strum 0.28.0",
  "sysexits",
+ "sysinfo",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "validated",
  "zirbana-codegen",
  "zirbana-docker",
@@ -9758,6 +10362,7 @@ dependencies = [
  "zirbana-machine",
  "zirbana-metrics",
  "zirbana-plan",
+ "zirbana-session",
  "zirbana-shares",
  "zirbana-ssh",
  "zirbana-state",
@@ -9773,7 +10378,6 @@ dependencies = [
  "atomic-write-file",
  "backon",
  "bollard",
- "bollard-stubs",
  "bytesize",
  "camino",
  "derive_more",
@@ -9788,7 +10392,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
- "itertools",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "nonempty-collections",
  "oci-spec",
@@ -9803,6 +10407,7 @@ dependencies = [
  "serde_path_to_error",
  "shlex",
  "smol-tar",
+ "static-toml",
  "sysexits",
  "tar",
  "tempfile",
@@ -9828,7 +10433,7 @@ dependencies = [
  "hmac-sha256",
  "http",
  "ipnet",
- "itertools",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "nonempty-collections",
  "nutype",
@@ -9840,6 +10445,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "static-toml",
  "strum 0.28.0",
  "thiserror 2.0.21",
  "url",
@@ -9860,10 +10466,9 @@ dependencies = [
  "gix",
  "hex",
  "hmac-sha256",
- "http",
  "hyper",
  "hyper-util",
- "itertools",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "jsonc-parser",
  "nodejs-semver",
@@ -9882,8 +10487,10 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "shlex",
+ "static-toml",
  "sysctl",
  "sysexits",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -9896,7 +10503,6 @@ dependencies = [
  "validated",
  "zirbana-docker",
  "zirbana-document",
- "zirbana-plan",
  "zirbana-ssh",
 ]
 
@@ -9904,10 +10510,18 @@ dependencies = [
 name = "zirbana-machine"
 version = "0.0.0"
 dependencies = [
+ "bollard",
+ "bytesize",
  "futures",
- "nonempty-collections",
+ "ipnet",
+ "oci-spec",
  "semver",
+ "serde",
+ "serde_json",
+ "strum 0.28.0",
+ "sysexits",
  "thiserror 2.0.21",
+ "uuid",
  "zirbana-docker",
  "zirbana-ssh",
 ]
@@ -9916,22 +10530,30 @@ dependencies = [
 name = "zirbana-metrics"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "bollard",
- "bollard-stubs",
+ "flate2",
  "futures",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
- "opentelemetry_sdk",
  "percent-encoding",
+ "prometheus-client",
  "prost",
  "reqwest 0.13.5",
  "serde",
+ "serde_json",
+ "sqlx",
+ "strum 0.28.0",
  "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+ "tonic-types",
+ "tracing",
  "url",
- "zirbana-docker",
- "zirbana-document",
+ "uuid",
 ]
 
 [[package]]
@@ -9941,13 +10563,16 @@ dependencies = [
  "derive_more",
  "hex",
  "hmac-sha256",
- "itertools",
+ "ipnet",
+ "itertools 0.15.0",
  "microlp",
  "nonempty-collections",
  "num-integer",
  "num-traits",
  "petgraph",
+ "rust_decimal",
  "secrecy",
+ "serde",
  "thiserror 2.0.21",
  "url",
  "zirbana-document",
@@ -9957,27 +10582,18 @@ dependencies = [
 name = "zirbana-session"
 version = "0.0.0"
 dependencies = [
- "derive_more",
- "fs-err",
  "futures",
  "hex",
  "hmac-sha256",
  "jsonrpsee-types",
- "nonempty-collections",
- "rustix",
- "secrecy",
  "serde",
  "serde_json",
- "sysexits",
- "sysinfo",
+ "serde_path_to_error",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
- "zirbana-deployment",
- "zirbana-docker",
  "zirbana-document",
- "zirbana-plan",
 ]
 
 [[package]]
@@ -9994,7 +10610,7 @@ dependencies = [
  "hex",
  "hmac-sha256",
  "ignore",
- "itertools",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "nonempty-collections",
  "redis",
@@ -10011,7 +10627,6 @@ dependencies = [
  "url",
  "validated",
  "zirbana-document",
- "zirbana-plan",
  "zirbana-worker",
 ]
 
@@ -10030,7 +10645,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "zirbana-document",
  "zirbana-terminal",
 ]
 
@@ -10040,18 +10654,19 @@ version = "0.0.0"
 dependencies = [
  "age",
  "atomic-write-file",
- "aws-config",
  "aws-sdk-s3",
- "aws-smithy-http-client",
- "aws-types",
  "base64 0.22.1",
  "derive_more",
  "fs-err",
+ "gix-hash",
  "hex",
+ "hmac-sha256",
  "http",
- "itertools",
+ "ipnet",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "nonempty-collections",
+ "oci-spec",
  "rand 0.10.5",
  "rustix",
  "secrecy",
@@ -10060,13 +10675,13 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "socket2",
  "strum 0.28.0",
  "sysexits",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
  "zirbana-document",
- "zirbana-plan",
 ]
 
 [[package]]
@@ -10083,7 +10698,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "itertools",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "nonempty-collections",
  "plist",
@@ -10119,12 +10734,14 @@ version = "0.0.0"
 dependencies = [
  "aws-config",
  "aws-sdk-cloudwatch",
+ "aws-sdk-costexplorer",
  "aws-sdk-ec2",
  "aws-sdk-pricing",
  "aws-sdk-rds",
  "aws-sdk-route53",
  "aws-sdk-s3",
  "aws-sdk-servicequotas",
+ "aws-sdk-sts",
  "aws-smithy-http-client",
  "aws-types",
  "azure_core 1.2.0-beta.2",
@@ -10133,20 +10750,23 @@ dependencies = [
  "azure_mgmt_dns",
  "azure_mgmt_network",
  "azure_mgmt_postgresql",
+ "base64 0.22.1",
  "bytes",
  "bytesize",
+ "chrono",
  "derive_more",
  "futures",
  "google-cloud-auth",
  "google-cloud-compute-v1",
  "google-cloud-dns-v1",
  "google-cloud-gax",
+ "google-cloud-lro",
  "google-cloud-monitoring-v3",
  "google-cloud-sql-v1",
  "google-cloud-wkt",
  "hickory-resolver",
  "ipnet",
- "itertools",
+ "itertools 0.15.0",
  "jiff 1.1.1",
  "oci-spec",
  "openssl",
@@ -10161,6 +10781,7 @@ dependencies = [
  "sysexits",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
  "zirbana-document",
 ]
 

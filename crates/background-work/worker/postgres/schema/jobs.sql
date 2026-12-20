@@ -95,6 +95,26 @@ create or replace function zirbana.bury(id uuid, cause zirbana.cause) returns vo
         where j.id = bury.id
 $$;
 
+create or replace function zirbana.dead(name text, wanted int)
+    returns table (id text, delivery text, attempt int, enqueued_at timestamptz, headers jsonb, message json) language sql as $$
+    select j.id::text, ''::text, j.attempt, j.enqueued_at, j.headers::jsonb, j.message
+    from zirbana.job j join zirbana.queue q on q.name = j.queue
+    where q.name = dead.name and q.receiver is null and j.state = 'dead' and j.finished_at > clock_timestamp() - q.retention
+    order by j.finished_at, j.id limit dead.wanted
+$$;
+
+create or replace function zirbana.replay(id uuid) returns text language plpgsql as $$
+begin
+    update zirbana.job j set state = 'waiting', attempt = 0, replayed = 0, finished_at = null,
+                            visible_at = zirbana.visible(null), headers = j.headers::jsonb - 'dead'
+    from zirbana.queue q
+    where j.id = replay.id and q.name = j.queue and q.receiver is null and not q.stream
+      and j.state = 'dead' and j.finished_at > clock_timestamp() - q.retention;
+    return case when found then 'queued' else 'unavailable' end;
+exception when unique_violation then
+    return 'key_in_use';
+end $$;
+
 create or replace function zirbana.lease(name text, attempts int, wanted int, lease interval, version text)
     returns table (id text, delivery text, attempt int, enqueued_at timestamptz, headers jsonb, message json) language plpgsql as $$
 #variable_conflict use_column
@@ -186,7 +206,7 @@ begin
                 ) or exists (
                     select from zirbana.settlement r where r.job = a.id and r.delivery = a.delivery and r.next = a.next and r.delay is not distinct from a.delay
                 ) then 'applied'::zirbana.status
-                when exists (select from zirbana.job j where j.id = a.id and j.delivery = a.delivery)
+                when exists (select from zirbana.job j where j.id = a.id and j.delivery = a.delivery and j.lease_until > clock_timestamp())
                   and not exists (select from free f where f.id = a.id and f.delivery = a.delivery) then 'busy'
                 else 'lost' end
     from asked a order by a.n;

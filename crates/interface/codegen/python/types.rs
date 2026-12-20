@@ -4,10 +4,11 @@ use genco::lang::python;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::{AsSnakeCase, AsUpperCamelCase};
-use zirbana_document::{PYTHON_KEYWORDS, Role};
+use zirbana_document::contract::Role;
+use zirbana_document::names::PYTHON_KEYWORDS;
 
-use crate::description::{self, Builder, Description, KERNEL, Made, Module};
-use crate::schema::{Node, Shape};
+use crate::declaration::{self, Builder, Bindings, KERNEL, Made, Module};
+use crate::declaration::schema::{Node, Shape};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -15,7 +16,7 @@ use crate::schema::{Node, Shape};
 
 fn keyword(word: &str) -> bool { PYTHON_KEYWORDS.binary_search(&word).is_ok() }
 
-pub(crate) fn spoken(key: &str) -> bool { !keyword(key) && !key.contains('$') && description::identifier(key) && (!key.starts_with("__") || key.ends_with("__")) }
+pub(crate) fn spoken(key: &str) -> bool { !keyword(key) && !key.contains('$') && declaration::identifier(key) && (!key.starts_with("__") || key.ends_with("__")) }
 
 pub(super) fn spelled(word: &str) -> String {
     let snake = AsSnakeCase(word).to_string();
@@ -34,7 +35,7 @@ pub(super) fn variant(name: &str, member: &Node<'_>) -> String { member.shape.re
 
 // --- [REFERENCES]
 
-pub(super) fn home<'read, 'description>(read: &'read Description<'description>, name: &str) -> Option<&'read Module<'description>> {
+pub(super) fn home<'read, 'description>(read: &'read Bindings<'description>, name: &str) -> Option<&'read Module<'description>> {
     let (home, _) = read.shapes.get(name)?;
     Some(home)
 }
@@ -60,26 +61,23 @@ fn literal<'word>(words: impl IntoIterator<Item = &'word str>) -> python::Tokens
     quote!($import[$(for word in words join (, ) => $(quoted(word)))])
 }
 
-pub(super) fn typed(read: &Description<'_>, module: &Module<'_>, owner: Option<&Module<'_>>, node: &Node<'_>, referred: bool, name: &str) -> python::Tokens {
+pub(super) fn typed(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_>>, node: &Node<'_>, referred: bool, name: &str) -> python::Tokens {
     let inner = |item, referring, suffix| typed(read, module, owner, item, referring, &format!("{name}{suffix}"));
     let row = |reference: &str| quote!($(python::import(module.package, KERNEL)).Row[$(named(module, home(read, reference), reference.to_owned()))]);
-    match (&node.shape, description::valued(read, node)) {
-        _ if referred && let Some(builders) = description::uncalled(read, node) => {
+    match (&node.shape, declaration::valued(read, node)) {
+        _ if referred && let Some(builders) = declaration::uncalled(read, node) => {
             let callable = python::import("collections.abc", "Callable");
             quote!($(for uncalled in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(read, module, uncalled.builder))]))
         }
-        _ if let Some(builder) = description::keyed_builder(read, node) => {
+        _ if let Some(builder) = declaration::keyed_builder(read, node) => {
             let narrowed = returned(read, module, builder);
             if referred { narrowed } else { quote!($(typed(read, module, owner, &Node { role: None, ..node.clone() }, false, name)) | $narrowed) }
         }
         (Shape::Map(_), _) if !referred && let Some(Role::Attach(reference)) = node.role => quote!($(python::import("collections.abc", "Mapping"))[str, $(row(reference))]),
         (Shape::Map(item), passed) => {
-            let values = match (passed, referred) {
-                (Some(passed), true) => inner(passed, false, "Value"),
-                (Some(passed), false) => quote!($(inner(item, false, "Value")) | $(inner(passed, false, "Value"))),
-                (None, _) => inner(item, false, "Value"),
-            };
-            quote!($(python::import("collections.abc", "Mapping"))[str, $values])
+            let values = declaration::alternatives(item, passed, referred).map(|value| inner(value, false, "Value"));
+            let projected = referred.then(|| declaration::projected_map(read, node)).into_iter().flatten().map(|reference| row(reference));
+            quote!($(python::import("collections.abc", "Mapping"))[str, $(for value in values join ($[' ']|$[' ']) => $value)$(for arm in projected => $[' ']| $arm)])
         }
         (
             Shape::Null
@@ -116,7 +114,7 @@ pub(super) fn typed(read: &Description<'_>, module: &Module<'_>, owner: Option<&
             let said = members
                 .iter()
                 .map(|member| match &member.shape {
-                    Shape::Word(word) if !referred || description::uncalled(read, member).is_none() => Some(*word),
+                    Shape::Word(word) if !referred || declaration::uncalled(read, member).is_none() => Some(*word),
                     Shape::Null
                     | Shape::String
                     | Shape::Integer
@@ -146,7 +144,7 @@ pub(super) fn typed(read: &Description<'_>, module: &Module<'_>, owner: Option<&
     }
 }
 
-pub(super) fn returned(read: &Description<'_>, module: &Module<'_>, builder: &Builder<'_>) -> python::Tokens {
+pub(super) fn returned(read: &Bindings<'_>, module: &Module<'_>, builder: &Builder<'_>) -> python::Tokens {
     match (&builder.made, &builder.form) {
         (Made::Word(word), _) => literal([*word]),
         (Made::Record { tag: _, fields: _ }, Some(member)) => named(module, home(read, builder.shape), variant(builder.shape, member)),

@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use md5::{Digest, Md5};
 use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
 
-use crate::{Channel, PositiveDuration, WorkerError};
+use crate::error::WorkerError;
+use crate::protocol::{Channel, PositiveDuration};
 
 const MODELS: &str = include_str!("schema/models.sql");
 const INDEXES: &str = include_str!("schema/indexes.sql");
@@ -25,10 +26,28 @@ pub struct Home<'name> {
     pub senders: &'name [&'name str],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, derive_more::Display)]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+#[display(rename_all = "lowercase")]
+enum ObjectKind {
+    Type,
+    Table,
+    Column,
+    Default,
+    Nullability,
+    Constraint,
+    Index,
+    #[sqlx(rename = "foreign key")]
+    #[display("foreign key")]
+    ForeignKey,
+    Routine,
+    Trigger,
+    History,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, FromRow)]
 struct Object {
-    priority: i32,
-    kind: String,
+    kind: ObjectKind,
     parent: String,
     name: String,
 }
@@ -40,7 +59,7 @@ impl core::fmt::Display for Object {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, FromRow)]
 struct Part {
     definition: String,
     added: Option<String>,
@@ -49,17 +68,14 @@ struct Part {
 
 #[derive(FromRow)]
 struct Found {
-    priority: i32,
-    kind: String,
-    parent: String,
-    name: String,
-    definition: String,
-    added: Option<String>,
-    removed: Option<String>,
+    #[sqlx(flatten)]
+    object: Object,
+    #[sqlx(flatten)]
+    part: Part,
 }
 
 struct Model {
-    kind: &'static str,
+    kind: ObjectKind,
     name: &'static str,
     statement: &'static str,
 }
@@ -70,8 +86,8 @@ fn models() -> impl Iterator<Item = Result<Model, WorkerError>> {
         let (head, tail) = statement.split_once(" zirbana.").ok_or_else(unsupported)?;
         let name = tail.split_whitespace().next().ok_or_else(unsupported)?;
         let kind = match head {
-            "create type" | "create domain" => Ok("type"),
-            "create table" => Ok("table"),
+            "create type" | "create domain" => Ok(ObjectKind::Type),
+            "create table" => Ok(ObjectKind::Table),
             _ => Err(unsupported()),
         }?;
         Ok(Model { kind, name, statement })
@@ -83,9 +99,9 @@ async fn catalog(connection: &mut PgConnection, namespace: &str) -> Result<BTree
     let rows = sqlx::query_as::<_, Found>(include_str!("schema/catalog.sql")).bind(namespace).bind(names).fetch_all(connection).await?;
     Ok(rows
         .into_iter()
-        .map(|Found { priority, kind, parent, name, definition, added, removed }| {
+        .map(|Found { object: Object { kind, parent, name }, part: Part { definition, added, removed } }| {
             let canonical = |text: String| text.replace(namespace, "zirbana");
-            let key = Object { priority, kind, parent, name: canonical(name) };
+            let key = Object { kind, parent, name: canonical(name) };
             let part = Part { definition: canonical(definition), added: added.map(canonical), removed: removed.map(canonical) };
             (key, part)
         })
@@ -94,9 +110,13 @@ async fn catalog(connection: &mut PgConnection, namespace: &str) -> Result<BTree
 
 fn signature(catalog: &BTreeMap<Object, Part>) -> String {
     let mut digest = Md5::new();
-    [MODELS, INDEXES, ROUTINES].into_iter().chain(catalog.iter().flat_map(|(key, part)| [key.kind.as_str(), &key.parent, &key.name, &part.definition])).for_each(|piece| {
+    let mut feed = |piece: &str| {
         digest.update((piece.len() as u64).to_be_bytes());
         digest.update(piece);
+    };
+    [MODELS, INDEXES, ROUTINES].into_iter().for_each(&mut feed);
+    catalog.iter().for_each(|(key, part)| {
+        [key.kind.to_string().as_str(), &key.parent, &key.name, &part.definition].into_iter().for_each(&mut feed);
     });
     format!("{:032x}", u128::from_be_bytes(digest.finalize().into()))
 }
@@ -107,7 +127,7 @@ async fn comment(connection: &mut PgConnection) -> Result<Option<Option<String>>
 
 pub async fn schema_current(connection: &mut PgConnection) -> Result<Option<bool>, WorkerError> {
     let mut transaction = connection.begin().await?;
-    sqlx::raw_sql("set local search_path = pg_catalog, pg_temp").execute(&mut *transaction).await?;
+    sqlx::raw_sql("set transaction isolation level repeatable read, read only; set local search_path = pg_catalog, pg_temp").execute(&mut *transaction).await?;
     let current = match comment(&mut transaction).await? {
         Some(Some(seen)) => Some(signature(&catalog(&mut transaction, "zirbana").await?) == seen),
         Some(None) => Some(false),
@@ -159,7 +179,7 @@ async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Par
     let wanted = catalog(&mut definition, &namespace).await?;
     definition.rollback().await?;
 
-    let existing = previous.keys().map(|key| (key.kind.as_str(), key.parent.as_str())).collect::<BTreeSet<_>>();
+    let existing = previous.keys().map(|key| (key.kind, key.parent.as_str())).collect::<BTreeSet<_>>();
     let missing = models().filter(|model| !model.as_ref().is_ok_and(|model| existing.contains(&(model.kind, model.name))));
     for model in missing {
         sqlx::raw_sql(AssertSqlSafe(model?.statement)).execute(&mut *connection).await?;
@@ -168,13 +188,14 @@ async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Par
     let drift = |object: &Object| WorkerError::Structure { object: object.to_string() };
     let mut removed = found
         .iter()
-        .filter(|(object, _)| object.kind == "foreign key" && !wanted.contains_key(*object))
+        .filter(|(object, _)| object.kind == ObjectKind::ForeignKey && !wanted.contains_key(*object))
         .filter_map(|(object, part)| part.removed.as_deref().map(|statement| (object, statement)))
         .collect::<BTreeMap<_, _>>();
     let mut added = Vec::new();
-    for (object, desired) in wanted.iter().filter(|(object, _)| object.kind != "routine") {
+    for (object, desired) in wanted.iter().filter(|(object, _)| object.kind != ObjectKind::Routine) {
         match found.get(object) {
             Some(current) if current.definition == desired.definition => {}
+            Some(Part { removed: None, .. }) if !matches!(object.kind, ObjectKind::Default | ObjectKind::Nullability) => return Err(drift(object)),
             current => {
                 added.push(desired.added.as_deref().ok_or_else(|| drift(object))?);
                 removed.extend(current.and_then(|part| part.removed.as_deref()).map(|statement| (object, statement)));

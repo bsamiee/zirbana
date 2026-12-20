@@ -9,7 +9,7 @@ use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 
 use super::server::{Address, SUPERUSER, connected, refused};
-use crate::{Instance, SharesError};
+use crate::error::SharesError;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -65,8 +65,7 @@ pub async fn active<'file>(port: NonZero<u16>, password: &SecretString, file: Op
     Ok(agrees.then_some(bytes))
 }
 
-pub async fn reload(instance: &Instance<'_>, expected: &[u8]) -> Result<(), NEVec<SharesError>> {
-    let address = Address::new(instance).ok()?;
+pub async fn reload(address: Address<'_>, expected: &[u8]) -> Result<(), NEVec<SharesError>> {
     let agrees = session(address.pooler, address.password, async |connection| {
         sqlx::raw_sql("RELOAD").execute(&mut *connection).await?;
         loaded(connection, expected).await
@@ -96,7 +95,12 @@ pub(super) async fn users(address: Address<'_>) -> Result<BTreeSet<String>, Shar
 
 pub(super) async fn drained(address: Address<'_>, role: &str) -> Result<(), SharesError> {
     session(address.pooler, address.password, async |connection| {
-        for (_, id) in clients(connection).await?.into_iter().filter(|(user, _)| user == role) {
+        let current = clients(connection).await?;
+        let collisions = current.iter().duplicates_by(|(_, id)| *id).map(|(_, id)| *id).collect::<BTreeSet<_>>();
+        let selected = current.into_iter().filter_map(|(user, id)| (user == role).then_some(id)).collect::<Vec<_>>();
+        let ambiguous = selected.iter().filter(|id| collisions.contains(id)).join(", ");
+        ambiguous.is_empty().then_some(()).ok_or_else(|| sqlx::Error::protocol(format!("PgBouncer reports ambiguous client IDs for `{role}`: {ambiguous}")))?;
+        for id in selected {
             let command = AssertSqlSafe(format!("KILL_CLIENT {id}"));
             match sqlx::raw_sql(command).execute(&mut *connection).await {
                 Ok(_) => {}
@@ -104,7 +108,8 @@ pub(super) async fn drained(address: Address<'_>, role: &str) -> Result<(), Shar
                 Err(failed) => return Err(failed),
             }
         }
-        Ok(())
+        let remaining = clients(connection).await?.into_iter().any(|(user, _)| user == role);
+        (!remaining).then_some(()).ok_or_else(|| sqlx::Error::protocol(format!("PgBouncer still holds clients of `{role}` after disconnecting them")))
     })
     .await
 }

@@ -1,32 +1,34 @@
+use itertools::Itertools;
 use jiff::Timestamp;
-use zirbana_document::digitalocean::Postgres;
 
 use super::Catalog;
-use crate::{Provider, VendorsError, sdk};
+use crate::account::Provider;
+use crate::error::{VendorsError, sdk};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn observe(target: &Postgres, client: &rsdo::Client) -> Result<Catalog, VendorsError> {
+pub async fn read(region: &str, size: &str, client: &rsdo::Client) -> Result<Catalog, VendorsError> {
     let provider = Provider::Digitalocean;
     let response = client.databases_list_options().await.map_err(sdk(provider, "list database options"))?.into_inner();
-    let missing = || VendorsError::MissingOffering { provider, sku: format!("PostgreSQL {}", target.size), location: target.region.clone() };
-    let postgres = response.options.and_then(|options| options.pg).filter(|pg| pg.regions.contains(&target.region)).ok_or_else(missing)?;
-    let layouts = postgres.layouts.iter().filter(|layout| layout.sizes.contains(&target.size)).collect::<Vec<_>>();
-    let [_, ..] = layouts.as_slice() else { return Err(missing()) };
-    let nodes = layouts.iter().filter_map(|row| row.num_nodes).collect::<Vec<_>>();
-    let high_availability = (nodes.len() == layouts.len()).then(|| nodes.iter().any(|&count| count > 1));
-    let availability = response.version_availability.into_iter().flat_map(|versions| versions.pg);
-    let deadlines = availability.filter_map(|row| Some((row.version?, row.end_of_availability.or(row.end_of_life)?)));
+    let missing = || VendorsError::MissingOffering { provider, sku: format!("PostgreSQL {size}"), location: region.to_owned() };
+    let postgres = response.options.and_then(|options| options.pg).filter(|pg| pg.regions.iter().any(|listed| listed == region)).ok_or_else(missing)?;
+    let mut layouts = postgres.layouts.iter().filter(|layout| layout.sizes.iter().any(|listed| listed == size)).peekable();
+    layouts.peek().ok_or_else(missing)?;
+    let high_availability = layouts.map(|layout| layout.num_nodes.map(|nodes| nodes > 1)).fold(Some(false), |known, layout| match (known, layout) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    });
     let now = Timestamp::now();
-    let mut catalog = Catalog { versions: postgres.versions.into_iter().collect(), high_availability, ..Catalog::default() };
-    for (version, end) in deadlines {
-        match end.parse::<Timestamp>() {
-            Ok(date) if date <= now => {
-                catalog.versions.remove(&version);
-            }
-            Ok(_) => {}
-            Err(error) => catalog.unresolved.push(format!("PostgreSQL {version} availability ends at {end}: {error}")),
+    let deadlines = response.version_availability.into_iter().flat_map(|versions| versions.pg).filter_map(|row| Some((row.version?, row.end_of_availability?))).into_group_map();
+    let availability = postgres.versions.into_iter().map(|version| {
+        let ends = deadlines.get(&version).into_iter().flatten().map(|end| end.parse::<Timestamp>());
+        let (valid, invalid): (Vec<_>, Vec<_>) = ends.partition_result();
+        match !invalid.is_empty() {
+            true => Err(format!("PostgreSQL {version} has unreadable availability: {}", invalid.iter().format(", "))),
+            false => Ok(valid.into_iter().all(|end| now < end).then_some(version)),
         }
-    }
-    Ok(catalog)
+    });
+    let (available, unresolved): (Vec<_>, Vec<_>) = availability.partition_result();
+    Ok(Catalog { versions: available.into_iter().flatten().collect(), high_availability, unresolved, ..Catalog::default() })
 }

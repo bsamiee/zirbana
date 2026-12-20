@@ -1,13 +1,16 @@
 {
   "name": "zirbana",
   "version": "0.0.0",
-  "description": "Declaring, test fixtures, CLI, engine",
+  "description": "Declare and operate a backend from TypeScript",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/bsamiee/zirbana.git"
   },
   "type": "module",
+  "imports": {
+    "#manifest": "./package.json"
+  },
   "engines": {
     "node": ">=26"
   },
@@ -20,6 +23,7 @@
   "exports": {
     ".": "./dist/generated/zirbana.js",
     "./definition": "./dist/definition.js",
+    "./engine": "./dist/engine.js",
     "./test": "./dist/test.js",
     "./*": "./dist/generated/zirbana/*.js"
   },

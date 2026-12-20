@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
@@ -8,95 +8,24 @@ use futures::{StreamExt, stream};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use serde::{Deserialize, Serialize};
-use zirbana_docker::{Docker, ProjectObservation, Wanted, read, same_revision, written};
-use zirbana_document::postgres::{Installation, USER, VOLUME};
-use zirbana_document::{Member, Service, Upload, major};
+use zirbana_docker::archive::{read, written};
+use zirbana_docker::container::Wanted;
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::rollout::{ProjectObservation, same_revision};
+use zirbana_document::catalog::postgres::{USER, VOLUME};
+use zirbana_document::catalog::{Member, Service, Upload, major};
 use zirbana_shares::postgres::MAINTENANCE;
+use zirbana_shares::postgres::configuration::{Changes, LOADED, OBSERVE, RELOAD};
 
-use crate::DriverError;
+use crate::error::DriverError;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const CONFIG: &str = "/etc/zirbana.conf";
 
-const OBSERVE: &str = "
-WITH files AS MATERIALIZED (SELECT * FROM pg_catalog.pg_file_settings),
-managed AS (SELECT lower(name) AS key, setting FROM files
-    WHERE sourcefile = current_setting('config_file') AND name IS NOT NULL AND setting IS NOT NULL)
-SELECT json_build_object(
-    'system', (pg_control_system()).system_identifier,
-    'declared', coalesce((SELECT json_object_agg(key, setting) FROM managed WHERE key <> 'zirbana.revision'), '{}'),
-    'contexts', (SELECT json_object_agg(lower(name), context) FROM pg_settings),
-    'overrides', coalesce((SELECT json_agg(lower(name)) FROM files WHERE sourcefile = current_setting('data_directory') || '/postgresql.auto.conf' AND name IS NOT NULL), '[]'),
-    'pending', coalesce((SELECT json_agg(lower(name)) FROM pg_settings WHERE pending_restart), '[]'),
-    'loaded', coalesce((SELECT setting = current_setting('zirbana.revision', true) FROM managed WHERE key = 'zirbana.revision'), false)
-        AND NOT EXISTS (SELECT FROM files WHERE error IS NOT NULL)
-)";
-
-const RELOAD: &str = "
-DO $reload$
-DECLARE reason text;
-BEGIN
-    SELECT string_agg(format('%s:%s %s %s', sourcefile, sourceline, name, error), E'\n')
-    INTO reason FROM pg_file_settings WHERE error IS NOT NULL;
-    IF reason IS NOT NULL THEN RAISE EXCEPTION '%', reason; END IF;
-    IF NOT pg_reload_conf() THEN RAISE EXCEPTION 'PostgreSQL could not reload configuration'; END IF;
-END
-$reload$";
-
-const LOADED: &str = "
-SELECT coalesce(bool_and(setting = current_setting('zirbana.revision', true) AND applied), false)
-FROM pg_file_settings WHERE sourcefile = current_setting('config_file') AND name = 'zirbana.revision'";
-
-// --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Configuration {
-    system: u64,
-    declared: BTreeMap<String, String>,
-    contexts: BTreeMap<String, String>,
-    overrides: BTreeSet<String>,
-    pending: BTreeSet<String>,
-    loaded: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct Changes {
-    pub reload: BTreeSet<String>,
-    pub restart: BTreeSet<String>,
-    pub loaded: bool,
-}
-
-impl Changes {
-    pub(crate) async fn read(docker: &Docker, id: &str, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<Self, DriverError> {
-        let bytes = docker.output(id, command(OBSERVE)).await?;
-        let Configuration { system, declared, contexts, overrides, mut pending, loaded } = zirbana_document::read(&bytes).map_err(io::Error::other)?;
-        identity(id, expected, system)?;
-        let replaced = overrides.iter().filter(|name| name.as_str() == "zirbana.revision" || desired.contains_key(*name)).join(", ");
-        if !replaced.is_empty() {
-            return Err(io::Error::other(format!("postgresql.auto.conf overrides {replaced} on {id}")).into());
-        }
-        let changed = desired.keys().merge(declared.keys()).dedup().filter(|key| declared.get(*key) != desired.get(*key));
-        let invalid = changed
-            .clone()
-            .filter(|name| match contexts.get(*name).map(String::as_str) {
-                Some("internal") => desired.contains_key(*name),
-                None => desired.contains_key(*name) && !name.contains('.'),
-                Some(_) => false,
-            })
-            .join(", ");
-        if !invalid.is_empty() {
-            return Err(io::Error::other(format!("PostgreSQL cannot configure {invalid} on {id}")).into());
-        }
-        let (reload, mut restart): (BTreeSet<_>, _) = changed.cloned().partition(|name| {
-            contexts.get(name).is_some_and(|context| context != "postmaster")
-                && !matches!(name.as_str(), "session_preload_libraries" | "local_preload_libraries")
-                && !Installation::worker_restart_settings().contains(&name.as_str())
-        });
-        pending.append(&mut restart);
-        Ok(Self { reload, restart: pending, loaded })
-    }
+pub(crate) async fn changes(docker: &Docker, id: &str, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<Changes, DriverError> {
+    let answer = docker.output(id, command("postgres", OBSERVE)).await?;
+    Ok(Changes::plan(&answer, id, desired, expected)?)
 }
 
 pub(crate) struct Reload {
@@ -105,23 +34,41 @@ pub(crate) struct Reload {
     bytes: Vec<u8>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("could not restore the PostgreSQL configuration for `{unit}`: {rollback}")]
+struct ConfigurationRollback {
+    unit: String,
+    source: DriverError,
+    rollback: DriverError,
+}
+
 impl Reload {
     pub(super) async fn apply(self, docker: &Docker) -> Result<(), DriverError> {
         let Self { name, id, bytes } = self;
         let active = docker.inspect_container(&name, None).await?;
-        if active.id.as_ref() != Some(&id) {
-            return Ok(());
+        let current = active.id.ok_or_else(|| io::Error::other(format!("missing PostgreSQL container identity for {name}")))?;
+        let previous = read(docker, &current, CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing {CONFIG} for {name}")))?;
+        if current != id {
+            let loaded = docker.output(&current, command("postgres", LOADED)).await?;
+            return (previous == bytes && loaded.trim_ascii() == b"t")
+                .then_some(())
+                .ok_or_else(|| io::Error::other(format!("replacement PostgreSQL container {current} does not hold the planned configuration of {name}")).into());
         }
-        let previous = read(docker, &id, CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing {CONFIG} for {name}")))?;
         written(docker, &id, CONFIG, USER, &bytes).await?;
-        if let Err(error) = reload(docker, &id).await {
-            written(docker, &id, CONFIG, USER, &previous).await?;
-            if let Err(restore) = docker.output(&id, command(RELOAD)).await {
-                tracing::error!(%restore, %name, "previous PostgreSQL configuration could not be reloaded");
+        match reload(docker, &id).await {
+            result @ Ok(()) => result,
+            Err(source) => {
+                let rollback = async {
+                    written(docker, &id, CONFIG, USER, &previous).await?;
+                    reload(docker, &id).await
+                }
+                .await;
+                match rollback {
+                    Ok(()) => Err(source),
+                    Err(rollback) => Err(io::Error::other(ConfigurationRollback { unit: name, source, rollback }).into()),
+                }
             }
-            return Err(error);
         }
-        Ok(())
     }
 }
 
@@ -158,17 +105,23 @@ fn file(settings: &BTreeMap<String, String>) -> Vec<u8> {
     format!("{body}zirbana.revision = '{revision}'\n").into_bytes()
 }
 
-fn command(query: &str) -> ExecConfig {
-    let words = ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "postgres", "-c", query];
+fn command(database: &str, query: &str) -> ExecConfig {
+    let words = ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", query];
     let options = MAINTENANCE.iter().copied().chain([("session_preload_libraries", "")]).format_with(" ", |(name, value), out| out(&format_args!("-c {name}={value}")));
     ExecConfig { cmd: Some(words.map(str::to_owned).into()), env: Some(vec![format!("PGOPTIONS={options}")]), ..ExecConfig::default() }
 }
 
+pub(super) async fn database_identity(docker: &Docker, unit: &str, database: &str) -> Result<zirbana_state::journal::DatabaseIdentity, DriverError> {
+    let query = "SELECT json_build_object('cluster', (pg_control_system()).system_identifier, 'oid', oid::bigint) FROM pg_database WHERE datname = current_database()";
+    let result = docker.output(unit, command(database, query)).await?;
+    Ok(zirbana_document::wire::read(&result).map_err(io::Error::other)?)
+}
+
 async fn reload(docker: &Docker, id: &str) -> Result<(), DriverError> {
-    docker.output(id, command(RELOAD)).await?;
+    docker.output(id, command("postgres", RELOAD)).await?;
     let mut delays = ExponentialBuilder::default().build();
     loop {
-        let answer = docker.output(id, command(LOADED)).await?;
+        let answer = docker.output(id, command("postgres", LOADED)).await?;
         match answer.trim_ascii() {
             b"t" => return Ok(()),
             b"f" if let Some(delay) = delays.next() => tokio::time::sleep(delay).await,
@@ -185,8 +138,8 @@ fn identity(unit: &str, expected: Option<u64>, actual: u64) -> Result<(), Driver
 }
 
 pub(super) async fn system(docker: &Docker, unit: &str, expected: Option<u64>) -> Result<u64, DriverError> {
-    let bytes = docker.output(unit, command("SELECT (pg_control_system()).system_identifier")).await?;
-    let actual = zirbana_document::read(&bytes).map_err(io::Error::other)?;
+    let bytes = docker.output(unit, command("postgres", "SELECT (pg_control_system()).system_identifier")).await?;
+    let actual = zirbana_document::wire::read(&bytes).map_err(io::Error::other)?;
     identity(unit, expected, actual)?;
     Ok(actual)
 }
@@ -202,18 +155,19 @@ pub(super) async fn configure(
     let managed = groups.iter_mut().filter_map(|group| {
         let row = group.first_mut();
         let (desired, expected) = servers.remove(&row.name)?;
-        row.uploads.push(upload(file(&desired)));
+        let bytes = file(&desired);
+        row.uploads.push(upload(bytes.clone()));
         let held = existing.get(row.name.as_str()).filter(|held| expected.is_some() || same_revision(row, held))?;
-        Some((&row.name, held.id.as_ref()?, held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true)), desired, expected))
+        Some((&row.name, held.id.as_ref()?, held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true)), desired, expected, bytes))
     });
     let (observations, failures): (Vec<_>, Vec<_>) = stream::iter(managed)
-        .map(async |(name, id, running, desired, expected)| {
+        .map(async |(name, id, running, desired, expected, bytes)| {
             if !running {
                 return Ok((Some(id.clone()), None));
             }
-            let changes = Changes::read(docker, id, &desired, expected).await?;
+            let changes = changes(docker, id, &desired, expected).await?;
             let restart = !changes.restart.is_empty();
-            let reload = (!restart && (!changes.loaded || !changes.reload.is_empty())).then(|| Reload { name: name.clone(), id: id.clone(), bytes: file(&desired) });
+            let reload = (!restart && (!changes.loaded || !changes.reload.is_empty())).then(|| Reload { name: name.clone(), id: id.clone(), bytes });
             Ok::<_, DriverError>((restart.then(|| id.clone()), reload))
         })
         .buffered(bound.get())

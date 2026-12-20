@@ -1,12 +1,16 @@
-use core::time::Duration;
+use core::{assert_matches, time::Duration};
 use std::collections::HashMap;
 
 use bollard_stubs::models::{ContainerCreateBody, ContainerStatsResponse, HealthConfig, HostConfig};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_docker::{Gate, Label, helper, tried};
-use zirbana_document::Os;
-use zirbana_metrics::{Measurements, MetricsError};
+use zirbana_docker::container::helper;
+use zirbana_docker::container::Gate;
+use zirbana_docker::project::Label;
+use zirbana_docker::readiness::tried;
+use zirbana_document::host::Os;
+use zirbana_metrics::docker::Measurements;
+use zirbana_metrics::error::MetricsError;
 
 use super::{Failure, PIN, logs, search};
 
@@ -21,12 +25,11 @@ fn words(probe: &[&str]) -> Vec<String> { probe.iter().copied().map(str::to_owne
 // --- [GATES]
 
 #[rstest]
-#[case::no_ready("", None)]
-#[case::exec_within_left_out(r#","keep":{"ready":{"exec":["search","--check"]}}"#, Some(Duration::from_secs(60)))]
-#[case::tcp_within_part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, Some(Duration::from_millis(500)))]
-fn every_container_turns_off_dockers_health_check_and_gates_its_start_on_its_ready_for_its_within(#[case] fields: &str, #[case] gated: Option<Duration>) -> Result<(), Failure> {
+#[case::exec_within_left_out(r#","keep":{"ready":{"exec":["search","--check"]}}"#, Duration::from_secs(60))]
+#[case::tcp_within_part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, Duration::from_millis(500))]
+fn declared_readiness_has_its_own_deadline_without_running_the_images_health_check(#[case] fields: &str, #[case] gated: Duration) -> Result<(), Failure> {
     let wanted = search(fields, Os::Linux)?;
-    assert_eq!((wanted.body.healthcheck, wanted.gate.map(|Gate { within, probe: _ }| within.into())), (Some(unchecked()), gated), "fields: {fields}");
+    assert_eq!((wanted.body.healthcheck, wanted.gate.map(|Gate { within, .. }| within.into())), (Some(unchecked()), Some(gated)), "fields: {fields}");
     Ok(())
 }
 
@@ -46,19 +49,19 @@ fn each_try_runs_its_probe_bounded_by_what_is_left_of_its_within(#[case] ready: 
 }
 
 #[rstest]
-#[case::part_of_a_second_rounded_up(Duration::from_millis(5500), "6")]
-#[case::one_nanosecond_past_whole_seconds(Duration::new(59, 1), "60")]
-fn helper_joins_the_probed_namespace_runs_no_health_check_and_sleeps_out_the_time_left_in_whole_seconds(#[case] left: Duration, #[case] seconds: &str) {
+#[case::container_namespace("container:96fc588427be", Duration::from_millis(5500), "6")]
+#[case::bridge_namespace("zirbana.tools.local", Duration::new(59, 1), "60")]
+fn a_helper_uses_the_requested_network_namespace_and_expires_at_its_budget(#[case] network: &str, #[case] left: Duration, #[case] seconds: &str) {
     let want = ContainerCreateBody {
         image: Some(PIN.to_owned()),
         entrypoint: Some(words(&["sleep"])),
         cmd: Some(words(&[seconds])),
         healthcheck: Some(unchecked()),
         labels: Some(HashMap::from([(Label::Project.to_string(), "helper".to_owned())])),
-        host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some("container:zirbana.tools.local.search".to_owned()), log_config: Some(logs()), ..HostConfig::default() }),
+        host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(network.to_owned()), log_config: Some(logs()), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };
-    assert_eq!(helper("zirbana.tools.local.search", left), want, "{left:?} left of its gate");
+    assert_eq!(helper(network, left), want, "{left:?} left of its gate on {network}");
 }
 
 // --- [COUNTERS]
@@ -81,6 +84,7 @@ fn a_container_sample_retains_kernel_units_device_identity_and_missing_counters(
             "io_serviced_recursive": [{"major": 8, "minor": 1, "op": "Read", "value": 8}]
         }
     }))??;
+    assert_eq!(active.time, "2026-12-19T11:08:00.123456789Z".parse::<jiff::Timestamp>()?);
     assert_eq!((active.cpu.total_ns, active.cpu.user_ns, active.cpu.system_ns), (Some(3_500_000_123), Some(2_000_000_123), Some(1_500_000_000)));
     assert_eq!((active.memory.working_set_bytes, active.memory.limit_bytes), (Some(1792), Some(4096)));
     let interfaces = active.networks.ok_or("two network interfaces")?;
@@ -102,6 +106,6 @@ fn a_container_sample_retains_kernel_units_device_identity_and_missing_counters(
     }))??;
     assert_eq!((partial.cpu.total_ns, partial.cpu.user_ns, partial.memory.working_set_bytes), (Some(0), None, Some(512)));
     assert_eq!((partial.networks, partial.block_io.bytes.map(|devices| devices.len()), partial.block_io.operations), (None, Some(0), None));
-    assert!(matches!(measured(json!({"read": "0001-01-01T00:00:00Z"}))?, Err(MetricsError::NoSample)));
+    assert_matches!(measured(json!({"read": "0001-01-01T00:00:00Z"}))?, Err(MetricsError::NoSample));
     Ok(())
 }

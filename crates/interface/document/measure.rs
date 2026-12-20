@@ -2,11 +2,11 @@ use core::num::NonZero;
 use core::str::FromStr;
 
 use bytesize::ByteSize;
-use jiff::{RoundMode, SignedDuration, SignedDurationRound, Span, SpanRelativeTo, Unit};
+use jiff::{SignedDuration, Span, SpanRelativeTo};
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::{Refusal, Rule};
+use crate::error::{Refusal, Rule};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -23,8 +23,7 @@ impl Duration {
     pub const fn from_secs(count: NonZero<u32>) -> Self { Self(SignedDuration::from_secs(count.get() as i64)) }
 
     #[must_use]
-    #[expect(clippy::expect_used, reason = "A duration jiff read from a span lies far inside the seconds an `i64` counts, so its ceiling stays in range")]
-    pub fn seconds(self) -> i64 { self.0.round(SignedDurationRound::new().smallest(Unit::Second).mode(RoundMode::Ceil)).expect("a span's whole seconds").as_secs() }
+    pub fn seconds(self) -> i64 { self.0.as_secs() + i64::from(self.0.subsec_nanos() > 0) }
 }
 
 impl FromStr for Duration {
@@ -54,7 +53,7 @@ impl FromStr for Days {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).")]
 #[schemars(with = "String")]
 pub struct Size(pub NonZero<u64>);

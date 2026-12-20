@@ -6,8 +6,9 @@ use std::path::Path;
 use std::process::Command;
 
 use rstest::rstest;
-use zirbana_docker::{Account, GroupRefusal, installing, login, regrouped};
-use zirbana_document::Refusal;
+use zirbana_docker::access::{Account, RELEASE, installing, login, regrouped};
+use zirbana_docker::error::GroupRefusal;
+use zirbana_document::error::Refusal;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -36,23 +37,21 @@ fn a_user_id_names_the_login_whose_third_field_it_is_where_that_name_is_one_a_us
 // --- [INSTALL]
 
 #[rstest]
-#[case::root_without_a_terminal("root", 0, false, vec![vec!["sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.2"]])]
-#[case::a_user_at_a_terminal("zirbana-trial", 1000, true, vec![
-    vec!["sudo", "sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.2"],
-    vec!["sudo", "usermod", "-aG", "docker", "zirbana-trial"],
-])]
-#[case::a_user_without_a_terminal("zirbana-trial", 1000, false, vec![
-    vec!["sudo", "-n", "sh", "/tmp/zirbana-trial/install.sh", "--version", "29.10.2"],
-    vec!["sudo", "-n", "usermod", "-aG", "docker", "zirbana-trial"],
-])]
-fn the_script_runs_at_the_pinned_release_and_a_login_other_than_id_0_joins_docker_under_sudo(
+#[case::root_without_a_terminal("root", 0, false, &[], None)]
+#[case::a_user_at_a_terminal("zirbana-trial", 1000, true, &["sudo"], Some(["usermod", "-aG", "docker", "zirbana-trial"]))]
+#[case::a_user_without_a_terminal("zirbana-trial", 1000, false, &["sudo", "-n"], Some(["usermod", "-aG", "docker", "zirbana-trial"]))]
+fn the_install_runs_at_the_catalog_release_with_the_accounts_privilege_and_terminal(
     #[case] name: &str,
     #[case] uid: u32,
     #[case] terminal: bool,
-    #[case] steps: Vec<Vec<&str>>,
+    #[case] prefix: &[&str],
+    #[case] membership: Option<[&str; 4]>,
 ) -> Result<(), Refusal> {
-    let ran = installing(Path::new("/tmp/zirbana-trial/install.sh"), &account(name, uid)?, terminal);
-    let want = steps.iter().map(|step| step.iter().map(OsString::from).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let script = "/tmp/trial installation/install.sh";
+    let release = RELEASE.to_string();
+    let ran = installing(Path::new(script), &account(name, uid)?, terminal);
+    let steps = iter::once(["sh", script, "--version", release.as_str()]).chain(membership);
+    let want = steps.map(|step| prefix.iter().copied().chain(step).map(OsString::from).collect::<Vec<_>>()).collect::<Vec<_>>();
     assert_eq!(ran.into_iter().map(Vec::from).collect::<Vec<_>>(), want, "{name} of id {uid} with a terminal: {terminal}");
     Ok(())
 }

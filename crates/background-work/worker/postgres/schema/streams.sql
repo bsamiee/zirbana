@@ -19,7 +19,8 @@ begin
         execute format('alter table zirbana.log attach partition zirbana.%I for values from (%L, %s) to (%L, %s)', part, append.stream, bound, append.stream, bound + head.width);
         insert into zirbana.partition (stream, low, relation) values (append.stream, bound, format('zirbana.%I', part)::regclass);
     end loop;
-    for entry in select i.id, pg_column_size(i.*) as size from zirbana.intake i where i.stream = append.stream order by i.at, i.id loop
+    for entry in select i.id, octet_length(i.payload::text)::bigint + octet_length(i.headers::text) + pg_column_size(i.id) + pg_column_size(i.at) as size
+                 from zirbana.intake i where i.stream = append.stream order by i.at, i.id loop
         exit when cardinality(taken) = (head.next / head.width + 3) * head.width - head.next or (spent > 0 and spent + entry.size > budget);
         taken := taken || entry.id;
         spent := spent + entry.size;

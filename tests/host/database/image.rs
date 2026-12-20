@@ -1,49 +1,38 @@
+use core::error::Error;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use bollard::errors::Error;
-use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, HostConfig};
-use futures::TryStreamExt;
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_docker::{Change, Docker, Gate, Project, Wanted, changed, labels};
-use zirbana_document::postgres::{Extension, Installation, Setting};
-use zirbana_document::{Category, Generated, Member, Name, Ready, ServiceMode, form};
-use zirbana_image::{Image, acquire};
+use zirbana_docker::container::{Gate, Wanted};
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::project::{Project, labels};
+use zirbana_docker::rollout::{Change, changed};
+use zirbana_document::catalog::postgres::installation::Installation;
+use zirbana_document::catalog::postgres::{Extension, Setting};
+use zirbana_document::catalog::{Member, ServiceMode, form};
+use zirbana_document::category::Category;
+use zirbana_document::names::Name;
+use zirbana_document::process::Ready;
+use zirbana_document::secret::Generated;
+use zirbana_image::acquisition::{Image, acquire};
 
-use crate::support::{Cleanup, local_docker, unique};
+use crate::support::cleanup::Cleanup;
+use crate::support::endpoint::local_docker;
+use crate::support::unique;
 
 const PASSWORD: &str = "zirbana\"trial";
 
-async fn ran(docker: &Docker, container: &str, command: &[impl AsRef<str>]) -> Result<(Option<i64>, String), Error> {
-    let options = CreateExecOptions {
-        cmd: Some(command.iter().map(|word| word.as_ref().to_owned()).collect()),
-        env: Some(vec![format!("PGPASSWORD={PASSWORD}")]),
-        attach_stdout: Some(true),
-        attach_stderr: Some(true),
-        ..CreateExecOptions::default()
-    };
-    let exec = docker.create_exec(container, options).await?;
-    let said = match docker.start_exec(&exec.id, Some(StartExecOptions::default())).await? {
-        StartExecResults::Attached { output, input: _ } => output.map_ok(|frame| String::from_utf8_lossy(&frame.into_bytes()).into_owned()).try_collect::<String>().await?,
-        StartExecResults::Detached => String::new(),
-    };
-    Ok((docker.inspect_exec(&exec.id).await?.exit_code, said))
-}
-
-async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&str]) -> Result<String, Error> {
-    let command =
-        iter::chain(["psql", "--username=postgres", "--dbname", database, "--no-align", "--tuples-only", "--set=ON_ERROR_STOP=1"], statements.iter().flat_map(|statement| ["--command", statement]));
-    match ran(docker, container, &command.collect::<Vec<_>>()).await? {
-        (Some(0), said) => Ok(said),
-        (code, said) => Err(io::Error::other(format!("psql on {database} ended {code:?} for {statements:?}: {said}")).into()),
-    }
+async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&str]) -> Result<String, Box<dyn Error>> {
+    let command = iter::chain(["psql", "-XqAt", "--username=postgres", "--dbname", database, "--set=ON_ERROR_STOP=1"], statements.iter().flat_map(|statement| ["--command", statement]));
+    let exec = ExecConfig { cmd: Some(command.map(str::to_owned).collect()), env: Some(vec![format!("PGPASSWORD={PASSWORD}")]), ..ExecConfig::default() };
+    Ok(String::from_utf8(docker.output(container, exec).await?)?)
 }
 
 #[tokio::test]
-async fn every_catalog_extension_is_offered_and_can_be_created_in_one_database() -> Result<(), Error> {
+async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queries() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
     let extensions = BTreeSet::from(["postgis", "pg_stat_statements", "pg_squeeze", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"].map(Extension::from));
     let installation = Installation::requested([("extensions", &extensions)]).map_err(io::Error::other)?;
@@ -75,20 +64,32 @@ async fn every_catalog_extension_is_offered_and_can_be_created_in_one_database()
         };
         let made = Wanted { name: server.clone(), body, started: true, gate, image: wanted.selector(), uploads: database.uploads.clone() };
         Box::pin(changed(&docker, Change::Create(Box::new(made)))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|first, _| first)))?;
-        let offered = psql(&docker, &server, "postgres", &["select distinct name from pg_available_extension_versions"]).await?;
-        let statements = offered.lines().map(|name| format!("create extension if not exists \"{}\" cascade", name.replace('"', "\"\""))).collect::<Vec<_>>();
-        psql(&docker, &server, "postgres", &["create database extensions"]).await?;
+        let offered = psql(&docker, &server, "postgres", &["SELECT name FROM pg_available_extensions ORDER BY name"]).await?;
+        let statements = offered.lines().map(|name| format!("CREATE EXTENSION IF NOT EXISTS \"{}\" CASCADE", name.replace('"', "\"\""))).collect::<Vec<_>>();
+        psql(&docker, &server, "postgres", &["CREATE DATABASE extensions TEMPLATE template0"]).await?;
         psql(&docker, &server, "extensions", &statements.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        let created = psql(&docker, &server, "extensions", &["select extname from pg_extension"]).await?;
-        Ok::<_, Error>((offered, created))
+        let created = psql(&docker, &server, "extensions", &["SELECT extname FROM pg_extension ORDER BY extname"]).await?;
+        let evidence = psql(
+            &docker,
+            &server,
+            "extensions",
+            &[
+                "SELECT current_setting('server_version_num')::int / 10000, ST_Distance(ST_MakePoint(1,2), ST_MakePoint(4,6)), '[2,3]'::vector <-> '[2,8]'::vector",
+                "SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%ST_Distance%'",
+            ],
+        )
+        .await?;
+        Ok::<_, Box<dyn Error>>((offered, created, evidence))
     }
     .await;
     let cleaned = cleanup.closed().await;
-    let (offered, created) = seen?;
+    let (offered, created, evidence) = seen?;
     cleaned?;
     let bundled = BTreeSet::from(["h3", "pg_jsonschema", "hypopg", "pg_cron", "pg_hint_plan", "pg_ivm", "pg_partman", "pg_repack", "pg_textsearch", "pgaudit", "pgmq", "pgtap", "postgis", "vector"]);
     let offered = offered.lines().collect::<BTreeSet<_>>();
+    assert_eq!(offered.len(), 99);
     assert!(bundled.is_subset(&offered), "the PostgreSQL image offers its bundled extensions");
     assert_eq!(created.lines().collect::<BTreeSet<_>>(), offered, "one database loads every offered extension together");
+    assert_eq!(evidence.lines().collect::<Vec<_>>(), ["19|5|5", "1"]);
     Ok(())
 }

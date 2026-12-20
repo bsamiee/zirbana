@@ -9,7 +9,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::VariantArray;
 
-use crate::{Category, Refusal, Rule};
+use crate::category::Category;
+use crate::error::{Refusal, Rule};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -50,7 +51,7 @@ impl Name {
 
 fn named(name: &str) -> Result<(), Refusal> { Name::holds(name).ok_or_else(|| Refusal::Value { rule: Rule::Name, found: name.to_owned() }) }
 
-#[nutype(validate(with = domained, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
+#[nutype(validate(with = domained, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr, SerializeDisplay))]
 pub struct Domain(String);
 
 impl Domain {
@@ -60,7 +61,7 @@ impl Domain {
 
 fn domained(domain: &str) -> Result<(), Refusal> { Domain::holds(domain).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
 
-#[nutype(validate(with = hosted, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
+#[nutype(validate(with = hosted, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr, SerializeDisplay))]
 pub struct Host(String);
 
 fn hosted(host: &str) -> Result<(), Refusal> {
@@ -225,7 +226,7 @@ pub(crate) fn domain_pattern() -> String {
 #[macro_export]
 macro_rules! literal {
     ($type:ident, $text:expr) => {{
-        const { assert!($crate::$type::holds($text), "a literal its type's rule holds") };
-        $crate::$type::try_new($text).expect("a literal its type's rule holds")
+        const { assert!($crate::names::$type::holds($text), "a literal its type's rule holds") };
+        $crate::names::$type::try_new($text).expect("a literal its type's rule holds")
     }};
 }

@@ -5,9 +5,11 @@ use genco::lang::js;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsLowerCamelCase;
-use zirbana_document::{App, Category, Source, given};
+use zirbana_document::application::App;
+use zirbana_document::application::source::Source;
+use zirbana_document::category::Category;
 
-use crate::property::{PropertyType, RESOURCES_HEADING, SettingBinding, form, malformed, reads, record, request, settings, unread, unset, valued};
+use crate::property::{Access, PropertyType, RESOURCES_HEADING, SettingBinding, fixture, form, malformed, record, unread, unset, valued};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -22,7 +24,7 @@ struct Resource<'app> {
     name: &'app str,
     interface: String,
     fields: Vec<Field>,
-    fixture: String,
+    fixture: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -52,7 +54,7 @@ fn literal<'name>(entries: impl IntoIterator<Item = (&'name str, js::Tokens, boo
     }
 }
 
-pub fn written(app: &App) -> Result<String, fmt::Error> {
+pub(crate) fn written(app: &App, access: Access<'_>) -> Result<String, fmt::Error> {
     fn helper(read: PropertyType) -> String {
         let refused = malformed("${name}", "${JSON.stringify(value)}", form(read).unwrap_or("${JSON.stringify(word)}")).replace('`', "\\`");
         match read {
@@ -60,11 +62,12 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
             PropertyType::Port => format!(
                 "const port = (name: string): number => {{
         const value = read(name);
-        if (value !== undefined && !(/^[1-9][0-9]{{0,4}}$/u.test(value) && Number(value) <= 65535)) refused.push(`{refused}`);
-        return Number(value);
-    }};"
+        const port = Number(value);
+        if (value !== undefined && (!Number.isInteger(port) || port < 1 || port > {maximum} || String(port) !== value)) refused.push(`{refused}`);
+        return port;
+    }};", maximum = u16::MAX
             ),
-            PropertyType::Word => format!(
+            PropertyType::Word(()) => format!(
                 "const word = <Word extends string>(name: string, word: Word): Word => {{
         const value = read(name);
         if (value !== undefined && value !== word) refused.push(`{refused}`);
@@ -95,31 +98,40 @@ const sealed = <const Fields extends object>(fields: Fields, secret: readonly (k
 };"#;
     let browser = matches!(app.source, Source::Files(_));
     let environment = quote!(Readonly<Record<string, string | undefined>>);
-    let given = given(app).collect::<Vec<_>>();
-    let needs = given.iter().map(|(key, need)| {
+    let needs = access.needs.iter().map(|(key, need)| {
         let constant = |name: &str, literal: js::Tokens| Field { name: name.to_owned(), typed: literal.clone(), read: literal, hidden: false };
         let addressed = match need.category {
             Category::ObjectStorage => [constant("forcePathStyle", quote!(true)), constant("requestChecksumCalculation", quote!($(quoted("WHEN_REQUIRED"))))].into_iter().collect(),
-            Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::Identity | Category::Mail | Category::ReverseProxy => Vec::new(),
+            Category::RelationalDatabase
+            | Category::Cache
+            | Category::KeyValue
+            | Category::Queue
+            | Category::Stream
+            | Category::Identity
+            | Category::Mail
+            | Category::ReverseProxy
+            | Category::Process => Vec::new(),
         };
         let role = need.request.queue_role().map(|role| constant("role", quote!($(quoted(role.to_string())))));
-        let word = need.member.to_string();
         let read = valued(need).map(|binding| {
             let crate::property::PropertyBinding { property, variable, read, hidden } = binding;
             let variable = variable.to_string();
             let (typed, read) = match read {
                 PropertyType::Text => (quote!(string), quote!(text($(quoted(variable))))),
                 PropertyType::Port => (quote!(number), quote!(port($(quoted(variable))))),
-                PropertyType::Word => (quote!($(quoted(&word))), quote!(word($(quoted(variable)), $(quoted(&word))))),
+                PropertyType::Word(member) => {
+                    let word = member.to_string();
+                    (quote!($(quoted(&word))), quote!(word($(quoted(variable)), $(quoted(&word)))))
+                }
                 PropertyType::Flag => (quote!(boolean), quote!(flag($(quoted(variable))))),
             };
             Field { name: AsLowerCamelCase(property.to_string()).to_string(), typed, read, hidden }
         });
         let held = read.chain(addressed).chain(role).collect::<Vec<_>>();
-        Resource { name: key.as_ref(), interface: record(need), fields: held, fixture: request(need) }
+        Resource { name: key.as_ref(), interface: record(need), fields: held, fixture: fixture(need) }
     });
     let needs = needs.collect::<Vec<_>>();
-    let settings = settings(app).map(|SettingBinding { key, variable, hidden }| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(variable.to_string())))), hidden });
+    let settings = access.settings.into_iter().map(|SettingBinding { key, variable, hidden }| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(variable.to_string())))), hidden });
     let settings = settings.collect::<Vec<_>>();
     let empty = needs.is_empty() && settings.is_empty();
     let hidden = needs.iter().flat_map(|resource| &resource.fields).chain(&settings).any(|field| field.hidden);
@@ -140,10 +152,9 @@ const sealed = <const Fields extends object>(fields: Fields, secret: readonly (k
     }};",
             unset("${name}")
         );
-        let helpers = reads(&given, !settings.is_empty()).into_iter().map(helper);
+        let helpers = access.readers.into_iter().map(helper);
         quote! {
             {
-                $(if !browser => const values = process.env;$['\r'])
                 $read
                 $(for helper in helpers => $helper$['\r'])
                 const found: Resources = $found;
@@ -152,7 +163,10 @@ const sealed = <const Fields extends object>(fields: Fields, secret: readonly (k
             }
         }
     };
-    let fixtures = needs.iter().map(|resource| quote!($(resource.name): $(&resource.fixture),));
+    let fixtures = needs.iter().filter_map(|resource| {
+        let request = resource.fixture.as_ref()?;
+        Some(quote!($(resource.name): $request,))
+    });
     let tokens: js::Tokens = quote! {
         $(format!("// {RESOURCES_HEADING}"))
         $(if !(browser || empty) => $['\n']declare const process: { readonly env: $(&environment) };)
@@ -163,7 +177,9 @@ const sealed = <const Fields extends object>(fields: Fields, secret: readonly (k
         $['\n']
         export interface Resources $(block(typed))
         $['\n']
-        export const resources = ($(if browser { $(if empty { _values } else { values }):$[' ']$environment })): Resources => $read;
+        export const resources = (
+            $(if empty { _values } else { values }): $environment$(if !browser { $(if empty { $[' ']= {} } else { $[' ']= process.env }) })
+        ): Resources => $read;
         $['\n']
         export const fixtures = $(block(fixtures)) as const;
     };

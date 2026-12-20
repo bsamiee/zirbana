@@ -2,8 +2,9 @@
 name = "zirbana-shares"
 version.workspace = true
 edition.workspace = true
-description = "Share procedures of each member serving shares: PostgreSQL databases and roles, Valkey users, SeaweedFS buckets and identities, and Traefik's bucket routers"
-publish = false
+license.workspace = true
+repository.workspace = true
+description = "Reconcile PostgreSQL, Redis, Valkey, SeaweedFS and Traefik resources"
 
 [lib]
 path    = "lib.rs"
@@ -16,7 +17,7 @@ aws-sdk-iam.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["from"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
@@ -39,7 +40,6 @@ toml = { workspace = true, features = ["display"] }
 url.workspace = true
 validated.workspace = true
 zirbana-document.workspace = true
-zirbana-plan.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
 
 [lints]
