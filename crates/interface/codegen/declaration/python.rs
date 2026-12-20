@@ -89,7 +89,7 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
         let cast_shadows = iter::chain(positional, options).any(|param| param.spelled == "cast");
         let cast = || {
             let import = python::import("typing", "cast");
-            if cast_shadows { import.with_alias("_cast") } else { import }
+            if cast_shadows { import.qualified() } else { import }
         };
         let stepped = entry.step.as_ref().map(|step| {
             let accepts = accepting(scope, step);

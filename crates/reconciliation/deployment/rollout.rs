@@ -143,7 +143,7 @@ pub(crate) async fn applied_services(
     let names = services.names().cloned().collect::<Vec<_>>();
     let session = SessionHome::new(home)?;
     let mut replaced = BTreeMap::new();
-    let applied = apply_with_ports(docker, daemon, &names, bound, Record::default(), async |engine, host_daemon, refused, previous| {
+    let applied = apply_with_ports(docker, daemon, &names, bound, services.reserved_ports(), Record::default(), async |engine, host_daemon, refused, previous| {
         let mut observed = observe_project(engine, project, bound).await?;
         observed.local_session = Some(session.clone());
         if let LocalApply::Durable(plan) = &mut mode {

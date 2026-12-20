@@ -248,7 +248,7 @@ async fn fixture_server(
     let pinned = Image::resolve(installation.image());
     let unrecorded = || PlanError::Unrecorded { instance: instance.clone() };
     let mut first = Some(observed);
-    let mut applied = apply_with_ports(docker, &daemon, slice::from_ref(instance), bound, fresh, async |client, engine, refusing: &BTreeSet<NonZero<u16>>, prior| {
+    let mut applied = apply_with_ports(docker, &daemon, slice::from_ref(instance), bound, BTreeSet::new(), fresh, async |client, engine, refusing: &BTreeSet<NonZero<u16>>, prior| {
         let live = match first.take() {
             Some(seen) => seen,
             None => observe_project(client, project, bound).await?,

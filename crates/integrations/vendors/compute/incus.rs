@@ -472,6 +472,8 @@ impl Client {
         }
 
         self.recover(name, ownership).await?.ok_or_else(|| sdk(Provider::Incus, "find the instance to rebuild")(format!("{name} does not exist")))?;
+        let local = self.launch_image(source).await?;
+        let source = local.as_ref().map_or(source, |image| ImageSource::Fingerprint(&image.fingerprint));
         self.modify(self.request(Method::POST, &["instances", name, "rebuild"])?.json(&Rebuild { source: source.into() })).await
     }
 }

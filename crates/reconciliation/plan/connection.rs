@@ -177,10 +177,10 @@ impl<'definition, P> Bindings<'definition, P> {
     #[must_use]
     pub fn transfer_counts(&self) -> BTreeMap<&'definition Owner, usize> {
         self.transfers()
-            .map(|(_, source, _, _, destination)| (&source.owner, &destination.owner))
+            .map(|(_, source, _, _, destination)| [&source.owner, &destination.owner])
             .sorted_unstable()
             .dedup()
-            .flat_map(<[_; 2]>::from)
+            .flatten()
             .sorted_unstable()
             .dedup_with_count()
             .map(|(count, owner)| (owner, count))

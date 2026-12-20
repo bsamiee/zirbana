@@ -230,7 +230,7 @@ impl Target {
             .await;
             after_close(prepared, reservations, bound).await
         };
-        let applied = apply_with_ports(&docker, &daemon, &parts, bound, preserved, drawing).await?;
+        let applied = apply_with_ports(&docker, &daemon, &parts, bound, services.reserved_ports(), preserved, drawing).await?;
         claim.update(|state| {
             state.record = applied.record;
             Ok::<_, DeploymentError>(())

@@ -248,6 +248,10 @@ impl<'definition> Services<'definition> {
 
     pub(crate) fn ports(&self) -> impl Iterator<Item = (&Name, NonZero<u16>)> { self.entries.iter().flat_map(|part| ports(part.source.placed).iter().map(|&port| (part.source.name(), port))) }
 
+    pub(crate) fn reserved_ports(&self) -> BTreeSet<NonZero<u16>> {
+        self.entries.iter().filter_map(|part| (part.source.placed == Member::Traefik).then_some(zirbana_document::catalog::traefik::ADMIN_PORT)).collect()
+    }
+
     pub(crate) fn credentials(&self, previous: Record, observed: &ProjectObservation) -> Result<Record, StateFailure> {
         let claimed = observed.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>();
         let displaced = self.entries.iter().filter(|part| part.volume.is_some()).find_map(|part| {
@@ -447,10 +451,10 @@ pub(crate) async fn apply_with_ports(
     daemon: &Daemon,
     parts: &[Name],
     bound: NonZero<usize>,
+    mut refused: BTreeSet<NonZero<u16>>,
     mut record: Record,
     mut prepare: impl AsyncFnMut(&Docker, &Daemon, &BTreeSet<NonZero<u16>>, Record) -> Result<(Record, Operations), DeploymentError>,
 ) -> Result<PortApplication, DeploymentError> {
-    let mut refused = BTreeSet::new();
     loop {
         let (mut next, Operations { images, steps, reloads, volumes, handovers }) = prepare(docker, daemon, &refused, record).await?;
         let contain = async |step: Change| match &step {
