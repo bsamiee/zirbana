@@ -1,4 +1,5 @@
 use core::fmt;
+use core::ops::Deref;
 use std::collections::BTreeMap;
 use std::error::Report;
 use std::sync::Arc;
@@ -11,10 +12,11 @@ use jiff::Timestamp;
 use serde::{Serialize, Serializer};
 use thiserror::Error;
 use tokio::time::timeout_at;
+use zirbana_docker::command::ExecLimits;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::{Label, Project, labelled, unit};
 use zirbana_document::catalog::Member;
-use zirbana_document::catalog::postgres::POOLER;
+use zirbana_document::catalog::postgres::{POOLER, POOLER_PORT};
 use zirbana_document::error::Refusal;
 use zirbana_document::identity::ProcessReference;
 use zirbana_document::names::Name;
@@ -60,29 +62,36 @@ enum SampleFailure {
     #[error("could not read service placements")]
     Placements {
         #[source]
-        #[serde(serialize_with = "diagnostic")]
+        #[serde(serialize_with = "reported")]
         error: Arc<DeploymentError>,
     },
-    #[error("{member} {container}: {error}")]
+    #[error("sample container {container}")]
+    Deadline {
+        container: String,
+        #[source]
+        #[serde(serialize_with = "reported")]
+        error: Box<CollectionError>,
+    },
+    #[error("sample {member} {container}")]
     Service {
         container: String,
         member: Member,
         #[source]
-        #[serde(serialize_with = "diagnostic")]
+        #[serde(serialize_with = "reported")]
         error: Box<CollectionError>,
     },
-    #[error("PgBouncer {container}: {error}")]
+    #[error("sample PgBouncer {container}")]
     Pooler {
         container: String,
         #[source]
-        #[serde(serialize_with = "diagnostic")]
+        #[serde(serialize_with = "reported")]
         error: Box<CollectionError>,
     },
-    #[error("Docker application label for {container}: {error}")]
+    #[error("Docker application label for {container}")]
     Application {
         container: String,
         #[source]
-        #[serde(serialize_with = "diagnostic")]
+        #[serde(serialize_with = "reported")]
         error: Box<Refusal>,
     },
 }
@@ -109,14 +118,16 @@ impl fmt::Display for Snapshot {
     }
 }
 
-fn application<S: Serializer>(application: &Option<ProcessReference>, serializer: S) -> Result<S::Ok, S::Error> {
-    match application {
+fn application<'process, S: Serializer>(application: impl Into<Option<&'process ProcessReference>>, serializer: S) -> Result<S::Ok, S::Error> {
+    match application.into() {
         Some(process) => serializer.collect_str(&process.hostname()),
         None => serializer.serialize_none(),
     }
 }
 
 fn diagnostic<S: Serializer>(error: &impl fmt::Display, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(error) }
+
+fn reported<T: Deref<Target: core::error::Error>, S: Serializer>(error: &T, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(&**error)) }
 
 impl Snapshot {
     pub(super) async fn observe(docker: &Docker, project: &Project, record: Result<&Record, Arc<DeploymentError>>, sampling: &Sampling) -> Result<Self, CollectionError> {
@@ -128,8 +139,12 @@ impl Snapshot {
             Ok(record) => (Some(record), None),
             Err(error) => (None, Some(SampleFailure::Placements { error })),
         };
-        let pools =
-            record.into_iter().flat_map(|record| &record.instances).filter_map(|(name, instance)| Some((unit(project, name, Some(POOLER)).ok()?, (name, instance)))).collect::<BTreeMap<_, _>>();
+        let pools = record
+            .into_iter()
+            .flat_map(|record| &record.instances)
+            .filter(|(_, instance)| instance.postgres.is_some() || instance.ports.contains_key(&POOLER_PORT))
+            .filter_map(|(name, instance)| Some((unit(project, name, Some(POOLER)).ok()?, (name, instance))))
+            .collect::<BTreeMap<_, _>>();
         let (containers, failures) = stream::iter(held.into_iter().filter(|container| project.current_container(container)))
             .map(|container| read(docker, container, &pools, sampling))
             .buffered(sampling.parallel.get())
@@ -154,17 +169,28 @@ async fn read(
     pools: &BTreeMap<String, (&Name, &Instance)>,
     sampling: &Sampling,
 ) -> Result<(String, ContainerObservation, [Option<SampleFailure>; 3]), SampleFailure> {
-    let name = container.names.and_then(|names| names.into_iter().next()).map(|name| name.trim_start_matches('/').to_owned());
-    let id = container.id.ok_or_else(|| SampleFailure::ContainerId { name: name.clone().unwrap_or_else(|| "an unnamed container".to_owned()) })?;
+    let running = container.state == Some(ContainerSummaryStateEnum::RUNNING);
+    let (name, proxy) = container.names.as_deref().map_or((None, None), |names| {
+        let matched = names.iter().map(|raw| raw.trim_start_matches('/')).find_map(|trimmed| pools.get(trimmed).copied().map(|entry| (trimmed, entry)));
+        match matched {
+            Some((trimmed, entry)) => (Some(trimmed.to_owned()), running.then_some(entry)),
+            None => (names.first().map(|raw| raw.trim_start_matches('/').to_owned()), None),
+        }
+    });
+    let id = container.id.filter(|id| !id.is_empty()).ok_or_else(|| SampleFailure::ContainerId { name: name.clone().unwrap_or_else(|| "an unnamed container".to_owned()) })?;
+    let _slot = match sampling.until {
+        Some(until) => timeout_at(until, sampling.containers.acquire())
+            .await
+            .map_err(|source| SampleFailure::Deadline { container: id.clone(), error: Box::new(CollectionError::Deadline { operation: "acquire container sampling slot", source }) })?,
+        None => sampling.containers.acquire().await,
+    };
+    let deadline = sampling.deadline();
     let (application, invalid_application) = match labelled(container.labels.as_ref(), Label::Application).map(ProcessReference::from_hostname).transpose() {
         Ok(application) => (application, None),
         Err(error) => (None, Some(SampleFailure::Application { container: id.clone(), error: Box::new(error) })),
     };
-    let _slot = sampling.containers.acquire().await;
-    let deadline = sampling.deadline();
-    let running = container.state == Some(ContainerSummaryStateEnum::RUNNING);
-    let member = [Member::Postgres, Member::Redis, Member::Valkey].into_iter().find(|&member| running && labelled(container.labels.as_ref(), Label::Member) == Some(member.into()));
-    let server = OptionFuture::from(member.map(async |member| {
+    let service = [Member::Postgres, Member::Redis, Member::Valkey].into_iter().find(|&member| running && labelled(container.labels.as_ref(), Label::Member) == Some(member.into()));
+    let server = OptionFuture::from(service.map(async |member| {
         let outcome = timeout_at(deadline, async {
             match member {
                 Member::Postgres => postgres(docker, &id).await.map(Either::Left),
@@ -177,10 +203,7 @@ async fn read(
         outcome.map_err(|error| SampleFailure::Service { container: id.clone(), member, error: Box::new(error) })
     }));
     let pooler = OptionFuture::from(
-        name.as_ref()
-            .filter(|_| running)
-            .and_then(|name| pools.get(name).copied())
-            .map(async |(name, instance)| timeout_at(deadline, observe_pooler(docker, name, instance)).await.map_err(|source| CollectionError::Deadline { operation: "sample PgBouncer", source })?),
+        proxy.map(async |(pool, instance)| timeout_at(deadline, observe_pooler(docker, pool, instance)).await.map_err(|source| CollectionError::Deadline { operation: "sample PgBouncer", source })?),
     );
     let (status, server, pooler) = future::join3(observe(docker, &id, deadline), server, pooler).await;
     let (postgres, redis, service_error) = match server {
@@ -190,7 +213,7 @@ async fn read(
         None => (None, None, None),
     };
     let (pooler, pooler_error) = match pooler {
-        Some(Ok(pools)) => (Some(Box::new(pools)), None),
+        Some(Ok(sample)) => (Some(Box::new(sample)), None),
         Some(Err(error)) => (None, Some(SampleFailure::Pooler { container: id.clone(), error: Box::new(error) })),
         None => (None, None),
     };
@@ -198,9 +221,10 @@ async fn read(
 }
 
 async fn postgres(docker: &Docker, id: &str) -> Result<Postgres, CollectionError> {
-    let command = ["psql", "-XqAt", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", Postgres::QUERY];
+    let command = ["psql", "-XqAt", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"];
     let options = ExecConfig { cmd: Some(command.map(str::to_owned).into()), ..ExecConfig::default() };
-    Ok(Postgres::from_json(&docker.output(id, options).await?)?)
+    let output = docker.capture(id, options, Some(Postgres::psql().as_bytes()), ExecLimits { .. }).await?;
+    Ok(Postgres::from_json(&output.success(id, command.join(" "))?)?)
 }
 
 async fn observe_pooler(docker: &Docker, name: &Name, instance: &Instance) -> Result<Pools, CollectionError> {

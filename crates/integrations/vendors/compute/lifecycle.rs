@@ -78,94 +78,109 @@ impl Accounts {
         let account = self.scope(capacity.credential_scope());
         let OwnedInstance { id, immutable_id, allocation } = target;
 
-        let owned = || allocation.ok_or_else(|| capacity_error(capacity, id, "this change requires a provider ownership identity"));
+        let require_allocation = || allocation.ok_or_else(|| capacity_error(capacity, id, "this change requires a provider ownership identity"));
         let same_id = || (id == immutable_id).then_some(()).ok_or_else(|| capacity_error(capacity, id, "the recorded instance ID disagrees with the target"));
         match capacity {
             Capacity::Aws(spec) => {
                 same_id()?;
+                let owner = require_allocation()?;
                 let config = account.aws(&spec.region, capacity).await?;
                 match change {
-                    Change::Adopt => aws::adopt(spec, id, owned()?, config).await,
-                    Change::Power(running) => aws::power(spec, (id, owned()?), running, config).await,
-                    Change::Resize => aws::resize(spec, (id, owned()?), config).await,
-                    Change::PrepareRetirement(storage) => aws::prepare_retirement(spec, (id, owned()?), storage, config).await,
-                    Change::Retire(storage) => aws::retire(spec, (id, owned()?), storage, config).await,
+                    Change::Adopt => aws::adopt(spec, id, owner, config).await,
+                    Change::Power(running) => aws::power(spec, (id, owner), running, config).await,
+                    Change::Resize => aws::resize(spec, (id, owner), config).await,
+                    Change::PrepareRetirement(storage) => aws::prepare_retirement(spec, (id, owner), storage, config).await,
+                    Change::Retire(storage) => aws::retire(spec, (id, owner), storage, config).await,
                 }
                 .map(|receipt| receipt.map(Receipt::AwsChange))
             }
             Capacity::Azure(spec) => {
+                let owner = require_allocation()?;
                 let manager = account.azure(capacity).await?;
                 match change {
-                    Change::Adopt => azure::adopt(spec, id, immutable_id, owned()?, operation, manager).await,
-                    Change::Power(running) => azure::power(spec, (id, immutable_id, owned()?), running, operation, manager).await,
-                    Change::Resize => azure::resize(spec, (id, immutable_id, owned()?), operation, manager).await,
-                    Change::PrepareRetirement(storage) => azure::prepare_retirement(spec, (id, immutable_id, owned()?), storage, operation, manager).await,
-                    Change::Retire(storage) => azure::retire(spec, (id, immutable_id, owned()?), storage, operation, manager).await,
+                    Change::Adopt => azure::adopt(spec, id, immutable_id, owner, operation, manager).await,
+                    Change::Power(running) => azure::power(spec, (id, immutable_id, owner), running, operation, manager).await,
+                    Change::Resize => azure::resize(spec, (id, immutable_id, owner), operation, manager).await,
+                    Change::PrepareRetirement(storage) => azure::prepare_retirement(spec, (id, immutable_id, owner), storage, operation, manager).await,
+                    Change::Retire(storage) => azure::retire(spec, (id, immutable_id, owner), storage, operation, manager).await,
                 }
                 .map(|receipt| receipt.map(Receipt::Azure))
             }
             Capacity::Google(spec) => {
+                let owner = require_allocation()?;
                 let instance = immutable_id.parse().map_err(sdk(Provider::Google, "decode the immutable instance ID"))?;
                 let credential = account.google(capacity).await?;
                 match change {
-                    Change::Adopt => google::adopt(spec, id, instance, owned()?, operation, credential).await,
-                    Change::Power(running) => google::power(spec, (id, instance, owned()?), running, operation, credential).await,
-                    Change::Resize => google::resize(spec, (id, instance, owned()?), operation, credential).await,
-                    Change::PrepareRetirement(storage) => google::prepare_retirement(spec, (id, instance, owned()?), storage, operation, credential).await,
-                    Change::Retire(storage) => google::retire(spec, (id, instance, owned()?), storage, operation, credential).await,
+                    Change::Adopt => google::adopt(spec, id, instance, owner, operation, credential).await,
+                    Change::Power(running) => google::power(spec, (id, instance, owner), running, operation, credential).await,
+                    Change::Resize => google::resize(spec, (id, instance, owner), operation, credential).await,
+                    Change::PrepareRetirement(storage) => google::prepare_retirement(spec, (id, instance, owner), storage, operation, credential).await,
+                    Change::Retire(storage) => google::retire(spec, (id, instance, owner), storage, operation, credential).await,
                 }
                 .map(|receipt| receipt.map(Receipt::Google))
             }
             Capacity::Digitalocean(spec) => {
-                same_id()?;
-                let id = id.parse::<NonZero<u64>>().map_err(sdk(Provider::Digitalocean, "decode the Droplet ID"))?;
-                let tag = droplet_tag(owned()?);
-                let token = &account.digitalocean(capacity)?;
+                let retain_error = || capacity_error(capacity, target.id, "removing a Droplet deletes its root disk");
                 match change {
-                    Change::Adopt => digitalocean::adopt(id, &tag, token).await.map(|()| None),
-                    Change::Power(running) => digitalocean::power(id, running, &tag, token).await.map(|receipt| receipt.map(Receipt::Digitalocean)),
-                    Change::Resize => digitalocean::resize(id, &spec.size, false, &tag, token).await.map(|receipt| receipt.map(Receipt::Digitalocean)),
-                    Change::PrepareRetirement(StorageDisposition::Delete) => Ok(None),
-                    Change::PrepareRetirement(StorageDisposition::Retain) | Change::Retire(StorageDisposition::Retain) =>
-                        Err(capacity_error(capacity, target.id, "removing a Droplet deletes its root disk")),
-                    Change::Retire(StorageDisposition::Delete) => digitalocean::remove(id, &tag, token).await.map(|()| None),
+                    Change::PrepareRetirement(StorageDisposition::Retain) | Change::Retire(StorageDisposition::Retain) => Err(retain_error()),
+                    other => {
+                        same_id()?;
+                        let droplet = id.parse::<NonZero<u64>>().map_err(sdk(Provider::Digitalocean, "decode the Droplet ID"))?;
+                        let tag = droplet_tag(require_allocation()?);
+                        match other {
+                            Change::Adopt => digitalocean::adopt(droplet, &tag, &account.digitalocean(capacity)?).await.map(|()| None),
+                            Change::Power(running) => digitalocean::power(droplet, running, &tag, &account.digitalocean(capacity)?).await.map(|receipt| receipt.map(Receipt::Digitalocean)),
+                            Change::Resize => digitalocean::resize(droplet, &spec.size, false, &tag, &account.digitalocean(capacity)?).await.map(|receipt| receipt.map(Receipt::Digitalocean)),
+                            Change::PrepareRetirement(StorageDisposition::Delete) => Ok(None),
+                            Change::Retire(StorageDisposition::Delete) => digitalocean::remove(droplet, &tag, &account.digitalocean(capacity)?).await.map(|()| None),
+                            Change::PrepareRetirement(StorageDisposition::Retain) | Change::Retire(StorageDisposition::Retain) => Err(retain_error()),
+                        }
+                    }
                 }
             }
-            Capacity::Incus(spec) => {
-                let identity = owned()?;
-                let client = account.incus(spec)?;
-                let observed = client.observe(id).await?;
-                (observed.id == immutable_id).then_some(()).ok_or_else(|| capacity_error(capacity, id, "the Incus instance identity changed"))?;
-                match change {
-                    Change::Adopt => client.change(id, identity, incus::InstanceChange::Adopt).await.map(|receipt| receipt.map(Receipt::Incus)),
-                    Change::Resize => {
-                        let limits = incus::Limits { cpus: spec.cpus, memory_bytes: spec.memory_bytes };
-                        client.change(id, identity, incus::InstanceChange::Resize(limits)).await.map(|receipt| receipt.map(Receipt::Incus))
-                    }
-                    Change::Power(running) => {
-                        let action = if running { incus::Power::Start } else { incus::Power::Stop };
-                        client.power(target, action).await.map(|receipt| receipt.map(Receipt::Incus))
-                    }
-                    Change::PrepareRetirement(StorageDisposition::Delete) => Ok(None),
-                    Change::PrepareRetirement(StorageDisposition::Retain) | Change::Retire(StorageDisposition::Retain) =>
-                        Err(capacity_error(capacity, id, "removing an Incus instance deletes its root disk")),
-                    Change::Retire(StorageDisposition::Delete) => client.remove(id, identity).await.map(|receipt| receipt.map(Receipt::Incus)),
+            Capacity::Incus(spec) => match change {
+                Change::PrepareRetirement(StorageDisposition::Retain) | Change::Retire(StorageDisposition::Retain) =>
+                    Err(capacity_error(capacity, id, "removing an Incus instance deletes its root disk")),
+                Change::Power(running) => {
+                    require_allocation()?;
+                    let action = if running { incus::Power::Start } else { incus::Power::Stop };
+                    account.incus(spec)?.power(target, action).await.map(|receipt| receipt.map(Receipt::Incus))
                 }
-            }
-            Capacity::Hostinger(_) => {
-                same_id()?;
-                let server = id.parse().map_err(sdk(Provider::Hostinger, "decode the VPS ID"))?;
-                let client = account.hostinger(capacity)?;
-                match change {
-                    Change::Power(running) => {
-                        let power = if running { hostinger::Power::Start } else { hostinger::Power::Stop };
-                        client.power(server, power).await.map(|action| Some(Receipt::Hostinger { server, action }))
-                    }
-                    Change::Resize => Err(capacity_error(capacity, id, "a Hostinger upgrade requires a catalog price and billing authorization")),
-                    Change::PrepareRetirement(_) | Change::Retire(_) => Err(capacity_error(capacity, id, "Hostinger exposes renewal control but does not expose immediate VPS retirement")),
-                    Change::Adopt => Err(capacity_error(capacity, id, "Hostinger does not expose VPS ownership tags")),
+                Change::Adopt => {
+                    let identity = require_allocation()?;
+                    let client = account.incus(spec)?;
+                    require_incus(capacity, &client, id, immutable_id).await?;
+                    client.change(id, identity, incus::InstanceChange::Adopt).await.map(|receipt| receipt.map(Receipt::Incus))
                 }
-            }
+                Change::Resize => {
+                    let identity = require_allocation()?;
+                    let client = account.incus(spec)?;
+                    require_incus(capacity, &client, id, immutable_id).await?;
+                    let limits = incus::Limits { cpus: spec.cpus, memory_bytes: spec.memory_bytes };
+                    client.change(id, identity, incus::InstanceChange::Resize(limits)).await.map(|receipt| receipt.map(Receipt::Incus))
+                }
+                Change::PrepareRetirement(StorageDisposition::Delete) => {
+                    let identity = require_allocation()?;
+                    let client = account.incus(spec)?;
+                    if incus_present(capacity, &client, id, immutable_id).await? { client.recover(id, identity).await.map(|_| None) } else { Ok(None) }
+                }
+                Change::Retire(StorageDisposition::Delete) => {
+                    let identity = require_allocation()?;
+                    let client = account.incus(spec)?;
+                    if incus_present(capacity, &client, id, immutable_id).await? { client.remove(id, identity).await.map(|receipt| receipt.map(Receipt::Incus)) } else { Ok(None) }
+                }
+            },
+            Capacity::Hostinger(_) => match change {
+                Change::Power(running) => {
+                    same_id()?;
+                    let server = id.parse().map_err(sdk(Provider::Hostinger, "decode the VPS ID"))?;
+                    let power = if running { hostinger::Power::Start } else { hostinger::Power::Stop };
+                    account.hostinger(capacity)?.power(server, power).await.map(|action| Some(Receipt::Hostinger { server, action }))
+                }
+                Change::Resize => Err(capacity_error(capacity, id, "a Hostinger upgrade requires a catalog price and billing authorization")),
+                Change::PrepareRetirement(_) | Change::Retire(_) => Err(capacity_error(capacity, id, "Hostinger exposes renewal control but does not expose immediate VPS retirement")),
+                Change::Adopt => Err(capacity_error(capacity, id, "Hostinger does not expose VPS ownership tags")),
+            },
             Capacity::Ssh(_) => Err(capacity_error(capacity, id, "an SSH connection has no provider lifecycle operations")),
         }
     }
@@ -225,15 +240,18 @@ impl Accounts {
                 google::retired(spec, (id, instance, owner()?), account.google(capacity).await?).await
             }
             Capacity::Digitalocean(_) if id == immutable_id => {
-                let id = id.parse().map_err(sdk(Provider::Digitalocean, "decode the Droplet ID"))?;
-                digitalocean::retired(id, &account.digitalocean(capacity)?).await
+                let ownership = owner()?;
+                let droplet = id.parse().map_err(sdk(Provider::Digitalocean, "decode the Droplet ID"))?;
+                match digitalocean::read(&account.digitalocean(capacity)?, droplet).await? {
+                    None => Ok(true),
+                    Some(found) => digitalocean::owns(&found, &droplet_tag(ownership)).map(|()| false),
+                }
             }
-            Capacity::Incus(spec) => match account.incus(spec)?.observe(id).await {
-                Err(VendorsError::MissingInstance { provider: Provider::Incus, id: missing }) if missing == id => Ok(true),
-                Ok(observed) if observed.id == immutable_id => Ok(false),
-                Ok(_) => Err(capacity_error(capacity, id, "the Incus instance identity changed")),
-                Err(error) => Err(error),
-            },
+            Capacity::Incus(spec) => {
+                let ownership = owner()?;
+                let client = account.incus(spec)?;
+                if incus_present(capacity, &client, id, immutable_id).await? { client.recover(id, ownership).await.map(|held| held.is_none()) } else { Ok(true) }
+            }
             _ => Err(capacity_error(capacity, id, "this provider or identity cannot establish retirement")),
         }
     }
@@ -255,12 +273,25 @@ impl Accounts {
             }
             Capacity::Incus(spec) => {
                 let client = account.incus(spec)?;
-                (client.observe(id).await?.id == immutable_id).then_some(()).ok_or_else(|| capacity_error(capacity, id, "the Incus instance identity changed"))?;
+                require_incus(capacity, &client, id, immutable_id).await?;
                 client.adopted(id, ownership).await
             }
             _ => Err(capacity_error(capacity, id, "this provider or identity cannot establish adoption")),
         }
     }
+}
+
+async fn incus_present(capacity: &Capacity, client: &incus::Client, id: &str, immutable_id: &str) -> Result<bool, VendorsError> {
+    match client.observe(id).await {
+        Err(VendorsError::MissingInstance { provider: Provider::Incus, id: missing }) if missing == id => Ok(false),
+        Ok(observed) if observed.id == immutable_id => Ok(true),
+        Ok(_) => Err(capacity_error(capacity, id, "the Incus instance identity changed")),
+        Err(error) => Err(error),
+    }
+}
+
+async fn require_incus(capacity: &Capacity, client: &incus::Client, id: &str, immutable_id: &str) -> Result<(), VendorsError> {
+    if incus_present(capacity, client, id, immutable_id).await? { Ok(()) } else { Err(VendorsError::MissingInstance { provider: Provider::Incus, id: id.to_owned() }) }
 }
 
 fn capacity_error(capacity: &Capacity, id: &str, reason: &str) -> VendorsError { VendorsError::Capacity { target: format!("{capacity} instance {id}"), reason: reason.to_owned() } }

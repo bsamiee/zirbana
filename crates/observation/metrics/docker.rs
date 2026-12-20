@@ -8,6 +8,7 @@ use bollard::Docker;
 use bollard::models::{ContainerBlkioStatEntry, ContainerInspectResponse, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum};
 use bollard::query_parameters::StatsOptions;
 use futures::TryStreamExt;
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
@@ -81,19 +82,17 @@ pub struct Measurements {
 pub async fn observe(docker: &Docker, id: &str, deadline: Instant) -> Observation {
     let now = Instant::now();
     let sampling = now + deadline.saturating_duration_since(now) / 2;
-    let read = async |one_shot| {
-        timeout_at(sampling, docker.stats(id, Some(StatsOptions { stream: false, one_shot })).try_next())
+    let read = async |one_shot, limit| {
+        timeout_at(limit, docker.stats(id, Some(StatsOptions { stream: false, one_shot })).try_next())
             .await
             .map_err(ContainerFailure::SampleDeadline)?
             .map(Option::unwrap_or_default)
             .map_err(ContainerFailure::from)
     };
-    let frame = read(false).await;
-    let direct = match &frame {
-        Ok(frame) if instant(frame.read.as_deref()).is_ok_and(|time| time.is_none()) => Some(read(true).await),
-        _ => None,
-    };
+    let frame = read(false, sampling).await;
     let container = timeout_at(deadline, docker.inspect_container(id, None)).await.map_err(ContainerFailure::InspectionDeadline).and_then(|inspection| Container::new(inspection?, Timestamp::now()));
+    let blank = matches!(&frame, Ok(frame) if instant(frame.read.as_deref()).is_ok_and(|time| time.is_none()));
+    let direct = OptionFuture::from((blank && !stopped(container.as_ref().ok()) && Instant::now() < deadline).then(|| read(true, deadline))).await;
     let build = |sample| Measurements::new(sample, container.as_ref().ok());
     let sample = match (direct, frame.and_then(build)) {
         (Some(Ok(one_shot)), _) => build(one_shot),
@@ -143,19 +142,30 @@ impl Container {
 impl Measurements {
     pub fn new(frame: ContainerStatsResponse, container: Option<&Container>) -> Result<Option<Self>, ContainerFailure> {
         let (time, previous) = (instant(frame.read.as_deref())?, instant(frame.preread.as_deref())?);
-        let stopped = container.is_some_and(|held| !matches!(held.status, ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::PAUSED));
-        frame.os_type.filter(|platform| platform != "linux").map_or(Ok(()), |platform| Err(ContainerFailure::Platform(platform)))?;
-        (time.is_some() || stopped).then_some(()).ok_or(ContainerFailure::NoSample)?;
+        frame.os_type.filter(|platform| !platform.is_empty() && platform != "linux").map_or(Ok(()), |platform| Err(ContainerFailure::Platform(platform)))?;
+        (time.is_some() || stopped(container)).then_some(()).ok_or(ContainerFailure::NoSample)?;
         Ok(time.map(|time| {
-            let started = container.and_then(|held| held.started);
-            let cores_since = previous.zip(started).and_then(|(since, started)| (started <= since && since < time).then_some(since));
-            let cores = |spent: Option<u64>, before: Option<u64>| Some(Duration::from_nanos(spent?.checked_sub(before?)?).div_duration_f64(time.duration_since(cores_since?).unsigned_abs()));
             let cpu = frame.cpu_stats.unwrap_or_default();
             let (spent, before) = (cpu.cpu_usage.unwrap_or_default(), frame.precpu_stats.and_then(|stats| stats.cpu_usage).unwrap_or_default());
+            let started = container.and_then(|held| held.started);
+            let reset = spent.total_usage.zip(before.total_usage).is_some_and(|(now, old)| now < old);
+            let window = previous.zip(started).and_then(|(since, started)| (!reset && started <= since && since < time).then_some(since));
+            let cores = |current: Option<u64>, prior: Option<u64>| Some(Duration::from_nanos(current?.checked_sub(prior?)?).div_duration_f64(time.duration_since(window?).unsigned_abs()));
+            let (total_cores, user_cores, system_cores) = (
+                cores(spent.total_usage, before.total_usage),
+                cores(spent.usage_in_usermode, before.usage_in_usermode),
+                cores(spent.usage_in_kernelmode, before.usage_in_kernelmode),
+            );
+            let cores_since = window.filter(|_| total_cores.is_some() || user_cores.is_some() || system_cores.is_some());
             let memory = frame.memory_stats.unwrap_or_default();
-            let count = |names: [&str; 2]| names.into_iter().find_map(|name| memory.stats.as_ref()?.get(name).copied());
+            let stats = memory.stats.as_ref();
+            let count = |names: [&str; 2]| names.into_iter().find_map(|name| stats?.get(name).copied());
             let major_faults = count(["total_pgmajfault", "pgmajfault"]);
-            let owned = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:"));
+            let minor_faults = [("total_pgfault", "total_pgmajfault"), ("pgfault", "pgmajfault")]
+                .into_iter()
+                .find_map(|(all, major)| stats?.get(all).copied().zip(stats?.get(major).copied()))
+                .and_then(|(faults, major)| faults.checked_sub(major));
+            let owned = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:") && !matches!(mode, "host" | "none"));
             let disks = frame.blkio_stats.unwrap_or_default();
             let transfers = |rows: Vec<ContainerBlkioStatEntry>| {
                 let rows = rows.into_iter().map(|row| ContainerBlkioStatEntry { op: row.op.map(|op| op.to_ascii_lowercase()), ..row });
@@ -167,18 +177,18 @@ impl Measurements {
                 cpu_user_ns: spent.usage_in_usermode,
                 cpu_system_ns: spent.usage_in_kernelmode,
                 cores_since,
-                total_cores: cores(spent.total_usage, before.total_usage),
-                user_cores: cores(spent.usage_in_usermode, before.usage_in_usermode),
-                system_cores: cores(spent.usage_in_kernelmode, before.usage_in_kernelmode),
+                total_cores,
+                user_cores,
+                system_cores,
                 online_cpus: cpu.online_cpus,
                 throttling: cpu.throttling_data.filter(|data| data.periods > Some(0)),
                 memory_bytes: memory.usage,
                 working_set_bytes: memory.usage.zip(count(["total_inactive_file", "inactive_file"])).map(|(usage, inactive)| usage.saturating_sub(inactive)),
                 rss_bytes: count(["total_rss", "anon"]),
-                memory_limit_hits: memory.usage.map(|_| memory.failcnt.unwrap_or_default()),
-                minor_faults: count(["total_pgfault", "pgfault"]).zip(major_faults).and_then(|(faults, major)| faults.checked_sub(major)),
+                memory_limit_hits: memory.failcnt,
+                minor_faults,
                 major_faults,
-                tasks: frame.pids_stats.and_then(|stats| stats.current),
+                tasks: frame.pids_stats.and_then(|counts| counts.current),
                 networks: frame.networks.filter(|_| owned).map(|networks| networks.into_iter().map(|(name, io)| (name, ContainerNetworkStats { rx_errors: None, tx_errors: None, ..io })).collect()),
                 disk_bytes: disks.io_service_bytes_recursive.map(transfers),
                 disk_operations: disks.io_serviced_recursive.map(transfers),
@@ -187,7 +197,11 @@ impl Measurements {
     }
 }
 
-fn instant(text: Option<&str>) -> Result<Option<Timestamp>, ContainerFailure> { Ok(text.map(str::parse::<Timestamp>).transpose()?.filter(|at| *at > Timestamp::UNIX_EPOCH)) }
+const fn stopped(container: Option<&Container>) -> bool { matches!(container, Some(held) if !matches!(held.status, ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::PAUSED)) }
+
+fn instant(text: Option<&str>) -> Result<Option<Timestamp>, ContainerFailure> {
+    Ok(text.filter(|text| !text.is_empty()).map(str::parse::<Timestamp>).transpose()?.filter(|at| *at > Timestamp::UNIX_EPOCH))
+}
 
 // --- [TELEMETRY] -----------------------------------------------------------------------
 
@@ -228,7 +242,7 @@ impl Measurements {
             let series = move |name, unit| Series { time, start: 0, name, unit }.since(started);
             let seconds = |nanos: Option<u64>| nanos.map(|nanos| Value::AsDouble(Duration::from_nanos(nanos).as_secs_f64()));
             let throttling = |count: fn(&ContainerThrottlingData) -> Option<u64>| self.throttling.as_ref().and_then(count).map(number);
-            let available = started.and(container.and_then(|held| held.memory_limit_bytes)).zip(self.working_set_bytes).map(|(limit, used)| limit.saturating_sub(used));
+            let available = container.and_then(|held| held.memory_limit_bytes).zip(self.working_set_bytes).map(|(limit, used)| limit.saturating_sub(used));
             let cores = |cores: Option<f64>| cores.map(Value::AsDouble);
             let split = |whole, kind, key: &'static str, parts: [(&'static str, Option<Value>); 2]| metric(whole, kind, parts.map(|(part, value)| ([KeyValue::new(key, part)], value)));
             let network = |name, unit, counts: fn(&ContainerNetworkStats) -> [(&'static str, Option<u64>); 2]| {

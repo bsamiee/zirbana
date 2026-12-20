@@ -209,16 +209,16 @@ impl Accounts {
                     .map(AllocationReceipt::Digitalocean)
             }
             (Capacity::Hostinger(spec), Server::Vps(launch)) => {
-                let client = account.hostinger(capacity)?;
-                crate::capacity::hostinger::purchase_price(spec, &launch.price, &client).await?;
                 let hostname = hostinger::ownership_hostname(identity);
                 let keys = [public_key];
                 let setup = vps_setup(capacity, spec, launch, &hostname, &keys)?;
+                let client = account.hostinger(capacity)?;
+                crate::capacity::hostinger::purchase_price(spec, &launch.price, &client).await?;
                 client.purchase(&launch.price, launch.payment_method, &setup, identity).await.map(AllocationReceipt::Hostinger)
             }
             (Capacity::Incus(spec), Server::Incus(launch)) => {
                 let id = incus_name(identity);
-                let image = launch.remote.as_ref().map_or_else(|| incus::ImageSource::Local(&launch.image), |server| incus::ImageSource::SimpleStreams { server, alias: &launch.image });
+                let image = launch.remote.as_ref().map_or_else(|| incus::ImageSource::Local(&launch.image), |server| incus::ImageSource::SimpleStreams { server: server.as_ref(), alias: &launch.image });
                 let acquired = account
                     .incus(spec)?
                     .create(&incus::InstanceCreate {
@@ -248,21 +248,21 @@ impl Accounts {
             (Capacity::Azure(spec), Server::VirtualMachine(launch), None) =>
                 azure::recover(spec, launch, name, identity, account.azure(capacity).await?).await.map(|receipt| receipt.map(AllocationReceipt::Azure)),
             (Capacity::Azure(spec), Server::VirtualMachine(launch), Some(AllocationReceipt::Azure(held))) if held.instance.is_none() => {
-                let observed = azure::recover(spec, launch, name, identity, account.azure(capacity).await?).await?;
-                let instance = observed
-                    .map(|found| found.id().eq_ignore_ascii_case(held.id()).then_some(found.instance).ok_or_else(|| mismatch(capacity, "Azure returned a different allocation resource ID")))
-                    .transpose()?
-                    .flatten();
-                Ok(Some(AllocationReceipt::Azure(AzureReceipt { instance, ..held.clone() })))
+                let (instance, operation) = match azure::recover(spec, launch, name, identity, account.azure(capacity).await?).await? {
+                    Some(found) if found.id().eq_ignore_ascii_case(held.id()) => (found.instance, held.operation.clone().or(found.operation)),
+                    Some(_) => return Err(mismatch(capacity, "Azure returned a different allocation resource ID")),
+                    None => (None, held.operation.clone()),
+                };
+                Ok(Some(AllocationReceipt::Azure(AzureReceipt { operation, instance, ..held.clone() })))
             }
             (Capacity::Google(spec), Server::Compute(_), None) => google::recover(spec, name, identity, account.google(capacity).await?).await.map(|receipt| receipt.map(AllocationReceipt::Google)),
             (Capacity::Google(spec), Server::Compute(_), Some(AllocationReceipt::Google(held))) if held.instance.is_none() => {
-                let observed = google::recover(spec, name, identity, account.google(capacity).await?).await?;
-                let instance = observed
-                    .map(|found| (found.id() == held.id()).then_some(found.instance).ok_or_else(|| mismatch(capacity, "Google Cloud returned a different allocation name")))
-                    .transpose()?
-                    .flatten();
-                Ok(Some(AllocationReceipt::Google(GoogleReceipt { instance, ..held.clone() })))
+                let (instance, operation) = match google::recover(spec, name, identity, account.google(capacity).await?).await? {
+                    Some(found) if found.id() == held.id() => (found.instance, held.operation.clone().or(found.operation)),
+                    Some(_) => return Err(mismatch(capacity, "Google Cloud returned a different allocation name")),
+                    None => (None, held.operation.clone()),
+                };
+                Ok(Some(AllocationReceipt::Google(GoogleReceipt { operation, instance, ..held.clone() })))
             }
             (Capacity::Digitalocean(_), Server::Droplet { .. }, None) => {
                 let token = &account.digitalocean(capacity)?;
@@ -280,25 +280,32 @@ impl Accounts {
                     .ok_or_else(|| mismatch(capacity, "the purchase receipt belongs to another allocation"))?;
                 account.hostinger(capacity)?.purchase_status(identity, prior).await.map(|receipt| receipt.map(AllocationReceipt::Hostinger))
             }
-            (Capacity::Incus(spec), Server::Incus(_), None | Some(AllocationReceipt::Incus { instance: None, .. })) => {
-                let client = account.incus(spec)?;
+            (Capacity::Incus(spec), Server::Incus(_), None | Some(AllocationReceipt::Incus { .. })) => {
                 let id = incus_name(identity);
-                let native = match client.recover(&id, identity).await? {
-                    Some(instance) => Some(client.observe(&instance).await?.id),
-                    None => None,
+                let (known, operation) = match held {
+                    None => (false, None),
+                    Some(AllocationReceipt::Incus { id: prior, identity: owner, instance, operation }) if prior == &id && *owner == identity => (instance.is_some(), *operation),
+                    Some(_) => return Err(mismatch(capacity, "the Incus receipt belongs to another allocation")),
                 };
-                let operation = match held {
-                    Some(AllocationReceipt::Incus { id: prior, operation, .. }) if prior == &id => *operation,
-                    Some(_) => return Err(mismatch(capacity, "Incus returned a different allocation instance name")),
-                    None => None,
-                };
-                Ok((held.is_some() || native.is_some()).then_some(AllocationReceipt::Incus { id, identity, instance: native, operation }))
+                if known {
+                    Ok(held.cloned())
+                } else {
+                    let client = account.incus(spec)?;
+                    let native = match client.recover(&id, identity).await? {
+                        Some(instance) => match client.observe(&instance).await {
+                            Ok(observed) => Some(observed.id),
+                            Err(VendorsError::MissingInstance { provider: Provider::Incus, id: missing }) if missing == instance => None,
+                            Err(error) => return Err(error),
+                        },
+                        None => None,
+                    };
+                    Ok((held.is_some() || native.is_some()).then_some(AllocationReceipt::Incus { id, identity, instance: native, operation }))
+                }
             }
             (Capacity::Aws(_), Server::Ec2(_), Some(held @ AllocationReceipt::Aws(_)))
             | (Capacity::Azure(_), Server::VirtualMachine(_), Some(held @ AllocationReceipt::Azure(_)))
             | (Capacity::Google(_), Server::Compute(_), Some(held @ AllocationReceipt::Google(_)))
-            | (Capacity::Digitalocean(_), Server::Droplet { .. }, Some(held @ AllocationReceipt::Digitalocean(_)))
-            | (Capacity::Incus(_), Server::Incus(_), Some(held @ AllocationReceipt::Incus { .. })) => Ok(Some(held.clone())),
+            | (Capacity::Digitalocean(_), Server::Droplet { .. }, Some(held @ AllocationReceipt::Digitalocean(_))) => Ok(Some(held.clone())),
             _ => Err(mismatch(capacity, "the machine provider, allocation settings and stored receipt disagree")),
         }
     }
@@ -344,11 +351,15 @@ impl Accounts {
     }
 
     pub async fn allocated(&self, capacity: &Capacity, receipt: &AllocationReceipt) -> Result<Option<Instance>, VendorsError> {
+        let same_id = |left: &str, right: &str| match capacity {
+            Capacity::Azure(_) => left.eq_ignore_ascii_case(right),
+            _ => left == right,
+        };
         let ready = self.allocation_ready(capacity, receipt).await?;
         match receipt.id().filter(|_| ready) {
             Some(id) => match self.instance(capacity, &id).await {
-                Err(VendorsError::MissingInstance { provider, id: missing }) if Some(provider) == Provider::for_capacity(capacity) && id.as_ref() == missing => Ok(None),
-                Ok(observed) if receipt.immutable_id().is_some_and(|held| held != observed.id) => Err(mismatch(capacity, "the immutable instance ID differs from the allocation receipt")),
+                Err(VendorsError::MissingInstance { provider, id: missing }) if Some(provider) == Provider::for_capacity(capacity) && same_id(id.as_ref(), &missing) => Ok(None),
+                Ok(observed) if receipt.immutable_id().is_some_and(|held| !same_id(held.as_ref(), &observed.id)) => Err(mismatch(capacity, "the immutable instance ID differs from the allocation receipt")),
                 observed => observed.map(Some),
             },
             None => Ok(None),

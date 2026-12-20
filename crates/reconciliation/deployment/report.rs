@@ -281,9 +281,9 @@ impl Plan {
         if let Scope::Named { basis, source_tree, schemas, .. } = &mut self.scope {
             *basis = state;
             *source_tree = input.map(|source| source.identity().0);
-            schemas.extend(definitions.digests().map(|(instance, owner, digest)| Schema {
+            *schemas = definitions.digests().map(|(instance, owner, digest)| Schema {
                 instance: instance.clone(), owner: owner.clone(), digest: digest.to_owned()
-            }));
+            }).collect();
         }
     }
 
@@ -328,7 +328,7 @@ impl Plan {
                     .map(|(name, process)| {
                         let (ProcessSettings { port, published, ready, entry }, unavailable) = match settings(app, (name, process)) {
                             Ok(settings) => (settings, None),
-                            Err(error) => (ProcessSettings { port: process.port, published: None, entry: None, ready: None }, Some(error.to_string())),
+                            Err(error) => (ProcessSettings { port: app.serving_port(process), published: None, entry: None, ready: None }, Some(error.to_string())),
                         };
                         let restart = if process.once.is_task() { Restart::Never } else { Restart::Always };
                         let keep = Keep { start: Start::Manual, restart, ready, stop: process.keep.stop, .. };
@@ -448,9 +448,9 @@ impl Plan {
                     Target::Container(container) => container.to_string(),
                     Target::Identity => "identity".to_owned(),
                 };
-                Route { name, to, visibility: route.visibility, timeout: route.timeout, edge: route.edge.clone() }
+                Route { name, to, visibility: route.visibility, edge: route.edge.clone(), timeout: route.timeout }
             })
-            .sorted_unstable_by(|first, second| first.name.cmp(&second.name))
+            .sorted_unstable_by(|first, second| (&first.name, first.visibility, &first.to).cmp(&(&second.name, second.visibility, &second.to)))
             .collect();
         let images = images
             .into_iter()

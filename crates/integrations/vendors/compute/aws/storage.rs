@@ -11,14 +11,14 @@ use aws_sdk_ec2::operation::detach_volume::DetachVolumeOutput;
 use aws_sdk_ec2::operation::modify_instance_attribute::ModifyInstanceAttributeOutput;
 use aws_sdk_ec2::operation::modify_volume::ModifyVolumeOutput;
 use aws_sdk_ec2::types::{
-    DeviceType, EbsInstanceBlockDeviceSpecification, Filter, Image, Instance, InstanceBlockDeviceMappingSpecification, InstanceStateName, ResourceType, Snapshot, Tag, TagSpecification, Volume,
-    VolumeAttachmentState, VolumeState, VolumeType,
+    AttachmentStatus, DeviceType, EbsInstanceBlockDevice, EbsInstanceBlockDeviceSpecification, Filter, Image, Instance, InstanceBlockDeviceMappingSpecification, InstanceStateName, ResourceType,
+    Snapshot, Tag, TagSpecification, Volume, VolumeAttachment, VolumeAttachmentState, VolumeState, VolumeType,
 };
+use aws_types::request_id::RequestId;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_document::machine::StorageDisposition;
 
-use super::request_id;
 use crate::account::Provider;
 use crate::compute::ALLOCATION_LABEL;
 use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
@@ -27,7 +27,7 @@ use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
 
 pub(super) async fn volume(client: &Client, zone: &str, size: NonZero<u32>, source: Option<&str>, kind: Option<VolumeType>, identity: Uuid) -> Result<CreateVolumeOutput, VendorsError> {
     let provider = Provider::Aws;
-    let zones = client.describe_availability_zones().send().await.map_err(sdk(provider, "resolve the EBS volume's Availability Zone"))?;
+    let zones = client.describe_availability_zones().send().await.map_err(aws_error("resolve the EBS volume's Availability Zone"))?;
     let zone = zones
         .availability_zones()
         .iter()
@@ -69,10 +69,13 @@ pub(super) async fn adopt(client: &Client, id: &str, ownership: Uuid) -> Result<
     match volume_owner(&volume) {
         Some(tag) if tag == ownership => Ok(None),
         Some(tag) => Err(operation(format!("{id} already belongs to {tag}"))),
-        None => {
-            let response = client.create_tags().resources(id).tags(Tag::builder().key(ALLOCATION_LABEL).value(ownership).build()).send().await.map_err(aws_mutation("adopt the EBS volume"))?;
-            request_id(&response, id).map(Some)
-        }
+        None => match terminal_volume(&volume) {
+            Some(state) => Err(operation(format!("{id} is in state {}", state.as_str()))),
+            None => {
+                let response = client.create_tags().resources(id).tags(Tag::builder().key(ALLOCATION_LABEL).value(ownership).build()).send().await.map_err(aws_mutation("adopt the EBS volume"))?;
+                Ok(response.request_id().map(str::to_owned))
+            }
+        },
     }
 }
 
@@ -80,6 +83,9 @@ pub(super) async fn grow(client: &Client, volume: &Volume, size: NonZero<u32>) -
     let provider = Provider::Aws;
     let size = i32::try_from(size.get()).map_err(sdk(provider, "represent the EBS volume size in GiB"))?;
     let (id, current) = volume.volume_id().zip(volume.size()).ok_or_else(|| sdk(provider, "read the current EBS volume size")("the provider omitted the volume ID or size"))?;
+    if let Some(state) = terminal_volume(volume) {
+        return Err(sdk(provider, "grow the EBS volume")(format!("{id} is in state {}", state.as_str())));
+    }
     match size.cmp(&current) {
         core::cmp::Ordering::Equal => Ok(None),
         core::cmp::Ordering::Greater => client.modify_volume().volume_id(id).size(size).send().await.map(Some).map_err(aws_mutation("grow the EBS volume")),
@@ -92,19 +98,23 @@ pub(super) async fn grow(client: &Client, volume: &Volume, size: NonZero<u32>) -
 pub(super) async fn attach(client: &Client, instance: &str, current: &Instance, found: &Volume, device: &str) -> Result<Option<AttachVolumeOutput>, VendorsError> {
     let provider = Provider::Aws;
     let volume = found.volume_id().ok_or_else(|| sdk(provider, "attach the EBS volume")("the provider omitted the volume ID"))?;
-    match current.block_device_mappings().iter().find(|mapping| mapping.device_name() == Some(device)) {
-        Some(mapping) if mapping.ebs().and_then(|ebs| ebs.volume_id()) == Some(volume) => Ok(None),
+    match current.block_device_mappings().iter().find(|mapping| mapping.device_name() == Some(device) && mapping.ebs().and_then(EbsInstanceBlockDevice::status) != Some(&AttachmentStatus::Detached))
+    {
+        Some(mapping) if mapping.ebs().and_then(EbsInstanceBlockDevice::volume_id) == Some(volume) => match mapping.ebs().and_then(EbsInstanceBlockDevice::status) {
+            Some(AttachmentStatus::Detaching) => Err(sdk(provider, "attach the EBS volume")(format!("{volume} is detaching from {instance} at {device}"))),
+            _ => Ok(None),
+        },
         Some(_) => Err(sdk(provider, "attach the EBS volume")(format!("{instance} already owns a different device at {device}"))),
         None => {
             let zone = current.placement().and_then(|placement| placement.availability_zone());
             let same_zone = zone.zip(found.availability_zone()).is_some_and(|(instance_zone, disk_zone)| instance_zone == disk_zone);
-            match found.attachments() {
-                [attached]
+            match active_attachments(found).at_most_one() {
+                Ok(Some(attached))
                     if attached.instance_id() == Some(instance)
                         && attached.device() == Some(device)
                         && matches!(attached.state(), Some(VolumeAttachmentState::Attached | VolumeAttachmentState::Attaching)) =>
                     Ok(None),
-                [] if same_zone && found.state() == Some(&VolumeState::Available) =>
+                Ok(None) if same_zone && found.state() == Some(&VolumeState::Available) =>
                     client.attach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map(Some).map_err(aws_mutation("attach the available EBS volume")),
                 _ => Err(sdk(provider, "attach the EBS volume")(format!("{volume} must be available in the instance's zone {zone:?}"))),
             }
@@ -113,14 +123,21 @@ pub(super) async fn attach(client: &Client, instance: &str, current: &Instance, 
 }
 
 pub(super) async fn detach(client: &Client, instance: &str, current: &Instance, volume: &str) -> Result<Option<DetachVolumeOutput>, VendorsError> {
-    match current.block_device_mappings().iter().find(|mapping| mapping.ebs().and_then(|ebs| ebs.volume_id()) == Some(volume)) {
+    match current
+        .block_device_mappings()
+        .iter()
+        .find(|mapping| mapping.ebs().and_then(EbsInstanceBlockDevice::volume_id) == Some(volume) && mapping.ebs().and_then(EbsInstanceBlockDevice::status) != Some(&AttachmentStatus::Detached))
+    {
         None => Ok(None),
         Some(mapping) => {
             let device = mapping
                 .device_name()
                 .filter(|device| Some(*device) != current.root_device_name())
                 .ok_or_else(|| sdk(Provider::Aws, "detach the EBS data volume")(format!("{volume} is a boot volume or has no device on {instance}")))?;
-            client.detach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map(Some).map_err(aws_mutation("detach the EBS data volume"))
+            match mapping.ebs().and_then(EbsInstanceBlockDevice::status) {
+                Some(AttachmentStatus::Detaching) => Ok(None),
+                _ => client.detach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map(Some).map_err(aws_mutation("detach the EBS data volume")),
+            }
         }
     }
 }
@@ -133,7 +150,7 @@ pub(super) async fn disposition(client: &Client, instance: &Instance, owner: Uui
     let updates = instance
         .block_device_mappings()
         .iter()
-        .filter(|mapping| mapping.ebs().and_then(aws_sdk_ec2::types::EbsInstanceBlockDevice::delete_on_termination) != Some(delete))
+        .filter(|mapping| mapping.ebs().and_then(EbsInstanceBlockDevice::delete_on_termination) != Some(delete))
         .map(|mapping| {
             InstanceBlockDeviceMappingSpecification::builder()
                 .set_device_name(mapping.device_name().map(str::to_owned))
@@ -151,7 +168,7 @@ pub(super) async fn disposition(client: &Client, instance: &Instance, owner: Uui
 pub(super) fn settled(instance: &Instance, disposition: StorageDisposition) -> bool {
     let delete = disposition == StorageDisposition::Delete;
     !instance.block_device_mappings().is_empty()
-        && instance.block_device_mappings().iter().all(|mapping| mapping.ebs().and_then(aws_sdk_ec2::types::EbsInstanceBlockDevice::delete_on_termination) == Some(delete))
+        && instance.block_device_mappings().iter().all(|mapping| mapping.ebs().and_then(EbsInstanceBlockDevice::delete_on_termination) == Some(delete))
 }
 
 pub(super) async fn prepared(client: &Client, instance: &Instance, owner: Uuid, disposition: StorageDisposition) -> Result<(), VendorsError> {
@@ -168,11 +185,15 @@ async fn validate_disposition(client: &Client, instance: &Instance, id: &str, ow
         .iter()
         .map(|mapping| mapping.device_name().and_then(|_| mapping.ebs()?.volume_id()).ok_or_else(|| error(format!("{id} has an unreported volume mapping"))))
         .collect::<Result<Vec<_>, _>>()?;
+    (!volumes.is_empty()).then_some(()).ok_or_else(|| error(format!("{id} reported no block device mappings")))?;
     if disposition == StorageDisposition::Delete {
         let owner = owner.to_string();
         futures::future::join_all(volumes.into_iter().map(async |volume| {
             let held = find_volume(client, volume).await?;
-            let exclusive = held.as_ref().is_some_and(|disk| volume_owner(disk) == Some(owner.as_str()) && matches!(disk.attachments(), [attachment] if attachment.instance_id() == Some(id)));
+            let exclusive = held.as_ref().is_some_and(|disk| {
+                volume_owner(disk) == Some(owner.as_str())
+                    && active_attachments(disk).at_most_one().ok().flatten().is_some_and(|attachment| attachment.instance_id() == Some(id))
+            });
             exclusive.then_some(()).ok_or_else(|| error(format!("{volume} is missing, shared, or belongs to a different allocation")))
         }))
         .await
@@ -237,14 +258,25 @@ pub(super) async fn image(client: &Client, id: &str, current: &Instance, identit
 }
 
 pub(super) async fn recover_image(client: &Client, identity: Uuid) -> Result<Option<Image>, VendorsError> {
-    let found = client.describe_images().owners("self").filters(filter(identity)).into_paginator().items().send().try_collect().await.map_err(sdk(Provider::Aws, "recover the EC2 machine image"))?;
+    let found = client.describe_images().owners("self").include_disabled(true).filters(filter(identity)).into_paginator().items().send().try_collect().await.map_err(aws_error("recover the EC2 machine image"))?;
     unique(found, &identity.to_string(), "recover the EC2 machine image")
 }
 
 pub(super) async fn find_image(client: &Client, id: &str) -> Result<Option<Image>, VendorsError> {
     let lookup = "observe the EC2 machine image";
-    let found = client.describe_images().filters(attribute("image-id", id)).into_paginator().items().send().try_collect().await.map_err(aws_error(lookup))?;
+    let found = client.describe_images().include_disabled(true).filters(attribute("image-id", id)).into_paginator().items().send().try_collect().await.map_err(aws_error(lookup))?;
     unique(found.into_iter().filter(|item: &Image| item.image_id() == Some(id)), id, lookup)
+}
+
+fn active_attachments(volume: &Volume) -> impl Iterator<Item = &VolumeAttachment> {
+    volume.attachments().iter().filter(|attachment| attachment.state() != Some(&VolumeAttachmentState::Detached))
+}
+
+fn terminal_volume(volume: &Volume) -> Option<&VolumeState> {
+    match volume.state() {
+        Some(state @ (VolumeState::Error | VolumeState::Deleting | VolumeState::Deleted)) => Some(state),
+        _ => None,
+    }
 }
 
 pub(super) fn marker(resource: ResourceType, identity: Uuid) -> TagSpecification {

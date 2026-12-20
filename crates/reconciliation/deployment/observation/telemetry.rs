@@ -2,7 +2,8 @@ use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME,
 use percent_encoding::{CONTROLS, utf8_percent_encode};
 use uuid::Uuid;
 use zirbana_document::application::source::{Base, Source};
-use zirbana_document::telemetry::{Endpoint, OtlpProtocol, Telemetry};
+use zirbana_document::network::Endpoint;
+use zirbana_document::telemetry::{OtlpProtocol, Telemetry};
 use zirbana_metrics::error::ExportFailure;
 use zirbana_metrics::otlp::{Collector, Destination, Exporters, Protocol, Signal};
 
@@ -44,7 +45,7 @@ pub struct Instrumentation<'service> {
 impl Instrumentation<'_> {
     #[must_use]
     pub fn variables(&self, source: &Source) -> Vec<(&'static str, String)> {
-        let escaped = const { &CONTROLS.add(b' ').add(b',').add(b'=').add(b'%') };
+        let escaped = const { &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\') };
         let attributes = [(SERVICE_NAMESPACE, self.namespace), (DEPLOYMENT_ENVIRONMENT_NAME, self.environment), (SERVICE_INSTANCE_ID, self.instance)]
             .into_iter()
             .chain(self.process.map(|process| (APPLICATION, process)))

@@ -52,7 +52,11 @@ pub struct Account(Api);
 pub(super) async fn observe(accounts: &Accounts, region: &str, owner: &str, existing: Option<&str>) -> Result<Option<Instance>, VendorsError> {
     let api = Account::connect(accounts, owner)?;
     let vpc = match existing {
-        Some(id) => selected(id, api.read::<Network>(["vpcs", id]).await?, |vpc| vpc.id)?,
+        Some(id) => {
+            let expected = parse_id(id)?;
+            let key = expected.to_string();
+            selected(expected, api.read::<Network>(["vpcs", &key]).await?, |vpc| vpc.id)?
+        }
         None => {
             let networks = api.list::<Network>(["vpcs"]).await?;
             let found = unique(owner, networks.into_iter().filter(|vpc| vpc.name == owner))?;
@@ -69,16 +73,21 @@ pub(super) async fn create(accounts: &Accounts, region: &str, owner: &str, block
     let api = Account::connect(accounts, owner)?;
     let body = serde_json::json!({ "name": owner, "description": format!("{owner}\n{attempt}"), "region": region, "ip_range": block });
     let created: Network = api.write(Method::POST, ["vpcs"], &body).await?;
-    instance(region, &created.region, created.id, created.ip_range)
+    instance(region, &created.region, created.id, created.ip_range).map_err(VendorsError::unconfirmed)
 }
 
 // --- [SUBNETS] -------------------------------------------------------------------------
 
 pub(super) async fn subnet(accounts: &Accounts, region: &str, parent: &str, owner: &str, existing: Option<&str>, inherited: Option<IpNet>) -> Result<Option<Instance>, VendorsError> {
     let api = Account::connect(accounts, owner)?;
-    let path = ["vpcs", parent, "subnets"];
+    let parent = parse_id(parent)?.to_string();
+    let path = ["vpcs", parent.as_str(), "subnets"];
     let subnet = match existing {
-        Some(id) => selected(id, api.read::<Network>(path.into_iter().chain([id])).await?, |subnet| subnet.id)?,
+        Some(id) => {
+            let expected = parse_id(id)?;
+            let key = expected.to_string();
+            selected(expected, api.read::<Network>(path.into_iter().chain([key.as_str()])).await?, |subnet| subnet.id)?
+        }
         None => {
             let subnets = api.list::<Network>(path).await?;
             unique(
@@ -97,18 +106,21 @@ pub(super) async fn subnet(accounts: &Accounts, region: &str, parent: &str, owne
 
 pub(super) async fn create_subnet(accounts: &Accounts, region: &str, parent: &str, owner: &str, range: Ipv4Net, attempt: Uuid) -> Result<Instance, VendorsError> {
     let api = Account::connect(accounts, owner)?;
+    let parent = parse_id(parent)?.to_string();
     let suffix = attempt.simple().to_string();
     let name = format!("{owner}-{suffix:.20}");
     let body = CreateSubnet { name: &name, ip_range: range };
-    let created: Network = api.write(Method::POST, ["vpcs", parent, "subnets"], &body).await?;
-    instance(region, &created.region, created.id, created.ip_range)
+    let created: Network = api.write(Method::POST, ["vpcs", &parent, "subnets"], &body).await?;
+    instance(region, &created.region, created.id, created.ip_range).map_err(VendorsError::unconfirmed)
 }
 
 pub(super) async fn retire(accounts: &Accounts, parent: Option<&str>, id: &str) -> Result<(), VendorsError> {
     let api = Account::connect(accounts, id)?;
-    match parent {
-        Some(parent) => api.remove(["vpcs", parent, "subnets", id]).await,
-        None => api.remove(["vpcs", id]).await,
+    let id = parse_id(id)?.to_string();
+    let parent = parent.map(parse_id).transpose()?.map(|parent| parent.to_string());
+    match parent.as_deref() {
+        Some(parent) => api.remove(["vpcs", parent, "subnets", &id]).await,
+        None => api.remove(["vpcs", &id]).await,
     }
 }
 
@@ -166,17 +178,29 @@ impl core::fmt::Debug for SubnetRoutes<'_> {
 }
 
 impl<'account> SubnetRoutes<'account> {
-    pub fn digitalocean(accounts: &Accounts, vpc: &'account str, subnet: &'account str) -> Result<Self, VendorsError> { Ok(Self { api: Account::connect(accounts, subnet)?, vpc, subnet }) }
+    pub fn digitalocean(accounts: &Accounts, vpc: &'account str, subnet: &'account str) -> Result<Self, VendorsError> {
+        let api = Account::connect(accounts, subnet)?;
+        parse_id(vpc)?;
+        parse_id(subnet)?;
+        Ok(Self { api, vpc, subnet })
+    }
 
     pub async fn observe(&self) -> Result<BTreeSet<Route>, VendorsError> { Ok(self.api.list(self.path()).await?.into_iter().collect()) }
 
     pub async fn create(&self, destination: Ipv4Net, targets: &BTreeSet<RouteTarget>) -> Result<Route, VendorsError> {
-        self.api.write(Method::POST, self.path(), &RouteSpec { destination_cidr: Some(destination), target_urns: targets }).await
+        let created: Route = self.api.write(Method::POST, self.path(), &RouteSpec { destination_cidr: Some(destination), target_urns: targets }).await?;
+        let id = created.id;
+        (created.destination_cidr == destination.trunc() && created.target_urns == *targets)
+            .then_some(created)
+            .ok_or_else(|| refuse(&id.to_string(), "the created route does not match the request").unconfirmed())
     }
 
     pub async fn replace(&self, route: &Route, targets: &BTreeSet<RouteTarget>) -> Result<Route, VendorsError> {
         let route_id = writable(route)?;
-        self.api.write(Method::PATCH, self.path().into_iter().chain([route_id.as_str()]), &RouteSpec { destination_cidr: None, target_urns: targets }).await
+        let updated: Route = self.api.write(Method::PATCH, self.path().into_iter().chain([route_id.as_str()]), &RouteSpec { destination_cidr: None, target_urns: targets }).await?;
+        (updated.id == route.id && updated.destination_cidr == route.destination_cidr && updated.target_urns == *targets)
+            .then_some(updated)
+            .ok_or_else(|| refuse(&route_id, "the updated route does not match the request").unconfirmed())
     }
 
     pub async fn retire(&self, route: &Route) -> Result<(), VendorsError> {
@@ -233,12 +257,10 @@ pub use peering::{Peering, PeeringState};
 
 fn missing(resource: impl core::fmt::Display) -> VendorsError { VendorsError::Incomplete { provider: Provider::Digitalocean, resource: resource.to_string() } }
 
-fn selected<T>(id: &str, observed: Option<T>, identity: impl FnOnce(&T) -> Uuid) -> Result<Option<T>, VendorsError> {
-    let expected = id.parse::<Uuid>().map_err(sdk(Provider::Digitalocean, "decode network identity"))?;
-    match observed {
-        Some(observed) if identity(&observed) != expected => Err(missing(id)),
-        observed => Ok(observed),
-    }
+fn parse_id(id: &str) -> Result<Uuid, VendorsError> { id.parse().map_err(sdk(Provider::Digitalocean, "decode network identity")) }
+
+fn selected<T>(expected: Uuid, observed: Option<T>, identity: impl FnOnce(&T) -> Uuid) -> Result<Option<T>, VendorsError> {
+    observed.map(|observed| (identity(&observed) == expected).then_some(observed).ok_or_else(|| missing(expected))).transpose()
 }
 
 fn unique<T>(resource: impl core::fmt::Display, items: impl Iterator<Item = T>) -> Result<Option<T>, VendorsError> {

@@ -1,13 +1,12 @@
 use core::time::Duration;
 use std::borrow::Cow;
 use std::fs::Permissions;
-use std::io::{Read, Seek};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::Seek;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::{io, path};
 
-use atomic_write_file::{AtomicWriteFile, unix};
 use flate2::read::GzDecoder;
 use hmac_sha256::Hash;
 use reqwest::{Client, StatusCode};
@@ -46,7 +45,7 @@ async fn download<W: AsyncWrite + Unpin>(url: &'static str, sha256: [u8; 32], mu
             (found == sha256).then_some(target).ok_or(DockerError::Mismatch { url, pinned: sha256, found })
         }
         status => {
-            let body = answer.bytes().await.map_err(sent)?;
+            let body = answer.bytes().await.unwrap_or_default();
             Err(DockerError::Answered { url, status, body: String::from_utf8_lossy(&body).into_owned() })
         }
     }
@@ -65,15 +64,15 @@ pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packe
     if received == sha256 && fs_err::tokio::try_exists(&executable).await? {
         Ok(())
     } else {
-        let stamp = move || staged(&receipt, 0o644, sha256.as_slice()).map_err(DockerError::from);
         let placing = match packed {
             Packed::File { program } => {
-                let installer = task::spawn_blocking(move || staging(&program, 0o755)).await.map_err(io::Error::from)??;
+                let installer = task::spawn_blocking(move || zirbana_files::stage(&program, 0o755)).await.map_err(io::Error::from)??;
                 drop(download(url, sha256, tokio::fs::File::from_std(installer.try_clone()?)).await?);
                 task::spawn_blocking(move || {
                     installer.set_permissions(Permissions::from_mode(0o755))?;
+                    unstamp(&receipt)?;
                     installer.commit()?;
-                    stamp()
+                    zirbana_files::replace(&receipt, 0o644, sha256.as_slice()).map_err(DockerError::from)
                 })
             }
             Packed::Tarball { root, member } => {
@@ -82,27 +81,32 @@ pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packe
                 task::spawn_blocking(move || {
                     file.rewind()?;
                     let mut unpack = Archive::new(GzDecoder::new(file));
-                    fs_err::create_dir_all(&root)?;
-                    let staged = tempfile::tempdir_in(&root)?;
-                    unpack.unpack(staged.path())?;
-                    let ready = match fs_err::metadata(staged.path().join(member)) {
+                    let root = path::absolute(&root)?;
+                    zirbana_files::create_dir_all(&root)?;
+                    let unpacked = tempfile::tempdir_in(&root)?;
+                    unpack.unpack(unpacked.path())?;
+                    let ready = match fs_err::metadata(unpacked.path().join(member)) {
                         Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 => Ok(()),
                         Ok(_) => Err(DockerError::Unpacked { url, member }),
                         Err(source) if source.kind() == io::ErrorKind::NotFound => Err(DockerError::Unpacked { url, member }),
                         Err(source) => Err(source.into()),
                     };
                     ready?;
-                    let checksum = root.join(member).with_added_extension("sha256");
-                    match fs_err::remove_file(checksum) {
-                        Err(absent) if absent.kind() == io::ErrorKind::NotFound => (),
-                        removed => removed?,
-                    }
-                    placed(staged.path(), &root)?;
-                    stamp()
+                    unstamp(&receipt)?;
+                    placed(unpacked.path(), &root)?;
+                    zirbana_files::replace(&receipt, 0o644, sha256.as_slice()).map_err(DockerError::from)
                 })
             }
         };
         placing.await.map_err(io::Error::from)?
+    }
+}
+
+fn unstamp(receipt: &Path) -> io::Result<()> {
+    match fs_err::remove_file(receipt) {
+        Ok(()) => fs_err::File::open(receipt.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")))?.sync_all(),
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(source),
     }
 }
 
@@ -122,21 +126,4 @@ fn placed(source: &Path, destination: &Path) -> io::Result<()> {
         }
     }
     fs_err::File::open(destination)?.sync_all()
-}
-
-pub(crate) fn staged<R>(file: &Path, mode: u32, mut source: R) -> io::Result<()>
-where R: Read {
-    let mut staged = staging(file, mode)?;
-    io::copy(&mut source, &mut staged)?;
-    staged.set_permissions(Permissions::from_mode(mode))?;
-    staged.commit()
-}
-
-fn staging(file: &Path, mode: u32) -> io::Result<AtomicWriteFile> {
-    let file = path::absolute(file)?;
-    let folder = file.parent().unwrap_or(&file);
-    let missing = folder.ancestors().map(fs_err::exists).take_while(|held| !matches!(held, Ok(true))).try_fold(0, |count, held| held.map(|_| count + 1))?;
-    fs_err::create_dir_all(folder)?;
-    folder.ancestors().skip(1).take(missing).try_for_each(|parent| fs_err::File::open(parent)?.sync_all())?;
-    unix::OpenOptionsExt::preserve_mode(&mut AtomicWriteFile::options(), false).mode(mode).open(&file)
 }

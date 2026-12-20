@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "receiver", feature(error_reporter))]
+
 pub mod availability;
 #[cfg(feature = "docker")]
 pub mod docker;

@@ -6,6 +6,7 @@ use super::{Reference, Resource};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NetworkInterface {
+    #[serde(rename = "enableIPForwarding")]
     pub enable_ip_forwarding: Option<bool>,
     pub virtual_machine: Option<Reference>,
     #[serde(default)]

@@ -1,4 +1,3 @@
-use core::fmt::Write;
 use std::collections::BTreeSet;
 
 use aws_sdk_route53::Client;
@@ -18,19 +17,7 @@ use super::{Authority, ChangeId, ChangeStatus, Concurrency, Edit, Name, Observat
 use crate::error::VendorsError;
 
 fn provider_name(raw: &str) -> Result<Name, VendorsError> {
-    let mut chars = raw.chars();
-    let mut text = String::with_capacity(raw.len());
-    while let Some(character) = chars.next() {
-        match character {
-            '\\' => {
-                let octal = chars.by_ref().take(3).collect::<String>();
-                let byte = u8::from_str_radix(&octal, 8).map_err(|error| super::records::failed("decode a Route 53 name escape", error))?;
-                write!(text, "\\{byte:03}").map_err(|error| super::records::failed("render a Route 53 name escape", error))?;
-            }
-            character => text.push(character),
-        }
-    }
-    absolute(&text).map_err(|error| super::records::failed("decode a Route 53 DNS name", error))
+    absolute(raw).map(|name| name.to_lowercase()).map_err(|error| super::records::failed("decode a Route 53 DNS name", error))
 }
 
 pub(super) struct Aws {
@@ -142,20 +129,16 @@ impl Aws {
                     .send()
                     .await
                     .map_err(|source| super::records::failed("list Route 53 record sets", source))?;
-                let next = if page.is_truncated {
-                    let returned = page.next_record_name.ok_or_else(|| super::records::failed("continue the Route 53 record set listing", "missing cursor"))?;
-                    let returned_name = provider_name(&returned)?;
-                    if returned_name == *name {
+                let next = match (page.is_truncated, page.next_record_name) {
+                    (true, Some(returned)) if provider_name(&returned).is_ok_and(|returned_name| returned_name == *name) => {
                         let next = (returned, page.next_record_type, page.next_record_identifier);
                         (next != (start, kind, identifier)).then_some(Some(next)).ok_or_else(|| super::records::failed("continue the Route 53 record set listing", "repeated cursor"))?
-                    } else {
-                        None
                     }
-                } else {
-                    None
+                    (true, None) => return Err(super::records::failed("continue the Route 53 record set listing", "missing cursor")),
+                    _ => None,
                 };
-                let rows = page.resource_record_sets;
-                Ok(Some((stream::iter(rows.into_iter().map(Ok)), next)))
+                let rows = page.resource_record_sets.into_iter().filter(|row| provider_name(row.name()).is_ok_and(|row_name| row_name == *name));
+                Ok(Some((stream::iter(rows.map(Ok)), next)))
             }
         })
         .try_flatten()
@@ -192,7 +175,7 @@ impl super::Driver for Aws {
         let measure = |action, record: ResourceRecordSet| {
             let count = record.resource_records().len();
             let size = record.resource_records().iter().map(|rr| rr.value().chars().count()).sum::<usize>();
-            let name = provider_name(record.name())?.to_ascii().to_ascii_lowercase();
+            let name = provider_name(record.name())?.to_ascii();
             let change = Change::builder().action(action).resource_record_set(record).build().map_err(fail)?;
             Ok((name, (count, size, change)))
         };

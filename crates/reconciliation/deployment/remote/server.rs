@@ -132,12 +132,7 @@ impl<'declaration> Request<'declaration> {
                     remember(claim, machine, updated, None).await?;
                 }
                 let current = updated.unwrap_or(receipt);
-                if let AllocationReceipt::Hostinger(purchase) = &current
-                    && purchase.pending_payment && !purchase.setup_started
-                {
-                    let order = purchase.order.as_ref().and_then(|order| order.id).map_or_else(|| request.identity.to_string(), |id| id.to_string());
-                    return Err(unsupported(machine, format!("Hostinger order {order} is awaiting payment or VPS assignment. Run apply or state repair again after activation")));
-                }
+                pending_hostinger(machine, request.identity, &current)?;
                 Some(current)
             }
             (_, receipt) => receipt,
@@ -156,22 +151,43 @@ struct Launch<'declaration> {
 }
 
 impl Launch<'_> {
-    async fn boot(self, accounts: &Accounts, deadline: Instant) -> Result<Booted, DeploymentError> {
+    async fn boot(self, accounts: &Accounts, deadline: Instant) -> (Option<AllocationReceipt>, Result<Booted, DeploymentError>) {
         let machine = self.request.machine;
+        let initial = self.receipt.clone();
+        let current = std::sync::Mutex::new(self.receipt);
         let provider = self.attempt.map(|identity| zirbana_vendors::compute::Allocation {
             name: &self.request.label, settings: self.request.settings, identity, attachment: self.attachment,
         });
-        let (receipt, instance) = wait_for(machine, "running instance", deadline, async || {
+        let found = wait_for(machine, "running instance", deadline, async || {
+            let held = current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             let receipt = match &provider {
-                Some(request) => accounts.recover(&machine.capacity, request, self.receipt.as_ref()).await?,
-                None => self.receipt.clone(),
+                Some(request) => accounts.recover(&machine.capacity, request, held.as_ref()).await?,
+                None => held,
             };
             let Some(receipt) = receipt else { return Ok(None) };
+            *current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt.clone());
+            if let Some(attempt) = self.attempt {
+                pending_hostinger(machine, attempt, &receipt)?;
+            }
             let Some(instance) = accounts.allocated(&machine.capacity, &receipt).await?.filter(Instance::running) else { return Ok(None) };
             identity(machine, self.expected.as_deref(), &instance.id)?;
             Ok(Some((receipt, instance)))
-        }).await?;
-        Ok(Booted { receipt, instance, key: self.key })
+        }).await;
+        let recovered = current.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match found {
+            Ok((receipt, instance)) => (None, Ok(Booted { key: self.key, receipt, instance })),
+            Err(error) => (recovered.filter(|receipt| Some(receipt) != initial.as_ref()), Err(error)),
+        }
+    }
+}
+
+fn pending_hostinger(machine: &Machine, attempt: Uuid, receipt: &AllocationReceipt) -> Result<(), DeploymentError> {
+    match receipt {
+        AllocationReceipt::Hostinger(purchase) if purchase.pending_payment && !purchase.setup_started => {
+            let order = purchase.order.as_ref().and_then(|order| order.id).map_or_else(|| attempt.to_string(), |id| id.to_string());
+            Err(unsupported(machine, format!("Hostinger order {order} is awaiting payment or VPS assignment. Run apply or state repair again after activation")))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -204,13 +220,12 @@ pub(crate) async fn observe(project: &Project, machine: &Machine, accounts: &Acc
         }
         (Capacity::Ssh(_), _, _) => Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")),
         (_, Some(Server::Existing { id, policy, .. }), held) => {
-            let allowed = held.is_none_or(|allocation| allocation.request == *id || allocation.id.as_deref() == Some(id) || allocation.immutable_id.as_deref() == Some(id));
-            allowed.then_some(()).ok_or_else(|| unsupported(machine, "the recorded server has a different provider reference"))?;
+            verify_scope(&machine.capacity, held)?;
+            verify_reference(machine, held, id)?;
             let instance = match policy {
                 ExistingPolicy::Observe | ExistingPolicy::Adopt => accounts.instance(&machine.capacity, id).await?,
                 ExistingPolicy::Resize => accounts.locate(&machine.capacity, id).await?,
             };
-            verify_scope(&machine.capacity, held)?;
             identity(machine, held.and_then(record_identity), &instance.id)?;
             let managed = held.and_then(|allocation| allocation.operation.as_ref()).and_then(|operation| state.journal().get(operation)).and_then(Operation::outcome);
             let resized = *policy == ExistingPolicy::Resize && !instance.matches_size(&machine.capacity);
@@ -267,7 +282,14 @@ async fn access(machine: &Machine, instance: &Instance, names: &BTreeMap<String,
 
 fn address(policy: &ServerConnection<'_>, instance: &Instance) -> Option<IpAddr> {
     let named = if policy.private { &instance.private } else { &instance.public };
-    named.iter().copied().min()
+    named.iter().map(IpAddr::to_canonical).filter(routable).min()
+}
+
+const fn routable(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_link_local(),
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_unicast_link_local(),
+    }
 }
 
 fn unsupported(machine: &Machine, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: machine.id.name().clone(), reason: reason.into() } }
@@ -302,6 +324,11 @@ pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Option<serde_json::V
     capacity.provider_scope().map(serde_json::to_value).transpose().map_err(DeploymentError::from)
 }
 
+fn verify_reference(machine: &Machine, held: Option<&Allocation>, reference: &str) -> Result<(), DeploymentError> {
+    let allowed = held.is_none_or(|allocation| allocation.request == reference || allocation.id.as_deref() == Some(reference) || allocation.immutable_id.as_deref() == Some(reference));
+    allowed.then_some(()).ok_or_else(|| unsupported(machine, "the recorded server has a different provider reference"))
+}
+
 fn verify_scope(capacity: &Capacity, held: Option<&Allocation>) -> Result<(), DeploymentError> {
     let observed = provider_scope(capacity)?;
     let matches = held.and_then(|allocation| allocation.scope.as_ref()).is_none_or(|prior| observed.as_ref() == Some(prior));
@@ -310,13 +337,13 @@ fn verify_scope(capacity: &Capacity, held: Option<&Allocation>) -> Result<(), De
         .ok_or_else(|| zirbana_vendors::VendorsError::Capacity { target: capacity.to_string(), reason: "the account or provider location differs from the recorded server".to_owned() }.into())
 }
 
-fn native_receipt<T: serde::de::DeserializeOwned>(operation: Option<&Operation>) -> Result<Option<T>, serde_json::Error> {
+fn native_receipt<T: serde::de::DeserializeOwned>(operation: Option<&Operation>) -> Result<Option<T>, serde_path_to_error::Error<serde_json::Error>> {
     operation
         .into_iter()
         .flat_map(Operation::receipts)
         .rev()
         .find_map(|receipt| match receipt {
-            NativeReceipt::ProviderAllocation { receipt, .. } => Some(T::deserialize(receipt)),
+            NativeReceipt::ProviderAllocation { receipt, .. } => Some(serde_path_to_error::deserialize(receipt)),
             _ => None,
         })
         .transpose()
@@ -335,6 +362,9 @@ pub(crate) async fn adopt(
     let Some(Server::Existing { id, policy: ExistingPolicy::Adopt | ExistingPolicy::Resize, .. }) = &machine.server else {
         return Err(unsupported(machine, "provider adoption requires an explicit existing server and adoption policy"));
     };
+    let held = claim.state().servers.get(machine.id.name());
+    verify_scope(&machine.capacity, held)?;
+    verify_reference(machine, held, id)?;
     let current = accounts.locate(&machine.capacity, id).await?;
     let connection = access(machine, &current, names, claim.state()).await?.ok_or_else(|| unsupported(machine, "the SSH connection was not resolved"))?;
     let trusted = enrolled(machine, claim.state(), &connection)?;
@@ -356,9 +386,13 @@ async fn adopt_existing<'native>(
     let held = claim.state().servers.get(name);
     verify_scope(&machine.capacity, held)?;
     identity(machine, held.and_then(record_identity), immutable)?;
-    let operation =
-        held.and_then(|allocation| allocation.operation.clone()).unwrap_or_else(|| OperationId { revision, target: OperationTarget::Machine(machine.id.clone()), action: OperationAction::Adopt });
-    let request = held.map_or_else(|| reference.to_owned(), |prior| prior.request.clone());
+    let prior = held.and_then(|allocation| allocation.operation.clone()).filter(|operation| {
+        !(operation.action == OperationAction::Adopt
+            && operation.revision != revision
+            && matches!(claim.state().journal().get(operation).and_then(Operation::outcome), Some(OperationOutcome::Rejected { .. })))
+    });
+    let operation = prior.unwrap_or_else(|| OperationId { revision, target: OperationTarget::Machine(machine.id.clone()), action: OperationAction::Adopt });
+    let request = held.map_or_else(|| reference.to_owned(), |entry| entry.request.clone());
     match operation.action {
         OperationAction::Adopt => {
             let allocation = Allocation { request, scope: provider_scope(&machine.capacity)?, id: Some(reference.to_owned()), immutable_id: Some(immutable.to_owned()), action: None, operation: Some(operation.clone()) };
@@ -367,16 +401,16 @@ async fn adopt_existing<'native>(
                 state.journal_mut().intend(&operation, Timestamp::now(), Some(machine.id.clone()))
             }).await?;
             let target = OwnedInstance { id: reference, immutable_id: immutable, allocation: Some(owner) };
-            lifecycle(accounts, machine, target, &operation, claim, deadline, Change::Adopt, async || Ok(accounts.adopted(&machine.capacity, target).await?)).await?;
+            lifecycle(accounts, machine, target, (&operation, claim), deadline, Change::Adopt, async || Ok(accounts.adopted(&machine.capacity, target).await?)).await?;
             Ok(target)
         }
         _ => {
-            let prior = claim.state()
+            let created = claim.state()
                 .journal()
                 .get(&operation)
-                .filter(|held| held.outcome() == Some(&OperationOutcome::Applied))
+                .filter(|entry| entry.outcome() == Some(&OperationOutcome::Applied))
                 .ok_or_else(|| unsupported(machine, "the recorded provider allocation has not finished"))?;
-            Ok(OwnedInstance { id: reference, immutable_id: immutable, allocation: Some(prior.request()) })
+            Ok(OwnedInstance { id: reference, immutable_id: immutable, allocation: Some(created.request()) })
         }
     }
 }
@@ -385,9 +419,7 @@ async fn existing(
     work: &super::machine::Work<'_>,
     accounts: &Accounts,
     machine: &Machine,
-    reference: &str,
-    expected: &Instance,
-    policy: ExistingPolicy,
+    (reference, policy, expected): (&str, ExistingPolicy, &Instance),
     cached: Option<Connection>,
     revision: Revision,
     claim: &mut Claim<'_>,
@@ -395,6 +427,7 @@ async fn existing(
     let name = machine.id.name();
     let held = claim.state().servers.get(name);
     verify_scope(&machine.capacity, held)?;
+    verify_reference(machine, held, reference)?;
     let prior = held.and_then(record_identity).unwrap_or(&expected.id);
     let read = async |native: &str| {
         let current = accounts.locate(&machine.capacity, reference).await?;
@@ -403,7 +436,11 @@ async fn existing(
     };
     let observed = read(prior).await?;
     let addresses = |instance: &Instance| [instance.public.iter().copied().collect::<BTreeSet<_>>(), instance.private.iter().copied().collect()];
-    let unchanged = observed.size == expected.size && observed.power == expected.power && addresses(&observed) == addresses(expected);
+    let unchanged = observed.size == expected.size
+        && observed.hardware.vcpus == expected.hardware.vcpus
+        && observed.hardware.memory_bytes == expected.hardware.memory_bytes
+        && observed.power == expected.power
+        && addresses(&observed) == addresses(expected);
     unchanged.then_some(()).ok_or_else(|| unsupported(machine, "provider size, power or addresses changed after planning"))?;
     let immutable = observed.id.as_str();
     let may_resize = policy == ExistingPolicy::Resize && !observed.matches_size(&machine.capacity);
@@ -414,7 +451,7 @@ async fn existing(
         ExistingPolicy::Adopt | ExistingPolicy::Resize => Some(adopt_existing(machine, revision, accounts, reference, immutable, claim, work.deadline).await?),
         ExistingPolicy::Observe => {
             let scope = provider_scope(&machine.capacity)?;
-            let request = held.map_or_else(|| reference.to_owned(), |prior| prior.request.clone());
+            let request = held.map_or_else(|| reference.to_owned(), |entry| entry.request.clone());
             let operation = held.and_then(|allocation| allocation.operation.clone());
             claim.update(|state| {
                 state.servers.insert(name.clone(), Allocation { request, scope, id: Some(reference.to_owned()), immutable_id: Some(immutable.to_owned()), action: None, operation });
@@ -428,12 +465,12 @@ async fn existing(
             let at = |action| OperationId { revision, target: OperationTarget::Machine(machine.id.clone()), action };
             if may_resize {
                 let stopped = &at(OperationAction::PowerOff);
-                lifecycle(accounts, machine, target, stopped, claim, work.deadline, Change::Power(false), async || Ok(read(immutable).await?.can_resize(&machine.capacity))).await?;
+                lifecycle(accounts, machine, target, (stopped, claim), work.deadline, Change::Power(false), async || Ok(read(immutable).await?.can_resize(&machine.capacity))).await?;
                 let resize = &at(OperationAction::Resize);
-                lifecycle(accounts, machine, target, resize, claim, work.deadline, Change::Resize, async || Ok(read(immutable).await?.matches_size(&machine.capacity))).await?;
+                lifecycle(accounts, machine, target, (resize, claim), work.deadline, Change::Resize, async || Ok(read(immutable).await?.matches_size(&machine.capacity))).await?;
             }
             let started = &at(OperationAction::PowerOn);
-            lifecycle(accounts, machine, target, started, claim, work.deadline, Change::Power(true), async || Ok(read(immutable).await?.running())).await?;
+            lifecycle(accounts, machine, target, (started, claim), work.deadline, Change::Power(true), async || Ok(read(immutable).await?.running())).await?;
             Some(read(immutable).await?)
         }
         _ => None,
@@ -472,8 +509,7 @@ async fn lifecycle(
     accounts: &Accounts,
     machine: &Machine,
     target: OwnedInstance<'_>,
-    operation: &OperationId,
-    claim: &mut Claim<'_>,
+    (operation, claim): (&OperationId, &mut Claim<'_>),
     deadline: Instant,
     change: Change,
     reached: impl AsyncFn() -> Result<bool, DeploymentError>,
@@ -484,13 +520,11 @@ async fn lifecycle(
         Some(OperationOutcome::Applied) => return Ok(()),
         None => {}
     }
-    let receipt: Option<Receipt> = native_receipt(prior)?;
+    let recorded: Option<Receipt> = native_receipt(prior)?;
     let prior = prior.is_some();
     let request = claim.intend(operation, Timestamp::now(), Some(machine.id.clone())).await?;
-    let native = match (receipt, reached().await?) {
-        (Some(receipt), _) => Some(receipt),
-        (None, true) => None,
-        (None, false) if !prior || change == Change::Adopt => {
+    let native = match recorded {
+        None if (!prior || change == Change::Adopt) && !reached().await? => {
             claim.require_current().await?;
             let dispatched = accounts.change(&machine.capacity, target, change, request).await;
             let receipt = match dispatched {
@@ -508,7 +542,7 @@ async fn lifecycle(
             }
             receipt
         }
-        (None, false) => None,
+        receipt => receipt,
     };
     wait_for(machine, operation, deadline, async || {
         let completion = match &native {
@@ -545,7 +579,7 @@ pub(super) async fn provision(
                 (None, Some(_), _) => Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")),
                 (Some(Server::Existing { id, policy, .. }), _, _) => {
                     let native = plan.server(name).ok_or_else(|| unsupported(machine, "the provider instance was not resolved"))?;
-                    let connection = existing(work, &accounts, machine, id, native, *policy, machines.remove(name), revision, claim).await?;
+                    let connection = Box::pin(existing(work, &accounts, machine, (id, *policy, native), machines.remove(name), revision, claim)).await?;
                     machines.insert(name.clone(), connection);
                     Ok(None)
                 }
@@ -553,8 +587,10 @@ pub(super) async fn provision(
                     record_host(claim, name, enrolled(machine, claim.state(), ssh)?).await?;
                     Ok(None)
                 }
-                (Some(_), Some(_), Some(ssh)) => {
+                (Some(_), Some(held), Some(ssh)) => {
+                    verify_scope(&machine.capacity, Some(held))?;
                     let observed = plan.server(name).ok_or_else(|| unsupported(machine, "the provider instance was not resolved"))?;
+                    identity(machine, record_identity(held), &observed.id)?;
                     let ready = match assets(work, &accounts, machine, observed, revision, claim).await? {
                         Some(instance) => access(machine, &instance, work.secrets, claim.state()).await?.ok_or_else(|| unsupported(machine, "the SSH connection was not resolved"))?,
                         None => ssh.clone(),
@@ -567,16 +603,28 @@ pub(super) async fn provision(
                 (Some(_), Some(held), None) => {
                     let request = Request::of(work.project, machine)?;
                     let receipt = request.recover(&accounts, claim.state(), held, attachments.get(name)).await?;
+                    let planned = plan.server(name).map(|instance| instance.id.as_str());
+                    if let Some(native) = record_identity(held) {
+                        identity(machine, planned, native)?;
+                    }
                     if let Some(receipt) = &receipt {
-                        let planned = plan.server(name).map(|instance| instance.id.as_str());
                         receipt.immutable_id().as_deref().map(|native| identity(machine, planned, native)).transpose()?;
                     }
-                    request.launch(&accounts, claim, attachments.get(name), key(work.secrets, machine)?, receipt).await.map(Some)
+                    let mut launch = request.launch(&accounts, claim, attachments.get(name), key(work.secrets, machine)?, receipt).await?;
+                    if launch.expected.is_none() {
+                        launch.expected = planned.map(str::to_owned);
+                    }
+                    Ok(Some(launch))
                 }
                 (Some(_), None, _) => {
                     let operation = OperationId { revision, target: OperationTarget::Machine(machine.id.clone()), action: OperationAction::Create };
-                    if let Some(OperationOutcome::Rejected { reason }) = claim.state().journal().get(&operation).and_then(Operation::outcome) {
-                        return Err(unsupported(machine, reason.clone()));
+                    if let Some(prior) = claim.state().journal().get(&operation) {
+                        let reason = match prior.outcome() {
+                            Some(OperationOutcome::Rejected { reason }) => reason.as_str(),
+                            Some(OperationOutcome::Applied) => "the recorded server creation already completed without a stored allocation",
+                            None => "a prior server creation attempt exists without a stored allocation; repair state before requesting another server",
+                        };
+                        return Err(unsupported(machine, reason));
                     }
                     let request = Request::of(work.project, machine)?;
                     request.legacy(&accounts, None).await?;
@@ -622,8 +670,16 @@ pub(super) async fn provision(
         .buffer_unordered(work.bound.get());
     let mut boots = core::pin::pin!(boots);
     let mut logins = Vec::new();
-    while let Some((machine, result)) = boots.next().await {
+    while let Some((machine, (recovered, result))) = boots.next().await {
         let name = machine.id.name();
+        let saved = match &recovered {
+            Some(receipt) => remember(claim, machine, receipt, None).await,
+            None => Ok(()),
+        };
+        if let Err(error @ DeploymentError::Store(_)) = saved {
+            return Err(error);
+        }
+        let result = DeploymentError::cleaned(result, saved);
         let result = async {
             let Booted { receipt, instance, key } = result?;
             remember(claim, machine, &receipt, Some(&instance)).await?;
@@ -676,9 +732,14 @@ pub(crate) async fn repair(
         };
         if pending {
             let request = Request::of(project, machine)?;
-            let receipt = request.recover(accounts, claim.state(), held, None).await?;
-            let launch = request.launch(accounts, claim, None, key(names, machine)?, receipt).await?;
-            let Booted { receipt, instance, key } = launch.boot(accounts, deadline).await?;
+            let prior = request.recover(accounts, claim.state(), held, None).await?;
+            let launch = request.launch(accounts, claim, None, key(names, machine)?, prior).await?;
+            let (recovered, booted) = launch.boot(accounts, deadline).await;
+            let saved = match &recovered {
+                Some(receipt) => remember(claim, machine, receipt, None).await,
+                None => Ok(()),
+            };
+            let Booted { receipt, instance, key } = DeploymentError::cleaned(booted, saved)?;
             remember(claim, machine, &receipt, Some(&instance)).await?;
             let reference = receipt.id().ok_or_else(|| unsupported(machine, "the provider did not return an instance reference"))?;
             let connection = boot_login(accounts, machine, &instance, &reference, key, known(machine, claim.state())?, deadline).await?;
@@ -689,14 +750,19 @@ pub(crate) async fn repair(
     }
     let Access { instance, connection, provision } = observe(project, machine, accounts, names, claim.state()).await?;
     let target = OperationTarget::Machine(machine.id.clone());
-    let unresolved =
-        claim.state().journal().unsettled().find(|(id, _)| id.target == target && matches!(id.action, OperationAction::Adopt | OperationAction::PowerOff | OperationAction::PowerOn | OperationAction::Resize));
+    let unresolved = claim
+        .state()
+        .journal()
+        .unsettled()
+        .filter(|(id, _)| id.target == target && matches!(id.action, OperationAction::Adopt | OperationAction::PowerOff | OperationAction::PowerOn | OperationAction::Resize))
+        .max_by_key(|(id, entry)| (entry.at(), id.revision));
     if let (Some(Server::Existing { id, .. }), Some(instance), Some((operation, entry))) = (&machine.server, instance.as_ref(), unresolved) {
         let held = claim.state().servers.get(machine.id.name());
         identity(machine, held.and_then(record_identity), &instance.id)?;
         let native: Option<Receipt> = match entry.receipts().last() {
             Some(NativeReceipt::ProviderAllocation { identity, .. } | NativeReceipt::Machine { identity, .. }) if *identity == instance.id => native_receipt(Some(entry))?,
-            Some(_) => return Err(unsupported(machine, "the live instance differs from the pending provider receipt")),
+            Some(NativeReceipt::ProviderAllocation { .. } | NativeReceipt::Machine { .. }) => return Err(unsupported(machine, "the live instance differs from the pending provider receipt")),
+            Some(_) => return Err(unsupported(machine, "the pending operation carries an unsupported receipt")),
             None => None,
         };
         let postcondition = match operation.action {
@@ -710,16 +776,16 @@ pub(crate) async fn repair(
             OperationAction::Adopt => Some(entry.request()),
             _ => held.and_then(|held| claim.state().journal().get(held.operation.as_ref()?)).filter(|held| held.outcome() == Some(&OperationOutcome::Applied)).map(Operation::request),
         };
-        let owned = match (allocation, postcondition) {
-            (Some(allocation), true) => accounts.adopted(&machine.capacity, OwnedInstance { id, immutable_id: &instance.id, allocation: Some(allocation) }).await?,
+        let status = match native {
+            Some(receipt) => accounts.change_status(&machine.capacity, &receipt).await?,
+            None => Completion::Expired,
+        };
+        let owned = match (status, allocation, postcondition) {
+            (Completion::Finished | Completion::Expired, Some(allocation), true) =>
+                accounts.adopted(&machine.capacity, OwnedInstance { id, immutable_id: &instance.id, allocation: Some(allocation) }).await?,
             _ => false,
         };
-        let status = match (owned, native) {
-            (true, Some(receipt)) => accounts.change_status(&machine.capacity, &receipt).await?,
-            (true, None) => Completion::Expired,
-            (false, _) => Completion::Pending,
-        };
-        if status != Completion::Pending {
+        if owned {
             let operation = operation.clone();
             claim.complete(&operation, NativeReceipt::Machine { identity: instance.id.clone(), action: None }, Timestamp::now()).await?;
         }
@@ -760,8 +826,8 @@ async fn remember(claim: &mut Claim<'_>, machine: &Machine, receipt: &Allocation
         }
         if let Some(operation) = record.operation.clone() {
             let owner = state.journal().require(&operation)?.request();
-            let observed = NativeReceipt::ProviderAllocation { identity: owner.to_string(), receipt: serde_json::to_value(receipt)? };
-            state.journal_mut().receive(&operation, observed)?;
+            let evidence = NativeReceipt::ProviderAllocation { identity: owner.to_string(), receipt: serde_json::to_value(receipt)? };
+            state.journal_mut().receive(&operation, evidence)?;
         }
         Ok(())
     }).await
@@ -772,7 +838,7 @@ async fn wait_for<T>(machine: &Machine, subject: impl core::fmt::Display, deadli
     let retry = attempt.retry(ExponentialBuilder::default().with_jitter().without_max_times()).when(|error| matches!(error, BootError::Pending));
     timeout_at(deadline, retry).await.map_err(|error| unsupported(machine, format!("{subject} {error}")))?.map_err(|error| match error {
         BootError::Rejected(source) => source,
-        cause => unsupported(machine, cause.to_string()),
+        BootError::Pending => unsupported(machine, BootError::Pending.to_string()),
     })
 }
 
@@ -798,7 +864,15 @@ async fn boot_login(accounts: &Accounts, machine: &Machine, instance: &Instance,
 pub(super) async fn initialized(machine: &Machine, mut connection: Connection, claim: &mut Claim<'_>, deadline: Instant) -> Result<Connection, DeploymentError> {
     let allocation = claim.state().servers.get(machine.id.name());
     let operation = allocation.and_then(|held| held.operation.clone());
-    let pending = machine.provisioning().is_some() && operation.as_ref().and_then(|id| claim.state().journal().get(id)).and_then(Operation::outcome) != Some(&OperationOutcome::Applied);
+    let pending = match (machine.provisioning().is_some(), &operation) {
+        (false, _) => false,
+        (true, Some(id)) => match claim.state().journal().get(id).and_then(Operation::outcome) {
+            Some(OperationOutcome::Applied) => false,
+            Some(OperationOutcome::Rejected { reason }) => return Err(unsupported(machine, reason.clone())),
+            None => true,
+        },
+        (true, None) => allocation.is_some_and(|held| held.action.is_some() || !claim.state().hosts.contains_key(machine.id.name())),
+    };
     if !pending {
         return Ok(connection);
     }
@@ -811,8 +885,8 @@ pub(super) async fn initialized(machine: &Machine, mut connection: Connection, c
         Some(operation) => claim.finish(&operation, OperationOutcome::Applied, Timestamp::now()).await?,
         None => {
             claim.update(|state| {
-                if let Some(allocation) = state.servers.get_mut(machine.id.name()) {
-                    allocation.action = None;
+                if let Some(stored) = state.servers.get_mut(machine.id.name()) {
+                    stored.action = None;
                 }
                 Ok::<_, StateFailure>(())
             }).await?;

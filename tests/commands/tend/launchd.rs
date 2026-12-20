@@ -36,7 +36,7 @@ fn tend_rotates_a_live_file_and_retains_only_named_engine_copies_and_logs() -> i
     job(&agents.join("zirbana.tend.plist"), "zirbana.tend", None, &[program, "tend"])?;
     [(&agents, "zirbana.tools.local.writer", Some(5)), (&daemons, "zirbana.tools.local.manual", None), (&agents, "zirbana.tools.local.exact", Some(2))]
         .into_iter()
-        .try_for_each(|(folder, label, count)| job(&folder.join(format!("{label}.plist")), label, Some((8, count)), &["/bin/cat"]))?;
+        .try_for_each(|(directory, label, count)| job(&directory.join(format!("{label}.plist")), label, Some((8, count)), &["/bin/cat"]))?;
     [
         ("zirbana.tools.local.writer.log", "0123456789\n"),
         ("zirbana.tools.local.writer.log.1", "first\n"),

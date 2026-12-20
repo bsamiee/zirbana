@@ -46,7 +46,7 @@ pub(crate) fn services(_: &Name, _: ServiceMode, secrets: &BTreeMap<Generated, S
     let env = [(Generated::AccessKeyId, "AWS_ACCESS_KEY_ID"), (Generated::SecretAccessKey, "AWS_SECRET_ACCESS_KEY"), (Generated::KeyEncryptionKey, "WEED_S3_SSE_KEK")];
     NEVec::new(Service {
         command: command.map(str::to_owned).into_nonempty_vec(),
-        env: env.into_iter().map(|(word, variable)| (word, (variable, secrets[&word].clone()))).collect(),
+        env: env.into_iter().filter_map(|(word, variable)| secrets.get(&word).map(|secret| (word, (variable, secret.clone())))).collect(),
         variables: &[("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1")],
         port: PORT,
         volume: Some(VOLUME),

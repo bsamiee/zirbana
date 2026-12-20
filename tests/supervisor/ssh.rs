@@ -1,5 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
+use core::future;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
@@ -42,8 +43,8 @@ enum Opened {
 impl Handler for Peer {
     type Error = russh::Error;
 
-    async fn auth_publickey(&mut self, _: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
-        Ok(if key.public_key == &self.login { Auth::Accept } else { Auth::reject() })
+    fn auth_publickey(&mut self, _: &str, key: VerifiedPublicKey<'_>) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
+        future::ready(Ok(if key.public_key == &self.login { Auth::Accept } else { Auth::reject() }))
     }
 
     async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: ChannelOpenHandle, session: &mut Session) -> Result<(), Self::Error> {
@@ -66,7 +67,13 @@ impl Handler for Peer {
         }
     }
 
-    async fn exec_request(&mut self, channel: ChannelId, wire: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+    fn exec_request(&mut self, channel: ChannelId, wire: &[u8], session: &mut Session) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        future::ready(self.reply(channel, wire, session))
+    }
+}
+
+impl Peer {
+    fn reply(&mut self, channel: ChannelId, wire: &[u8], session: &mut Session) -> Result<(), russh::Error> {
         session.channel_success(channel)?;
         let Requests::Answer(reply) = &mut self.requests else { return Ok(()) };
         let (status, output) = match str::from_utf8(wire) {
@@ -103,8 +110,8 @@ async fn with_peer<T>(requests: Requests, test: impl AsyncFnOnce(Connection) -> 
     };
     timeout(Duration::from_secs(10), async {
         tokio::select! {
-            result = async { test(Connection::open(options).await?).await } => result,
-            result = serve => result,
+            result = async { Box::pin(test(Box::pin(Connection::open(options)).await?)).await } => result,
+            result = Box::pin(serve) => result,
         }
     })
     .await?
@@ -151,17 +158,21 @@ async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked:
             let mut output = Vec::new();
             let read = process.read_to_end(&mut output).await;
             assert_eq!(output, b"result\0\n");
-            if !checked { assert_eq!(read?, output.len()) } else {
-                let failure = read.expect_err("checked EOF must surface the command exit");
+            if checked {
+                let failure = read.err().ok_or("checked EOF must surface the command exit")?;
                 assert_matches!(failure.get_ref().and_then(|source| source.downcast_ref::<SshError>()),
-                    Some(SshError::Exited { host, command, status: 37, said })
-                        if host == "127.0.0.1" && command == "compile fixture" && said == "compiler exited\n");
+                    Some(SshError::Exited { host: target, command, status: 37, said })
+                        if target == "127.0.0.1" && command == "compile fixture" && said == "compiler exited\n");
                 assert_eq!(process.read(&mut [0]).await?, 0);
+            } else {
+                assert_eq!(read?, output.len());
             }
             assert_eq!(process.wait().await?, 37);
             Ok::<_, Box<dyn Error>>(())
         };
-        tokio::try_join!(peer, client)?;
+        let (served, received) = tokio::join!(peer, client);
+        served?;
+        received?;
         Ok(())
     }).await
 }
@@ -186,7 +197,9 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
             let console = Console::new(Cursor::new(b"tail=23\0"), stdout, stderr, None);
             let received = async {
                 let (mut output_bytes, mut diagnostic_bytes) = ([0; 10], [0; 11]);
-                tokio::try_join!(output.read_exact(&mut output_bytes), diagnostic.read_exact(&mut diagnostic_bytes))?;
+                let (read_output, read_diagnostic) = tokio::join!(output.read_exact(&mut output_bytes), diagnostic.read_exact(&mut diagnostic_bytes));
+                read_output?;
+                read_diagnostic?;
                 assert_eq!((&output_bytes, &diagnostic_bytes), (b"building\0\n", b"cache miss\n"));
                 Ok::<_, Box<dyn Error>>(())
             };
@@ -195,17 +208,20 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
                 result = received => result,
             }
         };
-        tokio::try_join!(peer, client)?;
-        let peer = async {
+        let (served, received) = tokio::join!(peer, client);
+        served?;
+        received?;
+        let followup = async {
             let (mut channel, _) = command(&mut opened, b"read receipt").await?;
-            assert!(stdin_until_eof(&mut channel).await?.is_empty());
+            assert_eq!(stdin_until_eof(&mut channel).await?, Vec::<u8>::new());
             channel.data(b"receipt 83\n".as_slice()).await?;
             channel.exit_status(0).await?;
             channel.close().await?;
             Ok::<_, Box<dyn Error>>(())
         };
-        let ((), receipt) = tokio::try_join!(peer, async { host.exec(["read", "receipt"], b"", Privilege::Login).await.map_err(Box::<dyn Error>::from) })?;
-        assert_eq!(receipt, b"receipt 83\n");
+        let (sent, receipt) = tokio::join!(followup, host.exec(["read", "receipt"], b"", Privilege::Login));
+        sent?;
+        assert_eq!(receipt?, b"receipt 83\n");
         Ok(())
     }).await
 }
@@ -236,7 +252,8 @@ async fn attached_command_retains_remote_termination_after_draining_both_outputs
         let words = [OsString::from("render"), OsString::from("preview")];
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let console = Console::new(Cursor::new(b"draft\0"), &mut stdout, &mut stderr, None);
-        let ((), result) = tokio::try_join!(peer, async { Ok::<_, Box<dyn Error>>(host.attach(Some((&words, Privilege::Login)), console, "dumb").await) })?;
+        let (served, result) = tokio::join!(peer, host.attach(Some((&words, Privilege::Login)), console, "dumb"));
+        served?;
         let ended = match result {
             Ok(status) => Ok(status),
             Err(SshError::ExitRange { command, host: remote, status }) if command == "render preview" && remote == host.host() => Err(status),

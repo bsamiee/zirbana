@@ -37,13 +37,13 @@ impl<W: Write> Readiness<W> {
     pub const fn new(writer: W) -> Self { Self(writer) }
 
     pub fn listening(mut self) -> Result<(), SessionError> {
-        self.0.write_all(&wire::response(&Id::Null, Ok(&Startup::Listening), wire::FRAME_LIMIT)?)?;
+        self.0.write_all(&wire::response(&Id::Null, &Startup::Listening, wire::FRAME_LIMIT)?)?;
         self.0.flush()?;
         Ok(())
     }
 
     pub fn failed(mut self, error: &dyn core::error::Error) -> Result<(), SessionError> {
-        self.0.write_all(&wire::response::<()>(&Id::Null, Err(&wire::internal(Report::new(error))), wire::FRAME_LIMIT)?)?;
+        self.0.write_all(&wire::refusal(&Id::Null, &wire::internal(Report::new(error)), wire::FRAME_LIMIT)?)?;
         self.0.flush()?;
         Ok(())
     }
@@ -124,7 +124,7 @@ where
         let mut connections = FuturesUnordered::new();
         let (mut next, mut accepting, mut resume, mut armed) = (0_u64, true, None, None);
         let retry = ExponentialBuilder::new().with_min_delay(Duration::from_millis(25)).with_max_delay(Duration::from_secs(1)).without_max_times();
-        let mut waits = retry.build();
+        let (mut waits, mut idle_waits) = (retry.build(), retry.build());
         tokio::pin!(incoming);
         loop {
             let now = Instant::now();
@@ -156,6 +156,7 @@ where
                         let id = next;
                         next = next.wrapping_add(1);
                         waits = retry.build();
+                        idle_waits = retry.build();
                         ledger.connect(id);
                         connections.push(connection::serve(id, stream, &dispatch, policy));
                     }
@@ -177,7 +178,7 @@ where
                     if ledger.idle_at().is_some_and(|at| at <= observed) {
                         match idle() {
                             Ok(Some(guard)) => break (Ok(Stop::Idle), Some(guard)),
-                            Ok(None) => ledger.defer_idle(observed, retry.build().next().unwrap_or_default()),
+                            Ok(None) => ledger.defer_idle(observed, idle_waits.next().unwrap_or_default()),
                             Err(error) => break (Err(error), None),
                         }
                     }

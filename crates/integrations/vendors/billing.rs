@@ -14,7 +14,7 @@ use zirbana_document::names::VariableName;
 use crate::account::{Accounts, Provider};
 use crate::compute::hostinger::Subscription;
 use crate::digitalocean::Api;
-use crate::error::{VendorsError, sdk};
+use crate::error::{VendorsError, aws_error, sdk};
 use crate::http::collect_pages;
 
 // --- [MODELS] ---------------------------------------------------------------------------
@@ -138,7 +138,7 @@ impl Bill {
 
 async fn aws(config: &SdkConfig, dates: Range<Date>) -> Result<Bill, VendorsError> {
     let provider = Provider::Aws;
-    let caller = aws_sdk_sts::Client::new(config).get_caller_identity().send().await.map_err(sdk(provider, "identify the AWS billing account"))?;
+    let caller = aws_sdk_sts::Client::new(config).get_caller_identity().send().await.map_err(aws_error("identify the AWS billing account"))?;
     let account = caller.account.filter(|id| !id.is_empty()).ok_or_else(|| sdk(provider, "identify the AWS billing account")("the caller identity omitted the account ID"))?;
     let client = aws_sdk_costexplorer::Client::from_conf(aws_sdk_costexplorer::config::Builder::from(config).region(aws_sdk_costexplorer::config::Region::new("us-east-1")).build());
     let interval = DateInterval::builder().start(dates.start.to_string()).end(dates.end.to_string()).build().map_err(sdk(provider, "form the Cost Explorer date range"))?;
@@ -148,7 +148,7 @@ async fn aws(config: &SdkConfig, dates: Range<Date>) -> Result<Bill, VendorsErro
     let request =
         client.get_cost_and_usage().time_period(interval).granularity(Granularity::Daily).filter(filter).group_by(group(Dimension::Service)).group_by(group(Dimension::Region)).metrics(metric);
     let pages = collect_pages(provider, None, async |token| {
-        let response = request.clone().set_next_page_token(token).send().await.map_err(sdk(provider, "read Cost Explorer daily usage"))?;
+        let response = request.clone().set_next_page_token(token).send().await.map_err(aws_error("read Cost Explorer daily usage"))?;
         let rows = response.results_by_time().iter().flat_map(|time| {
             time.groups().iter().map(move |dimension| {
                 let missing = || format!("AWS returned an incomplete Cost Explorer charge for {:?}", dimension.keys());
@@ -163,7 +163,7 @@ async fn aws(config: &SdkConfig, dates: Range<Date>) -> Result<Bill, VendorsErro
                     region: (!region.is_empty()).then(|| region.clone()),
                     meter: None,
                     resource: None,
-                    group: Some(service.clone()),
+                    group: (!service.is_empty()).then(|| service.clone()),
                     estimated: time.estimated(),
                 })
             })
@@ -208,12 +208,14 @@ struct Insight {
 
 async fn digitalocean(api: &Api, dates: Range<Date>) -> Result<Bill, VendorsError> {
     let (identity, balance, mut usage) = tokio::join!(api.account(), api.get::<Balance>(["customers", "my", "balance"], &[]), insights(api, dates));
-    let unresolved = [identity.as_ref().err(), balance.as_ref().err()].into_iter().flatten().map(ToString::to_string);
-    let team = identity.as_ref().ok().and_then(crate::digitalocean::Account::team).map(str::to_owned);
-    if team.is_none() {
-        usage.unresolved.push("DigitalOcean did not report the billing team".to_owned());
-    }
-    usage.unresolved.extend(unresolved);
+    let (team, identity_gap) = match &identity {
+        Ok(account) => match account.team() {
+            Some(team) => (Some(team.to_owned()), None),
+            None => (None, Some("DigitalOcean did not report the billing team".to_owned())),
+        },
+        Err(error) => (None, Some(error.to_string())),
+    };
+    usage.unresolved.extend(identity_gap.into_iter().chain(balance.as_ref().err().map(ToString::to_string)));
     Ok(Bill::Digitalocean { team, balance: balance.ok(), usage })
 }
 
@@ -240,7 +242,10 @@ async fn insight_window(api: &Api, dates: Range<Date>) -> (Vec<DailyCharge>, Vec
         let query = [("page", cursor.as_str()), ("per_page", "200")];
         let response = api.get::<Insights>(["billing", "my", "insights", &start, &end], &query).await?;
         match response.current_page.get() {
-            actual if actual == page && (actual <= response.total_pages || (response.total_pages == 0 && response.data_points.is_empty())) => {
+            actual if actual != page => Err(sdk(provider, "read the next billing insights page")(format!("page {actual} returned for page {page} over {start}–{end}"))),
+            actual if actual > response.total_pages && !(page == 1 && response.total_pages == 0 && response.data_points.is_empty()) =>
+                Err(sdk(provider, "read the next billing insights page")(format!("page {actual} exceeds {} reported pages over {start}–{end}", response.total_pages))),
+            _ => {
                 let observed = response
                     .data_points
                     .into_iter()
@@ -261,7 +266,6 @@ async fn insight_window(api: &Api, dates: Range<Date>) -> (Vec<DailyCharge>, Vec
                     .filter(|item| item.as_ref().map_or(true, |charge| dates.contains(&charge.date)));
                 Ok((observed.collect(), Ok(page.checked_add(1).filter(|following| *following <= response.total_pages))))
             }
-            actual => Err(sdk(provider, "read the next billing insights page")(format!("page {actual} returned for page {page} over {start}–{end}"))),
         }
     })
     .await

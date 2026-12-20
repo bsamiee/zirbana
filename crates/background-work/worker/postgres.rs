@@ -40,7 +40,7 @@ impl From<&sqlx::Error> for Code {
                 Some([b'4', b'0', ..]) => Self::Rollback,
                 Some([b'5', b'3', ..]) => Self::Resources,
                 Some([b'5', b'5', ..]) => Self::Unavailable,
-                Some([b'5', b'7', ..]) => Self::Intervention,
+                Some(b"25P03" | b"25P04" | [b'5', b'7', ..]) => Self::Intervention,
                 Some([b'5', b'8', ..]) => Self::System,
                 Some(_) | None => Self::Refused,
             },
@@ -133,6 +133,7 @@ impl Postgres {
                         })
                         .await,
                 );
+                direct.close().await;
             }))
         });
         self
@@ -302,7 +303,10 @@ impl Consumer {
     pub(crate) async fn journal(&self, call: &Call) -> Result<Reply, Fault> {
         match (&*self.target, call) {
             (Target::Stream(_), Call::Step { .. } | Call::Sleep { .. } | Call::Wait { .. }) => Err(Fault::StreamOperation { operation: "record queue steps, sleeps or waits" }),
-            _ => self.bounds.run(&self.database.0.pool, async |connection| journal_query(connection, call).await).await,
+            _ => {
+                let parsed = parse_call(call)?;
+                self.bounds.run(&self.database.0.pool, async |connection| journal_query(connection, parsed).await).await
+            }
         }
     }
 }
@@ -310,7 +314,8 @@ impl Consumer {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn complete<'executor>(executor: impl PgExecutor<'executor>, id: &str, delivery: &str) -> Result<(), Fault> {
-    sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(id).bind(delivery).execute(executor).await?;
+    let (id, delivery) = parse_lease(id, delivery)?;
+    sqlx::query("SELECT zirbana.complete($1, $2)").bind(id).bind(delivery).execute(executor).await?;
     Ok(())
 }
 
@@ -354,7 +359,7 @@ pub async fn dead<'executor>(executor: impl PgExecutor<'executor>, name: &str, f
 }
 
 pub async fn replay<'executor>(executor: impl PgExecutor<'executor>, id: &str) -> Result<Replay, Fault> {
-    Ok(sqlx::query_scalar("SELECT zirbana.replay($1::uuid)").bind(id).fetch_one(executor).await?)
+    Ok(sqlx::query_scalar("SELECT zirbana.replay($1)").bind(parse_job(id)?).fetch_one(executor).await?)
 }
 
 pub async fn emit<'executor>(executor: impl PgExecutor<'executor>, queue: &str, name: &str, payload: &impl serde::Serialize) -> Result<usize, Fault> {
@@ -366,27 +371,55 @@ async fn emit_raw<'executor>(executor: impl PgExecutor<'executor>, queue: &str, 
     usize::try_from(woken).map_err(|source| sqlx::Error::Decode(Box::new(source)))
 }
 
-pub async fn journal<'executor>(executor: impl PgExecutor<'executor>, call: &Call) -> Result<Reply, Fault> { Ok(journal_query(executor, call).await?) }
+#[derive(Clone, Copy)]
+enum BoundCall<'call> {
+    Step { id: uuid::Uuid, delivery: uuid::Uuid, name: &'call str, result: Option<&'call RawValue> },
+    Sleep { id: uuid::Uuid, delivery: uuid::Uuid, duration: PositiveDuration },
+    Wait { id: uuid::Uuid, delivery: uuid::Uuid, name: &'call str, timeout: PositiveDuration },
+    Emit { queue: &'call str, name: &'call str, payload: &'call RawValue },
+    Key { id: &'call str, name: &'call str },
+}
 
-async fn journal_query<'executor>(executor: impl PgExecutor<'executor>, call: &Call) -> Result<Reply, sqlx::Error> {
+fn parse_call(call: &Call) -> Result<BoundCall<'_>, Fault> {
     match call {
-        Call::Step { id, delivery, name, result } => Ok(Reply::Step { result: step_raw(executor, id, delivery, name, result.as_deref()).await? }),
+        Call::Step { id, delivery, name, result } => {
+            let (id, delivery) = parse_lease(id, delivery)?;
+            Ok(BoundCall::Step { id, delivery, name, result: result.as_deref() })
+        }
         Call::Sleep { id, delivery, duration } => {
-            let statement = sqlx::query_scalar::<_, bool>("SELECT zirbana.sleep($1::uuid, $2::uuid, $3)").bind(id).bind(delivery).bind(duration.get());
-            Ok(Reply::Sleep(statement.fetch_one(executor).await?))
+            let (id, delivery) = parse_lease(id, delivery)?;
+            Ok(BoundCall::Sleep { id, delivery, duration: *duration })
         }
         Call::Wait { id, delivery, name, timeout } => {
-            let statement = sqlx::query_scalar::<_, Option<Json<Waited>>>("SELECT zirbana.wait($1::uuid, $2::uuid, $3, $4)").bind(id).bind(delivery).bind(name).bind(timeout.get());
-            Ok(Reply::Wait(statement.fetch_one(executor).await?.map(|Json(waited)| waited)))
+            let (id, delivery) = parse_lease(id, delivery)?;
+            Ok(BoundCall::Wait { id, delivery, name, timeout: *timeout })
         }
-        Call::Emit { queue, name, payload } => emit_raw(executor, queue, name, payload).await.map(Reply::Emit),
-        Call::Key { id, name } => Ok(Reply::Key(crate::leases::key(id, name).to_string())),
+        Call::Emit { queue, name, payload } => Ok(BoundCall::Emit { queue, name, payload }),
+        Call::Key { id, name } => Ok(BoundCall::Key { id, name }),
     }
 }
 
-async fn step_raw<'executor>(executor: impl PgExecutor<'executor>, id: &str, delivery: &str, name: &str, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, sqlx::Error> {
+pub async fn journal<'executor>(executor: impl PgExecutor<'executor>, call: &Call) -> Result<Reply, Fault> { Ok(journal_query(executor, parse_call(call)?).await?) }
+
+async fn journal_query<'executor>(executor: impl PgExecutor<'executor>, call: BoundCall<'_>) -> Result<Reply, sqlx::Error> {
+    match call {
+        BoundCall::Step { id, delivery, name, result } => Ok(Reply::Step { result: step_raw(executor, id, delivery, name, result).await? }),
+        BoundCall::Sleep { id, delivery, duration } => {
+            let statement = sqlx::query_scalar::<_, bool>("SELECT zirbana.sleep($1, $2, $3)").bind(id).bind(delivery).bind(duration.get());
+            Ok(Reply::Sleep(statement.fetch_one(executor).await?))
+        }
+        BoundCall::Wait { id, delivery, name, timeout } => {
+            let statement = sqlx::query_scalar::<_, Option<Json<Waited>>>("SELECT zirbana.wait($1, $2, $3, $4)").bind(id).bind(delivery).bind(name).bind(timeout.get());
+            Ok(Reply::Wait(statement.fetch_one(executor).await?.map(|Json(waited)| waited)))
+        }
+        BoundCall::Emit { queue, name, payload } => emit_raw(executor, queue, name, payload).await.map(Reply::Emit),
+        BoundCall::Key { id, name } => Ok(Reply::Key(crate::leases::key(id, name).to_string())),
+    }
+}
+
+async fn step_raw<'executor>(executor: impl PgExecutor<'executor>, id: uuid::Uuid, delivery: uuid::Uuid, name: &str, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, sqlx::Error> {
     let recorded =
-        sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>("SELECT zirbana.step($1::uuid, $2::uuid, $3, $4)").bind(id).bind(delivery).bind(name).bind(result.map(Json)).fetch_one(executor).await?;
+        sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>("SELECT zirbana.step($1, $2, $3, $4)").bind(id).bind(delivery).bind(name).bind(result.map(Json)).fetch_one(executor).await?;
     Ok(recorded.map(|Json(value)| value))
 }
 
@@ -396,7 +429,7 @@ pub(crate) async fn step<R: serde::Serialize + serde::de::DeserializeOwned, E>(
     name: &str,
     effect: impl AsyncFnOnce(&mut PgConnection) -> Result<R, E>,
 ) -> Result<R, StepFailure<E>> {
-    let Lease { id, delivery, .. } = lease;
+    let (id, delivery) = lease_ids(lease)?;
     match step_raw(&mut *connection, id, delivery, name, None).await.map_err(Fault::from)? {
         Some(recorded) => Ok(serde_path_to_error::deserialize(recorded.as_ref()).map_err(Fault::from)?),
         None => {
@@ -415,10 +448,11 @@ pub(crate) async fn fence_completion(connection: &mut PgConnection, lease: &Leas
 
 fn parse_job(id: &str) -> Result<uuid::Uuid, Fault> { id.parse().map_err(|source| Fault::JobIdentity { id: id.to_owned(), source }) }
 
-fn lease_ids(lease: &Lease) -> Result<(uuid::Uuid, uuid::Uuid), Fault> {
-    let Lease { id, delivery, .. } = lease;
-    id.parse().ok().zip(delivery.parse().ok()).ok_or_else(|| Fault::Unheld { id: id.clone(), delivery: delivery.clone() })
+fn parse_lease(id: &str, delivery: &str) -> Result<(uuid::Uuid, uuid::Uuid), Fault> {
+    id.parse().ok().zip(delivery.parse().ok()).ok_or_else(|| Fault::Unheld { id: id.to_owned(), delivery: delivery.to_owned() })
 }
+
+fn lease_ids(lease: &Lease) -> Result<(uuid::Uuid, uuid::Uuid), Fault> { parse_lease(&lease.id, &lease.delivery) }
 
 #[derive(Debug, Clone)]
 struct Bounds {

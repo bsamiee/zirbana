@@ -7,7 +7,7 @@ use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_semantic_conventions::attribute::DB_NAMESPACE;
 use redis::aio::ConnectionLike;
-use redis::{InfoDict, RedisError, cmd};
+use redis::{RedisError, cmd};
 use serde::Serialize;
 
 use crate::measurements::{Series, number};
@@ -19,7 +19,7 @@ macro_rules! readings {
         struct Readings { $($field: Option<$kind>,)+ }
 
         impl Readings {
-            fn from_info(info: &InfoDict) -> Self { Self { $($field: info.get($source),)+ } }
+            fn from_info(info: &BTreeMap<&str, &str>) -> Self { Self { $($field: info.get($source).copied().and_then(Reading::parse),)+ } }
 
             fn metrics(&self, time: u64) -> impl Iterator<Item = Metric> + use<> {
                 [$(
@@ -52,15 +52,18 @@ readings! {
     append_only_bytes: u64 => "aof_current_size", "persistence.aof.size", "By", None;
 }
 
-trait Point {
+trait Reading: Sized {
+    fn parse(text: &str) -> Option<Self>;
     fn point(self) -> Value;
 }
 
-impl Point for u64 {
+impl Reading for u64 {
+    fn parse(text: &str) -> Option<Self> { text.parse().ok() }
     fn point(self) -> Value { number(self) }
 }
 
-impl Point for f64 {
+impl Reading for f64 {
+    fn parse(text: &str) -> Option<Self> { text.parse::<Self>().ok().filter(|value| value.is_finite()) }
     fn point(self) -> Value { Value::AsDouble(self) }
 }
 
@@ -89,40 +92,41 @@ struct Keyspace {
 
 impl Redis {
     pub async fn observe(connection: &mut impl ConnectionLike) -> Result<Self, RedisError> {
-        let info = cmd("INFO").arg("ALL").query_async::<InfoDict>(connection).await?;
-        Ok(Self::sample(&info, Timestamp::now()))
+        let info = cmd("INFO").arg("ALL").query_async::<String>(connection).await?;
+        Ok(Self::from_info(&info, Timestamp::now()))
     }
 
     #[must_use]
-    pub fn from_info(info: &str, received: Timestamp) -> Self { Self::sample(&InfoDict::new(info), received) }
-
-    fn sample(info: &InfoDict, received: Timestamp) -> Self {
-        let status = |field, expected: &str, other: &str| match info.get::<String>(field).as_deref() {
+    pub fn from_info(info: &str, received: Timestamp) -> Self {
+        let fields = info.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split_once(':')).collect::<BTreeMap<_, _>>();
+        let get = |field| fields.get(field).copied();
+        let status = |field, expected: &str, other: &str| match get(field) {
             Some(value) if value == expected => Some(true),
             Some(value) if value == other => Some(false),
             _ => None,
         };
-        let databases = info
-            .keys()
-            .filter_map(|key| {
-                let database: u32 = key.strip_prefix("db")?.parse().ok()?;
-                let text = info.get::<String>(key)?;
+        let databases = fields
+            .iter()
+            .filter_map(|(key, text)| {
+                let digits = key.strip_prefix("db")?;
+                let database = digits.bytes().all(|byte| byte.is_ascii_digit()).then(|| digits.parse().ok()).flatten()?;
                 let values = text.split(',').filter_map(|field| field.split_once('=')).collect::<BTreeMap<_, _>>();
                 let read = |name| values.get(name).and_then(|value| value.parse().ok());
-                Some((database, Keyspace { keys: read("keys"), expires: read("expires"), average_ttl_ms: read("avg_ttl") }))
+                let expires = read("expires");
+                Some((database, Keyspace { keys: read("keys"), expires, average_ttl_ms: read("avg_ttl").filter(|_| expires != Some(0)) }))
             })
             .collect();
         Self {
-            time: info.get::<i64>("server_time_usec").and_then(|time| Timestamp::from_microsecond(time).ok()).unwrap_or(received),
-            version: info.get("valkey_version").or_else(|| info.get("redis_version")),
-            role: info.get("role"),
-            readings: Readings::from_info(info),
-            max_memory: info.get("maxmemory"),
-            last_save: info.get::<i64>("rdb_last_save_time").and_then(|time| Timestamp::from_second(time).ok()),
+            time: get("server_time_usec").and_then(|text| text.parse().ok()).filter(|&time| time > 0).and_then(|time| Timestamp::from_microsecond(time).ok()).unwrap_or(received),
+            version: get("valkey_version").or_else(|| get("redis_version")).map(str::to_owned),
+            role: get("role").map(str::to_owned),
+            readings: Readings::from_info(&fields),
+            max_memory: get("maxmemory").and_then(|text| text.parse().ok()),
+            last_save: get("rdb_last_save_time").and_then(|text| text.parse().ok()).and_then(|time| Timestamp::from_second(time).ok()),
             rdb_save_ok: status("rdb_last_bgsave_status", "ok", "err"),
-            aof_enabled: info.get::<u8>("aof_enabled").and_then(|value| match value {
-                0 => Some(false),
-                1 => Some(true),
+            aof_enabled: get("aof_enabled").and_then(|value| match value {
+                "0" => Some(false),
+                "1" => Some(true),
                 _ => None,
             }),
             aof_write_ok: status("aof_last_write_status", "ok", "err"),

@@ -44,20 +44,17 @@ enum Scope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Routes {
-    #[serde(default)]
-    #[serde(rename = "advertisedRoutes")]
+    #[serde(default, rename = "advertisedRoutes", deserialize_with = "serde_with::As::<serde_with::DefaultOnNull>::deserialize")]
     pub advertised: BTreeSet<IpNet>,
-    #[serde(default)]
-    #[serde(rename = "enabledRoutes")]
+    #[serde(default, rename = "enabledRoutes", deserialize_with = "serde_with::As::<serde_with::DefaultOnNull>::deserialize")]
     pub enabled: BTreeSet<IpNet>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum EnrollmentId {
     Tailscale { tailnet: String, key: String },
-    Netbird { endpoint: Url, key: NonZero<u64> },
+    Netbird { endpoint: Url, key: String },
 }
 
 #[derive(Debug)]
@@ -129,7 +126,7 @@ impl OAuth {
                 let fields = [("grant_type", "client_credentials"), ("client_id", self.client_id.as_str()), ("client_secret", self.secret.expose_secret())];
                 let granted = requested::<Response>(Provider::Tailscale, client.post(endpoint).form(&fields)).await?;
                 let lifetime = granted.expires_in.get();
-                let refresh_at = now.checked_add(Duration::from_secs(lifetime - lifetime / 10)).ok_or_else(|| sdk(Provider::Tailscale, "read the OAuth token lifetime")(lifetime.to_string()))?;
+                let refresh_at = now.checked_add(Duration::from_secs(lifetime - (lifetime / 10).max(1))).ok_or_else(|| sdk(Provider::Tailscale, "read the OAuth token lifetime")(lifetime.to_string()))?;
                 let authorization = header(Provider::Tailscale, &format!("Bearer {}", granted.access_token.expose_secret()))?;
                 *active = Some(Grant { refresh_at, authorization: authorization.clone() });
                 Ok(authorization)
@@ -147,17 +144,22 @@ fn header(provider: Provider, value: &str) -> Result<HeaderValue, VendorsError> 
 impl Overlay {
     pub async fn connect(network: &Network, accounts: &Accounts) -> Result<Self, VendorsError> {
         let accounts = accounts.scope(network.credential_scope());
-        let auth = network.credential();
-        let credentials = accounts.select(auth, network)?;
         let client = client()?;
-        let (network, authorization) = match (network, credentials.as_slice()) {
-            (Network::Tailscale { tailnet, .. }, [token]) => {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
-                (Scope::Tailscale { tailnet: tailnet.clone() }, Authorization::Token(header(Provider::Tailscale, &format!("Basic {encoded}"))?))
+        let (network, authorization) = match network {
+            Network::Tailscale { tailnet, .. } => {
+                let access = match accounts.token(network.credential(), network) {
+                    Ok(token) => {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
+                        Authorization::Token(header(Provider::Tailscale, &format!("Basic {encoded}"))?)
+                    }
+                    Err(_) => Authorization::OAuth(accounts.tailscale(network)?),
+                };
+                (Scope::Tailscale { tailnet: tailnet.clone() }, access)
             }
-            (Network::Netbird { endpoint, .. }, [token]) => (Scope::Netbird { endpoint: endpoint.clone() }, Authorization::Token(header(Provider::Netbird, &format!("Token {token}"))?)),
-            (Network::Tailscale { tailnet, .. }, [id, secret]) => (Scope::Tailscale { tailnet: tailnet.clone() }, Authorization::OAuth(accounts.tailscale(id, secret))),
-            _ => return Err(accounts.missing_credential(auth, network)),
+            Network::Netbird { endpoint, .. } => {
+                let token = accounts.token(network.credential(), network)?;
+                (Scope::Netbird { endpoint: endpoint.clone() }, Authorization::Token(header(Provider::Netbird, &format!("Token {token}"))?))
+            }
         };
         authorization.header(&client).await?;
         Ok(Self { network, client, authorization })
@@ -165,14 +167,8 @@ impl Overlay {
 
     pub async fn peers(&self) -> Result<Vec<Peer>, VendorsError> {
         let mut peers = match &self.network {
-            Scope::Tailscale { tailnet } => {
-                let request = self.request(Method::GET, tailscale_url(["tailnet", tailnet, "devices"])?).await?;
-                requested::<Devices>(Provider::Tailscale, request).await?.devices.into_iter().map(|device| device.peer(self.network.clone())).collect::<Vec<_>>()
-            }
-            Scope::Netbird { endpoint } => {
-                let request = self.request(Method::GET, appended(Provider::Netbird, endpoint.clone(), ["peers"])?).await?;
-                requested::<Vec<NetbirdPeer>>(Provider::Netbird, request).await?.into_iter().map(|peer| peer.peer(self.network.clone())).collect()
-            }
+            Scope::Tailscale { tailnet } => self.fetch::<Devices>(tailscale_url(["tailnet", tailnet, "devices"])?).await?.devices.into_iter().map(|device| device.peer(self.network.clone())).collect::<Vec<_>>(),
+            Scope::Netbird { endpoint } => self.fetch::<Vec<NetbirdPeer>>(appended(Provider::Netbird, endpoint.clone(), ["peers"])?).await?.into_iter().map(|peer| peer.peer(self.network.clone())).collect(),
         };
         peers.sort_unstable_by(|left, right| (&left.name, &left.id).cmp(&(&right.name, &right.id)));
         Ok(peers)
@@ -188,14 +184,12 @@ impl Overlay {
                     expiry_seconds: expires,
                     capabilities: Capabilities { devices: DeviceCapabilities { create: CreateDevice { ephemeral, preauthorized, reusable: false, tags: TagNames(tags) } } },
                 };
-                let request = self.request(Method::POST, tailscale_url(["tailnet", tailnet, "keys"])?).await?.json(&body);
-                let key = requested::<Issued<String>>(Provider::Tailscale, request).await.map_err(VendorsError::mutation)?;
+                let key = self.post::<Issued>(tailscale_url(["tailnet", tailnet, "keys"])?, &body).await?;
                 Ok(Enrollment { identity: EnrollmentId::Tailscale { tailnet: tailnet.clone(), key: key.id }, expires: key.expires, credential: key.key })
             }
             (Scope::Netbird { endpoint }, Policy::Netbird { groups }) => {
                 let body = NetbirdKey { name, key_type: "one-off", expires_in: expires, auto_groups: groups, usage_limit: NonZero::<u64>::MIN, ephemeral };
-                let request = self.request(Method::POST, appended(Provider::Netbird, endpoint.clone(), ["setup-keys"])?).await?.json(&body);
-                let key = requested::<Issued<NonZero<u64>>>(Provider::Netbird, request).await.map_err(VendorsError::mutation)?;
+                let key = self.post::<Issued>(appended(Provider::Netbird, endpoint.clone(), ["setup-keys"])?, &body).await?;
                 Ok(Enrollment { identity: EnrollmentId::Netbird { endpoint: endpoint.clone(), key: key.id }, expires: key.expires, credential: key.key })
             }
             _ => Err(sdk(self.provider(), "issue an enrollment key")("the enrollment policy belongs to a different overlay")),
@@ -205,7 +199,7 @@ impl Overlay {
     pub async fn revoke(&self, enrollment: &EnrollmentId) -> Result<(), VendorsError> {
         let endpoint = match (&self.network, enrollment) {
             (Scope::Tailscale { tailnet }, EnrollmentId::Tailscale { tailnet: owner, key }) if tailnet == owner => tailscale_url(["tailnet", tailnet, "keys", key])?,
-            (Scope::Netbird { endpoint }, EnrollmentId::Netbird { endpoint: owner, key }) if endpoint == owner => appended(Provider::Netbird, endpoint.clone(), ["setup-keys", &key.to_string()])?,
+            (Scope::Netbird { endpoint }, EnrollmentId::Netbird { endpoint: owner, key }) if endpoint == owner => appended(Provider::Netbird, endpoint.clone(), ["setup-keys", key])?,
             _ => return Err(sdk(self.provider(), "revoke enrollment")("the enrollment belongs to a different overlay")),
         };
         self.delete(endpoint).await
@@ -222,13 +216,12 @@ impl Overlay {
 
     pub async fn routes(&self, peer: &Peer) -> Result<Routes, VendorsError> {
         let endpoint = self.routes_endpoint(peer)?;
-        requested(Provider::Tailscale, self.request(Method::GET, endpoint).await?).await
+        self.fetch(endpoint).await
     }
 
     pub async fn enable_routes(&self, peer: &Peer, enabled: &BTreeSet<IpNet>) -> Result<Routes, VendorsError> {
         let endpoint = self.routes_endpoint(peer)?;
-        let request = self.request(Method::POST, endpoint).await?.json(&serde_json::json!({ "routes": enabled }));
-        requested(Provider::Tailscale, request).await.map_err(VendorsError::mutation)
+        self.post(endpoint, &serde_json::json!({ "routes": enabled })).await
     }
 
     fn routes_endpoint(&self, peer: &Peer) -> Result<Url, VendorsError> {
@@ -250,16 +243,39 @@ impl Overlay {
         }
     }
 
-    async fn request(&self, method: Method, endpoint: Url) -> Result<RequestBuilder, VendorsError> {
-        Ok(self.client.request(method, endpoint).header(AUTHORIZATION, self.authorization.header(&self.client).await?))
+    async fn request(&self, method: Method, endpoint: Url) -> Result<(HeaderValue, RequestBuilder), VendorsError> {
+        let token = self.authorization.header(&self.client).await?;
+        Ok((token.clone(), self.client.request(method, endpoint).header(AUTHORIZATION, token)))
+    }
+
+    async fn fetch<T: serde::de::DeserializeOwned>(&self, endpoint: Url) -> Result<T, VendorsError> {
+        let (token, request) = self.request(Method::GET, endpoint).await?;
+        let outcome = requested(self.provider(), request).await;
+        self.invalidate(&token, outcome.as_ref().err().and_then(VendorsError::status)).await;
+        outcome
+    }
+
+    async fn post<T: serde::de::DeserializeOwned>(&self, endpoint: Url, body: &impl Serialize) -> Result<T, VendorsError> {
+        let (token, request) = self.request(Method::POST, endpoint).await?;
+        let outcome = requested(self.provider(), request.json(body)).await.map_err(VendorsError::mutation);
+        self.invalidate(&token, outcome.as_ref().err().and_then(VendorsError::status)).await;
+        outcome
     }
 
     async fn delete(&self, endpoint: Url) -> Result<(), VendorsError> {
         let call = Call::request(self.provider(), &endpoint);
-        match exchange(&call, self.request(Method::DELETE, endpoint).await?).await.map_err(VendorsError::mutation)? {
-            (status, _) if status.is_success() || status == StatusCode::NOT_FOUND => Ok(()),
-            (status, body) => Err(VendorsError::Answered { call, status, body: String::from_utf8_lossy(&body).into_owned() }.mutation()),
+        let (token, request) = self.request(Method::DELETE, endpoint).await?;
+        let (status, body) = exchange(&call, request).await.map_err(VendorsError::mutation)?;
+        self.invalidate(&token, Some(status)).await;
+        match status {
+            status if status.is_success() || status == StatusCode::NOT_FOUND => Ok(()),
+            status => Err(VendorsError::Answered { call, status, body: String::from_utf8_lossy(&body).into_owned() }.mutation()),
         }
+    }
+
+    async fn invalidate(&self, token: &HeaderValue, status: Option<StatusCode>) {
+        let (Authorization::OAuth(oauth), Some(StatusCode::UNAUTHORIZED)) = (&self.authorization, status) else { return };
+        drop(oauth.active.lock().await.take_if(|grant| grant.authorization == token));
     }
 }
 
@@ -344,8 +360,8 @@ struct NetbirdKey<'groups> {
 }
 
 #[derive(Deserialize)]
-struct Issued<Id> {
-    id: Id,
+struct Issued {
+    id: String,
     key: SecretString,
     expires: Timestamp,
 }

@@ -39,14 +39,14 @@ fn cancelling_a_plan_ends_the_outstanding_lima_listing(#[case] timeout: &str, #[
 
     let request = until(
         || match fs_err::read_to_string(&requests) {
-            Ok(seen) => Ok((seen.ends_with('\n') && seen.lines().count() >= 4).then_some(seen)),
+            Ok(seen) => Ok((seen.ends_with('\n') && seen.lines().count() >= 5).then_some(seen)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         },
         "a complete Lima listing request",
     )?;
     let (pid, arguments) = request.split_once('\n').ok_or(ErrorKind::InvalidData)?;
-    assert_eq!(arguments.lines().collect::<Vec<_>>(), ["list", "--json", "zirbana"], "the argument vector of the outstanding Lima command");
+    assert_eq!(arguments.lines().collect::<Vec<_>>(), ["list", "--format", "json", "zirbana"], "the argument vector of the outstanding Lima command");
     let listing = Pid::from_raw(pid.parse().map_err(io::Error::other)?).ok_or(ErrorKind::InvalidData)?;
     let unanswered = until(
         || match writer() {

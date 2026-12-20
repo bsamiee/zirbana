@@ -26,6 +26,7 @@ pub struct Desired<'wanted> {
     pub folder: Option<Declaration<'wanted>>,
     pub replicas: usize,
     pub work: &'wanted [Row],
+    pub transfers: usize,
     pub sender_replicas: &'wanted BTreeMap<String, usize>,
 }
 
@@ -197,6 +198,7 @@ impl Change {
 #[derive(Debug)]
 pub enum Interruption<'step> {
     Blocked { role: String },
+    Close(crate::error::ShareFailure),
     Failed { operation: &'step Change, error: NEVec<crate::error::ShareFailure> },
 }
 
@@ -254,7 +256,6 @@ pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, b
         const fn server_connections(&self) -> u64 { self.pooled + self.direct }
     }
 
-    const MOVERS: u64 = 1;
     let Server { free, capacity: Capacity { max_connections, superuser_reserved_connections, reserved_connections, nofile }, extension_changes: proposals, shares } = observed;
     let maximum = u64::from(*max_connections);
     let backends = |count: u64| i32::try_from(count.min(maximum)).unwrap_or(i32::MAX);
@@ -280,7 +281,7 @@ pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, b
     let working = wanted.iter().flat_map(|share| {
         let reading = iter::once((engine_role(share.spelling, EngineRole::Reader), weight(share)));
         let migrating = share.folder.map(|_| (engine_role(share.spelling, EngineRole::Migrator), 1));
-        let moving = (!share.work.is_empty()).then(|| (engine_role(share.spelling, EngineRole::Mover), 2 * MOVERS + 1));
+        let moving = (!share.work.is_empty()).then(|| (engine_role(share.spelling, EngineRole::Mover), 2 + (share.transfers.max(1) as u64).min(maximum)));
         reading.chain(migrating).chain(moving)
     });
     let inspecting = shares.values().filter(|share| share.database.is_some()).count();
@@ -403,7 +404,7 @@ pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, b
         let sending = unsent.map(move |role| Change::Send { database: spelling.to_owned(), role: role.to_owned() });
         let apply = applying.zip(folder).map(move |(digest, declaration)| Change::Apply {
             database: spelling.to_owned(),
-            structure: Structure::Declared { files: applied, allow: declaration.allow.to_vec() },
+            structure: Structure::Declared { files: applied, allow: declaration.allow.clone() },
             hash: digest,
         });
         let steps = iter::chain(created, owned)

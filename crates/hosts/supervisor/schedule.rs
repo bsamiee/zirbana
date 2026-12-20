@@ -3,7 +3,7 @@ use core::ops::Range;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use croner::time::days_in_month;
+use croner::time::{days_in_month, is_leap_year};
 use croner::{Cron, CronPattern, Weekday};
 use futures::future;
 use hmac_sha256::Hash;
@@ -22,7 +22,7 @@ use zirbana_document::process::Start;
 
 use crate::endpoint::{Endpoint, contents, os};
 use crate::error::SupervisorError;
-use crate::jobs::{Act, Change, File, JobKey, State, Status, decided, folder, job_path};
+use crate::jobs::{Act, Change, File, JobKey, Kind, State, Status, decided, folder, job_path};
 use crate::{launchd, systemd};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -65,7 +65,8 @@ impl ScheduledJob<'_> {
 
     pub async fn plan(&self, on: Endpoint<'_>, home: &Path) -> Result<Change, SupervisorError> {
         let files = self.files(os(on), home)?;
-        let (held, timer) = evidence(on, &self.job, files.keys().map(PathBuf::as_path)).await?;
+        let env = (os(on) == Os::Linux && self.env.is_empty()).then(|| EngineHome::new(self.job.scope, home).path(Location::Environment { name: &self.job.name }));
+        let (held, timer) = evidence(on, &self.job, files.keys().map(PathBuf::as_path).chain(env.as_deref())).await?;
         Ok(transition(self.job.clone(), files, &held, timer.map(State::from)))
     }
 
@@ -76,7 +77,7 @@ impl ScheduledJob<'_> {
             Os::Linux => iter::chain(systemd::timer_paths(&folder(platform, scoped), name), [scoped.path(Location::Environment { name })]).collect(),
         };
         let (held, timer) = evidence(on, &job, paths.iter().map(PathBuf::as_path)).await?;
-        let present = !held.is_empty() || timer.is_some_and(|timer| timer.active);
+        let present = !held.is_empty() || timer.is_some_and(|timer| timer.active || matches!(timer.enabled, Some(true)) || timer.last_run != Status::Unloaded);
         Ok(Change { job, act: if present { Act::Remove(paths) } else { Act::Unchanged }, upload: None, ready: None })
     }
 
@@ -121,7 +122,9 @@ impl Recurrence {
     fn of(Cron { pattern }: &Cron) -> Option<Vec<Self>> {
         const COMMON_AND_LEAP: [i32; 2] = [2_023, 2_024];
         let CronPattern { seconds, minutes, hours, months, years, .. } = pattern;
-        let dates = iproduct!(COMMON_AND_LEAP, months.values(), 1..=31, WEEKDAYS).filter_map(|(year, month, day, weekday)| {
+        let years_values = years.values();
+        let sampled = COMMON_AND_LEAP.into_iter().filter(|&sample| years_values.iter().any(|&year| is_leap_year(year.into()) == is_leap_year(sample))).collect::<Vec<_>>();
+        let dates = iproduct!(sampled, months.values(), 1..=31, WEEKDAYS).filter_map(|(year, month, day, weekday)| {
             let matched = pattern.day_match(year, month.into(), day.into(), Weekday::from_days_from_sunday(weekday.into())).ok()?;
             let length = u16::try_from(days_in_month(year, month.into())).ok()?;
             Some((matched, [(false, day, weekday), (true, length + 1 - day, weekday)]))
@@ -134,12 +137,14 @@ impl Recurrence {
         let places = [starts, ends, both].into_iter().find(|places| held.iter().all(|date| date.iter().any(|place| places.contains(place))))?;
         let days = grouped::<_, _, BTreeSet<_>>(places.into_iter().map(|(from_end, day, weekday)| ((from_end, day), [weekday])));
         let longest = iter::chain(&held, &missed).flatten().map(|&(_, day, _)| day).max()?;
-        let [years, months, hours, minutes, seconds] = [years, months, hours, minutes, seconds].map(|unit| restricted(unit.values(), unit.min..=unit.max));
-        let clock = Self { years, months, hours, minutes, seconds, ..Self::default() };
+        let [months, hours, minutes, seconds] = [months, hours, minutes, seconds].map(|unit| restricted(unit.values(), unit.min..=unit.max));
+        let clock = Self { years: restricted(years_values, years.min..=years.max), months, hours, minutes, seconds, ..Self::default() };
         let shared = days.iter().map(|(&(from_end, _), weekdays)| (from_end, weekdays)).collect::<BTreeSet<_>>();
         let recurrences = shared.into_iter().map(|(from_end, weekdays)| {
             let common = days.iter().filter(|((end, _), on)| *end == from_end && on.is_superset(weekdays)).map(|(&(_, day), _)| day);
-            Self { days: restricted(common.collect(), 1..=longest), from_end, weekdays: restricted(weekdays.iter().copied().collect(), WEEKDAYS), ..clock.clone() }
+            let span = restricted(common.collect(), 1..=longest);
+            let from_end = from_end && !span.is_empty();
+            Self { days: span, from_end, weekdays: restricted(weekdays.iter().copied().collect(), WEEKDAYS), ..clock.clone() }
         });
         Some(recurrences.collect::<Vec<_>>()).filter(|recurrences| !recurrences.is_empty())
     }
@@ -188,5 +193,5 @@ pub(crate) async fn evidence(on: Endpoint<'_>, JobKey { name, scope }: &JobKey, 
 }
 
 pub(crate) fn transition(job: JobKey, files: BTreeMap<PathBuf, File>, held: &BTreeMap<PathBuf, Vec<u8>>, state: Option<State>) -> Change {
-    Change { job, act: decided(Start::Login, state, false, files, held), upload: None, ready: None }
+    Change { job, act: decided(Start::Login, state, held.keys().any(|path| !files.contains_key(path) && Kind::of(path) == Some(Kind::Environment)), files, held), upload: None, ready: None }
 }

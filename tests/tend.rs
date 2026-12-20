@@ -133,7 +133,7 @@ fn session_sweep_groups_abandoned_objects_by_home_and_engine() -> Result<(), Doc
     let home = SessionHome::new(EngineHome::User(home.path()))?;
     let foreign = SessionHome::new(EngineHome::User(foreign.path()))?.to_string();
     let scope = home.to_string();
-    let held = |engine: &str, scope: &str| labels(&[("zirbana.session", "tools.local"), ("zirbana.engine", engine), ("zirbana.home", scope)]);
+    let held = |engine: &str, directory: &str| labels(&[("zirbana.session", "tools.local"), ("zirbana.engine", engine), ("zirbana.home", directory)]);
     let groups = [
         ("abandoned", held("1.4.2", &scope)),
         ("active", held("1.5.0", &scope)),

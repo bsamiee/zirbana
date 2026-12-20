@@ -535,7 +535,7 @@ fn each_base_generates_its_dockerfile_and_pulls_each_image_it_names(
     };
     let acquisitions = [&generated.builder_images, &generated.target_images].map(|images| images.iter().map(Reference::whole).collect::<BTreeSet<_>>());
     assert_eq!(acquisitions, expected, "native .NET builds pull on the builder platform and the final image pulls on the target");
-    assert_eq!([true, false].map(|builder| named(&generated.text, builder)), expected, "BuildKit FROM instructions must agree with platform acquisitions");
+    assert_eq!([true, false].map(|on_builder| named(&generated.text, on_builder)), expected, "BuildKit FROM instructions must agree with platform acquisitions");
     Ok(())
 }
 
@@ -794,9 +794,9 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     let kept = snapshot.iter().filter(|(path, _)| read.files.contains(*path) || read.manifests.contains(*path) || read.sources.iter().any(|source| path.starts_with(&format!("{source}/"))));
     written(&part, kept.map(|(path, bytes)| (path.as_str(), bytes.as_slice())).chain(read.stubs.iter().map(|stub| (stub.as_str(), &b""[..]))).collect())?;
     let loaded = metadata(&part, &["--locked"])?;
-    let cargo_targets = |metadata: &cargo_metadata::Metadata| {
-        let rooted = |path: &cargo_metadata::camino::Utf8Path| path.strip_prefix(&metadata.workspace_root).map(cargo_metadata::camino::Utf8Path::to_path_buf);
-        metadata.workspace_packages().into_iter().map(|package| {
+    let cargo_targets = |graph: &cargo_metadata::Metadata| {
+        let rooted = |path: &cargo_metadata::camino::Utf8Path| path.strip_prefix(&graph.workspace_root).map(cargo_metadata::camino::Utf8Path::to_path_buf);
+        graph.workspace_packages().into_iter().map(|package| {
             let targets = package.targets.iter().map(|target| Ok((target.name.clone(), target.kind.clone(), rooted(&target.src_path)?))).collect::<Result<BTreeSet<_>, Box<dyn Error>>>()?;
             Ok((rooted(&package.manifest_path)?, targets))
         }).collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()

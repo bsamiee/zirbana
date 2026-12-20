@@ -124,7 +124,7 @@ pub(crate) async fn served(
     commit(&repository).await?;
     let cache = root.path().join("snapshots");
     let working = WorkingTree::capture(&cache, &repository).await?;
-    let (dockerfile, inputs) = generated(&working.closure_files().await?).await?;
+    let (dockerfile, inputs) = generated(working.closure_files().await?).await?;
     let paths = inputs.iter().map(|path| match path.as_os_str().is_empty() {
         true => Path::new("."),
         false => path.as_path(),

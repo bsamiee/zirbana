@@ -1,6 +1,7 @@
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::str::FromStr;
+use core::time::Duration;
 use core::{fmt, slice};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -28,7 +29,7 @@ use zirbana_docker::DockerError;
 use zirbana_docker::container::{Wanted, created};
 use zirbana_docker::endpoint::{Docker, Gateway, Store};
 use zirbana_docker::project::{Project, name, network};
-use zirbana_docker::readiness::ready;
+use zirbana_docker::readiness::{self, ready};
 use zirbana_docker::rollout::{Change, changed, gone, inspect_container, observe_project, planned};
 use zirbana_document::error::{Refusal, Rule};
 use zirbana_document::identity::Id;
@@ -177,9 +178,10 @@ pub async fn serve(docker: &Docker, gateway: Gateway, bound: NonZero<usize>) -> 
     let steps = planned(&Project::Registry, slice::from_ref(&wanted), &[], &held).map_err(ImageError::from)?;
     let distribution = Image::from_reference(&wanted.image.name, wanted.image.digest.as_ref());
     let acquisitions = select_acquisitions(&steps, [&distribution]);
-    let unchanged = steps.waves.iter().flatten().any(|change| matches!(change, Change::Unchanged { .. }));
+    let needs_ready = steps.waves.iter().flatten().any(|change| matches!(change, Change::Unchanged { .. } | Change::Update { .. }));
     steps.apply::<_, ImageError, DockerError, ImageError>(async |image| acquire(docker, &image).await, async |change| changed(docker, change).await, bound, acquisitions, Image::selector).await?;
-    if unchanged {
+    if needs_ready {
+        acquire(docker, &Image::from_reference(readiness::PIN, readiness::DIGEST)).await?;
         ready(docker, &wanted).await.map_err(raised)?;
     }
     let mut ports = inspect_container(docker, name).await.map_err(ImageError::from)?.and_then(|container| container.network_settings?.ports).unwrap_or_default();
@@ -219,34 +221,46 @@ pub async fn push(docker: &Docker, registry: SocketAddr, image: &Digest, platfor
     let (repository, tag) = (format!("{registry}/{backend}/{app}"), image.digest());
     let tagged = format!("{repository}:{tag}");
     let reference = tagged.parse::<Reference>().map_err(|source| ImageError::Reference { image: tagged.clone(), source })?;
-    let client =
-        Client::with_config(|| ClientConfig { protocol: ClientProtocol::Http, no_proxy: Some(registry.ip().to_string()), ..ClientConfig::default() }, Ok(AuthConfig::default()), BTreeMap::new())?;
+    let options = || ClientConfig {
+        protocol: ClientProtocol::Http,
+        no_proxy: Some(registry.ip().to_string()),
+        connect_timeout: Some(Duration::from_secs(30)),
+        read_timeout: Some(Duration::from_mins(2)),
+        ..ClientConfig::default()
+    };
+    let client = Client::with_config(options, Ok(AuthConfig::default()), BTreeMap::new())?;
     client.push(docker, image, &reference, platform).await
 }
 
 impl Client {
     pub async fn push(&self, docker: &Docker, image: &Digest, target: &Reference, platform: &Platform) -> Result<Publication, NEVec<ImageError>> {
-        let tagged = target.whole();
+        let (Some(tag), None) = (target.tag(), target.digest()) else {
+            return Err(ImageError::RegistryTag { reference: Box::new(target.clone()) }.into());
+        };
+        let credential = self.signer(target)?.map(|signer| signer.credential.docker());
+        let repo = format!("{}/{}", target.registry(), target.repository());
+        let tagged = format!("{repo}:{tag}");
         let prior = observe_image(docker, &tagged, None).await?;
         match prior.as_ref() {
             Some(prior) if !prior.carries(image) => return Err(ImageError::Moved { image: tagged, digest: image.clone() }.into()),
             Some(_) | None => {}
         }
         let created = prior.is_none();
-        let tag = target.tag().ok_or_else(|| ImageError::RegistryTag { reference: Box::new(target.clone()) })?;
         let target_options = PushImageOptions { tag: Some(tag.to_owned()), platform: Some(platform_json(platform)) };
-        let repo = format!("{}/{}", target.registry(), target.repository());
         let tagging = TagImageOptions { repo: Some(repo.clone()), tag: Some(tag.to_owned()) };
-        let credential = self.signer(target)?.map(|signer| signer.credential.docker());
         let (docker, image) = (docker.clone(), image.clone());
         let stopped = CancellationToken::new();
         let _cancel = stopped.clone().drop_guard();
         tokio::spawn(async move {
+            if stopped.is_cancelled() {
+                return Err(ImageError::Io(io::ErrorKind::Interrupted.into()).into());
+            }
             let applied = async {
                 if created {
                     docker.tag_image(image.as_ref(), Some(tagging)).await?;
                 }
                 tokio::select! {
+                    biased;
                     () = stopped.cancelled() => Err(ImageError::Io(io::ErrorKind::Interrupted.into())),
                     sent = docker.push_image(&repo, Some(target_options), credential).try_for_each(async |_| Ok(())) =>
                         sent.map_err(|source| ImageError::from_registry(tagged.clone(), source)),
@@ -288,7 +302,7 @@ pub fn wanted(gateway: Gateway) -> Result<Wanted, ImageError> {
     let host_config = HostConfig { mounts: Some(vec![store]), port_bindings: Some(ports), ..HostConfig::default() };
     let base = ContainerCreateBody { exposed_ports: Some(vec![exposed]), host_config: Some(host_config), ..ContainerCreateBody::default() };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, ready: Some(Ready::Probe { probe: Probe::Http(http), .. }), .. };
-    let row = Container { id: Id::try_from(distribution).map_err(|refusal| ImageError::Refused(nev![refusal]))?, image: (), keep, port: Some(PORT), on: (), .. };
+    let row = Container { id: Id::try_from(distribution)?, image: (), keep, port: Some(PORT), on: (), .. };
     Ok(created(&Project::Registry, &row, base, gateway, &Image::from_reference(PIN, DIGEST).selector(), None, &nev![network(&Project::Registry).name])?)
 }
 

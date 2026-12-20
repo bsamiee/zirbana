@@ -379,11 +379,7 @@ pub(in crate::compute) async fn find(api: &Api, spec: &Server, object: Object<'_
             find_address(api, id)
                 .await?
                 .map(|native| {
-                    spec.region
-                        .as_deref()
-                        .is_none_or(|region| native.region() == Some(region))
-                        .then_some(())
-                        .ok_or_else(|| sdk(provider, "locate the reserved IP")("the observed address is in another region"))?;
+                    ensure_address_region(spec, &native)?;
                     let assigned = native.assigned_to().map(|droplet| Attachment { machine: droplet.to_string(), interface: None });
                     let ip = native.ip.to_string();
                     Ok(resource(&ip, &ip, true, Details::Address { ip: Some(native.ip), assigned: assigned.into_iter().collect() }))
@@ -404,6 +400,11 @@ pub(in crate::compute) async fn change(api: &Api, spec: &Server, change: Change<
     let machine_id = |id: &str, immutable: &str| {
         (id == immutable).then_some(()).ok_or_else(|| rejected("the Droplet does not match its recorded identity"))?;
         id.parse::<NonZero<u64>>().map_err(sdk(provider, "decode the Droplet ID"))
+    };
+    let address_id = |identity: &Identity| {
+        let id = identity.id.parse::<IpAddr>().map_err(sdk(provider, "decode the reserved IP"))?;
+        let immutable = identity.immutable.parse::<IpAddr>().map_err(sdk(provider, "decode the reserved IP"))?;
+        (id == immutable).then_some(id).ok_or_else(|| rejected("the reserved IP differs from its recorded identity"))
     };
     let tag = |owner: Option<Uuid>| owner.map(droplet_tag).ok_or_else(|| rejected("the resource has no recorded ownership"));
     let changed = |id: &str, action: Option<DigitalOceanAction>| Receipt { id: Some(id.to_owned()), native: action.map(lifecycle::Receipt::Digitalocean) };
@@ -440,12 +441,19 @@ pub(in crate::compute) async fn change(api: &Api, spec: &Server, change: Change<
             reserve_address(api, region(spec)?, family).await.map(|(ip, action)| changed(&ip.to_string(), action))
         }
         Change::AssignAddress { address, machine, interface: None, configuration: None } => {
-            let ip = address.id.parse().map_err(sdk(provider, "decode the reserved IP"))?;
-            set_address_assignment(api, ip, ReservedAddressAssignment::Assign { droplet_id: machine_id(machine.id, machine.immutable_id)? }).await.map(|action| changed(&address.id, Some(action)))
+            let ip = address_id(address)?;
+            let found = find_address(api, ip).await?.ok_or_else(|| rejected("the reserved IP is missing"))?;
+            ensure_address_region(spec, &found)?;
+            let droplet_id = machine_id(machine.id, machine.immutable_id)?;
+            match found.assigned_to() {
+                None => set_address_assignment(api, ip, ReservedAddressAssignment::Assign { droplet_id }).await.map(|action| changed(&address.id, Some(action))),
+                Some(held) if held == droplet_id => Ok(Receipt::identified(&address.id)),
+                Some(_) => Err(rejected("the reserved IP is already assigned to another Droplet")),
+            }
         }
         Change::AssignAddress { .. } => Err(rejected("DigitalOcean assigns reserved IPs to a Droplet")),
         Change::UnassignAddress { address, machine, .. } => {
-            let ip = address.id.parse().map_err(sdk(provider, "decode the reserved IP"))?;
+            let ip = address_id(address)?;
             let found = find_address(api, ip).await?.ok_or_else(|| rejected("the reserved IP is missing"))?;
             let expected = machine_id(machine.id, machine.immutable_id)?;
             match found.assigned_to() {
@@ -463,25 +471,50 @@ pub(in crate::compute) async fn change(api: &Api, spec: &Server, change: Change<
 pub(in crate::compute) async fn retire(api: &Api, _spec: &Server, kind: Kind, identity: &Identity, owner: Uuid) -> Result<Receipt, VendorsError> {
     let id = identity.id.as_str();
     let ownership = droplet_tag(owner);
+    let same = || (id == identity.immutable).then_some(()).ok_or_else(|| sdk(PROVIDER, "retire the asset")("the asset differs from its recorded identity"));
     match kind {
-        Kind::Disk => remove_volume(api, id.parse().map_err(sdk(PROVIDER, "decode the block volume ID"))?, &ownership).await?,
-        Kind::Snapshot => remove_snapshot(api, SnapshotId::Volume(id.parse().map_err(sdk(PROVIDER, "decode the volume snapshot ID"))?), owner).await?,
-        Kind::Image => remove_snapshot(api, SnapshotId::Droplet(id.parse().map_err(sdk(PROVIDER, "decode the Droplet image ID"))?), owner).await?,
+        Kind::Disk => {
+            same()?;
+            remove_volume(api, id.parse().map_err(sdk(PROVIDER, "decode the block volume ID"))?, &ownership).await?
+        }
+        Kind::Snapshot => {
+            same()?;
+            remove_snapshot(api, SnapshotId::Volume(id.parse().map_err(sdk(PROVIDER, "decode the volume snapshot ID"))?), owner).await?
+        }
+        Kind::Image => {
+            same()?;
+            remove_snapshot(api, SnapshotId::Droplet(id.parse().map_err(sdk(PROVIDER, "decode the Droplet image ID"))?), owner).await?
+        }
         Kind::Address => return Err(sdk(PROVIDER, "release a reserved IP")("the provider does not expose an independent immutable address ownership marker")),
     }
     Ok(Receipt::identified(id))
 }
 
-fn snapshot_owner(snapshot: &Snapshot) -> Option<Uuid> {
-    recorded_owner(snapshot.tags.as_deref()).or_else(|| {
-        (snapshot.resource_type == SnapshotKind::Droplet).then_some(())?;
-        snapshot.name.strip_prefix("volume-")?.parse().ok()
-    })
+fn ensure_address_region(spec: &Server, native: &Address) -> Result<(), VendorsError> {
+    spec.region
+        .as_deref()
+        .is_none_or(|region| native.region() == Some(region))
+        .then_some(())
+        .ok_or_else(|| sdk(PROVIDER, "locate the reserved IP")("the observed address is in another region"))
 }
 
-fn recorded_owner(tags: Option<&[String]>) -> Option<Uuid> {
-    tags.into_iter().flatten().find_map(|tag| tag.split_once(':').and_then(|(label, value)| (label == ALLOCATION_LABEL).then(|| value.parse().ok()).flatten()))
+fn owner_tag(tags: Option<&[String]>) -> Result<Option<Uuid>, ()> {
+    match tags.into_iter().flatten().filter_map(|tag| tag.split_once(':').filter(|(label, _)| *label == ALLOCATION_LABEL).map(|(_, value)| value)).unique().at_most_one() {
+        Ok(None) => Ok(None),
+        Ok(Some(value)) => value.parse().map(Some).map_err(|_| ()),
+        Err(_) => Err(()),
+    }
 }
+
+fn snapshot_owner(snapshot: &Snapshot) -> Option<Uuid> {
+    match owner_tag(snapshot.tags.as_deref()) {
+        Ok(Some(owner)) => Some(owner),
+        Ok(None) if snapshot.resource_type == SnapshotKind::Droplet => snapshot.name.strip_prefix("volume-")?.parse().ok(),
+        Ok(None) | Err(()) => None,
+    }
+}
+
+fn recorded_owner(tags: Option<&[String]>) -> Option<Uuid> { owner_tag(tags).ok().flatten() }
 
 fn disk(held: Volume) -> Result<Resource, VendorsError> {
     let missing = sdk(Provider::Digitalocean, "observe the block volume");

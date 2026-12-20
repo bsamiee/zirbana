@@ -8,9 +8,9 @@ use aws_types::sdk_config::SharedHttpClient;
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use futures::{Stream, stream};
+use jiff::Timestamp;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::net::NetError;
-use jiff::Timestamp;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Request, RequestBuilder, StatusCode, Url};
@@ -108,9 +108,10 @@ async fn read(client: &Client, request: Request) -> Result<Reply, reqwest::Error
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    headers.get("x-ms-retry-after-ms").and_then(|value| value.to_str().ok()?.parse().ok()).map(Duration::from_millis).or_else(|| {
+    let digits = |value: &str| value.bytes().all(|byte| byte.is_ascii_digit()).then(|| value.parse().ok()).flatten();
+    headers.get("x-ms-retry-after-ms").and_then(|value| digits(value.to_str().ok()?)).map(Duration::from_millis).or_else(|| {
         let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
-        value.parse().ok().map(Duration::from_secs).or_else(|| {
+        digits(value).map(Duration::from_secs).or_else(|| {
             let date = Timestamp::try_from(httpdate::parse_http_date(value).ok()?).ok()?;
             Some(Duration::try_from(date.duration_since(Timestamp::now())).unwrap_or_default())
         })
@@ -152,9 +153,10 @@ pub(crate) fn pages<'request, T: DeserializeOwned + 'request>(
     provider: Provider,
     client: &'request Client,
     authorization: Option<&'request HeaderValue>,
-    first: Url,
+    mut first: Url,
     next: fn(&mut T) -> Option<String>,
 ) -> impl Stream<Item = Result<T, VendorsError>> + 'request {
+    first.set_fragment(None);
     stream::try_unfold((Some(Ok(first)), HashSet::new(), (provider, client, authorization, next)), async |(url, mut seen, context)| {
         let (target, http, authorization_value, next_page) = context;
         let Some(url) = url.transpose()? else { return Ok(None) };
@@ -168,10 +170,16 @@ pub(crate) fn pages<'request, T: DeserializeOwned + 'request>(
         )
         .await?;
         let following = next_page(&mut page).map(|link| {
-            let followed = url.join(&link).map_err(sdk(target, "decode pagination link"))?;
-            (followed.origin() == url.origin() && followed.path() == url.path() && seen.insert(url.clone()) && !seen.contains(&followed))
-                .then_some(followed)
-                .ok_or_else(|| VendorsError::Pagination { provider: target, endpoint: url })
+            let mut followed = url.join(&link).map_err(sdk(target, "decode pagination link"))?;
+            followed.set_fragment(None);
+            (followed.origin() == url.origin()
+                && followed.username().is_empty()
+                && followed.password().is_none()
+                && followed.path() == url.path()
+                && seen.insert(url.clone())
+                && !seen.contains(&followed))
+            .then_some(followed)
+            .ok_or_else(|| VendorsError::Pagination { provider: target, endpoint: url })
         });
         Ok(Some((page, (following, seen, context))))
     })

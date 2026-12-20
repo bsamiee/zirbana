@@ -32,7 +32,7 @@ impl Postgres {
 }
 
 pub async fn observe(connection: &mut PgConnection) -> Result<Option<Snapshot>, Fault> {
-    let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY").await?;
+    let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await?;
     let seen = sqlx::query_scalar::<_, Option<jiff_sqlx::Timestamp>>("SELECT CASE WHEN to_regclass('zirbana.queue') IS NOT NULL THEN transaction_timestamp() END").fetch_one(&mut *transaction).await?;
     let snapshot = match seen {
         None => None,

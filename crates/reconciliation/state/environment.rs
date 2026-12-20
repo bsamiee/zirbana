@@ -118,6 +118,8 @@ impl Snapshot {
         let revision = identity.revision;
         let reused = self.releases().any(|held| held.revision.id == revision.id && held != &identity);
         (!reused && matches!(action, OperationAction::Apply | OperationAction::Rollback)).ok_or(StateFailure::PendingRelease { revision })?;
+        let recorded = self.applied.as_ref() != Some(&identity) && self.history.iter().any(|prior| prior.id == revision.id);
+        (!recorded).ok_or(StateFailure::Recorded { revision })?;
         let id = OperationId { revision, target: OperationTarget::Release, action };
         self.journal.begin(&id, at, None, receipt)?;
         self.pending = Some(identity);
@@ -314,7 +316,7 @@ impl Claim<'_> {
         let output = change(&mut draft)?;
         match draft.basis()? {
             basis if basis == confirmed => self.held.current().await?,
-            _ => self.publish(draft).await?,
+            _ => Box::pin(self.publish(draft)).await?,
         }
         Ok(output)
     }
@@ -345,6 +347,10 @@ impl Claim<'_> {
 
     pub async fn intend(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Result<Uuid, StateFailure> {
         self.update(|draft| draft.journal.intend(id, at, machine)).await
+    }
+
+    pub async fn dispatch(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>, receipt: NativeReceipt) -> Result<Uuid, StateFailure> {
+        self.update(|draft| draft.journal.begin(id, at, machine, Some(receipt))).await
     }
 
     pub async fn receive(&mut self, id: &OperationId, receipt: NativeReceipt) -> Result<(), StateFailure> { self.update(|draft| draft.journal.receive(id, receipt)).await }

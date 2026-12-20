@@ -36,7 +36,7 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
 fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"needs":{{"jobs":{request}}}}}]"#));
     let document = decode(&text)?;
-    let needs = document.apps.iter().flat_map(|app| app.needs.iter().map(move |(key, request)| (app.id.name().as_ref(), key.as_ref(), request))).collect::<Vec<_>>();
+    let needs = document.apps.iter().flat_map(|app| app.needs.iter().map(move |(key, need)| (app.id.name().as_ref(), key.as_ref(), need))).collect::<Vec<_>>();
     let want = want()?;
     assert_eq!(needs, vec![("portfolio", "jobs", &want)], "{request}");
     Ok(())
@@ -56,7 +56,7 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
     let document = project.document();
     let mut written = Vec::new();
     document.write_json(&mut written)?;
-    let json: Value = serde_json::from_slice(&written)?;
+    let json: Value = zirbana_document::wire::read(&written)?;
     let processes = app.processes().collect::<Vec<_>>();
     let work = Process { once: Once::Continuous, keep: Steady { ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }, .. };
     let expected = [

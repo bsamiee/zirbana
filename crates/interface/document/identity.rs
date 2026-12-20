@@ -137,23 +137,31 @@ impl ProcessReference {
     }
 
     pub(crate) fn remaining<'de, A: MapAccess<'de>>(first: &ProcessField, mut map: A) -> Result<Self, A::Error> {
-        match first {
+        let duplicate = |field: &ProcessField| match field {
+            ProcessField::App => A::Error::duplicate_field(field!(Self, app)),
+            ProcessField::Process => A::Error::duplicate_field(field!(Self, process)),
+        };
+        let (app, process) = match first {
             ProcessField::App => {
                 let app = map.next_value()?;
                 match map.next_key::<ProcessField>()? {
-                    Some(ProcessField::Process) => map.next_value().map(|process| Self { app, process }),
-                    Some(ProcessField::App) => Err(A::Error::duplicate_field(field!(Self, app))),
+                    Some(ProcessField::Process) => Ok((app, map.next_value()?)),
+                    Some(other) => Err(duplicate(&other)),
                     None => Err(A::Error::missing_field(field!(Self, process))),
                 }
             }
             ProcessField::Process => {
                 let process = map.next_value()?;
                 match map.next_key::<ProcessField>()? {
-                    Some(ProcessField::App) => map.next_value().map(|app| Self { app, process }),
-                    Some(ProcessField::Process) => Err(A::Error::duplicate_field(field!(Self, process))),
+                    Some(ProcessField::App) => Ok((map.next_value()?, process)),
+                    Some(other) => Err(duplicate(&other)),
                     None => Err(A::Error::missing_field(field!(Self, app))),
                 }
             }
+        }?;
+        match map.next_key::<ProcessField>()? {
+            Some(other) => Err(duplicate(&other)),
+            None => Ok(Self { app, process }),
         }
     }
 }

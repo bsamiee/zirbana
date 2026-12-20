@@ -1,9 +1,10 @@
-use core::net::IpAddr;
+use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
+use validated::Validated;
 use zirbana_docker::endpoint::{Docker, dialed};
 use zirbana_docker::project::Project;
 use zirbana_docker::rollout::{ProjectObservation, observe_project};
@@ -64,7 +65,7 @@ pub(super) struct Runtime {
     pub(super) docker: Docker,
     pub(super) engine: String,
     pub(super) view: ProjectObservation,
-    upstreams: BTreeSet<IpAddr>,
+    pub(super) upstreams: BTreeSet<SocketAddr>,
 }
 
 pub(super) struct Discovery {
@@ -75,16 +76,30 @@ pub(super) struct Discovery {
 }
 
 impl Inputs<'_> {
-    pub(super) async fn discover(&self, project: &Project, accounts: &Accounts, state: &Snapshot, selection: Selection, revision: Revision, bound: NonZero<usize>) -> Discovery {
+    pub(super) async fn discover(&self, project: &Project, accounts: &Accounts, state: &Snapshot, selection: Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
         let named = self.named;
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
                 let runtime = async {
                     let access = server::observe(project, machine, accounts, &self.held.names, state).await?;
                     let docker = dialed(&access.connected(machine.id.name())?)?;
-                    let (identity, view, live) = tokio::join!(docker.info(), observe_project(&docker, project, bound), crate::ingress::live_backends(&docker, project));
-                    let engine = identity.map_err(DriverError::from)?.id.filter(|id| !id.is_empty()).ok_or(RemovalError::UnknownEngine)?;
-                    Ok::<_, DeploymentError>(Runtime { docker, engine, view: view?, upstreams: live?.into_iter().map(|address| address.ip()).collect() })
+                    let (identity, view, live) = tokio::join!(docker.info(), Box::pin(observe_project(&docker, project, bound)), crate::ingress::live_backends(&docker, project));
+                    let engine = identity
+                        .map_err(|error| DeploymentError::from(DriverError::from(error)))
+                        .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::UnknownEngine.into()));
+                    Validated::from(engine)
+                        .map3(
+                            Validated::from(view.map_err(DeploymentError::from)),
+                            Validated::from(live),
+                            |engine, view, live| Runtime {
+                                docker,
+                                engine,
+                                view,
+                                upstreams: live.into_iter().map(|address| SocketAddr::new(address.ip().to_canonical(), address.port())).collect(),
+                            },
+                        )
+                        .ok()
+                        .map_err(DeploymentError::observations)
                 }
                 .await;
                 (machine.id.clone(), runtime)
@@ -95,21 +110,23 @@ impl Inputs<'_> {
         let counts = reached.values().filter_map(|runtime| runtime.as_ref().ok()).map(|runtime| runtime.engine.clone()).counts();
         let (machines, mut outcomes): (BTreeMap<_, _>, Vec<_>) = reached
             .into_iter()
-            .map(|(machine, runtime)| {
+            .partition_map(|(machine, runtime)| {
                 let runtime = runtime.and_then(|runtime| match counts.get(&runtime.engine) {
                     Some(1) => Ok(runtime),
                     _ => Err(RemovalError::RepeatedEngine(runtime.engine).into()),
                 });
-                runtime.map_err(|error| unavailable(Location::Machine(machine.name().clone()), error)).map(|runtime| (machine, runtime))
-            })
-            .partition_result();
+                match runtime {
+                    Ok(runtime) => itertools::Either::Left((machine, runtime)),
+                    Err(error) => itertools::Either::Right(unavailable(Location::Machine(machine.name().clone()), error)),
+                }
+            });
         let (dns, providers) = tokio::join!(
             stream::iter(dns::obsolete(state, &self.desired.public_domains, revision))
                 .map(async |(domain, retirement)| {
                     let proposal = async {
                         let Some(publication) = retirement? else { return Ok(None) };
                         let docker = &machines.get(&publication.owner).ok_or(RemovalError::UnknownIngress)?.docker;
-                        let proposal = publication.proposal(named, docker, project, accounts).await?;
+                        let proposal = publication.proposal(named, docker, project, accounts, state).await?;
                         let records = proposal
                             .edits()
                             .iter()
@@ -144,11 +161,15 @@ impl Inputs<'_> {
                 Err(error) => outcomes.push(unavailable(Location::Native(OperationTarget::Route(domain)), error)),
             }
         }
-        let upstreams = machines.values().flat_map(|machine| machine.upstreams.iter().copied()).collect();
         let history = protected(state);
+        let upstreams = machines.values().flat_map(|runtime| runtime.upstreams.iter().copied()).collect::<BTreeSet<_>>();
+        let backends = match selection {
+            Selection::Workloads if machines.len() == named.machines.len() => BTreeMap::new(),
+            _ => crate::ingress::retained_backends(state)?,
+        };
         let mut docker = Vec::new();
         for (machine, runtime) in &machines {
-            let impact = observed(project, machine, runtime, &self.desired, state, (&upstreams, history.get(machine)), selection);
+            let impact = observed(project, machine, runtime, &self.desired, state, (&upstreams, history.get(machine), backends.get(machine.name())), selection);
             actions.extend(impact.settle.into_iter().map(|id| (id.target.clone(), Effect::Recover(id))));
             docker.extend(impact.remove.into_iter().map(|step| (step.stage, target(machine, &runtime.engine, &step.asset.id, step.stage), Effect::Docker(step))));
             let retained = impact.kept.into_iter().map(Retained::Workload).chain(impact.volumes.into_iter().map(Retained::Volume));
@@ -175,7 +196,7 @@ impl Inputs<'_> {
                 .map(|machine| unavailable(Location::Machine((*machine).clone()), RemovalError::UndeclaredMachine)),
         );
         outcomes.extend(declared.union(&prior).filter(|machine| !retiring.contains(**machine)).map(|machine| Outcome::Retained { machine: (*machine).clone(), resource: Retained::Machine }));
-        Discovery { machines, actions, outcomes, proposals }
+        Ok(Discovery { machines, actions, outcomes, proposals })
     }
 }
 
@@ -189,8 +210,6 @@ fn target(machine: &Id<{ Kind::Machine }>, engine: &str, id: &str, stage: Stage)
 pub(super) fn operation(state: &Snapshot, target: &OperationTarget, revision: Revision) -> OperationId {
     state
         .journal()
-        .iter()
-        .filter(|(id, prior)| &id.target == target && id.action == OperationAction::Retire && prior.outcome().is_none())
-        .max_by_key(|(id, prior)| (prior.at(), id.revision.id))
+        .unsettled_for(target, OperationAction::Retire)
         .map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Retire }, |(id, _)| id.clone())
 }

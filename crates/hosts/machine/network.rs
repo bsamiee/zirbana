@@ -109,8 +109,8 @@ impl Interface {
     pub fn routable_addresses(&self) -> impl Iterator<Item = IpAddr> {
         self.addresses.iter().filter_map(|address| {
             let local = address.network.addr();
-            let link_local = match local {
-                IpAddr::V4(ip) => ip.is_link_local(),
+            let unusable = match local {
+                IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast() || matches!(ip.octets(), [0, ..]),
                 IpAddr::V6(ip) => ip.is_unicast_link_local(),
             };
             (matches!(self.state, LinkState::Up | LinkState::Unknown)
@@ -119,7 +119,7 @@ impl Interface {
                     || address.deprecated
                     || address.duplicate_detection.tentative
                     || address.duplicate_detection.failed
-                    || link_local
+                    || unusable
                     || local.is_loopback()
                     || local.is_unspecified()
                     || local.is_multicast()))
@@ -168,15 +168,20 @@ pub const fn forwarding_key(prefix: IpNet) -> &'static str {
 
 pub async fn sysctl_matches(connection: &Connection, settings: &BTreeMap<&str, String>) -> Result<bool, MachineError> {
     const READ: &str = r#"
-        export PATH="/usr/sbin:/sbin:$PATH"
+        export PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
         for key; do
-            value=$(sysctl -n -- "$key") || exit $?
+            value=$(sysctl -n "$key") || exit $?
             printf '%s\0' "$value"
         done
     "#;
+    if settings.is_empty() {
+        return Ok(true);
+    }
+    settings
+        .keys()
+        .try_for_each(|key| valid_key(key).ok_or_else(|| MachineError::unavailable(connection, format!("read kernel setting `{key}`"))))?;
     let reply = connection.exec(["sh", "-c", READ, "sh"].into_iter().chain(settings.keys().copied()), &[], Privilege::Login).await?;
     match reply.as_slice() {
-        [] => Ok(settings.is_empty()),
         [output @ .., 0] => {
             let decoded = str::from_utf8(output).map_err(|source| MachineError::decoding(connection, "kernel settings", source))?;
             Ok(decoded.split('\0').eq_by(settings.values(), |actual, expected| actual.split_ascii_whitespace().eq(expected.split_ascii_whitespace())))
@@ -186,41 +191,50 @@ pub async fn sysctl_matches(connection: &Connection, settings: &BTreeMap<&str, S
 }
 
 pub async fn reconcile_sysctl(connection: &Connection, owner: &str, settings: &BTreeMap<&str, String>) -> Result<bool, MachineError> {
+    const APPLY: &str = r#"PATH="/usr/sbin:/sbin${PATH:+:$PATH}" exec sysctl -w "$@""#;
     (!owner.is_empty() && !owner.starts_with('.') && owner.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')))
         .ok_or_else(|| MachineError::unavailable(connection, format!("use `{owner}` as a sysctl profile name")))?;
     let file = format!("/etc/sysctl.d/{owner}.conf");
     let body = settings
         .iter()
         .map(|(key, value)| {
-            (!key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')) && !value.contains(['\0', '\r', '\n', '#', ';']))
+            (valid_key(key) && !value.contains(['\0', '\r', '\n', '#', ';']))
                 .then(|| format!("{key} = {value}\n"))
                 .ok_or_else(|| MachineError::unavailable(connection, format!("encode kernel setting `{key}`")))
         })
         .collect::<Result<String, _>>()?;
-    let stored = connection.read_file(Path::new(&file), Privilege::Login).await?;
-    let active = sysctl_matches(connection, settings).await?;
-    match (stored.as_deref(), body.is_empty(), active) {
-        (None, true, _) => Ok(false),
-        (Some(_), true, _) => {
-            connection.exec(["rm", "--", &file], &[], Privilege::Root).await?;
+    let stored = connection.read_file(Path::new(&file), Privilege::Root).await?;
+    match (stored.as_deref(), body.is_empty()) {
+        (None, true) => Ok(false),
+        (Some(_), true) => {
+            connection.exec(["rm", "-f", "--", &file], &[], Privilege::Root).await?;
             Ok(true)
         }
-        (native, _, true) if native == Some(body.as_bytes()) => Ok(false),
-        (native, _, _) => {
-            if !active {
-                let applied = connection.run(["sh", "-c", r#"PATH="/usr/sbin:/sbin:$PATH" exec sysctl -p -"#], body.as_bytes(), Privilege::Root).await;
-                match sysctl_matches(connection, settings).await {
-                    Ok(true) => (),
-                    result => {
-                        applied?.require_success(connection.host(), || format!("apply kernel settings in `{file}`"))?;
-                        result?.ok_or_else(|| MachineError::unavailable(connection, format!("observe requested kernel settings from `{file}`")))?;
+        (native, false) => match (native == Some(body.as_bytes()), sysctl_matches(connection, settings).await?) {
+            (true, true) => Ok(false),
+            (persisted, active) => {
+                if !active {
+                    let assignments = settings.iter().map(|(key, value)| format!("{key}={value}"));
+                    let applied = connection.run(["sh", "-c", APPLY, "sh"].into_iter().map(str::to_owned).chain(assignments), &[], Privilege::Root).await;
+                    match sysctl_matches(connection, settings).await {
+                        Ok(true) => (),
+                        result => {
+                            applied?.require_success(connection.host(), || format!("apply kernel settings in `{file}`"))?;
+                            result?.ok_or_else(|| MachineError::unavailable(connection, format!("observe requested kernel settings from `{file}`")))?;
+                        }
                     }
                 }
+                if !persisted {
+                    connection.write_file(Path::new(&file), body.as_bytes(), WriteOptions { privilege: Privilege::Root, ..WriteOptions::default() }).await?;
+                }
+                Ok(true)
             }
-            if native != Some(body.as_bytes()) {
-                connection.write_file(Path::new(&file), body.as_bytes(), WriteOptions { privilege: Privilege::Root, ..WriteOptions::default() }).await?;
-            }
-            Ok(true)
-        }
+        },
     }
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.starts_with('-')
+        && key.split(['.', '/']).all(|segment| !segment.is_empty() && segment != "..")
+        && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/'))
 }

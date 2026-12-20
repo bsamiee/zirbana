@@ -3,11 +3,11 @@ use std::borrow::Cow;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use url::Url;
 
 use crate::contract::Role;
 use crate::measure::Duration;
 use crate::names::VariableName;
+use crate::network::Endpoint;
 use crate::provider::{aws, backblaze, cloudflare};
 use crate::secret::credential_variable;
 
@@ -98,10 +98,11 @@ impl Bucket {
             && match (self, other) {
                 (Self::Backblaze(_), Self::Backblaze(_)) | (Self::Aws(_), Self::Aws(_)) => true,
                 (Self::Cloudflare(left), Self::Cloudflare(right)) => left.credential == right.credential,
-                (Self::Compatible(left), Self::Compatible(right)) =>
-                    left.endpoint.origin() == right.endpoint.origin()
-                        && left.endpoint.path().trim_end_matches('/') == right.endpoint.path().trim_end_matches('/')
-                        && left.endpoint.query() == right.endpoint.query(),
+                (Self::Compatible(left), Self::Compatible(right)) => {
+                    let (first,second) = (left.endpoint.as_ref(), right.endpoint.as_ref());
+                    first.scheme() == second.scheme() && first.host() == second.host() && first.port_or_known_default() == second.port_or_known_default()
+                        && first.path().trim_end_matches('/') == second.path().trim_end_matches('/') && first.query() == second.query()
+                }
                 _ => false,
             }
     }
@@ -123,7 +124,7 @@ pub struct AwsBucket {
 #[schemars(rename = "S3Compatible")]
 pub struct CompatibleBucket {
     pub bucket: String,
-    pub endpoint: Url,
+    pub endpoint: Endpoint,
     pub region: String,
     #[schemars(description = "Prefix for this bucket's S3 credentials.")]
     pub credential: Option<VariableName> = None,

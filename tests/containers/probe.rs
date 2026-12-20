@@ -99,7 +99,16 @@ fn a_helper_uses_the_requested_network_namespace_and_expires_at_its_budget(#[cas
 
 // --- [COUNTERS]
 
-fn inspected(state: Value, limits: Value) -> Result<Container, Box<dyn core::error::Error>> {
+#[derive(Debug, PartialEq)]
+enum Unexpected {
+    Data(Box<metric::Data>),
+    Attribute { key: String, value: Option<any_value::Value> },
+    MissingAttribute(String),
+}
+
+type Point = (BTreeMap<String, String>, Option<number_data_point::Value>, u64);
+
+fn inspected(state: &Value, limits: &Value) -> Result<Container, Box<dyn core::error::Error>> {
     let report = serde_path_to_error::deserialize(json!({"State": state, "HostConfig": limits, "RestartCount": 3}))?;
     Ok(Container::new(report, "2026-12-19T11:08:01Z".parse()?)?)
 }
@@ -127,26 +136,41 @@ fn sampled(container: Option<&Container>) -> Result<Measurements, Box<dyn core::
     Measurements::new(frame, container)?.ok_or_else(|| "Docker supplied a timestamped sample".into())
 }
 
-fn exported(observation: &Observation, name: &str) -> impl Iterator<Item = (BTreeMap<String, String>, Option<number_data_point::Value>, u64)> {
-    let points = observation.metrics().filter(move |metric| metric.name == name).filter_map(|metric| metric.data).flat_map(|data| match data {
-        metric::Data::Sum(sum) => sum.data_points,
-        metric::Data::Gauge(gauge) => gauge.data_points,
-        _ => panic!("unexpected OpenTelemetry measurement kind: {data:?}"),
-    });
-    points.map(|point| {
-        let attributes = point.attributes.into_iter().map(|attribute| match attribute.value.and_then(|value| value.value) {
-            Some(any_value::Value::StringValue(value)) => (attribute.key, value),
-            other => panic!("unexpected attribute type for {}: {other:?}", attribute.key),
-        }).collect();
-        (attributes, point.value, point.start_time_unix_nano)
-    })
+fn exported(observation: &Observation, name: &str) -> Result<Vec<Point>, Unexpected> {
+    observation
+        .metrics()
+        .filter(|metric| metric.name == name)
+        .filter_map(|metric| metric.data)
+        .try_fold(Vec::new(), |mut exported_points, data| {
+            let points = match data {
+                metric::Data::Sum(sum) => sum.data_points,
+                metric::Data::Gauge(gauge) => gauge.data_points,
+                other => return Err(Unexpected::Data(Box::new(other))),
+            };
+            let decoded = points
+                .into_iter()
+                .map(|point| {
+                    let attributes = point
+                        .attributes
+                        .into_iter()
+                        .map(|attribute| match attribute.value.and_then(|inner| inner.value) {
+                            Some(any_value::Value::StringValue(text)) => Ok((attribute.key, text)),
+                            other => Err(Unexpected::Attribute { key: attribute.key, value: other }),
+                        })
+                        .collect::<Result<BTreeMap<_, _>, _>>()?;
+                    Ok((attributes, point.value, point.start_time_unix_nano))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            exported_points.extend(decoded);
+            Ok(exported_points)
+        })
 }
 
 #[test]
 fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_timestamps() -> Result<(), Box<dyn core::error::Error>> {
     let container = inspected(
-        json!({"Status": "running", "StartedAt": "2026-12-19T11:00:00Z", "FinishedAt": "2026-12-19T10:59:00Z", "ExitCode": 0}),
-        json!({"NetworkMode": "bridge", "NanoCpus": 2_500_000_000_u64, "CpuQuota": 180_000, "CpuPeriod": 120_000, "CpusetCpus": "0-1,7", "Memory": 4096, "PidsLimit": 0}),
+        &json!({"Status": "running", "StartedAt": "2026-12-19T11:00:00Z", "FinishedAt": "2026-12-19T10:59:00Z", "ExitCode": 0}),
+        &json!({"NetworkMode": "bridge", "NanoCpus": 2_500_000_000_u64, "CpuQuota": 180_000, "CpuPeriod": 120_000, "CpusetCpus": "0-1,7", "Memory": 4096, "PidsLimit": 0}),
     )?;
     assert_eq!((container.finished, container.exit_code, container.restarts), (None, None, Some(3)));
     assert_eq!((container.cpu_limit, container.memory_limit_bytes, container.task_limit), (Some(1.5), Some(4096), None));
@@ -158,23 +182,23 @@ fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_ti
     assert_eq!((interfaces["eth0"].tx_errors, interfaces["eth1"].rx_dropped), (None, Some(3)));
     let observation = Observation { container: Ok(container), sample: Ok(Some(active)) };
     let (started, window) = (1_797_678_000_000_000_000, 1_797_678_478_123_456_789);
-    let count = |attributes: &[(&str, &str)], value, start| (attributes.iter().copied().map(|(key, value)| (key.to_owned(), value.to_owned())).collect(), Some(number_data_point::Value::AsInt(value)), start);
+    let count = |attributes: &[(&str, &str)], value, start| (attributes.iter().copied().map(|(key, label)| (key.to_owned(), label.to_owned())).collect(), Some(number_data_point::Value::AsInt(value)), start);
     let mode = |mode: &str, value| (BTreeMap::from([("cpu.mode".to_owned(), mode.to_owned())]), Some(number_data_point::Value::AsDouble(value)), window);
-    assert_eq!(exported(&observation, "container.cpu.usage").collect::<Vec<_>>(), [mode("user", 0.5), mode("system", 0.25)]);
-    assert_eq!(exported(&observation, "container.memory.available").collect::<Vec<_>>(), [count(&[], 2304, started)]);
-    assert_eq!(exported(&observation, "container.cpu.throttling_data.throttled_time").collect::<Vec<_>>(), [count(&[], 302_000, started)]);
+    assert_eq!(exported(&observation, "container.cpu.usage"), Ok(vec![mode("user", 0.5), mode("system", 0.25)]));
+    assert_eq!(exported(&observation, "container.memory.available"), Ok(vec![count(&[], 2304, started)]));
+    assert_eq!(exported(&observation, "container.cpu.throttling_data.throttled_time"), Ok(vec![count(&[], 302_000, started)]));
     assert_eq!(
-        exported(&observation, "container.disk.io").collect::<Vec<_>>(),
-        [
+        exported(&observation, "container.disk.io"),
+        Ok(vec![
             count(&[("system.device", "8:1"), ("disk.io.direction", "read")], 12_288, started),
             count(&[("system.device", "8:1"), ("disk.io.direction", "write")], 8192, started),
             count(&[("system.device", "253:0"), ("disk.io.direction", "read")], 0, started),
-        ]
+        ])
     );
-    assert_eq!(exported(&observation, "container.disk.operations").collect::<Vec<_>>(), [count(&[("system.device", "8:1"), ("disk.io.direction", "read")], 8, started)]);
+    assert_eq!(exported(&observation, "container.disk.operations"), Ok(vec![count(&[("system.device", "8:1"), ("disk.io.direction", "read")], 8, started)]));
     assert_eq!(
-        exported(&observation, "container.network.io").collect::<Vec<_>>(),
-        [count(&[("network.interface.name", "eth0"), ("network.io.direction", "receive")], 1935, 0), count(&[("network.interface.name", "eth1"), ("network.io.direction", "transmit")], 55, 0)]
+        exported(&observation, "container.network.io"),
+        Ok(vec![count(&[("network.interface.name", "eth0"), ("network.io.direction", "receive")], 1935, 0), count(&[("network.interface.name", "eth1"), ("network.io.direction", "transmit")], 55, 0)])
     );
     Ok(())
 }
@@ -182,8 +206,8 @@ fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_ti
 #[test]
 fn a_restart_invalidates_the_cpu_window_and_a_shared_namespace_owns_no_interfaces() -> Result<(), Box<dyn core::error::Error>> {
     let restarted = inspected(
-        json!({"Status": "running", "StartedAt": "2026-12-19T11:07:59Z"}),
-        json!({"NetworkMode": "container:96fc588427be", "CpuQuota": 400_000, "CpusetCpus": "1,3-4"}),
+        &json!({"Status": "running", "StartedAt": "2026-12-19T11:07:59Z"}),
+        &json!({"NetworkMode": "container:96fc588427be", "CpuQuota": 400_000, "CpusetCpus": "1,3-4"}),
     )?;
     assert_eq!(restarted.cpu_limit, Some(3.0));
     let reset = sampled(Some(&restarted))?;
@@ -243,10 +267,10 @@ async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<
 fn a_stopped_container_retains_its_exit_and_health_without_fake_resource_measurements() -> Result<(), Box<dyn core::error::Error>> {
     let blank = |container| Measurements::new(ContainerStatsResponse { read: Some("0001-01-01T00:00:00Z".to_owned()), ..ContainerStatsResponse::default() }, container);
     let exited = inspected(
-        json!({"Status": "exited", "StartedAt": "2026-12-19T11:00:00Z", "FinishedAt": "2026-12-19T11:07:00Z", "ExitCode": 137, "OOMKilled": true, "Health": {"Status": "unhealthy", "FailingStreak": 5}}),
-        json!({"Memory": 4096, "NetworkMode": "host"}),
+        &json!({"Status": "exited", "StartedAt": "2026-12-19T11:00:00Z", "FinishedAt": "2026-12-19T11:07:00Z", "ExitCode": 137, "OOMKilled": true, "Health": {"Status": "unhealthy", "FailingStreak": 5}}),
+        &json!({"Memory": 4096, "NetworkMode": "host"}),
     )?;
-    let running = inspected(json!({"Status": "running"}), json!({}))?;
+    let running = inspected(&json!({"Status": "running"}), &json!({}))?;
     assert_matches!((blank(Some(&exited)), blank(Some(&running)), blank(None)), (Ok(None), Err(ContainerFailure::NoSample), Err(ContainerFailure::NoSample)));
     let observation = Observation { sample: blank(Some(&exited)), container: Ok(exited) };
     let wire = serde_json::to_value(&observation)?;
@@ -258,16 +282,23 @@ fn a_stopped_container_retains_its_exit_and_health_without_fake_resource_measure
             "start_error":null, "restarts":3, "health":"unhealthy", "failing_streak":5, "network_mode":"host", "cpu_limit":null, "memory_limit_bytes":4096, "task_limit":null
         }))
     );
-    let states = |name: &str, key: &str| exported(&observation, name).map(|(attributes, value, start)| {
-        assert_eq!((attributes.len(), start), (1, 0));
-        (attributes[key].clone(), value)
-    }).collect::<BTreeMap<_, _>>();
+    let states = |name: &str, key: &str| {
+        exported(&observation, name).and_then(|points| {
+            points
+                .into_iter()
+                .map(|(attributes, value, start)| {
+                    assert_eq!((attributes.len(), start), (1, 0));
+                    attributes.get(key).cloned().map(|state| (state, value)).ok_or_else(|| Unexpected::MissingAttribute(key.to_owned()))
+                })
+                .collect::<Result<BTreeMap<_, _>, _>>()
+        })
+    };
     let points = |values: &[(&str, i64)]| values.iter().map(|&(state, active)| (state.to_owned(), Some(number_data_point::Value::AsInt(active)))).collect::<BTreeMap<_, _>>();
     assert_eq!(
         states("container.state.status", "container.state.status"),
-        points(&[("created", 0), ("running", 0), ("paused", 0), ("restarting", 0), ("removing", 0), ("exited", 1), ("dead", 0), ("stopping", 0), ("stopped", 0)])
+        Ok(points(&[("created", 0), ("running", 0), ("paused", 0), ("restarting", 0), ("removing", 0), ("exited", 1), ("dead", 0), ("stopping", 0), ("stopped", 0)]))
     );
-    assert_eq!(states("container.state.health.status", "container.state.health.state"), points(&[("starting", 0), ("healthy", 0), ("unhealthy", 1)]));
-    assert_eq!(exported(&observation, "container.memory.usage").count(), 0);
+    assert_eq!(states("container.state.health.status", "container.state.health.state"), Ok(points(&[("starting", 0), ("healthy", 0), ("unhealthy", 1)])));
+    assert_eq!(exported(&observation, "container.memory.usage"), Ok(Vec::new()));
     Ok(())
 }

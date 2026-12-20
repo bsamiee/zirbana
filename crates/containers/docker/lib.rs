@@ -1,4 +1,4 @@
-#![feature(default_field_values, deref_patterns, iter_next_chunk, once_cell_try)]
+#![feature(default_field_values, iter_next_chunk, once_cell_try)]
 
 pub mod access;
 pub mod archive;

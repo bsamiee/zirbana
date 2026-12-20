@@ -1,19 +1,19 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use aws_sdk_s3::config::retry::RetryConfig;
 use http::Method;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::Offset;
-use secrecy::{ExposeSecret, SecretBox};
-use serde::Serialize;
+use nonempty_collections::nev;
+use secrecy::{ExposeSecret, SecretSlice};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_document::wire::read;
 
-use super::{Link, ObjectKind, ReadObject, StateKey, Store, Unit, object};
+use super::{Link, StateKey, Store, Unit, object};
 use crate::environment::Snapshot;
-use crate::error::{StateFailure, StateLocation, decoded, released};
+use crate::error::{StateFailure, decoded, released};
 use crate::unit::{Holder, Revision, Scope};
 
 // --- [IMPORT] --------------------------------------------------------------------------
@@ -29,116 +29,110 @@ pub enum ImportStatus {
     PreviouslyImported,
 }
 
-#[derive(Serialize)]
-struct Claim<'holder> {
+#[derive(Serialize, Deserialize)]
+struct Claim {
     #[serde(flatten)]
-    holder: &'holder Holder,
-    importing: Uuid,
+    holder: Holder,
+    importing: Option<Uuid>,
 }
 
 impl Store {
     pub async fn import_legacy(&self, unit: &Scope, root: &StateKey, holder: &Holder) -> Result<ImportStatus, StateFailure> {
-        match self.current(unit).await? {
-            Some(held) if held.record.imported => Ok(ImportStatus::PreviouslyImported),
-            Some(_) => Err(self.occupied(object(&self.backend, unit))),
-            None => Box::pin(self.claim_legacy(unit, root, holder)).await,
-        }
-    }
-
-    async fn claim_legacy(&self, unit: &Scope, root: &StateKey, holder: &Holder) -> Result<ImportStatus, StateFailure> {
-        let lock = self.legacy_lock(unit);
-        let claim = Claim { holder, importing: Uuid::new_v4() };
-        let body = serde_json::to_vec(&claim)?;
-        let tag = match self.write(&lock, &body, None, None).await? {
-            Some(tag) => Ok(tag),
-            None => match self.read_object(&lock).await? {
-                Some(found) => Err(self.held(unit.clone(), self.legacy_holder(&lock, &found)?)),
-                None => Err(self.changed(unit.clone())),
-            },
-        }?;
-        let staged = Box::pin(self.copy_legacy(unit, root, &lock, &tag, claim.importing)).await;
-        match staged {
-            Ok(Some(record)) => match self.put(unit, &record, None).await {
-                Ok(Some(_)) => Ok(ImportStatus::Imported),
-                Err(source) if source.write_uncertain() => match self.current(unit).await {
-                    Ok(Some(current)) if current.record.version == claim.importing => Ok(ImportStatus::Imported),
-                    Ok(Some(current)) if current.record.imported => Ok(ImportStatus::PreviouslyImported),
-                    observed => {
-                        let source = match observed {
-                            Err(observation) => StateFailure::Independent(nonempty_collections::nev![source, observation]),
-                            Ok(_) => source,
-                        };
-                        Err(StateFailure::ImportUnconfirmed { at: self.location(unit), source: Box::new(source) })
-                    }
+        let importing = Uuid::new_v4();
+        let (lock, body) = (self.legacy_lock(unit), serde_json::to_vec(&Claim { holder: holder.clone(), importing: Some(importing) })?);
+        let mut interrupted = None;
+        loop {
+            match self.current(unit).await? {
+                Some(found) if found.record.imported => return Ok(ImportStatus::PreviouslyImported),
+                Some(_) => return Err(self.occupied(object(&self.backend, unit))),
+                None => (),
+            }
+            let Some(tag) = self.write(&lock, &body, interrupted.as_deref(), None).await? else {
+                interrupted = match self.legacy_claim(unit).await? {
+                    Some((_, held)) if held.importing.is_none() => return Err(self.held(unit, held.holder)),
+                    claim => claim.map(|(tag, _)| tag),
+                };
+                continue;
+            };
+            let outcome = match self.copy_legacy(unit, root, importing, (&lock, &tag)).await {
+                Ok(Some(record)) => match self.put(unit, None, record).await {
+                    Ok(Some(_)) => return Ok(ImportStatus::Imported),
+                    Ok(None) => match self.current(unit).await {
+                        Ok(Some(found)) if found.record.imported => return Ok(ImportStatus::PreviouslyImported),
+                        Ok(Some(_)) => Err(self.occupied(object(&self.backend, unit))),
+                        Ok(None) => {
+                            interrupted = Some(tag);
+                            continue;
+                        }
+                        Err(source) => Err(source),
+                    },
+                    Err(source) if source.write_uncertain() => return Err(StateFailure::ImportUnconfirmed { at: self.location(unit), source: Box::new(source) }),
+                    Err(refused) => Err(refused),
                 },
-                result => {
-                    let outcome = result.map_or_else(Err, |_| Err(self.changed(unit.clone())));
-                    released(outcome, self.release_legacy(unit, &lock, &tag).await, StateFailure::unreleased)
-                }
-            },
-            staged => released(staged.map(|_| ImportStatus::Absent), self.release_legacy(unit, &lock, &tag).await, StateFailure::unreleased),
+                Ok(None) => Ok(ImportStatus::Absent),
+                Err(lost @ StateFailure::Changed { .. }) => return Err(lost),
+                Err(source) => Err(source),
+            };
+            return released(outcome, self.release_legacy(unit, &tag).await, StateFailure::unreleased);
         }
     }
 
-    async fn copy_legacy(&self, unit: &Scope, root: &StateKey, lock: &str, tag: &str, importing: Uuid) -> Result<Option<Unit>, StateFailure> {
+    async fn copy_legacy(&self, unit: &Scope, root: &StateKey, importing: Uuid, claim: (&str, &str)) -> Result<Option<Unit>, StateFailure> {
         let prefix = self.unit_prefix(unit);
-        let state_key = format!("{prefix}state.age");
-        let credentials_key = format!("{prefix}credentials.age");
-        let history = self.legacy_revisions(unit);
-        let (state, credentials, history) =
-            tokio::join!(self.legacy_ciphertext(unit, ObjectKind::State, &state_key, root), self.legacy_ciphertext(unit, ObjectKind::Credentials, &credentials_key, root), history);
-        let (state, credentials, history) = (state?, credentials?, history?);
-        let expected = history.iter().map(|(revision, _)| revision.object(&self.backend, unit)).collect::<BTreeSet<_>>();
-        match self.foreign(&prefix, |key| key != state_key && key != credentials_key && key != lock && !expected.contains(key)).await? {
-            Some(found) => return Err(self.occupied(found)),
-            None if state.is_none() && credentials.is_none() && history.is_empty() => return Ok(None),
-            None => (),
+        let [state_key, credentials_key] = ["state", "credentials"].map(|name| format!("{prefix}{name}.age"));
+        let state = self.legacy_object(&state_key, root).await?;
+        let credentials = self.legacy_object(&credentials_key, root).await?;
+        let history = self.legacy_revisions(unit).await?;
+        let expected = history
+            .iter()
+            .map(|(revision, _)| revision.object(&self.backend, unit))
+            .chain([state_key.clone(), credentials_key, claim.0.to_owned(), object(&self.backend, unit)])
+            .collect::<BTreeSet<_>>();
+        self.keys(&prefix).await?.into_iter().find(|key| !expected.contains(key)).map_or(Ok(()), |found| Err(self.occupied(found)))?;
+        match unit {
+            _ if state.is_none() && credentials.is_none() && history.is_empty() => return Ok(None),
+            Scope::Environment(_) => {
+                let current = state.as_ref().map(|(_, bytes)| bytes.expose_secret());
+                decoded::<Snapshot>(|| self.at(&state_key), current)?.ok_or_else(|| StateFailure::LegacyStateMissing { at: self.at(&state_key) })?;
+            }
+            Scope::Account | Scope::Machine(_) | Scope::App(_) => (),
         }
-        (!matches!(unit, Scope::Environment(_)) || state.is_some()).ok_or_else(|| StateFailure::LegacyStateMissing { at: StateLocation::Object { bucket: self.bucket.clone(), object: state_key } })?;
         let mut index = Vec::with_capacity(history.len());
-        for (revision, old_key) in history {
-            let key = revision.object(&self.backend, unit);
-            let ciphertext = self.legacy_ciphertext(unit, ObjectKind::History(revision), &old_key, root).await?.ok_or_else(|| self.broken_history(old_key))?;
-            let metadata = serde_json::to_string(&Link { revision, previous: index.last().copied() })?;
-            self.write(&key, &ciphertext, None, Some(&metadata)).await?.ok_or(StateFailure::Recorded { revision })?;
+        for (revision, source) in history {
+            let (sealed, _) = self.legacy_object(&source, root).await?.ok_or_else(|| self.broken(&source))?;
+            self.archive(unit, Link { revision, previous: index.last().copied() }, &sealed, claim).await?;
             index.push(revision);
         }
-        let record = Unit { version: importing, state: state.map(Arc::from), credentials: credentials.map(Arc::from), history: index.last().copied(), index, imported: true, ..Unit::default() };
-        let current = self.read_object(lock).await?;
-        current.is_some_and(|held| held.tag.as_deref() == Some(tag)).ok_or_else(|| self.changed(unit.clone()))?;
-        Ok(Some(record))
+        self.fetch(claim.0).await?.filter(|found| found.tag == claim.1).ok_or_else(|| self.changed(unit))?;
+        let [state, credentials] = [state, credentials].map(|held| held.map(|(sealed, _)| sealed));
+        Ok(Some(Unit { version: importing, state, credentials, history: index.last().copied(), index, imported: true, ..Unit::default() }))
     }
 
     async fn legacy_revisions(&self, unit: &Scope) -> Result<Vec<(Revision, String)>, StateFailure> {
         let prefix = self.legacy_history_prefix(unit);
         let mut revisions = self
-            .list(&prefix)
+            .keys(&prefix)
             .await?
             .into_iter()
-            .map(|object| {
-                let text = object.strip_prefix(&prefix).and_then(|path| path.strip_suffix(".age")).ok_or_else(|| self.occupied(object.clone()))?;
-                let at = DateTime::strptime("%Y%m%dT%H%M%SZ", text).and_then(|date| Offset::UTC.to_timestamp(date)).map_err(|source| StateFailure::LegacyHistory { object: object.clone(), source })?;
+            .map(|key| {
+                let text = key.strip_prefix(&prefix).and_then(|name| name.strip_suffix(".age")).ok_or_else(|| self.occupied(key.clone()))?;
+                let at = DateTime::strptime("%Y%m%dT%H%M%SZ", text).and_then(|date| Offset::UTC.to_timestamp(date)).map_err(|source| StateFailure::LegacyHistory { object: key.clone(), source })?;
                 let seconds = u128::from(at.as_second().abs_diff(Timestamp::MIN.as_second()));
-                Ok::<_, StateFailure>((Revision { at, id: Uuid::new_v8(seconds.to_be_bytes()) }, object))
+                Ok((Revision { at, id: Uuid::new_v8(seconds.to_be_bytes()) }, key))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        revisions.sort_unstable_by_key(|(revision, _)| revision.at);
+            .collect::<Result<Vec<_>, StateFailure>>()?;
+        revisions.sort_unstable();
+        revisions
+            .array_windows()
+            .find(|[(first, _), (second, _)]| first.id == second.id)
+            .map_or(Ok(()), |[_, (_, duplicate)]| Err(self.occupied(duplicate.clone())))?;
         Ok(revisions)
     }
 
-    async fn legacy_ciphertext(&self, unit: &Scope, kind: ObjectKind, object: &str, root: &StateKey) -> Result<Option<Vec<u8>>, StateFailure> {
-        self.read_object(object)
-            .await?
-            .map(|held| {
-                let plaintext = root.open(&held.body).map_err(|source| StateFailure::Sealed { object: object.to_owned(), source })?;
-                let bytes = SecretBox::new(plaintext.into_boxed_slice());
-                if let (Scope::Environment(_), ObjectKind::State) = (unit, kind) {
-                    let at = || StateLocation::Object { bucket: self.bucket.clone(), object: object.to_owned() };
-                    decoded::<Snapshot>(at, Some(bytes.expose_secret()))?;
-                }
-                Ok(held.body)
-            })
-            .transpose()
+    async fn legacy_object(&self, key: &str, root: &StateKey) -> Result<Option<(Arc<[u8]>, SecretSlice<u8>)>, StateFailure> {
+        let Some(found) = self.fetch(key).await? else { return Ok(None) };
+        let bytes = SecretSlice::from(root.open(key, &found.body)?);
+        Ok(Some((found.body.into(), bytes)))
     }
 }
 
@@ -151,29 +145,28 @@ impl Store {
 
     fn legacy_lock(&self, unit: &Scope) -> String { format!("{}lock", self.unit_prefix(unit)) }
 
-    fn legacy_holder(&self, object: &str, lock: &ReadObject) -> Result<Holder, StateFailure> {
-        read(&lock.body).map_err(|source| StateFailure::Unread { at: StateLocation::Object { bucket: self.bucket.clone(), object: object.to_owned() }, source })
+    async fn legacy_claim(&self, unit: &Scope) -> Result<Option<(String, Claim)>, StateFailure> {
+        let key = self.legacy_lock(unit);
+        let Some(found) = self.fetch(&key).await? else { return Ok(None) };
+        read(&found.body).map(|claim| Some((found.tag, claim))).map_err(|source| StateFailure::Unread { at: self.at(&key), source })
     }
 
     pub(super) async fn unlock_legacy(&self, unit: &Scope) -> Result<Option<Holder>, StateFailure> {
-        let object = self.legacy_lock(unit);
-        match self.read_object(&object).await? {
-            Some(lock) => {
-                let holder = self.legacy_holder(&object, &lock)?;
-                self.release_legacy(unit, &object, &self.tag(&object, lock.tag)?).await?;
-                Ok(Some(holder))
-            }
+        match self.legacy_claim(unit).await? {
+            Some((tag, claim)) => self.release_legacy(unit, &tag).await.map(|()| Some(claim.holder)),
             None => Ok(None),
         }
     }
 
-    async fn release_legacy(&self, unit: &Scope, object: &str, tag: &str) -> Result<(), StateFailure> {
-        match self.client.delete_object().bucket(&self.bucket).key(object).if_match(tag).customize().config_override(aws_sdk_s3::Config::builder().retry_config(RetryConfig::disabled())).send().await {
+    async fn release_legacy(&self, unit: &Scope, tag: &str) -> Result<(), StateFailure> {
+        let key = self.legacy_lock(unit);
+        match self.client.delete_object().bucket(&self.bucket).key(&key).if_match(tag).send().await {
             Ok(_) => Ok(()),
-            Err(source) => match self.read_object(object).await {
+            Err(failure) => match self.fetch(&key).await {
                 Ok(None) => Ok(()),
-                Ok(Some(current)) if current.tag.as_deref() != Some(tag) => Err(self.changed(unit.clone())),
-                _ => Err(self.failure(Method::DELETE, object, source)),
+                Ok(Some(found)) if found.tag != tag => Err(self.changed(unit)),
+                Ok(Some(_)) => Err(self.failure(Method::DELETE, &key, failure)),
+                Err(unread) => Err(StateFailure::Independent(nev![self.failure(Method::DELETE, &key, failure), unread])),
             },
         }
     }

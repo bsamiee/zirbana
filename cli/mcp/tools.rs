@@ -61,7 +61,7 @@ macro_rules! inputs {
 
 inputs! {
     Emit { check: Option<bool> }
-    Environment { #[serde(default, deserialize_with = "optional_text")] #[schemars(with = "Option<String>")] environment: Option<Target> }
+    Plan { #[serde(default, deserialize_with = "optional_text")] #[schemars(with = "Option<String>")] environment: Option<Target> }
     Metrics {
         #[serde(default, deserialize_with = "optional_text")] #[schemars(with = "Option<String>")] environment: Option<Target>,
         retain: Option<bool>, otlp: Option<bool>, history: Option<PathBuf>,
@@ -199,7 +199,6 @@ pub(super) fn router() -> ToolRouter<Server> {
         (@task) => { false };
         (@task tasks) => { true };
         ($name:literal $(=> $tasks:ident)?, $about:literal, $annotations:expr, $args:ident $(=> $output:ty)?, |$server:ident, $token:ident, $input:pat_param| $operation:expr) => {{
-            let tool = tool::<$args>($name, $about, $annotations)$(.with_output_schema::<$output>())?;
             async fn handle(Owner(owner): Owner, context: RequestContext<RoleServer>, Checked(parsed): Checked<$args>) -> Result<CallToolResponse, ErrorData> {
                 let within = parsed.project.within;
                 let $input = parsed;
@@ -208,6 +207,7 @@ pub(super) fn router() -> ToolRouter<Server> {
                     $operation.await.unwrap_or_else(|error| failed(error, None))
                 }).await
             }
+            let tool = tool::<$args>($name, $about, $annotations)$(.with_output_schema::<$output>())?;
             ToolRoute::new(tool, handle)
         }};
     }
@@ -233,7 +233,7 @@ pub(super) fn router() -> ToolRouter<Server> {
             })).await.transpose()?;
             Ok(response(written.value()?, None))
         }))
-        .with_route(project!("plan", "Observe placement, resources and proposed deployment changes", inspect(), Environment, { environment }, |run, _, declaration, host| {
+        .with_route(project!("plan", "Observe placement, resources and proposed deployment changes", inspect(), Plan, { environment }, |run, _, declaration, host| {
             let plan = plan::inspect(run, declaration, &environment.unwrap_or_default(), host).await?;
             let value = encode(&plan)?;
             let partial = plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan)).into());
@@ -255,7 +255,7 @@ pub(super) fn router() -> ToolRouter<Server> {
             report(&rollback::plan(run, declaration, &environment, host, to).await?, None)
         }))
         .with_route(project!("rollback-apply" => tasks, "Apply a reviewed plan to restore a retained release", replace(), RollbackPlan, {plan}, |run, _, declaration, host| {
-            let revision = plan.apply(run, declaration, host).await?;
+            let revision = Box::pin(plan.apply(run, declaration, host)).await?;
             report(&RollbackApplied { plan, revision }, None)
         }))
         .with_route(route!("deliver-promote" => tasks, "Promote the exact production branch revision", replace(), Deliver => DeliveryResults,
@@ -281,11 +281,11 @@ pub(super) fn router() -> ToolRouter<Server> {
             report(&crate::state::history(run, declaration, host, &environment, limit).await?, None)
         }))
         .with_route(project!("state-repair" => tasks, "Settle interrupted operations from their native receipts", change(), Repair, {environment, machine}, |run, _, declaration, host| {
-            let state = inspection::repair(run, declaration, host, &environment, machine.as_ref()).await?;
+            let state = Box::pin(inspection::repair(run, declaration, host, &environment, machine.as_ref())).await?;
             report(&state, state.partial().then_some(CliError::Partial("state recovery operations")))
         }))
         .with_route(project!("state-adopt", "Record the identity of a declared existing machine", change(), Adopt, {environment, machine}, |run, _, declaration, host| {
-            report(&inspection::adopt(run, declaration, host, &environment, &machine).await?, None)
+            report(&Box::pin(inspection::adopt(run, declaration, host, &environment, &machine)).await?, None)
         }))
         .with_route(project!("state-import", "Import a former bucket layout including committed history", change(), Named, { environment }, |run, _, declaration, host| {
             report(&inspection::import(run, declaration, host, &environment).await?, None)
@@ -301,7 +301,7 @@ pub(super) fn router() -> ToolRouter<Server> {
         .with_route(project!("backup-create" => tasks, "Archive PostgreSQL databases in the declared recovery store", annotations(false, false, false),
             Backup, {environment, database}, |run, _, declaration, host| {
             let database = database.map(|Database { instance, name }| continuity::Database { instance, name });
-            match continuity::backup(run, declaration, &environment, host, database.as_ref()).await {
+            match Box::pin(continuity::backup(run, declaration, &environment, host, database.as_ref())).await {
                 Ok(backups) => report(&backups, None),
                 Err(DeploymentError::Backup(continuity::BackupError::Independent(backups))) => report(&backups, Some(CliError::Partial("database backups"))),
                 Err(error) => Err(error.into()),
@@ -412,16 +412,16 @@ pub(super) fn router() -> ToolRouter<Server> {
             { app, command, stdin }, |run, _, declaration, host| {
             let command = command.into_iter().map(OsString::from).collect::<Vec<_>>();
             let (mut stdout, mut stderr) = (Capture::default(), Capture::default());
-            let outcome = access::command::execute_captured(run, declaration, &app, &command, host, stdin.as_deref().map(str::as_bytes), (&mut stdout, &mut stderr)).await?;
-            execution(Execution::captured(outcome, stdout, stderr, false))
+            let outcome = access::command::execute_captured(run, declaration, &app, &command, host, (stdin.as_deref().map(str::as_bytes), &mut stdout, &mut stderr)).await?;
+            execution(&Execution::captured(outcome, stdout, stderr, false))
         }))
         .with_route(project!("connect", "Run one command through a deployed target's transport", command(), Connect => Execution,
             { name, environment, command, stdin }, |run, _, declaration, host| {
             let command = command.into_iter().map(OsString::from).collect::<Vec<_>>();
             let (mut stdout, mut stderr) = (Capture::default(), Capture::default());
             let target = environment.unwrap_or_default();
-            let outcome = access::connect_captured(run, declaration, &target, host, &name, &command, stdin.as_deref().map(str::as_bytes), (&mut stdout, &mut stderr)).await?;
-            execution(Execution::captured(outcome, stdout, stderr, false))
+            let outcome = access::connect_captured(run, declaration, &target, host, &name, &command, (stdin.as_deref().map(str::as_bytes), &mut stdout, &mut stderr)).await?;
+            execution(&Execution::captured(outcome, stdout, stderr, false))
         }))
         .with_route(route!("session-attach", "Exchange fixture requests over a local session held for the input stream", command(), Session => Execution,
             |server, token, Session { project, stdin }| attach(server, project, stdin, token)))
@@ -497,10 +497,10 @@ async fn delivery_result(server: &Server, scope: Scope, settings: Option<deliver
     let mut run = zirbana_deployment::host::Run::new("deliver", host.started).with_cancellation(token);
     let mut reports = Vec::new();
     let within = scope.within.into_iter().chain(server.0.project.within()).min();
-    let result = delivery::reconcile(&mut run, &host, within, settings.unwrap_or_default(), Some(action), |event| {
+    let result = Box::pin(delivery::reconcile(&mut run, &host, within, settings.unwrap_or_default(), Some(action), |event| {
         reports.push(encode(&event)?);
         Ok(())
-    })
+    }))
     .await;
     let had_reports = !reports.is_empty();
     let partial = encode(&DeliveryResults { results: reports })?;
@@ -514,11 +514,11 @@ async fn attach(server: &Server, project: Scope, stdin: Option<String>, token: C
     let host = server.host(project.directory.as_deref())?;
     let within = project.within.into_iter().chain(server.0.project.within()).min().map(Into::into);
     let answer = super::process::attach(&host, stdin, within, token).await.map_err(|source| Operation::Capture.failure(source))?;
-    execution(answer)
+    execution(&answer)
 }
 
-fn execution(answer: Execution) -> Result<Outcome, CliError> {
-    let value = encode(&answer)?;
+fn execution(answer: &Execution) -> Result<Outcome, CliError> {
+    let value = encode(answer)?;
     let result = if answer.partial() { CallToolResult::structured_error(value) } else { CallToolResult::structured(value) };
     Ok(Outcome { result, cancelled: answer.cancelled(), has_evidence: true })
 }

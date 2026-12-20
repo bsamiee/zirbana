@@ -81,30 +81,42 @@ fn named_call(scope: &Scope<'_, '_>, naming: Naming<'_, '_>) -> python::Tokens {
 }
 
 fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>]) -> python::Tokens {
-    fn printed(scope: &Scope<'_, '_>, entry: &RecordField<'_>, parameter: &str) -> python::Tokens {
+    fn printed(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>], entry: &RecordField<'_>, parameter: &str) -> python::Tokens {
         let (field, placed) = (entry.key, &entry.field);
         let original = quote!($parameter);
         let projected = entry.project.then(|| quote!($(kernel(scope, "project"))($parameter)));
         let selected = projected.as_ref().unwrap_or(&original);
+        let cast_shadows = iter::chain(positional, options).any(|param| param.spelled == "cast");
+        let cast = || {
+            let import = python::import("typing", "cast");
+            if cast_shadows { import.with_alias("_cast") } else { import }
+        };
         let stepped = entry.step.as_ref().map(|step| {
             let accepts = accepting(scope, step);
             let at = quote!($(quoted(&scope.qualified)), $(quoted(spelled(field))));
-            let (cast, typed) = (python::import("typing", "cast"), accepted(scope, &placed.node, false, field));
-            quote!($cast($typed, $(kernel(scope, "refer"))($selected, $accepts, $at)))
+            let typed = accepted(scope, &placed.node, false, field);
+            quote!($(cast())($typed, $(kernel(scope, "refer"))($selected, $accepts, $at)))
         });
 
         let built = scope.built;
         let paths = |paths: &[Vec<Option<&str>>]| quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => None }))])]);
         let keyed = built.keyed.iter().filter(|keyed| keyed.field == field);
         let initial = stepped.or(projected).unwrap_or(original);
-        let through = keyed.fold(initial, |printed, keyed| quote!($(kernel(scope, "keyed"))($printed, $(spelled(keyed.by)), $(paths(&keyed.paths)))));
+        let through = keyed.fold(initial, |printed, keyed| {
+            let by = spelled(keyed.by);
+            let optional_nullable = iter::chain(positional, options).any(|param| param.field == keyed.by && !param.required && param.nullable);
+            let keys = if optional_nullable { quote!(None if $(omitted(&by, true)) else $by) } else { quote!($by) };
+            quote!($(kernel(scope, "keyed"))($printed, $keys, $(paths(&keyed.paths))))
+        });
         let converted = match built.attached.iter().find(|attach| attach.field == field) {
             None => through,
             Some(attach) => {
-                let own = declaration::naming(&built.made).map(|naming| named_call(scope, naming));
-                let reference = quote!(lambda key: {$(quoted(attach.identity)): $own, $(quoted(attach.name)): key});
+                let own_naming = declaration::naming(&built.made);
+                let item = if own_naming.is_some_and(|naming| spelled(naming.part) == "key") { "_key" } else { "key" };
+                let own = own_naming.map(|naming| named_call(scope, naming));
+                let reference = quote!(lambda $item: {$(quoted(attach.identity)): $own, $(quoted(attach.name)): $item});
                 let attached = quote!($(kernel(scope, "attach"))($through, $reference, $(quoted(&scope.qualified)), $(quoted(spelled(field)))));
-                quote!($(python::import("typing", "cast"))($(accepted(scope, &placed.node, false, field)), $attached))
+                quote!($(cast())($(accepted(scope, &placed.node, false, field)), $attached))
             }
         };
         let transforms = entry.step.is_some() || entry.project || built.keyed.iter().any(|rewrite| rewrite.field == field) || built.attached.iter().any(|attach| attach.field == field);
@@ -118,7 +130,7 @@ fn value(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Par
                 ParameterKind::Name { word, part } => quote!($(quoted(entry.key)): $(named_call(scope, Naming { entry, word, part }))),
                 ParameterKind::Argument | ParameterKind::Option => {
                     let parameter = spelled(entry.key);
-                    let field = quote!($(quoted(entry.key)): $(printed(scope, entry, &parameter)));
+                    let field = quote!($(quoted(entry.key)): $(printed(scope, positional, options, entry, &parameter)));
                     match &entry.field {
                         Field { required: true, .. } => field,
                         Field { required: false, nullable, .. } => quote!(**({$field} if not ($(omitted(&parameter, *nullable))) else {})),
@@ -192,7 +204,7 @@ fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>) -> Re
             let declared = quote! {
                 class $(&class)($(named(module, *owner, context.clone()))):
                     $(for entry in given join ($['\r']) =>
-                        $(entry.key): $(python::import("typing", "ReadOnly"))[$(typed(read, module, *owner, &entry.field.node, false, &child(context, false, entry.key)))]
+                        $(entry.key): $(python::import("typing", "ReadOnly"))[$(typed(read, module, *owner, &entry.field.node, false, &child(context, false, entry.key)))$(if entry.field.nullable => $[' ']| None)]
                     )
                 $['\n']
                 @$(&overload)
@@ -228,7 +240,7 @@ fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>) -> Re
         let returns = returned(read, module, built);
         let literal = quote!($(python::import("typing", "Literal"))[$(quoted(key))]);
         let needs_argument = declaration::placing(&built.made).iter().any(|entry| entry.key == first.field && entry.field.required);
-        let narrows = read.narrowed.get(context.as_str()).is_some_and(|sets| sets.contains(&BTreeSet::from([first.field])));
+        let narrows = spoken(key) && read.narrowed.get(context.as_str()).is_some_and(|sets| sets.contains(&BTreeSet::from([first.field])));
         let narrowing = built.form.as_ref().filter(|_| narrows).map(|member| {
             let base = variant(built.shape, member);
             let class = narrowed(&base, [first.field]);

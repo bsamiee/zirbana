@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hmac_sha256::Hash;
+use jsonrpsee_types::Id;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -117,7 +118,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
 
     pub async fn ping(&mut self) -> Result<(), SessionError> { self.0.call::<(), _>(Method::Ping, None).await }
 
-    pub async fn closed(&mut self) -> SessionError { self.0.read().await.err().unwrap_or(SessionError::Unexpected) }
+    pub async fn closed(&mut self) -> SessionError {
+        match self.0.read().await {
+            Err(error) => error,
+            Ok(line) => match wire::answer::<serde::de::IgnoredAny>(&line) {
+                Ok((Id::Null, Err(error @ SessionError::Refused(_)))) => error,
+                _ => SessionError::Unexpected,
+            },
+        }
+    }
 
     async fn acquire(&mut self, label: &Label, ttl_ms: Option<NonZero<u64>>) -> Result<(), SessionError> {
         let received: Label = self.0.call(Method::Hold, Some(&Hold { label: label.clone(), ttl_ms })).await?;

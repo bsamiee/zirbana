@@ -126,19 +126,19 @@ impl VendorsError {
     }
 
     pub(crate) fn mutation(self) -> Self {
-        match self.status() {
-            Some(status) if status.is_client_error() && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT) => self,
-            _ => match self {
-                Self::Client(_)
-                | Self::Exchange { failed: Exchange::Token, .. }
-                | Self::Sdk { operation: "build API request", .. }
-                | Self::MissingCredential { .. }
-                | Self::Configuration { .. }
-                | Self::Capacity { .. }
-                | Self::Unconfirmed(_) => self,
-                _ => self.unconfirmed(),
-            },
-        }
+        let rejected = match &self {
+            Self::Unconfirmed(_)
+            | Self::Partial { .. }
+            | Self::Client(_)
+            | Self::Exchange { failed: Exchange::Token, .. }
+            | Self::Sdk { operation: "build API request", .. }
+            | Self::MissingCredential { .. }
+            | Self::Configuration { .. }
+            | Self::Capacity { .. } => true,
+            Self::Sdk { source, .. } | Self::Read { source, .. } | Self::Provider { source, .. } if unsent(source.as_ref()) => true,
+            _ => self.status().is_some_and(|status| status.is_client_error() && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT)),
+        };
+        if rejected { self } else { self.unconfirmed() }
     }
 
     #[must_use]
@@ -170,6 +170,11 @@ fn native_status(source: &(dyn error::Error + 'static)) -> Option<StatusCode> {
             _ => None,
         })
     })
+}
+
+fn unsent(source: &(dyn error::Error + 'static)) -> bool {
+    source.downcast_ref::<azure_core::Error>().is_some_and(|error| matches!(error.kind(), azure_core::error::ErrorKind::Connection | azure_core::error::ErrorKind::Credential))
+        || source.downcast_ref::<google_cloud_gax::error::Error>().is_some_and(|error| error.is_binding() || error.is_serialization())
 }
 
 impl From<&VendorsError> for ExitCode {
@@ -222,7 +227,7 @@ pub(crate) fn sdk<E: Into<Box<dyn error::Error + Send + Sync>>>(provider: Provid
                 azure_core::error::ErrorKind::HttpResponse { error_code, .. } => error_code.clone(),
                 _ => None,
             })
-            .or_else(|| source.downcast_ref::<google_cloud_gax::error::Error>()?.status().map(|report| format!("{:?}", report.code)));
+            .or_else(|| source.downcast_ref::<google_cloud_gax::error::Error>()?.status().map(|report| report.code.name().to_owned()));
         VendorsError::Sdk { provider, operation, status, code, source }
     }
 }

@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::TryStreamExt;
@@ -37,31 +36,36 @@ pub async fn session<T>(port: NonZero<u16>, password: &SecretString, run: impl A
 }
 
 fn limits(expected: &[u8]) -> Option<(u64, BTreeMap<&str, [u64; 3]>)> {
-    let (main, users) = core::str::from_utf8(expected).ok()?.split_once("[users]")?;
-    let clients = main.lines().filter_map(|line| line.split_once('=')).find(|(name, _)| name.trim() == "max_client_conn")?.1.trim().parse().ok()?;
-    let entries = users
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let (role, settings) = line.split_once('=')?;
-            let fields = settings.split_ascii_whitespace().map(|setting| setting.split_once('=')).collect::<Option<BTreeMap<_, _>>>()?;
-            let values = USER_PARAMETERS.map(|name| fields.get(name)?.parse().ok());
-            match values {
-                [Some(pool), Some(servers), Some(admitted)] => Some((role.trim(), [pool, servers, admitted])),
-                _ => None,
-            }
-        })
-        .collect::<Option<BTreeMap<_, _>>>()?;
+    let mut lines = core::str::from_utf8(expected).ok()?.lines().filter(|line| !line.trim().is_empty());
+    let (name, value) = lines.next()?.split_once('=')?;
+    let clients = (name.trim() == "max_client_conn").then(|| value.trim().parse().ok())??;
+    (lines.next()?.trim() == "[users]").then_some(())?;
+    let entries = lines.try_fold(BTreeMap::new(), |mut entries, line| {
+        let (role, settings) = line.split_once('=')?;
+        let role = role.trim();
+        (!role.is_empty()).then_some(())?;
+        let fields = settings.split_ascii_whitespace().try_fold(BTreeMap::new(), |mut fields, setting| {
+            let (key, raw) = setting.split_once('=')?;
+            fields.insert(key, raw).is_none().then_some(fields)
+        })?;
+        (fields.len() == USER_PARAMETERS.len()).then_some(())?;
+        let [Some(pool), Some(servers), Some(admitted)] = USER_PARAMETERS.map(|param| fields.get(param)?.parse().ok()) else { return None };
+        entries.insert(role, [pool, servers, admitted]).is_none().then_some(entries)
+    })?;
     Some((clients, entries))
 }
 
 async fn loaded(connection: &mut PgConnection, expected: &[u8]) -> Result<bool, sqlx::Error> {
     let Some((expected_clients, declared)) = limits(expected) else { return Ok(false) };
-    let config = pin!(sqlx::raw_sql("SHOW CONFIG").fetch(&mut *connection).try_filter_map(async |row| Ok((row.try_get::<&str, _>("key")? == "max_client_conn").then_some(row))))
-        .try_next()
+    let clients = sqlx::raw_sql("SHOW CONFIG")
+        .fetch(&mut *connection)
+        .try_fold(None::<u64>, async |found, row| match (found, row.try_get::<&str, _>("key")?) {
+            (None, "max_client_conn") => Ok(Some(row.try_get::<&str, _>("value")?.parse().map_err(sqlx::Error::protocol)?)),
+            (Some(_), "max_client_conn") => Err(sqlx::Error::protocol("PgBouncer reported max_client_conn more than once")),
+            (kept, _) => Ok(kept),
+        })
         .await?
         .ok_or_else(|| sqlx::Error::protocol("PgBouncer did not report max_client_conn"))?;
-    let clients: u64 = config.try_get::<&str, _>("value")?.parse().map_err(sqlx::Error::protocol)?;
     let observed = sqlx::raw_sql("SHOW USERS")
         .fetch(connection)
         .try_filter_map(async |row| {
@@ -109,8 +113,15 @@ pub async fn reconnect(port: NonZero<u16>, password: &SecretString, database: Op
     .await
 }
 
-async fn clients(connection: &mut PgConnection) -> Result<Vec<(String, u32)>, sqlx::Error> {
-    sqlx::raw_sql("SHOW CLIENTS").fetch(connection).and_then(async |row| Ok((row.try_get("user")?, row.try_get::<i32, _>("id")?.cast_unsigned()))).try_collect().await
+async fn clients(connection: &mut PgConnection) -> Result<Vec<(String, u64)>, sqlx::Error> {
+    sqlx::raw_sql("SHOW CLIENTS")
+        .fetch(connection)
+        .and_then(async |row| {
+            let id = row.try_get::<i64, _>("id").map(i64::cast_unsigned).or_else(|_| row.try_get::<i32, _>("id").map(|value| u64::from(value.cast_unsigned())))?;
+            Ok((row.try_get("user")?, id))
+        })
+        .try_collect()
+        .await
 }
 
 pub(super) async fn users(address: Address<'_>) -> Result<BTreeSet<String>, ShareFailure> { Ok(session(address.pooler, address.password, clients).await?.into_iter().map(|(role, _)| role).collect()) }

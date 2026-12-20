@@ -73,13 +73,14 @@ impl Machine {
 
     pub(crate) fn refusals(&self, environment: &Environment) -> impl Iterator<Item = Refusal> {
         let attached = || environment.subnets_for(&self.id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(&self.capacity)));
+        let present = |value: Option<&str>| value.is_some_and(|text| !text.is_empty());
         let required_user = |user: &UserName| (*user == UserName::default()).then_some((Field::User, By::NonRoot));
         let binding = |native| (!native && !attached()).then_some((Field::Server, By::NetworkBinding));
         let reasons = match (&self.capacity, self.server.as_ref()) {
-            (Capacity::Digitalocean(spec), Some(Server::Droplet { .. })) => [spec.region.as_deref().is_none_or(str::is_empty).then_some((Field::Server, By::Region)), None],
+            (Capacity::Digitalocean(spec), Some(Server::Droplet { .. })) => [(!present(spec.region.as_deref())).then_some((Field::Server, By::Region)), None],
             (Capacity::Hostinger(spec), Some(Server::Vps(_))) => [spec.data_center.is_none().then_some((Field::Server, By::DataCenter)), None],
-            (Capacity::Aws(_), Some(Server::Ec2(spec))) => [binding(spec.subnet.is_some()), None],
-            (Capacity::Google(_), Some(Server::Compute(spec))) => [required_user(&spec.user), binding(spec.network.is_some() || spec.subnetwork.is_some())],
+            (Capacity::Aws(_), Some(Server::Ec2(spec))) => [binding(present(spec.subnet.as_deref())), None],
+            (Capacity::Google(_), Some(Server::Compute(spec))) => [required_user(&spec.user), binding(present(spec.network.as_deref()) || present(spec.subnetwork.as_deref()))],
             (Capacity::Azure(_), Some(Server::VirtualMachine(spec))) => [required_user(&spec.user), None],
             (Capacity::Ssh(_), Some(_)) => [Some((Field::Server, By::Provider)), None],
             (Capacity::Incus(_), Some(Server::Incus(_))) | (_, Some(Server::Existing { .. }) | None) => [None, None],
@@ -223,32 +224,17 @@ pub enum ProviderLocation<'machine> {
     Incus { endpoint: &'machine incus::Endpoint, project: &'machine str },
 }
 
-impl ProviderLocation<'_> {
-    pub(crate) fn compatible_with(self, other: Self) -> bool {
-        let known = |left: Option<&str>, right: Option<&str>| left.zip(right).is_none_or(|(left, right)| left == right);
-        match (self, other) {
-            (Self::Aws { region, zone }, Self::Aws { region: target, zone: target_zone }) => region == target && known(zone, target_zone),
-            (Self::Azure { subscription, region, zone }, Self::Azure { subscription: account, region: target, zone: target_zone }) =>
-                subscription == account && region.eq_ignore_ascii_case(target) && known(zone, target_zone),
-            (Self::Digitalocean { region }, Self::Digitalocean { region: target }) => known(region, target),
-            (Self::Google { project, zone }, Self::Google { project: account, zone: target }) => project == account && zone == target,
-            (Self::Incus { endpoint, project }, Self::Incus { endpoint: owner, project: account }) => endpoint == owner && project == account,
-            _ => false,
-        }
-    }
-}
-
 impl Capacity {
     #[must_use]
     pub const fn credential(&self) -> Option<&'static [&'static [&'static str]]> {
         match self {
-            Self::Ssh(_) | Self::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. }) => None,
+            Self::Ssh(_) => None,
             Self::Digitalocean(_) => Some(digitalocean::CREDENTIAL),
             Self::Aws(_) => Some(aws::CREDENTIAL),
             Self::Azure(_) => Some(azure::CREDENTIAL),
             Self::Google(_) => Some(google::CREDENTIAL),
             Self::Hostinger(_) => Some(hostinger::CREDENTIAL),
-            Self::Incus(_) => Some(incus::CREDENTIAL),
+            Self::Incus(spec) => spec.endpoint.credential(),
         }
     }
 

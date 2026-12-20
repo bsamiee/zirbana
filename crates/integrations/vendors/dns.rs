@@ -57,10 +57,11 @@ pub struct Observation {
 impl Observation {
     #[must_use]
     pub fn same_authority(&self, other: &Self) -> bool {
-        self.domain == other.domain
+        self.domain.eq_ignore_ascii_case(&other.domain)
             && self.visibility == other.visibility
             && match (&self.authority, &other.authority) {
                 (Authority::Cloudflare { account, zone, .. }, Authority::Cloudflare { account: found_account, zone: found_zone, .. }) => (account, zone) == (found_account, found_zone),
+                (Authority::Azure { resource }, Authority::Azure { resource: found_resource }) => resource.eq_ignore_ascii_case(found_resource),
                 _ => self.authority == other.authority,
             }
     }
@@ -80,7 +81,14 @@ impl fmt::Display for Observation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn observed(zone: &ZoneId, authority: Authority, visibility: Option<Visibility>, names: impl IntoIterator<Item = impl AsRef<str>>) -> Observation {
-    let name_servers = names.into_iter().map(|name| name.as_ref().trim_end_matches('.').to_ascii_lowercase()).collect();
+    let name_servers = names
+        .into_iter()
+        .filter_map(|name| {
+            let name = name.as_ref();
+            let normalized = name.strip_suffix('.').unwrap_or(name);
+            (!normalized.is_empty()).then(|| normalized.to_ascii_lowercase())
+        })
+        .collect();
     Observation { domain: zone.domain.to_string(), authority, visibility, name_servers }
 }
 
@@ -89,16 +97,25 @@ fn failed<E: Into<Box<dyn error::Error + Send + Sync>>>(zone: &ZoneId, operation
 }
 
 fn confirmed(zone: &ZoneId, provider: &'static str, actual: &str) -> Result<(), VendorsError> {
-    actual.trim_end_matches('.').eq_ignore_ascii_case(zone.domain.as_ref()).then_some(()).ok_or_else(|| VendorsError::Domain { provider, zone: zone.clone(), actual: actual.to_owned() })
+    actual.strip_suffix('.').unwrap_or(actual).eq_ignore_ascii_case(zone.domain.as_ref()).then_some(()).ok_or_else(|| VendorsError::Domain { provider, zone: zone.clone(), actual: actual.to_owned() })
 }
 
-pub(crate) fn absolute(name: &str) -> Result<Name, hickory_resolver::proto::ProtoError> { Name::from_ascii(name).and_then(|name| name.append_domain(&Name::root())) }
+pub(crate) fn absolute(name: &str) -> Result<Name, hickory_resolver::proto::ProtoError> {
+    (!name.is_empty()).then_some(()).ok_or_else(|| hickory_resolver::proto::ProtoError::from("empty DNS name"))?;
+    Name::from_ascii(name).map(|mut name| {
+        name.set_fqdn(true);
+        name
+    })
+}
 
 fn relative(name: &Name, apex: &Name) -> Result<String, hickory_resolver::proto::ProtoError> {
-    if name == apex {
-        Ok("@".to_owned())
-    } else {
-        Name::from_labels(name.iter().take(name.iter().len().saturating_sub(apex.iter().len()))).map(|name| name.to_ascii().trim_end_matches('.').to_owned())
+    apex.zone_of(name).then_some(()).ok_or_else(|| hickory_resolver::proto::ProtoError::from(format!("{name} is outside zone {apex}")))?;
+    match name.iter().len() - apex.iter().len() {
+        0 => Ok("@".to_owned()),
+        prefix => Name::from_labels(name.iter().take(prefix)).map(|name| {
+            let text = name.to_ascii();
+            text.strip_suffix('.').unwrap_or(&text).to_owned()
+        }),
     }
 }
 
@@ -128,11 +145,10 @@ impl fmt::Debug for BoundZone {
 impl BoundZone {
     pub async fn connect(zone: &Zone, accounts: &Accounts) -> Result<Self, VendorsError> {
         let accounts = accounts.scope(zone.credential_scope());
-        let token = || accounts.token(zone.credential().ok_or_else(|| VendorsError::Credential { zone: zone.id().clone() })?, zone.id());
         let (observation, target) = match zone {
             Zone::External { id } => (external(id).await?, None),
             Zone::Cloudflare(zone) => {
-                let (observation, driver) = cloudflare::open(zone, token()?).await?;
+                let (observation, driver) = cloudflare::open(zone, accounts.token(zirbana_document::provider::cloudflare::CREDENTIAL, &zone.id)?).await?;
                 (observation, Some(Target::Cloudflare(driver)))
             }
             Zone::Digitalocean(zone) => {

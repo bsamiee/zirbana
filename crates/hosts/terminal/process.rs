@@ -52,7 +52,7 @@ pub struct Group {
 impl Group {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         let child = command.process_group(0).kill_on_drop(true).spawn()?;
-        let id = child.id().and_then(|pid| Pid::from_raw(pid.cast_signed())).ok_or_else(|| io::Error::other("the command has no process group"))?;
+        let id = child.id().and_then(|pid| i32::try_from(pid).ok()).and_then(Pid::from_raw).ok_or_else(|| io::Error::other("the command has no process group"))?;
         Ok(Self { cleanup: Some(DropGuard::new(id, kill)), child })
     }
 
@@ -77,7 +77,7 @@ impl Group {
                 Self::spawn(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped()))
             } => group?,
         };
-        let id = group.child.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(io::ErrorKind::NotConnected)?;
+        let id = group.cleanup.as_deref().copied().ok_or(io::ErrorKind::NotConnected)?;
         let stdout_pipe = group.child.stdout.take().ok_or(io::ErrorKind::NotConnected)?;
         let stderr_pipe = group.child.stderr.take().ok_or(io::ErrorKind::NotConnected)?;
         let stdin = group.child.stdin.take().zip(input);
@@ -139,18 +139,18 @@ async fn feed(input: Option<(ChildStdin, &[u8])>, exited: &CancellationToken) ->
     let Some((mut pipe, mut remaining)) = input else { return Ok(()) };
     tokio::select! {
         biased;
-        result = async { pipe.write_all_buf(&mut remaining).await?; pipe.shutdown().await } => result,
         () = exited.cancelled() => remaining.is_empty().then_some(()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::BrokenPipe, format!("{} input bytes remained after the command exited", remaining.len()))
         }),
+        result = async { pipe.write_all_buf(&mut remaining).await?; pipe.shutdown().await } => result,
     }
 }
 
 async fn drain(mut reader: impl AsyncRead + Unpin, mut output: impl AsyncWrite + Unpin, closed: &CancellationToken) -> io::Result<()> {
     tokio::select! {
         biased;
-        result = copy(&mut reader, &mut output) => result.map(drop),
         () = closed.cancelled() => Err(io::Error::new(io::ErrorKind::TimedOut, "output stayed open after the command exited")),
+        result = copy(&mut reader, &mut output) => result.map(drop),
     }
 }
 

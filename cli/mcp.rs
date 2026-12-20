@@ -1,3 +1,4 @@
+use core::future::ready;
 use std::error::Report;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,6 +16,7 @@ use rmcp::service::{QuitReason, RequestContext, RoleServer, ServerInitializeErro
 use rmcp::task_manager::{DEFAULT_TASK_TTL_MS, TaskContext, TaskExit, TaskManager, TaskOptions};
 use rmcp::transport::io::stdio_pipes;
 use rmcp::{ErrorData, ServerHandler};
+use strum::VariantArray;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use zirbana_deployment::host::{Host, Run};
@@ -136,35 +138,31 @@ impl ServerHandler for Server {
 
     fn get_tool(&self, name: &str) -> Option<Tool> { self.0.router.get(name).cloned() }
 
-    async fn list_tools(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
-        reject_cursor(request.as_ref())?;
-        Ok(ListToolsResult::with_all_items(self.0.router.list_all()))
+    fn list_tools(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> impl Future<Output = Result<ListToolsResult, ErrorData>> {
+        ready(reject_cursor(request.as_ref()).map(|()| ListToolsResult::with_all_items(self.0.router.list_all())))
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         self.0.router.call(ToolCallContext::new(self, request, context)).await
     }
 
-    async fn get_task(&self, request: GetTaskParams, _: RequestContext<RoleServer>) -> Result<GetTaskResult, ErrorData> { self.0.tasks.get_task(&request.task_id).map(GetTaskResult::new) }
+    fn get_task(&self, request: GetTaskParams, _: RequestContext<RoleServer>) -> impl Future<Output = Result<GetTaskResult, ErrorData>> { ready(self.0.tasks.get_task(&request.task_id).map(GetTaskResult::new)) }
 
-    async fn update_task(&self, request: UpdateTaskParams, _: RequestContext<RoleServer>) -> Result<(), ErrorData> { self.0.tasks.update_task(&request.task_id, request.input_responses) }
+    fn update_task(&self, request: UpdateTaskParams, _: RequestContext<RoleServer>) -> impl Future<Output = Result<(), ErrorData>> { ready(self.0.tasks.update_task(&request.task_id, request.input_responses)) }
 
-    async fn cancel_task(&self, request: CancelTaskParams, _: RequestContext<RoleServer>) -> Result<(), ErrorData> { self.0.tasks.cancel_task(&request.task_id) }
+    fn cancel_task(&self, request: CancelTaskParams, _: RequestContext<RoleServer>) -> impl Future<Output = Result<(), ErrorData>> { ready(self.0.tasks.cancel_task(&request.task_id)) }
 
-    async fn list_resources(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
-        reject_cursor(request.as_ref())?;
-        Ok(ListResourcesResult::with_all_items(vec![
+    fn list_resources(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> impl Future<Output = Result<ListResourcesResult, ErrorData>> {
+        ready(reject_cursor(request.as_ref()).map(|()| ListResourcesResult::with_all_items(vec![
             Resource::new("zirbana://schema", "schema").with_mime_type("application/schema+json"),
             Resource::new("zirbana://document", "document").with_mime_type("application/json"),
-        ]))
+        ])))
     }
 
-    async fn list_resource_templates(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListResourceTemplatesResult, ErrorData> {
-        reject_cursor(request.as_ref())?;
-        use strum::VariantArray;
-        Ok(ListResourceTemplatesResult::with_all_items(
+    fn list_resource_templates(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> impl Future<Output = Result<ListResourceTemplatesResult, ErrorData>> {
+        ready(reject_cursor(request.as_ref()).map(|()| ListResourceTemplatesResult::with_all_items(
             EnvironmentResource::VARIANTS.iter().map(|kind| ResourceTemplate::new(kind.template(), kind.to_string()).with_mime_type("application/json")).collect(),
-        ))
+        )))
     }
 
     async fn complete(&self, request: CompleteRequestParams, context: RequestContext<RoleServer>) -> Result<CompleteResult, ErrorData> {
@@ -208,10 +206,10 @@ impl ServerHandler for Server {
                 let bytes = self.project("read document", None, None, context.ct, async |_, written, _, _| Ok(written.bytes.clone())).await.map_err(resource_error)?;
                 (String::from_utf8(bytes).map_err(internal)?, "application/json")
             }
-            address if let Some((kind, name)) = EnvironmentResource::match_uri(address) => {
-                let target = name.parse::<Target>().map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-                if let (Target::Local, false) = (&target, kind.local()) { return Err(ErrorData::invalid_params("a named environment is required", None)) }
-                let content = self
+            address if let Some((kind, selector)) = EnvironmentResource::match_uri(address) => {
+                let target = selector.parse::<Target>().map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+                if matches!(target, Target::Local) && !kind.local() { return Err(ErrorData::invalid_params("a named environment is required", None)) }
+                let encoded = self
                     .project("read environment", None, None, context.ct, async |run, _, declaration, host| {
                         let value = match (kind, &target) {
                             (EnvironmentResource::Plan, _) => serde_json::to_string(&plan::inspect(run, declaration, &target, host).await?),
@@ -224,7 +222,7 @@ impl ServerHandler for Server {
                     })
                     .await
                     .map_err(resource_error)?;
-                (content, "application/json")
+                (encoded, "application/json")
             }
             _ => return Err(ErrorData::resource_not_found(uri, None)),
         };

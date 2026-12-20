@@ -9,13 +9,13 @@ mod unlock;
 
 use core::time::Duration;
 use std::fs::File;
-use std::io::{self, BufRead, ErrorKind, Read, Seek};
+use std::io::{self, BufRead, ErrorKind, Seek};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
-use std::time::Instant;
+use tokio::time::Instant;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
@@ -71,7 +71,7 @@ impl Process {
         let read = |file: &mut File| -> io::Result<Vec<u8>> {
             file.rewind()?;
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            io::copy(file, &mut bytes)?;
             Ok(bytes)
         };
         let stdout = self.stdout.as_mut().map(read).transpose()?.unwrap_or_default();
@@ -141,7 +141,7 @@ fn receive(reader: &mut impl BufRead) -> io::Result<Value> {
     let mut line = String::new();
     match reader.read_line(&mut line)? {
         0 => Err(ErrorKind::UnexpectedEof.into()),
-        _ => serde_json::from_str(&line).map_err(io::Error::other),
+        _ => zirbana_document::wire::read(line.as_bytes()).map_err(io::Error::other),
     }
 }
 

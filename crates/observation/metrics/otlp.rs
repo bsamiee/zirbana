@@ -3,7 +3,7 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::sync::Arc;
 
 use backon::{ExponentialBuilder, Retryable};
@@ -35,7 +35,7 @@ const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 macro_rules! metrics_data {
     ($data:expr, $metric:ident => $common:expr) => {
-metrics_data!($data, $metric => $common, $common)
+        metrics_data!($data, $metric => $common, $common)
     };
     ($data:expr, $metric:ident => $common:expr, $summary:expr) => {
         match $data {
@@ -84,7 +84,7 @@ macro_rules! signals {
 
             async fn call(&self, channel: Channel, route: &Route) -> Result<Receipt, ExportFailure> {
                 match self { $(Self::$signal(request) => {
-                    let client = $module::v1::$service::$client::new(channel).accept_compressed(CompressionEncoding::Gzip);
+                    let client = $module::v1::$service::$client::new(channel).max_decoding_message_size(RESPONSE_LIMIT).accept_compressed(CompressionEncoding::Gzip);
                     let mut client = route.compression.into_iter().fold(client, $module::v1::$service::$client::send_compressed);
                     let request = Request::from_parts(MetadataMap::from_headers(route.headers.clone()), Extensions::default(), request.clone());
                     Ok(client.export(request).await?.into_inner().into())
@@ -239,7 +239,17 @@ impl Collector {
         headers.extend(self.setting(signal, "HEADERS", |text| parse_headers(text.unwrap_or_default()))?);
         let file = |key| self.setting(signal, key, |path| Ok(path.map(fs_err::read).transpose()?));
         let authority = file("CERTIFICATE")?;
-        let identity = [file("CLIENT_CERTIFICATE")?, file("CLIENT_KEY")?].into_iter().flatten().reduce(|certificate, key| [certificate, key].join(&b'\n'));
+        let scoped = |key: &str| format!("OTEL_EXPORTER_OTLP_{}_{key}", signal.to_string().to_ascii_uppercase());
+        let missing = |present: &str, absent: &str| ExportFailure::Setting {
+            name: if self.variables.contains_key(&scoped(present)) { scoped(absent) } else { format!("OTEL_EXPORTER_OTLP_{absent}") },
+            source: invalid(&format!("required with {present}")),
+        };
+        let identity = match (file("CLIENT_CERTIFICATE")?, file("CLIENT_KEY")?) {
+            (None, None) => None,
+            (Some(certificate), Some(key)) => Some((certificate, key)),
+            (Some(_), None) => return Err(missing("CLIENT_CERTIFICATE", "CLIENT_KEY")),
+            (None, Some(_)) => return Err(missing("CLIENT_KEY", "CLIENT_CERTIFICATE")),
+        };
         let mut http = |encoding: Encoding| {
             let url = self.setting(signal, "ENDPOINT", |text| {
                 let text = text.unwrap_or("http://localhost:4318");
@@ -248,21 +258,29 @@ impl Collector {
                 Ok(url)
             })?;
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(encoding.content_type()));
-            headers.extend(compression.map(|_| (CONTENT_ENCODING, HeaderValue::from_static("gzip"))));
-            let client = if authority.is_some() || identity.is_some() { connect(authority.as_deref(), identity.as_deref())? } else { self.client.clone() };
+            match compression {
+                Some(_) => headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+                None => headers.remove(CONTENT_ENCODING),
+            };
+            let combined = identity.as_ref().map(|(certificate, key)| [certificate.as_slice(), key.as_slice()].join(&b'\n'));
+            let client = if authority.is_some() || combined.is_some() { connect(authority.as_deref(), combined.as_deref())? } else { self.client.clone() };
             Ok::<_, ExportFailure>(Transport::Http { client, url, encoding })
         };
         let transport = match self.setting(signal, "PROTOCOL", |text| text.map_or(Ok(Protocol::default()), str::parse))? {
             Protocol::HttpProtobuf => http(Encoding::Protobuf)?,
             Protocol::HttpJson => http(Encoding::Json)?,
             Protocol::Grpc => {
-                let scheme = self.setting(signal, "INSECURE", |text| Ok(if text.is_some_and(|text| text.eq_ignore_ascii_case("true")) { "http" } else { "https" }))?;
+                let scheme = self.setting(signal, "INSECURE", |text| match text.map(str::to_ascii_lowercase).as_deref() {
+                    Some("true") => Ok("http"),
+                    None | Some("false") => Ok("https"),
+                    Some(other) => Err(invalid(other)),
+                })?;
                 let target = self.setting(signal, "ENDPOINT", |text| {
                     let target = Endpoint::from_shared(text.unwrap_or("http://localhost:4317").to_owned())?;
                     Ok(if target.uri().scheme().is_some() { target } else { Endpoint::from_shared(format!("{scheme}://{}", target.uri()))? })
                 })?;
                 let roots = ClientTlsConfig::new().with_enabled_roots().ca_certificates(authority.map(Certificate::from_pem));
-                let tls = identity.iter().fold(roots, |tls, pem| tls.identity(Identity::from_pem(pem, pem)));
+                let tls = identity.into_iter().fold(roots, |tls, (certificate, key)| tls.identity(Identity::from_pem_vec(certificate, key)));
                 Transport::Grpc(if target.uri().scheme_str() == Some("https") { target.tls_config(tls)? } else { target }.connect_lazy())
             }
         };
@@ -335,13 +353,21 @@ impl Route {
             Transport::Http { client, url, encoding } => {
                 let plain = batch.body(*encoding)?;
                 sendable(plain.len())?;
-                let body = if self.compression.is_some() { BufReader::new(GzEncoder::new(plain.as_slice(), flate2::Compression::default())).bytes().collect::<io::Result<_>>()? } else { plain };
+                let body = match self.compression {
+                    Some(_) => {
+                        let mut encoded = Vec::new();
+                        GzEncoder::new(plain.as_slice(), flate2::Compression::default()).read_to_end(&mut encoded)?;
+                        encoded
+                    }
+                    None => plain,
+                };
                 let response = client.post(url.clone()).headers(self.headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
                 let (status, headers) = (response.status(), response.headers().clone());
                 let reply = Limited::new(Body::from(response), RESPONSE_LIMIT).collect().await.map(Collected::to_bytes);
                 let reply = reply.map_err(|error| error.downcast::<reqwest::Error>().map_or(ExportFailure::Size { direction: "response", limit: RESPONSE_LIMIT }, |error| error.without_url().into()));
-                match (status.is_success(), reply, headers.get(CONTENT_TYPE).and_then(|media| Encoding::from_content_type(media.to_str().ok()?))) {
-                    (false, reply, _) => Err(ExportFailure::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(interval), message: reply.ok().and_then(|reply| explanation(&reply)) }),
+                let media = headers.get(CONTENT_TYPE).and_then(|media| Encoding::from_content_type(media.to_str().ok()?));
+                match (status.is_success(), reply, media) {
+                    (false, reply, media) => Err(ExportFailure::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(interval), message: reply.ok().and_then(|reply| explanation(&reply, media)) }),
                     (true, Err(error), _) => Err(error),
                     (true, Ok(reply), _) if reply.is_empty() => Ok(Receipt::default()),
                     (true, Ok(reply), Some(Encoding::Protobuf)) => Ok(batch.signal().receipt(&reply)?),
@@ -354,14 +380,19 @@ impl Route {
 }
 
 fn interval(value: &HeaderValue) -> Option<Duration> {
-    let text = value.to_str().ok()?;
+    let text = value.to_str().ok()?.trim();
     text.parse().ok().map(Duration::from_secs).or_else(|| Duration::try_from(rfc2822::parse(text).ok()?.timestamp().duration_since(Timestamp::now())).ok())
 }
 
-fn explanation(body: &[u8]) -> Option<String> {
-    let status = tonic_types::Status::decode(body).ok().map(|status| status.message);
-    let field = decode_json::<serde_json::Value>(body).ok().and_then(|value| value.get("message")?.as_str().map(str::to_owned));
-    [status, field, str::from_utf8(body).ok().map(|text| text.trim().to_owned())].into_iter().flatten().find(|message| !message.is_empty())
+fn explanation(body: &[u8], media: Option<Encoding>) -> Option<String> {
+    let text = || str::from_utf8(body).ok().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
+    let json = || decode_json::<serde_json::Value>(body).ok().and_then(|value| value.get("message")?.as_str().map(str::to_owned)).filter(|message| !message.is_empty());
+    let protobuf = || tonic_types::Status::decode(body).map(|status| (!status.message.is_empty()).then_some(status.message));
+    match media {
+        Some(Encoding::Protobuf) => protobuf().unwrap_or_else(|_| text()),
+        Some(Encoding::Json) => json().or_else(text),
+        None => protobuf().ok().flatten().or_else(json).or_else(text),
+    }
 }
 
 #[must_use]

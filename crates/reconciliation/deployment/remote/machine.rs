@@ -12,8 +12,8 @@ use oci_spec::distribution::Reference;
 use secrecy::SecretString;
 use tokio::time::Instant;
 use zirbana_docker::access::{GROUP, RELEASE, installer_script};
+use zirbana_docker::container::published;
 use zirbana_docker::endpoint::{Daemon, Docker, dialed, observe_daemon};
-use zirbana_docker::DockerError;
 use zirbana_docker::project::Project;
 use zirbana_docker::rollout::observe_project;
 use zirbana_document::definition::Document;
@@ -87,7 +87,7 @@ impl Work<'_> {
             })
             .buffer_unordered(self.bound.get())
             .collect::<BTreeMap<_, _>>();
-        let overlay = OptionFuture::from(self.document.network.as_ref().map(async |network| {
+        let overlay = OptionFuture::from(self.document.network.as_ref().filter(|_| !endpoints.is_empty()).map(async |network| {
             let accounts = Accounts::new(self.secrets, self.native);
             Overlay::connect(network, &accounts).await?.peers().await
         }));
@@ -126,7 +126,7 @@ impl Work<'_> {
                 },
             Err(error) => endpoints.keys().for_each(|machine| diagnostics.entry(machine.clone()).or_default().push(error.to_string())),
         }
-        let (admitted, failures): (Vec<_>, Vec<_>) = observed.into_iter().map(|(name, (workloads, reached))| {
+        let (admitted, failures): (Vec<_>, Vec<_>) = observed.into_iter().partition_map(|(name, (workloads, reached))| {
             reached.and_then(|host| {
                 let mut faults = diagnostics.remove(name).unwrap_or_default();
                 faults.extend(match host.docker {
@@ -143,8 +143,8 @@ impl Work<'_> {
                     Some(ssh::Accelerators::Unavailable { .. }) | None => BTreeMap::new(),
                 };
                 Ok(((name.clone(), devices), (name.clone(), host.connectivity)))
-            }).map_err(|error| (name.clone(), error))
-        }).partition_result();
+            }).map_or_else(|error| itertools::Either::Right((name.clone(), error)), itertools::Either::Left)
+        });
         let (devices, interfaces) = admitted.into_iter().unzip();
         Admission { devices, interfaces, routes, failures }
     }
@@ -199,12 +199,24 @@ impl Target {
             let prepared = async {
                 let observed = observe_project(engine, project, bound).await?;
                 let mut record = services.credentials(previous, &observed)?;
+                let mut unavailable = published(&observed.containers);
+                unavailable.extend(refused.iter().copied());
+                let local = claim.state().volumes.iter().filter(|(_, assigned)| *assigned == id.name()).map(|(instance, _)| instance).chain(&parts);
+                unavailable.extend(local.filter_map(|instance| record.instances.get(instance)).flat_map(|held| held.ports.values().copied()));
+                let mut assigned = BTreeSet::new();
                 for (name, port) in services.ports() {
                     let instance = record.instances.entry(name.clone()).or_default();
-                    if instance.ports.get(&port).is_none_or(|held| refused.contains(held)) {
-                        let reserved = reached.forward_remote((Ipv4Addr::LOCALHOST, 0).into(), None).await?;
-                        instance.ports.insert(port, reserved.port());
-                        reservations.push(reserved);
+                    if instance.ports.get(&port).is_none_or(|held| refused.contains(held) || !assigned.insert(*held)) {
+                        let allocated = loop {
+                            let reserved = reached.forward_remote((Ipv4Addr::LOCALHOST, 0).into(), None).await?;
+                            let candidate = reserved.port();
+                            reservations.push(reserved);
+                            if unavailable.insert(candidate) {
+                                assigned.insert(candidate);
+                                break candidate;
+                            }
+                        };
+                        instance.ports.insert(port, allocated);
                     }
                 }
                 claim.update(|state| {
@@ -212,7 +224,7 @@ impl Target {
                     state.record.clone_from(&record);
                     Ok::<_, DeploymentError>(())
                 }).await?;
-                let changes = services.changes(&record, host, (engine, machine), (containers, Some(ingress), private), observed, PartLifetime::Durable, Some(images)).await?;
+                let changes = services.changes(&record, (host, engine, machine), (containers, Some(ingress), private), observed, PartLifetime::Durable, Some(images)).await?;
                 Ok((record, changes))
             }
             .await;
@@ -238,18 +250,18 @@ impl Target {
             }
             let held = tokio::sync::Mutex::new(&mut *claim);
             let effects = services.reconcile(&docker, &managed, async |instance, plan| {
-                crate::application::seeds::intend(work.document, &self.instances, instance, plan, revision, Some((&hosted, id)), &mut *held.lock().await).await
+                crate::application::seeds::intend(work.document, &self.instances, instance, plan, revision, Some((&hosted, id)), *held.lock().await).await
             }).await?;
-            crate::application::seeds::acknowledge((&docker, project), work.document, &self.instances, (&effects.created, effects.failures.is_none()), Some((&hosted, id)), held.into_inner()).await?;
-            Ok::<_, DeploymentError>(effects)
+            let acknowledged = crate::application::seeds::acknowledge((&docker, project), work.document, &self.instances, (&effects.created, effects.failures.is_none()), Some((&hosted, id)), held.into_inner()).await;
+            Ok::<_, DeploymentError>((effects, acknowledged))
         }
         .await;
-        let effects = match reconciled {
-            Ok(effects) => effects,
+        let (effects, acknowledged) = match reconciled {
+            Ok(outcome) => outcome,
             Err(error) => return after_close(Err(error), tunnels, bound).await,
         };
         let closed = after_close(Ok(()), tunnels, bound).await;
-        let failures = effects.failures.into_iter().map(DeploymentError::Driver).chain(closed.err()).collect();
+        let failures = effects.failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).chain(closed.err()).collect();
         Ok(Outcome { connection: reached, docker, daemon, values: BTreeMap::new(), devices, blocked: BTreeSet::new(), failures })
     }
 }
@@ -273,6 +285,6 @@ pub(super) async fn engine(mut connection: Connection) -> Result<(Connection, Do
 }
 
 async fn after_close<T>(result: Result<T, DeploymentError>, forwards: Vec<Forward>, bound: NonZero<usize>) -> Result<T, DeploymentError> {
-    let failed = stream::iter(forwards).map(Forward::close).buffered(bound.get()).filter_map(async |answer| answer.err().map(DockerError::from).map(DriverError::from)).collect::<Vec<_>>().await;
-    DeploymentError::cleaned(result, NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors))))
+    let failed = stream::iter(forwards).map(Forward::close).buffered(bound.get()).filter_map(async |answer| answer.err().map(DeploymentError::from)).collect::<Vec<_>>().await;
+    DeploymentError::cleaned(result, NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors))))
 }

@@ -74,7 +74,7 @@ async fn an_unreadable_record_never_reaches_the_writer() -> Result<(), Failure> 
     let (folder, backend) = (tempfile::tempdir()?, Name::try_new("tools")?);
     let file = folder.path().join("tools.json");
     fs_err::write(&file, LATER)?;
-    let refused = update::<()>(folder.path(), &backend, |_| panic!("an unreadable record reached the writer")).await;
+    let refused = update::<()>(folder.path(), &backend, |_| Err(io::Error::other("an unreadable record reached the writer").into())).await;
     assert_matches!(&refused, Err(StateFailure::Unread { at: StateLocation::File(named), source })
         if *named == file && source.path().to_string() == "history" && source.inner().to_string().contains("unknown field `history`"));
     assert_eq!(fs_err::read(&file)?, LATER, "a refused record left as it was");

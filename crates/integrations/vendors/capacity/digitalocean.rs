@@ -138,13 +138,12 @@ async fn prices(size: &Size, v5: Option<&str>) -> Result<(Vec<Price>, Vec<String
                         "ITEM_PER_HOUR" => Ok(quote(price.rate, Charge::Usage, Period::Hour)),
                         unit => Err(format!("DigitalOcean did not report a time-based rate for {} ({unit})", sku.sku)),
                     };
-                    let cap = price.monthly_cap.filter(|_| capped).map(|amount| Ok(quote(amount, Charge::Cap, Period::Month)));
+                    let cap = price.monthly_cap.filter(|amount| capped && *amount > Decimal::ZERO).map(|amount| Ok(quote(amount, Charge::Cap, Period::Month)));
                     core::iter::once(rate).chain(cap)
                 })
             })
             .collect();
-        let next = page.next_page_token.map(|next| (!next.is_empty()).then_some(Some(next)).ok_or_else(|| "DigitalOcean returned an empty price catalog cursor".to_owned()));
-        Ok((quotes, next.transpose()))
+        Ok((quotes, Ok(page.next_page_token.filter(|next| !next.is_empty()).map(Some))))
     })
     .await)
 }
@@ -186,7 +185,7 @@ pub(super) async fn observe(server: &Server, api: &Api) -> Result<Offering, Vend
         (None, None) => Some(format!("Neither limit nor usage was reported for {resource}")),
         _ => None,
     };
-    let unknown_scope = scope.is_none().then(|| format!("DigitalOcean did not identify the account that owns {resource}"));
+    let unknown_scope = (account.is_some() && scope.is_none()).then(|| format!("DigitalOcean did not identify the account that owns {resource}"));
     let (mut prices, mut pricing_unresolved) = prices.unwrap_or_else(|error| (Vec::new(), vec![error.to_string()]));
     if prices.is_empty() && v5.is_none() {
         let bundled = size.gpu_info.is_none();
@@ -219,7 +218,7 @@ pub(super) async fn observe(server: &Server, api: &Api) -> Result<Offering, Vend
         })
         .collect();
     let gpus = size.gpu_info.map_or(Some(0), |gpu| gpu.count);
-    let memory_bytes = size.memory.checked_mul(MIB);
+    let memory_bytes = size.memory.checked_mul(MIB).filter(|&bytes| bytes > 0);
     let storage = size
         .disk_info
         .iter()
@@ -236,8 +235,9 @@ pub(super) async fn observe(server: &Server, api: &Api) -> Result<Offering, Vend
                 capacity.amount?.checked_mul(unit)
             },
         )
+        .filter(|&bytes| bytes > 0)
         .map(Storage::Included);
-    let architectures = vec![size.architecture.as_deref().map_or(Arch::Amd64, crate::capacity::architecture)];
+    let architectures = vec![size.architecture.as_deref().filter(|arch| !arch.is_empty()).map_or(Arch::Amd64, crate::capacity::architecture)];
     Ok(Offering {
         hardware: Hardware { vcpus: (size.vcpus > 0).then_some(size.vcpus), memory_bytes, gpus, architectures, ..Hardware::default() },
         quotas,

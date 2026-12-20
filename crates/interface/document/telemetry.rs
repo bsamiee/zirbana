@@ -1,15 +1,12 @@
-use core::str::FromStr;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::VariantArray;
-use url::Url;
 
 use crate::contract::Role;
-use crate::error::{Refusal, Rule};
 use crate::measure::{Duration, Size};
 use crate::names::Name;
+use crate::network::Endpoint;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -23,27 +20,6 @@ pub enum OtlpProtocol {
     HttpProtobuf,
     #[strum(serialize = "http/json")]
     HttpJson,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::AsRef, derive_more::Display)]
-#[serde(try_from = "Url")]
-pub struct Endpoint(Url);
-
-impl TryFrom<Url> for Endpoint {
-    type Error = Refusal;
-
-    fn try_from(url: Url) -> Result<Self, Refusal> {
-        match url.scheme() {
-            "http" | "https" if url.has_host() => Ok(Self(url)),
-            _ => Err(Refusal::Value { rule: Rule::Collector, found: url.into() }),
-        }
-    }
-}
-
-impl FromStr for Endpoint {
-    type Err = Refusal;
-
-    fn from_str(text: &str) -> Result<Self, Refusal> { Url::parse(text).map_err(|reason| Refusal::Value { rule: Rule::Uri(reason), found: text.to_owned() }).and_then(Self::try_from) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

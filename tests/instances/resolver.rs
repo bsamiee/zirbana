@@ -34,15 +34,18 @@ fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
 fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let document = decode(include_str!("../fixtures/definitions/local-bare/document.json"))?;
     let resources = resolved(&document, system).map_err(Failure::Declaration)?;
-    let [search] = resources.containers.as_slice() else { panic!("expected the search container: {resources:?}") };
-    let [sync] = resources.daemons.as_slice() else { panic!("expected the sync daemon: {resources:?}") };
-    assert_eq!(search.id.name().as_ref(), "search");
-    assert_eq!(search.image.to_string(), "docker.io/library/busybox:1.37.0");
-    assert_eq!((search.lifetime, search.keep.start, search.keep.restart), (Lifetime::Stable, Start::Boot, Restart::Always));
-    assert_eq!(sync.id.name().as_ref(), "sync");
-    assert_eq!((sync.scope, sync.keep.start, sync.keep.restart), (Scope::User, Start::Login, Restart::OnFailure));
-    assert_eq!(sync.command.program.as_ref(), "sync");
-    assert!(sync.command.arguments.is_empty());
+    let actual_containers = resources
+        .containers
+        .iter()
+        .map(|search| (search.id.name().as_ref(), search.image.to_string(), &search.lifetime, search.keep.start, search.keep.restart))
+        .collect::<Vec<_>>();
+    assert_eq!(actual_containers, [("search", "docker.io/library/busybox:1.37.0".to_owned(), &Lifetime::Stable, Start::Boot, Restart::Always)]);
+    let actual_daemons = resources
+        .daemons
+        .iter()
+        .map(|sync| (sync.id.name().as_ref(), sync.scope, sync.keep.start, sync.keep.restart, sync.command.program.as_ref(), sync.command.arguments.as_slice()))
+        .collect::<Vec<_>>();
+    assert_eq!(actual_daemons, [("sync", Scope::User, Start::Login, Restart::OnFailure, "sync", [].as_slice())]);
     Ok(())
 }
 
@@ -50,34 +53,38 @@ fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, O
 fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(), Failure> {
     let document = decode(include_str!("../fixtures/definitions/local-full/document.json"))?;
     let resources = resolved(&document, Os::Linux).map_err(Failure::Declaration)?;
-    let [search] = resources.containers.as_slice() else { panic!("expected the search container: {resources:?}") };
+    let [search] = resources.containers.as_slice() else {
+        assert_eq!(resources.containers.iter().map(|container| container.id.name().as_ref()).collect::<Vec<_>>(), ["search"], "expected the search container: {resources:?}");
+        return Err(Failure::Missing("the search container"));
+    };
     let jobs = resources.daemons.iter().map(|daemon| (daemon.id.name().as_ref(), daemon)).collect::<BTreeMap<_, _>>();
     assert_eq!(jobs.keys().copied().collect::<Vec<_>>(), ["net", "sync"]);
-    let (sync, net) = (jobs["sync"], jobs["net"]);
+    let sync = jobs.get("sync").copied().ok_or(Failure::Missing("the sync daemon"))?;
+    let net = jobs.get("net").copied().ok_or(Failure::Missing("the net daemon"))?;
     assert_eq!(sync.scope, Scope::System);
     assert_eq!(sync.command.program, "/opt/sync/sync".parse()?);
     assert_eq!(sync.command.arguments, ["--watch"]);
     assert_eq!(sync.binary, Binary::File("./bin/sync".to_owned()));
     assert_eq!(sync.cwd, Some("/srv/sync".parse()?));
     assert_eq!(sync.user, Some("sync".parse()?));
-    assert_eq!((sync.limits.memory, sync.limits.cpus, sync.limits.files), (Some(Size(NonZero::<u64>::new(1_073_741_824).unwrap())), NonZero::new(2), NonZero::new(4096)));
+    assert_eq!((sync.limits.memory, sync.limits.cpus, sync.limits.files), (Some(Size(const { NonZero::<u64>::new(1_073_741_824).unwrap() })), NonZero::new(2), NonZero::new(4096)));
     assert_eq!(sync.after.iter().map(|id| id.name().as_ref()).collect::<Vec<_>>(), ["net"]);
     assert_eq!(
         sync.keep,
         Keep {
             start: Start::Boot,
             restart: Restart::Always,
-            attempts: Attempts::Count(NonZero::new(5).unwrap()),
+            attempts: Attempts::Count(const { NonZero::new(5).unwrap() }),
             ready: Some(Ready::Notify),
             stop: Stop { signal: Some(Signal::Hup), within: "30s".parse()? },
         }
     );
-    assert_eq!((net.scope, net.keep.start, net.keep.restart), (Scope::User, Start::Login, Restart::OnFailure));
+    assert_eq!((net.scope, net.keep.start, net.keep.restart), (Scope::System, Start::Boot, Restart::OnFailure));
     assert_eq!(search.command, Some(nev!["search".to_owned(), "--serve".to_owned()]));
     let log: zirbana_document::names::ContainerVariable = "LOG".parse()?;
     assert_eq!(search.env.get(&log).map(String::as_str), Some("warn"));
     assert_eq!(search.lifetime, Lifetime::Expiring { time: "2d".parse()?, renew: Some(Renew::Activity) });
-    assert_eq!(search.keep.ready, Some(Ready::Probe { probe: Probe::Tcp(NonZero::new(7700).unwrap()), within: "30s".parse()? }));
+    assert_eq!(search.keep.ready, Some(Ready::Probe { probe: Probe::Tcp(const { NonZero::new(7700).unwrap() }), within: "30s".parse()? }));
     assert_eq!(search.keep.stop, Stop { signal: Some(Signal::Int), within: "1m".parse()? });
     assert_eq!(search.logs.max_size.0.get(), 100_000_000);
     Ok(())

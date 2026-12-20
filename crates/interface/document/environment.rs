@@ -29,13 +29,13 @@ use crate::local::{Binary, Container, Daemon};
 use crate::machine::{Capacity, Machine, Retirement};
 use crate::measure::Duration;
 use crate::names::{Domain, Key, Name, VariableName};
+use crate::network::Endpoint;
 use crate::network::vpc::VirtualNetwork;
 use crate::process::{HttpPath, Lifetime, Restart, optional_route_path};
 use crate::provider::Form;
 use crate::secret::Secret;
 use crate::service::{Named, Request, shared};
 use crate::storage::{BackupPolicy, Bucket};
-use crate::telemetry::Endpoint;
 use crate::wire::{ExternallyTagged, Tagged, Text};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -581,7 +581,7 @@ pub(crate) fn kept<'environment>(within: &'environment Subject, containers: &'en
 
 pub(crate) fn broken<'document>(document: &'document Document, declared: &'document Occurrences<'document, Id<{ Kind::App }>, App>) -> impl Iterator<Item = Refusal> {
     let Document { apps, environments, .. } = document;
-    let requested = apps.iter().flat_map(|app| app.needs.values()).filter_map(shared).collect::<BTreeSet<_>>();
+    let backend_queues = apps.iter().flat_map(queued).collect::<BTreeSet<_>>();
     let root = HttpPath::from_static("/");
     let address = |(route, address): &(&Route, RouteAddress)| {
         Subject::from(Row::Route { zone: address.zone.clone(), subdomain: address.subdomain.clone(), path: route.path.clone().filter(|path| *path != root) })
@@ -602,32 +602,46 @@ pub(crate) fn broken<'document>(document: &'document Document, declared: &'docum
         .map(|environment| {
             let within = Subject::from(&environment.id);
             let containers = Occurrences::new(environment.containers.iter().map(|container| (&container.id, container)));
-            let (answering, misnamed): (Vec<_>, Vec<_>) = environment.routes.iter().map(|route| environment.route_address(route).map(|name| (route, name))).partition_result();
-            let zoneless = answering.iter().any(|(_, name)| name.is_none()).then(|| unhonored(within.clone(), Field::Routes, By::NoZone, &Subject::Backend));
-            let addressed = answering.into_iter().filter_map(|(route, name)| name.map(|resolved| (route, resolved))).collect::<Vec<_>>();
-            let edge = addressed.iter().filter_map(|routed| {
-                let route = routed.0;
+            let (raw, misnamed): (Vec<_>, Vec<_>) = environment.routes.iter().partition_map(|route| match environment.route_address(route) {
+                Ok(resolved) => itertools::Either::Left((route, resolved)),
+                Err(refusal) => itertools::Either::Right((route, refusal)),
+            });
+            let (addressed, zoneless_routes): (Vec<_>, Vec<_>) = raw.into_iter().partition_map(|(route, name)| match name {
+                Some(resolved) => itertools::Either::Left((route, resolved)),
+                None => itertools::Either::Right(route),
+            });
+            let zoneless = (!zoneless_routes.is_empty()).then(|| unhonored(within.clone(), Field::Routes, By::NoZone, &Subject::Backend));
+            let (misnamed_routes, misnamed): (Vec<_>, Vec<_>) = misnamed.into_iter().unzip();
+            let zoned = addressed
+                .iter()
+                .map(|routed| (routed.0, address(routed)))
+                .chain(misnamed_routes.into_iter().filter_map(|route| {
+                    let zone = route.zone.as_ref().or(environment.zone.as_ref())?;
+                    Some((route, Subject::from(Row::Route { zone: zone.id().clone(), subdomain: route.subdomain.clone(), path: route.path.clone().filter(|path| *path != root) })))
+                }))
+                .collect::<Vec<_>>();
+            let edge = zoned.iter().filter_map(|(route, at)| {
                 let zone = route.zone.as_ref().or(environment.zone.as_ref());
                 (route.edge.is_some() && !(route.visibility == Visibility::Public && matches!(zone, Some(Zone::Cloudflare(_)))))
-                    .then(|| unhonored(address(routed), Field::Edge, By::TunnelAuthority, &within))
+                    .then(|| unhonored(at.clone(), Field::Edge, By::TunnelAuthority, &within))
             });
-            let unported = addressed.iter().filter_map(|routed| {
-                let at = address(routed);
-                let ported = match &routed.0.target {
-                    Target::Process(reference) => process_of(environment, at.clone(), reference).map(|found| found.map(|(app, process)| app.serving_port(process).is_some())),
-                    Target::Container(id) => match containers.get(id) {
-                        Lookup::Missing => Err(Refusal::Unresolved { subject: at.clone(), names: Subject::from(id), within: Box::new(within.clone()) }),
-                        Lookup::Ambiguous => Ok(None),
-                        Lookup::Found(container) => Ok(Some(container.port.is_some())),
-                    },
-                    Target::Identity => Ok(Some(true)),
-                };
-                match ported {
+            let target_port = |at: Subject, target: &Target| match target {
+                Target::Process(reference) => process_of(environment, at, reference).map(|found| found.map(|(app, process)| app.serving_port(process).is_some())),
+                Target::Container(id) => match containers.get(id) {
+                    Lookup::Missing => Err(Refusal::Unresolved { subject: at, names: Subject::from(id), within: Box::new(within.clone()) }),
+                    Lookup::Ambiguous => Ok(None),
+                    Lookup::Found(container) => Ok(Some(container.port.is_some())),
+                },
+                Target::Identity => Ok(Some(true)),
+            };
+            let unported = zoned
+                .iter()
+                .filter_map(|(route, at)| match target_port(at.clone(), &route.target) {
                     Ok(Some(true) | None) => None,
-                    Ok(Some(false)) => Some(unhonored(at, Field::Target, By::Port, &within)),
+                    Ok(Some(false)) => Some(unhonored(at.clone(), Field::Target, By::Port, &within)),
                     Err(refused) => Some(refused),
-                }
-            });
+                })
+                .chain(zoneless_routes.into_iter().filter_map(|route| target_port(within.clone(), &route.target).err()));
             let directories =
                 addressed.iter().filter(|(route, _)| matches!(route.target, Target::Identity)).map(|(route, target)| ((route.visibility, &target.fqdn), target)).collect::<BTreeMap<_, _>>();
             let hosts = repeated(addressed.iter().map(|routed| ((routed.0.visibility, &routed.1.fqdn), address(routed))));
@@ -637,7 +651,7 @@ pub(crate) fn broken<'document>(document: &'document Document, declared: &'docum
                     Refusal::Duplicate { subject: subject.into(), by }
                 })
             });
-            let paths = addressed.iter().filter(|(route, _)| route.path.as_ref().is_some_and(HttpPath::has_query)).map(|routed| unhonored(address(routed), Field::RoutePath, By::RouteQuery, &within));
+            let paths = zoned.iter().filter(|(route, _)| route.path.as_ref().is_some_and(HttpPath::has_query)).map(|(_, at)| unhonored(at.clone(), Field::RoutePath, By::RouteQuery, &within));
             let route_faults = zoneless.into_iter().chain(misnamed).chain(edge).chain(unported).chain(claimed).chain(paths).collect::<Vec<_>>();
             let overlapping_routes =
                 grouped::<_, _, Vec<_>>(addressed.iter().map(|routed| ((routed.0.visibility, &routed.1.fqdn, routed.0.path.as_ref().filter(|path| **path != root)), [address(routed)])))
@@ -655,14 +669,16 @@ pub(crate) fn broken<'document>(document: &'document Document, declared: &'docum
             let scrapes = duplicates(environment.prometheus.iter().map(|scrape| Subject::Scrape(scrape.service.clone())), within.clone())
                 .chain(duplicates(environment.prometheus.iter().map(|scrape| Subject::ScrapeEndpoint(scrape.endpoint.to_string())), within.clone()));
             let declaring = kept(&within, &environment.containers, &environment.daemons).chain(listed).chain(scrapes);
+            let env_queues = apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).flat_map(queued).collect::<BTreeSet<_>>();
             let served = environment.instances.iter().flat_map(|instance| instance.serves.iter().flatten().collect::<BTreeSet<_>>().into_iter().map(move |serve| (instance, serve)));
             let serving = served.filter_map(|(instance, serve)| {
                 let subject = Subject::from(&instance.id);
                 match serve {
                     Serve::App(app) => found(declared, environment, &subject, app).err(),
-                    Serve::Queue(name) if !requested.contains(name) =>
-                        Some(Refusal::Unresolved { subject, names: Subject::Owner(Owner::Backend { name: name.clone() }), within: Box::new(Subject::Backend) }),
-                    Serve::Queue(_) => None,
+                    Serve::Queue(name) => (!env_queues.contains(name)).then(|| {
+                        let scope = if backend_queues.contains(name) { within.clone() } else { Subject::Backend };
+                        Refusal::Unresolved { subject, names: Subject::Owner(Owner::Backend { name: name.clone() }), within: Box::new(scope) }
+                    }),
                 }
             });
             let daemons = environment.daemons.iter().map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
@@ -741,6 +757,8 @@ pub(crate) fn broken<'document>(document: &'document Document, declared: &'docum
     let taken = repeated(held).into_iter().map(|(name, by)| Refusal::Duplicate { subject: Subject::Secret(Secret::Named(name)), by });
     stated.chain(machines).chain(records).chain(taken).chain(refused.into_iter().flatten())
 }
+
+fn queued(app: &App) -> impl Iterator<Item = &Name> { app.needs.values().filter(|request| request.queue_role().is_some()).filter_map(shared) }
 
 fn found<'document>(declared: &Occurrences<'document, Id<{ Kind::App }>, App>, environment: &Environment, subject: &Subject, app: &Id<{ Kind::App }>) -> Result<Option<&'document App>, Refusal> {
     let unresolved = |scope: Subject| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(app), within: Box::new(scope) };

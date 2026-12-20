@@ -86,9 +86,9 @@ impl<'de> Deserialize<'de> for PositiveDuration {
     where D: Deserializer<'de> {
         let span = Span::deserialize(deserializer)?;
         match span.to_duration(SpanRelativeTo::days_are_24_hours()) {
+            Ok(length) if !length.is_positive() => Err(serde::de::Error::custom(format_args!("`{span:#}` is not above zero"))),
             Ok(length) if length.unsigned_abs() > Self::MOST => Err(serde::de::Error::custom(format_args!("`{span:#}` exceeds {} microseconds", Self::MOST.as_micros()))),
-            Ok(length) if length.is_positive() => Self::new(length.unsigned_abs()).ok_or_else(|| serde::de::Error::custom(format_args!("`{span:#}` holds a part of a microsecond"))),
-            Ok(_) => Err(serde::de::Error::custom(format_args!("`{span:#}` is not above zero"))),
+            Ok(length) => Self::new(length.unsigned_abs()).ok_or_else(|| serde::de::Error::custom(format_args!("`{span:#}` holds a part of a microsecond"))),
             Err(source) => Err(serde::de::Error::custom(format_args!("`{span:#}` has no fixed length: {source}"))),
         }
     }

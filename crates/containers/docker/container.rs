@@ -4,8 +4,8 @@ use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerState, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, ImageConfig, ImageInspect, Mount, MountType, NetworkingConfig,
-    RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerInspectResponse, ContainerState, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, ImageConfig, ImageInspect, Mount, MountType, MountVolumeOptions,
+    NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
@@ -180,15 +180,19 @@ pub fn wanted(
     observed: &[ContainerInspectResponse],
     records: &BTreeMap<String, crate::deadline::Record>,
 ) -> Result<Wanted, DockerError> {
-    let named_as = name(project, container.id.name());
-    let expiry = Expiry::declared(project, &container.id, container.lifetime);
-    let replaced = observed.iter().find(|held| {
-        let labels = crate::rollout::container_labels(held);
-        named(held) == Some(named_as.as_str()) && crate::project::belongs(labels, project) && Expiry::observed(labels).is_none_or(|existing| Some(&existing) == expiry.as_ref())
-    });
-    let held = replaced.and_then(|held| crate::deadline::due(held.id.as_ref().and_then(|id| records.get(id)), crate::rollout::container_labels(held)));
     let deadline = match &container.lifetime {
-        Lifetime::Expiring { time, renew: _ } => Some(held.map_or_else(|| now.checked_add(*time.as_ref()), Ok)?),
+        Lifetime::Expiring { time, renew: _ } => {
+            let named_as = name(project, container.id.name());
+            let expiry = Expiry::declared(project, &container.id, container.lifetime);
+            let replaced = observed.iter().find(|held| {
+                let labels = crate::rollout::container_labels(held);
+                named(held) == Some(named_as.as_str())
+                    && crate::project::belongs(labels, project)
+                    && labelled(labels, Label::Expiry).is_none_or(|_| Expiry::observed(labels) == expiry)
+            });
+            let held = replaced.and_then(|held| crate::deadline::due(held.id.as_ref().and_then(|id| records.get(id)), crate::rollout::container_labels(held)));
+            Some(held.map_or_else(|| now.checked_add(*time.as_ref()), Ok)?)
+        }
         Lifetime::Ephemeral | Lifetime::Stable => None,
     };
     created(project, container, ContainerCreateBody::default(), gateway, image, deadline, &nev![network(project).name])
@@ -224,14 +228,15 @@ fn runtime_drift(wanted: &ContainerCreateBody, held: &ContainerInspectResponse, 
     let observed = actual.env.as_deref().unwrap_or_default();
     let environment = if let Some(defaults) = image {
         let overridden = requested.iter().map(|entry| environment_key(entry)).collect::<BTreeSet<_>>();
-        let inherited = defaults.env.iter().flatten().filter(|entry| !overridden.contains(environment_key(entry)));
-        let expected = requested.iter().chain(inherited).into_group_map_by(|entry| environment_key(entry));
+        let active_requested = requested.iter().filter(|entry| entry.contains('='));
+        let inherited = defaults.env.iter().flatten().filter(|entry| entry.contains('=') && !overridden.contains(environment_key(entry)));
+        let expected = active_requested.chain(inherited).into_group_map_by(|entry| environment_key(entry));
         let observed = observed.iter().into_group_map_by(|entry| environment_key(entry));
         expected == observed
     } else {
-        requested.iter().all(|entry| observed.contains(entry))
+        requested.iter().all(|entry| if entry.contains('=') { observed.contains(entry) } else { !observed.iter().any(|live| environment_key(live) == entry.as_str()) })
     };
-    let entry = wanted.entrypoint.as_deref().or_else(|| image.map(|defaults| defaults.entrypoint.as_deref().unwrap_or_default()));
+    let entry = wanted.entrypoint.as_deref().filter(|words| !words.is_empty()).or_else(|| image.map(|defaults| defaults.entrypoint.as_deref().unwrap_or_default()));
     let observed_entry = actual.entrypoint.as_deref().unwrap_or_default();
     let entrypoint = entry.map(|words| if matches!(words, [word] if word.is_empty()) { &[][..] } else { words });
     let command = wanted.cmd.as_deref().filter(|words| !words.is_empty()).or_else(|| match wanted.entrypoint.as_deref() {
@@ -255,14 +260,14 @@ fn runtime_drift(wanted: &ContainerCreateBody, held: &ContainerInspectResponse, 
                 && defaults_agree(desired.tmpfs_options.as_ref(), live.tmpfs_options.as_ref())
                 && defaults_agree(desired.image_options.as_ref(), live.image_options.as_ref())
                 && desired.consistency.as_deref().unwrap_or_default() == live.consistency.as_deref().unwrap_or_default()
-                && desired.volume_options.as_ref().is_none_or(|options| {
-                    live.volume_options.as_ref().is_some_and(|live| {
-                        options.no_copy.is_none_or(|flag| live.no_copy.unwrap_or(false) == flag)
-                            && options.subpath == live.subpath
-                            && options.driver_config == live.driver_config
-                            && options.labels == live.labels
-                    })
-                })
+                && {
+                    let unset = MountVolumeOptions::default();
+                    let (desired_options, live_options) = (desired.volume_options.as_ref().unwrap_or(&unset), live.volume_options.as_ref().unwrap_or(&unset));
+                    desired_options.no_copy.is_none_or(|flag| live_options.no_copy.unwrap_or(false) == flag)
+                        && desired_options.subpath == live_options.subpath
+                        && desired_options.driver_config == live_options.driver_config
+                        && desired_options.labels == live_options.labels
+                }
         };
         let volumes = image.and_then(|defaults| defaults.volumes.as_deref()).unwrap_or_default();
         let mounted = mounts.iter().all(|desired| attached.iter().any(|live| bound(desired, live)))
@@ -276,11 +281,11 @@ fn runtime_drift(wanted: &ContainerCreateBody, held: &ContainerInspectResponse, 
         let live_mounts = held.mounts.as_ref().is_none_or(|live_mounts| {
             mounts.iter().filter(|mount| matches!(mount.typ, Some(MountType::VOLUME | MountType::BIND))).all(|desired| {
                 live_mounts.iter().any(|live| {
-                    let source = match desired.typ {
-                        Some(MountType::VOLUME) => &live.name,
-                        _ => &live.source,
+                    let (kind, source) = match desired.typ {
+                        Some(MountType::VOLUME) => ("volume", &live.name),
+                        _ => ("bind", &live.source),
                     };
-                    &desired.source == source && desired.target == live.destination && desired.read_only.unwrap_or(false) != live.rw.unwrap_or(true)
+                    live.typ.as_deref() == Some(kind) && &desired.source == source && desired.target == live.destination && desired.read_only.unwrap_or(false) != live.rw.unwrap_or(true)
                 })
             })
         });
@@ -355,15 +360,20 @@ fn runtime_drift(wanted: &ContainerCreateBody, held: &ContainerInspectResponse, 
     let health_field = |declared: Option<i64>, inherited, active| declared.or(inherited).is_none_or(|expected| active == Some(expected));
     let normalize = |duration: Option<i64>| duration.filter(|&value| value != 0);
     let health = match (expected_health, image_health, actual_health) {
+        (None, None, Some(effective)) if image.is_some() => effective.test.as_deref().is_none_or(<[String]>::is_empty),
         (None, None, _) => true,
         (declared, inherited, Some(effective)) => {
             let test = declared.and_then(|config| config.test.as_ref()).filter(|words| !words.is_empty()).or_else(|| inherited.and_then(|config| config.test.as_ref()));
-            test.is_none_or(|test| effective.test.as_ref() == Some(test))
-                && health_field(normalize(declared.and_then(|config| config.interval)), normalize(inherited.and_then(|config| config.interval)), normalize(effective.interval))
-                && health_field(normalize(declared.and_then(|config| config.timeout)), normalize(inherited.and_then(|config| config.timeout)), normalize(effective.timeout))
-                && health_field(normalize(declared.and_then(|config| config.retries)), normalize(inherited.and_then(|config| config.retries)), normalize(effective.retries))
-                && health_field(normalize(declared.and_then(|config| config.start_period)), normalize(inherited.and_then(|config| config.start_period)), normalize(effective.start_period))
-                && health_field(normalize(declared.and_then(|config| config.start_interval)), normalize(inherited.and_then(|config| config.start_interval)), normalize(effective.start_interval))
+            match test.map(Vec::as_slice) {
+                Some([word]) if word == "NONE" => matches!(effective.test.as_deref(), Some([active]) if active == "NONE"),
+                _ =>
+                    test.is_none_or(|test| effective.test.as_ref() == Some(test))
+                        && health_field(normalize(declared.and_then(|config| config.interval)), normalize(inherited.and_then(|config| config.interval)), normalize(effective.interval))
+                        && health_field(normalize(declared.and_then(|config| config.timeout)), normalize(inherited.and_then(|config| config.timeout)), normalize(effective.timeout))
+                        && health_field(normalize(declared.and_then(|config| config.retries)), normalize(inherited.and_then(|config| config.retries)), normalize(effective.retries))
+                        && health_field(normalize(declared.and_then(|config| config.start_period)), normalize(inherited.and_then(|config| config.start_period)), normalize(effective.start_period))
+                        && health_field(normalize(declared.and_then(|config| config.start_interval)), normalize(inherited.and_then(|config| config.start_interval)), normalize(effective.start_interval)),
+            }
         }
         (_, _, None) => false,
     };
@@ -431,36 +441,46 @@ pub fn created<I>(
         None => None,
     };
     let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();
-    let extra_hosts = match gateway {
-        Gateway::Bridge(address) => Some(vec![format!("{HOST_ALIAS}:{address}")]),
+    let mut base_host = base.host_config.unwrap_or_default();
+    let host_entry = match gateway {
+        Gateway::Bridge(address) => Some(format!("{HOST_ALIAS}:{address}")),
         Gateway::Native => None,
     };
+    let overrides_host = host_entry.is_some();
+    let extra_hosts = base_host
+        .extra_hosts
+        .take()
+        .into_iter()
+        .flatten()
+        .filter(|entry| !overrides_host || entry.split_once(':').map(|(host, _)| host) != Some(HOST_ALIAS))
+        .chain(host_entry)
+        .collect::<Vec<_>>();
     let policy = match restart {
         Restart::Never => RestartPolicyNameEnum::NO,
         Restart::OnFailure => RestartPolicyNameEnum::ON_FAILURE,
         Restart::Always => RestartPolicyNameEnum::UNLESS_STOPPED,
     };
-    let retries = match attempts {
-        Attempts::Count(count) => i64::from(count.get()),
-        Attempts::Unlimited => 0,
+    let retries = match (restart, attempts) {
+        (Restart::OnFailure, Attempts::Count(count)) => i64::from(count.get()),
+        _ => 0,
     };
     let body = ContainerCreateBody {
         image: Some(image.name.clone()),
         env: (!env.is_empty()).then_some(env),
-        cmd: command.as_ref().map(|command| command.iter().cloned().collect()),
+        cmd: command.as_ref().map(|command| command.iter().cloned().collect()).or(base.cmd),
         healthcheck: base.healthcheck.or_else(|| Some(unchecked())),
-        stop_signal: signal.map(|signal| format!("SIG{signal}")),
+        stop_signal: signal.map(|signal| format!("SIG{signal}")).or(base.stop_signal),
         stop_timeout: Some(stop.seconds()),
         networking_config: Some(NetworkingConfig {
             endpoints_config: Some(networks.iter().map(|joined| (joined.clone(), EndpointSettings { aliases: Some(vec![id.name().to_string()]), ..EndpointSettings::default() })).collect()),
         }),
         host_config: Some(HostConfig {
             restart_policy: Some(RestartPolicy { name: Some(policy), maximum_retry_count: Some(retries) }),
-            auto_remove,
+            auto_remove: auto_remove.or(base_host.auto_remove),
             log_config: Some(log_config(*logs)),
             network_mode: Some(networks.first().clone()),
-            extra_hosts,
-            ..base.host_config.unwrap_or_default()
+            extra_hosts: (!extra_hosts.is_empty()).then_some(extra_hosts),
+            ..base_host
         }),
         ..base
     };

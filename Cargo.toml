@@ -76,6 +76,7 @@ hex.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 hyper.workspace = true
 jsonrpsee-types.workspace = true
+microlp.workspace = true
 nodejs-semver.workspace = true
 oci-client.workspace = true
 oci-spec.workspace = true
@@ -139,6 +140,7 @@ zirbana-codegen = { path = "crates/interface/codegen", default-features = false,
 zirbana-deployment = { path = "crates/reconciliation/deployment", version = "=0.0.0" }
 zirbana-docker = { path = "crates/containers/docker", version = "=0.0.0" }
 zirbana-document = { path = "crates/interface/document", version = "=0.0.0" }
+zirbana-files = { path = "crates/hosts/files", version = "=0.0.0" }
 zirbana-image = { path = "crates/containers/image", version = "=0.0.0" }
 zirbana-machine = { path = "crates/hosts/machine", version = "=0.0.0" }
 zirbana-metrics = { path = "crates/observation/metrics", version = "=0.0.0" }
@@ -211,12 +213,14 @@ jiff = { version = "1.0.3", default-features = false, features = ["alloc"] }
 
 atomic-write-file = { version = "0.3.1", default-features = false }
 fs-err = { version = "3.3.2", default-features = false }
-ignore = { version = "0.4.35", default-features = false }
+walkdir = { version = "3.1.1", default-features = false }
 
 # --- [GIT]
 
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "status"] }
 gix-hash = { version = "0.29.0", default-features = false, features = ["sha1", "sha256"] }
+gix-validate = "0.13.2"
+glob = "0.3.4"
 octocrab = { version = "=0.55.6", default-features = false, features = ["default-client", "rustls", "rustls-aws-lc-rs", "timeout"] }
 
 # --- [BUILD]
@@ -574,7 +578,7 @@ missing_crate_level_docs = "allow"
 # --- [PROFILES] -------------------------------------------------------------------------
 
 [profile.dev]
-opt-level = "s"
+opt-level = "z"
 debug = "line-tables-only"
 split-debuginfo = "packed"
 incremental = false

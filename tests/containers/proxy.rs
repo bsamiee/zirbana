@@ -19,7 +19,13 @@ fn bucket_exemptions_belong_to_one_listener_and_one_path_segment() -> Result<(),
     let routes = config.pointer("/http/routers").and_then(Value::as_object).ok_or(Failure::Unfronted)?;
     let routing = routes
         .values()
-        .map(|route| (route["rule"].as_str(), route["service"].as_str(), route["entryPoints"][0].as_str(), route["priority"].as_u64(), route.get("middlewares").is_some()))
+        .map(|route| {
+            let listener = route.get("entryPoints").and_then(Value::as_array).and_then(|entries| match entries.as_slice() {
+                [entry] => entry.as_str(),
+                _ => None,
+            });
+            (route["rule"].as_str(), route["service"].as_str(), listener, route["priority"].as_u64(), route.get("middlewares").is_some())
+        })
         .collect::<BTreeSet<_>>();
     assert_eq!(
         (routes.len(), routing),
@@ -44,7 +50,7 @@ fn removing_a_bucket_exemption_waits_for_the_file_provider_to_drop_its_route() -
     assert_eq!((media.changed(Some(&written))?, empty.changed(Some(&written))?, empty.changed(Some(&[]))?), (None, Some(Vec::new()), None));
 
     let active = |status, listener, service: &str, middlewares: &[&str]| {
-        serde_json::from_value::<Observed>(json!({
+        serde_path_to_error::deserialize::<_, Observed>(json!({
             "routers": {
                 "object-storage_bucket_media@file": {
                     "using": [listener],
@@ -65,7 +71,7 @@ fn removing_a_bucket_exemption_waits_for_the_file_provider_to_drop_its_route() -
     assert!(!media.buckets_loaded(&active("enabled", "object-storage", "archive@file", &[])?));
     assert!(!media.buckets_loaded(&active("enabled", "object-storage", "object-storage@file", &["object-storage_writes@file"])?));
 
-    let unrelated: Observed = serde_json::from_value(json!({
+    let unrelated: Observed = serde_path_to_error::deserialize(json!({
         "routers": {
             "object-storage@file": {"status": "enabled"},
             "object-storage_bucket_media@docker": {"status": "enabled"}

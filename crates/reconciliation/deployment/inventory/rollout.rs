@@ -104,7 +104,8 @@ struct Machine<'host> {
 impl Machine<'_> {
     fn running(&self, unit: &str) -> Option<&bollard::models::ContainerInspectResponse> {
         self.observed.containers.iter().find(|held| {
-            held.name.as_ref().is_some_and(|name| name.trim_start_matches('/') == unit) && held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true))
+            held.name.as_ref().is_some_and(|name| name.trim_start_matches('/') == unit)
+                && held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true))
         })
     }
 
@@ -173,7 +174,8 @@ impl Machine<'_> {
         let file = read(&self.docker, id, LIMITS).await?;
         let remote = postgres_port(stored, instance, POOLER_PORT)?;
         let admin = postgres_admin(stored, instance)?;
-        let loaded = self.forwarded(remote, async |port| pooler::active(port, admin, file.as_deref()).await).await?;
+        let Some(file) = file.filter(|bytes| !bytes.is_empty()) else { return Ok(Some(false)) };
+        let loaded = self.forwarded(remote, async |port| pooler::active(port, admin, Some(file.as_slice())).await).await?;
         Ok(Some(loaded.is_some()))
     }
 

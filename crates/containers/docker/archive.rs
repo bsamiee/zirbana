@@ -1,5 +1,4 @@
 use std::io;
-use std::path::{Component, Path};
 
 use bollard::body_try_stream;
 use bollard::container::PathStatResponse;
@@ -54,7 +53,7 @@ impl Docker {
     pub async fn download_archive(&self, container: &str, path: &str, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, DockerError> {
         let download = self.download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other);
         let mut input = StreamReader::new(download);
-        tokio::io::copy(&mut input, output).await.map_err(|source| source.downcast::<Error>().map_or_else(DockerError::from, DockerError::from))
+        tokio::io::copy(&mut input, output).await.map_err(classify)
     }
 
     pub async fn upload_archive(&self, container: &str, root: &str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {
@@ -63,20 +62,27 @@ impl Docker {
     }
 
     pub async fn put_files<'file>(&self, container: &str, root: &str, files: impl IntoIterator<Item = Entry<'file>, IntoIter: Send> + Send) -> Result<(), DockerError> {
+        let entries = files
+            .into_iter()
+            .map(|Entry { path, mode, uid, gid, content }| {
+                let path = relative(path).ok_or_else(|| DockerError::InvalidContainerPath { path: path.to_owned() })?;
+                let size = u64::try_from(content.len()).map_err(io::Error::other)?;
+                Ok(TarRegularFile::new(path, size, content).with_mode(mode).with_uid(uid).with_gid(gid))
+            })
+            .collect::<Result<Vec<_>, DockerError>>()?;
         let (reader, writer) = duplex(64 * 1024);
         let write = async {
             let mut archive = TarWriter::new(writer);
-            for Entry { path, mode, uid, gid, content } in files {
-                let path = relative(path).ok_or_else(|| DockerError::InvalidContainerPath { path: path.to_owned() })?;
-                let size = u64::try_from(content.len()).map_err(io::Error::other)?;
-                let file = TarRegularFile::new(path, size, content).with_mode(mode).with_uid(uid).with_gid(gid);
+            for file in entries {
                 archive.write(TarEntry::File(file)).await?;
             }
             Ok::<_, DockerError>(archive.finish().await?)
         };
         let upload = self.upload_archive(container, root, reader);
-        let (written, uploaded) = future::join(write, upload).await;
-        DockerError::cleaned(uploaded, written)
+        match future::join(write, upload).await {
+            (Err(DockerError::Io(pipe)), Err(failure)) if pipe.kind() == io::ErrorKind::BrokenPipe => Err(failure),
+            (written, uploaded) => DockerError::cleaned(uploaded, written),
+        }
     }
 
     pub async fn replace_file(&self, container: &str, entry: Entry<'_>, mode: WriteMode) -> Result<(), DockerError> { replaced(self, container, entry, mode).await }
@@ -84,7 +90,7 @@ impl Docker {
 
 fn relative(path: &str) -> Option<&str> {
     let relative = path.trim_start_matches('/');
-    (!relative.is_empty() && !relative.ends_with('/') && Path::new(relative).components().all(|part| matches!(part, Component::Normal(_)))).then_some(relative)
+    (!relative.contains('\0') && relative.split('/').all(|part| !part.is_empty() && part != "." && part != "..")).then_some(relative)
 }
 
 const fn plain(stat: &PathStatResponse) -> bool {

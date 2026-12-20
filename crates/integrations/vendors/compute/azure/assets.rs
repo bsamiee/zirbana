@@ -40,6 +40,7 @@ pub(in crate::compute) async fn find(manager: &ResourceManager, spec: &VirtualMa
                         None => Ok(None),
                     },
                     |held: Resource<Volume>| {
+                        require_location(held.location.as_deref(), &spec.region)?;
                         let properties = held.properties.as_ref().ok_or_else(|| missing("snapshot properties"))?;
                         let immutable = properties.unique_id.as_deref().ok_or_else(|| missing("snapshot unique ID"))?;
                         let id = held.id.as_deref().ok_or_else(|| missing("snapshot ARM ID"))?;
@@ -57,7 +58,8 @@ pub(in crate::compute) async fn find(manager: &ResourceManager, spec: &VirtualMa
                         None => Ok(None),
                     },
                     |held: Resource<Image>| {
-                        let owner = held.tag(ALLOCATION_LABEL).ok_or_else(|| missing("image ownership identity"))?;
+                        require_location(held.location.as_deref(), &spec.region)?;
+                        let owner = held.tag(ALLOCATION_LABEL).filter(|tag| !tag.is_empty()).ok_or_else(|| missing("image ownership identity"))?;
                         let id = held.id.as_deref().ok_or_else(|| missing("image ARM ID"))?;
                         let properties = held.properties.as_ref().ok_or_else(|| missing("image properties"))?;
                         Ok(resource(id, owner, properties.provisioning_state == Some(PollerStatus::Succeeded), Details::Image).owned(owner.parse().ok()))
@@ -70,29 +72,40 @@ pub(in crate::compute) async fn find(manager: &ResourceManager, spec: &VirtualMa
                 Lookup::Attempt(attempt) => addresses::recover(manager, location, attempt).await?,
             };
             let Some(held) = found else { return Ok(None) };
+            require_location(held.location.as_deref(), &spec.region)?;
             let id = held.id.as_deref().ok_or_else(|| missing("public address ARM ID"))?;
             let properties = held.properties.as_ref().ok_or_else(|| missing("public address properties"))?;
             let owner = held.tag(ALLOCATION_LABEL).and_then(|tag| tag.parse().ok());
             let immutable = properties.resource_guid.as_deref().ok_or_else(|| missing("public address resource GUID"))?;
             let ip = properties.ip_address.as_deref().map(str::parse).transpose().map_err(sdk(Provider::Azure, "decode the public address"))?;
-            let attached = properties
-                .ip_configuration
-                .as_ref()
-                .and_then(|configuration| configuration.id.as_deref())
-                .and_then(|resource| resource.rsplit_once('/').and_then(|(parent, _)| parent.rsplit_once('/')));
-            let assigned = match attached {
-                Some((nic, hierarchy)) if hierarchy.eq_ignore_ascii_case("ipConfigurations") => {
-                    let interface = network_interface(manager, spec, nic).await?;
-                    interface
-                        .properties
-                        .and_then(|assignment| assignment.virtual_machine)
-                        .and_then(|vm| vm.id)
-                        .map(|machine| Attachment { machine, interface: Some(nic.to_owned()) })
-                        .into_iter()
-                        .collect()
+            let ip_config =
+                properties.ip_configuration.as_ref().map(|configuration| configuration.id.as_deref().ok_or_else(|| missing("public address IP configuration ID"))).transpose()?;
+            let mut assigned = match ip_config {
+                Some(target) => {
+                    let attached = target
+                        .rsplit_once('/')
+                        .and_then(|(parent, _)| parent.rsplit_once('/'))
+                        .filter(|(_, hierarchy)| hierarchy.eq_ignore_ascii_case("ipConfigurations"))
+                        .and_then(|(nic, _)| arm(&spec.subscription, nic, "Microsoft.Network", "networkInterfaces", NETWORK_API).ok().map(|url| (nic, url)));
+                    match attached {
+                        Some((nic, url)) => {
+                            let interface: Resource<NetworkInterface> = manager.get(url).await?;
+                            let machine = interface.properties.and_then(|assignment| assignment.virtual_machine).and_then(|vm| vm.id).unwrap_or_else(|| nic.to_owned());
+                            vec![Attachment { machine, interface: Some(nic.to_owned()) }]
+                        }
+                        None => vec![Attachment { machine: target.to_owned(), interface: None }],
+                    }
                 }
-                _ => Vec::new(),
+                None => Vec::new(),
             };
+            assigned.extend(
+                properties
+                    .nat_gateway
+                    .as_ref()
+                    .map(|gateway| gateway.id.as_deref().ok_or_else(|| missing("public address NAT gateway ID")))
+                    .transpose()?
+                    .map(|gateway| Attachment { machine: gateway.to_owned(), interface: None }),
+            );
             Ok(Some(resource(id, immutable, properties.provisioning_state == Some(PollerStatus::Succeeded), Details::Address { ip, assigned }).owned(owner)))
         }
     }
@@ -101,7 +114,7 @@ pub(in crate::compute) async fn find(manager: &ResourceManager, spec: &VirtualMa
 pub(in crate::compute) async fn change(manager: &ResourceManager, spec: &VirtualMachine, group: &str, change: Change<'_>, attempt: Uuid) -> Result<Receipt, VendorsError> {
     let location = (spec.subscription.as_str(), group);
     let locality = (location.0, location.1, spec.region.as_str());
-    let denied = |reason| sdk(Provider::Azure, "resolve the Azure asset operation")(reason);
+    let denied = sdk(Provider::Azure, "resolve the Azure asset operation");
     let changed = |id: &str, native: Option<azure::AzureReceipt>| Receipt { id: Some(id.to_owned()), native: native.map(lifecycle::Receipt::Azure) };
     let created = |native: azure::AzureReceipt| Receipt { id: Some(native.id().to_owned()), native: Some(lifecycle::Receipt::Azure(native)) };
     match change {
@@ -110,14 +123,16 @@ pub(in crate::compute) async fn change(manager: &ResourceManager, spec: &Virtual
         Change::GrowDisk { disk, size, owner } => storage::grow(manager, &spec.subscription, disk, owner, gibibytes(Provider::Azure, size)?, attempt).await.map(|native| changed(&disk.id, native)),
         Change::AttachDisk { disk, machine, slot, owner } => {
             let lun = match slot {
-                Some(DiskSlot::Lun(lun)) => Some(i32::try_from(*lun).map_err(sdk(Provider::Azure, "represent the logical unit number"))?),
+                Some(DiskSlot::Lun(lun)) => Some(disk_lun(*lun)?),
                 None => None,
                 Some(DiskSlot::Device(_)) => return Err(denied("an Azure data disk attachment uses a logical unit number")),
             };
             storage::attachment(manager, spec, machine, disk, owner, storage::AttachmentChange::Attach { lun }, attempt).await.map(|native| changed(&disk.id, native))
         }
-        Change::DetachDisk { disk, machine, owner, .. } =>
-            storage::attachment(manager, spec, machine, disk, owner, storage::AttachmentChange::Detach, attempt).await.map(|native| changed(&disk.id, native)),
+        Change::DetachDisk { disk, machine, interface, owner } => {
+            let lun = interface.map(|value| value.parse::<u32>().map_err(sdk(Provider::Azure, "represent the logical unit number")).and_then(disk_lun)).transpose()?;
+            storage::attachment(manager, spec, machine, disk, owner, storage::AttachmentChange::Detach { lun }, attempt).await.map(|native| changed(&disk.id, native))
+        }
         Change::CaptureSnapshot { disk, owner } => storage::snapshot(manager, disk, owner, locality, attempt).await.map(created),
         Change::CaptureImage { machine } => {
             let url = vm_url(spec, machine.id)?;
@@ -126,18 +141,24 @@ pub(in crate::compute) async fn change(manager: &ResourceManager, spec: &Virtual
         }
         Change::ReserveAddress { family } => addresses::reserve(manager, location, &spec.region, family, attempt).await.map(created),
         Change::AssignAddress { address, machine, interface, .. } | Change::UnassignAddress { address, machine, interface } => {
-            let vm = azure::identified(spec, machine, &vm_url(spec, machine.id)?, manager).await?;
-            let profiles = vm.properties.and_then(|config| config.network_profile).ok_or_else(|| denied("the virtual machine has no network profile"))?;
-            let nic = profiles
-                .network_interfaces
-                .iter()
-                .filter_map(|nic| nic.id.as_deref())
-                .filter(|candidate| interface.is_none_or(|declared| candidate.eq_ignore_ascii_case(declared)))
-                .exactly_one()
-                .map_err(|_| denied("select the virtual machine network interface by ARM ID"))?;
+            fn id_of(candidate: &compute::Interface) -> Option<&str> { candidate.id.as_deref() }
             let (configuration, attach) = match change {
                 Change::AssignAddress { configuration, .. } => (configuration, true),
                 _ => (None, false),
+            };
+            let vm = azure::identified(spec, machine, &vm_url(spec, machine.id)?, manager).await?;
+            let profiles = vm.properties.and_then(|config| config.network_profile).ok_or_else(|| denied("the virtual machine has no network profile"))?;
+            let ambiguous = || denied("select the virtual machine network interface by ARM ID");
+            let nic = match (interface, profiles.network_interfaces.as_slice()) {
+                (Some(declared), list) => list.iter().filter_map(id_of).filter(|candidate| candidate.eq_ignore_ascii_case(declared)).exactly_one().map_err(|_| ambiguous())?,
+                (None, [single]) => id_of(single).ok_or_else(ambiguous)?,
+                (None, list) if attach => list
+                    .iter()
+                    .filter(|candidate| candidate.properties.as_ref().is_some_and(|settings| settings.primary == Some(true)))
+                    .filter_map(id_of)
+                    .exactly_one()
+                    .map_err(|_| ambiguous())?,
+                (None, _) => return Err(ambiguous()),
             };
             addresses::assignment(manager, &spec.subscription, nic, configuration, address, attempt, attach).await.map(|native| changed(&address.id, native))
         }
@@ -148,11 +169,13 @@ async fn compute<T: DeserializeOwned>(manager: &ResourceManager, spec: &VirtualM
     manager.find(&arm(&spec.subscription, id, "Microsoft.Compute", kind, api)?).await
 }
 
-async fn network_interface(manager: &ResourceManager, spec: &VirtualMachine, id: &str) -> Result<Resource<NetworkInterface>, VendorsError> {
-    manager.get(arm(&spec.subscription, id, "Microsoft.Network", "networkInterfaces", NETWORK_API)?).await
-}
-
 async fn describe_disk(manager: &ResourceManager, spec: &VirtualMachine, held: Resource<Volume>) -> Result<assets::Resource, VendorsError> {
+    require_location(held.location.as_deref(), &spec.region)?;
+    spec.zone
+        .as_ref()
+        .is_none_or(|zone| held.zones.contains(zone))
+        .then_some(())
+        .ok_or_else(|| sdk(Provider::Azure, "locate the Azure asset")(format!("found zones [{}], expected zone {}", held.zones.iter().join(", "), spec.zone.as_deref().unwrap_or("none"))))?;
     let id = held.id.as_deref().ok_or_else(|| missing("disk ARM ID"))?;
     let properties = held.properties.as_ref().ok_or_else(|| missing("disk properties"))?;
     let owner = held.tag(ALLOCATION_LABEL).and_then(|tag| tag.parse().ok());
@@ -161,21 +184,32 @@ async fn describe_disk(manager: &ResourceManager, spec: &VirtualMachine, held: R
         .disk_size_bytes
         .or_else(|| properties.disk_size_gb.and_then(|gib| u64::try_from(gib).ok()).map(|gib| bytesize::ByteSize::gib(gib).as_u64()))
         .ok_or_else(|| missing("disk capacity"))?;
-    let attached = join_all(held.managed_by.into_iter().chain(held.managed_by_extended).unique().map(async |machine| {
+    let attached = join_all(held.managed_by.into_iter().chain(held.managed_by_extended).unique_by(|machine| machine.to_ascii_lowercase()).map(async |machine| {
         let current: Resource<compute::VirtualMachine> = manager.get(vm_url(spec, &machine)?).await?;
         let interface = current
             .properties
             .and_then(|machine_properties| machine_properties.storage_profile)
-            .and_then(|storage| storage.data_disks.into_iter().find(|disk| disk.managed_disk.as_ref().and_then(|managed| managed.id.as_deref()).is_some_and(|native| native.eq_ignore_ascii_case(id))))
+            .and_then(|storage| storage.data_disks.into_iter().find(|disk| matches_disk(disk, id)))
             .map(|disk| disk.lun.to_string());
         Ok::<_, VendorsError>(Attachment { machine, interface })
     }))
     .await
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
-    let mut observed = resource(id, immutable, properties.provisioning_state == Some(PollerStatus::Succeeded), Details::Disk { bytes: Some(bytes), attached });
-    observed.owner = owner;
-    Ok(observed)
+    Ok(resource(id, immutable, properties.provisioning_state == Some(PollerStatus::Succeeded), Details::Disk { bytes: Some(bytes), attached }).owned(owner))
+}
+
+fn require_location(location: Option<&str>, region: &str) -> Result<(), VendorsError> {
+    location
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(region))
+        .then_some(())
+        .ok_or_else(|| sdk(Provider::Azure, "locate the Azure asset")(format!("found region {}, expected {region}", location.unwrap_or("none"))))
+}
+
+fn disk_lun(lun: u32) -> Result<i32, VendorsError> { i32::try_from(lun).map_err(sdk(Provider::Azure, "represent the logical unit number")) }
+
+fn matches_disk(disk: &compute::DataDisk, id: &str) -> bool {
+    disk.managed_disk.as_ref().and_then(|managed| managed.id.as_deref()).is_some_and(|native| native.eq_ignore_ascii_case(id))
 }
 
 fn missing(field: &str) -> VendorsError { sdk(Provider::Azure, "observe the Azure asset")(format!("the response omitted {field}")) }
@@ -198,12 +232,21 @@ pub(in crate::compute) async fn retire(manager: &ResourceManager, spec: &Virtual
         Kind::Address => body.properties.as_ref().and_then(|properties| properties.get("resourceGuid").and_then(Value::as_str)),
         Kind::Image => body.tag(ALLOCATION_LABEL),
     };
+    let detached = match kind {
+        Kind::Disk => body.managed_by.is_none() && body.managed_by_extended.is_empty(),
+        Kind::Address => body.properties.as_ref().is_none_or(|properties| ["ipConfiguration", "natGateway"].into_iter().all(|field| properties.get(field).is_none_or(Value::is_null))),
+        Kind::Snapshot | Kind::Image => true,
+    };
     let enough = body.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&identity.id))
         && immutable.is_some_and(|value| value.eq_ignore_ascii_case(&identity.immutable))
-        && body.tag(ALLOCATION_LABEL) == Some(owner.to_string().as_str());
+        && body.tag(ALLOCATION_LABEL) == Some(owner.to_string().as_str())
+        && detached;
     enough.then_some(()).ok_or_else(|| sdk(Provider::Azure, "match the asset before retirement")(identity.id.clone()))?;
     let revision = body.etag.as_deref().or_else(|| response.headers().get_optional_str(&ETAG)).map(Revision::Match);
-    let accepted = manager.mutate("delete the owned asset", Method::Delete, &url, revision, Some(attempt), None::<&Value>).await?;
+    let accepted = match manager.mutate("delete the owned asset", Method::Delete, &url, revision, Some(attempt), None::<&Value>).await {
+        Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => return Ok(Receipt::identified(&identity.id)),
+        result => result?,
+    };
     let native = azure::receipt(&url, &url, &accepted, Some(identity.immutable.clone()), false).map_err(VendorsError::unconfirmed)?;
     Ok(Receipt { id: Some(identity.id.clone()), native: Some(lifecycle::Receipt::Azure(native)) })
 }

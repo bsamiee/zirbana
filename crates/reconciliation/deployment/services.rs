@@ -24,7 +24,7 @@ use zirbana_document::local::Container;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Restart, Start};
 use zirbana_image::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_plan::connection::{Credential, ServiceEndpoint, Serving};
+use zirbana_plan::connection::{Bindings, Credential, ServiceEndpoint, Serving};
 use zirbana_plan::PlanError;
 use zirbana_plan::services::{Instance, Share, ShareKind};
 use zirbana_shares::error::ShareFailure;
@@ -78,8 +78,7 @@ impl SchemaInputs {
         let inputs = requested.into_iter().filter_map(|(instance, owner, sql)| {
             let files = Arc::clone(files.get(sql.folder.as_path())?);
             let declaration = Declaration { files: &files, allow: &sql.allow };
-            let content = declaration.digest();
-            let digest = zirbana_shares::postgres::structure::digest(iter::once(content.as_bytes()).chain(sql.allow.iter().map(String::as_bytes)));
+            let digest = declaration.input_digest();
             Some((instance.clone(), [(owner.clone(), Arc::new(SchemaInput { files, source: sql.clone(), digest }))]))
         });
         (Self(zirbana_document::error::grouped(inputs)), failed)
@@ -96,6 +95,7 @@ struct Request<'definition> {
     share: &'definition Share,
     schema: Option<Arc<SchemaInput>>,
     work: Vec<Row>,
+    transfers: usize,
     sender_replicas: BTreeMap<String, usize>,
 }
 
@@ -111,6 +111,7 @@ impl Request<'_> {
             folder: self.schema.as_deref().map(SchemaInput::declaration),
             replicas: share.replicas,
             work: &self.work,
+            transfers: self.transfers,
             sender_replicas: &self.sender_replicas,
         })
     }
@@ -185,6 +186,7 @@ impl<'definition> Services<'definition> {
         bound: NonZero<usize>,
         inputs: &SchemaInputs,
     ) -> Result<Self, DeploymentError> {
+        let transfers = Bindings::new(instances).transfer_counts();
         let unlocked = instances
             .iter()
             .filter(|part| interface(part.category).routing == Routing::Proxied)
@@ -222,7 +224,7 @@ impl<'definition> Services<'definition> {
                         ShareKind::Identity(_) => return Err(DriverError::Unshared { owner: share.owner.clone(), category }),
                         ShareKind::Bucket(_) | ShareKind::Prefix => (None, (Vec::new(), BTreeMap::new())),
                     };
-                    Ok(Request { share, schema, work, sender_replicas })
+                    Ok(Request { share, schema, work, transfers: transfers.get(&share.owner).copied().unwrap_or_default(), sender_replicas })
                 })
                 .partition_result();
             failures.extend(errors);
@@ -234,7 +236,7 @@ impl<'definition> Services<'definition> {
             let installation = (member == Member::Postgres)
                 .then(|| Installation::requested(databases))
                 .transpose()
-                .map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
+                .map_err(|error| DeploymentError::Unsupported { target: instance.clone(), reason: error.to_string() })?;
             entries.push(Service { source, form, volume, installation, requests });
         }
         NEVec::try_from_vec(failures).map_or(Ok(Self { project, bound, entries, unlocked, postgres }), |errors| Err(DeploymentError::Driver(errors)))
@@ -279,8 +281,7 @@ impl<'definition> Services<'definition> {
     pub(crate) async fn changes(
         &self,
         record: &Record,
-        host: &Host,
-        (docker, daemon): (&Docker, &Daemon),
+        (host, docker, daemon): (&Host, &Docker, &Daemon),
         (containers, ingress, private): (&[Container<Keep<Start, Restart, NonZero<u16>>>], Option<ContainerScope<'_>>, Option<&crate::network::connectivity::Publications>),
         mut observed: ProjectObservation,
         lifetime: PartLifetime<'_>,
@@ -317,7 +318,7 @@ impl<'definition> Services<'definition> {
         let reloads = postgres::configure(docker, &mut parts, &mut observed, servers, self.bound).await?;
         observed.retained_containers.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
         let origin = ingress.and_then(|scope| Some((scope.origin?, scope.routed)));
-        let (pulled, changes) = steps(self.project, (containers, origin), &parts, &observed, (host, docker, daemon), lifetime, images, self.bound).await?;
+        let (pulled, changes) = steps(self.project, (containers, origin), &parts, &observed, (host, docker, daemon), lifetime, (images, self.bound)).await?;
         let handovers = ingress
             .into_iter()
             .flat_map(|scope| {
@@ -393,28 +394,39 @@ fn volume_created(held: &bollard::models::Volume) -> Option<jiff::Timestamp> { h
 async fn retained(docker: &Docker, state: &mut Record, volumes: Vec<Volume>, bound: NonZero<usize>, complete: bool) -> Vec<DriverError> {
     use std::io;
 
+    let conflict = |reason| DriverError::from(io::Error::other(StateFailure::Ownership(NEVec::new(reason))));
     let rows = &state.instances;
     let results = stream::iter(volumes)
         .map(async |volume| {
-            let previous = rows.get(&volume.instance).and_then(|row| row.system_identifier);
-            let observed = docker.inspect_volume(&volume.unit).await;
-            let cluster = OptionFuture::from((observed.is_ok() && volume.postgres.is_some()).then(|| postgres::system(docker, &volume.unit, previous))).await;
-            (volume, observed, cluster.transpose())
+            let Some(row) = rows.get(&volume.instance) else {
+                let failure = PlanError::Unrecorded { instance: volume.instance.clone() };
+                return (volume, Err(failure.into()));
+            };
+            let held = match docker.inspect_volume(&volume.unit).await {
+                Err(error @ bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => match row.volume_conflict(&volume.unit, VolumeObservation::Missing) {
+                    Some(reason) => return (volume, Err(conflict(reason))),
+                    None if !complete => return (volume, Ok(None)),
+                    None => return (volume, Err(error.into())),
+                },
+                Err(error) => return (volume, Err(error.into())),
+                Ok(held) => held,
+            };
+            let created = volume_created(&held);
+            if let Some(reason) = row.volume_conflict(&volume.unit, VolumeObservation::Present { created_at: created }) {
+                return (volume, Err(conflict(reason)));
+            }
+            let cluster = OptionFuture::from(volume.postgres.is_some().then(|| postgres::system(docker, &volume.unit, row.system_identifier))).await.transpose();
+            (volume, Ok(Some((created, cluster))))
         })
         .buffered(bound.get())
         .collect::<Vec<_>>()
         .await;
     results
         .into_iter()
-        .filter_map(|(volume, observed, cluster)| {
+        .filter_map(|(volume, outcome)| {
             let retain = || {
+                let Some((created, cluster)) = outcome? else { return Ok(()) };
                 let row = state.instances.get_mut(&volume.instance).ok_or_else(|| DriverError::from(PlanError::Unrecorded { instance: volume.instance.clone() }))?;
-                let held = match observed {
-                    Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) if !complete && row.volume_created_at.is_none() && row.system_identifier.is_none() => return Ok(()),
-                    outcome => outcome?,
-                };
-                let created = volume_created(&held);
-                row.volume_conflict(&volume.unit, VolumeObservation::Present { created_at: created }).map_or(Ok(()), |reason| Err(io::Error::other(StateFailure::Ownership(NEVec::new(reason)))))?;
                 row.volume_created_at = created;
                 row.system_identifier = cluster?.or(row.system_identifier);
                 row.postgres = volume.postgres.map(Box::new);
@@ -458,8 +470,8 @@ pub(crate) async fn apply_with_ports(
                     })
                     .collect::<Option<BTreeSet<_>>>();
                 match allocated {
-                    Some(ports) => {
-                        refused.extend(ports);
+                    Some(occupied) => {
+                        refused.extend(occupied);
                         record = next;
                         continue;
                     }

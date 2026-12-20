@@ -232,16 +232,18 @@ impl VpsClient {
 
     async fn plan_name(&self, observed: &str) -> Result<String, VendorsError> {
         let catalog = self.plan_names.get_or_try_init(async || self.catalog().await).await?;
+        if catalog.iter().any(|plan| plan.id.as_deref() == Some(observed)) {
+            return Ok(observed.to_owned());
+        }
         catalog
             .iter()
-            .filter_map(|plan| {
-                let id = plan.id.as_ref()?;
-                (id == observed || plan.name.as_deref() == Some(observed)).then_some(id)
-            })
+            .filter(|plan| plan.name.as_deref() == Some(observed))
+            .filter_map(|plan| plan.id.as_deref())
             .unique()
-            .exactly_one()
-            .cloned()
-            .map_err(|_| VendorsError::MissingOffering { provider: Provider::Hostinger, sku: observed.to_owned(), location: "the VPS billing catalog".to_owned() })
+            .at_most_one()
+            .map_err(|_| VendorsError::Ambiguous { provider: Provider::Hostinger, resource: format!("VPS plan {observed}") })?
+            .map(str::to_owned)
+            .ok_or_else(|| VendorsError::MissingOffering { provider: Provider::Hostinger, sku: observed.to_owned(), location: "the VPS billing catalog".to_owned() })
     }
 
     pub async fn list(&self) -> Result<Vec<VirtualMachine>, VendorsError> { requested(Provider::Hostinger, self.request(Method::GET, ["vps", "v1", "virtual-machines"])).await }
@@ -283,7 +285,8 @@ impl VpsClient {
         let power = match state.as_str() {
             "running" => PowerState::Running,
             "stopped" => PowerState::Stopped,
-            "initial" => PowerState::Transitioning,
+            "suspended" => PowerState::Suspended,
+            "initial" | "creating" | "starting" | "stopping" | "recreating" | "restoring" | "suspending" | "unsuspending" | "destroying" | "stopping_recovery" => PowerState::Transitioning,
             _ => PowerState::Unknown,
         };
         Ok(Instance {
@@ -328,7 +331,10 @@ impl VpsClient {
         let server = outcome.virtual_machine.and_then(|machine| machine.id);
         match (outcome.order, server) {
             (None, None) => Err(VendorsError::unconfirmed(sdk(Provider::Hostinger, "read the purchase receipt")("the provider omitted both the order and the VPS ID"))),
-            (order, server) => Ok(PurchaseReceipt { order, server, pending_payment: status == StatusCode::ACCEPTED, attempt: Some(attempt), setup_started: status != StatusCode::ACCEPTED }),
+            (order, server) => {
+                let pending_payment = status == StatusCode::ACCEPTED || server.is_none();
+                Ok(PurchaseReceipt { order, server, pending_payment, attempt: Some(attempt), setup_started: !pending_payment })
+            }
         }
     }
 
@@ -356,17 +362,24 @@ impl VpsClient {
         let subscription = prior.order.as_ref().and_then(|order| order.subscription_id.as_deref());
         let Some(server) = self.purchase_server(attempt, Some(prior), subscription).await? else { return Ok(None) };
         if setup_claimed(&server, attempt) {
-            return Ok(Some(PurchaseReceipt { server: Some(server.id), pending_payment: !configured(&server, attempt), attempt: Some(attempt), setup_started: true, ..prior.clone() }));
+            return Ok(Some(PurchaseReceipt {
+                server: Some(server.id),
+                pending_payment: prior.pending_payment && !configured(&server, attempt),
+                attempt: Some(attempt),
+                setup_started: true,
+                ..prior.clone()
+            }));
         }
-        let Some(subscription) = subscription else { return Ok(None) };
+        let discovered = || (prior.server != Some(server.id)).then(|| PurchaseReceipt { server: Some(server.id), attempt: Some(attempt), ..prior.clone() });
+        let Some(subscription) = subscription else { return Ok(discovered()) };
         if prior.setup_started || server.state.as_deref() != Some("initial") || server.subscription_id.as_deref() != Some(subscription) {
-            return Ok(None);
+            return Ok(discovered());
         }
         let paid = self.subscriptions().await?;
         if !paid.iter().any(|held| held.id == subscription && held.status.as_deref().is_some_and(|state| state.eq_ignore_ascii_case("active"))) {
-            return Ok(None);
+            return Ok(discovered());
         }
-        let configured = match self.setup(server.id, setup).await {
+        let ready = match self.setup(server.id, setup).await {
             Ok(server) => server,
             Err(error) if !error.rejected() => match self.server(server.id).await {
                 Ok(Some(current)) if setup_claimed(&current, attempt) => current,
@@ -374,15 +387,20 @@ impl VpsClient {
             },
             Err(error) => return Err(error),
         };
-        Ok(Some(PurchaseReceipt { server: Some(server.id), pending_payment: !self::configured(&configured, attempt), attempt: Some(attempt), setup_started: true, ..prior.clone() }))
+        Ok(Some(PurchaseReceipt {
+            server: Some(server.id),
+            pending_payment: prior.pending_payment && !configured(&ready, attempt),
+            attempt: Some(attempt),
+            setup_started: true,
+            ..prior.clone()
+        }))
     }
 
     async fn purchase_server(&self, attempt: Uuid, prior: Option<&PurchaseReceipt>, subscription: Option<&str>) -> Result<Option<VirtualMachine>, VendorsError> {
         let requested = prior.and_then(|receipt| receipt.server);
-        let same = |server: &VirtualMachine| {
-            let matches_subscription = subscription.zip(server.subscription_id.as_deref()).is_some_and(|(expected, actual)| expected == actual);
-            let wrong_subscription = subscription.zip(server.subscription_id.as_deref()).is_some_and(|(expected, actual)| expected != actual);
-            !wrong_subscription && (matches_subscription || server.hostname.as_deref().is_some_and(|hostname| owned_hostname(hostname, attempt)) || Some(server.id) == requested)
+        let same = |server: &VirtualMachine| match subscription.zip(server.subscription_id.as_deref()) {
+            Some((expected, actual)) => expected == actual,
+            None => server.hostname.as_deref().is_some_and(|hostname| owned_hostname(hostname, attempt)) || Some(server.id) == requested,
         };
         match requested {
             Some(id) => self

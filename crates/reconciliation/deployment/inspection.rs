@@ -6,22 +6,26 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 use zirbana_document::application::ROOT_KEY;
+use zirbana_document::category::{Served, Slot};
 use zirbana_document::definition::Document;
+use zirbana_document::environment::Environment;
+use zirbana_document::literal;
 use zirbana_document::names::Name;
-use zirbana_state::unit::{Holder, Revision, Scope};
+use zirbana_document::provider::{Form, doppler};
+use zirbana_document::secret::Secret;
+use zirbana_plan::services::form;
 use zirbana_state::bucket::legacy::ImportStatus;
-use zirbana_state::environment::{Allocation, DeploymentIdentity, Snapshot, StateBasis};
+use zirbana_state::environment::{Allocation, ClaimStore, DeploymentIdentity, Snapshot, StateBasis};
 use zirbana_state::error::StateFailure;
 use zirbana_state::journal::{Journal, OperationOutcome};
 use zirbana_state::record::Ownership;
+use zirbana_state::unit::{Holder, Revision, Scope};
+use zirbana_vendors::VendorsError;
 use zirbana_vendors::doppler::{Config, Secrets};
 
-use crate::inventory::access_inputs;
-use crate::host::store;
-use zirbana_state::environment::ClaimStore;
-use crate::remote::environment_store;
 use crate::DeploymentError;
-use crate::host::{Host, Run};
+use crate::host::{Host, Run, store};
+use crate::remote::environment_store;
 
 mod receipts;
 mod repair;
@@ -136,10 +140,12 @@ pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environmen
 }
 
 pub async fn import(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<ImportStatus, DeploymentError> {
-    let storage = run.bounded(async || stored(document, host, environment).await).await?;
-    let ClaimStore::Bucket { store, root } = storage else { return Err(DeploymentError::FileState { backend: document.backend.clone() }) };
     let owner = host.claimant(format_args!("state import {environment}"))?;
-    Ok(store.import_legacy(&Scope::Environment(environment.clone()), &root, &owner).await?)
+    run.bounded(async || match stored(document, host, environment).await? {
+        ClaimStore::Bucket { store, root } => Ok(store.import_legacy(&Scope::Environment(environment.clone()), &root, &owner).await?),
+        ClaimStore::File { .. } => Err(DeploymentError::FileState { backend: document.backend.clone() }),
+    })
+    .await
 }
 
 async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
@@ -148,15 +154,30 @@ async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<
 
 async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
     let empty = || Secrets { names: BTreeMap::new(), docker_auth_config: None };
-    Ok(match (document.state.as_ref(), document.environment(environment)) {
-        (None, _) => empty(),
-        (Some(_), Some(named)) => access_inputs(document, named, host).await.0,
-        (Some(_), None) => match (std::env::var(ROOT_KEY).ok(), host.doppler_token.as_ref()) {
-            (Some(root), _) => Secrets { names: BTreeMap::from([(ROOT_KEY.to_owned(), root.into())]), docker_auth_config: None },
-            (None, Some(token)) => (Config { project: document.backend.clone(), name: environment.clone() }).download(token).await?,
-            (None, None) => empty(),
-        },
-    })
+    match document.state.as_ref() {
+        None => Ok(empty()),
+        Some(_) => {
+            let named = document.environment(environment);
+            let managed = match named {
+                Some(named) => matches!(form(document, named, Served::Slot(Slot::SecretStore)), Some(Form::DopplerProject)),
+                None => document.forms.iter().any(|candidate| matches!(candidate, Form::DopplerProject)),
+            };
+            let config = named.map_or(environment, Environment::secret_configuration);
+            let root = std::env::var(ROOT_KEY).ok().filter(|value| !value.trim().is_empty());
+            match (managed, named.is_some(), host.doppler_token.as_ref(), root) {
+                (true, _, Some(token), _) | (false, false, Some(token), None) => {
+                    Config { project: document.backend.clone(), name: config.clone() }.download(token).await.map_err(Into::into)
+                }
+                (true, _, None, _) => Err(VendorsError::MissingCredential {
+                    target: format!("Doppler project {}, config {config}", document.backend),
+                    credential: Secret::Named(literal!(VariableName, doppler::TOKEN)),
+                }
+                .into()),
+                (false, _, _, Some(root)) => Ok(Secrets { names: BTreeMap::from([(ROOT_KEY.to_owned(), root.into())]), docker_auth_config: None }),
+                (false, _, _, None) => Ok(empty()),
+            }
+        }
+    }
 }
 
 pub async fn unlock(run: &mut Run, document: &Document, host: &Host, unit: &Scope) -> Result<Option<Holder>, DeploymentError> {

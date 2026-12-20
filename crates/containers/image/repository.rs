@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, stream};
 use gix::bstr::ByteSlice;
 use sysctl::{Ctl, Sysctl};
 use tokio::net::TcpListener;
@@ -50,7 +50,7 @@ pub async fn serve(snapshot: &Snapshot) -> Result<Server, ImageError> {
         let stated = keys.iter().map(read).collect::<Result<Vec<_>, _>>()?.join(" ");
         let bounds = stated.split_ascii_whitespace().map(str::parse::<u16>).collect::<Result<Vec<_>, _>>();
         match bounds.as_deref() {
-            Ok(&[first, last]) if first <= last => Ok(first..=last),
+            Ok(&[first, last]) if first > 0 && first <= last => Ok(first..=last),
             Ok(_) | Err(ParseIntError { .. }) => Err(ImageError::Unranged { stated }),
         }
     }
@@ -66,33 +66,44 @@ pub async fn serve(snapshot: &Snapshot) -> Result<Server, ImageError> {
         };
         let incoming = stream::try_unfold((listener, stopped.clone()), async |(socket, cancelled)| {
             tokio::select! {
+                biased;
                 () = cancelled.cancelled() => Ok(None),
-                accepted = socket.accept() => accepted.map(|(connection, _)| Some((connection, (socket, cancelled)))),
+                accepted = socket.accept() => match accepted {
+                    Ok((connection, _)) => Ok(Some((connection, (socket, cancelled)))),
+                    Err(error) => {
+                        cancelled.cancel();
+                        Err(error)
+                    }
+                },
             }
         });
         incoming
             .map(move |connection| {
-                let daemon = connection.map(|socket| socket.into_std().and_then(&session));
+                let daemon = connection.map(|socket| (!stopped.is_cancelled()).then(|| socket.into_std().and_then(&session)));
                 let cancelled = stopped.clone();
                 async move {
                     match daemon? {
-                        Ok((mut child, stream)) => {
+                        Some(Ok((mut child, stream))) => {
                             let result = tokio::select! {
                                 () = cancelled.cancelled() => {
-                                    let closed = stream.shutdown(Shutdown::Both);
+                                    let closed = match stream.shutdown(Shutdown::Both) {
+                                        Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+                                        closed => closed,
+                                    };
                                     child.kill().await.and(closed)
                                 }
                                 waited = child.wait() => waited.map(drop),
                             };
                             result.unwrap_or_else(|error| tracing::warn!(error = %Report::new(&error), "git daemon ended"));
                         }
-                        Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
+                        Some(Err(error)) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
+                        None => {}
                     }
                     Ok(())
                 }
             })
             .buffer_unordered(capacity.get())
-            .try_collect()
+            .fold(Ok(()), async |outcome, next| outcome.and(next))
             .await
     }
     let repository = fs_err::tokio::canonicalize(&snapshot.repository).await?;

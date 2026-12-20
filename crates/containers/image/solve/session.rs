@@ -107,6 +107,7 @@ impl Context {
         tokio::task::spawn_blocking(move || -> Result<_, gix::Error> {
             let git = gix::open(repository)?;
             let bytes = git.find_blob(object)?.take_data();
+            drop(git);
             drop(storage);
             Ok(bytes)
         })
@@ -135,15 +136,16 @@ impl FileSync for Context {
         let packets = stream::try_unfold(Some((directory, request.into_inner())), async |state| {
             let Some((context, mut incoming)) = state else { return Ok(None) };
             let packet = incoming.message().await?.ok_or_else(|| Status::cancelled("source receiver disconnected"))?;
-            match packet.r#type() {
-                PacketType::PacketReq => {
+            match PacketType::try_from(packet.r#type) {
+                Ok(PacketType::PacketReq) => {
                     let id = packet.id;
                     let bytes = context.open_blob(id).await?;
                     Ok(Some(((id, bytes, PacketType::PacketData), Some((context, incoming)))))
                 }
-                PacketType::PacketFin => Ok(Some(((0, Vec::new(), PacketType::PacketFin), None))),
-                PacketType::PacketErr => Err(Status::aborted(String::from_utf8_lossy_owned(packet.data))),
-                PacketType::PacketStat | PacketType::PacketData => Err(Status::invalid_argument("unexpected file sync packet")),
+                Ok(PacketType::PacketFin) => Ok(Some(((0, Vec::new(), PacketType::PacketFin), None))),
+                Ok(PacketType::PacketErr) => Err(Status::aborted(String::from_utf8_lossy_owned(packet.data))),
+                Ok(PacketType::PacketStat | PacketType::PacketData) => Err(Status::invalid_argument("unexpected file sync packet")),
+                Err(_) => Err(Status::invalid_argument("unknown file sync packet type")),
             }
         });
         let payloads = packets.map_ok(|(id, bytes, kind)| {
@@ -214,6 +216,11 @@ pub(super) async fn serve<T>(docker: &Docker, id: &str, context: Context, solve:
     let session = http2::Builder::new(TokioExecutor::new()).serve_connection(upgraded, service);
     match future::select(pin!(solve), pin!(session)).await {
         future::Either::Left((result, _)) => result,
-        future::Either::Right((ended, _)) => Err(io::Error::other(ended.err().map_or_else(|| "Docker ended the BuildKit session".to_owned(), |error| error.to_string())).into()),
+        future::Either::Right((ended, solving)) => {
+            if let Err(error) = ended {
+                tracing::warn!(session = id, %error, "BuildKit session ended before solve completed");
+            }
+            solving.await
+        }
     }
 }

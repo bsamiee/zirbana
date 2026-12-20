@@ -233,7 +233,7 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
         (Ok(ExitCode::Unavailable), "error: the plan contains unresolved observations or unsatisfied placement constraints\n"),
         "{verb} must present an unavailable plan",
     );
-    let plan: PartialPlan = serde_json::from_slice(&output.stdout)?;
+    let plan: PartialPlan = zirbana_document::wire::read(&output.stdout).map_err(io::Error::other)?;
     assert_eq!(
         (plan.backend.as_str(), plan.environment.as_str(), plan.scope.as_str(), &plan.private_paths, plan.images.as_slice()),
         ("tools", "production", "named", &BTreeMap::new(), &[][..]),
@@ -288,8 +288,8 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
     );
     assert_eq!(plan.instances, [Assignment { name: "main".to_owned(), on: Value::Null }], "{verb} service placement");
     assert_eq!(plan.daemons, [Assignment { name: "sync".to_owned(), on: Value::Null }], "{verb} daemon placement");
-    let network = serde_json::from_str::<VirtualNetwork>(
-        r#"{
+    let network = zirbana_document::wire::read::<VirtualNetwork>(
+        br#"{
             "name": "office",
             "blocks": ["10.1.0.0/16", "fd00::/48"],
             "subnets": [
@@ -297,7 +297,7 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
                 {"cidr": "fd00::/64", "machines": ["machine:web"]}
             ]
         }"#,
-    )?;
+    ).map_err(io::Error::other)?;
     assert_eq!(plan.declared_networks, [network], "{verb} preserves the network and its nexthop");
     project.assert_unchanged()
 }
@@ -317,13 +317,13 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
         (Ok(ExitCode::Unavailable), b"error: the plan contains unresolved observations or unsatisfied placement constraints\n".as_slice()),
         "an unreadable state bucket makes the named plan unavailable",
     );
-    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let report: Value = zirbana_document::wire::read(&output.stdout).map_err(io::Error::other)?;
     assert_eq!(
         (report.pointer("/basis"), report.pointer("/sourceTree"), report.pointer("/backup/cloudflare.r2/bucket")),
         (Some(&Value::Null), None, Some(&Value::from("recovery-copies"))),
         "unreadable state supplies neither a revision nor a source tree, and the report retains the separate backup destination",
     );
-    let diagnostics = |key: &str| serde_json::from_value::<Vec<String>>(report.get(key).cloned().ok_or_else(|| io::Error::other(format!("the plan omitted {key}")))?).map_err(io::Error::from);
+    let diagnostics = |key: &str| serde_path_to_error::deserialize::<_, Vec<String>>(report.get(key).ok_or_else(|| io::Error::other(format!("the plan omitted {key}")))?).map_err(io::Error::other);
     let mut missing = diagnostics("missing")?;
     missing.sort_unstable();
     assert_eq!(
@@ -368,7 +368,7 @@ fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb:
     let stderr = String::from_utf8_lossy(&output.stderr);
     if executable {
         assert_eq!((ExitCode::try_from(output.status), stderr.as_ref()), (Ok(ExitCode::Ok), ""), "planning an executable daemon");
-        let report: Value = serde_json::from_slice(&output.stdout)?;
+        let report: Value = zirbana_document::wire::read(&output.stdout).map_err(io::Error::other)?;
         let actions = report.pointer("/apply/daemons");
         let effect = |change| serde_json::json!([{"kind":"daemon","name":"zirbana.zirbana-trial-program.local.sync","change":change}]);
         assert!(

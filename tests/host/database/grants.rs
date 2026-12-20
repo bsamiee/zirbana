@@ -16,13 +16,13 @@ use zirbana_deployment::DriverError;
 use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
 use zirbana_docker::DockerError;
 use zirbana_docker::project::project;
-use zirbana_document::catalog::postgres::{Extension, Setting};
+use zirbana_document::catalog::postgres::{Extension, SchemaRisk, Setting};
 use zirbana_document::error::Subject;
 use zirbana_document::identity::Owner;
 use zirbana_document::names::Name;
 use zirbana_document::secret::Generated;
 use zirbana_shares::error::ShareFailure;
-use zirbana_shares::postgres::structure::{Declaration, SchemaRisk, Structure, read};
+use zirbana_shares::postgres::structure::{Declaration, Structure, read};
 use zirbana_shares::postgres::{Change, Desired, Plan, Target};
 use zirbana_state::record::{CredentialKind, Instance};
 
@@ -41,7 +41,7 @@ struct Share {
     extensions: BTreeSet<Extension>,
     settings: BTreeMap<String, Setting>,
     folder: Option<BTreeMap<PathBuf, Vec<u8>>>,
-    allow: Vec<String>,
+    allow: BTreeSet<SchemaRisk>,
     replicas: usize,
 }
 
@@ -53,7 +53,7 @@ impl Share {
             extensions: BTreeSet::new(),
             settings: BTreeMap::new(),
             folder: None,
-            allow: Vec::new(),
+            allow: BTreeSet::new(),
             replicas: 1,
         })
     }
@@ -67,6 +67,7 @@ impl Share {
             folder: self.folder.as_ref().map(|files| Declaration { files, allow: &self.allow }),
             replicas: self.replicas,
             work: &[],
+            transfers: 0,
             sender_replicas: const { &BTreeMap::new() },
         }
     }
@@ -306,7 +307,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
             if database == PORTFOLIO && hazards.iter().any(|hazard| hazard.kind == SchemaRisk::DropColumn) && hazards.iter().any(|hazard| hazard.kind == SchemaRisk::DropSchema)
     );
     assert_eq!(sqlx::query_as::<_, (String, String, bool)>(saved).fetch_one(&mut schema).await?, data);
-    let approved = Share { allow: vec!["drop-column".to_owned(), "drop-schema".to_owned()], ..portfolio };
+    let approved = Share { allow: BTreeSet::from([SchemaRisk::DropColumn, SchemaRisk::DropSchema]), ..portfolio };
     let shrinking = proposal(&case, &[&approved, &shop]).await.map_err(drivers)?;
     assert!(reconcile(&case, &shrinking).await?.is_empty());
     let reverted = sqlx::query_as::<_, (String, bool)>("SELECT body, to_regnamespace('archive') IS NULL FROM note").fetch_one(&mut schema).await?;
@@ -368,7 +369,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     ] {
         let mut child = Command::new(env::current_exe()?);
         child.args(["--exact", path, "--nocapture"]).env(CHILD_RECORD, &record).env("DOCKER_HOST", docker_host()?).env_remove("PGOPTIONS").envs(variables.iter().copied()).kill_on_drop(true);
-        let answer = tokio::time::timeout(core::time::Duration::from_secs(30), child.output()).await??;
+        let answer = timeout(Duration::from_secs(30), child.output()).await??;
         let stdout = String::from_utf8_lossy(&answer.stdout);
         assert!(answer.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&answer.stderr));
     }
@@ -384,7 +385,7 @@ async fn an_unavailable_login_blocks_its_database_and_retry_keeps_the_other_data
     let address = case.address()?;
     let wanted = [shop.desired(), blog.desired()];
     let held = claims.into_iter().collect();
-    let bound = NonZero::<usize>::new(wanted.len()).unwrap_or(NonZero::MIN);
+    let bound = NonZero::<usize>::new(wanted.len()).unwrap_or(NonZero::<usize>::MIN);
     let credentials = claims.into_iter().map(|role| Ok::<_, ShareFailure>((role.to_owned(), case.credential(role)?))).collect::<Result<_, _>>()?;
     let observe = async || zirbana_shares::postgres::server::observe(address, &wanted, &held, &credentials, bound, 1024, None).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
     let initial = observe().await?;

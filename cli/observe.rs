@@ -223,7 +223,7 @@ impl Observe {
                     show(&report, json)?;
                     Ok::<_, CliError>(report.sample.failure.is_none())
                 };
-                if !watch { sample(samples.next().await.ok_or(Failure::ProbeUnavailable)?).await?.then_some(()).ok_or_else(|| Failure::ProbeUnavailable.into()) } else {
+                if watch {
                     let mut stopped = core::pin::pin!(shutdown()?);
                     loop {
                         match tokio::select! {
@@ -234,6 +234,8 @@ impl Observe {
                             None => break Ok(()),
                         }
                     }
+                } else {
+                    sample(samples.next().await.ok_or(Failure::ProbeUnavailable)?).await?.then_some(()).ok_or_else(|| Failure::ProbeUnavailable.into())
                 }
             }),
             Self::Objective { history, identity, target, window, until, alert, json } => blocked(async move {
@@ -276,7 +278,7 @@ impl Observe {
     }
 }
 
-const fn cadence() -> Duration { Duration::from_secs(NonZero::<u32>::new(60).unwrap()) }
+const fn cadence() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Header(pub(crate) http::HeaderName, pub(crate) http::HeaderValue);
@@ -312,7 +314,7 @@ pub(crate) async fn releases<'document>(
     host: &Host,
 ) -> Result<observation::release::Import<'document>, CliError> {
     let target = Target::Named(environment.clone());
-    let fallback = target.environment(document)?.and_then(|environment| environment.telemetry.as_ref()).or(document.telemetry.as_ref());
+    let fallback = target.environment(document)?.and_then(|named| named.telemetry.as_ref()).or(document.telemetry.as_ref());
     let collector = otlp.then(|| observation::telemetry::collector(fallback)).transpose().map_err(Failure::from)?;
     Ok(run.bounded(async || observation::release::import(history, collector.as_ref(), document, &target, host).await).await?)
 }

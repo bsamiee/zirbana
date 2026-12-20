@@ -1,7 +1,6 @@
 #![feature(default_field_values, deref_patterns, error_reporter, try_blocks, type_changing_struct_update)]
 
 pub mod access;
-mod artifact;
 pub mod application;
 pub mod bindings;
 pub mod continuity;

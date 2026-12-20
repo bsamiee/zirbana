@@ -103,7 +103,11 @@ pub(super) async fn recover(spec: &Compute, _name: &str, identity: Uuid, credent
                 .by_item()
                 .into_stream()
                 .try_filter(|operation| {
-                    core::future::ready(operation.client_operation_id.as_deref() == Some(request.as_str()) && operation.target_link.as_deref().is_some_and(|link| resource(spec, link) == target))
+                    core::future::ready(
+                        operation.operation_type.as_deref() == Some("insert")
+                            && operation.client_operation_id.as_deref() == Some(request.as_str())
+                            && operation.target_link.as_deref().is_some_and(|link| resource(spec, link) == target),
+                    )
                 })
                 .take(2)
                 .try_collect::<Vec<_>>()
@@ -150,8 +154,16 @@ pub(crate) async fn operation_ready(project: &str, scope: OperationScope<'_>, op
 }
 
 pub(super) async fn ready_allocation(spec: &Compute, receipt: &GoogleReceipt, credential: Arc<Session>) -> Result<bool, VendorsError> {
-    match ready(spec, receipt, credential.clone()).await {
-        Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+    let polled = match receipt.operation.as_deref() {
+        Some(operation) => match operation_ready(&spec.project, OperationScope::Zone(&spec.zone), operation, credential.clone()).await {
+            Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => None,
+            result => Some(result),
+        },
+        None => None,
+    };
+    match polled {
+        Some(result) => result,
+        None => {
             let client = client(credential).await?;
             let Some(found) = describe(spec, &receipt.name, &client).await? else { return Ok(false) };
             let ownership =
@@ -161,7 +173,6 @@ pub(super) async fn ready_allocation(spec: &Compute, receipt: &GoogleReceipt, cr
             require_owner(&receipt.name, ownership, &found)?;
             Ok(matches!(found.status, Some(Status::Running | Status::Terminated | Status::Stopped | Status::Suspended)))
         }
-        result => result,
     }
 }
 
@@ -335,23 +346,27 @@ pub(super) async fn retire(
         Some(current) => {
             let () = require_identity(id, instance, &current)?;
             let () = require_owner(id, ownership, &current)?;
-            let delete = storage == StorageDisposition::Delete;
-            let prepared = storage::retirement_disks(spec, &current, ownership, storage, &credential).await?.into_iter().all(|(_, _, policy)| policy == Some(delete));
             match current.status {
-                Some(Status::Terminated | Status::Stopped) if prepared => client
-                    .delete()
-                    .set_project(&spec.project)
-                    .set_zone(&spec.zone)
-                    .set_instance(id)
-                    .set_request_id(identity.to_string())
-                    .with_idempotency(true)
-                    .send()
-                    .await
-                    .map_err(sdk(Provider::Google, "retire the stopped Compute Engine instance"))
-                    .map_err(VendorsError::mutation)
-                    .and_then(|operation| receipt(id.to_owned(), &operation, Some(instance), identity).map(Some).map_err(VendorsError::unconfirmed)),
                 Some(Status::Deprovisioning) => Ok(None),
-                _ => Err(sdk(Provider::Google, "retire the Compute Engine instance")(format!("{id} must be stopped with each disk configured for {storage:?}"))),
+                Some(Status::Terminated | Status::Stopped) => {
+                    let delete = storage == StorageDisposition::Delete;
+                    let prepared = storage::retirement_disks(spec, &current, ownership, storage, &credential).await?.into_iter().all(|(_, _, policy)| policy == Some(delete));
+                    let () =
+                        prepared.then_some(()).ok_or_else(|| sdk(Provider::Google, "retire the Compute Engine instance")(format!("{id} must be stopped with each disk configured for {storage:?}")))?;
+                    client
+                        .delete()
+                        .set_project(&spec.project)
+                        .set_zone(&spec.zone)
+                        .set_instance(id)
+                        .set_request_id(identity.to_string())
+                        .with_idempotency(true)
+                        .send()
+                        .await
+                        .map_err(sdk(Provider::Google, "retire the stopped Compute Engine instance"))
+                        .map_err(VendorsError::mutation)
+                        .and_then(|operation| receipt(id.to_owned(), &operation, Some(instance), identity).map(Some).map_err(VendorsError::unconfirmed))
+                }
+                state => Err(sdk(Provider::Google, "retire the Compute Engine instance")(format!("{id} must be stopped with each disk configured for {storage:?}, found {state:?}"))),
             }
         }
     }

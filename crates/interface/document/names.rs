@@ -36,7 +36,11 @@ impl Name {
         let spelling = format!("{prefix}-{claim}");
         let fits = suffix.map_or_else(|| Self::holds(&spelling), |suffix| Self::holds(&format!("{spelling}-{suffix}")));
         let spelling = if fits { spelling } else { format!("{prefix}-{}", hex::encode(&hmac_sha256::Hash::hash(claim.as_bytes())[..16])) };
-        Self::try_new(spelling)
+        let name = Self::try_new(spelling)?;
+        match (fits, suffix) {
+            (false, Some(suffix)) => Self::try_new(format!("{name}-{suffix}")).map(|_| name),
+            (true, _) | (false, None) => Ok(name),
+        }
     }
 
     #[must_use]

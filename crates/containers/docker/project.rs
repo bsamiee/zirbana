@@ -3,7 +3,7 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use bollard::models::{ContainerCreateBody, ContainerSummary, NetworkCreateRequest};
 use hmac_sha256::Hash;
@@ -80,14 +80,16 @@ impl Project {
             return false;
         }
         let Some(logical) = labelled(labels, Label::Name) else { return false };
-        let names = held.names.iter().flatten().map(|name| name.trim_start_matches('/'));
+        let mut names = held.names.iter().flatten().map(|name| name.strip_prefix('/').unwrap_or(name));
+        let canonical_replica =
+            |suffix: &str| matches!(suffix.as_bytes(), [b'1'..=b'9', digits @ ..] if digits.iter().all(u8::is_ascii_digit)) && suffix.parse::<NonZero<usize>>().is_ok();
         match labelled(labels, Label::Application) {
             Some(process) if labelled(labels, Label::Session).is_some() && !logical.starts_with(RESOURCE_PREFIX) => {
                 let prefix = format!("{RESOURCE_PREFIX}{self}.app.{process}");
-                names.into_iter().any(|name| name == prefix || name.strip_prefix(&prefix).and_then(|suffix| suffix.strip_prefix('.')).is_some_and(|id| id.parse::<NonZero<usize>>().is_ok()))
+                names.any(|name| name == prefix || name.strip_prefix(&prefix).and_then(|suffix| suffix.strip_prefix('.')).is_some_and(canonical_replica))
             }
-            _ if logical.starts_with(RESOURCE_PREFIX) => names.into_iter().any(|actual| actual == logical),
-            _ => self.container_address(labels).is_some_and(|expected| names.into_iter().any(|actual| actual == expected)),
+            _ if logical.starts_with(RESOURCE_PREFIX) => names.any(|actual| actual == logical) && logical.starts_with(&format!("{RESOURCE_PREFIX}{self}.")),
+            _ => self.container_address(labels).is_some_and(|expected| names.any(|actual| actual == expected)),
         }
     }
 
@@ -104,11 +106,15 @@ impl SessionHome {
     pub fn new(home: EngineHome<'_>) -> Result<Self, DockerError> {
         fn canonical(path: &Path) -> io::Result<PathBuf> {
             match fs_err::canonicalize(path) {
-                Err(absent)
-                    if absent.kind() == io::ErrorKind::NotFound
-                        && let Some(parent) = path.parent()
-                        && let Some(child) = path.file_name() =>
-                    Ok(canonical(parent)?.join(child)),
+                Err(absent) if absent.kind() == io::ErrorKind::NotFound => match (path.parent(), path.components().next_back()) {
+                    (Some(parent), Some(Component::Normal(child))) => Ok(canonical(parent)?.join(child)),
+                    (Some(parent), Some(Component::ParentDir)) => {
+                        let mut resolved = canonical(parent)?;
+                        resolved.pop();
+                        Ok(resolved)
+                    }
+                    _ => Err(absent),
+                },
                 reached => reached,
             }
         }
@@ -165,6 +171,11 @@ pub(crate) fn fingerprint<T: serde::Serialize>(configuration: &T) -> Result<Stri
 pub fn labelled<S>(labels: Option<&HashMap<String, String, S>>, key: Label) -> Option<&str>
 where S: BuildHasher {
     labels?.get(key.key()).map(String::as_str)
+}
+
+pub(crate) fn owns_scope(expected: Option<&HashMap<String, String>>, actual: Option<&HashMap<String, String>>) -> bool {
+    labelled(expected, Label::Project).is_some_and(|project| labelled(actual, Label::Project) == Some(project))
+        && [Label::Session, Label::Home, Label::Engine].into_iter().all(|key| labelled(actual, key).is_none_or(|owner| labelled(expected, key) == Some(owner)))
 }
 
 #[must_use]

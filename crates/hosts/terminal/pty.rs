@@ -43,7 +43,7 @@ impl Pty {
 
     pub fn output(&self, exited: impl Future<Output = ()> + Unpin) -> impl AsyncRead + Unpin { Output::Live(self, exited) }
 
-    pub fn resize(&self, window: Winsize) -> Result<(), TerminalError> { tcsetwinsize(self, window).map_err(|source| TerminalError::Resize(source.into())) }
+    pub fn resize(&self, window: Winsize) -> Result<(), TerminalError> { retry_on_intr(|| tcsetwinsize(self, window)).map_err(|source| TerminalError::Resize(source.into())) }
 
     pub async fn relay(self, mut destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
         let exited = pin!(exited);
@@ -71,7 +71,14 @@ impl Pty {
         let (mut resized, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);
         loop {
             let window = size(terminal)?;
-            (window != size(self)?).then(|| self.resize(window).and_then(notify)).transpose()?;
+            match size(self) {
+                Ok(current) => (window != current)
+                    .then(|| self.resize(window).and_then(notify))
+                    .transpose()
+                    .map(drop)
+                    .or_else(|failure| matches!(&failure, TerminalError::Resize(source) if hung_up(source)).ok_or(failure))?,
+                Err(failure) => matches!(&failure, TerminalError::ReadSize(source) if hung_up(source)).ok_or(failure)?,
+            }
             tokio::select! {
                 _ = resized.recv() => (),
                 _ = resumed.recv() => (),
@@ -88,7 +95,7 @@ impl Pty {
             matches!(retry_on_intr(|| read(self, spare_capacity(&mut bytes))), Ok(1..)) && (matches!(paused, Ok(Some(_))) || bytes.len() < page_size())
         };
         while more() {}
-        paused.and_then(|peer| peer.map(|peer| tcflow(peer, Action::OOn)).transpose()).map_or_else(|error| tracing::debug!(%error, "could not hold pseudoterminal output while draining it"), drop);
+        paused.and_then(|peer| peer.map(|peer| retry_on_intr(|| tcflow(&peer, Action::OOn))).transpose()).map_or_else(|error| tracing::debug!(%error, "could not hold pseudoterminal output while draining it"), drop);
         bytes
     }
 }
@@ -133,10 +140,12 @@ impl<Exited: Future<Output = ()> + Unpin> AsyncRead for Output<'_, Exited> {
                     self.poll_read(cx, buffer)
                 }
                 Poll::Pending => match poll_read(&pty.controller, cx, buffer) {
-                    Poll::Ready(Err(error)) if Errno::from_io_error(&error) == Some(Errno::IO) => Poll::Ready(Ok(())),
+                    Poll::Ready(Err(error)) if hung_up(&error) => Poll::Ready(Ok(())),
                     read => read,
                 },
             },
         }
     }
 }
+
+fn hung_up(error: &io::Error) -> bool { Errno::from_io_error(error) == Some(Errno::IO) }

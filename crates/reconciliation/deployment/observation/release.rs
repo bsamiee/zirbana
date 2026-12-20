@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::fmt;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -18,8 +19,8 @@ use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
-use serde::Serialize;
-use serde_with::{DisplayFromStr, serde_as};
+use serde::{Serialize, Serializer};
+use serde_with::{SerializeAs, serde_as};
 use uuid::Uuid;
 use zirbana_document::definition::Document;
 use zirbana_document::names::Name;
@@ -49,13 +50,19 @@ pub struct Deployment {
     pub signals: Vec<DeliveryReport>,
 }
 
+struct ErrorReport;
+
+impl<E: Error> SerializeAs<E> for ErrorReport {
+    fn serialize_as<S: Serializer>(error: &E, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(error)) }
+}
+
 #[serde_as]
 #[derive(Debug, Serialize)]
 pub struct DeliveryReport {
     pub signal: Signal,
-    #[serde_as(serialize_as = "Result<_, DisplayFromStr>")]
+    #[serde_as(serialize_as = "Result<_, ErrorReport>")]
     pub retained: Result<Retained, HistoryFailure>,
-    #[serde_as(serialize_as = "Option<Result<_, DisplayFromStr>>")]
+    #[serde_as(serialize_as = "Option<Result<_, ErrorReport>>")]
     pub collector: Option<Result<Delivery, ExportFailure>>,
 }
 
@@ -105,8 +112,8 @@ pub async fn import<'document>(history: &History, collector: Option<&Collector>,
             let signals = signals(&document.backend, environment, revision, operations).into_iter().filter(|batch| !batch.is_empty());
             let signals = join_all(signals.map(async |batch| {
                 let deliver = OptionFuture::from(collector.map(|collector| collector.send(&batch)));
-                let (retained, collector) = tokio::join!(history.record(&batch, at, Some(revision.id)), deliver);
-                DeliveryReport { signal: batch.signal(), retained, collector }
+                let (retained, delivered) = tokio::join!(history.record(&batch, at, Some(revision.id)), deliver);
+                DeliveryReport { signal: batch.signal(), retained, collector: delivered }
             }))
             .await;
             Deployment { revision, signals }
@@ -117,9 +124,9 @@ pub async fn import<'document>(history: &History, collector: Option<&Collector>,
 }
 
 fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &[(OperationId, Operation)]) -> [Batch; 2] {
-    let root = operations.iter().find(|(id, _)| matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply))).map(|(_, root)| root.request());
+    let root = operations.iter().find(|(id, _)| matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply | OperationAction::Rollback))).map(|(_, root)| root.request());
     let trace = TraceId::from_bytes(*revision.id.as_bytes());
-    let correlation = if trace != TraceId::INVALID { trace.to_bytes().to_vec() } else { Default::default() };
+    let correlation = if trace == TraceId::INVALID { Vec::new() } else { trace.to_bytes().to_vec() };
     let mut groups = BTreeMap::<_, (Vec<Span>, Vec<LogRecord>)>::new();
     operations.iter().filter_map(|(id, operation)| Some((id, operation, unix_nanos(operation.at())?))).for_each(|(id, operation, start)| {
         let service = match &id.target {
@@ -131,17 +138,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
             _ => None,
         }
         .unwrap_or(env!("CARGO_PKG_NAME"));
-        let machine = operation
-            .machine()
-            .or(match &id.target {
-                OperationTarget::Machine(machine)
-                | OperationTarget::Ingress(machine)
-                | OperationTarget::Container { machine, .. }
-                | OperationTarget::Network { machine, .. }
-                | OperationTarget::Process { machine, .. } => Some(machine),
-                _ => None,
-            })
-            .map(|machine| machine.name().as_ref());
+        let machine = operation.responsible_machine(id).map(AsRef::as_ref);
         let receipts = operation.receipts().iter().filter_map(|receipt| {
             Some(
                 match receipt {
@@ -170,7 +167,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
             OperationOutcome::Rejected { reason } => Some(reason.as_str()),
         });
         let span = span_id(request);
-        let parent = root.filter(|&root| root != request).map(span_id).filter(|&span| span != SpanId::INVALID);
+        let parent = root.filter(|&root| root != request).map(span_id).filter(|&parent| parent != SpanId::INVALID);
         let correlated = trace != TraceId::INVALID && span != SpanId::INVALID;
         let attributes = Attributes::from([
             KeyValue::new("deployment.action.target", id.target.to_string()),
@@ -193,7 +190,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
         logs.push(LogRecord {
             time_unix_nano: ended.unwrap_or(start),
             trace_id: correlation.clone(),
-            span_id: if correlated { span.to_bytes().to_vec() } else { Default::default() },
+            span_id: if correlated { span.to_bytes().to_vec() } else { Vec::new() },
             severity_number: failure.map_or(SeverityNumber::Info, |_| SeverityNumber::Error).into(),
             event_name: outcome.map_or("deployment.action.started", |_| "deployment.action.finished").to_owned(),
             body: Some(opentelemetry::Value::String(failure.map_or(name, str::to_owned).into()).into()),

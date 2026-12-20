@@ -2,7 +2,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{TryStreamExt, stream};
-use hickory_resolver::proto::rr::rdata::{MX, SRV};
+use hickory_resolver::proto::rr::rdata::{CNAME, MX, NS, PTR, SRV};
 use itertools::Itertools;
 use reqwest::{Client, Method, RequestBuilder, Url};
 use secrecy::{ExposeSecret, SecretString};
@@ -13,7 +13,7 @@ use zirbana_document::dns::CloudflareZone;
 use crate::account::Provider;
 use crate::dns::records::{Live, caa, caa_text, exact_rows, failed, parse_value, presentation, record_changes, sequence, supported};
 use crate::dns::zones::Located;
-use crate::dns::{Authority, ChangeId, Concurrency, Edit, Observation, RData, RecordKey, RecordSet, RecordType, Ttl, Visibility, absolute, observed};
+use crate::dns::{Authority, ChangeId, Concurrency, Edit, Name, Observation, RData, RecordKey, RecordSet, RecordType, Ttl, Visibility, absolute, observed};
 use crate::error::{Call, VendorsError, sdk};
 use crate::http::{client, response};
 
@@ -25,7 +25,7 @@ struct Envelope<T> {
     result: Option<T>,
     result_info: Option<Pagination>,
     #[serde(default)]
-    errors: Vec<Problem>,
+    errors: Option<Vec<Problem>>,
 }
 
 #[derive(Deserialize)]
@@ -37,7 +37,7 @@ pub(crate) struct Pagination {
 
 impl Pagination {
     fn more(&self, page: u64, received: usize) -> bool {
-        self.total_pages.map_or_else(|| self.per_page.is_some_and(|size| size.get() <= received as u64 && self.total_count.is_none_or(|total| page < total.div_ceil(size.get()))), |last| page < last)
+        self.total_pages.map_or_else(|| self.per_page.is_some_and(|size| size.get() <= received as u64 && self.total_count.is_none_or(|total| page < total.div_ceil(size.get()))), |last| received > 0 && page < last)
     }
 }
 
@@ -123,8 +123,9 @@ impl RecordData {
                 let (flags, tag, payload) = caa_text(record)?;
                 Ok(Self { data: Some(Structured::Caa { flags, tag: tag.to_owned(), value: payload.to_owned() }), ..Self::default() })
             }
-            RData::MX(record) => Ok(Self { content: Some(record.exchange.to_ascii()), priority: Some(record.preference), ..Self::default() }),
-            RData::SRV(record) => Ok(Self { data: Some(Structured::Srv { priority: record.priority, weight: record.weight, port: record.port, target: record.target.to_ascii() }), ..Self::default() }),
+            RData::MX(record) => Ok(Self { content: Some(host(&record.exchange)), priority: Some(record.preference), ..Self::default() }),
+            RData::SRV(record) => Ok(Self { data: Some(Structured::Srv { priority: record.priority, weight: record.weight, port: record.port, target: host(&record.target) }), ..Self::default() }),
+            RData::CNAME(CNAME(target)) | RData::NS(NS(target)) | RData::PTR(PTR(target)) => Ok(Self { content: Some(host(target)), ..Self::default() }),
             value => Ok(Self { content: Some(presentation(value)), ..Self::default() }),
         }
     }
@@ -157,9 +158,9 @@ struct Batch<'owner> {
 #[derive(Deserialize)]
 struct Results {
     #[serde(default)]
-    deletes: Vec<Identity>,
+    deletes: Option<Vec<Identity>>,
     #[serde(default)]
-    posts: Vec<Identity>,
+    posts: Option<Vec<Identity>>,
 }
 
 pub(super) struct Driver {
@@ -170,6 +171,14 @@ pub(super) struct Driver {
 }
 
 // --- [API] -----------------------------------------------------------------------------
+
+fn host(name: &Name) -> String {
+    let mut text = name.to_ascii();
+    if text.len() > 1 && text.ends_with('.') {
+        text.pop();
+    }
+    text
+}
 
 pub(crate) fn endpoint(segments: &[&str]) -> Result<Url, VendorsError> {
     let invalid = sdk(Provider::Cloudflare, "address the DNS API");
@@ -185,18 +194,18 @@ pub(crate) async fn answer<T: DeserializeOwned>(request: RequestBuilder) -> Resu
     let (status, body) = response(&call, client, request).await?;
     match (status.is_success(), zirbana_document::wire::read::<Envelope<T>>(&body)) {
         (true, Ok(Envelope { success: true, result: Some(value), result_info, .. })) => Ok((value, result_info)),
-        (_, Ok(envelope)) => Err(VendorsError::Answered {
-            call,
-            status,
-            body: envelope
+        (_, Ok(envelope)) => {
+            let detail = envelope
                 .errors
                 .into_iter()
+                .flatten()
                 .map(|problem| match problem.code {
                     Some(code) => format!("{code}: {}", problem.message),
                     None => problem.message,
                 })
-                .join(", "),
-        }),
+                .join(", ");
+            Err(VendorsError::Answered { call, status, body: if detail.is_empty() { String::from_utf8_lossy(&body).into_owned() } else { detail } })
+        }
         (true, Err(source)) => Err(VendorsError::Undecoded { call, source }),
         (false, Err(_)) => Err(VendorsError::Answered { call, status, body: String::from_utf8_lossy(&body).into_owned() }),
     }
@@ -288,8 +297,8 @@ impl super::Driver for Driver {
         let endpoint = endpoint(&["zones", &self.zone, "dns_records"])?;
         let names: BTreeSet<_> = keys.iter().map(|key| &key.name).collect();
         let rows = futures::future::join_all(names.into_iter().map(async |name| {
-            let name = name.to_ascii();
-            list::<Row>(|page| self.http.get(endpoint.clone()).bearer_auth(self.token.expose_secret()).query(&[("name.exact", name.trim_end_matches('.'))]).query(&[("page", page)])).await
+            let name = host(name);
+            list::<Row>(|page| self.http.get(endpoint.clone()).bearer_auth(self.token.expose_secret()).query(&[("name.exact", name.as_str())]).query(&[("page", page)])).await
         }))
         .await
         .into_iter()
@@ -320,14 +329,13 @@ impl super::Driver for Driver {
 
     async fn change(&self, edits: &[Edit], live: Vec<Live<Row>>, owner: &str) -> Result<Vec<ChangeId>, VendorsError> {
         let (deletes, added) = record_changes(edits, live);
-        let mut groups = BTreeMap::<String, Batch<'_>>::new();
+        let mut groups = BTreeMap::<Name, Batch<'_>>::new();
         for row in deletes {
-            groups.entry(row.entry.key.name.to_ascii()).or_default().deletes.push(Identity { id: row.native.id });
+            groups.entry(row.entry.key.name).or_default().deletes.push(Identity { id: row.native.id });
         }
         for (set, value) in added {
-            let name = set.key().name.to_ascii();
             let row = Post {
-                name: name.clone(),
+                name: host(&set.key().name),
                 kind: set.key().kind.into(),
                 data: RecordData::encode(value)?,
                 ttl: match set.ttl() {
@@ -337,7 +345,7 @@ impl super::Driver for Driver {
                 proxied: matches!(set.key().kind, RecordType::A | RecordType::AAAA | RecordType::CNAME).then_some(set.is_proxied()),
                 comment: owner,
             };
-            groups.entry(name).or_default().posts.push(row);
+            groups.entry(set.key().name.clone()).or_default().posts.push(row);
         }
         let mut batches = Vec::new();
         let mut batch = Batch::default();
@@ -359,7 +367,7 @@ impl super::Driver for Driver {
         sequence(batches, async |chunk| {
             let request = self.http.request(Method::POST, endpoint.clone()).bearer_auth(self.token.expose_secret()).json(&chunk);
             let (result, _) = answer::<Results>(request).await.map_err(VendorsError::mutation)?;
-            Ok(result.deletes.into_iter().chain(result.posts).map(|record| ChangeId::Cloudflare(record.id)))
+            Ok(result.deletes.into_iter().flatten().chain(result.posts.into_iter().flatten()).map(|record| ChangeId::Cloudflare(record.id)))
         })
         .await
     }

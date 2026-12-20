@@ -3,7 +3,6 @@
 pub mod acquisition;
 pub mod closure;
 mod error;
-mod file;
 pub mod recipe;
 pub mod registry;
 pub mod repository;

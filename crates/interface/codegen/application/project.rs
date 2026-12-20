@@ -49,19 +49,30 @@ pub(super) async fn locate_all<'app>(workspace: &Workspace<'_>, apps: impl IntoI
         };
         outcomes.push((app, result));
     }
-    let replies = typescript(&requests, &root, workspace.toolchain).await.unwrap_or_else(|source| vec![Err(source)]);
-    let mut replies = replies.into_iter();
+    let (mut replies, mut batch_error) = match typescript(&requests, &root, workspace.toolchain).await {
+        Ok(replies) => (replies.into_iter(), None),
+        Err(source) => (Vec::new().into_iter(), Some(source)),
+    };
     let mut owners = BTreeMap::new();
     let mut placements = Vec::new();
     let mut errors = Vec::new();
     for (app, result) in outcomes {
         let name = app.id.name();
-        let result = result.unwrap_or_else(|| replies.next().transpose());
-        let result = match result {
+        let resolved = match result {
+            Some(ready) => ready,
+            None => match replies.next() {
+                Some(reply) => reply.map(Some),
+                None => {
+                    errors.extend(batch_error.take().map(|error| (name.clone(), error)));
+                    continue;
+                }
+            },
+        };
+        let placed = match resolved {
             Ok(placement) => relative(&root, placement).await,
             Err(error) => Err(error),
         };
-        match result {
+        match placed {
             Ok(Some((placement, canonical))) => match owners.entry(canonical) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(name);
@@ -100,29 +111,56 @@ impl cargo::Projects {
 
 async fn relative(root: &Path, placement: Option<Placement>) -> Result<Option<(Placement, PathBuf)>, ProjectError> {
     let Some(Placement { path, target }) = placement else { return Ok(None) };
-    let escaped = || ProjectError::Escapes { workspace: root.to_owned(), target: path.clone() };
     let canonical = canonical_target(&path).await?;
-    canonical.strip_prefix(root).map_err(|_| escaped())?;
-    let relative = path.strip_prefix(root).or_else(|_| canonical.strip_prefix(root)).map_err(|_| escaped())?;
-    let relative = if relative.components().all(|component| matches!(component, Component::Normal(_))) { relative } else { canonical.strip_prefix(root).map_err(|_| escaped())? };
+    let inside = canonical.strip_prefix(root).map_err(|_| ProjectError::Escapes { workspace: root.to_owned(), target: path.clone() })?;
+    let relative = path
+        .strip_prefix(root)
+        .ok()
+        .filter(|candidate| candidate.components().all(|component| matches!(component, Component::Normal(_))))
+        .unwrap_or(inside);
     Ok(Some((Placement { path: relative.into(), target }, canonical)))
 }
 
 async fn canonical_target(path: &Path) -> Result<PathBuf, ProjectError> {
-    let mut suffix = Vec::new();
-    for candidate in path.ancestors() {
-        match fs_err::tokio::canonicalize(candidate).await {
-            Ok(mut root) => {
-                root.extend(suffix.into_iter().rev());
-                return Ok(root);
+    let mut current = path.to_path_buf();
+    loop {
+        let mut suffix = Vec::new();
+        let mut collapsed = false;
+        let mut resolved = None;
+        for candidate in current.ancestors() {
+            match fs_err::tokio::canonicalize(candidate).await {
+                Ok(root) => {
+                    resolved = Some(root);
+                    break;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound && fs_err::tokio::symlink_metadata(candidate).await.is_err_and(|missing| missing.kind() == ErrorKind::NotFound) => {
+                    match candidate.components().next_back() {
+                        Some(Component::Normal(name)) => suffix.push(Some(name.to_owned())),
+                        Some(Component::ParentDir) => {
+                            collapsed = true;
+                            suffix.push(None);
+                        }
+                        Some(Component::CurDir) => {}
+                        _ => return Err(on(candidate)(error)),
+                    }
+                }
+                Err(source) => return Err(on(candidate)(source)),
             }
-            Err(error) if error.kind() == ErrorKind::NotFound && fs_err::tokio::symlink_metadata(candidate).await.is_err_and(|metadata| metadata.kind() == ErrorKind::NotFound) => {
-                suffix.extend(candidate.file_name());
-            }
-            Err(source) => return Err(on(candidate)(source)),
         }
+        let mut root = resolved.ok_or_else(|| on(&current)(ErrorKind::NotFound.into()))?;
+        for segment in suffix.into_iter().rev() {
+            match segment {
+                Some(name) => root.push(name),
+                None => {
+                    root.pop();
+                }
+            }
+        }
+        if !collapsed {
+            return Ok(root);
+        }
+        current = root;
     }
-    Err(on(path)(ErrorKind::NotFound.into()))
 }
 
 pub(super) fn on(project: &Path) -> impl FnOnce(io::Error) -> ProjectError { move |source| ProjectError::Project { project: project.into(), source } }
@@ -211,11 +249,12 @@ async fn node_project(folder: &Path, root: &Path) -> Result<Location, ProjectErr
 
 async fn typescript(requests: &[NodeProject], root: &Path, toolchain: Toolchain<'_>) -> Result<Vec<Result<Placement, ProjectError>>, ProjectError> {
     let Some(first) = requests.first() else { return Ok(Vec::new()) };
+    let compiler = toolchain.compiler_root.unwrap_or(root);
     let mut command = Command::new("node");
     command
         .current_dir(root)
         .args(["--input-type=module-typescript", "-e", include_str!("project/typescript.mts"), "--"])
-        .arg(std::path::absolute(toolchain.compiler_root.unwrap_or(root)).map_err(on(root))?);
+        .arg(std::path::absolute(compiler).map_err(on(compiler))?);
     let input = serde_json::to_vec(requests).map_err(|source| tool(&first.folder, "TypeScript")(ToolFailure::Input(source)))?;
     let output = run(command, &first.folder, "Node.js", toolchain, Some(&input)).await?;
     let replies = zirbana_document::wire::read::<Vec<Reply>>(&output.stdout).map_err(|source| tool(&first.folder, "TypeScript")(ToolFailure::Output(source)))?;

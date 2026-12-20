@@ -7,13 +7,12 @@ use std::ffi::OsString;
 use futures::future::join_all;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nev};
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{OnceCell, Semaphore};
 use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana_docker::{DockerError, Holder};
-use zirbana_docker::project::{Project, belongs, network, session_labels};
-use zirbana_docker::rollout::{Change, changed, gone};
+use zirbana_docker::DockerError;
+use zirbana_docker::project::{Project, network, session_labels};
 use zirbana_document::application::{App, Process, Setting, app_secret};
 use zirbana_document::application::source::Source;
 use zirbana_document::category::Category;
@@ -87,26 +86,25 @@ pub(crate) async fn launched(
     let mut requested = document
         .apps
         .iter()
-        .map(|app| {
-            (
-                &app.id,
-                Requested {
-                    app,
-                    rows: app.processes().filter(|(_, row)| !matches!(row.once, zirbana_document::application::Once::Seed { .. })).map(|(name, row)| (name, row, None)).collect(),
-                    plain: plain(app, None),
-                    configuration: match app.source {
-                        Source::Files(_) => bindings.connect(document, app, &serving, Access::Loopback, &BTreeMap::new())
-                            .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))
-                            .and_then(|values| public_configuration(app, values))
-                            .map(|site| (Vec::new(), Some(site))),
-                        Source::Base(_) | Source::Image(_) => runtime_values(document, app, instances, &serving, proxy).map(|variables| (variables, None)),
-                    },
-                },
-            )
+        .filter_map(|app| {
+            let rows = app.processes().filter(|(_, row)| !matches!(row.once, zirbana_document::application::Once::Seed { .. })).map(|(name, row)| (name, row, None)).collect::<Vec<_>>();
+            (!rows.is_empty()).then(|| {
+                let plain = plain(app, None);
+                let configuration = match app.source {
+                    Source::Files(_) => bindings.connect(document, app, &serving, Access::Loopback, &BTreeMap::new())
+                        .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))
+                        .and_then(|values| site(app, &plain, values))
+                        .map(|site| (Vec::new(), Some(site))),
+                    Source::Base(_) | Source::Image(_) => runtime_values(document, app, instances, &serving, proxy).map(|variables| (variables, None)),
+                };
+                (&app.id, Requested { app, rows, plain, configuration })
+            })
         })
         .collect::<BTreeMap<_, _>>();
-    if !requested.is_empty() {
-        ready_bridge(docker, project).await?;
+    if !document.apps.is_empty() {
+        let mut bridge = network(project);
+        bridge.labels.get_or_insert_default().extend(labels.clone());
+        docker.ensure_network(bridge).await?;
     }
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in schedule.waves {
@@ -117,9 +115,9 @@ pub(crate) async fn launched(
             }
             None => true,
         });
-        let failures = seeds::run((docker, daemon, project), (document, host), instances, record, bound, &wave).await?;
-        wave.retain(|app| !failures.iter().any(|failed| failed.app == *app.name()));
-        rejected.extend(failures);
+        let seed_failures = seeds::run((docker, daemon, project), (document, host), instances, record, bound, &wave).await?;
+        wave.retain(|app| !seed_failures.iter().any(|failed| failed.app == *app.name()));
+        rejected.extend(seed_failures);
         let current = wave.iter().filter_map(|app| requested.remove(app)).collect();
         let (running, failures) = reconciled((docker, daemon, project), host, &document.backend, current, process::Mode::Session(&labels), None, bound).await?;
         rejected.extend(failures);
@@ -177,12 +175,7 @@ pub(crate) fn missing_producer(app: &Id<{ Kind::App }>, needed: Option<&BTreeSet
 }
 
 pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(), DeploymentError> {
-    let bridge = network(project);
-    match gone(docker.inspect_network(&bridge.name, None).await)? {
-        Some(held) if belongs(held.labels.as_ref(), project) => Ok(()),
-        Some(held) => Err(DockerError::Held(nev![zirbana_docker::Held { name: bridge.name, holder: Holder::Network(held.id) }]).into()),
-        None => Box::pin(changed(docker, Change::CreateNetwork(Box::new(bridge)))).await.map_err(DeploymentError::from),
-    }
+    Ok(docker.ensure_network(network(project)).await.map(drop)?)
 }
 
 async fn reconciled(

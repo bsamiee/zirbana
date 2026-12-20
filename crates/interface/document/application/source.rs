@@ -4,15 +4,14 @@ use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Digest, DigestAlgorithm};
 use schemars::JsonSchema;
 use serde::de::{Error, MapAccess};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{DeserializeAs, MapPreventDuplicates, TryFromInto, serde_as};
 
+use crate::catalog::Pin;
 use crate::contract::Role;
 use crate::error::{Refusal, Rule};
-use crate::local::referenced;
 use crate::names::{Folder, Key, VariableName};
 use crate::wire::{ExternallyTagged, Tagged, Text};
 
@@ -47,7 +46,7 @@ impl Base {
     pub fn default_entry(&self) -> Option<NEVec<String>> {
         match self {
             Self::Node(_) => Some(NEVec::from(("npm".to_owned(), vec!["start".to_owned()]))),
-            Self::Rust(source) => source.bin.as_ref().map(|binary| NEVec::new(binary.clone())),
+            Self::Rust(source) => source.bin.as_deref().filter(|binary| !binary.is_empty()).map(|binary| NEVec::new(binary.to_owned())),
             Self::Python(_) | Self::Dotnet(_) => None,
         }
     }
@@ -240,36 +239,26 @@ impl Source {
 pub struct Image {
     #[schemars(description = "The image, named by digest.")]
     #[schemars(with = "String")]
-    #[serde(deserialize_with = "pinned", serialize_with = "reference_text")]
-    reference: Reference,
+    #[serde(rename = "reference")]
+    pin: Pin,
+}
+
+impl Image {
+    #[must_use]
+    pub const fn reference(&self) -> &Reference { &self.pin.reference }
 }
 
 impl core::str::FromStr for Image {
     type Err = Refusal;
 
-    fn from_str(text: &str) -> Result<Self, Self::Err> { referenced(text).and_then(Self::try_from) }
-}
-
-fn reference_text<S: Serializer>(reference: &Reference, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(reference) }
-
-impl Image {
-    #[must_use]
-    pub const fn reference(&self) -> &Reference { &self.reference }
+    fn from_str(text: &str) -> Result<Self, Self::Err> { text.parse().map(|pin| Self { pin }) }
 }
 
 impl TryFrom<Reference> for Image {
     type Error = Refusal;
 
     fn try_from(reference: Reference) -> Result<Self, Self::Error> {
-        match reference.digest().and_then(|digest| digest.parse::<Digest>().ok()) {
-            Some(digest) if *digest.algorithm() == DigestAlgorithm::Sha256 => Ok(Self { reference }),
-            Some(_) | None => Err(Refusal::Value { rule: Rule::Reference, found: reference.whole() }),
-        }
+        let found = reference.whole();
+        found.parse().map_err(|_| Refusal::Value { rule: Rule::Reference, found })
     }
-}
-
-fn pinned<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Reference, D::Error> {
-    let text = String::deserialize(deserializer)?;
-    let reference = referenced(&text).map_err(D::Error::custom)?;
-    Image::try_from(reference).map(|image| image.reference).map_err(|_| D::Error::custom(Refusal::Value { rule: Rule::Reference, found: text }))
 }

@@ -102,7 +102,7 @@ pub enum ProjectError {
     PythonProjectName { config: PathBuf },
     #[error("a generated package in `{}` would shadow the existing Python module `{}`", package.display(), module.display())]
     PythonShadow { package: PathBuf, module: PathBuf },
-    #[error("{tool} could not evaluate `{}`: {cause}", project.display())]
+    #[error("{tool} could not evaluate `{}`", project.display())]
     Tool {
         tool: &'static str,
         project: PathBuf,
@@ -125,7 +125,7 @@ pub enum ProjectError {
         bin.as_ref().map_or_else(|| "has no library and no unique binary; set `bin`".to_owned(), |bin| format!("has no binary `{bin}`")),
     )]
     CargoTarget { manifest: PathBuf, bin: Option<String>, available: Vec<String> },
-    #[error("`{}` already has {holder} named `backend`", manifest.display())]
+    #[error("cannot generate bindings for `{}` because {holder} takes the name `backend`", manifest.display())]
     CargoModule { manifest: PathBuf, holder: RustModuleHolder },
     #[error("could not read or evaluate project `{}`", project.display())]
     Project { project: PathBuf, source: std::io::Error },
@@ -141,7 +141,7 @@ impl From<&ProjectError> for ExitCode {
             ProjectError::Project { source, .. } => source.kind().into(),
             ProjectError::Tool { cause: ToolFailure::Unavailable(_), .. } => Self::Unavailable,
             ProjectError::Tool { cause: ToolFailure::Output(_) | ToolFailure::Input(_) | ToolFailure::Incomplete(_), .. } => Self::Software,
-            ProjectError::Shared { .. } | ProjectError::PythonShadow { .. } | ProjectError::CargoModule { .. } => Self::CantCreat,
+            ProjectError::Shared { .. } | ProjectError::PythonShadow { .. } => Self::CantCreat,
             ProjectError::Pyproject { .. }
             | ProjectError::PythonBackend { .. }
             | ProjectError::PythonPackages { .. }
@@ -153,6 +153,7 @@ impl From<&ProjectError> for ExitCode {
             | ProjectError::Ambiguous { .. }
             | ProjectError::Namespaces { .. }
             | ProjectError::CargoPackage { .. }
+            | ProjectError::CargoModule { .. }
             | ProjectError::CargoTarget { .. }
             | ProjectError::Escapes { .. } => Self::DataErr,
         }

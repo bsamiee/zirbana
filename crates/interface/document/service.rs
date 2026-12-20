@@ -179,7 +179,7 @@ impl From<&Request> for Category {
 pub struct Objects {
     #[schemars(description = "Name of the bucket, under which the backend owns it.")]
     #[schemars(with = "Name")]
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     pub name: Option<Name> = None,
     #[schemars(description = "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.")]
     #[serde(skip_serializing_if = "core::ops::Not::not")]

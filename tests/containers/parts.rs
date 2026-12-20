@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::slice;
 
-use bollard::models::{ContainerInspectResponse, Network, NetworkCreateRequest, Volume, VolumeCreateRequest};
+use bollard::models::{ContainerInspectResponse, Network, NetworkCreateRequest, SystemInfo, SystemVersion, Volume, VolumeCreateRequest};
 use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -101,7 +101,7 @@ fn assembled(
         project,
         formed,
         containers,
-        &Daemon { platform: platform("amd64")?, store: Store::Containerd, loopback: true, gateway: Gateway::Bridge(BRIDGE.into()), info: Default::default(), version: Default::default() },
+        &Daemon { platform: platform("amd64")?, store: Store::Containerd, loopback: true, gateway: Gateway::Bridge(BRIDGE.into()), info: SystemInfo::default(), version: SystemVersion::default() },
         &flags,
         &upload,
         PartLifetime::Session(EngineHome::User(home.path())),
@@ -188,8 +188,8 @@ fn object_stores_share_the_proxy_with_independent_networks_listeners_and_upstrea
     let requested = [("object-storage", "49160", primary.first()), ("archive", "49161", secondary.first())];
     let proxy = proxy.first();
     let networks = |unit: &Wanted| unit.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flat_map(HashMap::keys)).cloned().collect::<BTreeSet<_>>();
-    let upstreams = requested.iter().map(|(name, _, _)| format!("zirbana.{PROJECT}.{name}"));
-    assert_eq!(networks(proxy), upstreams.chain([format!("zirbana.{PROJECT}")]).collect());
+    let backend_networks = requested.iter().map(|(name, _, _)| format!("zirbana.{PROJECT}.{name}"));
+    assert_eq!(networks(proxy), backend_networks.chain([format!("zirbana.{PROJECT}")]).collect());
     let command = proxy.body.cmd.as_deref().unwrap_or_default();
     let ports = proxy.body.host_config.as_ref().and_then(|host| host.port_bindings.as_ref()).ok_or(Failure::Unfronted)?;
     let [upload] = proxy.uploads.as_slice() else { return Err(Failure::Unfronted) };
@@ -292,11 +292,19 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
     let cache = parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
     let queue = parted(&home, "queue", nev![server()], &[(SERVED, 49157)], &[])??;
     let valkey = Image::resolve(Member::Valkey);
+    let fingerprint = SessionHome::new(EngineHome::User(home.path()))?.to_string();
     let volume = |instance: &str| {
         let identity = format!("container:{instance}");
+        let owner = labels([
+            ("zirbana.project", PROJECT),
+            ("zirbana.name", identity.as_str()),
+            ("zirbana.session", PROJECT),
+            ("zirbana.engine", env!("CARGO_PKG_VERSION")),
+            ("zirbana.home", fingerprint.as_str()),
+        ]);
         Change::CreateVolume {
             name: format!("zirbana.tools.local.{instance}"),
-            body: Box::new(VolumeCreateRequest { labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.name", identity.as_str())])), ..VolumeCreateRequest::default() }),
+            body: Box::new(VolumeCreateRequest { labels: Some(owner), ..VolumeCreateRequest::default() }),
         }
     };
     let first = Image::from_reference(IMAGE, "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081");
@@ -393,7 +401,7 @@ fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_whi
 
 #[test]
 fn port_discovery_includes_stopped_reservations_and_live_engine_assignments() -> Result<(), Failure> {
-    let held = serde_json::from_value::<Vec<ContainerInspectResponse>>(json!([
+    let held: [ContainerInspectResponse; 2] = serde_path_to_error::deserialize(json!([
         {
             "Id": "stopped-db",
             "State": {"Running": false},

@@ -69,12 +69,12 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
             let (id, action) = route.map(|route| route.split_at(route.find('/').unwrap_or(route.len())))
                 .ok_or_else(|| io::Error::other(format!("unexpected Docker request {request:?}")))?;
             let (&id, generation) = generations.get_key_value(id).ok_or_else(|| io::Error::other(format!("unexpected Docker request {request:?}")))?;
-            let observed = received.entry(id).or_default();
-            let &(verb, path) = expected[id].get(observed.len()).ok_or_else(|| io::Error::other(format!("unexpected extra Docker request {request:?}")))?;
+            let requests = received.entry(id).or_default();
+            let &(verb, path) = expected.get(id).and_then(|steps| steps.get(requests.len())).ok_or_else(|| io::Error::other(format!("unexpected extra Docker request {request:?}")))?;
             assert_eq!((method, action), (verb, path), "Docker request for {id}");
             let mut headers = (&mut stream).lines();
             while headers.next_line().await?.is_some_and(|line| !line.is_empty()) {}
-            let (status, reply) = match (verb, observed.as_slice()) {
+            let (status, reply) = match (verb, requests.as_slice()) {
                 ("GET", []) => ("200 OK", json!({"Id":id, "Config":{"Labels":{
                     "zirbana.lifetime":"expiring", "zirbana.deadline":expired, "zirbana.expiry":generation
                 }}}).to_string()),
@@ -84,13 +84,14 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
             let frame = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
             stream.get_mut().write_all(frame.as_bytes()).await?;
             stream.get_mut().shutdown().await?;
-            observed.push((verb, path));
+            requests.push((verb, path));
         }
         Ok::<_, io::Error>(received)
     };
     let (result, inspected) = timeout(Duration::from_secs(5), async {
-        tokio::try_join!(async { Ok(cleared(&docker, home, sweep, NOW, NonZero::<usize>::MIN).await) }, inspections)
-    }).await??;
+        tokio::join!(cleared(&docker, home, sweep, NOW, NonZero::<usize>::MIN), inspections)
+    }).await?;
+    let inspected = inspected?;
     let failures = result.err().ok_or_else(|| io::Error::other("both changed removal candidates should have been refused"))?;
     let mut refused = Vec::from(failures).into_iter().map(|failure| match failure {
         DockerError::DeadlineMoved { subject, deadline } => Ok((subject, Some(deadline))),
@@ -101,7 +102,7 @@ async fn clearing_a_sweep_keeps_changed_candidates_and_records_confirmed_removal
     assert_eq!(refused, [(renewed.to_owned(), Some(extended)), (replaced.to_owned(), None)], "the generation change and renewal belong to different Docker IDs");
     assert_eq!(inspected, expected, "only the unchanged container is stopped, deleted, and checked for absence");
     let settled = deadlines.join(format!(".expiry.{confirmed}"));
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs_err::read(&settled)?)?, json!({"deadline":expired, "accepted":0}));
+    assert_eq!(zirbana_document::wire::read::<serde_json::Value>(&fs_err::read(&settled)?)?, json!({"deadline":expired, "accepted":0}));
     let remaining = fs_err::read_dir(&deadlines)?.map(|file| file.map(|entry| entry.path())).collect::<io::Result<BTreeSet<_>>>()?;
     assert_eq!(
         (fs_err::read(record(replaced))?, fs_err::read(record(renewed))?, remaining),

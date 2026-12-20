@@ -120,7 +120,7 @@ fn container_policy_keeps_start_restart_and_the_resolved_probe(
     #[case] signal: Option<&str>,
 ) -> Result<(), Failure> {
     let Resources { containers, daemons: _, instances: _ } = resolved(&search(fields)?, Os::Linux).map_err(Failure::Resolved)?;
-    let expected = json!({"start":start,"restart":restart,"attempts":attempts.map_or_else(|| json!("unlimited"), |n| json!(n)),"ready":ready,"stop":{"signal":signal,"within":"10s"}});
+    let expected = json!({"start":start,"restart":restart,"attempts":attempts.map_or_else(|| json!("unlimited"), |count| json!(count)),"ready":ready,"stop":{"signal":signal,"within":"10s"}});
     let got = containers.iter().map(|container| serde_json::to_value(&container.keep)).collect::<Result<Vec<_>, _>>()?;
     assert_eq!(got, [expected], "container fields {fields}");
     Ok(())
@@ -206,6 +206,6 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(),
 #[case::exec_within_a_microsecond_past_a_second(r#"{"exec":["test","-e","/run/a b"],"within":"1s 1us"}"#, r#"{"exec":["test","-e","/run/a b"],"within":"1s 1µs"}"#)]
 fn readiness_wire_preserves_its_kind_endpoint_and_deadline(#[case] stated: &str, #[case] want: &str) -> Result<(), Failure> {
     let ready = stated.parse::<Ready>()?;
-    assert_eq!(serde_json::to_value(&ready)?, serde_json::from_str::<serde_json::Value>(want)?, "ready {stated}");
+    assert_eq!(serde_json::to_value(&ready)?, zirbana_document::wire::read::<serde_json::Value>(want.as_bytes())?, "ready {stated}");
     Ok(())
 }

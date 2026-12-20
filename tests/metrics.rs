@@ -52,13 +52,13 @@ async fn exporter_preserves_the_request_and_distinguishes_collector_receipts() -
         ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess { rejected_data_points, error_message: error_message.to_owned() }) }.encode_to_vec()
     };
     let replies = [
-        Response::from_data(Vec::new()).with_status_code(429).with_header(header("Retry-After", "0")),
+        Response::from_data(Vec::new()).with_status_code(429).with_header(header("Retry-After", "0")?),
         Response::from_data(Vec::new()),
         Response::from_data(b"upstream unavailable".to_vec()),
-        Response::from_data(partial(0, "retention shortened")).with_header(media(PROTOBUF)),
-        Response::from_data(partial(1, "series limit")).with_header(media(PROTOBUF)),
-        Response::from_data(partial(3, "inconsistent receipt")).with_header(media(PROTOBUF)),
-        Response::from_data(Vec::new()).with_status_code(503).with_header(header("Retry-After", "60")),
+        Response::from_data(partial(0, "retention shortened")).with_header(media(PROTOBUF)?),
+        Response::from_data(partial(1, "series limit")).with_header(media(PROTOBUF)?),
+        Response::from_data(partial(3, "inconsistent receipt")).with_header(media(PROTOBUF)?),
+        Response::from_data(Vec::new()).with_status_code(503).with_header(header("Retry-After", "60")?),
     ];
     let peer = tokio::task::spawn_blocking(move || {
         replies
@@ -77,13 +77,13 @@ async fn exporter_preserves_the_request_and_distinguishes_collector_receipts() -
     let accepted = collector.send(&batch).await;
     let untyped = collector.send(&batch).await;
     let warning = collector.send(&batch).await;
-    let partial = collector.send(&batch).await;
+    let rejected = collector.send(&batch).await;
     let impossible = collector.send(&batch).await;
     let unavailable = collector.send(&batch).await;
     let sent = peer.await??.into_iter().map(|(method, path, media, body)| Ok((method, path, media, body?))).collect::<Result<Vec<_>, prost::DecodeError>>()?;
     assert_eq!(sent, vec![(Method::Post, "/api/v1/otlp/v1/metrics".to_owned(), Some(PROTOBUF.to_owned()), request); 7]);
     assert_eq!(
-        (accepted?, warning?, partial?),
+        (accepted?, warning?, rejected?),
         (Delivery::Accepted { warning: None }, Delivery::Accepted { warning: Some("retention shortened".to_owned()) }, Delivery::Rejected { records: 1, reason: "series limit".to_owned() },),
     );
     assert_matches!(untyped, Err(ExportFailure::ContentType { actual: None, expected: PROTOBUF }));
@@ -100,26 +100,24 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
     let base = format!("http://{}", listener.local_addr()?);
     let (shutdown, closed) = oneshot::channel::<()>();
     let limits = Limits { body_bytes: 4096.try_into()?, requests: NonZero::<u16>::MIN, body_timeout: DEADLINE };
-    let receiver = serve(listener, history.clone(), limits, async move {
-        let _ = closed.await;
-    });
+    let receiver = serve(listener, history.clone(), limits, async move { closed.await.unwrap_or_default() });
     let observe = async {
         let _shutdown = shutdown;
         let client = Client::builder().timeout(DEADLINE).build()?;
-        let endpoint = format!("{base}/v1/metrics");
-        let request = gauge("cart", [(12_000_000_000, 5), (13_000_000_000, 8)]);
-        let json = client.post(&endpoint).json(&request).send().await?;
+        let ingest = format!("{base}/v1/metrics");
+        let cart = gauge("cart", [(12_000_000_000, 5), (13_000_000_000, 8)]);
+        let json = client.post(&ingest).json(&cart).send().await?;
         assert_eq!((json.status(), json.headers()[CONTENT_TYPE].to_str()?), (StatusCode::OK, JSON));
         assert_eq!(json.json::<ExportMetricsServiceResponse>().await?, ExportMetricsServiceResponse::default());
 
-        let refusal = client.post(&endpoint).header(CONTENT_TYPE, PROTOBUF).body([0x0F].to_vec()).send().await?;
+        let refusal = client.post(&ingest).header(CONTENT_TYPE, PROTOBUF).body([0x0F].to_vec()).send().await?;
         assert_eq!((refusal.status(), refusal.headers()[CONTENT_TYPE].to_str()?), (StatusCode::BAD_REQUEST, PROTOBUF));
         let reason = Status::decode(refusal.bytes().await?)?;
         assert_eq!(reason.code, 3);
         assert!(reason.message.contains("invalid wire type"), "{}", reason.message);
 
-        let request = gauge("mail", [(14_000_000_000, 11)]);
-        let binary = client.post(&endpoint).header(CONTENT_TYPE, PROTOBUF).body(request.encode_to_vec()).send().await?;
+        let mail = gauge("mail", [(14_000_000_000, 11)]);
+        let binary = client.post(&ingest).header(CONTENT_TYPE, PROTOBUF).body(mail.encode_to_vec()).send().await?;
         assert_eq!((binary.status(), binary.headers()[CONTENT_TYPE].to_str()?), (StatusCode::OK, PROTOBUF));
         assert_eq!(ExportMetricsServiceResponse::decode(binary.bytes().await?)?, ExportMetricsServiceResponse::default());
 
@@ -128,16 +126,16 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
         assert_eq!(grpc.export(latest.clone()).await?.into_inner(), ExportMetricsServiceResponse::default());
         drop(grpc);
 
-        let endpoint: Url = format!("{base}/metrics").parse()?;
+        let scrape_url: Url = format!("{base}/metrics").parse()?;
         let exposition = async |accept: &str| {
-            let response = client.get(endpoint.clone()).header(ACCEPT, accept).send().await?.error_for_status()?;
+            let response = client.get(scrape_url.clone()).header(ACCEPT, accept).send().await?.error_for_status()?;
             let content_type = response.headers()[CONTENT_TYPE].to_str()?.to_owned();
             assert_eq!(response.headers()[VARY], "Accept");
             Ok::<_, Box<dyn Error>>((content_type, response.text().await?))
         };
         let (prometheus_type, prometheus) = exposition("application/openmetrics-text;version=1.0.0;q=0.3,text/plain;version=0.0.4;q=0.8").await?;
         let (openmetrics_type, openmetrics) = exposition("text/plain;q=0,application/openmetrics-text;version=1.0.0").await?;
-        let refused_format = client.get(endpoint.clone()).header(ACCEPT, "application/openmetrics-text;q=0,text/plain;q=0,*/*;q=0.5").send().await?;
+        let refused_format = client.get(scrape_url.clone()).header(ACCEPT, "application/openmetrics-text;q=0,text/plain;q=0,*/*;q=0.5").send().await?;
         assert_eq!(refused_format.status(), StatusCode::NOT_ACCEPTABLE);
         assert_eq!((prometheus_type.as_str(), prometheus.ends_with("# EOF\n"), openmetrics_type.as_str(), openmetrics.ends_with("# EOF\n")), (PROMETHEUS, false, OPENMETRICS, true),);
         let counters = prometheus
@@ -156,10 +154,10 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
 
         let resource = Resource { attributes: vec![attribute("service.name", "observation-receiver")], ..Resource::default() };
         let scrape_started = Timestamp::now();
-        let batch = scrape(&client, &endpoint, DEADLINE, NonZero::<u64>::MAX, resource.clone()).await?;
+        let batch = scrape(&client, &scrape_url, DEADLINE, NonZero::<u64>::MAX, resource.clone()).await?;
         let scrape_window = scrape_started.as_nanosecond()..=Timestamp::now().as_nanosecond();
-        let Batch::Metrics(request) = batch else { return Err(io::Error::other("receiver scrape returned a non-metric signal").into()) };
-        let [group] = request.resource_metrics.as_slice() else { return Err(io::Error::other("expected one resource for receiver metrics").into()) };
+        let Batch::Metrics(scraped) = batch else { return Err(io::Error::other("receiver scrape returned a non-metric signal").into()) };
+        let [group] = scraped.resource_metrics.as_slice() else { return Err(io::Error::other("expected one resource for receiver metrics").into()) };
         let [scope] = group.scope_metrics.as_slice() else { return Err(io::Error::other("expected one scope for receiver metrics").into()) };
         assert_eq!(group.resource.as_ref(), Some(&resource));
         let mut metrics = scope.metrics.iter().collect::<Vec<_>>();
@@ -190,7 +188,7 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
                     && point.sum.is_some_and(|sum| sum.is_finite() && sum >= 0.0)));
 
         let report = Filter { since: Some(Timestamp::UNIX_EPOCH), ..Filter::default() }.read(&history, View::Metrics.signals(), Timestamp::now()).await?;
-        assert_matches!(report.records.as_slice(), [record] if matches!(&record.batch, Batch::Metrics(metrics) if *metrics == latest));
+        assert_matches!(report.records.as_slice(), [record] if matches!(&record.batch, Batch::Metrics(stored) if *stored == latest));
         Ok::<_, Box<dyn Error>>(())
     };
     let (receiver, observed) = timeout(DEADLINE, async { tokio::join!(receiver, observe) }).await?;
@@ -207,10 +205,10 @@ async fn read_only_history_observes_commits_and_leaves_an_absent_database_absent
     let at = Timestamp::from_second(24)?;
     let query = Filter { since: Some(Timestamp::from_second(19)?), until: Some(at), ..Filter::default() };
     let absent = History::open_read_only(&path).await?;
-    let page = query.read(&absent, View::Metrics.signals(), at).await?;
+    let empty_page = query.read(&absent, View::Metrics.signals(), at).await?;
     let alert = "cart/availability";
-    assert_matches!((page.before, page.records.as_slice(), absent.pending_alert(alert).await?), (None, [], None));
-    assert_matches!(std::fs::read_dir(directory.path())?.next(), None, "reading an absent history created files");
+    assert_matches!((empty_page.before, empty_page.records.as_slice(), absent.pending_alert(alert).await?), (None, [], None));
+    assert_matches!(fs_err::read_dir(directory.path())?.next(), None, "reading an absent history created files");
 
     let writer = History::open(&path, retention()).await?;
     let reader = History::open_read_only(&path).await?;
@@ -226,8 +224,8 @@ async fn read_only_history_observes_commits_and_leaves_an_absent_database_absent
     assert_matches!(reader.advance_alert(alert, Timestamp::from_second(25)?, false, r#"{"status":"resolved"}"#).await, Err(HistoryFailure::ReadOnly));
     assert_matches!(reader.acknowledge_alert(notification.sequence).await, Err(HistoryFailure::ReadOnly));
 
-    let page = query.read(&reader, View::Metrics.signals(), at).await?;
-    assert_matches!(page.records.as_slice(), [record] if Some(record.sequence) == retained.sequence && record.received == at && matches!(&record.batch, Batch::Metrics(batch) if *batch == request));
+    let committed_page = query.read(&reader, View::Metrics.signals(), at).await?;
+    assert_matches!(committed_page.records.as_slice(), [record] if Some(record.sequence) == retained.sequence && record.received == at && matches!(&record.batch, Batch::Metrics(batch) if *batch == request));
     assert_matches!(reader.pending_alert(alert).await?, Some(pending) if pending.sequence == notification.sequence && pending.delivery == notification.delivery && pending.payload == payload);
     writer.acknowledge_alert(notification.sequence).await?;
     assert_matches!(reader.pending_alert(alert).await?, None);
@@ -242,7 +240,7 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     let changed = gauge("cart", [(10_000_000_000, 5), (20_000_000_000, 13)]);
     let unrelated = gauge("mail", [(20_000_000_000, 21)]);
     let mut newer = gauge("ship", [(20_000_000_000, 34)]);
-    newer.resource_metrics[0].resource.as_mut().ok_or_else(|| io::Error::other("missing resource on fixture"))?.attributes.push(attribute("host.name", "cart"));
+    newer.resource_metrics.first_mut().and_then(|metric| metric.resource.as_mut()).ok_or_else(|| io::Error::other("missing resource on fixture"))?.attributes.push(attribute("host.name", "cart"));
     let keep = Retention { bytes: u64::try_from(changed.encoded_len() + newer.encoded_len())?.try_into()?, ..retention() };
     let history = History::open(&path, keep).await?;
     let identity = Some(Uuid::from_u128(31));
@@ -260,34 +258,34 @@ async fn history_replays_identity_without_duplicates_and_pages_surviving_measure
     assert_eq!(shipped.evicted, 1);
     drop(history);
 
-    let history = History::open(&path, keep).await?;
+    let reopened = History::open(&path, keep).await?;
     let time = at(20)?;
     let filter = Filter { since: Some(time), until: Some(time), limit: Some(NonZero::<u32>::MIN), ..Filter::default() };
-    let page = filter.read(&history, View::Metrics.signals(), arrival).await?;
-    assert_eq!((page.since, page.until, page.before), (time, time, shipped.sequence));
-    assert_matches!(page.records.as_slice(), [record] if record.received == arrival && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == newer));
-    let filter = Filter { before: page.before, ..filter };
-    let earlier = filter.read(&history, View::Metrics.signals(), arrival).await?;
-    assert_matches!(filter.services(&history, arrival).await, Err(HistoryFailure::Cursor(sequence)) if Some(sequence) == shipped.sequence);
+    let first_page = filter.read(&reopened, View::Metrics.signals(), arrival).await?;
+    assert_eq!((first_page.since, first_page.until, first_page.before), (time, time, shipped.sequence));
+    assert_matches!(first_page.records.as_slice(), [record] if record.received == arrival && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == newer));
+    let filter = Filter { before: first_page.before, ..filter };
+    let earlier = filter.read(&reopened, View::Metrics.signals(), arrival).await?;
+    assert_matches!(filter.services(&reopened, arrival).await, Err(HistoryFailure::Cursor(sequence)) if Some(sequence) == shipped.sequence);
     let remaining = gauge("cart", [(20_000_000_000, 13)]);
     assert_eq!(earlier.before, None);
     assert_matches!(earlier.records.as_slice(), [record] if Some(record.sequence) == current.sequence && matches!(&record.batch, Batch::Metrics(metrics) if *metrics == remaining));
 
     let selected = Filter { before: None, service: Some("cart".to_owned()), ..filter.clone() };
-    let page = selected.read(&history, View::Metrics.signals(), arrival).await?;
-    assert_matches!(page.records.as_slice(), [record] if Some(record.sequence) == current.sequence);
+    let cart_page = selected.read(&reopened, View::Metrics.signals(), arrival).await?;
+    assert_matches!(cart_page.records.as_slice(), [record] if Some(record.sequence) == current.sequence);
 
     let later = at(95)?;
     let oversized = gauge("cart", [(20_000_000_000, 55); 16]);
     let bytes = oversized.encoded_len();
-    assert_matches!(history.record(&Batch::Metrics(oversized), later, identity).await, Err(HistoryFailure::TooLarge { bytes: found, limit }) if found == bytes && limit == keep.bytes.get());
-    let survivors = Filter { limit: None, before: None, ..filter }.read(&history, View::Metrics.signals(), arrival).await?;
+    assert_matches!(reopened.record(&Batch::Metrics(oversized), later, identity).await, Err(HistoryFailure::TooLarge { bytes: found, limit }) if found == bytes && limit == keep.bytes.get());
+    let survivors = Filter { limit: None, before: None, ..filter }.read(&reopened, View::Metrics.signals(), arrival).await?;
     assert_matches!(survivors.records.as_slice(), [ship, cart] if [Some(ship.sequence), Some(cart.sequence)] == [shipped.sequence, current.sequence]);
-    let refreshed = history.record(&Batch::Metrics(changed), later, None).await?;
+    let refreshed = reopened.record(&Batch::Metrics(changed), later, None).await?;
     assert_eq!(refreshed.evicted, 2);
     assert!(refreshed.sequence > shipped.sequence);
-    let page = selected.read(&history, View::Metrics.signals(), later).await?;
-    assert_matches!(page.records.as_slice(), [record] if Some(record.sequence) == refreshed.sequence && record.received == later);
+    let refreshed_page = selected.read(&reopened, View::Metrics.signals(), later).await?;
+    assert_matches!(refreshed_page.records.as_slice(), [record] if Some(record.sequence) == refreshed.sequence && record.received == later);
     Ok(())
 }
 
@@ -308,25 +306,25 @@ async fn history_correlates_a_spanning_trace_with_only_its_logs_in_the_measureme
     let logs = |log_records| ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs { resource: resource.clone(), scope_logs: vec![ScopeLogs { log_records, ..ScopeLogs::default() }], ..ResourceLogs::default() }],
     };
-    let batch = logs(vec![log(trace_id, 18_000_000_000, 20_000_000_000, "earlier"), selected.clone(), log([0x32; 16], 21_000_000_000, 0, "another request")]);
+    let log_batch = logs(vec![log(trace_id, 18_000_000_000, 20_000_000_000, "earlier"), selected.clone(), log([0x32; 16], 21_000_000_000, 0, "another request")]);
     let at = Timestamp::from_second;
-    let recorded_logs = history.record(&Batch::Logs(batch), at(23)?, None).await?;
+    let recorded_logs = history.record(&Batch::Logs(log_batch), at(23)?, None).await?;
     let selected_logs = logs(vec![selected]);
     let span = Span { trace_id: trace_id.into(), span_id: [0x26; 8].into(), name: "checkout".to_owned(), start_time_unix_nano: 19_000_000_000, end_time_unix_nano: 23_000_000_000, ..Span::default() };
     let spans = |spans| ExportTraceServiceRequest {
         resource_spans: vec![ResourceSpans { resource: resource.clone(), scope_spans: vec![ScopeSpans { spans, ..ScopeSpans::default() }], ..ResourceSpans::default() }],
     };
-    let batch = spans(vec![span.clone(), Span { trace_id: vec![0x32; 16], span_id: vec![0x24; 8], ..span.clone() }]);
-    let recorded_trace = history.record(&Batch::Traces(batch), at(24)?, None).await?;
+    let span_batch = spans(vec![span.clone(), Span { trace_id: vec![0x32; 16], span_id: vec![0x24; 8], ..span.clone() }]);
+    let recorded_trace = history.record(&Batch::Traces(span_batch), at(24)?, None).await?;
     let selected_trace = spans(vec![span]);
 
     let query = Filter { since: Some(at(20)?), until: Some(at(22)?), service: Some("cart".to_owned()), trace: Some(hex::encode(trace_id)), ..Filter::default() };
     let as_of_logs = query.read(&history, View::All.signals(), at(23)?).await?;
-    assert_matches!(as_of_logs.records.as_slice(), [record] if Some(record.sequence) == recorded_logs.sequence && matches!(&record.batch, Batch::Logs(logs) if *logs == selected_logs));
+    assert_matches!(as_of_logs.records.as_slice(), [record] if Some(record.sequence) == recorded_logs.sequence && matches!(&record.batch, Batch::Logs(matched_logs) if *matched_logs == selected_logs));
     let later = query.read(&history, View::All.signals(), at(24)?).await?;
-    assert_matches!(later.records.as_slice(), [trace, logs]
-        if (Some(trace.sequence), Some(logs.sequence)) == (recorded_trace.sequence, recorded_logs.sequence)
-        && matches!((&trace.batch, &logs.batch), (Batch::Traces(trace), Batch::Logs(logs)) if (trace, logs) == (&selected_trace, &selected_logs)));
+    assert_matches!(later.records.as_slice(), [trace_record, log_record]
+        if (Some(trace_record.sequence), Some(log_record.sequence)) == (recorded_trace.sequence, recorded_logs.sequence)
+        && matches!((&trace_record.batch, &log_record.batch), (Batch::Traces(matched_trace), Batch::Logs(matched_logs)) if (matched_trace, matched_logs) == (&selected_trace, &selected_logs)));
     Ok(())
 }
 
@@ -346,14 +344,14 @@ checkout_duration_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scop
     let server = Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
     let endpoint: Url = format!("http://{}/custom/metrics?view=cart", server.server_addr()).parse()?;
     let peer = tokio::task::spawn_blocking(move || {
-        (0..2)
-            .map(|_| {
-                let exchange = server.recv_timeout(DEADLINE)?.ok_or_else(|| io::Error::other("missing Prometheus scrape"))?;
-                let request = (exchange.method().clone(), exchange.url().to_owned(), request_header(&exchange, "Accept"));
-                exchange.respond(Response::from_data(exposition.as_slice()).with_header(media(OPENMETRICS)))?;
-                Ok::<_, io::Error>(request)
-            })
-            .collect::<Result<Vec<_>, _>>()
+        core::iter::repeat_with(|| {
+            let exchange = server.recv_timeout(DEADLINE)?.ok_or_else(|| io::Error::other("missing Prometheus scrape"))?;
+            let request = (exchange.method().clone(), exchange.url().to_owned(), request_header(&exchange, "Accept"));
+            exchange.respond(Response::from_data(exposition.as_slice()).with_header(media(OPENMETRICS)?))?;
+            Ok::<_, io::Error>(request)
+        })
+        .take(2)
+        .collect::<Result<Vec<_>, _>>()
     });
     let client = Client::new();
     let resource = Resource { attributes: vec![attribute("service.name", "storefront")], ..Resource::default() };
@@ -390,9 +388,9 @@ checkout_duration_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scop
 
 // --- [FIXTURES] --------------------------------------------------------------------------
 
-fn header(name: &str, value: &str) -> Header { Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("static HTTP header") }
+fn header(name: &str, value: &str) -> io::Result<Header> { Header::from_bytes(name.as_bytes(), value.as_bytes()).map_err(|()| io::Error::other(format!("invalid {name} fixture header: {value}"))) }
 
-fn media(value: &str) -> Header { header("Content-Type", value) }
+fn media(value: &str) -> io::Result<Header> { header("Content-Type", value) }
 
 fn request_header(request: &tiny_http::Request, name: &'static str) -> Option<String> {
     request.headers().iter().find(|header| header.field.equiv(name)).map(|header| header.value.as_str().to_owned())

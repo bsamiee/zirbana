@@ -1,4 +1,4 @@
-use core::{iter, slice};
+use core::iter;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,14 +27,6 @@ impl Language {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderOptions<'version> {
     pub version: Option<&'version str>,
-}
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-enum Plain<'description> {
-    Word(&'description str),
-    Tag(&'description str),
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -142,7 +134,7 @@ pub(crate) struct Kind<'description> {
     pub(crate) shape: &'description str,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Constructor<'description> {
     pub(crate) word: &'description str,
     pub(crate) module: Module<'description>,
@@ -160,14 +152,36 @@ pub(crate) struct Step<'description> {
     pub(crate) nested: Option<Box<Self>>,
 }
 
-impl Step<'_> {
+impl<'description> Step<'description> {
+    fn active(&self) -> bool { !self.kinds.is_empty() || self.rows || !self.builders.is_empty() || self.nested.as_deref().is_some_and(Self::active) }
+
+    fn populated(&self) -> bool { self.active() || !self.words.is_empty() || !self.tags.is_empty() || self.nested.as_deref().is_some_and(Self::populated) }
+
+    fn push_word(&mut self, word: &'description str) {
+        if !self.words.contains(&word) {
+            self.words.push(word);
+        }
+    }
+
+    fn push_tag(&mut self, tag: &'description str) {
+        if !self.tags.contains(&tag) {
+            self.tags.push(tag);
+        }
+    }
+
+    fn push_builder(&mut self, candidate: Constructor<'description>) {
+        if !self.builders.contains(&candidate) {
+            self.builders.push(candidate);
+        }
+    }
+
     fn joined(mut self, other: Self) -> Self {
         self.kinds.extend(other.kinds);
-        self.builders.extend(other.builders);
-        self.words.extend(other.words);
-        self.tags.extend(other.tags);
+        other.builders.into_iter().for_each(|candidate| self.push_builder(candidate));
+        other.words.into_iter().for_each(|word| self.push_word(word));
+        other.tags.into_iter().for_each(|tag| self.push_tag(tag));
         self.rows |= other.rows;
-        self.uncalled |= other.uncalled;
+        self.uncalled &= other.uncalled;
         self.nested = match (self.nested, other.nested) {
             (Some(first), Some(second)) => Some(Box::new(first.joined(*second))),
             (first, second) => first.or(second),
@@ -233,13 +247,22 @@ pub(crate) fn keyed_builder<'read, 'description>(read: &'read Bindings<'descript
     }
 }
 
-pub(crate) fn exclusive<'description>(read: &Bindings<'description>, builder: &Builder<'_>, argument: &str) -> Option<&'description str> {
-    let (_, node) = read.shapes.get(builder.owner?)?;
-    node.exclusive.iter().find_map(|fields| (fields.len() == 2 && fields.contains(argument)).then(|| fields.iter().copied().find(|field| *field != argument)).flatten())
+fn constraint_nodes<'read>(read: &'read Bindings<'_>, builder: &'read Builder<'_>) -> impl Iterator<Item = &'read Node<'read>> {
+    let shaped = builder.owner.and_then(|owner| read.shapes.get(owner)).map(|(_, node)| node);
+    let inline = match (&builder.made, &builder.form) {
+        (Made::Record { tag: Some(Tag { key, word: _ }), fields: _ }, Some(form)) => form.shape.record().and_then(|fields| fields.get(key)).map(|field| &field.node),
+        (Made::Record { tag: None, fields: _ }, Some(form)) => Some(form),
+        (Made::Word(_), _) | (Made::Record { tag: _, fields: _ }, None) => None,
+    };
+    iter::chain(shaped, inline)
+}
+
+pub(crate) fn exclusive<'read>(read: &'read Bindings<'_>, builder: &'read Builder<'_>, argument: &str) -> Option<&'read str> {
+    constraint_nodes(read, builder).flat_map(|node| &node.exclusive).filter(|fields| fields.len() == 2 && fields.contains(argument)).find_map(|fields| fields.iter().copied().find(|field| *field != argument))
 }
 
 pub(crate) fn requires_argument(read: &Bindings<'_>, builder: &Builder<'_>, field: &str, argument: &str) -> bool {
-    builder.owner.and_then(|owner| read.shapes.get(owner)).and_then(|(_, node)| node.dependencies.get(field)).is_some_and(|requirements| requirements.contains(&argument))
+    constraint_nodes(read, builder).any(|node| node.dependencies.get(field).is_some_and(|requirements| requirements.contains(&argument)))
 }
 
 pub(crate) fn alternatives<'read, 'description>(declared: &'read Node<'description>, inferred: Option<&'read Node<'description>>, referred: bool) -> impl Iterator<Item = &'read Node<'description>> {
@@ -276,60 +299,65 @@ pub(crate) fn projected_map<'description>(read: &Bindings<'description>, node: &
 pub(crate) fn lines<'node>(node: &'node Node<'_>) -> Vec<Cow<'node, str>> { node.doc.into_iter().flat_map(str::lines).map(Cow::Borrowed).collect() }
 
 fn step<'description>(read: &Bindings<'description>, node: &Node<'description>) -> Option<Step<'description>> {
-    let item = node.shape.item();
-    let list = item.is_some();
-    let item = item.unwrap_or(node);
-    match uncalled(read, node) {
-        Some(builders) => (!builders.is_empty()).then(|| Step { uncalled: true, builders: builders.into_iter().map(Constructor::from).collect(), ..Step::default() }),
-        None => {
-            let members = match &item.shape {
-                Shape::Union(members) => members.as_slice(),
-                _ => slice::from_ref(item),
-            };
-            let nested = members.iter().filter_map(|member| member.shape.item()).filter_map(|child| step(read, child)).reduce(Step::joined).map(Box::new);
-            let mut kinds = BTreeSet::new();
-            let mut rows = false;
-            let mut builders = Vec::new();
-            let mut words = Vec::new();
-            let mut tags = Vec::new();
-            members.iter().for_each(|member| {
-                let shape = &member.shape;
-                let uncalled = uncalled(read, member);
-                match shape.named() {
-                    Some((name, _)) if read.attached.contains_key(name) => rows = true,
-                    Some((name, _)) if let Some(kind) = read.identities.get(name) => {
-                        kinds.insert(kind.word);
-                    }
-                    _ if uncalled.is_none() => plain(read, shape).into_iter().for_each(|held| match held {
-                        Plain::Word(word) => words.push(word),
-                        Plain::Tag(tag) => tags.push(tag),
-                    }),
-                    _ => {}
+    fn collect<'description>(read: &Bindings<'description>, node: &Node<'description>, seen: &mut BTreeSet<&'description str>, out: &mut Step<'description>) {
+        if let Some(builders) = uncalled(read, node) {
+            builders.into_iter().map(Constructor::from).for_each(|candidate| out.push_builder(candidate));
+            return;
+        }
+        match &node.shape {
+            Shape::Named { name, required: _ } if read.attached.contains_key(name) => out.rows = true,
+            Shape::Named { name, required: _ } if let Some(kind) = read.identities.get(name) => {
+                out.kinds.insert(kind.word);
+            }
+            Shape::Named { name, required: _ }
+                if !seen.contains(name)
+                    && let Some((_, target)) = read.shapes.get(name) =>
+            {
+                seen.insert(*name);
+                collect(read, target, seen, out);
+                seen.remove(name);
+            }
+            Shape::Union(members) => members.iter().for_each(|member| collect(read, member, seen, out)),
+            Shape::List { item, non_empty: _ } => {
+                let mut child = Step::default();
+                collect(read, item, seen, &mut child);
+                if child.populated() {
+                    out.nested = Some(match out.nested.take() {
+                        Some(existing) => Box::new(existing.joined(child)),
+                        None => Box::new(child),
+                    });
                 }
-                builders.extend(uncalled.into_iter().flatten().map(Constructor::from));
-            });
-            let held = (!kinds.is_empty() || rows || !builders.is_empty() || nested.is_some()).then_some(Step { uncalled: false, kinds, rows, builders, words, tags, nested });
-            held.map(|held| if list { Step { nested: Some(Box::new(held)), ..Step::default() } } else { held })
+            }
+            Shape::Word(word) => out.push_word(word),
+            Shape::Record(fields) => {
+                if let Some(tag) = fields.keys().next().filter(|_| fields.len() == 1) {
+                    out.push_tag(tag);
+                }
+            }
+            Shape::Null | Shape::String | Shape::Integer | Shape::Number | Shape::Boolean | Shape::Map(_) | Shape::Named { name: _, required: _ } => {}
         }
     }
-}
 
-fn plain<'description>(read: &Bindings<'description>, shape: &Shape<'description>) -> Vec<Plain<'description>> {
-    match shape {
-        Shape::Word(word) => vec![Plain::Word(word)],
-        Shape::Record(fields) => fields.keys().next().filter(|_| fields.len() == 1).copied().map(Plain::Tag).into_iter().collect(),
-        Shape::Union(members) => members.iter().flat_map(|member| plain(read, &member.shape)).collect(),
-        Shape::Named { name, required: _ } => read.shapes.get(name).map_or_default(|(_, named)| plain(read, &named.shape)),
-        Shape::Null | Shape::String | Shape::Integer | Shape::Number | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) => Vec::new(),
+    if let Some(builders) = uncalled(read, node) {
+        return (!builders.is_empty()).then(|| Step { uncalled: true, builders: builders.into_iter().map(Constructor::from).collect(), ..Step::default() });
     }
+    let mut found = Step::default();
+    collect(read, node, &mut BTreeSet::new(), &mut found);
+    found.active().then_some(found)
 }
 
 pub(crate) fn words<'description>(read: &Bindings<'description>, node: &Node<'description>) -> Vec<&'description str> {
-    let said = plain(read, &node.shape).into_iter().filter_map(|member| match member {
-        Plain::Word(word) => Some(word),
-        Plain::Tag(_) => None,
-    });
-    said.collect()
+    fn collect<'description>(read: &Bindings<'description>, node: &Node<'description>, seen: &mut BTreeSet<&'description str>, words: &mut Vec<&'description str>) {
+        match &node.shape {
+            Shape::Word(word) => words.push(word),
+            Shape::Union(members) => members.iter().for_each(|member| collect(read, member, seen, words)),
+            Shape::Named { name, .. } if seen.insert(name) && let Some((_, named)) = read.shapes.get(name) => collect(read, named, seen, words),
+            _ => {}
+        }
+    }
+    let mut words = Vec::new();
+    collect(read, node, &mut BTreeSet::new(), &mut words);
+    words
 }
 
 pub(crate) fn uncalled<'read, 'description>(read: &'read Bindings<'description>, node: &Node<'description>) -> Option<Vec<Uncalled<'read, 'description>>> {

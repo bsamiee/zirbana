@@ -314,7 +314,7 @@ pub(crate) fn process_refusals<'document>(
     let cyclic = crate::definition::cycles(links.clone().filter_map(|(source, _, reference)| {
         let target = declared.get(&reference.app).unique()?;
         target.serving_port(target.process(&reference.process)?)?;
-        (source.id != target.id && declared.get(&source.id).unique().is_some()).then_some((&source.id, &target.id))
+        (source.id != target.id && !matches!(source.source, Source::Files(_)) && declared.get(&source.id).unique().is_some()).then_some((&source.id, &target.id))
     }))
     .into_iter()
     .map(|app| unhonored(Subject::from(app), Field::Needs, By::ProcessCycle, &Subject::Backend));
@@ -365,7 +365,7 @@ pub fn sharing_refusals<'app>(apps: impl IntoIterator<Item = &'app App>, within:
             let receivers = NEBTreeSet::try_from_set(receivers);
             let received = match (queued, receivers) {
                 (true, None) => Some(unhonored(backend(), Field::Name, By::Unreceived, within)),
-                (true, Some(by)) if by.len().get() > 1 => Some(Refusal::Duplicate { subject: backend(), by }),
+                (true, Some(by)) if by.len().get() > 1 && differed.as_ref() != Some(&by) => Some(Refusal::Duplicate { subject: backend(), by }),
                 (true, Some(_)) | (false, _) => None,
             };
             iter::chain(differed.map(|by| Refusal::Duplicate { subject: backend(), by }), received)

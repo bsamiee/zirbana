@@ -57,19 +57,22 @@ pub(super) struct Ledger {
     policy: Policy,
     connections: BTreeSet<u64>,
     labels: BTreeMap<Label, Occupancy>,
-    idle_since: Option<Instant>,
+    idle_deadline: Option<Instant>,
 }
 
 impl Ledger {
-    pub(super) const fn new(policy: Policy, now: Instant) -> Self { Self { policy, connections: BTreeSet::new(), labels: BTreeMap::new(), idle_since: Some(now) } }
+    pub(super) fn new(policy: Policy, now: Instant) -> Self {
+        Self { policy, connections: BTreeSet::new(), labels: BTreeMap::new(), idle_deadline: policy.idle.and_then(|idle| now.checked_add(idle)) }
+    }
 
     pub(super) fn connect(&mut self, connection: u64) {
         self.connections.insert(connection);
-        self.idle_since = None;
+        self.idle_deadline = None;
     }
 
     pub(super) fn disconnect(&mut self, connection: u64, now: Instant) {
         self.connections.remove(&connection);
+        self.expire(now);
         self.labels.values_mut().for_each(|state| match state {
             Occupancy::Held { holders, until } => {
                 holders.remove(&connection);
@@ -88,6 +91,7 @@ impl Ledger {
 
     pub(super) fn command(&mut self, Call { connection, command, answer }: Call, now: Instant) {
         if self.connections.contains(&connection) && !answer.is_closed() {
+            self.expire(now);
             match command {
                 Command::Hold(Hold { label, ttl_ms }) => self.hold(&label, Acquisition { connection, lifetime: ttl_ms.map(duration), answer }, now),
                 Command::Renew(Hold { label, ttl_ms }) => {
@@ -103,27 +107,28 @@ impl Ledger {
     }
 
     fn hold(&mut self, label: &Label, waiter: Acquisition, now: Instant) {
-        let state = self.labels.entry(label.clone()).or_insert_with(|| Occupancy::Held { holders: BTreeSet::new(), until: None });
-        match state {
-            Occupancy::Cleaning { waiters, .. } | Occupancy::Queued { required: true, waiters, .. } => waiters.acquiring.push(waiter),
-            Occupancy::Failed { attempts, .. } => {
-                *state = Occupancy::Queued { since: now, attempts: *attempts, required: true, waiters: Waiters { acquiring: vec![waiter], ..Waiters::default() } };
+        match self.labels.get_mut(label) {
+            Some(Occupancy::Cleaning { waiters, .. } | Occupancy::Queued { required: true, waiters, .. }) => waiters.acquiring.push(waiter),
+            Some(state) => {
+                *state = match mem::replace(state, Occupancy::Grace(None)) {
+                    Occupancy::Failed { attempts, .. } => Occupancy::Queued { since: now, attempts, required: true, waiters: Waiters { acquiring: vec![waiter], ..Waiters::default() } },
+                    previous => previous.admit(label, waiter, now),
+                };
             }
-            Occupancy::Held { .. } | Occupancy::Grace(_) | Occupancy::Queued { required: false, .. } => {
-                let previous = mem::replace(state, Occupancy::Grace(None));
-                *state = previous.admit(label, waiter, now);
+            None => {
+                let state = Occupancy::Held { holders: BTreeSet::new(), until: None }.admit(label, waiter, now);
+                if !matches!(&state, Occupancy::Held { holders, until: None } if holders.is_empty()) {
+                    self.labels.insert(label.clone(), state);
+                }
             }
-        }
-        if matches!(state, Occupancy::Held { holders, until: None } if holders.is_empty()) {
-            self.labels.remove(label);
         }
     }
 
     fn renew(&mut self, label: &Label, lifetime: Option<Duration>, now: Instant) -> Result<Reply, ErrorObjectOwned> {
         let deadline = lifetime.and_then(|lifetime| now.checked_add(lifetime)).ok_or_else(|| wire::invalid("ttl_ms"))?;
         match self.labels.get_mut(label) {
-            Some(Occupancy::Held { until: held @ Some(_), .. }) => {
-                *held = (*held).max(Some(deadline));
+            Some(Occupancy::Held { until: Some(current), .. }) => {
+                *current = (*current).max(deadline);
                 Ok(Reply::Done)
             }
             _ => Err(wire::invalid("label")),
@@ -161,7 +166,7 @@ impl Ledger {
 
     pub(super) fn expire(&mut self, now: Instant) {
         self.labels.values_mut().for_each(|state| match state {
-            Occupancy::Held { holders, until: Some(at) } if *at <= now && holders.is_empty() => *state = Occupancy::queued(now, 0, false),
+            Occupancy::Held { holders, until: Some(at) } if *at <= now && holders.is_empty() => *state = Occupancy::queued(*at, 0, false),
             Occupancy::Held { until, .. } if until.is_some_and(|at| at <= now) => *until = None,
             Occupancy::Grace(Some(at)) if *at <= now => *state = Occupancy::queued(*at, 0, false),
             Occupancy::Failed { attempts, retry: Some(at), .. } if *at <= now => *state = Occupancy::queued(*at, *attempts, true),
@@ -171,25 +176,30 @@ impl Ledger {
     }
 
     pub(super) fn schedule(&mut self, capacity: usize) -> Vec<Label> {
-        let mut due = self
-            .labels
-            .iter_mut()
-            .filter_map(|(label, state)| match state {
-                Occupancy::Queued { since, .. } => Some((*since, label, state)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        due.sort_unstable_by(|(left, label, _), (right, other, _)| (left, label).cmp(&(right, other)));
-        due.into_iter()
-            .take(capacity)
-            .filter_map(|(_, label, state)| match state {
-                Occupancy::Queued { attempts, waiters, .. } => {
-                    *state = Occupancy::Cleaning { attempts: *attempts, waiters: mem::take(waiters) };
-                    Some(label.clone())
-                }
-                _ => None,
-            })
-            .collect()
+        match capacity {
+            0 => Vec::new(),
+            _ => {
+                let mut due = self
+                    .labels
+                    .iter_mut()
+                    .filter_map(|(label, state)| match state {
+                        Occupancy::Queued { since, .. } => Some((*since, label, state)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                due.sort_unstable_by(|(left, label, _), (right, other, _)| (left, label).cmp(&(right, other)));
+                due.into_iter()
+                    .take(capacity)
+                    .filter_map(|(_, label, state)| match state {
+                        Occupancy::Queued { attempts, waiters, .. } => {
+                            *state = Occupancy::Cleaning { attempts: *attempts, waiters: mem::take(waiters) };
+                            Some(label.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }
+        }
     }
 
     pub(super) fn cleaned(&mut self, label: Label, failure: Option<String>, now: Instant, draining: bool) {
@@ -220,20 +230,19 @@ impl Ledger {
         self.refresh_idle(now);
     }
 
-    pub(super) fn wake(&self) -> Option<Instant> { self.labels.values().filter_map(Occupancy::deadline).chain(self.idle_at()).min() }
+    pub(super) fn wake(&self) -> Option<Instant> { self.labels.values().filter_map(Occupancy::deadline).chain(self.idle_deadline).min() }
 
-    pub(super) fn idle_at(&self) -> Option<Instant> { self.idle_since.zip(self.policy.idle).and_then(|(since, idle)| since.checked_add(idle)) }
+    pub(super) const fn idle_at(&self) -> Option<Instant> { self.idle_deadline }
 
-    pub(super) fn defer_idle(&mut self, now: Instant, delay: Duration) { self.idle_since = now.checked_add(delay); }
+    pub(super) fn defer_idle(&mut self, now: Instant, delay: Duration) { self.idle_deadline = self.policy.idle.and_then(|_| now.checked_add(delay)); }
 
     pub(super) fn drained(&self) -> bool { self.connections.is_empty() && self.labels.values().all(|state| matches!(state, Occupancy::Grace(None) | Occupancy::Failed { retry: None, .. })) }
 
     pub(super) fn drain(&mut self, now: Instant) {
         self.connections.clear();
         self.labels.values_mut().for_each(|state| match state {
-            Occupancy::Held { .. } | Occupancy::Grace(_) | Occupancy::Failed { .. } if self.policy.clean_on_shutdown => {
-                *state = Occupancy::queued(now, 0, true);
-            }
+            Occupancy::Failed { attempts, .. } if self.policy.clean_on_shutdown => *state = Occupancy::queued(now, *attempts, true),
+            Occupancy::Held { .. } | Occupancy::Grace(_) if self.policy.clean_on_shutdown => *state = Occupancy::queued(now, 0, true),
             Occupancy::Failed { retry, .. } => *retry = None,
             _ => (),
         });
@@ -259,7 +268,9 @@ impl Ledger {
     }
 
     fn refresh_idle(&mut self, now: Instant) {
-        self.idle_since = (self.connections.is_empty() && self.labels.values().all(|state| matches!(state, Occupancy::Failed { retry: None, .. }))).then_some(self.idle_since.unwrap_or(now));
+        self.idle_deadline = self.policy.idle
+            .filter(|_| self.connections.is_empty() && self.labels.values().all(|state| matches!(state, Occupancy::Failed { retry: None, .. })))
+            .and_then(|idle| self.idle_deadline.or_else(|| now.checked_add(idle)));
     }
 }
 

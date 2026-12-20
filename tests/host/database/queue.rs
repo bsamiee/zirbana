@@ -14,6 +14,7 @@ use zirbana_deployment::shares::{self, SharePlan, ShareRequests, worked};
 use zirbana_document::catalog::postgres::{EngineRole, engine_role};
 use zirbana_document::category::Category;
 use zirbana_document::host::SYSTEM;
+use zirbana_plan::connection::Bindings;
 use zirbana_plan::resources::resolved;
 use zirbana_plan::services::{ShareKind, spelled};
 use zirbana_shares::postgres::server::mover;
@@ -39,6 +40,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
         ]
     });
     let resources = resolved(&zirbana_document::definition::Project::from_json(document.to_string().as_bytes())?.into_document(), SYSTEM).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+    let transfers = Bindings::new(&resources.instances).transfer_counts();
     let databases = resources
         .instances
         .iter()
@@ -64,6 +66,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
             folder: None,
             replicas: 1,
             work,
+            transfers: transfers.get(owner).copied().unwrap_or_default(),
             sender_replicas,
         })
         .collect::<Vec<_>>();
@@ -135,15 +138,15 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
         }
         Ok::<(), Box<dyn Error>>(())
     };
-    let observe = async {
-        let observed = timeout(Duration::from_secs(30), finish).await;
+    let monitor = async {
+        let completion = timeout(Duration::from_secs(30), finish).await;
         shutdown.cancel();
-        observed
+        completion
     };
-    let (observed, served, appended) = timeout(Duration::from_secs(35), async { tokio::join!(observe, serve(), append()) }).await?;
+    let (completion, served, appended) = timeout(Duration::from_secs(35), async { tokio::join!(monitor, serve(), append()) }).await?;
     served?;
     appended?;
-    observed??;
+    completion??;
     assert_eq!(sqlx::query("UPDATE zirbana.outbox SET acked_at = NULL, accepted = NULL WHERE id = $1").bind(committed).execute(&source).await?.rows_affected(), 1);
     assert_eq!(transfer(&source, &home).await?, [Disposition::Duplicate]);
 

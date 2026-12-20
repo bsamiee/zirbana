@@ -40,7 +40,7 @@ use zirbana_state::record::Record;
 use zirbana_supervisor::jobs::{JobKey, Status, job_path, own, resolve_programs};
 use zirbana_supervisor::endpoint::Endpoint;
 use zirbana_supervisor::SupervisorError;
-use zirbana_supervisor::housekeeping::{Install, install};
+use zirbana_supervisor::housekeeping::{Install, housekeeping, install};
 use zirbana_supervisor::endpoint::contents;
 
 use crate::application::image::BuildInput;
@@ -117,7 +117,7 @@ impl<'project> Proposal<'project> {
 
     pub async fn apply(self, run: &mut Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
         match self.deployment {
-            Some(deployment) => crate::remote::apply(run, self.plan, deployment, promotion).await,
+            Some(deployment) => Box::pin(crate::remote::apply(run, self.plan, deployment, promotion)).await,
             None => Err(DeploymentError::PartialPlan(Box::new(self.plan))),
         }
     }
@@ -202,7 +202,13 @@ pub(crate) async fn local_daemons(document: &Document, host: &Host, resources: &
     let found = zirbana_supervisor::endpoint::discover_programs(Endpoint::Here(SYSTEM), host.path.to_str().unwrap_or_else(|| SYSTEM.default_path()), stated, bound).await?;
     let supervised = resolve_programs(stated.clone(), &found, &Subject::Local).map_err(refused)?;
     let scheduled = resources.containers.iter().any(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).then_some(Scope::User);
-    let scopes = supervised.iter().map(|daemon| daemon.scope).chain(scheduled);
+    let scopes = supervised.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
+    if matches!(mode, Mode::Apply) {
+        for &scope in &scopes {
+            let name = housekeeping(EngineHome::new(scope, &host.home));
+            zirbana_supervisor::jobs::recover(on, &host.home, &name, bound).await?;
+        }
+    }
     let (install, proposed) = tokio::join!(install(&host.home, &host.engine, scopes), async {
         let seen = zirbana_supervisor::jobs::observe(on, &host.home, &prefix, &supervised, bound).await?;
         zirbana_supervisor::jobs::plan(SYSTEM, &prefix, &host.home, &supervised, &seen, &Subject::Local)
@@ -251,7 +257,7 @@ async fn observe<'project>(document: &'project Document, named: &'project Enviro
                 inventory.platforms.insert(reference.whole(), observed.linux_architectures());
                 images.insert(reference.clone(), observed.image);
             }
-            Err(error) => inventory.failures.push(error.to_string()),
+            Err(error) => inventory.failures.push(std::error::Report::new(error).to_string()),
         }
     }
     let (reached, state) = match reached {
@@ -299,6 +305,13 @@ async fn observe<'project>(document: &'project Document, named: &'project Enviro
             inventory.rollout(&project, accepted, &named.postgres, &machines, state, bound).await;
         }
     }
+    let basis = state.as_ref().and_then(|state| match state.basis() {
+        Ok(basis) => Some(basis),
+        Err(error) => {
+            inventory.failures.push(format!("environment state basis: {}", std::error::Report::new(error)));
+            None
+        }
+    });
     let input = match &assigned {
         Some(accepted) if !inventory.partial() => crate::release::capture(document, host, &accepted.processes).await.unwrap_or_else(|error| {
             inventory.failures.push(std::error::Report::new(error).to_string());
@@ -308,12 +321,11 @@ async fn observe<'project>(document: &'project Document, named: &'project Enviro
     };
     let observed = images.values();
     let mut plan = match assigned.as_ref() {
-        Some(placement) => Plan::named(document, named, placement, observed, inventory),
+        Some(chosen) => Plan::named(document, named, chosen, observed, inventory),
         None => Plan::unplaced(document, named, &placement, observed, inventory),
     };
-    let basis = state.as_ref().map(zirbana_state::environment::Snapshot::basis).transpose()?;
     plan.record_inputs(basis, input.as_ref(), &schemas);
-    let deployment = assigned.zip(basis).filter(|_| !plan.partial()).map(|(placement, basis)| Deployment { document, named, host, bound, input, schemas, native, basis, images, placement, held, machines });
+    let deployment = assigned.zip(basis).filter(|_| !plan.partial()).map(|(chosen, basis)| Deployment { document, named, host, bound, input, schemas, native, basis, images, placement: chosen, held, machines });
     Ok(Proposal { plan, deployment })
 }
 
@@ -343,11 +355,11 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                             let (images, steps) = if missing {
                                 effects.deferred_services = true;
                                 observed.retaining = true;
-                                let (images, steps) = steps(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), PartLifetime::Durable, None, bound).await?;
+                                let (images, steps) = steps(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), PartLifetime::Durable, (None, bound)).await?;
                                 (select_acquisitions(&steps, &images), steps)
                             } else {
                                 let Operations { images, steps, .. } =
-                                    services.changes(&record, host, (&docker, &daemon), (&resources.containers, None, None), observed.clone(), PartLifetime::Durable, None).await?;
+                                    services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), PartLifetime::Durable, None).await?;
                                 (images, steps)
                             };
                             effects.acquisitions = images;
@@ -434,8 +446,7 @@ pub(crate) async fn steps(
     observed: &ProjectObservation,
     (host, docker, daemon): (&Host, &Docker, &Daemon),
     lifetime: PartLifetime<'_>,
-    resolved: Option<&HashMap<Reference, Image>>,
-    bound: NonZero<usize>,
+    (resolved, bound): (Option<&HashMap<Reference, Image>>, NonZero<usize>),
 ) -> Result<(Vec<Image>, Steps), DeploymentError> {
     let ProjectObservation { containers: held, .. } = observed;
     let expiring =
@@ -448,12 +459,18 @@ pub(crate) async fn steps(
     let current = ids.map(|id| (home.path(Location::Deadline { id }), id)).collect::<BTreeMap<_, _>>();
     let declarations = containers.iter().map(|container| (container, Expiry::declared(project, &container.id, container.lifetime).map(|expiry| expiry.record(home)))).collect::<Vec<_>>();
     let files = current.keys().chain(declarations.iter().filter_map(|(_, record)| record.as_ref())).collect::<BTreeSet<_>>();
-    let read = match docker.reach() {
-        Reach::Machine(connection) => contents(Endpoint::Machine(connection), Scope::System, files.into_iter().map(std::path::PathBuf::as_path))
-            .await?
-            .into_iter()
-            .map(|(file, bytes)| zirbana_document::wire::read(&bytes).map(|record| (file.clone(), record)).map_err(|source| DockerError::Unread { file, source }))
-            .collect::<Result<BTreeMap<_, _>, _>>()?,
+    let read: BTreeMap<_, zirbana_docker::deadline::Record> = match docker.reach() {
+        Reach::Machine(connection) => {
+            let (records, unread): (Vec<_>, Vec<_>) = contents(Endpoint::Machine(connection), Scope::System, files.into_iter().map(std::path::PathBuf::as_path))
+                .await?
+                .into_iter()
+                .map(|(file, bytes)| match zirbana_document::wire::read(&bytes) {
+                    Ok(record) => Ok((file, record)),
+                    Err(source) => Err(DockerError::Unread { file, source }),
+                })
+                .partition_result();
+            NEVec::try_from_vec(unread).map_or(Ok(records), Err)?.into_iter().collect()
+        }
         Reach::Socket(_) | Reach::Lima(_) => {
             let (records, unread): (Vec<_>, Vec<_>) = stream::iter(files)
                 .map(async |file| zirbana_docker::deadline::held(file).await.map(|stored| stored.map(|record| (file.clone(), record))))
@@ -466,11 +483,11 @@ pub(crate) async fn steps(
         }
     };
     let records = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect();
-    let containers = declarations.into_iter().filter(|(_, record)| record.as_ref().is_none_or(|file| !read.contains_key(file))).map(|(container, _)| container).collect::<Vec<_>>();
-    let answers = OptionFuture::from(resolved.is_none().then(|| pulls(containers.iter().map(|container| &container.image), host.auth_config.as_ref(), bound))).await.transpose()?;
+    let pending = declarations.into_iter().filter(|(_, record)| record.as_ref().is_none_or(|file| !read.contains_key(file))).map(|(container, _)| container).collect::<Vec<_>>();
+    let answers = OptionFuture::from((resolved.is_none() && !pending.is_empty()).then(|| pulls(pending.iter().map(|container| &container.image), host.auth_config.as_ref(), bound))).await.transpose()?;
     let now = Timestamp::now();
-    let session = lifetime.session().map(|home| session_labels(home, &project.to_string())).transpose()?;
-    let (wanted, acquired): (Vec<_>, Vec<_>) = containers
+    let session = lifetime.session().map(|owner| session_labels(owner, &project.to_string())).transpose()?;
+    let (wanted, acquired): (Vec<_>, Vec<_>) = pending
         .iter()
         .map(|container| {
             let image = resolved.and_then(|images| images.get(&container.image)).or_else(|| answers.as_ref()?.get(&container.image))

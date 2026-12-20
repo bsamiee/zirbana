@@ -48,6 +48,10 @@ enum Failure {
     Environment,
     #[error("the fixture requires an app")]
     App,
+    #[error("the fixture requires {0}")]
+    Missing(&'static str),
+    #[error(transparent)]
+    Uuid(#[from] uuid::Error),
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -75,7 +79,7 @@ fn observed(environment: &Environment) -> Evidence {
 
 fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, Failure> {
     let intent = placed(document, environment).map_err(Failure::Declaration)?;
-    Ok(intent.schedule(document, environment, evidence)?.solve(Default::default())?)
+    Ok(intent.schedule(document, environment, evidence)?.solve(microlp::SolveOptions::default())?)
 }
 
 fn realized(text: &str) -> Result<Placement, Failure> {
@@ -112,22 +116,26 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
         })
         .sorted_unstable()
         .collect::<Vec<_>>();
-    let expected = want.iter().map(|&(id, owners)| (id, owners.iter().map(|&owner| owner.to_owned()).collect::<Vec<_>>())).sorted_unstable().collect::<Vec<_>>();
-    assert_eq!(got, expected, "instances: {stated}");
+    let expected_instances = want.iter().map(|&(id, owners)| (id, owners.iter().map(|&owner| owner.to_owned()).collect::<Vec<_>>())).sorted_unstable().collect::<Vec<_>>();
+    assert_eq!(got, expected_instances, "instances: {stated}");
 
     let bound = definition
         .apps
         .iter()
         .flat_map(|app| {
             bindings.resolve(app).map(move |(key, _, binding)| {
-                let binding = binding?;
-                let Binding::Service(service) = binding else { panic!("expected a database for {}.{key}, found {binding:?}", app.id) };
-                Ok::<_, PlanError>((format!("{}.{key}", app.id.name()), service.share.owner.to_string(), service.instance.declared().map(|id| id.name().as_ref())))
+                binding.map(|target| {
+                    let owner = format!("{}.{key}", app.id.name());
+                    match target {
+                        Binding::Service(service) => Ok((owner, service.share.owner.to_string(), service.instance.declared().map(|id| id.name().as_ref()))),
+                        Binding::Process(target_process) => Err((owner, target_process)),
+                    }
+                })
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let expected = want.iter().flat_map(|&(id, owners)| owners.iter().map(move |&owner| (owner.to_owned(), owner.to_owned(), id))).counts();
-    assert_eq!(bound.into_iter().counts(), expected, "database consumers: {stated}");
+    let expected_consumers = want.iter().flat_map(|&(id, owners)| owners.iter().map(move |&owner| Ok((owner.to_owned(), owner.to_owned(), id)))).counts();
+    assert_eq!(bound.into_iter().counts(), expected_consumers, "database consumers: {stated}");
     Ok(())
 }
 
@@ -172,11 +180,15 @@ fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[c
     let text =
         document(&[app("portfolio", r#","needs":{"db":{"postgres":{}}}"#)], &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:ledger","major":{major},"move":"logical"}}]{place}"#));
     let placement = realized(&text)?;
-    let [ledger] = placement.resources.instances.as_slice() else { panic!("expected one ledger instance: {placement:?}") };
-    assert_eq!(ledger.name().as_ref(), "ledger");
-    assert_eq!(ledger.category, Category::RelationalDatabase);
-    assert_eq!((&ledger.placed.form, ledger.placed.major, ledger.placed.r#move), (&want()?, NonZero::new(major), Some(Move::Logical)));
-    assert_eq!(ledger.shares.iter().map(|share| share.owner.to_string()).collect::<Vec<_>>(), ["portfolio.db"]);
+    let actual = placement
+        .resources
+        .instances
+        .iter()
+        .map(|ledger| {
+            (ledger.name().as_ref(), ledger.category, &ledger.placed.form, ledger.placed.major, ledger.placed.r#move, ledger.shares.iter().map(|share| share.owner.to_string()).collect::<Vec<_>>())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, [("ledger", Category::RelationalDatabase, &want()?, NonZero::new(major), Some(Move::Logical), vec!["portfolio.db".to_owned()])]);
     Ok(())
 }
 

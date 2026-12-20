@@ -42,7 +42,7 @@ use tokio::runtime::Handle;
 use tokio::task;
 
 use crate::error::{ImageError, SnapshotRefusal};
-use crate::{closure, file};
+use crate::closure;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -214,7 +214,7 @@ impl WorkingTree {
                 if submodules { ControlFlow::Break(()) } else { ControlFlow::Continue(true) }
             };
             repository.find_tree(selected_tree)?.traverse().depthfirst(&mut TreeEntries { paths: Recorder::default().track_location(None), observe })?;
-            let tree = match (submodules && selected_tree != tree).then(|| source.lookup_entry_by_path(".gitmodules")).transpose()?.flatten() {
+            let tree = match (submodules && selected_tree != tree).then(|| source.lookup_entry_by_path(".gitmodules")).transpose()?.flatten().filter(|entry| entry.mode().is_blob()) {
                 Some(modules) => {
                     let mut with_modules = repository.edit_tree(selected_tree)?;
                     with_modules.upsert(b".gitmodules".as_bstr(), modules.mode().kind(), modules.object_id())?;
@@ -366,7 +366,7 @@ async fn capture<T: Send + 'static, S>(
                 let mut config = gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)?;
                 config.set_raw_value(Core::BARE, "false")?;
                 config.set_raw_value(Core::WORKTREE, folder.as_os_str().as_bytes().as_bstr())?;
-                file::replace(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
+                zirbana_files::replace(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
                 match fs_err::rename(&staged, keeping) {
                     Err(error) if matches!(error.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists) => Ok(()),
                     renamed => Ok(renamed?),
@@ -377,7 +377,7 @@ async fn capture<T: Send + 'static, S>(
     }
     fn write_worktree(
         repo: &Repository,
-        index: &gix::index::State,
+        index: &gix::worktree::Index,
         pathspec: &mut gix::Pathspec<'_>,
         patterns: Vec<BString>,
         head: ObjectId,
@@ -422,9 +422,15 @@ async fn capture<T: Send + 'static, S>(
             }
         };
         let ignored = modules.iter().filter_map(|(path, module)| module.ignore().map(|ignore| matches!(ignore, Some(Ignore::All)).then_some(path)).transpose()).collect::<Result<BTreeSet<_>, _>>()?;
-        let (mut pipeline, _) = repo.filter_pipeline(None)?;
+        let mut pipeline = gix::filter::Pipeline::new(repo, repo.attributes_only(index, Source::WorktreeThenIdMapping)?.detach())?;
         let submodules = gix::status::Submodule::Given { ignore: Ignore::None, check_dirty: false };
-        let mut status = repo.status(Discard)?.untracked_files(UntrackedFiles::Files).index_worktree_submodules(submodules).index_worktree_rewrites(None).into_index_worktree_iter(patterns)?;
+        let mut status = repo
+            .status(Discard)?
+            .index(gix::worktree::IndexPersistedOrInMemory::Persisted(index.clone()))
+            .untracked_files(UntrackedFiles::Files)
+            .index_worktree_submodules(submodules)
+            .index_worktree_rewrites(None)
+            .into_index_worktree_iter(patterns)?;
         status.try_for_each(|item| -> Result<(), ImageError> {
             let update = match item? {
                 Item::Modification {
@@ -471,7 +477,9 @@ async fn capture<T: Send + 'static, S>(
                         editor.upsert(&path, moded(kind, entry), id)?;
                         entered.insert(path, read_change(repo, kind, id)?);
                     } else {
-                        editor.remove(&path)?;
+                        if editor.get(&path).is_none_or(|existing| !existing.mode().is_tree()) {
+                            editor.remove(&path)?;
+                        }
                         entered.remove(&path);
                     }
                     Ok(())
@@ -494,12 +502,16 @@ async fn capture<T: Send + 'static, S>(
     }
     fn take<S>(folder: &Path, keeping: &Path, pathspecs: &[String], handle: &Handle, prepare: impl FnOnce(&mut Repository) -> Result<S, ImageError>) -> Result<(Repository, Captured, S), ImageError> {
         let workspace = folder.ancestors().find_map(|root| match (fs_err::metadata(root.join(".jj")), folder.strip_prefix(root)) {
-            (Ok(found), Ok(within)) if found.is_dir() => Some(Ok((root, within))),
-            (Err(absent), _) if absent.kind() == io::ErrorKind::NotFound => None,
+            (Ok(found), Ok(within)) if found.is_dir() => Some(Ok(Some((root, within)))),
+            (Err(absent), within) if absent.kind() == io::ErrorKind::NotFound => match within.is_ok().then(|| fs_err::symlink_metadata(root.join(".git"))) {
+                Some(Ok(_)) => Some(Ok(None)),
+                Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => Some(Err(error)),
+                Some(Err(_)) | None => None,
+            },
             (Err(error), _) => Some(Err(error)),
             (Ok(_), Ok(_) | Err(StripPrefixError { .. })) => None,
         });
-        let said = workspace.transpose()?.map(|(root, within)| handle.block_on(ask_jujutsu(root)).map(|answer| (within, answer))).transpose()?;
+        let said = workspace.transpose()?.flatten().map(|(root, within)| handle.block_on(ask_jujutsu(root)).map(|answer| (within, answer))).transpose()?;
         let (mut repo, prefix, working, conflicted) = match said {
             Some((within, (working, conflicted, store))) => (gix::open(store)?, within.to_owned(), Some(working), conflicted),
             None => discover(folder, keeping).map(|(repo, within)| (repo, within, None, Vec::new()))?,
@@ -581,7 +593,7 @@ fn link_submodules(
         modules: &BTreeMap<BString, gix::Submodule<'_>>,
     ) -> Result<Vec<(BString, Result<gix::Url, SnapshotRefusal>, Option<Repository>, ObjectId)>, gix::Error> {
         let held = repository.find_tree(tree)?;
-        if let Some(object) = held.find_entry(".gitmodules").map(|entry| entry.object()).transpose()? {
+        if let Some(object) = held.find_entry(".gitmodules").filter(|entry| entry.mode().is_blob()).map(|entry| entry.object()).transpose()? {
             let file = gix::submodule::File::from_bytes(&object.data, None::<PathBuf>, &gix::config::File::default())?;
             let located = |name: &BStr| match file.config().string_by("submodule", Some(name), "url") {
                 Some(written) if written.contains(&0) => Ok(Err(SnapshotRefusal::Nul)),
@@ -698,7 +710,10 @@ pub async fn read_entries(folder: PathBuf, kind: fn(&FileType) -> bool, judged: 
                         None => Ok(None),
                     }
                 })();
-                entry.transpose()
+                match entry {
+                    Err(ImageError::Io(absent)) if absent.kind() == io::ErrorKind::NotFound => None,
+                    other => other.transpose(),
+                }
             })
             .collect()
     })
@@ -709,8 +724,16 @@ pub async fn read_entries(folder: PathBuf, kind: fn(&FileType) -> bool, judged: 
 pub async fn read_snapshots(cache: &Path) -> Result<BTreeMap<String, Entry>, ImageError> {
     let walked = |repository: &Path| -> Result<Option<bool>, ImageError> {
         let config = repository.join("config");
-        let file = fs_err::exists(&config)?.then(|| gix::config::File::from_path_no_includes(config, gix::config::Source::Local)).transpose()?;
-        match file.as_ref().and_then(|file| file.string(Core::WORKTREE)) {
+        let bytes = match fs_err::read(&config) {
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(None),
+            read => read?,
+        };
+        let file = gix::config::File::from_bytes_no_includes(
+            &bytes,
+            gix::config::file::Metadata::from(gix::config::Source::Local),
+            gix::config::file::init::Options::default(),
+        )?;
+        match file.string(Core::WORKTREE) {
             Some(worktree) => Ok(Some(fs_err::exists(gix::path::from_bstring(worktree)?)?)),
             None => Ok(None),
         }

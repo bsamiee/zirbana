@@ -226,11 +226,25 @@ impl Connection {
             error => error,
         })?;
         let key = shared.host_key.get().cloned().ok_or_else(|| SshError::Unidentified { host: options.host.to_string() })?;
-        options.auth.login(&mut handle, &options.user, &options.host, &shared).await.and_then(|result| match result {
-            AuthResult::Success => Ok(()),
-            AuthResult::Failure { remaining_methods, partial_success } =>
-                Err(SshError::Login { host: options.host.to_string(), user: options.user.to_string(), remaining: remaining_methods, partial: partial_success }),
-        })?;
+        match options.auth.login(&mut handle, &options.user, &options.host, &shared).await? {
+            AuthResult::Success => (),
+            AuthResult::Failure { remaining_methods, partial_success } => {
+                if remaining_methods.is_empty() && !partial_success {
+                    let cause = match shared.failure.get() {
+                        Some(source) => Some(source.clone()),
+                        None if handle.is_closed() => {
+                            let ended = handle.await;
+                            shared.failure.get().cloned().or_else(|| ended.err().map(Arc::new))
+                        }
+                        None => None,
+                    };
+                    if let Some(source) = cause.filter(|error| error.is_transport_loss()) {
+                        return Err(SshError::Disconnected { host: options.host.to_string(), operation: "authenticate", source });
+                    }
+                }
+                return Err(SshError::Login { host: options.host.to_string(), user: options.user.to_string(), remaining: remaining_methods, partial: partial_success });
+            }
+        }
         match options.trust {
             HostTrust::FirstUse => options.trust = HostTrust::Pinned(key.clone()),
             HostTrust::Authority(_) | HostTrust::Pinned(_) => (),
@@ -291,7 +305,7 @@ impl Handler {
             (HostTrust::Authority(ca), PublicKeyOrCertificate::Certificate(cert)) => {
                 let valid = cert.cert_type() == CertType::Host
                     && cert.critical_options().is_empty()
-                    && (cert.valid_principals().is_empty() || cert.valid_principals().iter().any(|principal| principal == self.host.as_ref()));
+                    && (cert.valid_principals().is_empty() || cert.valid_principals().iter().any(|principal| principal.eq_ignore_ascii_case(self.host.as_ref())));
                 valid.then_some(()).ok_or_else(|| SshError::CertificateIdentity { host: self.host.to_string() })?;
                 cert.validate([&ca.fingerprint(HashAlg::Sha256)]).map_err(|source| SshError::HostCertificate { host: self.host.to_string(), source: Box::new(source) })?;
                 cert.public_key()
@@ -365,7 +379,7 @@ where
 }
 
 fn context(host: &str, operation: &'static str, shared: &Shared, source: russh::Error) -> SshError {
-    match shared.failure.get().filter(|_| transport_loss(&source)) {
+    match shared.failure.get().filter(|_| transport_loss(&source) || matches!(source, russh::Error::Inconsistent)) {
         Some(source) => SshError::Disconnected { host: host.to_owned(), operation, source: source.clone() },
         None => SshError::Transport { host: host.to_owned(), operation, source: Box::new(source) },
     }
@@ -376,24 +390,27 @@ struct Opening<S> {
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Opening<S> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+impl<S: Unpin> Opening<S> {
+    fn poll_active<T>(&mut self, cx: &mut Context<'_>, next: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         match self.cancelled.as_mut().poll(cx) {
             Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
-            Poll::Pending => Pin::new(&mut self.stream).poll_read(cx, buffer),
+            Poll::Pending => next(Pin::new(&mut self.stream), cx),
         }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Opening<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        self.poll_active(cx, |stream, context| stream.poll_read(context, buffer))
     }
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for Opening<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> {
-        match self.cancelled.as_mut().poll(cx) {
-            Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
-            Poll::Pending => Pin::new(&mut self.stream).poll_write(cx, buffer),
-        }
+        self.poll_active(cx, |stream, context| stream.poll_write(context, buffer))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.stream).poll_flush(cx) }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_active(cx, AsyncWrite::poll_flush) }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.stream).poll_shutdown(cx) }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_active(cx, AsyncWrite::poll_shutdown) }
 }

@@ -55,10 +55,11 @@ fn route_row(route: Resource<Route>, owner: &str) -> Result<CloudRoute, VendorsE
     let properties = route.properties.ok_or_else(|| missing(&id))?;
     let destination = properties.address_prefix.ok_or_else(|| missing(&id))?.parse().map_err(sdk(Provider::Azure, "decode a subnet route CIDR"))?;
     let next_hop = match (properties.next_hop_type.as_deref(), properties.next_hop_ip_address) {
-        (Some("VirtualAppliance"), Some(address)) => Some(NextHop::Address(address.parse().map_err(sdk(Provider::Azure, "decode a virtual appliance address"))?)),
+        (Some(kind), Some(address)) if kind.eq_ignore_ascii_case("VirtualAppliance") => Some(NextHop::Address(address.parse().map_err(sdk(Provider::Azure, "decode a virtual appliance address"))?)),
+        (Some(kind), None) if kind.eq_ignore_ascii_case("VirtualAppliance") => return Err(missing(&id)),
         _ => None,
     };
-    let managed = route.name.as_deref() == Some(route_name(owner, destination).as_str());
+    let managed = route.name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(&route_name(owner, destination)));
     let ready = ready(&id, properties.provisioning_state)?;
     Ok(CloudRoute { destination, id: id.clone(), identity: id, version: route.etag, next_hop, managed, ready })
 }
@@ -72,10 +73,13 @@ pub(crate) async fn create_table(accounts: &Accounts, subscription: &str, group:
     let submitted = super::submit(manager, url.clone(), &body, attempt).await?;
     match submitted {
         Some(operation) => Ok(pending(owner, operation)),
-        None => {
-            let table = manager.find::<Resource<crate::azure::network::RouteTable>>(&url).await?.ok_or_else(|| missing(owner).unconfirmed())?;
-            table_identity(&table, &url, region, owner).map(Outcome::Ready)
-        }
+        None => manager
+            .find::<Resource<crate::azure::network::RouteTable>>(&url)
+            .await
+            .and_then(|found| found.ok_or_else(|| missing(owner)))
+            .and_then(|table| table_identity(&table, &url, region, owner))
+            .map(Outcome::Ready)
+            .map_err(VendorsError::unconfirmed),
     }
 }
 
@@ -91,7 +95,7 @@ pub(crate) async fn attach_table(
     let scope = table_url(subscription, group, owner, None)?;
     let current_table = manager.find::<Resource<crate::azure::network::RouteTable>>(&scope).await?.ok_or_else(|| missing(owner))?;
     let selected = table_identity(&current_table, &scope, region, owner)?;
-    (&selected == target && selected.ready).ok_or_else(|| refuse(owner, "the managed table identity or readiness changed"))?;
+    (same_table(&selected, target) && selected.ready).ok_or_else(|| refuse(owner, "the managed table identity or readiness changed"))?;
     current_table
         .properties
         .as_ref()
@@ -105,6 +109,8 @@ pub(crate) async fn attach_table(
         Some(_) => return Err(refuse(subnet, "the subnet already has another route table")),
         None => {}
     }
+    let state = typed.properties.as_ref().ok_or_else(|| missing(subnet))?.provisioning_state.clone();
+    ready(subnet, state)?.ok_or_else(|| refuse(subnet, "the subnet is not ready"))?;
     let version = typed.etag.as_deref().ok_or_else(|| missing(subnet))?;
     let mut body = before;
     let properties = body.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(subnet))?;
@@ -112,7 +118,13 @@ pub(crate) async fn attach_table(
     let submitted = conditional(manager, url.clone(), Some(&body), Some(version), attempt).await?;
     match submitted {
         Some(operation) => Ok(pending(subnet, operation)),
-        None => manager.find::<Resource<Subnet>>(&url).await?.as_ref().map(attachment).transpose()?.flatten().map(Outcome::Ready).ok_or_else(|| missing(subnet).unconfirmed()),
+        None => manager
+            .find::<Resource<Subnet>>(&url)
+            .await
+            .and_then(|found| found.as_ref().map(attachment).transpose().map(Option::flatten))
+            .and_then(|held| held.ok_or_else(|| missing(subnet)))
+            .map(Outcome::Ready)
+            .map_err(VendorsError::unconfirmed),
     }
 }
 
@@ -132,9 +144,9 @@ pub(crate) async fn detach_table(
     let scope = table_url(subscription, group, owner, None)?;
     let current_table = manager.find::<Resource<crate::azure::network::RouteTable>>(&scope).await?.ok_or_else(|| missing(owner))?;
     let table = table_identity(&current_table, &scope, region, owner)?;
-    (current == *expected && table.id.eq_ignore_ascii_case(&current.table)).then_some(()).ok_or_else(|| refuse(owner, "the route table attachment changed"))?;
-    let revision = attached.etag.as_deref().ok_or_else(|| missing(owner))?;
-    body.pointer_mut("/properties").and_then(Value::as_object_mut).ok_or_else(|| missing(owner))?.remove("routeTable");
+    (same_attachment(&current, expected) && table.id.eq_ignore_ascii_case(&current.table)).then_some(()).ok_or_else(|| refuse(owner, "the route table attachment changed"))?;
+    let revision = attached.etag.as_deref().ok_or_else(|| missing(subnet))?;
+    body.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(subnet))?.remove("routeTable");
     conditional(manager, url, Some(&body), Some(revision), attempt).await.map(|result| result.map(super::Receipt::Azure))
 }
 
@@ -151,7 +163,7 @@ pub(crate) async fn retire_table(
     let url = table_url(subscription, group, owner, None)?;
     let Some(current) = manager.find::<Resource<crate::azure::network::RouteTable>>(&url).await? else { return Ok(None) };
     let held = table_identity(&current, &url, region, owner)?;
-    (held == *expected && current.properties.as_ref().is_some_and(|properties| properties.subnets.is_empty()))
+    (same_table(&held, expected) && current.properties.as_ref().is_some_and(|properties| properties.subnets.is_empty()))
         .then_some(())
         .ok_or_else(|| refuse(owner, "the managed route table changed or remains attached"))?;
     let revision = current.etag.as_deref().ok_or_else(|| missing(owner))?;
@@ -174,9 +186,7 @@ pub(crate) async fn next_hop(accounts: &Accounts, subscription: &str, parent: &s
         let held: Resource<NetworkInterface> = manager.get(endpoint).await?;
         held.properties.ok_or_else(|| missing(&id))
     }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    .await.into_iter().collect::<Result<Vec<_>, _>>()?;
     let reachable = interfaces
         .into_iter()
         .filter(|interface| interface.enable_ip_forwarding == Some(true))
@@ -206,15 +216,25 @@ pub(crate) async fn reconcile(
     let manager = accounts.azure(owner).await?;
     let scope = table_url(subscription, group, owner, None)?;
     let current_table = manager.find::<Resource<crate::azure::network::RouteTable>>(&scope).await?.ok_or_else(|| missing(owner))?;
-    let table_matches = current_table.properties.as_ref().and_then(|properties| properties.resource_guid.as_deref()) == Some(table.identity.as_str());
-    let tags = owned_by(&current_table);
-    (table_matches && tags == Some(owner) && table.id.eq_ignore_ascii_case(scope.path())).ok_or_else(|| refuse(owner, "the route table identity or owner changed"))?;
+    let properties = current_table.properties.as_ref().ok_or_else(|| missing(owner))?;
+    let table_matches = current_table.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(scope.path()))
+        && table.id.eq_ignore_ascii_case(scope.path())
+        && properties.resource_guid.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&table.identity));
+    (table_matches && owned_by(&current_table) == Some(owner) && ready(owner, properties.provisioning_state.clone())?)
+        .ok_or_else(|| refuse(owner, "the route table identity, owner, or readiness changed"))?;
     let name = route_name(owner, destination);
     let url = table_url(subscription, group, owner, Some(&name))?;
     let current = manager.find::<Resource<Route>>(&url).await?.map(|route| route_row(route, owner)).transpose()?;
-    (current.as_ref() == previous).ok_or_else(|| refuse(&name, "the route changed before the request"))?;
+    let matches = match (current.as_ref(), previous) {
+        (None, None) => true,
+        (Some(actual), Some(expected)) => same_route(actual, expected),
+        _ => false,
+    };
+    matches.ok_or_else(|| refuse(&name, "the route changed before the request"))?;
     let revision = previous.map(|route| route.version.as_deref().filter(|_| route.managed).ok_or_else(|| refuse(&name, "a recorded managed route and provider version are required"))).transpose()?;
     let body = match hop {
+        Some(expected @ NextHop::Address(_)) if current.as_ref().is_some_and(|route| route.managed && route.ready && route.next_hop.as_ref() == Some(expected)) =>
+            return Ok(Outcome::Ready(current)),
         Some(NextHop::Address(address)) => Some(json!({
             "properties": {
                 "addressPrefix": destination.to_string(),
@@ -229,7 +249,16 @@ pub(crate) async fn reconcile(
     let operation = conditional(manager, url.clone(), body.as_ref(), revision, attempt).await?;
     match operation {
         Some(operation) => Ok(pending(&name, operation)),
-        None => manager.find::<Resource<Route>>(&url).await?.map(|route| route_row(route, owner)).transpose().map(Outcome::Ready),
+        None => {
+            let deleting = body.is_none();
+            manager
+                .find::<Resource<Route>>(&url)
+                .await
+                .and_then(|found| found.map(|route| route_row(route, owner)).transpose())
+                .and_then(|observed| (deleting || observed.is_some()).then_some(observed).ok_or_else(|| missing(&name)))
+                .map(Outcome::Ready)
+                .map_err(VendorsError::unconfirmed)
+        }
     }
 }
 
@@ -245,6 +274,24 @@ fn subnet_url(subscription: &str, group: &str, subnet: &str) -> Result<Url, Vend
     let (parent, segment) = subnet.rsplit_once("/subnets/").ok_or_else(|| refuse(subnet, "a fully qualified subnet ID is required"))?;
     super::target(subscription, group, parent, Some(segment))
         .and_then(|url| url.path().eq_ignore_ascii_case(subnet).then_some(url).ok_or_else(|| refuse(subnet, "the subnet is outside the selected network")))
+}
+
+fn same_table(actual: &TableIdentity, expected: &TableIdentity) -> bool {
+    actual.id.eq_ignore_ascii_case(&expected.id) && actual.identity.eq_ignore_ascii_case(&expected.identity) && actual.ready == expected.ready
+}
+
+fn same_attachment(actual: &TableAttachment, expected: &TableAttachment) -> bool {
+    actual.table.eq_ignore_ascii_case(&expected.table) && actual.identity.eq_ignore_ascii_case(&expected.identity) && actual.ready == expected.ready
+}
+
+fn same_route(actual: &CloudRoute, expected: &CloudRoute) -> bool {
+    actual.destination == expected.destination
+        && actual.id.eq_ignore_ascii_case(&expected.id)
+        && actual.identity.eq_ignore_ascii_case(&expected.identity)
+        && actual.version == expected.version
+        && actual.next_hop == expected.next_hop
+        && actual.managed == expected.managed
+        && actual.ready == expected.ready
 }
 
 async fn conditional(manager: &ResourceManager, url: Url, body: Option<&Value>, version: Option<&str>, attempt: Uuid) -> Result<Option<AzureOperation>, VendorsError> {

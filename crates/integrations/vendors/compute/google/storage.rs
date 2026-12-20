@@ -107,13 +107,22 @@ pub(super) async fn attach(client: &Instances, spec: &Compute, id: &str, current
         .zip(disk.source.as_deref())
         .filter(|_| disk.boot != Some(true) && disk.initialize_params.is_none())
         .ok_or_else(|| sdk(provider, "attach the Compute Engine data disk")(format!("{id} needs an existing disk and a destination device name")))?;
-    match current.disks.iter().find(|attachment| attachment.device_name.as_deref() == Some(device)) {
-        Some(current)
-            if current.source.as_deref().is_some_and(|path| resource(spec, path) == resource(spec, source))
-                && disk.mode.as_ref().is_none_or(|mode| current.mode.as_ref() == Some(mode))
-                && disk.auto_delete.is_none_or(|delete| current.auto_delete == Some(delete)) =>
+    let target = resource(spec, source);
+    let selected = current
+        .disks
+        .iter()
+        .filter(|attachment| attachment.device_name.as_deref() == Some(device) || attachment.source.as_deref().is_some_and(|path| resource(spec, path) == target))
+        .at_most_one()
+        .map_err(|_| sdk(provider, "attach the Compute Engine data disk")(format!("{id} has multiple attachments matching {device} or {source}")))?;
+    match selected {
+        Some(existing)
+            if existing.boot != Some(true)
+                && existing.device_name.as_deref() == Some(device)
+                && existing.source.as_deref().is_some_and(|path| resource(spec, path) == target)
+                && disk.mode.as_ref().is_none_or(|mode| existing.mode.as_ref() == Some(mode))
+                && disk.auto_delete.is_none_or(|delete| existing.auto_delete == Some(delete)) =>
             Ok(None),
-        Some(_) => Err(sdk(provider, "attach the Compute Engine data disk")(format!("{id} already has a different attachment at {device}"))),
+        Some(_) => Err(sdk(provider, "attach the Compute Engine data disk")(format!("{id} already has a conflicting attachment for {device} or {source}"))),
         None => client
             .attach_disk()
             .set_project(&spec.project)
@@ -286,10 +295,14 @@ pub(super) async fn recover_image(client: &Images, project: &str, identity: Uuid
 pub(super) fn owned_name(identity: Uuid) -> String { format!("resource-{}", identity.simple()) }
 
 pub(super) fn recovered<T>(found: Result<T, google_cloud_gax::error::Error>, identity: Uuid, operation: &'static str, owns: impl FnOnce(&T) -> bool) -> Result<Option<T>, VendorsError> {
-    let failed = sdk(Provider::Google, operation);
     match found {
         Ok(found) => owns(&found).then_some(Some(found)).ok_or_else(|| sdk(Provider::Google, operation)(format!("allocation {identity} belongs to a different resource"))),
-        Err(error) if error.http_status_code() == Some(404) => Ok(None),
-        Err(error) => Err(failed(error)),
+        Err(error) => {
+            let error = sdk(Provider::Google, operation)(error);
+            match error.status() {
+                Some(reqwest::StatusCode::NOT_FOUND) => Ok(None),
+                _ => Err(error),
+            }
+        }
     }
 }

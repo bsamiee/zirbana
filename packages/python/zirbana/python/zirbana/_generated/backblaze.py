@@ -12,4 +12,4 @@ def b2(bucket: str, /, *, credential: str | None | EllipsisType = ...) -> _gener
         bucket: Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.
         credential: Prefix of the credential variables for this account.
     """
-    return _kernel.written({"backblaze.b2": {"bucket": bucket, **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {})}})
+    return _kernel.written({"backblaze.b2": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})

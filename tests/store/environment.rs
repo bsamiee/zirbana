@@ -119,9 +119,9 @@ async fn reopening_after_controller_death_recovers_the_request_and_keeps_both_re
     claim.complete(&allocation, receipt.clone(), when).await?;
     assert_eq!(claim.state().basis()?, committed, "a duplicate receipt leaves the confirmed basis intact");
 
-    let release = OperationId { revision: first.revision, target: OperationTarget::Release, action: OperationAction::Apply };
+    let first_commit = OperationId { revision: first.revision, target: OperationTarget::Release, action: OperationAction::Apply };
     let digest: Digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".parse().map_err(io::Error::other)?;
-    claim.update(|draft| draft.commit_release(&release, digest.clone(), when)).await?;
+    claim.update(|draft| draft.commit_release(&first_commit, digest.clone(), when)).await?;
     let release = claim.begin_release(second.clone(), OperationAction::Apply, None, when).await?;
     claim.update(|draft| draft.commit_release(&release, digest, when)).await?;
     claim.release().await?;
@@ -134,9 +134,9 @@ async fn reopening_after_controller_death_recovers_the_request_and_keeps_both_re
         "the latest state and the two committed revisions are visible after reopening"
     );
     let earlier = store.revision(&production, first.revision).await?.ok_or_else(|| io::Error::other("first release snapshot is absent"))?;
-    let operation = earlier.journal().require(&allocation)?;
+    let recorded = earlier.journal().require(&allocation)?;
     assert_eq!(
-        (earlier.applied(), earlier.pending(), operation.request(), operation.receipts(), operation.outcome(), operation.completed_at()),
+        (earlier.applied(), earlier.pending(), recorded.request(), recorded.receipts(), recorded.outcome(), recorded.completed_at()),
         (Some(&first), None, request, [accepted, receipt].as_slice(), Some(&OperationOutcome::Applied), Some(completed)),
         "the older snapshot still identifies the first release and its one completed allocation"
     );
@@ -160,12 +160,12 @@ async fn a_failed_archive_write_leaves_the_pending_release_available_for_retry()
     let guard: Digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".parse().map_err(io::Error::other)?;
 
     let refused = claim.update(|draft| draft.commit_release(&release, guard.clone(), when)).await;
-    assert_matches!(refused, Err(StateFailure::Io(source)) if source.kind() == io::ErrorKind::AlreadyExists && source.to_string().contains(&*history.to_string_lossy()));
+    assert_matches!(refused, Err(StateFailure::Io(source)) if source.kind() == io::ErrorKind::AlreadyExists && source.to_string().contains(&history.display().to_string()));
     assert_eq!((claim.reconcile().await?, store.read(&production).await?.basis()?), (pending, pending));
     let observed = store.inspect(&production).await?;
     let state = observed.state.ok_or_else(|| io::Error::other("pending release disappeared"))?;
     assert_eq!((state.pending(), state.applied(), state.journal().require(&release)?.outcome()), (Some(&identity), None, None));
-    assert!(observed.revisions.is_empty());
+    assert_eq!(observed.revisions, Vec::<Revision>::new());
 
     fs_err::remove_file(&history)?;
     claim.require_basis(pending).await?;

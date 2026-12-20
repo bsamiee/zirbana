@@ -1,24 +1,27 @@
-use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
+use core::{error, fmt};
 use std::collections::BTreeSet;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation};
-use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::operation::create_bucket::CreateBucketError;
 use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
 use aws_sdk_s3::types::{
     BucketLifecycleConfiguration, BucketLocationConstraint, BucketVersioningStatus, CreateBucketConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter,
     ObjectLockEnabled, ObjectOwnership, Tag, VersioningConfiguration,
 };
+use aws_types::service_config::ServiceConfigKey;
 use futures::future::OptionFuture;
 use itertools::Itertools;
+use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_document::provider::{Form, cloudflare, digitalocean};
 
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, aws_error, aws_mutation, causes, sdk};
+use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
 use crate::http::{client, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -120,7 +123,7 @@ impl Store {
             Form::AwsObjectStorage(aws) => Self::aws(&accounts.aws(&aws.region, form).await?),
             Form::DigitaloceanSpaces(spaces) => {
                 let [id, secret] = accounts.keys(digitalocean::SPACES_CREDENTIAL, form)?;
-                Self::spaces(&spaces.region, id, secret)
+                Self::spaces(&spaces.region, id, secret)?
             }
             Form::CloudflareR2 => r2(&accounts, form)?,
             _ => return Ok(None),
@@ -129,14 +132,19 @@ impl Store {
     }
 
     fn aws(config: &aws_types::SdkConfig) -> Self {
-        let capabilities = match config.endpoint_url() {
-            None => Capabilities { conditional_put: Support::Supported, additional_checksums: Support::Supported, batch_delete: Support::Supported },
-            Some(_) => Capabilities { conditional_put: Support::Unknown, additional_checksums: Support::Unknown, batch_delete: Support::Unknown },
+        let capabilities = if endpoint_override(config) {
+            Capabilities { conditional_put: Support::Unknown, additional_checksums: Support::Unknown, batch_delete: Support::Unknown }
+        } else {
+            Capabilities { conditional_put: Support::Supported, additional_checksums: Support::Supported, batch_delete: Support::Supported }
         };
         Self { client: Client::new(config), provider: Provider::Aws, region: config.region().map(|region| region.as_ref().to_owned()), capabilities }
     }
 
-    fn spaces(region: &str, id: &str, secret: &str) -> Self { Self::with_endpoint(Provider::Digitalocean, region, format!("https://{region}.digitaloceanspaces.com"), id, secret, None) }
+    fn spaces(region: &str, id: &str, secret: &str) -> Result<Self, VendorsError> {
+        dns_label(region)
+            .then(|| Self::with_endpoint(Provider::Digitalocean, region, format!("https://{region}.digitaloceanspaces.com"), id, secret, None))
+            .ok_or_else(|| VendorsError::Configuration { provider: Provider::Digitalocean, resource: region.to_owned(), reason: "invalid DigitalOcean Spaces region" })
+    }
 
     fn r2(endpoint: String, id: &str, secret: &str, session: Option<&str>) -> Self { Self::with_endpoint(Provider::Cloudflare, cloudflare::REGION, endpoint, id, secret, session) }
 
@@ -173,12 +181,13 @@ impl Store {
         let region = self.native_region(bucket)?;
         let receipt = BucketReceipt { bucket: bucket.to_owned(), attempt };
         match self.client.head_bucket().bucket(bucket).send().await {
-            Ok(_) => self.bucket_owner(&receipt).await?,
+            Ok(head) => self.confirm_bucket(&receipt, region, head.bucket_region(), object_lock).await?,
             Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == 404) => {
                 let tag = Tag::builder().key("allocation").value(attempt.to_string()).build().map_err(sdk(self.provider, "encode bucket ownership"))?;
                 let location = (region != "us-east-1").then(|| BucketLocationConstraint::from(region));
                 let configuration = CreateBucketConfiguration::builder().set_location_constraint(location).tags(tag).build();
-                self.client
+                match self
+                    .client
                     .create_bucket()
                     .bucket(bucket)
                     .create_bucket_configuration(configuration)
@@ -186,7 +195,15 @@ impl Store {
                     .set_object_lock_enabled_for_bucket(object_lock.then_some(true))
                     .send()
                     .await
-                    .map_err(aws_mutation("create the S3 bucket"))?;
+                {
+                    Ok(_) => {}
+                    Err(failure) if failure.as_service_error().is_some_and(CreateBucketError::is_bucket_already_owned_by_you) => {
+                        let head = self.client.head_bucket().bucket(bucket).send().await.map_err(aws_error("read the bucket after creation conflict"))?;
+                        self.confirm_bucket(&receipt, region, head.bucket_region(), object_lock).await?;
+                    }
+                    Err(failure) if failure.as_service_error().is_some_and(CreateBucketError::is_bucket_already_exists) => return Err(aws_error("create the S3 bucket")(failure)),
+                    Err(failure) => return Err(aws_mutation("create the S3 bucket")(failure)),
+                }
             }
             Err(error) => return Err(aws_error("read the bucket before creation")(error)),
         }
@@ -201,13 +218,20 @@ impl Store {
             let current = self.client.get_bucket_versioning().bucket(bucket).send().await.map_err(aws_error("read S3 bucket versioning"))?;
             let desired = if enabled { BucketVersioningStatus::Enabled } else { BucketVersioningStatus::Suspended };
             if current.status() != Some(&desired) && (enabled || current.status().is_some()) {
-                self.client
+                match self
+                    .client
                     .put_bucket_versioning()
                     .bucket(bucket)
                     .versioning_configuration(VersioningConfiguration::builder().status(desired).build())
                     .send()
                     .await
-                    .map_err(aws_mutation("apply S3 bucket versioning"))?;
+                {
+                    Ok(_) => {}
+                    Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("InvalidBucketState") => {
+                        return Err(aws_error("apply S3 bucket versioning")(error));
+                    }
+                    Err(error) => return Err(aws_mutation("apply S3 bucket versioning")(error)),
+                }
             }
         }
         self.expiration(bucket, receipt.attempt, settings.expiry_days).await
@@ -216,8 +240,12 @@ impl Store {
     pub async fn retire_bucket(&self, receipt: &BucketReceipt) -> Result<(), VendorsError> {
         self.native_region(&receipt.bucket)?;
         match self.bucket_owner(receipt).await {
-            Ok(()) => self.client.delete_bucket().bucket(&receipt.bucket).send().await.map(|_| ()).map_err(aws_mutation("retire the empty S3 bucket")),
-            Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(()),
+            Ok(()) => match self.client.delete_bucket().bucket(&receipt.bucket).send().await {
+                Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("BucketNotEmpty") => Err(aws_error("retire the empty S3 bucket")(error)),
+                Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) != Some("NoSuchBucket") => Err(aws_mutation("retire the empty S3 bucket")(error)),
+                Ok(_) | Err(_) => Ok(()),
+            },
+            Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -276,6 +304,22 @@ impl Store {
         }
     }
 
+    async fn confirm_bucket(&self, receipt: &BucketReceipt, expected_region: &str, actual_region: Option<&str>, object_lock: bool) -> Result<(), VendorsError> {
+        if actual_region.is_some_and(|actual| actual != expected_region) {
+            return Err(self.refuse(&receipt.bucket, "the bucket is in another region"));
+        }
+        self.bucket_owner(receipt).await?;
+        if object_lock {
+            let enabled = match self.client.get_object_lock_configuration().bucket(&receipt.bucket).send().await {
+                Ok(answer) => answer.object_lock_configuration.as_ref().is_some_and(|configuration| configuration.object_lock_enabled() == Some(&ObjectLockEnabled::Enabled)),
+                Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("ObjectLockConfigurationNotFoundError") => false,
+                Err(error) => return Err(aws_error("read S3 bucket object lock")(error)),
+            };
+            enabled.then_some(()).ok_or_else(|| self.refuse(&receipt.bucket, "the existing bucket has object lock disabled"))?;
+        }
+        Ok(())
+    }
+
     async fn bucket_owner(&self, receipt: &BucketReceipt) -> Result<(), VendorsError> {
         let refused = || self.refuse(&receipt.bucket, "the bucket belongs to another allocation");
         let observed = match self.client.get_bucket_tagging().bucket(&receipt.bucket).send().await {
@@ -288,7 +332,7 @@ impl Store {
 
     fn native_region(&self, bucket: &str) -> Result<&str, VendorsError> {
         match (self.provider, self.capabilities.conditional_put, self.region.as_deref()) {
-            (Provider::Aws, Support::Supported, Some(region)) => Ok(region),
+            (Provider::Aws, Support::Supported, Some(region)) if !region.is_empty() => Ok(region),
             _ => Err(self.refuse(bucket, "bucket control-plane changes require a native S3 region")),
         }
     }
@@ -300,10 +344,12 @@ impl Store {
         let (provider, region) = (*provider, region.as_deref());
         let head = client.head_bucket().bucket(bucket).send().await.map_err(|error| {
             let operation = "confirm bucket access. A missing bucket and denied access can return the same response";
-            match error.raw_response().and_then(|answer| answer.headers().get("x-amz-bucket-region")).zip(region) {
-                Some((actual, expected)) if actual != expected => sdk(provider, operation)(format!("Requested region {expected}, bucket reports {actual}: {}", causes(&error))),
-                _ => sdk(provider, operation)(error),
-            }
+            let (status, code) = s3_status_code(&error);
+            let source: Box<dyn error::Error + Send + Sync> = match error.raw_response().and_then(|answer| answer.headers().get("x-amz-bucket-region")).zip(region) {
+                Some((actual, expected)) if actual != expected => Box::new(RegionMismatch { expected: expected.to_owned(), actual: actual.to_owned(), source: error }),
+                _ => Box::new(error),
+            };
+            VendorsError::Sdk { provider, operation, status, code, source }
         })?;
         let mut observed = Bucket { region: head.bucket_region, ..Bucket::default() };
         if let (Some(wanted), Some(actual)) = (region, &observed.region)
@@ -333,7 +379,7 @@ impl Store {
             Some(Err(error)) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("ObjectLockConfigurationNotFoundError") => {
                 observed.object_lock = Some(ObjectLock { enabled: false, mode: None, days: None, years: None });
             }
-            Some(Err(error)) => observed.unresolved.push(sdk(provider, "read bucket object lock")(error).to_string()),
+            Some(Err(error)) => observed.unresolved.push(s3_error(provider, "read bucket object lock")(error).to_string()),
             None => {}
         }
         match access_block {
@@ -349,7 +395,7 @@ impl Store {
                 observed.public_access_block =
                     Some(PublicAccessBlock { block_public_acls: Some(false), ignore_public_acls: Some(false), block_public_policy: Some(false), restrict_public_buckets: Some(false) });
             }
-            Some(Err(error)) => observed.unresolved.push(sdk(provider, "read bucket public access block")(error).to_string()),
+            Some(Err(error)) => observed.unresolved.push(s3_error(provider, "read bucket public access block")(error).to_string()),
             None => {}
         }
         match encryption {
@@ -362,18 +408,18 @@ impl Store {
                     .collect();
             }
             Some(Err(error)) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("ServerSideEncryptionConfigurationNotFoundError") => {}
-            Some(Err(error)) => observed.unresolved.push(sdk(provider, "read bucket encryption")(error).to_string()),
+            Some(Err(error)) => observed.unresolved.push(s3_error(provider, "read bucket encryption")(error).to_string()),
             None => {}
         }
         match versioning {
             Some(Ok(answer)) => observed.versioning = Some(answer.status.map_or_else(|| "Unversioned".to_owned(), |status| status.as_str().to_owned())),
-            Some(Err(error)) => observed.unresolved.push(sdk(provider, "read bucket versioning")(error).to_string()),
+            Some(Err(error)) => observed.unresolved.push(s3_error(provider, "read bucket versioning")(error).to_string()),
             None => {}
         }
         match policy {
             Some(Ok(answer)) => observed.public_policy = answer.policy_status.and_then(|status| status.is_public),
             Some(Err(error)) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("NoSuchBucketPolicy") => observed.public_policy = Some(false),
-            Some(Err(error)) => observed.unresolved.push(sdk(provider, "read bucket policy status")(error).to_string()),
+            Some(Err(error)) => observed.unresolved.push(s3_error(provider, "read bucket policy status")(error).to_string()),
             None => {}
         }
         match lifecycle {
@@ -404,7 +450,7 @@ impl Store {
                 observed.unresolved.extend(unresolved.into_iter().map(str::to_owned));
             }
             Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("NoSuchLifecycleConfiguration") => {}
-            Err(error) => observed.unresolved.push(sdk(provider, "read bucket lifecycle")(error).to_string()),
+            Err(error) => observed.unresolved.push(s3_error(provider, "read bucket lifecycle")(error).to_string()),
         }
         Ok(observed)
     }
@@ -421,20 +467,73 @@ pub async fn store(bucket: &zirbana_document::storage::Bucket, accounts: &Accoun
             let [id, secret] = accounts.keys(keys, name)?;
             Store::compatible(&store.region, store.endpoint.to_string(), id, secret, bucket.session_token().and_then(|setting| accounts.value(setting)), AddressingStyle::Path)
         }
-        zirbana_document::storage::Bucket::Backblaze(_) => {
-            let [id, secret] = accounts.keys(keys, name)?;
-            {
-                let (region, endpoint) = accounts.backblaze(id, secret).await?;
-                Store::with_endpoint(Provider::Backblaze, region, endpoint.to_string(), id, secret, None)
-            }
-        }
+        zirbana_document::storage::Bucket::Backblaze(_) => accounts.backblaze(name).await?,
     };
     Ok(store)
 }
 
 fn r2(accounts: &Accounts, target: impl fmt::Display) -> Result<Store, VendorsError> {
-    let [id, secret, endpoint] = accounts.keys(cloudflare::R2_CREDENTIAL, target)?;
-    Ok(Store::r2(endpoint.to_owned(), id, secret, accounts.value(cloudflare::SESSION_TOKEN)))
+    let [id, secret, endpoint] = accounts.keys(cloudflare::R2_CREDENTIAL, &target)?;
+    let url = Url::parse(endpoint).ok().filter(https_origin).ok_or_else(|| VendorsError::Configuration {
+        provider: Provider::Cloudflare,
+        resource: target.to_string(),
+        reason: "R2 endpoint must be an HTTPS origin without path, query, fragment or credentials",
+    })?;
+    Ok(Store::r2(url.as_str().trim_end_matches('/').to_owned(), id, secret, accounts.value(cloudflare::SESSION_TOKEN)))
+}
+
+fn https_origin(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some() && url.username().is_empty() && url.password().is_none() && url.path() == "/" && url.query().is_none() && url.fragment().is_none()
+}
+
+fn endpoint_override(config: &aws_types::SdkConfig) -> bool {
+    config.endpoint_url().is_some()
+        || (!config.get_origin("endpoint_url").is_client_config()
+            && config
+                .service_config()
+                .and_then(|conf| ServiceConfigKey::builder().service_id("S3").env("AWS_ENDPOINT_URL").profile("endpoint_url").build().ok().and_then(|key| conf.load_config(key)))
+                .is_some())
+}
+
+fn dns_label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 63 && !value.starts_with('-') && !value.ends_with('-') && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+#[derive(Debug)]
+struct RegionMismatch<E> {
+    expected: String,
+    actual: String,
+    source: E,
+}
+
+impl<E: fmt::Display> fmt::Display for RegionMismatch<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "Requested region {}, bucket reports {}", self.expected, self.actual) }
+}
+
+impl<E: error::Error + 'static> error::Error for RegionMismatch<E> {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> { Some(&self.source) }
+}
+
+fn s3_status_code<E>(error: &SdkError<E>) -> (Option<StatusCode>, Option<String>)
+where E: ProvideErrorMetadata {
+    let code = error.as_service_error().and_then(ProvideErrorMetadata::code);
+    let status = match code {
+        Some("ExpiredToken" | "ExpiredTokenException") => Some(StatusCode::UNAUTHORIZED),
+        _ => error.raw_response().and_then(|response| StatusCode::from_u16(response.status().as_u16()).ok()).or(match code {
+            Some("InvalidAccessKeyId") => Some(StatusCode::UNAUTHORIZED),
+            Some("AccessDenied" | "SignatureDoesNotMatch") => Some(StatusCode::FORBIDDEN),
+            _ => None,
+        }),
+    };
+    (status, code.map(str::to_owned))
+}
+
+fn s3_error<E>(provider: Provider, operation: &'static str) -> impl Fn(SdkError<E>) -> VendorsError
+where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
+    move |source| {
+        let (status, code) = s3_status_code(&source);
+        VendorsError::Sdk { provider, operation, status, code, source: Box::new(source) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,7 +556,7 @@ fn compatible(region: &str, endpoint: String, id: &str, secret: &str, session: O
     Client::from_conf(config)
 }
 
-pub(crate) async fn backblaze_endpoint(id: &str, secret: &str) -> Result<(String, reqwest::Url), VendorsError> {
+pub(crate) async fn backblaze(id: &str, secret: &str) -> Result<Store, VendorsError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Authorization {
@@ -471,7 +570,7 @@ pub(crate) async fn backblaze_endpoint(id: &str, secret: &str) -> Result<(String
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct StorageApi {
-        s3_api_url: reqwest::Url,
+        s3_api_url: Url,
     }
     let provider = Provider::Backblaze;
     let authorization: Authorization = requested(provider, client()?.get("https://api.backblazeb2.com/b2api/v4/b2_authorize_account").basic_auth(id, Some(secret))).await?;
@@ -480,7 +579,7 @@ pub(crate) async fn backblaze_endpoint(id: &str, secret: &str) -> Result<(String
         .host_str()
         .and_then(|host| host.strip_prefix("s3."))
         .and_then(|host| host.strip_suffix(".backblazeb2.com"))
-        .filter(|region| endpoint.scheme() == "https" && !region.contains('.') && !region.is_empty())
+        .filter(|region| https_origin(&endpoint) && endpoint.port().is_none() && dns_label(region))
         .ok_or_else(|| sdk(provider, "read the account's S3 endpoint")("invalid Backblaze S3 endpoint"))?;
-    Ok((region.to_owned(), endpoint))
+    Ok(Store::with_endpoint(provider, region, endpoint.to_string(), id, secret, None))
 }

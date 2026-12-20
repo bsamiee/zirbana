@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::OnceCell;
 use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana_document::application::{App, Setting, app_secret};
+use zirbana_document::application::{App, Once, Setting, app_secret};
 use zirbana_document::application::source::Source;
 use zirbana_document::definition::Document;
 use zirbana_document::environment::Environment;
@@ -23,7 +23,7 @@ use zirbana_plan::resources::Run;
 use zirbana_ssh::connection::Connection;
 use zirbana_state::unit::Revision;
 use zirbana_state::environment::{DeploymentIdentity, Claim, Snapshot};
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
+use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
 
 use crate::application::image::{self, BuildInput, Runnable};
 use crate::application::{LaunchFailure, plain};
@@ -42,8 +42,7 @@ pub(crate) struct Release<'definition> {
 
 impl<'definition> Release<'definition> {
     pub(crate) fn new(
-        document: &'definition Document,
-        environment: &'definition Environment,
+        (document, environment): (&'definition Document, &'definition Environment),
         host: &Host,
         runs: &[Run],
         declared: &impl serde::Serialize,
@@ -65,12 +64,12 @@ impl<'definition> Release<'definition> {
             .collect::<BTreeMap<_, _>>();
         let fingerprint = state.release_fingerprint(&(declared, input.as_ref().map(BuildInput::identity)), &secrets)?;
         let revision = state.releases().find(|previous| previous.fingerprint == fingerprint).map_or_else(|| Revision::new(host.started), |previous| previous.revision);
-        let ambiguous = state.journal().unsettled().filter(|(id, _)| id.revision != revision).find(|(id, entry)| {
-            matches!(
-                (&id.target, id.action, entry.receipts().first()),
-                (OperationTarget::Task { .. } | OperationTarget::Seed { .. }, OperationAction::Run, Some(NativeReceipt::Task { .. }))
-                    | (OperationTarget::Ingress(_), OperationAction::Publish, Some(NativeReceipt::Route { .. }))
-            )
+        let resumed = state.pending().or_else(|| state.applied()).is_some_and(|current| current.revision == revision);
+        let ambiguous = state.journal().unsettled().filter(|(id, _)| id.revision != revision).find(|(id, entry)| match (&id.target, id.action, entry.receipts().first()) {
+            (OperationTarget::Seed { app, process, .. }, OperationAction::Run, Some(NativeReceipt::Task { .. })) => !reusable_seed(state, runs, resumed, (id, entry), (app, process)),
+            (OperationTarget::Task { .. }, OperationAction::Run, Some(NativeReceipt::Task { .. }))
+            | (OperationTarget::Ingress(_), OperationAction::Publish, Some(NativeReceipt::Route { .. })) => true,
+            _ => false,
         });
         if let Some((id, entry)) = ambiguous {
             return Err(DeploymentError::Unsupported {
@@ -95,9 +94,9 @@ impl<'definition> Release<'definition> {
         let mut failures = Vec::new();
         for app in &self.document.apps {
             let settings = plain(app, Some(self.environment));
-            let machines = runs.iter().filter(|run| run.process.app == app.id).flat_map(|run| run.on.iter().map(|(machine, _)| machine)).collect::<BTreeSet<_>>();
+            let destinations = runs.iter().filter(|run| run.process.app == app.id).flat_map(|run| run.on.iter().map(|(machine, _)| machine)).collect::<BTreeSet<_>>();
             let mut platforms: Vec<(&Platform, NEVec<(&Id<{ Kind::Machine }>, &Docker, &Daemon)>)> = Vec::new();
-            for machine in machines {
+            for machine in destinations {
                 let Some((_, docker, daemon)) = engines.get(machine.name()) else { continue };
                 let machine = (machine, docker, daemon);
                 match platforms.iter_mut().find(|(platform, _)| **platform == daemon.platform) {
@@ -106,8 +105,8 @@ impl<'definition> Release<'definition> {
                 }
             }
             for (platform, targets) in platforms {
-                let operation = self.operation(OperationTarget::Artifact { app: app.id.clone(), platform: platform.clone() }, OperationAction::Build);
-                let saved = artifact(claim.state(), &operation);
+                let build = self.operation(OperationTarget::Artifact { app: app.id.clone(), platform: platform.clone() }, OperationAction::Build);
+                let recorded_digest = artifact(claim.state(), &build);
                 let replicas = targets
                     .iter()
                     .map(|&(machine, docker, daemon)| {
@@ -117,15 +116,15 @@ impl<'definition> Release<'definition> {
                         (machine, docker, daemon, operation, saved)
                     })
                     .collect::<Vec<_>>();
-                let (_, builder, daemon) = *targets.first();
-                claim.intend(&operation, Timestamp::now(), None).await?;
+                let (_, builder, platform_host) = *targets.first();
+                claim.intend(&build, Timestamp::now(), None).await?;
                 let assembled = async {
-                    let evidence = replicas.iter().filter_map(|(_, docker, _, _, native)| native.as_ref().or(saved.as_ref()).map(|digest| (*docker, digest)));
+                    let evidence = replicas.iter().filter_map(|(_, docker, _, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
                     match resident(platform, evidence).await? {
                         Some(artifact) => Ok(artifact),
                         None => {
-                            let image = image::image((builder, daemon), host, &self.document.backend, app, self.input.as_ref(), &settings, (Some(images), bound)).await?;
-                            match saved.as_ref() {
+                            let image = image::image((builder, platform_host), host, &self.document.backend, app, self.input.as_ref(), &settings, (Some(images), bound)).await?;
+                            match recorded_digest.as_ref() {
                                 Some(digest) if digest != &image.selector.digest => Err(ImageError::Moved { image: app.id.to_string(), digest: digest.clone() }.into()),
                                 _ => Ok((builder, image)),
                             }
@@ -141,7 +140,7 @@ impl<'definition> Release<'definition> {
                     }
                 };
                 let digest = &image.selector.digest;
-                claim.complete(&operation, NativeReceipt::Artifact { digest: saved.unwrap_or_else(|| digest.clone()) }, Timestamp::now()).await?;
+                claim.complete(&build, NativeReceipt::Artifact { digest: recorded_digest.unwrap_or_else(|| digest.clone()) }, Timestamp::now()).await?;
                 for (machine, _, _, operation, _) in &replicas {
                     claim.intend(operation, Timestamp::now(), Some((*machine).clone())).await?;
                 }
@@ -190,6 +189,22 @@ impl<'definition> Release<'definition> {
 
 pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run]) -> Result<Option<BuildInput>, DeploymentError> {
     if assigned(document, runs).any(|app| !matches!(app.source, Source::Image(_))) { image::input(&host.home, &host.root).await.map(Some) } else { Ok(None) }
+}
+
+fn reusable_seed(state: &Snapshot, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {
+    resumed
+        && runs.iter().any(|run| {
+            run.process.app == *app
+                && run.process.process == *process
+                && matches!(run.once, Once::Seed { .. })
+                && entry.machine().is_some_and(|machine| run.on.keys().next().0 == machine)
+        })
+        && state.journal().latest_where(&id.target, |other, _| other.action == OperationAction::Run).is_some_and(|(latest, _)| latest == id)
+        && state.journal().for_revision(id.revision).try_fold(false, |seeded, (entry_id, _)| match entry_id.target {
+            OperationTarget::DatabaseSeed { .. } => Some(true),
+            OperationTarget::Release => None,
+            _ => Some(seeded),
+        }) == Some(true)
 }
 
 fn assigned<'document>(document: &'document Document, runs: &[Run]) -> impl Iterator<Item = &'document App> {

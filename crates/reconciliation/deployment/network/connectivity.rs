@@ -56,7 +56,10 @@ pub(crate) struct Paths<'deployment> {
 }
 
 #[derive(Default)]
-pub(crate) struct Publications(BTreeMap<Name, BTreeSet<IpAddr>>);
+pub(crate) struct Publications {
+    bindings: BTreeMap<Name, BTreeSet<IpAddr>>,
+    active: Option<BTreeSet<IpAddr>>,
+}
 
 pub(crate) struct Bindings {
     pub values: BTreeMap<Id<{ Kind::App }>, Vec<(VariableName, SecretString)>>,
@@ -123,7 +126,7 @@ impl Paths<'_> {
     fn address(&self, path: &PrivatePath, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Result<IpAddr, Arc<PathError>> {
         let source_attachment = self.attachments.get(source.name());
         let destination_attachment = self.attachments.get(destination.name());
-        let belongs = |other: Option<&Attachment>| source_attachment.zip(other).is_some_and(|(source, other)| source.provider == other.provider && source.vpc == other.vpc);
+        let belongs = |other: Option<&Attachment>| source_attachment.zip(other).is_some_and(|(local, other)| local.provider == other.provider && local.vpc == other.vpc);
         let declared = self.environment.networks.iter().find(|network| Some(&network.name) == path.network.as_ref());
         let routed = match &path.kind {
             None => declared.is_some_and(|network| network.provider.is_none() || belongs(destination_attachment)),
@@ -134,7 +137,15 @@ impl Paths<'_> {
             }),
             Some(PathKind::Gateway { machine }) => {
                 let gateway = self.attachments.get(machine.name());
-                belongs(gateway) && gateway.is_some_and(|gateway| gateway.forwarding) && self.active(machine)?.any(|address| address.is_ipv4() == path.source.addr().is_ipv4())
+                match declared {
+                    Some(network) if belongs(gateway) && belongs(destination_attachment) && gateway.is_some_and(|gateway| gateway.forwarding) =>
+                        self.active(machine)?.any(|address| {
+                            private_address(address)
+                                && address.is_ipv4() == path.source.addr().is_ipv4()
+                                && network.subnets.iter().any(|subnet| subnet.machines.contains(machine) && subnet.cidr.contains(&address))
+                        }),
+                    _ => false,
+                }
             }
             Some(PathKind::Overlay) => true,
         };
@@ -170,14 +181,22 @@ impl Connectivity {
                     _ => None,
                 })
                 .flat_map(move |instance| {
-                    let destination = machines.get(instance);
-                    destination.into_iter().flat_map({
+                    let target = machines.get(instance);
+                    target.into_iter().flat_map({
                         let placed = placed.clone();
                         move |destination| placed.clone().filter(move |&source| source != destination).map(move |source| ((source, destination), [instance]))
                     })
                 })
         }));
-        let mut publications = paths.environment.machines.iter().map(|machine| (machine.id.clone(), Publications::default())).collect::<BTreeMap<_, _>>();
+        let mut publications = paths
+            .environment
+            .machines
+            .iter()
+            .map(|machine| {
+                let active = paths.active(&machine.id).ok().map(|addresses| addresses.filter(|&ip| private_address(ip)).collect());
+                (machine.id.clone(), Publications { bindings: BTreeMap::new(), active })
+            })
+            .collect::<BTreeMap<_, _>>();
         let links = pairs
             .into_iter()
             .map(|((source, destination), names)| {
@@ -185,7 +204,7 @@ impl Connectivity {
                 if let Ok(addresses) = &link {
                     let host = publications.entry(destination.clone()).or_default();
                     names.into_iter().for_each(|instance| {
-                        host.0.entry(instance.clone()).or_default().extend(addresses.iter().copied());
+                        host.bindings.entry(instance.clone()).or_default().extend(addresses.iter().copied());
                     });
                 }
                 ((source.clone(), destination.clone()), link)
@@ -199,10 +218,8 @@ impl Connectivity {
     pub(crate) async fn values(
         &self,
         (machine, docker, project): (&Id<{ Kind::Machine }>, &Docker, &Project),
-        document: &Document,
-        placement: &Placement,
-        record: &Record,
-        hosted: &BTreeMap<Name, HostedEndpoint>,
+        (document, placement): (&Document, &Placement),
+        (record, hosted): (&Record, &BTreeMap<Name, HostedEndpoint>),
         ready: &BTreeSet<Name>,
         secrets: &BTreeMap<String, SecretString>,
         bound: NonZero<usize>,
@@ -248,10 +265,10 @@ impl Connectivity {
                             .map_err(Arc::clone)?;
                         ready.contains(target.name()).then_some(()).ok_or_else(|| Arc::new(PathError::Unavailable { machine: target.clone() }))?;
                         let serving = stored.get(service).ok_or_else(|| PlanError::Unrecorded { instance: service.clone() })?;
-                        let ServiceEndpoint::Machine(assigned) = serving.endpoint else { return Err(PlanError::Unrecorded { instance: service.clone() }.into()) };
+                        let ServiceEndpoint::Machine(ports_by_number) = serving.endpoint else { return Err(PlanError::Unrecorded { instance: service.clone() }.into()) };
                         let published = ports(member)
                             .iter()
-                            .map(|&port| assigned.get(&port).copied().ok_or_else(|| PlanError::Unported { ports: NEVec::new(zirbana_document::catalog::InstancePort { instance: service.clone(), port }) }))
+                            .map(|&port| ports_by_number.get(&port).copied().ok_or_else(|| PlanError::Unported { ports: NEVec::new(zirbana_document::catalog::InstancePort { instance: service.clone(), port }) }))
                             .collect::<Result<Vec<_>, _>>()?;
                         let candidates = link.iter().map(|&address| {
                             (address, published.iter().map(|port| SocketAddr::new(address, port.get())).collect::<Vec<_>>())
@@ -285,12 +302,12 @@ impl Connectivity {
         .map_err(|source| Arc::new(PathError::Probe { machine: machine.clone(), source: Box::new(source) }));
         let (values, refused) = requested
             .into_iter()
-            .map(|(app, requested)| {
+            .partition_map(|(app, requested)| {
                 let determined = (|| {
                     let hosts = requested?.into_iter().map(|(service, candidates)| {
                         let failed = measured.as_ref().map_err(Arc::clone)?;
                         let mut failures = None;
-                        let accepted = candidates.into_iter().find_map(|(address, endpoints)| match endpoints.into_iter().find_map(|endpoint| Some((endpoint, failed.get(&endpoint)?))) {
+                        let accepted = candidates.into_iter().find_map(|(address, addresses)| match addresses.into_iter().find_map(|endpoint| Some((endpoint, failed.get(&endpoint)?))) {
                             Some((endpoint, source)) => {
                                 failures.get_or_insert_with(|| Arc::new(PathError::Connection { machine: machine.clone(), endpoint, source: Arc::clone(source) }));
                                 None
@@ -309,9 +326,11 @@ impl Connectivity {
                         .filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_secret(&app.id, key).as_ref())?.clone())));
                     Ok::<_, DeploymentError>(bindings.into_iter().chain(settings).collect())
                 })();
-                determined.map(|values| (app.id.clone(), values)).map_err(|error| (app.id.clone(), error))
-            })
-            .partition_result();
+                match determined {
+                    Ok(values) => itertools::Either::Left((app.id.clone(), values)),
+                    Err(error) => itertools::Either::Right((app.id.clone(), error)),
+                }
+            });
         Bindings { values, refused }
     }
 }
@@ -330,12 +349,13 @@ impl Publications {
                 .iter()
                 .filter(|(_, category)| interface(*category).routing == Routing::Proxied)
                 .filter_map(|(name, _)| {
-                    let ports = &record.instances.get(*name)?.ports;
-                    let addresses = self.0.get(*name)?;
-                    Some(ports.values().map(|&port| (port, addresses.iter().copied())))
+                    let published = &record.instances.get(*name)?.ports;
+                    let addresses = self.bindings.get(*name)?;
+                    Some(published.values().map(|&port| (port, addresses.iter().copied())))
                 })
                 .flatten(),
         );
+        let active = self.active.as_ref();
         for ((name, category), group) in owners.into_iter().zip(parts) {
             for row in group {
                 let prior = observed
@@ -357,7 +377,7 @@ impl Publications {
                             let port = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
                             let addresses = match category {
                                 Category::ReverseProxy => proxied.get(&port),
-                                _ => self.0.get(name),
+                                _ => self.bindings.get(name),
                             }
                             .into_iter()
                             .flatten()
@@ -367,7 +387,12 @@ impl Publications {
                                 .into_iter()
                                 .flatten()
                                 .flatten()
-                                .filter_map(move |held| (held.host_port == binding.host_port).then_some(held.host_ip.as_deref())?.and_then(|ip| ip.parse().ok()).filter(|&ip| private_address(ip)));
+                                .filter_map(move |held| {
+                                    (held.host_port == binding.host_port)
+                                        .then_some(held.host_ip.as_deref())?
+                                        .and_then(|ip| ip.parse().ok())
+                                        .filter(|&ip| private_address(ip) && active.is_none_or(|live| live.contains(&ip)))
+                                });
                             Some(addresses.chain(retained).map(move |ip| (ip, port)))
                         })
                         .flatten()

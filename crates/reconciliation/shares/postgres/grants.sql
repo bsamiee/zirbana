@@ -3,6 +3,8 @@ with recursive share as (
            (select oid from pg_roles where rolname = $1) as writer,
            (select oid from pg_roles where rolname = $2) as reader
     from pg_database d where d.datname = $1
+), inherited as (
+    select oid, rolname from pg_roles where rolname::text = any($5)
 ), extension_members(classid, objid) as (
     select d.classid, d.objid from pg_depend d
     where d.refclassid = 'pg_extension'::regclass and d.deptype = 'e'
@@ -72,12 +74,12 @@ with recursive share as (
     union all
     select 1, format('ALTER %s %s OWNER TO %I', o.kind, o.name, pg_get_userbyid(s.owner))
     from share s cross join objects o
-    where o.transfer and (o.owner = s.reader or pg_get_userbyid(o.owner)::text = any($5))
+    where o.transfer and (o.owner = s.reader or o.owner in (select oid from inherited))
     union all
     select 1, format('ALTER %s %I.%I OWNER TO %I', case when t.typtype = 'd' then 'DOMAIN' else 'TYPE' end,
                      n.nspname, t.typname, pg_get_userbyid(s.owner))
     from share s cross join namespaces n join pg_type t on t.typnamespace = n.oid
-    where pg_get_userbyid(t.typowner)::text = any($5)
+    where t.typowner in (select oid from inherited)
       and (t.typtype in ('d', 'e', 'r') or (t.typtype = 'c' and exists (select from pg_class c where c.oid = t.typrelid and c.relkind = 'c')))
       and not exists (select from extension_members m where m.classid = 'pg_type'::regclass and m.objid = t.oid)
     union all
@@ -85,20 +87,21 @@ with recursive share as (
         format('REVOKE %s%s ON %s %s FROM %s GRANTED BY %I CASCADE', case when a.privilege_type = any(r.allowed) then 'GRANT OPTION FOR ' else '' end,
         a.privilege_type, o.kind, o.name, case when r.oid = 0 then 'PUBLIC' else quote_ident(r.name) end, pg_get_userbyid(a.grantor))
     from share s cross join objects o
-    cross join lateral (values
-        (0::oid, '', '{}'::text[], true),
+    cross join lateral (
+        values (0::oid, '', '{}'::text[], true),
         (s.reader, $2, o.reader, true),
         (s.writer, $1, o.writer, s.writer <> s.owner and o.name <> 'zirbana' and o.name not like 'zirbana.%')
+        union all select oid, rolname::text, '{}'::text[], true from inherited
     ) r (oid, name, allowed, managed)
     cross join lateral aclexplode(o.acl) a
     where r.managed and a.grantee = r.oid and (not a.privilege_type = any(r.allowed) or a.is_grantable)
     union all
     select case when x.grantor = c.relowner then 2 else 3 end,
         format('REVOKE %s (%I) ON TABLE %I.%I FROM %s GRANTED BY %I CASCADE', x.privilege_type, a.attname, n.nspname, c.relname,
-        case when x.grantee = 0 then 'PUBLIC' else quote_ident($2) end, pg_get_userbyid(x.grantor))
+        case when x.grantee = 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(x.grantee)) end, pg_get_userbyid(x.grantor))
     from share s cross join namespaces n join pg_class c on c.relnamespace = n.oid
     join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
-    cross join lateral aclexplode(a.attacl) x where x.grantee in (0, s.reader)
+    cross join lateral aclexplode(a.attacl) x where (x.grantee in (0, s.reader) or x.grantee in (select oid from inherited))
       and not exists (select from extension_members m where m.classid = 'pg_class'::regclass and m.objid = c.oid)
     union all
     select 4, format('GRANT %s ON %s %s TO %I', p.privilege, o.kind, o.name, r.name)
@@ -111,7 +114,10 @@ with recursive share as (
         case when a.privilege_type = any(r.allowed) then 'GRANT OPTION FOR ' else '' end,
         a.privilege_type, d.kind, case when r.oid = 0 then 'PUBLIC' else quote_ident(r.name) end)
     from share s cross join defaults d
-    cross join lateral (values (0::oid, '', '{}'::text[]), (s.reader, $2, d.reader), (s.writer, $1, d.writer)) r (oid, name, allowed)
+    cross join lateral (
+        values (0::oid, '', '{}'::text[]), (s.reader, $2, d.reader), (s.writer, $1, d.writer)
+        union all select oid, rolname::text, '{}'::text[] from inherited
+    ) r (oid, name, allowed)
     cross join lateral aclexplode(d.acl) a
     where r.oid <> d.owner and a.grantee = r.oid and (not a.privilege_type = any(r.allowed) or a.is_grantable)
     union all

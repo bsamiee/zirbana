@@ -9,7 +9,7 @@ use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_semantic_conventions::attribute::DB_NAMESPACE;
 use serde::Serialize;
 use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, Row, TypeInfo, ValueRef};
 
 use crate::measurements::{Series, number};
 use crate::otlp::unix_nanos;
@@ -25,7 +25,7 @@ pub struct Pools {
 struct Pool {
     database: String,
     user: String,
-    mode: String,
+    mode: Option<String>,
     clients: [u64; 2],
     servers: [u64; 4],
     oldest_wait: Duration,
@@ -33,8 +33,8 @@ struct Pool {
 
 impl Pools {
     pub async fn observe(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
-        let time = Timestamp::now();
         let mut pools: Vec<_> = sqlx::raw_sql("SHOW POOLS").fetch(connection).and_then(|row| core::future::ready(Pool::read(&row))).try_collect().await?;
+        let time = Timestamp::now();
         pools.sort_unstable_by(|left, right| (&left.database, &left.user).cmp(&(&right.database, &right.user)));
         Ok(Self { time, entries: pools })
     }
@@ -58,7 +58,10 @@ impl Pools {
 impl Pool {
     fn read(row: &PgRow) -> Result<Self, sqlx::Error> {
         let count = |column: &str| {
-            let signed = row.try_get::<i64, _>(column).or_else(|_| row.try_get::<i32, _>(column).map(i64::from))?;
+            let signed = match row.try_get_raw(column)?.type_info().name() {
+                "INT4" => row.try_get::<i32, _>(column).map(i64::from)?,
+                _ => row.try_get::<i64, _>(column)?,
+            };
             u64::try_from(signed).map_err(|error| sqlx::Error::ColumnDecode { index: column.to_owned(), source: Box::new(error) })
         };
         Ok(Self {
@@ -71,12 +74,14 @@ impl Pool {
         })
     }
 
-    fn labels(&self) -> [KeyValue; 3] {
-        [KeyValue::new(DB_NAMESPACE, self.database.clone()), KeyValue::new("pgbouncer.user", self.user.clone()), KeyValue::new("pgbouncer.pool.mode", self.mode.clone())]
+    fn labels(&self) -> impl Iterator<Item = KeyValue> + use<> {
+        [KeyValue::new(DB_NAMESPACE, self.database.clone()), KeyValue::new("pgbouncer.user", self.user.clone())]
+            .into_iter()
+            .chain(self.mode.clone().map(|mode| KeyValue::new("pgbouncer.pool.mode", mode)))
     }
 
     fn connections<const COUNT: usize>(&self, series: Series, states: [&'static str; COUNT], counts: [u64; COUNT]) -> impl Iterator<Item = opentelemetry_proto::tonic::metrics::v1::NumberDataPoint> {
-        states.into_iter().zip(counts).map(move |(state, count)| series.point(number(count), self.labels().into_iter().chain([KeyValue::new("pgbouncer.connection.state", state)])))
+        states.into_iter().zip(counts).map(move |(state, count)| series.point(number(count), self.labels().chain([KeyValue::new("pgbouncer.connection.state", state)])))
     }
 }
 

@@ -65,14 +65,18 @@ struct Sku {
 
 impl Location {
     fn restriction(&self, region: &str) -> Option<String> {
-        let mut restrictions = self.supported_features.iter().filter(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted")).map(|feature| feature.status.as_deref()).peekable();
-        let legacy = restrictions.peek().is_none().then_some(self.restricted.as_deref());
-        match restrictions.chain(legacy).min_by_key(|status| match status {
+        let restrictions = self
+            .supported_features
+            .iter()
+            .filter(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted"))
+            .map(|feature| feature.status.as_deref())
+            .chain(self.restricted.as_deref().map(Some));
+        match restrictions.min_by_key(|status| match status {
             Some("Enabled") => 0,
             Some("Disabled") => 2,
             _ => 1,
         }) {
-            Some(Some("Enabled")) => Some(self.reason.clone().unwrap_or_else(|| format!("Subscription restricted in {region}"))),
+            Some(Some("Enabled")) => Some(self.reason.clone().filter(|reason| !reason.trim().is_empty()).unwrap_or_else(|| format!("Subscription restricted in {region}"))),
             Some(Some("Disabled")) => None,
             _ => Some(format!("No confirmed subscription restriction status for {region}")),
         }
@@ -101,7 +105,7 @@ pub(super) async fn read(subscription: &str, region: &str, tier: &str, size: &st
             .filter(|edition| accepts(edition.status.as_deref()) && edition.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(tier)))
             .map(move |edition| (location, edition))
     });
-    let mut selected = editions
+    let rows = editions
         .flat_map(|(location, edition)| {
             edition
                 .supported_server_skus
@@ -109,37 +113,44 @@ pub(super) async fn read(subscription: &str, region: &str, tier: &str, size: &st
                 .filter(|sku| accepts(sku.status.as_deref()) && sku.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(size)))
                 .map(move |sku| (location, edition, sku))
         })
-        .peekable();
-    if selected.peek().is_none() {
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
         return Err(incomplete.unwrap_or_else(|| VendorsError::MissingOffering { provider: Provider::Azure, sku: format!("PostgreSQL {tier}/{size}"), location: format!("{subscription}/{region}") }));
     }
-    let rows = selected.collect::<Vec<_>>();
     let versions = rows.iter().flat_map(|(location, _, _)| &location.supported_server_versions).filter(|row| accepts(row.status.as_deref())).filter_map(|row| row.name.clone()).collect();
     let storage = rows.iter().flat_map(|(_, edition, _)| &edition.supported_storage_editions).filter(|row| accepts(row.status.as_deref())).filter_map(|row| row.name.clone()).collect();
     let zones = rows.iter().flat_map(|(_, _, sku)| sku.supported_zones.iter().cloned()).collect();
-    let hardware = rows
+    let vcpus_state = rows.iter().map(|(_, _, sku)| sku.v_cores.filter(|&cores| cores > 0)).all_equal_value();
+    let memory_state = rows
         .iter()
         .map(|(_, _, sku)| {
-            let cpu = sku.v_cores.filter(|&cores| cores > 0);
-            let memory = cpu.and_then(|cores| sku.supported_memory_per_vcore_mb?.checked_mul(MIB)?.checked_mul(u64::from(cores))).filter(|&bytes| bytes > 0);
-            (cpu, memory)
+            let cores = sku.v_cores.filter(|&cores| cores > 0)?;
+            sku.supported_memory_per_vcore_mb?.checked_mul(MIB)?.checked_mul(u64::from(cores)).filter(|&bytes| bytes > 0)
         })
-        .all_equal_value()
-        .ok();
+        .all_equal_value();
     let high_availability = rows
         .iter()
-        .map(|(_, _, sku)| (!sku.supported_ha_mode.is_empty()).then(|| sku.supported_ha_mode.iter().any(|mode| matches!(mode.as_str(), "SameZone" | "ZoneRedundant"))))
+        .map(|(_, _, sku)| {
+            sku.supported_ha_mode
+                .iter()
+                .any(|mode| matches!(mode.as_str(), "SameZone" | "ZoneRedundant"))
+                .then_some(true)
+                .or_else(|| (!sku.supported_ha_mode.is_empty() && sku.supported_ha_mode.iter().all(|mode| mode == "Disabled")).then_some(false))
+        })
         .all_equal_value()
         .ok()
         .flatten();
-    let (vcpus, memory_bytes) = hardware.unwrap_or_default();
     let unresolved = rows
         .iter()
         .filter_map(|(location, _, _)| location.restriction(region))
         .chain(incomplete.map(|error| error.to_string()))
-        .chain(hardware.is_none().then(|| format!("Azure reports conflicting hardware for {size}")))
+        .chain(vcpus_state.is_err().then(|| format!("Azure reports conflicting or partial vCPU counts for {size}")))
+        .chain(memory_state.is_err().then(|| format!("Azure reports conflicting or partial memory sizes for {size}")))
+        .chain(high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}")))
         .unique()
         .collect();
+    let vcpus = vcpus_state.ok().flatten();
+    let memory_bytes = memory_state.ok().flatten();
     Ok(Catalog { versions, zones, storage, high_availability, memory_bytes, vcpus, unresolved, ..Catalog::default() })
 }
 
@@ -152,8 +163,14 @@ pub(super) async fn instance(spec: &zirbana_document::provider::azure::FlexibleS
         state: Option<String>,
         availability_zone: Option<String>,
         replication_role: Option<String>,
+        replica: Option<Replica>,
         network: Option<Network>,
         high_availability: Option<Availability>,
+    }
+
+    #[derive(Deserialize)]
+    struct Replica {
+        role: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -183,12 +200,13 @@ pub(super) async fn instance(spec: &zirbana_document::provider::azure::FlexibleS
         Some("Enabled") => Some(false),
         _ => None,
     });
-    let role = match properties.replication_role.as_deref() {
+    let role_name = properties.replication_role.as_deref().filter(|role| !role.is_empty()).or_else(|| properties.replica.as_ref()?.role.as_deref());
+    let role = match role_name {
         Some("Primary" | "None") => super::Role::Primary,
         Some("AsyncReplica" | "GeoAsyncReplica" | "Replica") => super::Role::Replica,
         _ => super::Role::Unknown,
     };
-    let endpoints = properties.fully_qualified_domain_name.map(|host| super::Endpoint { host, port: 5432, private }).into_iter().collect();
+    let endpoints = properties.fully_qualified_domain_name.filter(|host| !host.is_empty()).map(|host| super::Endpoint { host, port: 5432, private }).into_iter().collect();
     Ok(Some(super::Instance {
         provider,
         resource,

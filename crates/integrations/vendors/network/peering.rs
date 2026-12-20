@@ -12,7 +12,7 @@ use serde_json::json;
 use uuid::Uuid;
 use zirbana_document::network::vpc::NetworkProvider;
 
-use super::{Instance, OperationScope, Outcome, Receipt, Scope, aws, digitalocean, google};
+use super::{Instance, OperationScope, Outcome, Receipt, Scope, aws, digitalocean, google, same_identity};
 use crate::account::Provider;
 use crate::azure::{AzureOperation, NETWORK_API, Reference, Resource, Revision, arm};
 use crate::compute::lifecycle::Completion;
@@ -71,8 +71,12 @@ pub struct Peering<'network> {
 impl<'network> Peering<'network> {
     pub fn new(left: (&'network Scope<'network>, &'network Instance), right: (&'network Scope<'network>, &'network Instance)) -> Result<Self, VendorsError> {
         let provider = left.0.provider();
-        let distinct =
-            left.1.id != right.1.id || matches!((left.0.provider, right.0.provider), (NetworkProvider::Google { project: left, .. }, NetworkProvider::Google { project: right, .. }) if left != right);
+        let distinct = match (left.0.provider, right.0.provider) {
+            (NetworkProvider::Aws { region: left_region, .. }, NetworkProvider::Aws { region: right_region, .. }) => left_region != right_region || left.1.id != right.1.id,
+            (NetworkProvider::Google { project: left_project, .. }, NetworkProvider::Google { project: right_project, .. }) =>
+                left_project != right_project || !same_identity(provider, &left.1.id, &right.1.id),
+            _ => !same_identity(provider, &left.1.id, &right.1.id),
+        };
         (distinct && provider == right.0.provider()).then_some(()).ok_or_else(|| left.0.refuse("a peering must connect two distinct networks on one provider"))?;
         let mut endpoints = [&left.1.id, &right.1.id];
         endpoints.sort_unstable();
@@ -85,6 +89,13 @@ impl<'network> Peering<'network> {
     pub fn with_recorded_identity(mut self, expected: &PeeringConnection) -> Self {
         self.recorded.clone_from(&expected.identities);
         self
+    }
+
+    #[must_use]
+    pub fn matches_recorded(&self, observed: &PeeringConnection) -> bool {
+        let provider = Side::Left.get(self.sides).0.provider();
+        self.recorded.len() == observed.identities.len()
+            && self.recorded.iter().zip(&observed.identities).all(|(expected, actual)| same_identity(provider, expected, actual))
     }
 
     pub async fn observe(&self) -> Result<Option<PeeringConnection>, VendorsError> {
@@ -122,8 +133,14 @@ impl<'network> Peering<'network> {
         match (left.provider, right.provider) {
             (NetworkProvider::Aws { region, .. }, NetworkProvider::Aws { region: remote, .. }) => self.connect_aws(region, remote, attempt).await.map(Outcome::Ready),
             (NetworkProvider::Azure { .. }, NetworkProvider::Azure { .. }) => {
+                let (left_result, right_result) = futures::join!(self.azure_side(Side::Left), self.azure_side(Side::Right));
+                let [left_side, right_side] = [left_result?, right_result?];
+                let missing = [left_side.is_none(), right_side.is_none()];
+                if let Some(existing) = combine(left_side, right_side).filter(|existing| matches!(existing.state, PeeringStatus::Active | PeeringStatus::Retiring | PeeringStatus::Unknown) || missing == [false, false]) {
+                    return Ok(Outcome::Ready(existing));
+                }
                 for side in Side::BOTH {
-                    if self.azure_side(side).await?.is_none()
+                    if side.get(missing)
                         && let Some(receipt) = self.azure_apply(side, Some(target_for(self.sides, side)), attempt).await?
                     {
                         return Ok(receipt.pending(&self.name));
@@ -132,8 +149,14 @@ impl<'network> Peering<'network> {
                 self.observe().await?.map(Outcome::Ready).ok_or_else(|| self.missing())
             }
             (NetworkProvider::Google { .. }, NetworkProvider::Google { .. }) => {
+                let (left_result, right_result) = futures::join!(self.google_side(Side::Left), self.google_side(Side::Right));
+                let [left_side, right_side] = [left_result?, right_result?];
+                let missing = [left_side.is_none(), right_side.is_none()];
+                if let Some(existing) = combine(left_side, right_side).filter(|existing| matches!(existing.state, PeeringStatus::Active | PeeringStatus::Retiring | PeeringStatus::Unknown) || missing == [false, false]) {
+                    return Ok(Outcome::Ready(existing));
+                }
                 for side in Side::BOTH {
-                    if self.google_side(side).await?.is_none() {
+                    if side.get(missing) {
                         return self.google_apply(side, true, attempt).await.map(|receipt| receipt.pending(&self.name));
                     }
                 }
@@ -156,24 +179,25 @@ impl<'network> Peering<'network> {
 
     pub async fn retire(&self, expected: &PeeringConnection, attempt: Uuid) -> Result<Option<Receipt>, VendorsError> {
         let Some(current) = self.observe().await? else { return Ok(None) };
-        let () = current
-            .identities
-            .iter()
-            .all(|id| expected.identities.contains(id))
-            .then_some(())
-            .ok_or_else(|| Side::Left.get(self.sides).0.refuse("the peering belongs to a different native connection"))?;
+        self.verify_expected(expected, &current.identities)?;
         let [(left, source), (right, target)] = self.sides;
         match (left.provider, right.provider) {
             (NetworkProvider::Aws { region, .. }, NetworkProvider::Aws { region: remote, .. }) => {
                 let clients = self.aws_clients(region, remote).await?;
                 let Some((peer, requester)) = self.aws_peer(&clients).await? else { return Ok(None) };
-                let id = peer.vpc_peering_connection_id().filter(|id| expected.identities.iter().any(|expected| expected == id)).ok_or_else(|| self.missing())?;
+                let id = peer.vpc_peering_connection_id().ok_or_else(|| self.missing())?;
+                self.verify_expected(expected, [id])?;
+                if peer.status().and_then(|status| status.code()) == Some(&VpcPeeringConnectionStateReasonCode::Deleting) {
+                    return Ok(None);
+                }
                 requester.get(clients.each_ref()).delete_vpc_peering_connection().vpc_peering_connection_id(id).send().await.map_err(aws_mutation("retire the VPC peering"))?;
                 Ok(None)
             }
             (NetworkProvider::Azure { .. }, _) => {
                 for side in Side::BOTH {
-                    if self.azure_side(side).await?.is_some()
+                    let Some(found) = self.azure_side(side).await? else { continue };
+                    self.verify_expected(expected, &found.identities)?;
+                    if found.state != PeeringStatus::Retiring
                         && let Some(receipt) = self.azure_apply(side, None, attempt).await?
                     {
                         return Ok(Some(receipt));
@@ -183,15 +207,16 @@ impl<'network> Peering<'network> {
             }
             (NetworkProvider::Google { .. }, _) => {
                 for side in Side::BOTH {
-                    if self.google_side(side).await?.is_some() {
-                        return self.google_apply(side, false, attempt).await.map(Some);
-                    }
+                    let Some(found) = self.google_side(side).await? else { continue };
+                    self.verify_expected(expected, &found.identities)?;
+                    return self.google_apply(side, false, attempt).await.map(Some);
                 }
                 Ok(None)
             }
             (NetworkProvider::Digitalocean { .. }, _) => {
                 let api = digitalocean::Account::connect(&left.accounts, &self.name)?;
                 if let Some(peering) = self.digitalocean_peer(&api, digitalocean_pair(source, target)?).await? {
+                    self.verify_expected(expected, [peering.id.to_string()])?;
                     api.retire_peering(&peering).await?;
                 }
                 Ok(None)
@@ -203,8 +228,14 @@ impl<'network> Peering<'network> {
     pub async fn status(&self, receipt: &Receipt) -> Result<Completion, VendorsError> {
         let matches = |side: &&(&Scope<'_>, &Instance)| match (receipt, side.0.provider) {
             (Receipt::Google { project, .. }, NetworkProvider::Google { project: current, .. }) => project == current,
-            (Receipt::Azure(operation), NetworkProvider::Azure { subscription, .. }) => Url::parse(&operation.to_string()).is_ok_and(|url| {
-                url.path_segments().is_some_and(|mut segments| matches!((segments.next(), segments.next()), (Some("subscriptions"), Some(actual)) if actual.eq_ignore_ascii_case(subscription)))
+            (Receipt::Azure(operation), NetworkProvider::Azure { subscription, resource_group, .. }) => Url::parse(&operation.to_string()).is_ok_and(|url| {
+                url.path_segments().is_some_and(|mut segments| {
+                    matches!((segments.next(), segments.next()), (Some(kind), Some(actual)) if kind.eq_ignore_ascii_case("subscriptions") && actual.eq_ignore_ascii_case(subscription))
+                        && match (segments.next(), segments.next()) {
+                            (Some(kind), Some(actual)) if kind.eq_ignore_ascii_case("resourceGroups") => actual.eq_ignore_ascii_case(resource_group),
+                            _ => true,
+                        }
+                })
             }),
             _ => false,
         };
@@ -217,7 +248,7 @@ impl<'network> Peering<'network> {
             let observed = scope.observe().await?;
             observed
                 .as_ref()
-                .is_some_and(|current| current.id == expected.id && current.identity == expected.identity && current.ready)
+                .is_some_and(|current| same_identity(scope.provider(), &current.id, &expected.id) && current.identity == expected.identity && current.prefixes == expected.prefixes && current.ready)
                 .then_some(())
                 .ok_or_else(|| scope.refuse("the peer topology changed or is still being provisioned"))
         }))
@@ -225,6 +256,16 @@ impl<'network> Peering<'network> {
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .map(|_| ())
+    }
+
+    fn verify_expected(&self, expected: &PeeringConnection, identities: impl IntoIterator<Item = impl AsRef<str>>) -> Result<(), VendorsError> {
+        let left = Side::Left.get(self.sides).0;
+        let provider = left.provider();
+        identities
+            .into_iter()
+            .all(|id| expected.identities.iter().any(|expected| same_identity(provider, expected, id.as_ref())))
+            .then_some(())
+            .ok_or_else(|| left.refuse("the peering belongs to a different native connection"))
     }
 
     fn missing(&self) -> VendorsError { VendorsError::Incomplete { provider: Side::Left.get(self.sides).0.provider(), resource: self.name.clone() } }
@@ -239,8 +280,11 @@ impl<'network> Peering<'network> {
 
     async fn aws_peer(&self, clients: &[Client; 2]) -> Result<Option<(VpcPeeringConnection, Side)>, VendorsError> {
         let request = async |side: Side| {
-            let source = side.get(self.sides).1;
-            let target = side.other().get(self.sides).1;
+            let (source_scope, source) = side.get(self.sides);
+            let (target_scope, target) = side.other().get(self.sides);
+            let (NetworkProvider::Aws { region: source_region, .. }, NetworkProvider::Aws { region: target_region, .. }) = (source_scope.provider, target_scope.provider) else {
+                return Err(self.missing());
+            };
             let peers: Vec<VpcPeeringConnection> = side
                 .get(clients.each_ref())
                 .describe_vpc_peering_connections()
@@ -256,7 +300,7 @@ impl<'network> Peering<'network> {
                 peers
                     .into_iter()
                     .filter(|peer| {
-                        !matches!(
+                        let active = !matches!(
                             peer.status().and_then(|status| status.code()),
                             Some(
                                 VpcPeeringConnectionStateReasonCode::Deleted
@@ -264,7 +308,11 @@ impl<'network> Peering<'network> {
                                     | VpcPeeringConnectionStateReasonCode::Expired
                                     | VpcPeeringConnectionStateReasonCode::Failed
                             )
-                        )
+                        );
+                        let region_matches = |info: Option<&aws_sdk_ec2::types::VpcPeeringConnectionVpcInfo>, expected: &str| {
+                            info.and_then(|vpc| vpc.region()).is_none_or(|actual| actual == expected)
+                        };
+                        active && region_matches(peer.requester_vpc_info(), source_region) && region_matches(peer.accepter_vpc_info(), target_region)
                     })
                     .map(move |peer| (peer, side)),
             )
@@ -348,9 +396,13 @@ impl<'network> Peering<'network> {
                     .is_some_and(|remote| remote.eq_ignore_ascii_case(target_for(self.sides, side)))
                     .then_some(())
                     .ok_or_else(|| side.get(self.sides).0.refuse("the peering points to another remote network"))?;
-                let state = match (status.peering_state.as_deref(), status.provisioning_state) {
+                let state = match (status.peering_state.as_deref(), status.provisioning_state.as_ref()) {
+                    (_, Some(PollerStatus::UnknownValue(state))) if state.eq_ignore_ascii_case("Deleting") => PeeringStatus::Retiring,
                     (Some("Connected"), Some(PollerStatus::Succeeded)) => PeeringStatus::Active,
-                    (Some("Initiated"), _) | (_, Some(PollerStatus::InProgress)) => PeeringStatus::Provisioning,
+                    (_, Some(PollerStatus::UnknownValue(state)))
+                        if ["accepted", "creating", "updating", "running"].iter().any(|pending| state.eq_ignore_ascii_case(pending)) =>
+                        PeeringStatus::Provisioning,
+                    (_, Some(PollerStatus::InProgress)) | (Some("Initiated"), Some(PollerStatus::Succeeded)) => PeeringStatus::Provisioning,
                     _ => PeeringStatus::Unknown,
                 };
                 Ok(PeeringConnection { identities: vec![id], state })
@@ -362,19 +414,24 @@ impl<'network> Peering<'network> {
         let url = self.azure_url(side)?;
         let manager = side.get(self.sides).0.accounts.azure(&self.name).await?;
         let body = target.map(|id| json!({ "properties": { "remoteVirtualNetwork": { "id": id }, "allowVirtualNetworkAccess": true } }));
-        let observed = match target {
+        let etag = match target {
             Some(_) => None,
-            None => manager.find::<Resource<AzurePeer>>(&url).await?.filter(|row| {
+            None => {
+                let Some(row) = manager.find::<Resource<AzurePeer>>(&url).await? else { return Ok(None) };
+                row.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(url.path())).then_some(()).ok_or_else(|| self.missing())?;
                 row.properties
                     .as_ref()
                     .and_then(|peer| peer.remote_virtual_network.as_ref())
                     .and_then(|network| network.id.as_deref())
                     .is_some_and(|remote| remote.eq_ignore_ascii_case(target_for(self.sides, side)))
-            }),
+                    .then_some(())
+                    .ok_or_else(|| side.get(self.sides).0.refuse("the peering points to another remote network"))?;
+                Some(row.etag.ok_or_else(|| self.missing())?)
+            }
         };
-        let compare = match target {
-            Some(_) => Some(Revision::New),
-            None => Some(Revision::Match(observed.as_ref().and_then(|row| row.etag.as_deref()).ok_or_else(|| self.missing())?)),
+        let compare = match etag.as_deref() {
+            Some(etag) => Some(Revision::Match(etag)),
+            None => Some(Revision::New),
         };
         let attempt = Uuid::new_v5(&attempt, url.path().as_bytes());
         let answer = manager.mutate("change the virtual network peering", body.as_ref().map_or(Method::Delete, |_| Method::Put), &url, compare, Some(attempt), body.as_ref()).await?;
@@ -385,7 +442,7 @@ impl<'network> Peering<'network> {
         let (scope, network) = side.get(self.sides);
         let NetworkProvider::Google { project, .. } = scope.provider else { return Err(self.missing()) };
         let client = scope.accounts.google(&self.name).await?.networks().await?;
-        let name = network.id.rsplit('/').next().ok_or_else(|| self.missing())?;
+        let name = network.id.rsplit('/').next().filter(|name| !name.is_empty()).ok_or_else(|| self.missing())?;
         let found: Network = client.get().set_project(project).set_network(name).send().await.map_err(sdk(Provider::Google, "read VPC peering settings"))?;
         found
             .peerings
@@ -394,10 +451,12 @@ impl<'network> Peering<'network> {
             .map(|peer| {
                 let target = google::path(target_for(self.sides, side));
                 peer.network.as_deref().is_some_and(|remote| google::path(remote) == target).then_some(()).ok_or_else(|| scope.refuse("the peering points to another remote network"))?;
-                Ok(PeeringConnection {
-                    identities: vec![format!("{}/{}", network.id, self.name)],
-                    state: if peer.state == Some(network_peering::State::Active) { PeeringStatus::Active } else { PeeringStatus::Provisioning },
-                })
+                let state = match peer.state {
+                    Some(network_peering::State::Active) => PeeringStatus::Active,
+                    Some(network_peering::State::Inactive) => PeeringStatus::Provisioning,
+                    _ => PeeringStatus::Unknown,
+                };
+                Ok(PeeringConnection { identities: vec![format!("{}/{}", network.id, self.name)], state })
             })
             .transpose()
     }
@@ -406,10 +465,10 @@ impl<'network> Peering<'network> {
         let (scope, network) = side.get(self.sides);
         let NetworkProvider::Google { project, .. } = scope.provider else { return Err(self.missing()) };
         let client = scope.accounts.google(&self.name).await?.networks().await?;
-        let name = network.id.rsplit('/').next().ok_or_else(|| self.missing())?;
+        let name = network.id.rsplit('/').next().filter(|name| !name.is_empty()).ok_or_else(|| self.missing())?;
         let attempt = Uuid::new_v5(&attempt, network.id.as_bytes());
         let operation = if create {
-            let peer = NetworkPeering::new().set_name(&self.name).set_network(target_for(self.sides, side)).set_auto_create_routes(true);
+            let peer = NetworkPeering::new().set_name(&self.name).set_network(target_for(self.sides, side)).set_exchange_subnet_routes(true);
             client
                 .add_peering()
                 .set_project(project)
@@ -460,6 +519,7 @@ struct AzurePeer {
     provisioning_state: Option<PollerStatus>,
 }
 
+
 fn target_for<'network>(sides: [(&'network Scope<'network>, &'network Instance); 2], side: Side) -> &'network str { &side.other().get(sides).1.id }
 
 fn combine(left: Option<PeeringConnection>, right: Option<PeeringConnection>) -> Option<PeeringConnection> {
@@ -467,6 +527,7 @@ fn combine(left: Option<PeeringConnection>, right: Option<PeeringConnection>) ->
         (None, None) => return None,
         (Some(PeeringStatus::Active), Some(PeeringStatus::Active)) => PeeringStatus::Active,
         (_, Some(PeeringStatus::Unknown)) | (Some(PeeringStatus::Unknown), _) => PeeringStatus::Unknown,
+        (_, Some(PeeringStatus::Retiring)) | (Some(PeeringStatus::Retiring), _) => PeeringStatus::Retiring,
         _ => PeeringStatus::Provisioning,
     };
     let identities = left.into_iter().chain(right).flat_map(|item| item.identities).collect();

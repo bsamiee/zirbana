@@ -23,7 +23,7 @@ use crate::error::{DockerError, Held, Holder};
 pub use crate::group::ReplacementGroup;
 use crate::group::receipts;
 use crate::network;
-use crate::project::{Label, Project, SessionHome, belongs, labelled, labels, network};
+use crate::project::{Label, Project, SessionHome, belongs, labelled, labels, network, owns_scope};
 use crate::readiness::{ready_at, wait_ready};
 use crate::replacement::{Replacement, renamed, same_owner};
 use crate::resources::updated;
@@ -127,16 +127,16 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
     let owned = networks.iter().filter(|held| !foreign_network(held.labels.as_ref())).filter_map(|held| Some((held.name.as_deref()?, held))).collect::<BTreeMap<_, _>>();
     let foreign_members = |network: &Network| network.id.as_ref().and_then(|id| network_members.get(id)).into_iter().flatten().filter(|id| !owned_ids.contains(id.as_str()));
     let short = |id: Option<&String>| id.map(|held| held.get(..12).unwrap_or(held).to_owned());
-    let mounted = staged.iter().flat_map(|(_, row)| volume_names(&row.body).map(move |mount| (mount, row.body.labels.as_ref())));
-    let mounted = mounted.filter(|(_, owner)| labelled(*owner, Label::Name).is_some());
-    let mounted = mounted.collect::<BTreeMap<_, _>>();
+    let all_mounts = staged.iter().flat_map(|(_, row)| volume_names(&row.body).map(move |mount| (mount, row.body.labels.as_ref()))).filter(|(_, owner)| labelled(*owner, Label::Name).is_some()).collect::<Vec<_>>();
+    let mounted = all_mounts.iter().copied().collect::<BTreeMap<_, _>>();
     let holders = listed.iter().flat_map(|held| held.names.iter().flatten().map(move |name| (name.trim_start_matches('/'), held))).collect::<HashMap<_, _>>();
+    let inspected = observed.iter().filter_map(|held| Some((named(held)?, held))).collect::<HashMap<_, _>>();
     let existing = volumes.iter().map(|held| (held.name.as_str(), &held.labels)).collect::<HashMap<_, _>>();
     let reserved = |labels: Option<&HashMap<String, String>>| [Label::Application, Label::Ingress].into_iter().any(|label| labelled(labels, label).is_some());
     let occupied = names.iter().filter_map(|name| {
         let taken = holders.get(name).filter(|held| foreign(held.labels.as_ref()) || reserved(held.labels.as_ref())).map(|held| short(held.id.as_ref()));
-        let app = || ours.get(name).filter(|held| reserved(container_labels(held))).map(|held| short(held.id.as_ref()));
-        taken.or_else(app).map(|id| ((*name).to_owned(), Holder::Container(id)))
+        let seen = || inspected.get(name).filter(|held| foreign(container_labels(held)) || reserved(container_labels(held))).map(|held| short(held.id.as_ref()));
+        taken.or_else(seen).map(|id| ((*name).to_owned(), Holder::Container(id)))
     });
     let taken = networks.iter().filter(|held| foreign_network(held.labels.as_ref())).filter_map(|held| Some((held.name.clone().filter(|name| requests.contains_key(name))?, held)));
     let taken = taken.map(|(name, held)| (name, Holder::Network(short(held.id.as_ref()))));
@@ -153,10 +153,12 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
             .filter(|network| foreign_bridges.contains(network.as_str()) && !requests.contains_key(network.as_str()))
             .map(move |network| (network.clone(), Holder::ForeignAttachment(address.to_owned())))
     });
-    let claimed = mounted
+    let claimed = all_mounts
         .iter()
-        .filter(|(volume, owner)| existing.get(*volume).is_some_and(|labels| foreign(Some(labels)) || !owns_volume(**owner, labels)))
-        .map(|(&volume, _)| (volume.to_owned(), Holder::Volume));
+        .filter(|(volume, owner)| existing.get(*volume).is_some_and(|labels| foreign(Some(labels)) || !owns_volume(*owner, labels)))
+        .map(|&(volume, _)| volume)
+        .unique()
+        .map(|volume| (volume.to_owned(), Holder::Volume));
     let refused = occupied.chain(taken).chain(crossed).chain(incompatible).chain(foreign_connections).chain(claimed).map(|(name, holder)| Held { name, holder }).collect();
     NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(DockerError::Held(refused)))?;
     let compare = |row: &Wanted, held: Option<&ContainerInspectResponse>, restoring: bool| {
@@ -235,9 +237,16 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
             || held.id.as_ref().is_some_and(|id| retained_containers.contains(id))
             || [Label::Session, Label::Application, Label::Ingress].into_iter().any(|key| labelled(container_labels(held), key).is_some())
     };
-    let sessioned = members.filter(|held| separately_owned(held));
-    let attached = sessioned.flat_map(|held| held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::keys))).map(String::as_str).collect::<BTreeSet<_>>();
-    let unjoined = owned.iter().filter(|&(name, network)| !*retaining && !requests.contains_key(*name) && !attached.contains(*name) && foreign_members(network).next().is_none());
+    let sessioned = members.filter(|held| separately_owned(held)).collect::<Vec<_>>();
+    let sessioned_ids = sessioned.iter().filter_map(|held| held.id.as_deref()).collect::<BTreeSet<_>>();
+    let attached = sessioned.into_iter().flat_map(|held| held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::keys))).map(String::as_str).collect::<BTreeSet<_>>();
+    let unjoined = owned.iter().filter(|&(name, network)| {
+        !*retaining
+            && !requests.contains_key(*name)
+            && !attached.contains(*name)
+            && foreign_members(network).next().is_none()
+            && network.id.as_ref().and_then(|id| network_members.get(id)).is_none_or(|ids| ids.iter().all(|id| !sessioned_ids.contains(id.as_str())))
+    });
     let cleared = unjoined
         .map(|(&name, held)| held.id.clone().map(|id| Change::RemoveNetwork { name: name.to_owned(), id }).ok_or_else(|| DockerError::Unanswered { subject: name.to_owned() }))
         .collect::<Result<Vec<_>, _>>()?;
@@ -284,7 +293,7 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
         .map(|(held, name)| {
             let live = held.network_settings.as_ref().and_then(|settings| settings.ports.as_ref());
             let requested = held.host_config.as_ref().and_then(|config| config.port_bindings.as_ref());
-            (live.or(requested), name)
+            (live, requested, name)
         })
         .collect::<Vec<_>>();
     let port_predecessors = waves
@@ -298,8 +307,8 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
             });
             let occupying = sockets
                 .iter()
-                .filter(|(ports, owner)| *owner != &name && bindings.clone().any(|claim| network::conflicting_ports(Some(claim), *ports)))
-                .map(|(_, name)| (*name).clone())
+                .filter(|(live, requested, owner)| *owner != &name && bindings.clone().any(|claim| network::conflicting_ports(Some(claim), *live) || network::conflicting_ports(Some(claim), *requested)))
+                .map(|(_, _, name)| (*name).clone())
                 .collect::<BTreeSet<_>>();
             (!occupying.is_empty()).then_some((name, occupying))
         })
@@ -357,6 +366,14 @@ fn difference(wanted: &Wanted, held: &ContainerInspectResponse, image: Option<&I
         .chain((state == Some(ContainerStateStatusEnum::DEAD)).then_some(Drift::Dead))
         .unique()
         .collect();
+    let healthcheck = wanted
+        .body
+        .healthcheck
+        .as_ref()
+        .and_then(|health| health.test.as_deref())
+        .filter(|test| !test.is_empty())
+        .or_else(|| image.and_then(|image| image.config.as_ref()?.healthcheck.as_ref()?.test.as_deref()))
+        .or_else(|| held.config.as_ref()?.healthcheck.as_ref()?.test.as_deref());
     Ok(match (NEVec::try_from_vec(reasons), update.flatten()) {
         (Some(reasons), _) => Change::Recreate { id: id()?, wanted: Box::new(wanted.clone()), reasons },
         (None, update) if !restoring && wanted.started && matches!(state, Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED)) =>
@@ -365,8 +382,7 @@ fn difference(wanted: &Wanted, held: &ContainerInspectResponse, image: Option<&I
         (None, None)
             if wanted.started
                 && (restoring || matches!(state, Some(ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED)))
-                && (wanted.gate.is_some()
-                    || wanted.body.healthcheck.as_ref().and_then(|health| health.test.as_deref()).is_some_and(|test| !test.is_empty() && test.first().is_some_and(|word| word != "NONE"))) =>
+                && (wanted.gate.is_some() || healthcheck.is_some_and(|test| test.first().is_some_and(|word| word != "NONE"))) =>
             Change::Probe { name: name(), id: id()?, gate: wanted.gate.clone() },
         (None, None) => Change::Unchanged { name: name() },
     })
@@ -384,10 +400,9 @@ pub async fn plan_container(docker: &Docker, wanted: &Wanted, observed: &Contain
     };
     let desired_networks = wanted.body.networking_config.iter().filter_map(|network| network.endpoints_config.as_ref()).flat_map(HashMap::keys);
     let networks = future::join_all(desired_networks.map(async |name| {
-        let expected = labelled(expected, Label::Project);
         let inspect_reply = gone(docker.inspect_network(name, None).await)?;
         match inspect_reply {
-            Some(held) if expected.is_some() && labelled(held.labels.as_ref(), Label::Project) == expected => {
+            Some(held) if owns_scope(expected, held.labels.as_ref()) => {
                 let id = held.id.ok_or_else(|| DockerError::Unanswered { subject: name.clone() })?;
                 Ok(Some((name.as_str(), id)))
             }
@@ -426,19 +441,22 @@ pub(crate) async fn listed_volumes(docker: &Docker, filters: HashMap<String, Vec
 
 pub async fn inspect_container(docker: &Docker, container: &str) -> Result<Option<ContainerInspectResponse>, DockerError> { gone(docker.inspect_container(container, None).await) }
 
-pub async fn discarded(docker: &Docker, container: &str) -> Result<(), DockerError> {
-    let forced = RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() };
-    match docker.remove_container(container, Some(forced.clone())).await {
+async fn remove_container(docker: &Docker, container: &str, options: RemoveContainerOptions) -> Result<(), DockerError> {
+    match docker.remove_container(container, Some(options.clone())).await {
         Err(Error::DockerResponseServerError { status_code: 409, message }) if message.ends_with(" is already in progress") => {
             let ended = docker.wait_container(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).try_for_each(async |_| Ok(())).await;
             gone(ended.or_else(|refusal| match refusal {
                 Error::DockerContainerWaitError { error: _, code: _ } => Ok(()),
                 other => Err(other),
             }))?;
-            gone(docker.remove_container(container, Some(forced)).await).map(drop)
+            gone(docker.remove_container(container, Some(options)).await).map(drop)
         }
         removal => gone(removal).map(drop),
     }
+}
+
+pub async fn discarded(docker: &Docker, container: &str) -> Result<(), DockerError> {
+    remove_container(docker, container, RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() }).await
 }
 
 impl Docker {
@@ -478,7 +496,7 @@ pub async fn observe_project(docker: &Docker, project: &Project, bound: NonZero<
         let matching = listed_volumes(docker, filters("name", vec![format!("^{prefix}")]));
         let owned = listed_volumes(docker, filters("label", vec![format!("{}={project}", Label::Project)]));
         let (by_name, owned) = future::join(matching, owned).await;
-        Ok(by_name?.into_iter().chain(owned?).unique_by(|volume| volume.name.clone()).collect())
+        Validated::from(by_name).map2(Validated::from(owned), |by_name, owned| by_name.into_iter().chain(owned).unique_by(|volume| volume.name.clone()).collect())
     };
     let network = async {
         match docker.list_networks(None::<ListNetworksOptions>).await {
@@ -490,7 +508,7 @@ pub async fn observe_project(docker: &Docker, project: &Project, bound: NonZero<
         }
     };
     let (inspections, named, network, volumes) = future::join4(inspections, named, network, volumes).await;
-    let observed = inspections.map4(Validated::from(named), network, Validated::from(volumes), |(containers, images), listed, (networks, network_members), volumes| ProjectObservation {
+    let observed = inspections.map4(Validated::from(named), network, volumes, |(containers, images), listed, (networks, network_members), volumes| ProjectObservation {
         containers,
         images,
         networks,
@@ -511,8 +529,7 @@ fn volume_mounts(body: &ContainerCreateBody) -> impl Iterator<Item = &Mount> {
 }
 
 fn owns_volume(expected: Option<&HashMap<String, String>>, observed: &HashMap<String, String>) -> bool {
-    [Label::Project, Label::Name].into_iter().all(|key| labelled(expected, key).is_some_and(|wanted| labelled(Some(observed), key) == Some(wanted)))
-        && [Label::Session, Label::Home, Label::Engine].into_iter().all(|key| labelled(Some(observed), key).is_none_or(|held| labelled(expected, key) == Some(held)))
+    owns_scope(expected, Some(observed)) && labelled(expected, Label::Name).is_some_and(|name| labelled(Some(observed), Label::Name) == Some(name))
 }
 
 pub(crate) async fn create_with_volumes(docker: &Docker, name: &str, body: ContainerCreateBody, inherited: impl Fn(&Mount) -> bool) -> Result<String, NEVec<DockerError>> {
@@ -566,8 +583,7 @@ pub async fn retire_container(docker: &Docker, project: &Project, id: &str) -> R
         None => Ok(()),
         Some(held) if held.id.as_deref() == Some(id) && belongs(container_labels(&held), project) && labelled(container_labels(&held), Label::Session).is_none() => {
             gone(docker.stop_container(id, None).await)?;
-            let options = RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() };
-            gone(docker.remove_container(id, Some(options)).await)?;
+            remove_container(docker, id, RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() }).await?;
             inspect_container(docker, id).await?.is_none().then_some(()).ok_or_else(|| DockerError::Present { subject: id.to_owned() })
         }
         Some(held) => Err(DockerError::Held(nev![Held { name: id.to_owned(), holder: Holder::Container(held.id) }])),

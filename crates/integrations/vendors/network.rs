@@ -80,6 +80,23 @@ impl Receipt {
         }
     }
 
+    fn within(&self, azure: Option<(&str, &str)>, google: Option<&str>, provider: Provider, subject: &str) -> Result<(), VendorsError> {
+        let matches = match (self, azure, google) {
+            (Self::Azure(operation), Some((subscription, resource_group)), _) => azure_core::http::Url::parse(&operation.to_string()).is_ok_and(|url| {
+                url.path_segments().is_some_and(|mut segments| {
+                    matches!((segments.next(), segments.next()), (Some(kind), Some(actual)) if kind.eq_ignore_ascii_case("subscriptions") && actual.eq_ignore_ascii_case(subscription))
+                        && match (segments.next(), segments.next()) {
+                            (Some(kind), Some(actual)) if kind.eq_ignore_ascii_case("resourceGroups") => actual.eq_ignore_ascii_case(resource_group),
+                            _ => true,
+                        }
+                })
+            }),
+            (Self::Google { project, .. }, _, Some(expected)) => project.as_str() == expected,
+            _ => true,
+        };
+        matches.ok_or_else(|| VendorsError::Configuration { provider, resource: subject.to_owned(), reason: "the operation receipt belongs to another account scope" })
+    }
+
     fn pending<T>(self, resource: &str) -> Outcome<T> { Outcome::Pending { resource: resource.to_owned(), receipt: self } }
 }
 
@@ -145,7 +162,10 @@ impl<'definition> Scope<'definition> {
         }
     }
 
-    pub async fn status(&self, receipt: &Receipt) -> Result<Completion, VendorsError> { receipt.status(&self.accounts, self.provider(), self.name).await }
+    pub async fn status(&self, receipt: &Receipt) -> Result<Completion, VendorsError> {
+        self.check_receipt(receipt, self.name)?;
+        receipt.status(&self.accounts, self.provider(), self.name).await
+    }
 
     pub async fn create(&self, attempt: Uuid) -> Result<Outcome<Instance>, VendorsError> {
         self.existing().is_none().ok_or_else(|| self.refuse("a recorded or explicitly selected network must be observed by identity"))?;
@@ -162,7 +182,7 @@ impl<'definition> Scope<'definition> {
     pub async fn retire(&self, expected: &Instance, attempt: Uuid) -> Result<Option<Receipt>, VendorsError> {
         let () = self.existing().is_none().then_some(()).ok_or_else(|| self.refuse("an externally selected VPC cannot be retired by this declaration"))?;
         let Some(current) = self.observe().await? else { return Ok(None) };
-        let () = same_network(&current, expected).then_some(()).ok_or_else(|| self.refuse("the VPC identity, prefixes, or revision changed"))?;
+        let () = same_network(self.provider(), &current, expected).then_some(()).ok_or_else(|| self.refuse("the VPC identity, prefixes, or revision changed"))?;
         let accounts = &self.accounts;
         match self.provider {
             NetworkProvider::Aws { region, .. } => aws::retire(accounts, region, &current.id, false).await.map(|()| None),
@@ -182,7 +202,7 @@ impl<'definition> Scope<'definition> {
     pub fn matches(&self, instance: &Instance) -> bool {
         match self.provider() {
             Provider::Google => instance.prefixes.is_empty(),
-            Provider::Digitalocean => instance.prefixes.iter().all(|prefix| self.declared.blocks.iter().any(|block| block.contains(prefix))),
+            Provider::Digitalocean => !instance.prefixes.is_empty() && instance.prefixes.iter().all(|prefix| self.declared.blocks.iter().any(|block| block.contains(prefix))),
             _ => self.declared.blocks.iter().copied().collect::<BTreeSet<_>>() == instance.prefixes,
         }
     }
@@ -213,6 +233,15 @@ impl<'definition> Scope<'definition> {
             (Some(IpNet::V4(prefix)), None) => Ok(*prefix),
             _ => Err(self.refuse("creation requires one IPv4 parent range")),
         }
+    }
+
+    fn check_receipt(&self, receipt: &Receipt, subject: &str) -> Result<(), VendorsError> {
+        let (azure, google) = match self.provider {
+            NetworkProvider::Azure { subscription, resource_group, .. } => (Some((subscription.as_str(), resource_group.as_str())), None),
+            NetworkProvider::Google { project, .. } => (None, Some(project.as_str())),
+            _ => (None, None),
+        };
+        receipt.within(azure, google, self.provider(), subject)
     }
 
     fn refuse(&self, reason: &'static str) -> VendorsError { VendorsError::Configuration { provider: self.provider(), resource: self.declared.name.to_string(), reason } }
@@ -248,7 +277,10 @@ impl Segment<'_, '_> {
         }
     }
 
-    pub async fn status(&self, receipt: &Receipt) -> Result<Completion, VendorsError> { receipt.status(&self.network.accounts, self.network.provider(), &self.name).await }
+    pub async fn status(&self, receipt: &Receipt) -> Result<Completion, VendorsError> {
+        self.network.check_receipt(receipt, &self.name)?;
+        receipt.status(&self.network.accounts, self.network.provider(), &self.name).await
+    }
 
     pub async fn create(&self, attempt: Uuid) -> Result<Outcome<Instance>, VendorsError> {
         (!self.observed_only()).ok_or_else(|| self.network.refuse("a selected or inherited subnet must be observed by identity"))?;
@@ -265,7 +297,7 @@ impl Segment<'_, '_> {
     pub async fn retire(&self, expected: &Instance, attempt: Uuid) -> Result<Option<Receipt>, VendorsError> {
         let () = (!self.observed_only()).then_some(()).ok_or_else(|| self.network.refuse("a selected or inherited subnet cannot be retired by this declaration"))?;
         let Some(current) = self.observe().await? else { return Ok(None) };
-        let () = same_network(&current, expected).then_some(()).ok_or_else(|| self.network.refuse("the subnet identity, prefix, or revision changed"))?;
+        let () = same_network(self.network.provider(), &current, expected).then_some(()).ok_or_else(|| self.network.refuse("the subnet identity, prefix, or revision changed"))?;
         let accounts = &self.network.accounts;
         let parent = self.parent.id.as_str();
         match self.network.provider {
@@ -291,11 +323,19 @@ impl Segment<'_, '_> {
     }
 }
 
-fn same_network(current: &Instance, expected: &Instance) -> bool {
-    current.id == expected.id
-        && current.identity == expected.identity
+fn same_network(provider: Provider, current: &Instance, expected: &Instance) -> bool {
+    same_identity(provider, &current.id, &expected.id)
+        && same_identity(provider, &current.identity, &expected.identity)
         && current.prefixes == expected.prefixes
         && expected.revision.as_ref().is_none_or(|revision| current.revision.as_ref() == Some(revision))
+}
+
+fn same_identity(provider: Provider, expected: &str, actual: &str) -> bool {
+    match provider {
+        Provider::Azure => expected.eq_ignore_ascii_case(actual),
+        Provider::Google => google::path(expected) == google::path(actual),
+        _ => expected == actual,
+    }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
@@ -448,7 +488,7 @@ impl<'network> CloudRoutes<'network> {
     }
 
     pub async fn next_hop(&self, machine: VirtualMachine<'_>, gateway: &Instance, destination: IpNet) -> Result<NextHop, VendorsError> {
-        (gateway.ready && gateway.id != self.subnet).ok_or_else(|| self.unavailable())?;
+        (gateway.ready && !same_identity(self.provider(), &gateway.id, self.subnet)).ok_or_else(|| self.unavailable())?;
         let prefix = gateway.prefixes.iter().copied().filter(|prefix| prefix.addr().is_ipv4() == destination.addr().is_ipv4()).exactly_one().map_err(|_| self.unavailable())?;
         match self.location {
             RouteLocation::Aws { region } => aws::routes::next_hop(self.accounts, region, self.parent, &gateway.id, prefix, machine).await,
@@ -481,7 +521,15 @@ impl<'network> CloudRoutes<'network> {
         }
     }
 
-    pub async fn status(&self, receipt: &Receipt) -> Result<Completion, VendorsError> { receipt.status(self.accounts, self.provider(), &self.owner).await }
+    pub async fn status(&self, receipt: &Receipt) -> Result<Completion, VendorsError> {
+        let (azure, google) = match self.location {
+            RouteLocation::Azure { subscription, resource_group, .. } => (Some((subscription, resource_group)), None),
+            RouteLocation::Google { project } => (None, Some(project)),
+            RouteLocation::Aws { .. } => (None, None),
+        };
+        receipt.within(azure, google, self.provider(), &self.owner)?;
+        receipt.status(self.accounts, self.provider(), &self.owner).await
+    }
 
     const fn provider(&self) -> Provider {
         match self.location {

@@ -65,7 +65,7 @@ async fn failed_group_enrollment_reports_the_daemon_start_that_completed() -> Re
         let prepared = prepare_docker(&mut host, &changes, &MINIMUM, "docker", async || Err::<Vec<u8>, _>(io::Error::other("the installed version already meets the baseline"))).await;
         assert_matches!(prepared, Err(MachineError::Preparation { change: DockerChange::Join, completed, source })
             if completed == [DockerChange::Start]
-                && matches!(source.as_ref(), MachineError::Ssh(SshError::Exited { host, status: 72, said, .. }) if host == &failed_host && said == "group database is read-only\n"));
+                && matches!(source.as_ref(), MachineError::Ssh(SshError::Exited { host: target, status: 72, said, .. }) if target == &failed_host && said == "group database is read-only\n"));
         assert_eq!(DockerState::observe(&host, "docker").await?, DockerState { service_active: true, ..observed });
         Ok(())
     })
@@ -84,26 +84,26 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
                 if observed == host.host() && command == "cat /proc/pressure/io" && said == "pressure accounting unavailable\n");
         let report = serde_json::to_value(observed)?;
         assert_eq!(
-            ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| &report[key]),
+            ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&Value::Null)),
             [
                 &json!("arm64"), &json!("linux"), &json!("6.19.12-edge"), &json!(3),
                 &json!({"totalBytes":8_389_632,"availableBytes":0}),
                 &json!({"id":"edge","version":"39.2","name":"Edge Linux"}), &json!([0.87,1.42,0.33]),
             ],
         );
-        assert_eq!(report["pressure"]["cpu"], json!({"some":{"avg10":4.2,"avg60":7.5,"avg300":1.2,"totalMicroseconds":360009}}));
+        assert_eq!(report.pointer("/pressure/cpu").ok_or("missing cpu pressure")?, &json!({"some":{"avg10":4.2,"avg60":7.5,"avg300":1.2,"totalMicroseconds":360_009}}));
         assert_eq!(
-            report["pressure"]["memory"],
-            json!({
+            report.pointer("/pressure/memory").ok_or("missing memory pressure")?,
+            &json!({
                 "some":{"avg10":2.7,"avg60":1.64,"avg300":6.1,"totalMicroseconds":2242},
                 "full":{"avg10":0.2,"avg60":0.03,"avg300":0.41,"totalMicroseconds":1997},
             })
         );
-        assert_matches!(report["bootId"].get("error"), Some(Value::String(message)) if message.contains(host.host()));
-        assert_matches!(report["pressure"]["io"].get("error"), Some(Value::String(message)) if message.contains("pressure accounting unavailable"));
+        assert_matches!(report.pointer("/bootId/error"), Some(Value::String(message)) if message.contains(host.host()));
+        assert_matches!(report.pointer("/pressure/io/error"), Some(Value::String(message)) if message.contains("pressure accounting unavailable"));
 
         let filesystem = filesystem?;
-        assert_eq!(filesystem.writable_bytes(), None);
+        assert_eq!(filesystem.writable_bytes(), Some(0), "the read-only mount has a known writable capacity of zero");
         assert_eq!(
             serde_json::to_value(filesystem)?,
             json!({
@@ -155,7 +155,7 @@ fn linux(command: &str) -> (u32, Vec<u8>) {
             ["sh", "-c", _, "sh", commands @ ..] => {
                 let reads = commands.iter().map(|probe| match *probe {
                     "uname -srm" => Some("0\0Linux 6.19.12-edge aarch64\n\0\0"),
-                    "cat /etc/os-release" => Some("0\0ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n\0\0"),
+                    "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release" => Some("0\0ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n\0\0"),
                     "cat /proc/sys/kernel/random/boot_id" => Some("0\0unknown-boot\n\0\0"),
                     "cat /proc/stat" => Some("0\0cpu 180 1 2\ncpu0 30 2 5\ncpu3 50 1 1\ncpu19 100 7 4\nintr 8290\n\0\0"),
                     "cat /proc/meminfo" => Some("0\0MemTotal:       8193 kB\nMemFree:        1087 kB\nMemAvailable:      0 kB\n\0\0"),

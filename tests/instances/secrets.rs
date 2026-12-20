@@ -135,17 +135,17 @@ fn each_operation_requests_only_the_inputs_of_its_owners(
     let actual = [Scope::Access, Scope::Backup, Scope::deploy(&placement)].map(|scope| required(&document, environment, scope));
     assert_eq!(actual, [Operation::Access, Operation::Backup, Operation::Deploy].map(expected), "{text}");
     variables
-        .map(|(expected, supplied)| -> Result<(), Refusal> {
+        .map(|(expected_vars, supplied)| -> Result<(), Refusal> {
             let deployed = &actual[2];
-            assert_eq!(input_variables(deployed).iter().map(|name| name.as_ref()).counts(), expected.iter().copied().counts());
+            assert_eq!(input_variables(deployed).iter().map(AsRef::as_ref).counts(), expected_vars.iter().copied().counts());
             let within = thing(Kind::Environment, "production")?;
             let missing = unheld(deployed.iter().cloned(), |name| supplied.contains(&name), false, &within);
-            let want = Refusal::Unresolved {
+            let expected_refusal = Refusal::Unresolved {
                 subject: Subject::Owner(Owner::App { app: "app:portfolio".parse()?, key: "stripeKey".parse()? }),
                 names: Subject::Secret(Secret::Named("ZIRBANA_APP_PORTFOLIO__STRIPE_KEY".parse()?)),
                 within: within.into(),
             };
-            assert_eq!(missing, Err(nonempty_collections::nev![want]));
+            assert_eq!(missing, Err(nonempty_collections::nev![expected_refusal]));
             Ok(())
         })
         .transpose()?;

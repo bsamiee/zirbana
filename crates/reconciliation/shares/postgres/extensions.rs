@@ -271,10 +271,18 @@ pub async fn extension_changes(
 
     let rejected = refused(SUPERUSER, SUPERUSER);
     let mut connection = admin(server, password, SUPERUSER).await?;
-    let names = wanted.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-    let existing = databases(&mut connection, &names).await.map_err(&rejected)?;
-    let catalogs = Catalogs::read(&mut connection).await.map_err(&rejected)?;
+    let loaded = async {
+        let names = wanted.iter().map(|&(name, _)| name).collect::<Vec<_>>();
+        let existing = databases(&mut connection, &names).await.map_err(&rejected)?;
+        let catalogs = Catalogs::read(&mut connection).await.map_err(&rejected)?;
+        Ok((existing, catalogs))
+    }
+    .await;
     let closed = Validated::from(connection.close().await.map_err(rejected));
+    let (existing, catalogs) = match loaded {
+        Ok(found) => found,
+        Err(source) => return Validated::<(), _>::fail(source).map2(closed, |(), ()| BTreeMap::new()).ok(),
+    };
     let (live, fresh): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|(name, _)| existing.contains(*name));
     let existing_changes = stream::iter(live)
         .map(|(name, extensions)| current(server, password, &catalogs, name, extensions))
@@ -311,38 +319,52 @@ pub(super) async fn uncreated(
         const TEMPLATE: &str = "template1";
         let rejected = refused(SUPERUSER, SUPERUSER);
         let mut connection = admin(server, password, SUPERUSER).await?;
-        let (accepting, role_path, regular): (Option<bool>, Option<String>, Option<String>) = sqlx::query_as(
-            "WITH account AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user),
-                  paths AS (SELECT s.setdatabase, s.setrole, substring(config FROM strpos(config, '=') + 1) AS path
-                            FROM pg_catalog.pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS configs(config)
-                            WHERE pg_catalog.split_part(config, '=', 1) = $1)
-             SELECT (SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = $2),
-                    (SELECT path FROM paths p JOIN account a ON p.setrole = a.oid WHERE p.setdatabase = 0),
-                    (SELECT d.datname::text FROM pg_catalog.pg_database d WHERE d.datallowconn AND NOT EXISTS (
-                       SELECT FROM paths p WHERE p.setdatabase = d.oid AND p.setrole IN (0, (SELECT oid FROM account))
-                     ) ORDER BY (d.datname = current_database()) DESC, d.datname LIMIT 1)",
-        )
-        .bind(CONTROL_PATH)
-        .bind(TEMPLATE)
-        .fetch_one(&mut connection)
-        .await
-        .map_err(&rejected)?;
-        if accepting == Some(false) {
-            connection.close().await.map_err(rejected)?;
-            return Ok(None);
+        let discovered = async {
+            let (accepting, role_path, regular): (Option<bool>, Option<String>, Option<String>) = sqlx::query_as(
+                "WITH account AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user),
+                      paths AS (SELECT s.setdatabase, s.setrole, substring(config FROM strpos(config, '=') + 1) AS path
+                                FROM pg_catalog.pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS configs(config)
+                                WHERE pg_catalog.split_part(config, '=', 1) = $1)
+                 SELECT (SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = $2),
+                        (SELECT path FROM paths p JOIN account a ON p.setrole = a.oid WHERE p.setdatabase = 0),
+                        (SELECT d.datname::text FROM pg_catalog.pg_database d WHERE d.datallowconn AND NOT EXISTS (
+                           SELECT FROM paths p WHERE p.setdatabase = d.oid AND p.setrole IN (0, (SELECT oid FROM account))
+                         ) ORDER BY (d.datname = current_database()) DESC, d.datname LIMIT 1)",
+            )
+            .bind(CONTROL_PATH)
+            .bind(TEMPLATE)
+            .fetch_one(&mut connection)
+            .await
+            .map_err(&rejected)?;
+            if accepting == Some(false) {
+                return Ok::<_, NEVec<ShareFailure>>(None);
+            }
+            let on_template = refused(SUPERUSER, TEMPLATE);
+            let mut template = admin(server, password, TEMPLATE).await?;
+            let inherited = installed(&mut template).await.map_err(&on_template);
+            let template_closed = Validated::from(template.close().await.map_err(on_template));
+            let inherited = Validated::from(inherited).map2(template_closed, |found, ()| found).ok()?;
+            Ok(Some((inherited, regular, role_path)))
         }
-        let on_template = refused(SUPERUSER, TEMPLATE);
-        let mut template = admin(server, password, TEMPLATE).await?;
-        let inherited = installed(&mut template).await.map_err(&on_template)?;
-        template.close().await.map_err(on_template)?;
+        .await;
+        let (inherited, regular, role_path) = match discovered {
+            Ok(Some(found)) => found,
+            Ok(None) => return connection.close().await.map(|()| None).map_err(|source| NEVec::new(rejected(source))),
+            Err(errors) => return Validated::Fail(errors).map2(Validated::from(connection.close().await.map_err(rejected)), |(), ()| None).ok(),
+        };
         let baseline = regular.is_some();
         let database = regular.unwrap_or_else(|| SUPERUSER.to_owned());
         if database != SUPERUSER {
             connection.close().await.map_err(&rejected)?;
             connection = admin(server, password, &database).await?;
         }
-        let current: String = sqlx::query_scalar("SELECT pg_catalog.current_setting($1)").bind(CONTROL_PATH).fetch_one(&mut connection).await.map_err(refused(SUPERUSER, &database))?;
-        Ok(Some((connection, database, inherited, baseline, role_path, current)))
+        match sqlx::query_scalar::<_, String>("SELECT pg_catalog.current_setting($1)").bind(CONTROL_PATH).fetch_one(&mut connection).await {
+            Ok(current) => Ok(Some((connection, database, inherited, baseline, role_path, current))),
+            Err(source) => {
+                let failed = refused(SUPERUSER, &database);
+                Validated::<(), _>::fail(failed(source)).map2(Validated::from(connection.close().await.map_err(failed)), |(), ()| None).ok()
+            }
+        }
     }
     .await;
     match opened {
@@ -359,7 +381,7 @@ pub(super) async fn uncreated(
             outcomes.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().map2(Validated::from(closed), |found, ()| found)
         }
         Ok(None) => Validated::Good(BTreeMap::new()),
-        Err(source) => Validated::fail(source),
+        Err(errors) => Validated::Fail(errors),
     }
 }
 
@@ -379,7 +401,7 @@ pub(super) async fn reconcile(connection: &mut PgConnection, database: &str, req
         for change in pending {
             let (name, version) = (change.name.as_str(), change.version.as_str());
             let cascade = change.installed.is_none() && pins.keys().any(|&pin| pin != name);
-            if failure.is_none() && !cascade {
+            if !cascade && remaining == 1 {
                 execute(&mut transaction, name, version).await.map_err(&rejected)?;
                 let _pin = pins.remove(name);
                 continue;

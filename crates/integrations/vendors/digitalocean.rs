@@ -71,7 +71,7 @@ impl Api {
     ) -> Result<Vec<Item>, VendorsError> {
         let mut url = endpoint(path)?;
         url.query_pairs_mut().extend_pairs(query).append_pair("per_page", "200");
-        pages(PROVIDER, &self.client, Some(&self.authorization), url, |page: &mut Page<T>| page.links.pages.as_mut()?.next.take())
+        pages(PROVIDER, &self.client, Some(&self.authorization), url, |page: &mut Page<T>| page.links.as_mut()?.pages.as_mut()?.next.take().filter(|link| !link.is_empty()))
             .map_ok(|page| stream::iter(items(page.data).into_iter().map(Ok)))
             .try_flatten()
             .try_collect()
@@ -102,10 +102,10 @@ struct Page<T> {
     #[serde(flatten)]
     data: T,
     #[serde(default)]
-    links: Links,
+    links: Option<Links>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct Links {
     pages: Option<Next>,
 }

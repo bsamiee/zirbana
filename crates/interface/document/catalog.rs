@@ -4,11 +4,11 @@ use std::sync::LazyLock;
 
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
-use oci_spec::image::Digest;
+use oci_spec::image::{Digest, DigestAlgorithm};
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_with::DeserializeFromStr;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use self::postgres::{ENGINE_ROLE_SUFFIX, MAX_IDENTIFIER_LENGTH};
 use crate::category::Category;
@@ -149,7 +149,8 @@ impl Interface {
     pub fn reserves_name(&self, name: &str) -> bool { self.reserved.is_some_and(|reserved| reserved(name)) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr)]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
+#[display("{reference}")]
 pub struct Pin {
     pub reference: Reference,
     pub digest: Digest,
@@ -165,8 +166,10 @@ impl core::str::FromStr for Pin {
 
     fn from_str(image: &str) -> Result<Self, Self::Err> {
         use crate::error::{Refusal, Rule};
-        let reference = crate::local::referenced(image)?;
-        let digest = reference.digest().and_then(|digest| digest.parse().ok()).ok_or_else(|| Refusal::Value { rule: Rule::Reference, found: image.to_owned() })?;
+        let (reference, digest) = crate::registry::referenced(image)?;
+        let digest = digest
+            .filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256)
+            .ok_or_else(|| Refusal::Value { rule: Rule::Reference, found: image.to_owned() })?;
         Ok(Self { reference, digest })
     }
 }

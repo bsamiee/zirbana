@@ -174,6 +174,19 @@ impl<'definition, P> Bindings<'definition, P> {
     #[must_use]
     pub fn work_database(&self, owner: &Owner) -> Option<&'definition Share> { self.homes.get(owner).map(|&(_, share)| share) }
 
+    #[must_use]
+    pub fn transfer_counts(&self) -> BTreeMap<&'definition Owner, usize> {
+        self.transfers()
+            .map(|(_, source, _, _, destination)| (&source.owner, &destination.owner))
+            .sorted_unstable()
+            .dedup()
+            .flat_map(<[_; 2]>::from)
+            .sorted_unstable()
+            .dedup_with_count()
+            .map(|(count, owner)| (owner, count))
+            .collect()
+    }
+
     pub(crate) fn transfers(&self) -> impl Iterator<Item = (&'definition Instance<P>, &'definition Share, &'definition Work, &'definition Instance<P>, &'definition Share)> {
         self.holders.values().flat_map(move |&(instance, share)| {
             share.kind.work().filter_map(move |work| {
@@ -496,7 +509,12 @@ fn located<'query>(
             url.set_password(Some(password.expose_secret())).map_err(|()| endpoint())
         })
         .transpose()?;
-    url.set_path(path);
+    match path {
+        "" => url.set_path(""),
+        segment => {
+            url.path_segments_mut().map_err(|()| PlanError::Endpoint(url::ParseError::RelativeUrlWithCannotBeABaseBase))?.push(segment);
+        }
+    }
     let mut pairs = query.into_iter().peekable();
     match pairs.peek() {
         None => {}

@@ -2,11 +2,12 @@ use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
+use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, HealthStatusEnum};
 use serde::Serialize;
 use zirbana_docker::guest::Guest;
 use zirbana_docker::project::{Label, labelled};
 use zirbana_docker::rollout::{ProjectObservation, Steps};
+use zirbana_document::error::grouped;
 use zirbana_image::acquisition::Image;
 use zirbana_supervisor::housekeeping::Install;
 
@@ -54,34 +55,51 @@ pub enum Action {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn observed(seen: &ProjectObservation) -> BTreeMap<String, ObservedContainer> {
-    seen.containers
-        .iter()
-        .filter_map(|container| {
-            let labels = container.config.as_ref().and_then(|config| config.labels.as_ref());
-            let identity = labelled(labels, Label::Application).or_else(|| labelled(labels, Label::Name))?;
-            let state = container.state.as_ref();
-            let running = state.and_then(|state| state.running);
-            let ports = container.network_settings.as_ref().and_then(|settings| settings.ports.as_ref());
-            let ports = ports
-                .into_iter()
-                .flatten()
-                .filter_map(|(port, bindings)| {
-                    let addresses = bindings
-                        .as_ref()?
-                        .iter()
-                        .filter_map(|binding| {
-                            let address = binding.host_ip.as_deref()?.parse::<core::net::IpAddr>().ok()?;
-                            let published = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
-                            Some(core::net::SocketAddr::new(address, published.get()))
-                        })
-                        .collect::<Vec<_>>();
-                    (running == Some(true) && !addresses.is_empty()).then_some((port.clone(), addresses))
-                })
-                .collect();
-            let status = state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY);
-            let health = state.and_then(|state| state.health.as_ref()).and_then(|health| health.status).filter(|value| *value != HealthStatusEnum::EMPTY);
-            let exit_code = state.filter(|state| state.status == Some(ContainerStateStatusEnum::EXITED)).and_then(|state| state.exit_code);
-            Some((identity.to_owned(), ObservedContainer { status, health, exit_code, ports }))
+    let snapshot = |container: &ContainerInspectResponse| {
+        let state = container.state.as_ref();
+        let ports = (state.and_then(|state| state.running) == Some(true))
+            .then(|| container.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()))
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter_map(|(port, bindings)| {
+                let addresses = bindings
+                    .as_ref()?
+                    .iter()
+                    .filter_map(|binding| {
+                        let address = binding.host_ip.as_deref()?.parse::<core::net::IpAddr>().ok()?;
+                        let published = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
+                        Some(core::net::SocketAddr::new(address, published.get()))
+                    })
+                    .collect::<Vec<_>>();
+                (!addresses.is_empty()).then_some((port.clone(), addresses))
+            })
+            .collect();
+        let status = state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY);
+        let health = state.and_then(|state| state.health.as_ref()).and_then(|health| health.status).filter(|value| *value != HealthStatusEnum::EMPTY);
+        let exit_code = state
+            .filter(|state| matches!(state.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED)))
+            .and_then(|state| state.exit_code);
+        ObservedContainer { status, health, exit_code, ports }
+    };
+    let named = seen.containers.iter().filter_map(|container| {
+        let labels = container.config.as_ref()?.labels.as_ref();
+        let identity = labelled(labels, Label::Application).or_else(|| labelled(labels, Label::Name)).filter(|name| !name.is_empty())?;
+        Some((identity, [container]))
+    });
+    grouped::<_, _, Vec<_>>(named)
+        .into_iter()
+        .flat_map(|(identity, mut containers)| {
+            let multiple = containers.len() > 1;
+            containers.sort_unstable_by_key(|container| (&container.name, &container.id));
+            containers.into_iter().enumerate().map(move |(index, container)| {
+                let key = match (multiple, container.name.as_deref()) {
+                    (false, _) => identity.to_owned(),
+                    (true, Some(name)) if !name.is_empty() => format!("{identity} ({})", name.trim_start_matches('/')),
+                    (true, _) => format!("{identity} (#{})", index + 1),
+                };
+                (key, snapshot(container))
+            })
         })
         .collect()
 }
@@ -119,25 +137,25 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
 
 fn actions(acquisitions: &[Image], Steps { prepared, waves, cleared, .. }: &Steps) -> Vec<Effect> {
     let row = |kind, name, change| Effect { kind, name, change };
-        let changes = prepared.iter().chain(waves.iter().flatten()).chain(cleared).map(|change| {
-            use zirbana_docker::rollout::Change;
-            let (kind, name, act) = match change {
-                Change::Group(group) => return row(Resource::Service, group.name().to_owned(), Action::Replace),
-                Change::CreateNetwork(network) => (Resource::Network, &network.name, Action::Create),
-                Change::RemoveNetwork { name, .. } => (Resource::Network, name, Action::Remove),
-                Change::CreateVolume { name, .. } => (Resource::Volume, name, Action::Create),
-                Change::Create(made) => (Resource::Container, &made.name, Action::Create),
-                Change::Recreate { wanted, .. } => (Resource::Container, &wanted.name, Action::Recreate),
-                Change::Start { wanted, .. } => (Resource::Container, &wanted.name, Action::Start),
-                Change::Update { name, .. } => (Resource::Container, name, Action::Update),
-                Change::Unchanged { name } => (Resource::Container, name, Action::Unchanged),
-                Change::Probe { name, .. } => (Resource::Container, name, Action::Probe),
-                Change::Remove { name, .. } => (Resource::Container, name, Action::Remove),
-            };
-            row(kind, name.clone(), act)
-        });
-        acquisitions.iter().map(|image| row(Resource::Image, image.source.to_string(), Action::Pull)).chain(changes).collect()
-
+    let changes = prepared.iter().chain(waves.iter().flatten()).chain(cleared).map(|change| {
+        use zirbana_docker::rollout::Change;
+        let (kind, name, act) = match change {
+            Change::Group(group) if group.units().iter().all(|unit| matches!(unit, Change::Create(_))) => (Resource::Service, group.name(), Action::Create),
+            Change::Group(group) => (Resource::Service, group.name(), Action::Replace),
+            Change::CreateNetwork(network) => (Resource::Network, network.name.as_str(), Action::Create),
+            Change::RemoveNetwork { name, .. } => (Resource::Network, name.as_str(), Action::Remove),
+            Change::CreateVolume { name, .. } => (Resource::Volume, name.as_str(), Action::Create),
+            Change::Create(made) => (Resource::Container, made.name.as_str(), Action::Create),
+            Change::Recreate { wanted, .. } => (Resource::Container, wanted.name.as_str(), Action::Recreate),
+            Change::Start { wanted, .. } => (Resource::Container, wanted.name.as_str(), Action::Start),
+            Change::Update { name, .. } => (Resource::Container, name.as_str(), Action::Update),
+            Change::Unchanged { name } => (Resource::Container, name.as_str(), Action::Unchanged),
+            Change::Probe { name, .. } => (Resource::Container, name.as_str(), Action::Probe),
+            Change::Remove { name, .. } => (Resource::Container, name.as_str(), Action::Remove),
+        };
+        row(kind, name.to_owned(), act)
+    });
+    acquisitions.iter().map(|image| row(Resource::Image, image.source.to_string(), Action::Pull)).chain(changes).collect()
 }
 
 // --- [DISPLAY] -------------------------------------------------------------------------

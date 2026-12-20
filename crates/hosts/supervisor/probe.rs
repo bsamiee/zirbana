@@ -34,13 +34,23 @@ pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZ
         let [v4, v6] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].map(|address| SocketAddr::new(address, port.get()));
         let (stream, at) = match on {
             Endpoint::Here(_) => {
-                let stream = TcpStream::connect(&[v4, v6][..]).await.map_err(|source| SupervisorError::Connect { call: call(), source })?;
+                let connected = match TcpStream::connect(v4).await {
+                    Ok(stream) => Ok(stream),
+                    Err(first) => TcpStream::connect(v6).await.map_err(|second| {
+                        let unavailable = matches!(
+                            second.kind(),
+                            io::ErrorKind::AddrNotAvailable | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable | io::ErrorKind::Unsupported
+                        ) || Errno::from_io_error(&second) == Some(Errno::AFNOSUPPORT);
+                        if first.kind() == io::ErrorKind::ConnectionRefused && unavailable { first } else { second }
+                    }),
+                };
+                let stream = connected.map_err(|source| SupervisorError::Connect { call: call(), source })?;
                 let at = stream.peer_addr().map_err(|source| SupervisorError::Connect { call: call(), source })?;
                 (Either::Left(stream), at)
             }
             Endpoint::Machine(machine) => {
                 let opened = match machine.direct(v4.into()).await {
-                    Err(SshError::ChannelOpen { .. }) => machine.direct(v6.into()).await.map(|stream| (stream, v6)),
+                    Err(error @ SshError::ChannelOpen { .. }) if !error.is_resource_shortage() => machine.direct(v6.into()).await.map(|stream| (stream, v6)),
                     opened => opened.map(|stream| (stream, v4)),
                 };
                 let (stream, at) = opened?;
@@ -50,25 +60,34 @@ pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZ
         if let Some(path) = path {
             let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(Empty::<Bytes>::new()).map_err(|source| SupervisorError::Request { call: call(), source })?;
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
-            let exchange = async {
-                let answer = sender.send_request(request).await?;
-                let status = answer.status();
-                if status < StatusCode::BAD_REQUEST {
-                    Ok((status, String::new()))
-                } else {
-                    let mut body = Vec::new();
+            let mut connection = pin!(connection);
+            let (answer, live) = match future::select(pin!(sender.send_request(request)), connection.as_mut()).await {
+                future::Either::Left((answer, remaining)) => (answer, Some(remaining)),
+                future::Either::Right((Err(closed), _)) => (Err(closed), None),
+                future::Either::Right((Ok(()), pending)) => (pending.await, None),
+            };
+            let answer = answer.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
+            let status = answer.status();
+            if status < StatusCode::BAD_REQUEST {
+                Ok(())
+            } else {
+                let mut body = Vec::new();
+                let reading = async {
                     let mut incoming = StreamReader::new(answer.into_body().into_data_stream().map_err(io::Error::other)).take(4096);
-                    drop(time::timeout(diagnostic, incoming.read_to_end(&mut body)).await);
-                    Ok::<_, hyper::Error>((status, String::from_utf8_lossy_owned(body)))
-                }
-            };
-            let answer = match future::select(pin!(exchange), pin!(connection)).await {
-                future::Either::Left((answer, _)) => answer,
-                future::Either::Right((Err(closed), _)) => Err(closed),
-                future::Either::Right((Ok(()), pending)) => pending.await,
-            };
-            let (status, body) = answer.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
-            (status < StatusCode::BAD_REQUEST).ok_or_else(|| SupervisorError::Answered { call: call(), status, body })
+                    drop(incoming.read_to_end(&mut body).await);
+                };
+                let drive = async {
+                    match live {
+                        Some(remaining) => match future::select(pin!(reading), remaining).await {
+                            future::Either::Left(((), _)) | future::Either::Right((Err(_), _)) => (),
+                            future::Either::Right((Ok(()), pending)) => pending.await,
+                        },
+                        None => reading.await,
+                    }
+                };
+                drop(time::timeout(diagnostic, drive).await);
+                Err(SupervisorError::Answered { call: call(), status, body: String::from_utf8_lossy_owned(body) })
+            }
         } else {
             Ok(())
         }
@@ -82,6 +101,10 @@ pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZ
             let process = match on {
                 Endpoint::Here(Os::Linux) => std::env::var("MAINPID").ok().and_then(|pid| pid.parse::<i32>().ok()).filter(|&pid| pid > 0).and_then(Pid::from_raw),
                 _ => None,
+            };
+            let alive = || match process.map(test_kill_process) {
+                Some(Err(Errno::SRCH)) => Err(SupervisorError::ProcessEnded { name: name.to_owned() }),
+                _ => Ok(()),
             };
             let call = match probe {
                 Probe::Tcp(port) | Probe::Http(Http { port, path: _ }) => Call::Probe { port: *port },
@@ -117,14 +140,15 @@ pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZ
             let mut last = None;
             let connection = time::timeout(within, async {
                 for delay in delays {
+                    alive()?;
                     match attempt().await {
                         Ok(()) => return Ok(()),
+                        Err(failed @ SupervisorError::Request { .. }) => return Err(failed),
+                        Err(failed @ SupervisorError::Ssh(_)) if matches!(on, Endpoint::Machine(machine) if machine.is_closed()) => return Err(failed),
                         Err(failed) => last = Some(failed),
                     }
-                    match process.map(test_kill_process) {
-                        Some(Err(Errno::SRCH)) => return Err(SupervisorError::ProcessEnded { name: name.to_owned() }),
-                        _ => time::sleep(delay).await,
-                    }
+                    alive()?;
+                    time::sleep(delay).await;
                 }
                 Ok(())
             })

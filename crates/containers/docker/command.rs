@@ -88,11 +88,26 @@ impl Docker {
                 }
             });
             let mut reading = pin!(capture(output, container, limits.bytes));
-            let (captured, written) = tokio::select! {
-                captured = &mut reading => (captured?, write.await),
-                written = &mut write => (reading.await?, written),
+            let (captured, written, status) = tokio::select! {
+                biased;
+                written = &mut write => (reading.await?, written, None),
+                captured = &mut reading => {
+                    let captured = captured?;
+                    match stdin {
+                        Some(_) => match self.inspect_exec(&id).await? {
+                            ExecInspectResponse { running: Some(false), exit_code: Some(0), .. } => (captured, write.await, Some(0)),
+                            ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => return Ok(Captured { status, ..captured }),
+                            ExecInspectResponse { running: Some(true), .. } => (captured, write.await, None),
+                            _ => return Err(DockerError::Unanswered { subject: id }),
+                        },
+                        None => (captured, write.await, None),
+                    }
+                }
             };
-            let status = self.finished_exec(&id).await?;
+            let status = match status {
+                Some(status) => status,
+                None => self.finished_exec(&id).await?,
+            };
             match status {
                 0 => written.map(|()| Captured { status, ..captured }).map_err(DockerError::from),
                 _ => Ok(Captured { status, ..captured }),
@@ -120,7 +135,7 @@ impl Docker {
 
     pub async fn wait_exit(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
         match pin!(self.wait_container(container, options)).try_next().await {
-            Ok(Some(result)) => Ok(Exit { status: result.status_code, message: result.error.and_then(|error| error.message) }),
+            Ok(Some(result)) => Ok(Exit { status: result.status_code, message: result.error.and_then(|error| error.message).filter(|message| !message.is_empty()) }),
             Err(Error::DockerContainerWaitError { error, code }) => Ok(Exit { status: code, message: (!error.is_empty()).then_some(error) }),
             Ok(None) => Err(DockerError::Unanswered { subject: container.to_owned() }),
             Err(source) => Err(source.into()),
@@ -154,7 +169,8 @@ async fn capture(output: impl Stream<Item = Result<LogOutput, Error>>, container
             let used = result.stdout.len().saturating_add(result.stderr.len());
             let (target, message) = match event {
                 LogOutput::StdErr { message } => (&mut result.stderr, message),
-                event => (&mut result.stdout, event.into_bytes()),
+                LogOutput::StdOut { message } | LogOutput::Console { message } => (&mut result.stdout, message),
+                LogOutput::StdIn { message: _ } => return core::future::ready(Ok(result)),
             };
             let next =
                 (message.len() <= limit.saturating_sub(used)).then(|| target.extend(message)).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit }).map(|()| result);
@@ -200,7 +216,7 @@ impl Temporary {
                 captured = &mut reading => { let captured = captured?; start.await?; captured }
             };
             match self.docker.wait_exit(id, None).await? {
-                Exit { status, message: Some(error) } if !error.is_empty() =>
+                Exit { status, message: Some(error) } =>
                     Err(DockerError::WaitFailed { container: id.to_owned(), source: Error::DockerContainerWaitError { error, code: status } }),
                 Exit { status, .. } => Ok(Captured { status, ..captured }),
             }
@@ -210,9 +226,9 @@ impl Temporary {
     }
 
     pub async fn close(mut self) -> Result<(), DockerError> {
-        discarded(&self.docker, self.id()).await?;
-        self.id = None;
-        Ok(())
+        let Some(id) = self.id.take() else { return Ok(()) };
+        let docker = self.docker.clone();
+        tokio::spawn(async move { discarded(&docker, &id).await }).await.map_err(io::Error::from)?
     }
 }
 

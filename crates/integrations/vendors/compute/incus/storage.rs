@@ -197,7 +197,12 @@ impl Client {
         let (held, etag) =
             self.named(&segments, name, |volume: &StorageVolume| &volume.name).await?.ok_or_else(|| sdk(Provider::Incus, "resize a volume")(format!("volume {pool}/{name} does not exist")))?;
         owns_volume(&held, name, owner)?;
-        let observed = held.config.get("size").and_then(|value| value.parse::<ByteSize>().ok()).map(|value| value.as_u64());
+        let observed = held
+            .config
+            .get("size")
+            .filter(|value| !value.is_empty())
+            .map(|value| value.parse::<ByteSize>().map(|capacity| capacity.as_u64()).map_err(|reason| sdk(Provider::Incus, "resize a volume")(format!("could not parse size `{value}` for {pool}/{name}: {reason}"))))
+            .transpose()?;
         match observed {
             Some(old) if old == size.get() => Ok(None),
             Some(old) if old > size.get() => Err(sdk(Provider::Incus, "resize a volume")(format!("refusing to shrink {pool}/{name} from {old} to {size} bytes"))),
@@ -210,10 +215,11 @@ impl Client {
     }
 
     pub async fn remove_volume(&self, pool: &str, name: &str, owner: Uuid) -> Result<Option<OperationId>, VendorsError> {
-        match self.volume(pool, name).await? {
-            Some(held) => {
+        let route = ["storage-pools", pool, "volumes", "custom", name];
+        match self.named(&route, name, |volume: &StorageVolume| &volume.name).await? {
+            Some((held, etag)) => {
                 owns_volume(&held, name, owner)?;
-                self.submit(self.request(Method::DELETE, &["storage-pools", pool, "volumes", "custom", name])?).await
+                self.submit(if_match(self.request(Method::DELETE, &route)?, etag)).await
             }
             None => Ok(None),
         }
@@ -238,14 +244,7 @@ impl Client {
         let path = ["storage-pools", pool, "volumes", "custom", volume, "snapshots", name];
         match self.named(&path, name, |snapshot: &VolumeSnapshot| &snapshot.name).await? {
             None => Ok(None),
-            Some((held, revision)) if held.owner() == Some(owner) => {
-                let request = self.request(Method::DELETE, &path)?;
-                let request = match revision {
-                    Some(revision) => request.header(IF_MATCH, revision),
-                    None => request,
-                };
-                self.modify(request).await.map(Some)
-            }
+            Some((held, revision)) if held.owner() == Some(owner) => self.submit(if_match(self.request(Method::DELETE, &path)?, revision)).await,
             Some(_) => Err(sdk(Provider::Incus, "match the snapshot owner")(format!("snapshot {pool}/{volume}/{name} does not belong to allocation {owner}"))),
         }
     }
@@ -254,6 +253,13 @@ impl Client {
         let etag = etag.ok_or_else(|| sdk(Provider::Incus, "update a volume")("the provider omitted the volume ETag"))?;
         let request = self.request(Method::PUT, route)?.header(IF_MATCH, etag).json(&update);
         self.submit(request).await
+    }
+}
+
+fn if_match(request: reqwest::RequestBuilder, etag: Option<HeaderValue>) -> reqwest::RequestBuilder {
+    match etag {
+        Some(etag) => request.header(IF_MATCH, etag),
+        None => request,
     }
 }
 

@@ -327,12 +327,12 @@ impl Machine {
             Event::Committing { lease, owner, answer } =>
                 if owner.strong_count() > 0 {
                     self.committing.push(owner);
-                    self.held.remove(&lease.delivery);
+                    self.release_held(Some(&lease), &lease.delivery, &mut commands);
                     self.idle = Idle::Ready;
                     commands.push(Command::Completed { reply: answer, result: Ok(()) });
                 },
             #[cfg(feature = "postgres")]
-            Event::DirectFault { lease, error } => self.journal_fault(&lease.delivery, &error),
+            Event::DirectFault { lease, error } => self.journal_fault(Some(&lease), &lease.delivery, &error),
             Event::Completed { complete: Complete { id, delivery, outcome }, reply } => match self.held.get_mut(&delivery) {
                 Some(held) if held.lease.id == id && held.deadline > self.now && held.handler.leased() => {
                     self.owed.push_back(held.settle(Next::of(&self.retry, &held.lease, outcome), Some(reply)));
@@ -357,10 +357,8 @@ impl Machine {
                 self.journaling -= 1;
                 self.idle = Idle::Ready;
                 match (delivery, &result) {
-                    (Some(released), Ok(Reply::Sleep(false) | Reply::Wait(None))) => {
-                        self.held.remove(&released);
-                    }
-                    (Some(delivery), Err(failed)) => self.journal_fault(&delivery, failed),
+                    (Some(released), Ok(Reply::Sleep(false) | Reply::Wait(None))) => self.release_held(None, &released, &mut commands),
+                    (Some(delivery), Err(failed)) => self.journal_fault(None, &delivery, failed),
                     _ => {}
                 }
                 commands.push(Command::Replied { reply, result });
@@ -461,15 +459,32 @@ impl Machine {
         commands
     }
 
-    fn journal_fault(&mut self, delivery: &String, error: &Fault) {
+    fn release_held(&mut self, lease: Option<&Lease>, delivery: &str, commands: &mut Vec<Command>) {
+        self.held.get(delivery).is_some_and(|held| lease.is_none_or(|expected| held.lease == *expected)).then(|| self.held.remove(delivery)).flatten().into_iter().for_each(|held| {
+            self.owed.retain(|settlement| settlement.lease != held.lease);
+            match held.handler {
+                Handler::Settling(Some(reply)) => commands.push(Command::Completed { reply, result: Err(Fault::Unheld { id: held.lease.id, delivery: held.lease.delivery }) }),
+                Handler::Settling(None) | Handler::Running | Handler::Cancelled | Handler::Buffered(_) => {}
+            }
+        });
+    }
+
+    fn journal_fault(&mut self, lease: Option<&Lease>, delivery: &String, error: &Fault) {
+        let expected = |held: &Held| lease.is_none_or(|wanted| held.lease == *wanted);
         match error.code() {
-            Some(Code::Lapsed) => lose(self, .., delivery..=delivery),
-            Some(Code::Diverged) => self.held.get_mut(delivery).filter(|held| held.handler.leased()).into_iter().for_each(|held| {
-                let running = matches!(held.handler, Handler::Running);
-                let settlement = held.settle(Next::Dead(DeadCause::Diverged), None);
-                self.answers.extend(running.then(|| Ok(Answer::Cancel(Cancel { lease: settlement.lease.clone(), reason: Reason::Lost }))));
-                self.owed.push_back(settlement);
-            }),
+            Some(Code::Lapsed) => match self.held.get(delivery) {
+                Some(held) if expected(held) => lose(self, .., delivery..=delivery),
+                Some(_) | None => {}
+            },
+            Some(Code::Diverged) => match self.held.get_mut(delivery) {
+                Some(held) if held.handler.leased() && expected(held) => {
+                    let running = matches!(held.handler, Handler::Running);
+                    let settlement = held.settle(Next::Dead(DeadCause::Diverged), None);
+                    self.answers.extend(running.then(|| Ok(Answer::Cancel(Cancel { lease: settlement.lease.clone(), reason: Reason::Lost }))));
+                    self.owed.push_back(settlement);
+                }
+                Some(_) | None => {}
+            },
             _ => {}
         }
     }
@@ -496,7 +511,7 @@ impl Machine {
                     Handler::Cancelled => false,
                     Handler::Settling(reply) => self.stopping.is_none_or(|grace| now < grace) && reply.is_some(),
                 };
-                let in_time = matches!(held.handler, Handler::Buffered(_)) || timeout.is_none_or(|limit| now < held.since + limit);
+                let in_time = matches!(held.handler, Handler::Buffered(_) | Handler::Settling(_)) || timeout.is_none_or(|limit| now < held.since + limit);
                 resumable
                     && in_time
                     && held.deadline > now
@@ -555,9 +570,12 @@ impl Machine {
 // --- [RESULTS] -------------------------------------------------------------------------
 
 fn answered(machine: &mut Machine, lane: Lane, result: Result<Answered, Fault>, commands: &mut Vec<Command>) {
-    let complete = |state: &mut Machine, delivery: &str, outcome| match state.held.remove(delivery)?.handler {
-        Handler::Settling(Some(reply)) => Some(Command::Completed { reply, result: outcome }),
-        Handler::Settling(None) | Handler::Running | Handler::Cancelled | Handler::Buffered(_) => None,
+    let complete = |state: &mut Machine, lease: &Lease, outcome| {
+        let matched = state.held.get(&lease.delivery).is_some_and(|held| held.lease == *lease && matches!(held.handler, Handler::Settling(_)));
+        match matched.then(|| state.held.remove(&lease.delivery)).flatten()?.handler {
+            Handler::Settling(Some(reply)) => Some(Command::Completed { reply, result: outcome }),
+            Handler::Settling(None) | Handler::Running | Handler::Cancelled | Handler::Buffered(_) => None,
+        }
     };
     let (acquisition, settlements) = match lane {
         Lane::Lease => (machine.flights.lease.take(), Vec::new()),
@@ -613,17 +631,27 @@ fn answered(machine: &mut Machine, lane: Lane, result: Result<Answered, Fault>, 
         }),
         Ok(Answered::Settled(statuses)) => {
             machine.idle = Idle::Ready;
-            statuses.into_iter().for_each(|(settlement, status)| {
-                let Lease { id, delivery, attempt: _ } = &settlement.lease;
-                match status {
+            let mut remaining = settlements.into_iter().map(|settlement| (settlement.lease.delivery.clone(), settlement)).collect::<BTreeMap<_, _>>();
+            statuses.into_iter().for_each(|(answer, status)| {
+                let matched = remaining.get(&answer.lease.delivery).is_some_and(|pending| pending.lease == answer.lease).then(|| remaining.remove(&answer.lease.delivery)).flatten();
+                match (matched, status) {
                     #[cfg(feature = "postgres")]
-                    Status::Busy => {
-                        machine.held.get_mut(delivery).into_iter().for_each(|held| held.busy = Some(machine.now + machine.poll_interval));
-                        machine.owed.push_back(settlement);
-                    }
-                    Status::Applied => commands.extend(complete(machine, delivery, Ok(()))),
-                    Status::Lost => commands.extend(complete(machine, delivery, Err(Fault::Unheld { id: id.clone(), delivery: delivery.clone() }))),
+                    (Some(settlement), Status::Busy) => match machine.held.get_mut(&settlement.lease.delivery) {
+                        Some(held) if held.lease == settlement.lease && matches!(held.handler, Handler::Settling(_)) => {
+                            held.busy = Some(machine.now + machine.poll_interval);
+                            machine.owed.push_back(settlement);
+                        }
+                        Some(_) | None => {}
+                    },
+                    (Some(settlement), Status::Applied) => commands.extend(complete(machine, &settlement.lease, Ok(()))),
+                    (Some(settlement), Status::Lost) =>
+                        commands.extend(complete(machine, &settlement.lease, Err(Fault::Unheld { id: settlement.lease.id.clone(), delivery: settlement.lease.delivery.clone() }))),
+                    (None, _) => {}
                 }
+            });
+            (!remaining.is_empty()).then(|| {
+                machine.rest.insert(Lane::Settle, machine.now + machine.poll_interval);
+                machine.owed.extend(remaining.into_values());
             });
         }
         Ok(Answered::Fired { slot }) => {
@@ -633,11 +661,15 @@ fn answered(machine: &mut Machine, lane: Lane, result: Result<Answered, Fault>, 
         Ok(Answered::Released) => machine.released = true,
         Err(failure) => {
             machine.rest.insert(lane, machine.now + machine.poll_interval);
-            match (lane, failure.transient(), failure.commit_unknown()) {
+            #[cfg(feature = "postgres")]
+            let uncertain = matches!(failure, Fault::CommitUnknown { .. });
+            #[cfg(not(feature = "postgres"))]
+            let uncertain = false;
+            match (lane, failure.transient(), uncertain) {
                 (Lane::Settle, true, _) | (Lane::Settle, _, true) => {
                     machine.owed.extend(settlements);
                 }
-                (Lane::Settle, false, false) => commands.extend(settlements.into_iter().filter_map(|settlement| complete(machine, &settlement.lease.delivery, Err(failure.clone())))),
+                (Lane::Settle, false, false) => commands.extend(settlements.into_iter().filter_map(|settlement| complete(machine, &settlement.lease, Err(failure.clone())))),
                 (Lane::Release, true, _) if machine.stopping.is_some_and(|until| until > machine.now) => {}
                 (Lane::Release, _, _) => {
                     machine.released = true;

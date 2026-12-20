@@ -55,6 +55,8 @@ enum Failure {
     Planned(NEVec<SupervisorError>),
     #[error("a case resolves {0} daemons, where it states another count")]
     Daemons(usize),
+    #[error("expected a systemd section header")]
+    Unit,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -272,7 +274,7 @@ fn a_job_reconciles_file_drift_and_manager_state_independently(
 ) -> Result<(), Failure> {
     let daemon = sole(&sync(fields)?, os)?;
     let wanted = rendered(os, &daemon)?;
-    let mut on_disk = installed.then(|| bytes(&wanted)).unwrap_or_default();
+    let mut on_disk = if installed { bytes(&wanted) } else { BTreeMap::new() };
     on_disk.extend(held(edited.as_slice()));
     let job = JobKey::new(SYNC.to_owned(), Scope::User);
     let observed = Observed { held: on_disk, loaded: running.map(|state| (job.clone(), state)).into_iter().collect(), ..Observed::default() };
@@ -292,11 +294,11 @@ fn upload_and_probe_follow_first_load_and_binary_drift_but_never_an_unchanged_jo
     match os {
         Os::Macos => {
             let list = launchd::property_list(&files)?;
-            assert_eq!(list["ProgramArguments"], serde_json::json!([copy, "--watch"]), "launchd runs the installed copy");
+            assert_eq!(list.get("ProgramArguments"), Some(&serde_json::json!([copy, "--watch"])), "launchd runs the installed copy");
         }
         Os::Linux => {
             let unit = files.values().find(|file| file.kind == zirbana_supervisor::jobs::Kind::Service).ok_or("service for the uploaded binary")?;
-            let directives = systemd::sections(str::from_utf8(&unit.bytes)?);
+            let directives = systemd::sections(str::from_utf8(&unit.bytes)?)?;
             let service = directives.get("Service").ok_or("service directives for the uploaded binary")?;
             let entry = format!("ExecStart=:{copy} --watch");
             assert_eq!(service.iter().copied().find(|line| line.starts_with("ExecStart=")), Some(entry.as_str()), "systemd runs the installed copy");
@@ -472,8 +474,8 @@ fn an_override_only_blocks_the_affected_unit_while_other_scopes_converge() -> Re
     let daemons = daemons(&document, Os::Linux)?;
     let scan_name = "zirbana.tools.local.scan";
     let scan_daemon = Name::try_new("scan")?;
-    let scan = daemons.iter().find(|daemon| daemon.id.name() == &scan_daemon).ok_or(Failure::Daemons(daemons.len()))?;
-    let mut installed = bytes(&rendered(Os::Linux, scan)?);
+    let declared_scan = daemons.iter().find(|daemon| daemon.id.name() == &scan_daemon).ok_or(Failure::Daemons(daemons.len()))?;
+    let mut installed = bytes(&rendered(Os::Linux, declared_scan)?);
     installed.extend(held(&[user_unit]));
     let observed = Observed {
         loaded: BTreeMap::from([
@@ -489,7 +491,8 @@ fn an_override_only_blocks_the_affected_unit_while_other_scopes_converge() -> Re
     };
     let planned = plan(Os::Linux, &prefix()?, home(Os::Linux), &daemons, &observed, &Subject::Local).map_err(Failure::Planned)?;
     let stages = planned.stages().map(Iterator::collect::<Vec<_>>).collect::<Vec<_>>();
-    let [stage] = stages.as_slice() else { panic!("expected a single stage with no retirements, got {planned:?}") };
+    assert_eq!(stages.len(), 1, "expected a single stage with no retirements, got {planned:?}");
+    let stage = stages.first().ok_or(Failure::Daemons(0))?;
     let changes = stage.iter().map(|change| (&change.job, *change)).collect::<BTreeMap<_, _>>();
     assert_eq!(stage.len(), 5, "{stage:?}");
     let blocked = |job, paths| Change { job, act: Act::Blocked(paths), upload: None, ready: None };

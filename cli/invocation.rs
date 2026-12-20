@@ -108,11 +108,11 @@ impl Arguments {
 }
 
 pub(crate) fn main() -> process::ExitCode {
-    let outcome = Arguments::try_parse().map(|arguments| match arguments.run() {
+    let parsed = Arguments::try_parse().map(|arguments| match arguments.run() {
         Err(CliError::Deployment(DeploymentError::Regroup(command))) => Ok(Outcome::Replace { operation: Operation::Regroup, command }),
         other => other,
     });
-    match outcome.map(|result| {
+    match parsed.map(|result| {
         result.and_then(|outcome| match outcome {
             Outcome::Exit(code) => Ok(code),
             Outcome::Replace { operation, mut command } => Err(CliError::Io { operation, source: command.exec() }),

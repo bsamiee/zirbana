@@ -1,3 +1,5 @@
+#![feature(error_reporter)]
+
 pub mod endpoint;
 mod error;
 pub mod housekeeping;

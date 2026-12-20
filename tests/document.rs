@@ -62,6 +62,29 @@ fn smallest_document_decodes_to_its_release_and_backend_name(#[case] text: &str)
     Ok(())
 }
 
+#[test]
+fn missing_delivery_targets_and_shared_storage_retain_their_related_sites() -> Result<(), Box<dyn core::error::Error>> {
+    let text = r#"{
+        "schema":"<version>", "backend":"studio",
+        "state":{"s3.compatible":{"bucket":"shared","endpoint":"https://storage.example.com","region":"west","credential":"STATE"}},
+        "environments":[{"id":"environment:archive","backup":{"s3.compatible":{"bucket":"shared","endpoint":"https://storage.example.com/","region":"west","credential":"ARCHIVE"}}}],
+        "delivery":{"github.delivery":{"production":"environment:missing","preview":{"environment":"environment:missing","lifetime":"PT24H"}}}
+    }"#;
+    let Err(DocumentError::Rules { diagnostics, .. }) = project(text) else { return Err("expected delivery and storage refusals".into()) };
+    let sites = Sites::read(br#"[
+        [[],"backend.ts",1],
+        [["state"],"backend.ts",2],
+        [["environments",0,"backup"],"backend.ts",3],
+        [["delivery","github.delivery","production"],"backend.ts",4],
+        [["delivery","github.delivery","preview","environment"],"backend.ts",5]
+    ]"#)?;
+    let found = diagnostics.into_nonempty_iter().map(|diagnostic| sites.locate(diagnostic)).map(|located| {
+        (located.site.map(|site| site.1.get()), located.related.iter().map(|site| site.1.get()).collect::<Vec<_>>())
+    }).collect::<Vec<_>>();
+    assert_eq!(found, [(Some(3), vec![2]), (Some(4), vec![5])]);
+    Ok(())
+}
+
 #[rstest]
 #[case::friendly_form("1h 30m")]
 #[case::iso_8601("PT1H30M")]

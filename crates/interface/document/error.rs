@@ -42,7 +42,7 @@ pub enum Rule {
     Http,
     #[display("where a resolved HTTP probe asks: `:<port>`, then a path from `/`")]
     HttpPort,
-    #[display("a path: `/`, then no whitespace and no control character")]
+    #[display("a path: a valid URI path and optional query from `/`, with no whitespace and no control character")]
     Path,
     #[display("a route path from `/` without a query string")]
     RoutePath,
@@ -73,10 +73,10 @@ pub enum Rule {
          characters at most, {DOMAIN_LENGTH} in all"
     )]
     Domain,
-    #[display("a host: an IP address, or labels as a domain holds them")]
+    #[display("a host: an IP address, or labels as a domain holds them whose last label is not digits alone")]
     Host,
     #[display(
-        "a program: a name with no `/` that starts with none of `-`, `@`, `:`, `|`, `+`, and `!` and is none of `.`, `..`, and `;`, or a path from \
+        "a program: a non-empty name with no `/` that starts with none of `-`, `@`, `:`, `|`, `+`, and `!` and is none of `.`, `..`, and `;`, or a path from \
          `/` that ends in none of `/`, `/.`, and `/..`, holding no control character, quote, `\\`, `*`, `?`, or `[`, no name past {FILE_NAME_LENGTH} \
          bytes, and {PATH_LENGTH} bytes at most"
     )]
@@ -103,8 +103,8 @@ pub enum Rule {
     Redirect,
     #[display("an absolute URI ({_0})")]
     Uri(ParseError),
-    #[display("an HTTP or HTTPS OpenTelemetry endpoint with a host")]
-    Collector,
+    #[display("an HTTP or HTTPS endpoint with a host")]
+    HttpEndpoint,
     #[display("a five-field GitHub Actions cron expression")]
     Cron,
     #[display("one GitHub repository or owner name")]

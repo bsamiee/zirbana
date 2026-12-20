@@ -1,4 +1,4 @@
-#![feature(once_cell_try)]
+#![feature(array_try_map, once_cell_try)]
 
 pub mod account;
 mod azure;

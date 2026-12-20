@@ -163,7 +163,7 @@ pub(crate) fn size(fd: impl AsFd) -> Result<Winsize, TerminalError> { tcgetwinsi
 // --- [PROCESS_SIGNALS] -----------------------------------------------------------------
 
 pub fn forward_signal(child: Option<Pid>, signal: Signal) -> Result<(), TerminalError> {
-    let foreground = || open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).and_then(tcgetpgrp);
+    let foreground = || retry_on_intr(|| open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())).and_then(tcgetpgrp);
     let typed = |pid| matches!(signal, Signal::INT | Signal::QUIT | Signal::TSTP) && getpgid(Some(pid)).is_ok_and(|group| foreground() == Ok(group));
     child.filter(|&pid| !typed(pid)).map_or(Ok(()), |pid| match kill_process(pid, signal) {
         Ok(()) | Err(Errno::SRCH) => Ok(()),

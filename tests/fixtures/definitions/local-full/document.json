@@ -32,7 +32,7 @@
                 "after": ["daemon:net"],
                 "keep": { "start": "boot", "restart": "always", "attempts": 5, "ready": "notify", "stop": { "signal": "HUP", "within": "30s" } }
             },
-            { "id": "daemon:net", "command": ["net"] }
+            { "id": "daemon:net", "command": ["net"], "scope": "system" }
         ]
     }
 }

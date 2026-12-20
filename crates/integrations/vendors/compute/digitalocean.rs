@@ -55,12 +55,17 @@ pub(super) struct Droplet {
     status: String,
     region: Region,
     size_slug: String,
+    size: Option<Size>,
     vcpus: Option<u32>,
     memory: Option<u64>,
-    gpu_info: Option<Gpus>,
     networks: Networks,
     #[serde(default)]
     tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Size {
+    gpu_info: Option<Gpus>,
 }
 
 #[derive(Deserialize)]
@@ -124,7 +129,13 @@ struct Link {
 struct Action {
     id: NonZero<u64>,
     status: String,
-    resource_id: Option<NonZero<u64>>,
+}
+
+#[derive(Deserialize)]
+struct DropletAction {
+    #[serde(flatten)]
+    action: Action,
+    resource_id: Option<u64>,
     #[serde(rename = "type")]
     kind: Option<String>,
 }
@@ -149,6 +160,11 @@ impl Action {
 #[derive(Deserialize)]
 struct ActionResponse {
     action: Action,
+}
+
+#[derive(Deserialize)]
+struct DropletActionResponse {
+    action: DropletAction,
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
@@ -187,7 +203,7 @@ impl Droplet {
             hardware: Hardware {
                 vcpus: self.vcpus.filter(|&cpus| cpus > 0),
                 memory_bytes: self.memory.and_then(|memory| memory.checked_mul(MIB)),
-                gpus: self.gpu_info.map_or(Some(0), |gpus| gpus.count),
+                gpus: self.size.and_then(|size| size.gpu_info.map_or(Some(0), |gpus| gpus.count)),
                 architectures: vec![Arch::Amd64],
                 ..Hardware::default()
             },
@@ -261,9 +277,15 @@ pub(super) async fn create(input: &DropletCreate<'_>, api: &Api) -> Result<Dropl
         subnet_uuid: subnet,
     };
     let Single { droplet, links } = api.write(Method::POST, ["droplets"], &body).await?;
-    (droplet.name.eq_ignore_ascii_case(name) && droplet.tags.iter().any(|tag| tag == ownership))
-        .then(|| DropletLaunch { id: droplet.id.to_string(), action: links.and_then(|links| links.action("create")).map(|action| action.id) })
-        .ok_or_else(|| sdk(PROVIDER, operation)(format!("the response returned unexpected allocation {}", droplet.id)).unconfirmed())
+    owns(&droplet, ownership)
+        .and_then(|()| {
+            droplet
+                .name
+                .eq_ignore_ascii_case(name)
+                .then_some(DropletLaunch { id: droplet.id.to_string(), action: links.and_then(|links| links.action("create")).map(|action| action.id) })
+                .ok_or_else(|| sdk(PROVIDER, operation)(format!("the response returned unexpected allocation {}", droplet.id)))
+        })
+        .map_err(VendorsError::unconfirmed)
 }
 
 pub(super) async fn adopted(id: NonZero<u64>, ownership: &str, api: &Api) -> Result<bool, VendorsError> { read(api, id).await?.map_or(Ok(false), |droplet| tagged(&droplet.tags, ownership, id)) }
@@ -320,7 +342,6 @@ pub(super) async fn power(id: NonZero<u64>, running: bool, ownership: &str, api:
     }
 }
 
-pub(super) async fn retired(id: NonZero<u64>, api: &Api) -> Result<bool, VendorsError> { read(api, id).await.map(|held| held.is_none()) }
 
 pub(super) async fn remove(id: NonZero<u64>, ownership: &str, api: &Api) -> Result<(), VendorsError> {
     match read(api, id).await? {
@@ -344,10 +365,10 @@ pub(super) async fn action(receipt: DigitalOceanAction, api: &Api) -> Result<Act
 pub(super) async fn launch(id: &str, action: NonZero<u64>, api: &Api) -> Result<bool, VendorsError> {
     let operation = "observe the Droplet creation";
     let resource = id.parse::<NonZero<u64>>().map_err(sdk(PROVIDER, operation))?;
-    match api.find::<ActionResponse>(["droplets", id, "actions", &action.to_string()]).await? {
+    match api.find::<DropletActionResponse>(["droplets", id, "actions", &action.to_string()]).await? {
         None => Ok(read(api, resource).await?.is_some_and(|droplet| matches!(droplet.status.as_str(), "active" | "off"))),
-        Some(found) if found.action.id == action && found.action.resource_id.is_none_or(|actual| actual == resource) && found.action.kind.as_deref().is_none_or(|kind| kind == "create") =>
-            match found.action.state()? {
+        Some(found) if found.action.action.id == action && found.action.resource_id.is_none_or(|actual| actual == resource.get()) && found.action.kind.as_deref().is_none_or(|kind| kind == "create") =>
+            match found.action.action.state()? {
                 ActionState::Complete => Ok(true),
                 ActionState::Pending | ActionState::Expired => Ok(false),
                 ActionState::Failed => Err(sdk(PROVIDER, operation)(format!("Droplet {id} creation failed in action {action}"))),

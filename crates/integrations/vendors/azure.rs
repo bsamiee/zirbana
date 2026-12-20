@@ -10,7 +10,7 @@ use azure_core::http::policies::auth::BearerTokenAuthorizationPolicy;
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::request::options::ClientRequestId;
 use azure_core::http::{ClientOptions, Context, Method, PageIterator, Pipeline, RawResponse, Request, RetryOptions, StatusCode, Transport, Url};
-use futures::TryStreamExt;
+use futures::{Stream, TryStreamExt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
@@ -92,8 +92,13 @@ impl core::fmt::Display for AzureOperation {
 }
 
 #[derive(Deserialize)]
-struct Monitor {
+struct OperationMonitor {
     status: Option<PollerStatus>,
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ResourceMonitor {
     properties: Option<Provisioning>,
     error: Option<serde_json::Value>,
 }
@@ -106,15 +111,16 @@ struct Provisioning {
 
 impl AzureOperation {
     pub(crate) fn from_response(request: &Url, response: &RawResponse) -> Result<Option<Self>, VendorsError> {
-        let status = ["azure-asyncoperation", "operation-location"].into_iter().find_map(|name| response.headers().get_optional_str(&HeaderName::from_static(name)).filter(|link| !link.is_empty()));
-        let location = response.headers().get_optional_str(&HeaderName::from_static("location")).filter(|link| !link.is_empty());
+        let header = |name| response.headers().get_optional_str(&HeaderName::from_static(name)).map(str::trim).filter(|link| !link.is_empty());
+        let status = ["azure-asyncoperation", "operation-location"].into_iter().find_map(header);
+        let location = header("location");
         let monitor = status
             .or(location)
             .map(|link| {
                 let mut url = request.join(link).map_err(sdk(Provider::Azure, "address the Azure operation"))?;
-                (url.origin() == request.origin()).then_some(()).ok_or_else(|| sdk(Provider::Azure, "address the Azure operation")("the monitor changed the Resource Manager origin"))?;
-                let version = request.query_pairs().find_map(|(name, version)| (name == "api-version").then_some(version));
-                if let Some(version) = version.filter(|_| !url.query_pairs().any(|(name, _)| name == "api-version")) {
+                same_origin(&url, request).then_some(()).ok_or_else(|| sdk(Provider::Azure, "address the Azure operation")("the monitor changed the Resource Manager origin"))?;
+                let version = request.query_pairs().find_map(|(name, version)| name.eq_ignore_ascii_case("api-version").then_some(version));
+                if let Some(version) = version.filter(|_| !url.query_pairs().any(|(name, _)| name.eq_ignore_ascii_case("api-version"))) {
                     url.query_pairs_mut().append_pair("api-version", &version);
                 }
                 Ok(match status {
@@ -123,9 +129,19 @@ impl AzureOperation {
                 })
             })
             .transpose()?;
-        let running = response.status() == StatusCode::Accepted
-            || read::<Monitor>(response.body().as_ref()).ok().and_then(|operation| operation.properties?.provisioning_state).is_some_and(|state| in_progress(&state));
-        Ok(monitor.or_else(|| running.then(|| Self::Resource(request.to_string()))))
+        match monitor {
+            Some(operation) => Ok(Some(operation)),
+            None => {
+                let body = response.body().as_ref();
+                let outcome = (!body.is_empty()).then(|| read::<ResourceMonitor>(body).ok()).flatten();
+                match outcome.and_then(|monitor_body| monitor_body.properties.and_then(|properties| properties.provisioning_state).map(|state| (state, monitor_body.error))) {
+                    Some((terminal @ (PollerStatus::Failed | PollerStatus::Canceled), error)) =>
+                        Err(sdk(Provider::Azure, "complete the Azure operation")(format!("{request}: {} {}", status_label(&terminal), error.unwrap_or(serde_json::Value::Null)))),
+                    Some((progress, _)) if in_progress(&progress) => Ok(Some(Self::Resource(request.to_string()))),
+                    _ => Ok((response.status() == StatusCode::Accepted).then(|| Self::Resource(request.to_string()))),
+                }
+            }
+        }
     }
 
     pub(crate) async fn ready(&self, manager: &ResourceManager) -> Result<bool, VendorsError> {
@@ -134,29 +150,56 @@ impl AzureOperation {
         };
         let url = Url::parse(location).map_err(sdk(Provider::Azure, "address the Azure operation"))?;
         let response = manager.send(Request::new(url, Method::Get)).await.map_err(sdk(Provider::Azure, "read the Azure operation"))?;
-        let state: Option<Monitor> = (!response.body().as_ref().is_empty()).then(|| read(response.body().as_ref())).transpose().map_err(sdk(Provider::Azure, "read the Azure operation status"))?;
-        let status = state.as_ref().and_then(|state| match self {
-            Self::Status(_) => state.status.clone(),
-            Self::Location(_) | Self::Resource(_) => state.properties.as_ref().and_then(|properties| properties.provisioning_state.clone()).or_else(|| state.status.clone()),
-        });
-        match status {
+        let body = response.body().as_ref();
+        let (status, error) = match self {
+            Self::Status(_) | Self::Location(_) if response.status() == StatusCode::NoContent => return Ok(true),
+            Self::Status(_) => (!body.is_empty())
+                .then(|| read::<OperationMonitor>(body))
+                .transpose()
+                .map_err(sdk(Provider::Azure, "read the Azure operation status"))?
+                .map_or((None, None), |monitor| (monitor.status, monitor.error)),
+            Self::Location(_) | Self::Resource(_) => (!body.is_empty())
+                .then(|| read::<ResourceMonitor>(body))
+                .transpose()
+                .map_err(sdk(Provider::Azure, "read the Azure operation status"))?
+                .map_or((None, None), |monitor| (monitor.properties.and_then(|properties| properties.provisioning_state), monitor.error)),
+        };
+        match status.as_ref() {
             Some(PollerStatus::Succeeded) => Ok(true),
-            Some(PollerStatus::Failed | PollerStatus::Canceled) =>
-                Err(sdk(Provider::Azure, "complete the Azure operation")(format!("{location}: {status:?} {}", state.and_then(|state| state.error).unwrap_or(serde_json::Value::Null)))),
-            Some(progress) if in_progress(&progress) => Ok(false),
+            Some(terminal @ (PollerStatus::Failed | PollerStatus::Canceled)) =>
+                Err(sdk(Provider::Azure, "complete the Azure operation")(format!("{location}: {} {}", status_label(terminal), error.unwrap_or(serde_json::Value::Null)))),
+            Some(progress) if in_progress(progress) => Ok(false),
             None if response.status() == StatusCode::Accepted => Ok(false),
             None if matches!(self, Self::Location(_)) => Ok(true),
-            _ => Err(sdk(Provider::Azure, "identify the Azure operation status")(format!("{location} returned status {status:?}"))),
+            other => Err(sdk(Provider::Azure, "identify the Azure operation status")(format!("{location} returned status {}", other.map_or("None", status_label)))),
         }
+    }
+}
+
+const fn status_label(status: &PollerStatus) -> &str {
+    match status {
+        PollerStatus::InProgress => "InProgress",
+        PollerStatus::Succeeded => "Succeeded",
+        PollerStatus::Failed => "Failed",
+        PollerStatus::Canceled => "Canceled",
+        PollerStatus::UnknownValue(value) => value.as_str(),
     }
 }
 
 fn in_progress(status: &PollerStatus) -> bool {
     match status {
         PollerStatus::InProgress => true,
-        PollerStatus::UnknownValue(state) => matches!(state.as_str(), "Accepted" | "Creating" | "Updating" | "Deleting" | "Running"),
+        PollerStatus::UnknownValue(state) => ["Accepted", "Creating", "Updating", "Deleting", "NotStarted", "Running"].iter().any(|pending| state.eq_ignore_ascii_case(pending)),
         _ => false,
     }
+}
+
+fn same_origin(left: &Url, right: &Url) -> bool { left.origin() == right.origin() && left.username().is_empty() && left.password().is_none() }
+
+fn validate_endpoint(url: &Url) -> azure_core::Result<()> {
+    (url.scheme() == "https" && url.host_str() == Some("management.azure.com") && url.port_or_known_default() == Some(443) && url.username().is_empty() && url.password().is_none())
+        .then_some(())
+        .ok_or_else(|| azure_core::Error::with_message(ErrorKind::DataConversion, format!("invalid Azure Resource Manager endpoint {url}")))
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -190,9 +233,7 @@ impl ResourceManager {
 
     async fn exchange(&self, mut request: Request, context: &Context<'_>) -> azure_core::Result<RawResponse> {
         let url = request.url();
-        let () = (url.scheme() == "https" && url.host_str() == Some("management.azure.com") && url.port_or_known_default() == Some(443) && url.username().is_empty() && url.password().is_none())
-            .then_some(())
-            .ok_or_else(|| azure_core::Error::with_message(ErrorKind::DataConversion, format!("invalid Azure Resource Manager endpoint {url}")))?;
+        validate_endpoint(url)?;
         let operation = format!("{} {url}", request.method());
         if let Some(token) = &self.bearer {
             request.insert_header(AUTHORIZATION, format!("Bearer {}", token.secret()));
@@ -215,6 +256,7 @@ impl ResourceManager {
         attempt: Option<Uuid>,
         body: Option<&impl Serialize>,
     ) -> Result<RawResponse, VendorsError> {
+        validate_endpoint(url).map_err(sdk(Provider::Azure, operation))?;
         let mut request = Request::new(url.clone(), method);
         match revision {
             Some(Revision::New) => request.insert_header(HeaderName::from_static("if-none-match"), "*"),
@@ -261,7 +303,7 @@ impl ResourceManager {
         .cloned()
     }
 
-    pub(super) fn list<T: DeserializeOwned + Send + 'static>(&self, first: Url, next: fn(&mut T) -> Option<String>) -> impl TryStreamExt<Ok = T, Error = VendorsError> {
+    pub(super) fn list<T: DeserializeOwned + Send + 'static>(&self, first: Url, next: fn(&mut T) -> Option<String>) -> impl Stream<Item = Result<T, VendorsError>> {
         let manager = self.clone();
         let seen = Arc::new(Mutex::new(HashSet::from([first.clone()])));
         PageIterator::new(
@@ -273,14 +315,12 @@ impl ResourceManager {
                         PagerState::More(link) => Url::try_from(link)?,
                     };
                     let mut response: T = manager.read(&url, &options.context).await?;
-                    let Some(link) = next(&mut response).filter(|link| !link.is_empty()) else {
+                    let Some(link) = next(&mut response).map(|link| link.trim().to_owned()).filter(|link| !link.is_empty()) else {
                         return Ok(PagerResult::Done { response });
                     };
                     let continued = url.join(&link)?;
                     let invalid = || azure_core::Error::with_message(ErrorKind::DataConversion, format!("invalid or repeated Azure Resource Manager page link {continued} from {url}"));
-                    if continued.origin() != url.origin() || !seen.lock().map_err(|_| invalid())?.insert(continued.clone()) {
-                        return Err(invalid());
-                    }
+                    (same_origin(&continued, &url) && seen.lock().unwrap_or_else(PoisonError::into_inner).insert(continued.clone())).then_some(()).ok_or_else(invalid)?;
                     Ok(PagerResult::More { response, continuation: PagerContinuation::Link(continued) })
                 })
             },
@@ -293,6 +333,10 @@ impl ResourceManager {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn resource(subscription: &str, segments: &[&str], version: &str) -> Result<Url, VendorsError> {
+    let valid = |segment: &str| !matches!(segment, "" | "." | "..");
+    (valid(subscription) && !subscription.contains(['/', '\\', '?', '#']) && segments.iter().copied().all(valid))
+        .then_some(())
+        .ok_or_else(|| sdk(Provider::Azure, "form resource path")("invalid Azure resource path segment"))?;
     let mut url = Url::parse("https://management.azure.com/").map_err(sdk(Provider::Azure, "address Azure Resource Manager"))?;
     url.path_segments_mut().map_err(|()| sdk(Provider::Azure, "form resource path")("expected an Azure resource URL"))?.pop_if_empty().extend(["subscriptions", subscription]).extend(segments);
     url.query_pairs_mut().append_pair("api-version", version);

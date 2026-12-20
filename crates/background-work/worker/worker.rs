@@ -220,13 +220,13 @@ impl<T> Delivery<'_, T> {
         if required {
             effect(&mut transaction).await.map_err(StepFailure::Effect)?;
         }
-        self.released.store(true, Ordering::Relaxed);
         let owner = Arc::new(());
         let evidence = Arc::downgrade(&owner);
         let active = CommitGuard { owner: Some(owner), ready: &self.worker.unread.ready };
         let (answer, receipt) = oneshot::channel();
         self.worker.asks.send(Event::Committing { lease: lease.clone(), owner: evidence, answer }).await.map_err(|_| Fault::Ended { source: None })?;
         receipt.await.map_err(|_| Fault::Ended { source: None })??;
+        self.released.store(true, Ordering::Relaxed);
         let committed = crate::postgres::commit(transaction).await;
         drop(active);
         Ok(committed?)
@@ -360,10 +360,17 @@ impl Worker {
 
     pub async fn close(self, stop: Stop) -> Result<(), Fault> {
         self.shutdown(stop);
+        let mut failure = None;
         loop {
-            match self.poll(Poll { slots: 0 }).await? {
-                Answer::Shutdown => return self.ended(Ok(())).await,
-                Answer::Cancel(_) | Answer::Work(_) => {}
+            match self.poll(Poll { slots: 0 }).await {
+                Ok(Answer::Shutdown) => return self.ended(failure.map_or(Ok(()), Err)).await,
+                Ok(Answer::Cancel(_) | Answer::Work(_)) => {}
+                Err(error) => {
+                    if self.asks.is_closed() {
+                        return Err(failure.unwrap_or(error));
+                    }
+                    failure.get_or_insert(error);
+                }
             }
         }
     }
@@ -381,6 +388,9 @@ impl Worker {
         let mut cancellation = BTreeMap::<String, watch::Sender<Option<Reason>>>::new();
         let mut failure = None;
         let mut stopping = false;
+        let settlement_fault = |settled: Result<(), Fault>, shutting_down: bool| {
+            settled.err().filter(|error| error.code() != Some(Code::Lapsed) && !(shutting_down && matches!(error, Fault::Ended { source: None })))
+        };
         let dispatched = |envelope: Envelope, cancelled: watch::Receiver<Option<Reason>>| {
             let handle = &handle;
             async move {
@@ -451,8 +461,7 @@ impl Worker {
                 }
                 Some((delivery, settled)) = handlers.next() => {
                     cancellation.remove(&delivery);
-                    let settled: Result<(), Fault> = settled;
-                    settled.err().filter(|error| error.code() != Some(Code::Lapsed))
+                    settlement_fault(settled, stopping)
                 }
                 polled = poll => {
                     polling = None;
@@ -486,7 +495,7 @@ impl Worker {
             });
         }
         drop(cancellation);
-        let result = handlers.fold(failure, async |prior, (_, outcome)| prior.or_else(|| outcome.err().filter(|error| error.code() != Some(Code::Lapsed)))).await;
+        let result = handlers.fold(failure, async |prior, (_, outcome)| prior.or_else(|| settlement_fault(outcome, true))).await;
         worker.ended(result.map_or(Ok(()), Err)).await
     }
 }

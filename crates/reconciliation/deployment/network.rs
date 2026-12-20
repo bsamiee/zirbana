@@ -10,7 +10,7 @@ use itertools::Itertools;
 use validated::Validated;
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -62,7 +62,7 @@ pub(crate) async fn observe(
                 };
                 let (nat, peerings) = tokio::join!(
                     digitalocean::observe(backend, environment, declared, accounts),
-                    peering::observe(backend, environment, accounts, declared, instance.as_ref(), state),
+                    Box::pin(peering::observe(backend, environment, accounts, declared, instance.as_ref(), state)),
                 );
                 let policies = Validated::from(nat).map2(peerings.into(), |nat, peerings| Policies { peerings, nat }).ok().map_err(DeploymentError::observations)?;
                 let mut subnets = BTreeMap::new();
@@ -70,13 +70,17 @@ pub(crate) async fn observe(
                 let mut cloud_routes = BTreeMap::new();
                 let mut retirements = BTreeMap::new();
                 for subnet in &declared.subnets {
-                    let removed = tracked
-                        .get(&(&declared.name, subnet.cidr))
-                        .into_iter()
-                        .flatten()
-                        .copied()
-                        .filter(|destination| !subnet.routes.iter().any(|route| route.to == *destination) && (*destination != IpNet::V4(Ipv4Net::default()) || subnet.nat.is_none()))
-                        .collect::<BTreeSet<_>>();
+                    let removed = vpc.as_ref().filter(|scope| scope.provider() == Provider::Digitalocean)
+                        .and_then(|_|
+                            tracked
+                                .get(&(&declared.name, subnet.cidr)))
+                                .into_iter()
+                                .flatten()
+                                .copied()
+                                .filter(|destination| !subnet.routes.iter().any(|route| route.to == *destination) && (*destination != IpNet::V4(Ipv4Net::default()) || subnet.nat.is_none()))
+                                .collect::<BTreeSet<_>>();
+
+
                     let observed = match (&vpc, &instance) {
                         (Some(vpc), Some(parent)) if parent.ready => {
                             let target = vpc.subnet(parent, subnet);
@@ -132,7 +136,7 @@ pub(crate) async fn prepare(
             Ok((name, observed))
         })
         .collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
-    let gateways = environment.networks.iter().flat_map(|network| &network.subnets).flat_map(|subnet| &subnet.routes).map(|route| route.via.name()).collect::<BTreeSet<_>>();
+    let gateways = environment.networks.iter().filter(|network| network.provider.is_some()).flat_map(|network| &network.subnets).flat_map(|subnet| &subnet.routes).map(|route| route.via.name()).collect::<BTreeSet<_>>();
     let mut attachments = BTreeMap::new();
     let mut owners = BTreeMap::<_, _>::new();
     for network in environment.networks.iter().filter(|network| network.provider.is_some()) {
@@ -150,28 +154,31 @@ pub(crate) async fn prepare(
         let owner = ownership(backend, environment, declared);
         let result = async {
             let Some(vpc) = request(accounts, declared, &owner)? else { return Ok(()) };
-            let planned = observed.get(&declared.name).ok_or_else(|| refuse(&declared.name, "no provider observation was recorded"))?;
+            let snapshot = observed.get(&declared.name).ok_or_else(|| refuse(&declared.name, "no provider observation was recorded"))?;
             let target = OperationTarget::VirtualNetwork(declared.name.clone());
             let instance = Resource { network: &declared.name, revision, target }
-                .instance(planned.instance.clone(), vpc.existing().is_some(), vpc.provider(), |instance| vpc.matches(instance), (async |attempt| vpc.create(attempt).await, async |receipt| vpc.status(receipt).await, async || vpc.observe().await), claim, deadline)
+                .instance((snapshot.instance.clone(), vpc.existing().is_some()), vpc.provider(), |instance| vpc.matches(instance), (async |attempt| vpc.create(attempt).await, async |receipt| vpc.status(receipt).await, async || vpc.observe().await), claim, deadline)
                 .await?;
-            let mut failures = Vec::new();
+            let mut refusals = Vec::new();
             for subnet in &declared.subnets {
                 let requested = vpc.subnet(&instance, subnet);
-                let target = OperationTarget::Subnet { network: declared.name.clone(), subnet: subnet.cidr };
-                let current = planned.subnets.get(&subnet.cidr).and_then(Clone::clone);
-                let result = Resource { network: &declared.name, revision, target }
-                    .instance(current, requested.observed_only(), vpc.provider(), |instance| requested.matches(instance), (async |attempt| requested.create(attempt).await, async |receipt| requested.status(receipt).await, async || requested.observe().await), claim, deadline)
+                let child = OperationTarget::Subnet { network: declared.name.clone(), subnet: subnet.cidr };
+                let current = match (snapshot.subnets.get(&subnet.cidr).and_then(Clone::clone), snapshot.instance.as_ref().is_some_and(|parent| parent.ready)) {
+                    (None, false) if requested.observed_only() => requested.observe().await?,
+                    (current, _) => current,
+                };
+                let result = Resource { network: &declared.name, revision, target: child }
+                    .instance((current, requested.observed_only()), vpc.provider(), |found| requested.matches(found), (async |attempt| requested.create(attempt).await, async |receipt| requested.status(receipt).await, async || requested.observe().await), claim, deadline)
                     .await;
                 match result {
                     Ok(connected) => attachments.extend(subnet.machines.iter().map(|machine| {
                         (machine.name().clone(), Attachment { provider: vpc.provider(), vpc: instance.id.clone(), subnet: connected.id.clone(), forwarding: gateways.contains(machine.name()) })
                     })),
                     Err(error @ DeploymentError::Store(_)) => return Err(error),
-                    Err(error) => failures.push((declared.name.clone(), error)),
+                    Err(error) => refusals.push((declared.name.clone(), error)),
                 }
             }
-            NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Networks(failures)))
+            NEVec::try_from_vec(refusals).map_or(Ok(()), |refusals| Err(DeploymentError::Networks(refusals)))
         }
         .await;
         match result {
@@ -197,8 +204,7 @@ impl Resource<'_> {
 
     async fn instance(
         &self,
-        observed: Option<Instance>,
-        adopted: bool,
+        (observed, adopted): (Option<Instance>, bool),
         provider: Provider,
         matches: impl Fn(&Instance) -> bool,
         (create, status, observe): (
@@ -210,19 +216,30 @@ impl Resource<'_> {
         deadline: Instant,
     ) -> Result<Instance, DeploymentError> {
         let successful = async {
-            let observed = match latest(claim.state(), &self.target).map(|(_, operation)| provider_operation(operation)).transpose()?.flatten() {
-                Some((_, receipt)) => self.wait(&status, &observe, Some(&receipt), None).await.map(Some)?,
-                None => observed,
+            let waited = match latest(claim.state(), &self.target)
+                .filter(|(_, operation)| operation.outcome().is_none())
+                .map(|(_, operation)| provider_operation(operation))
+                .transpose()?
+                .flatten()
+            {
+                Some((_, receipt)) => Some(self.wait(&status, &observe, Some(&receipt), None).await?),
+                None => None,
             };
-            let acquired = self.acquire(observed, adopted, provider, |instance: &Instance| instance.identity.clone(), (create, &status), claim).await;
-            let (id, instance) = match acquired {
-                Ok(held) => held,
-                Err(error @ DeploymentError::Store(_)) => return Err(error),
-                Err(error) => {
-                    let Some((id, operation)) = latest(claim.state(), &self.target) else { return Err(error) };
-                    let Some((_, receipt)) = provider_operation(operation)? else { return Err(error) };
-                    (id.clone(), self.wait(&status, &observe, Some(&receipt), None).await?)
-                }
+            let check_pending = waited.is_none();
+            let observed = waited.or(observed);
+            let (id, outcome) = self
+                .acquire_step(
+                    observed,
+                    adopted,
+                    provider,
+                    |instance: &Instance| instance.identity.clone(),
+                    (create, async |receipt: &Receipt| if check_pending { status(receipt).await } else { Ok(Completion::Finished) }),
+                    claim,
+                )
+                .await?;
+            let instance = match outcome {
+                Outcome::Ready(instance) => instance,
+                Outcome::Pending { receipt, .. } => self.wait(&status, &observe, Some(&receipt), None).await?,
             };
             let instance = if instance.ready { instance } else {
                 receive(claim, &id, instance.identity.clone(), &instance).await?;
@@ -235,19 +252,40 @@ impl Resource<'_> {
     }
 
     async fn wait(
-        &self, status: impl AsyncFn(&Receipt) -> Result<Completion, VendorsError>, observe: impl AsyncFn() -> Result<Option<Instance>, VendorsError>, pending: Option<&Receipt>, identity: Option<&str>,
+        &self,
+        status: impl AsyncFn(&Receipt) -> Result<Completion, VendorsError>,
+        observe: impl AsyncFn() -> Result<Option<Instance>, VendorsError>,
+        mut pending: Option<&Receipt>,
+        identity: Option<&str>,
     ) -> Result<Instance, DeploymentError> {
         use backon::{BackoffBuilder, ExponentialBuilder};
         let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
         loop {
-            let accepted = match pending {
-                Some(receipt) => status(receipt).await? != Completion::Pending,
-                None => true,
+            let expired = match pending {
+                Some(receipt) => match status(receipt).await? {
+                    Completion::Pending => None,
+                    Completion::Finished => {
+                        pending = None;
+                        Some(None)
+                    }
+                    Completion::Expired => {
+                        pending = None;
+                        Some(Some(receipt))
+                    }
+                },
+                None => Some(None),
             };
-            if accepted && let Some(instance) = observe().await? {
-                identity.is_none_or(|identity| identity == instance.identity).ok_or_else(|| self.refuse("has a different native identity"))?;
-                if instance.ready {
-                    return Ok(instance);
+            if let Some(expired) = expired {
+                match observe().await? {
+                    Some(instance) => {
+                        identity.is_none_or(|identity| identity == instance.identity).ok_or_else(|| self.refuse("has a different native identity"))?;
+                        if instance.ready {
+                            return Ok(instance);
+                        }
+                    }
+                    None => if let Some(receipt) = expired {
+                        return Err(self.refuse(&format!("could not be observed after provider operation {receipt} expired")));
+                    },
                 }
             }
             let delay = delays.next().ok_or_else(|| self.refuse("is pending at its provider"))?;
@@ -264,9 +302,25 @@ impl Resource<'_> {
         (create, status): (impl AsyncFnOnce(Uuid) -> Result<Outcome<T>, VendorsError>, impl AsyncFnOnce(&Receipt) -> Result<Completion, VendorsError>),
         claim: &mut Claim<'_>,
     ) -> Result<(OperationId, T), DeploymentError> {
+        match self.acquire_step(observed, adopted, provider, identity, (create, status), claim).await? {
+            (id, Outcome::Ready(value)) => Ok((id, value)),
+            (_, Outcome::Pending { resource, receipt }) => Err(refuse(self.network, format!("{} is awaiting provider operation {receipt} for {resource}", self.target))),
+        }
+    }
+
+    async fn acquire_step<T>(
+        &self,
+        observed: Option<T>,
+        adopted: bool,
+        provider: Provider,
+        identity: impl Fn(&T) -> String,
+        (create, status): (impl AsyncFnOnce(Uuid) -> Result<Outcome<T>, VendorsError>, impl AsyncFnOnce(&Receipt) -> Result<Completion, VendorsError>),
+        claim: &mut Claim<'_>,
+    ) -> Result<(OperationId, Outcome<T>), DeploymentError> {
         let action = if adopted { OperationAction::Adopt } else { OperationAction::Create };
         let prior = latest(claim.state(), &self.target);
         if let Some((_, held)) = prior
+            && held.outcome().is_none()
             && let Some((locator, receipt)) = provider_operation(held)?
             && status(&receipt).await? == Completion::Pending
         {
@@ -277,31 +331,32 @@ impl Resource<'_> {
                 let owned = id.action == action || id.action == OperationAction::Resize && claim.state().journal().iter().any(|(earlier, _)| earlier.target == self.target && earlier.action == action);
                 owned.ok_or_else(|| self.refuse("has a different ownership mode from the recorded state"))?;
                 match held.receipts().last() {
-                    Some(NativeReceipt::ProviderAllocation { identity: held, .. }) if *held == identity(&observed) => Ok((id.clone(), observed)),
-                    Some(NativeReceipt::ProviderOperation { .. }) if held.outcome().is_none() => Ok((id.clone(), observed)),
-                    None if id.revision == self.revision && held.outcome().is_none() => Ok((id.clone(), observed)),
+                    Some(NativeReceipt::ProviderAllocation { identity: held, .. }) if *held == identity(&observed) => Ok((id.clone(), Outcome::Ready(observed))),
+                    Some(NativeReceipt::ProviderOperation { .. }) if held.outcome().is_none() => Ok((id.clone(), Outcome::Ready(observed))),
+                    None if id.revision == self.revision && held.outcome().is_none() => Ok((id.clone(), Outcome::Ready(observed))),
                     _ => Err(self.refuse("does not identify the recorded native resource")),
                 }
             }
             (None, Some(observed)) if adopted => {
                 let id = self.operation(action);
                 claim.intend(&id, Timestamp::now(), None).await?;
-                Ok((id, observed))
+                Ok((id, Outcome::Ready(observed)))
             }
             (None, Some(_)) => Err(self.refuse("is visible without recorded ownership")),
             (Some((id, held)), None) if provider == Provider::Google && id.revision == self.revision && id.action == action && !adopted && held.outcome().is_none() && held.receipts().is_empty() => {
                 let id = id.clone();
-                let requested = create(held.request()).await.map_err(DeploymentError::from);
-                Ok((id.clone(), completed(claim, &id, self.network, requested?).await?))
+                let requested = create(held.request()).await?;
+                let outcome = pending_outcome(claim, &id, requested).await?;
+                Ok((id, outcome))
             }
             (Some(_), None) => Err(self.refuse("could not be observed. Resolve the earlier operation before requesting a replacement")),
             (None, None) if adopted => Err(self.refuse("was not found at its declared native identity")),
             (None, None) => {
                 let id = self.operation(action);
                 let attempt = claim.intend(&id, Timestamp::now(), None).await?;
-                let requested = create(attempt).await.map_err(DeploymentError::from);
-                let value = completed(claim, &id, self.network, requested?).await?;
-                Ok((id, value))
+                let requested = create(attempt).await?;
+                let outcome = pending_outcome(claim, &id, requested).await?;
+                Ok((id, outcome))
             }
         }
     }
@@ -326,19 +381,23 @@ async fn receive(claim: &mut Claim<'_>, id: &OperationId, identity: String, evid
     Ok(claim.receive(id, NativeReceipt::ProviderAllocation { identity, receipt: serde_json::to_value(evidence)? }).await?)
 }
 
+async fn pending_outcome<T>(claim: &mut Claim<'_>, id: &OperationId, outcome: Outcome<T>) -> Result<Outcome<T>, DeploymentError> {
+    if let Outcome::Pending { resource, receipt } = &outcome {
+        claim.receive(id, NativeReceipt::ProviderOperation { locator: resource.clone(), operation: serde_json::to_value(receipt)? }).await?;
+    }
+    Ok(outcome)
+}
+
 async fn completed<T>(claim: &mut Claim<'_>, id: &OperationId, network: &Name, outcome: Outcome<T>) -> Result<T, DeploymentError> {
-    match outcome {
+    match pending_outcome(claim, id, outcome).await? {
         Outcome::Ready(value) => Ok(value),
-        Outcome::Pending { resource, receipt } => {
-            claim.receive(id, NativeReceipt::ProviderOperation { locator: resource.clone(), operation: serde_json::to_value(&receipt)? }).await?;
-            Err(refuse(network, format!("{} is awaiting provider operation {receipt} for {resource}", id.target)))
-        }
+        Outcome::Pending { resource, receipt } => Err(refuse(network, format!("{} is awaiting provider operation {receipt} for {resource}", id.target))),
     }
 }
 
 fn provider_operation(held: &Operation) -> Result<Option<(&str, Receipt)>, DeploymentError> {
     match held.receipts().last() {
-        Some(NativeReceipt::ProviderOperation { locator, operation }) => Ok(Some((locator, Receipt::deserialize(operation)?))),
+        Some(NativeReceipt::ProviderOperation { locator, operation }) => Ok(Some((locator, serde_path_to_error::deserialize(operation)?))),
         _ => Ok(None),
     }
 }
@@ -370,11 +429,17 @@ pub(crate) async fn repair(
         _ => return Ok(false),
     };
     let Some(held) = claim.state().journal().get(operation).filter(|held| held.outcome().is_none()) else { return Ok(false) };
+    if operation.action == OperationAction::Retire {
+        return Ok(false);
+    }
     let pending = provider_operation(held)?;
-    let prior = match held.receipts().last() {
-        Some(NativeReceipt::ProviderAllocation { identity, receipt }) => Some((identity, Instance::deserialize(receipt)?)),
-        Some(NativeReceipt::ProviderOperation { .. }) => None,
-        _ => return Ok(false),
+    let prior = match held.receipts().iter().rev().find_map(|receipt| match receipt {
+        NativeReceipt::ProviderAllocation { identity, receipt } => Some((identity, receipt)),
+        _ => None,
+    }) {
+        Some((identity, receipt)) => Some((identity, serde_path_to_error::deserialize::<_, Instance>(receipt)?)),
+        None if pending.is_some() => None,
+        None => return Ok(false),
     };
     let declared = environment.networks.iter().find(|network| network.name == *name).ok_or_else(|| refuse(name, "the operation's declared network is missing"))?;
     let owner = ownership(backend, environment, declared);
@@ -469,8 +534,7 @@ impl Policies {
     const fn empty(&self) -> bool { self.peerings.is_empty() && self.nat.is_empty() }
 }
 pub(crate) async fn reconcile_routes(
-    backend: &Name,
-    environment: &Environment,
+    (backend, environment): (&Name, &Environment),
     accounts: &Accounts,
     planned: &BTreeMap<Name, Network>,
     attachments: &BTreeMap<Name, Attachment>,
@@ -484,10 +548,11 @@ pub(crate) async fn reconcile_routes(
         Err(error @ DeploymentError::Store(_)) => return Err(error),
         checked => checked,
     };
-    let other = cloud::reconcile_cloud_routes(backend, environment, accounts, planned, attachments, revision, claim).await;
+    let other = Box::pin(cloud::reconcile_cloud_routes(backend, environment, accounts, planned, attachments, revision, claim)).await;
     match (checked, other) {
+        (_, Err(error @ DeploymentError::Store(_))) => Err(error),
         (Ok(()), result) | (result, Ok(())) => result,
-        (Err(digitalocean), Err(other)) => Err(DeploymentError::Networks(nev![(environment.id.name().clone(), digitalocean), (environment.id.name().clone(), other)])),
+        (Err(primary), Err(other)) => Err(DeploymentError::Networks(nev![(environment.id.name().clone(), primary), (environment.id.name().clone(), other)])),
     }?;
     peering::retire_obsolete(backend, environment, accounts, revision, claim, deadline).await
 }

@@ -24,11 +24,14 @@ impl Projects {
         let package = match self.0.get(&manifest) {
             Some(package) => package,
             None => {
-                let command = MetadataCommand::new().manifest_path(&manifest).current_dir(project).no_deps().cargo_command();
-                let output = run(command, &manifest, "Cargo", toolchain, None).await?;
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let json = stdout.lines().find(|line| line.starts_with('{')).ok_or_else(|| tool(&manifest, "Cargo")(ToolFailure::Incomplete("metadata document")))?;
-                let metadata: cargo_metadata::Metadata = zirbana_document::wire::read(json.as_bytes()).map_err(|source| tool(&manifest, "Cargo")(ToolFailure::Output(source)))?;
+                let mut query = MetadataCommand::new();
+                query.manifest_path(&manifest).current_dir(project).no_deps();
+                toolchain.path.into_iter().for_each(|_| {
+                    query.cargo_path("cargo");
+                });
+                let output = run(query.cargo_command(), &manifest, "Cargo", toolchain, None).await?;
+                let json = output.stdout.split(|byte| *byte == b'\n').find(|line| line.starts_with(b"{")).ok_or_else(|| tool(&manifest, "Cargo")(ToolFailure::Incomplete("metadata document")))?;
+                let metadata: cargo_metadata::Metadata = zirbana_document::wire::read(json).map_err(|source| tool(&manifest, "Cargo")(ToolFailure::Output(source)))?;
                 for package in metadata.packages {
                     let path = package.manifest_path.as_std_path();
                     let path = fs_err::tokio::canonicalize(path).await.map_err(on(path))?;
@@ -44,7 +47,7 @@ impl Projects {
         let holder = library
             .filter(|library| taken(&library.name))
             .map(|_| RustModuleHolder::Library)
-            .or_else(|| dependency.map(|dependency| RustModuleHolder::Dependency(dependency.rename.as_ref().unwrap_or(&dependency.name).clone())));
+            .or_else(|| dependency.map(|dependency| RustModuleHolder::Dependency(dependency.name.clone())));
         holder.map_or(Ok(()), |holder| Err(conflict(holder)))?;
 
         let mut binaries = package.targets.iter().filter(|target| target.is_bin());
@@ -58,9 +61,13 @@ impl Projects {
             bin: selected.map(str::to_owned),
             available: package.targets.iter().filter(|target| target.is_bin()).map(|target| target.name.clone()).collect(),
         })?;
-        let directory = target.src_path.parent().map_or(project, cargo_metadata::camino::Utf8Path::as_std_path);
+        let directory = target.src_path.parent().filter(|parent| !parent.as_str().is_empty()).map_or(project, cargo_metadata::camino::Utf8Path::as_std_path);
         let existing = directory.join(MODULE).with_extension("rs");
-        if fs_err::tokio::try_exists(&existing).await.map_err(on(&existing))? { Err(conflict(RustModuleHolder::Module(existing))) } else { Ok(Some(directory.join(MODULE).join("mod.rs"))) }
+        match fs_err::tokio::symlink_metadata(&existing).await {
+            Ok(_) => Err(conflict(RustModuleHolder::Module(existing))),
+            Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(Some(directory.join(MODULE).join("mod.rs"))),
+            Err(source) => Err(on(&existing)(source)),
+        }
     }
 }
 

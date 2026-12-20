@@ -1,6 +1,7 @@
 use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
+use std::error::Report;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -82,7 +83,7 @@ pub enum SupervisorError {
     UserManager { name: String },
     #[error("recover `{}` before planning another reconciliation", path.display())]
     Pending { path: PathBuf },
-    #[error("reconciliation could not settle: {}", .failures.iter().format("; "))]
+    #[error("reconciliation could not settle: {}", .failures.iter().format_with("; ", |failure, emit| emit(&Report::new(failure))))]
     Settlement { failures: Vec<Self> },
     #[error("`{}` is outside the reconciled unit's receipt", path.display())]
     ForeignReceipt { path: PathBuf },
@@ -102,9 +103,11 @@ pub enum SupervisorError {
 
 impl SupervisorError {
     pub(crate) fn ended(command: String, status: ExitStatus, said: &[u8]) -> Self {
-        match status.code() {
-            Some(status) => Self::Exited { command, status, said: String::from_utf8_lossy(said).into_owned() },
-            None => Self::Signalled { command, signal: status.signal().as_ref().map_or_else(|| status.to_string(), ToString::to_string), said: String::from_utf8_lossy(said).into_owned() },
+        let said = String::from_utf8_lossy(said).into_owned();
+        match (status.code(), status.signal()) {
+            (Some(status), _) => Self::Exited { command, status, said },
+            (None, Some(signal)) => Self::Signalled { command, signal: signal.to_string(), said },
+            (None, None) => Self::Signalled { command, signal: status.to_string(), said },
         }
     }
 }
@@ -128,8 +131,11 @@ impl From<&SupervisorError> for ExitCode {
             | SupervisorError::Broken { value: _ }
             | SupervisorError::Refused(_)
             | SupervisorError::Request { call: Call::Probe { port: _ }, source: _ } => Self::DataErr,
-            SupervisorError::Missed { name: _, within: _, source: _ }
-            | SupervisorError::ProcessEnded { .. }
+            SupervisorError::Missed { source, .. } => match source.as_ref() {
+                SupervisorError::Connect { source: error, .. } if error.kind() == io::ErrorKind::ConnectionRefused => Self::Unavailable,
+                other => other.into(),
+            },
+            SupervisorError::ProcessEnded { .. }
             | SupervisorError::BlockedBy { .. }
             | SupervisorError::UserManager { .. }
             | SupervisorError::Exited { command: _, status: _, said: _ }

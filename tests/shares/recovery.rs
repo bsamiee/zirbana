@@ -66,3 +66,17 @@ fn restore_reports_each_different_catalog_identity_and_row_count() {
         ) if source.inner().is_data())
     );
 }
+
+#[test]
+fn restore_rejects_missing_legacy_counts_and_repeated_relations_independently() {
+    let source = br#"[7,11]
+["public","events",null]
+"#;
+    let restored = [CURRENT, br#"["audit","shadow",41]"#].concat();
+    assert_matches!(Restored::compare(source, &restored),
+        Err(errors) if matches!(errors.split_first(), (
+            ShareFailure::RecoveryDecode { inventory: "source", source: issue },
+            [ShareFailure::RecoveryDuplicate { inventory: "restored", schema, relation }]
+        ) if issue.inner().is_data() && schema == "audit" && relation == "shadow")
+    );
+}

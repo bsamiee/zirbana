@@ -1,27 +1,27 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::{NEBTreeSet, NEVec};
 use oci_spec::image::Arch;
 use zirbana_document::definition::Document;
 use zirbana_document::environment::Environment;
-use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::error::{By, Field, Refusal, Subject, grouped};
+use zirbana_document::host::paths::{EngineHome, Location};
 use zirbana_document::host::{Os, Scope, Supervisor};
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::local::Daemon;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Ready, Restart, Start};
-use zirbana_document::host::paths::{EngineHome, Location};
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::Privilege;
-use zirbana_supervisor::endpoint::Endpoint;
-use zirbana_supervisor::endpoint::{discover_programs, install_executable};
-use zirbana_supervisor::housekeeping::Install;
+use zirbana_supervisor::SupervisorError;
+use zirbana_supervisor::endpoint::{Endpoint, discover_programs, install_executable};
+use zirbana_supervisor::housekeeping::{Install, housekeeping};
 use zirbana_supervisor::jobs::{prefixed, resolve_programs};
 
 use crate::DeploymentError;
@@ -35,17 +35,16 @@ pub(super) async fn install(connection: &Connection, machine: &Id<{ Kind::Machin
 }
 
 pub(super) fn dependencies(environment: &Name, daemons: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>]) -> Result<(), DeploymentError> {
-    let placements = daemons.iter().map(|daemon| (&daemon.id, (&daemon.on, daemon.scope))).collect::<BTreeMap<_, _>>();
+    let placements = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| ((&daemon.on, &daemon.id), [daemon.scope])));
     let duplicates = daemons
         .iter()
         .duplicates_by(|daemon| (daemon.on.name(), daemon.id.name()))
         .map(|daemon| Refusal::Duplicate { subject: Subject::from(&daemon.id), by: NEBTreeSet::new(Subject::from(&daemon.on)) });
     let dependencies = daemons.iter().flat_map(|daemon| {
-        daemon.after.iter().filter_map(|after| match placements.get(after) {
-            Some((on, scope)) if **on == daemon.on && *scope == daemon.scope => None,
-            Some((on, _)) if **on == daemon.on =>
-                Some(Refusal::Unhonored { subject: Subject::from(&daemon.id).into(), field: Field::After, by: By::Supervisor(Supervisor::Systemd), within: Subject::from(&daemon.on).into() }),
-            _ => Some(Refusal::Unresolved { subject: Subject::from(&daemon.id), names: Subject::from(after), within: Subject::from(&daemon.on).into() }),
+        daemon.after.iter().filter_map(|after| match placements.get(&(&daemon.on, after)) {
+            Some(scopes) if scopes.contains(&daemon.scope) => None,
+            Some(_) => Some(Refusal::Unhonored { subject: Subject::from(&daemon.id).into(), field: Field::After, by: By::Supervisor(Supervisor::Systemd), within: Subject::from(&daemon.on).into() }),
+            None => Some(Refusal::Unresolved { subject: Subject::from(&daemon.id), names: Subject::from(after), within: Subject::from(&daemon.on).into() }),
         })
     });
     NEVec::try_from_vec(duplicates.chain(dependencies).collect()).map_or(Ok(()), |refusals| Err(DeploymentError::Refused { refusals, environment: Some(environment.clone()) }))
@@ -64,8 +63,7 @@ pub(super) async fn reconcile(
     let prefix = prefixed(&document.backend, environment);
     let subject = Subject::from(machine);
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) };
-    let mine = daemons.iter().filter(|daemon| daemon.on == *machine).collect::<Vec<_>>();
-    let wanted = mine.into_iter().map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();
+    let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();
     let (home, architecture) = destination(connection, machine).await?;
     let on = Endpoint::Machine(connection);
     let (found, seen) = tokio::join!(discover_programs(on, Os::Linux.default_path(), &wanted, bound), async {
@@ -81,9 +79,13 @@ pub(super) async fn reconcile(
         }
     }?;
     let wanted = resolve_programs(wanted, &found, &subject).map_err(refused)?;
-    let plan = zirbana_supervisor::jobs::plan(Os::Linux, &prefix, &home, &wanted, &seen, &subject)?;
+    let plan = zirbana_supervisor::jobs::plan(Os::Linux, &prefix, &home, &wanted, &seen, &subject).map_err(|failures| match failures.as_ref().as_slice() {
+        [SupervisorError::Refused(refusals)] => refused(refusals.clone()),
+        _ => failures.into(),
+    })?;
     let needed = wanted.iter().filter_map(|daemon| matches!(daemon.keep.ready, Some(Ready::Probe { .. })).then_some(daemon.scope)).collect::<BTreeSet<_>>();
-    stream::iter(needed).map(Ok).try_for_each(async |scope| engine(connection, machine, &home, &architecture, scope, executable).await.map(drop)).await?;
+    let failures = stream::iter(needed).filter_map(async |scope| engine(connection, machine, &home, &architecture, scope, executable).await.err()).collect::<Vec<_>>().await;
+    NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors)))?;
 
     Ok(plan.apply(on, &home, bound).await?)
 }
@@ -109,6 +111,7 @@ async fn engine(connection: &Connection, machine: &Id<{ Kind::Machine }>, home: 
         mkdir -p -- "${path%/*}"
         staged=$(mktemp "${path%/*}/.engine.XXXXXX")
         trap 'rm -f -- "$staged"' EXIT
+        trap 'exit 1' HUP INT TERM
         if command -v zirbana >/dev/null && test "$(zirbana --version)" = "zirbana $version"; then
             cp -- "$(command -v zirbana)" "$staged"
         else
@@ -129,7 +132,7 @@ async fn engine(connection: &Connection, machine: &Id<{ Kind::Machine }>, home: 
         Scope::User => Privilege::Login,
         Scope::System => Privilege::Root,
     };
-    let test = [OsStr::new("test"), OsStr::new("-x"), copy.as_os_str()];
+    let test = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(r#"test -f "$1" && test -x "$1""#), OsStr::new("sh"), copy.as_os_str()];
     let present = connection.run(test, &[], privilege).await?;
     match present.status {
         0 => (),
@@ -142,6 +145,7 @@ async fn engine(connection: &Connection, machine: &Id<{ Kind::Machine }>, home: 
         }
         _ => drop(present.require_success(connection.host(), || format!("test -x {}", copy.display()))?),
     }
+    zirbana_supervisor::jobs::recover(on, home, &housekeeping(scoped), NonZero::<usize>::MIN).await?;
     let install = Install::observe(on, scoped, false).await?;
     install.timer.apply(on, home).await?;
     Ok(copy)

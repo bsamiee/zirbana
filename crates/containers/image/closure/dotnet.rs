@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_with::{BorrowCow, DisplayFromStr, Map, serde_as};
 
-use crate::closure::{Closure, Evaluation, Images, Input, join, spell_path};
+use crate::closure::{Closure, Evaluation, Images, Input, join, join_within, spell_path};
 use crate::error::ImageError;
 use crate::recipe::in_repo;
 
@@ -115,7 +115,10 @@ where E: From<ImageError> {
         })
     });
     fn folder(path: &str) -> &str { Path::new(path).parent().and_then(Path::to_str).unwrap_or_default() }
-    fn held<'text>(repo: &str, text: &'text str) -> Option<&'text str> { Path::new(text).strip_prefix(repo).ok().and_then(Path::to_str) }
+    fn held(repo: &str, text: &str) -> Option<String> {
+        let within = Path::new(text).strip_prefix(repo).ok().and_then(Path::to_str)?;
+        join_within("", within).ok().filter(|path| !path.is_empty())
+    }
     fn evaluation<'snap>(image: &'static str, files: BTreeMap<&'snap str, &'snap [u8]>, root: &str, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'snap> {
         Evaluation { image, files, workdir: in_repo(root), command: iter::chain(["sh", "-c", script, "sh"].map(str::to_owned), arguments).collect() }
     }
@@ -131,38 +134,40 @@ where E: From<ImageError> {
         None => ("", None),
     };
     snapshot.contains_key(&project).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(root) })?;
-    let band = |(major, minor, patch): (u64, u64, u64)| (major, minor, patch / 100);
+    let band = |version: &Version| (version.major, version.minor, version.patch / 100);
     let [newest, ..] = SDKS;
     let images = match global {
         None => Ok(newest),
         Some((path, Sdk { version: Some(wanted), roll_forward, allow_prerelease })) => {
             let roll = roll_forward.unwrap_or(RollForward::Patch);
-            let target = (wanted.major, wanted.minor, wanted.patch);
-            let exact = wanted.pre.is_empty() && wanted.build.is_empty();
+            let target = band(&wanted);
             iter::zip(SDKS, RELEASES.iter())
-                .filter(|(_, release)| allow_prerelease.unwrap_or(true) || release.pre.is_empty())
-                .map(|(images, release)| (images, (release.major, release.minor, release.patch)))
-                .filter(|&(_, pin @ (major, minor, _))| {
-                    pin >= target
+                .filter(|&(_, release)| {
+                    (allow_prerelease.unwrap_or(true) || release.pre.is_empty())
+                        && release.cmp_precedence(&wanted).is_ge()
                         && match roll {
-                            RollForward::Disable => pin == target && exact,
-                            RollForward::Patch | RollForward::LatestPatch => band(pin) == band(target),
-                            RollForward::Feature | RollForward::LatestFeature => (major, minor) == (wanted.major, wanted.minor),
-                            RollForward::Minor | RollForward::LatestMinor => major == wanted.major,
+                            RollForward::Disable => *release == wanted,
+                            RollForward::Patch | RollForward::LatestPatch => band(release) == target,
+                            RollForward::Feature | RollForward::LatestFeature => (release.major, release.minor) == (wanted.major, wanted.minor),
+                            RollForward::Minor | RollForward::LatestMinor => release.major == wanted.major,
                             RollForward::Major | RollForward::LatestMajor => true,
                         }
                 })
-                .max_by_key(|&(_, pin)| match roll {
-                    RollForward::Disable | RollForward::Patch => (pin == target && exact, Reverse((0, 0, 0)), pin),
-                    RollForward::Feature | RollForward::Minor | RollForward::Major => (false, Reverse(band(pin)), pin),
-                    RollForward::LatestPatch | RollForward::LatestFeature | RollForward::LatestMinor | RollForward::LatestMajor => (false, Reverse((0, 0, 0)), pin),
+                .max_by_key(|&(_, release)| {
+                    let exact = *release == wanted;
+                    match roll {
+                        RollForward::Disable | RollForward::Patch => (exact, Reverse((0, 0, 0)), release),
+                        RollForward::Feature | RollForward::Minor | RollForward::Major => (exact, Reverse(band(release)), release),
+                        RollForward::LatestPatch | RollForward::LatestFeature | RollForward::LatestMinor | RollForward::LatestMajor => (false, Reverse((0, 0, 0)), release),
+                    }
                 })
                 .map(|(images, _)| images)
                 .ok_or_else(|| ImageError::Unrolled { path: PathBuf::from(path), version: wanted, roll })
         }
         Some((path, Sdk { version: None, roll_forward, allow_prerelease })) => match roll_forward.unwrap_or(RollForward::LatestMajor) {
             RollForward::LatestMajor => iter::zip(SDKS, RELEASES.iter())
-                .find(|(_, release)| allow_prerelease.unwrap_or(true) || release.pre.is_empty())
+                .filter(|&(_, release)| allow_prerelease.unwrap_or(true) || release.pre.is_empty())
+                .max_by(|&(_, left), &(_, right)| left.cmp_precedence(right))
                 .map(|(images, _)| images)
                 .ok_or_else(|| ImageError::Unversioned { path: PathBuf::from(path), roll: RollForward::LatestMajor }),
             roll @ (RollForward::Disable
@@ -182,7 +187,7 @@ where E: From<ImageError> {
         let Graph { restore } = zirbana_document::wire::read(&printed).map_err(|source| ImageError::Json { input: Input::Graph(PathBuf::from(&project)), source })?;
         restore
             .into_iter()
-            .map(|(key, IgnoredAny)| held(&repo, &key).map(str::to_owned).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(key.into_owned()), root: PathBuf::from(root) }))
+            .map(|(key, IgnoredAny)| held(&repo, &key).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(key.into_owned()), root: PathBuf::from(root) }))
             .collect::<Result<BTreeSet<_>, _>>()?
     };
     projects.contains(&project).then_some(()).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(root) })?;
@@ -194,12 +199,12 @@ where E: From<ImageError> {
             iter::chain([join(folder(member), "packages.lock.json")], name.map(|name| join(folder(member), &format!("packages.{name}.lock.json"))))
         })
         .filter(|path| snapshot.contains_key(path));
-    let hosted = evaluated.keys().copied().filter(|&path| is_host(path) && covers(folder(path))).collect::<Vec<_>>();
     let files = {
         let preprocessed = run(evaluation(images.build, evaluated, root, PREPROCESS, projects.iter().map(|member| in_repo(member)))).await?;
         let preprocessed = str::from_utf8(&preprocessed).map_err(|source| ImageError::Text { input: Input::Preprocessed(PathBuf::from(root)), source })?;
-        let imported = imports(preprocessed).filter_map(|line| held(&repo, line)).filter(|&path| !projects.contains(path) && snapshot.contains_key(path));
-        iter::chain(hosted, imported).map(str::to_owned).chain(locks).collect()
+        let imported = imports(preprocessed).filter_map(|line| held(&repo, line)).filter(|path| !projects.contains(path) && snapshot.contains_key(path));
+        let hosted = snapshot.keys().map(String::as_str).filter(|&path| is_host(path) && covers(folder(path)));
+        iter::chain(hosted.map(str::to_owned), imported).chain(locks).collect()
     };
     let sources = projects.iter().map(|member| folder(member).to_owned()).collect();
     Ok(Closure { root: root.to_owned(), files, manifests: projects, sources, stubs: BTreeSet::new(), installed: true, images })

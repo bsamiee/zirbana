@@ -95,6 +95,9 @@ impl<Stdout, Stderr> Outputs<Stdout, Stderr> {
 
     #[must_use]
     pub const fn any_closed(&self) -> bool { self.stdout.is_closed() || self.stderr.is_closed() }
+
+    #[must_use]
+    pub const fn all_closed(&self) -> bool { self.stdout.is_closed() && self.stderr.is_closed() }
 }
 
 impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> Outputs<Stdout, Stderr> {

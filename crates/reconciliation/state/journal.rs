@@ -1,5 +1,4 @@
 use core::fmt;
-use core::mem::discriminant;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
@@ -386,24 +385,30 @@ impl Journal {
         self.latest_where(target, |id, operation| id.action == action && operation.settlement.is_none())
     }
 
-    pub fn intend(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Result<Uuid, StateFailure> {
+    pub fn intend(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Result<Uuid, StateFailure> { self.begin(id, at, machine, None) }
+
+    pub(super) fn begin(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>, receipt: Option<NativeReceipt>) -> Result<Uuid, StateFailure> {
+        if self.0.get(&id.revision.id).and_then(|entries| entries.first()).is_some_and(|(prior, _)| prior.revision != id.revision) {
+            return Err(conflict(id, JournalConflict::Revision));
+        }
         match self.get(id) {
-            Some(held) if held.machine == machine => Ok(held.request),
-            Some(_) => Err(conflict(id, JournalConflict::Placement)),
+            Some(held) if held.machine != machine => Err(conflict(id, JournalConflict::Placement)),
+            Some(held) if receipt.as_ref().is_none_or(|prior| held.receipts.contains(prior)) => Ok(held.request),
+            Some(held) => {
+                let request = held.request;
+                self.record(id, receipt, None).map(|()| request)
+            }
             None => match self.latest_where(&id.target, |prior, operation| id.exclusive() && prior.exclusive() && operation.settlement.is_none()) {
                 Some((prior, operation)) => Err(conflict(id, JournalConflict::Pending { request: operation.request, prior: Box::new(prior.clone()) })),
                 None => {
-                    let request = Uuid::new_v4();
-                    self.0.entry(id.revision.id).or_default().push((id.clone(), Operation { request, at, machine, receipts: Vec::new(), settlement: None }));
+                    let mut operation = Operation { request: Uuid::new_v4(), at, machine, receipts: Vec::new(), settlement: None };
+                    apply_record(&mut operation, id, receipt, None)?;
+                    let request = operation.request;
+                    self.0.entry(id.revision.id).or_default().push((id.clone(), operation));
                     Ok(request)
                 }
             },
         }
-    }
-
-    pub(super) fn begin(&mut self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>, receipt: Option<NativeReceipt>) -> Result<Uuid, StateFailure> {
-        let request = self.intend(id, at, machine)?;
-        self.record(id, receipt, None).map(|()| request)
     }
 
     pub fn receive(&mut self, id: &OperationId, receipt: NativeReceipt) -> Result<(), StateFailure> { self.record(id, Some(receipt), None) }
@@ -416,22 +421,25 @@ impl Journal {
 
     fn record(&mut self, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
         let held = self.0.get_mut(&id.revision.id).into_iter().flatten().find_map(|(held, operation)| (held == id).then_some(operation));
-        let Operation { receipts, settlement: settled, .. } = held.ok_or_else(|| conflict(id, JournalConflict::Missing))?;
-        let completion = receipt.as_ref().or(receipts.last()).and_then(|evidence| evidence.completes(id));
-        let advances = receipt.as_ref().is_some_and(|next| {
-            let current = receipts.iter().rfind(|prior| settlement.is_some() || discriminant(*prior) == discriminant(next));
-            settled.is_none() && completion.is_some() && current != Some(next) && receipts.iter().all(|prior| next.follows(prior))
-        });
-        (advances || receipt.as_ref().is_none_or(|next| receipts.contains(next))).ok_or_else(|| conflict(id, JournalConflict::Receipt))?;
-        let settles = settlement.as_ref().is_none_or(|next| match settled {
-            Some(prior) => prior.outcome == next.outcome,
-            None => completion == Some(true) || next.outcome != OperationOutcome::Applied,
-        });
-        settles.ok_or_else(|| conflict(id, JournalConflict::Outcome))?;
-        receipts.extend(receipt.filter(|_| advances));
-        *settled = settled.take().or(settlement);
-        Ok(())
+        apply_record(held.ok_or_else(|| conflict(id, JournalConflict::Missing))?, id, receipt, settlement)
     }
+}
+
+fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
+    let advance = receipt.filter(|next| receipts.last() != Some(next));
+    if let Some(next) = &advance
+        && (settled.is_some() || next.completes(id).is_none() || !receipts.iter().all(|prior| next.follows(prior)))
+    {
+        return Err(conflict(id, JournalConflict::Receipt));
+    }
+    let settles = settlement.as_ref().is_none_or(|next| match settled {
+        Some(prior) => prior.outcome == next.outcome,
+        None => next.outcome != OperationOutcome::Applied || advance.as_ref().or_else(|| receipts.last()).and_then(|last| last.completes(id)) == Some(true),
+    });
+    settles.ok_or_else(|| conflict(id, JournalConflict::Outcome))?;
+    receipts.extend(advance);
+    *settled = settled.take().or(settlement);
+    Ok(())
 }
 
 fn conflict(id: &OperationId, issue: JournalConflict) -> StateFailure { StateFailure::Operation { id: Box::new(id.clone()), issue } }

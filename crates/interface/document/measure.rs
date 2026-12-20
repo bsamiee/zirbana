@@ -65,6 +65,9 @@ impl FromStr for Days {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         const DAY: u64 = 86_400;
+        if let Some(days) = s.strip_suffix('d').and_then(|count| count.parse().ok()) {
+            return Ok(Self(days));
+        }
         let length = length(s, Rule::Days)?.unsigned_abs();
         let whole = (length.subsec_nanos() == 0 && length.as_secs().is_multiple_of(DAY)).then_some(length.as_secs() / DAY);
         whole.and_then(NonZero::new).map(Self).ok_or_else(|| Refusal::Value { rule: Rule::Days, found: s.to_owned() })
@@ -110,7 +113,8 @@ fn unsaturated(text: &str) -> Option<u64> {
 }
 
 fn length(text: &str, rule: Rule) -> Result<SignedDuration, Refusal> {
-    match text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())) {
+    let parsed = text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).or_else(|_| text.parse());
+    match parsed {
         Ok(length) if length.is_positive() && length.subsec_nanos() % 1_000 == 0 => Ok(length),
         Ok(_) | Err(_) => Err(Refusal::Value { rule, found: text.to_owned() }),
     }

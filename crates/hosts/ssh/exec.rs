@@ -9,9 +9,9 @@ use std::sync::Arc;
 use bytes::{Buf, Bytes};
 use russh::client::{Config, Msg};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::OwnedSemaphorePermit;
-use tokio_util::sync::ReusableBoxFuture;
+use tokio_util::sync::{ReusableBoxFuture, WaitForCancellationFutureOwned};
 
 use crate::connection::Connection;
 use crate::error::{SignalExit, SshError, Unended};
@@ -116,8 +116,10 @@ impl Connection {
         let (mut read, mut channel) = self.command_session(command).await?;
         let write = channel.write.clone();
         let sending = async {
-            let sent = input(&write).await;
-            sent.and(write.eof().await)
+            match input(&write).await {
+                Ok(()) => write.eof().await,
+                Err(source) => Err(source),
+            }
         };
         let mut receiving = core::pin::pin!(async {
             let (mut stdout, mut stderr, mut completion) = (Vec::new(), Vec::new(), Completion::Open);
@@ -136,9 +138,13 @@ impl Connection {
         tokio::select! {
             biased;
             outcome = &mut receiving => outcome,
-            sent = sending => match (sent, receiving.await) {
-                (Err(source), Err(SshError::Unended { reason: Unended::Statusless, said, .. })) if said.is_empty() => Err(self.failure("send command input", source)),
-                (_, outcome) => outcome,
+            sent = sending => match sent {
+                Ok(()) => receiving.await,
+                Err(source) if !self.is_closed() => Err(self.failure("send command input", source)),
+                Err(source) => match receiving.await {
+                    Err(SshError::Unended { reason: Unended::Statusless, said, .. }) if said.is_empty() => Err(self.failure("send command input", source)),
+                    outcome => outcome,
+                },
             }
         }
     }
@@ -271,7 +277,7 @@ pub struct Process {
 }
 
 enum ProcessInput {
-    Open(Pin<Box<dyn AsyncWrite + Send>>),
+    Open { write: Pin<Box<dyn AsyncWrite + Send>>, ended: Pin<Box<WaitForCancellationFutureOwned>> },
     Closing(Pin<Box<dyn Future<Output = Result<(), russh::Error>> + Send>>),
     Closed,
 }
@@ -290,7 +296,10 @@ pub enum OutputChunk {
 
 impl Process {
     fn opened(read: SessionReader, channel: ChannelGuard, command: String) -> Self {
-        let input = ProcessInput::Open(Box::pin(channel.write.make_writer()));
+        let input = ProcessInput::Open {
+            write: Box::pin(channel.write.make_writer()),
+            ended: Box::pin(channel.connection.ended().clone().cancelled_owned()),
+        };
         Self {
             channel,
             input,
@@ -328,20 +337,34 @@ impl Process {
     }
 
     pub async fn wait(mut self) -> Result<u32, SshError> {
-        let failure = self.shutdown().await.err();
-        core::future::poll_fn(|cx| self.poll_finished(cx)).await.and_then(|status| match failure {
+        let status = core::future::poll_fn(|cx| self.poll_closing(cx)).await?;
+        match self.shutdown_error.take() {
             Some(source) if status == 0 => Err(SshError::Input { host: self.channel.connection.host().to_owned(), command: self.command, source }),
             _ => Ok(status),
-        })
+        }
     }
 
     pub async fn wait_success(mut self) -> Result<(), SshError> {
-        let failure = self.shutdown().await.err();
-        let status = core::future::poll_fn(|cx| self.poll_finished(cx)).await?;
+        let status = core::future::poll_fn(|cx| self.poll_closing(cx)).await?;
+        let failure = self.shutdown_error.take();
         self.success(status).and_then(|()| match failure {
             Some(source) => Err(SshError::Input { host: self.channel.connection.host().to_owned(), command: self.command, source }),
             None => Ok(()),
         })
+    }
+
+    fn poll_closing(&mut self, cx: &mut Context<'_>) -> Poll<Result<u32, SshError>> {
+        let finished = self.poll_finished(cx);
+        if self.channel.closed {
+            self.input = ProcessInput::Closed;
+            return finished;
+        }
+        if !matches!(self.input, ProcessInput::Closed)
+            && let Poll::Ready(result) = Pin::new(&mut *self).poll_shutdown(cx)
+        {
+            self.shutdown_error = result.err();
+        }
+        Poll::Pending
     }
 
     fn success(&mut self, status: u32) -> Result<(), SshError> {
@@ -408,12 +431,10 @@ impl AsyncRead for Process {
                     Some(OutputChunk::Stderr(_)) | None => (),
                 },
                 (_, _, true, true, false) => {
-                    if !matches!(self.input, ProcessInput::Closed) && !self.channel.closed {
-                        self.shutdown_error = ready!(self.as_mut().poll_shutdown(cx)).err();
-                    }
-                    let completion = ready!(self.poll_finished(cx));
+                    let completion = ready!(self.poll_closing(cx));
+                    let failure = self.shutdown_error.take();
                     self.reported = true;
-                    break Poll::Ready(completion.and_then(|status| self.success(status)).map_err(io::Error::other).and(self.shutdown_error.take().map_or(Ok(()), Err)));
+                    break Poll::Ready(completion.and_then(|status| self.success(status)).map_err(io::Error::other).and(failure.map_or(Ok(()), Err)));
                 }
             }
         }
@@ -422,17 +443,23 @@ impl AsyncRead for Process {
 
 impl AsyncWrite for Process {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        let closed = self.channel.closed;
+        let closed = self.channel.closed || self.channel.connection.is_closed();
         match (bytes, &mut self.input, closed) {
             ([], _, _) => Poll::Ready(Ok(0)),
-            (_, ProcessInput::Open(write), false) => write.as_mut().poll_write(cx, bytes),
+            (_, ProcessInput::Open { write, ended }, false) => match write.as_mut().poll_write(cx, bytes) {
+                Poll::Pending => match ended.as_mut().poll(cx) {
+                    Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                    Poll::Pending => Poll::Pending,
+                },
+                Poll::Ready(sent) => Poll::Ready(sent),
+            },
             (_, _, _) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.input {
-            ProcessInput::Open(write) => write.as_mut().poll_flush(cx),
+            ProcessInput::Open { write, .. } => write.as_mut().poll_flush(cx),
             ProcessInput::Closing(_) | ProcessInput::Closed => Poll::Ready(Ok(())),
         }
     }
@@ -443,7 +470,7 @@ impl AsyncWrite for Process {
         }
         loop {
             match &mut self.input {
-                ProcessInput::Open(_) => {
+                ProcessInput::Open { .. } => {
                     let write = self.channel.write.clone();
                     self.input = ProcessInput::Closing(Box::pin(async move { write.eof().await }));
                 }

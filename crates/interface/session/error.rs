@@ -1,3 +1,4 @@
+use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
@@ -6,11 +7,20 @@ use std::path::PathBuf;
 use crate::Label;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
 pub struct Refusal {
     pub code: i32,
     pub message: String,
     pub data: Option<String>,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { code, message, data } = self;
+        match data {
+            Some(details) => write!(output, "{code}: {message} ({details})"),
+            None => write!(output, "{code}: {message}"),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +53,8 @@ pub enum SessionError {
     Encode(#[from] serde_json::Error),
     #[error("the fixture session lost its lease")]
     LeaseLost(#[source] Box<Self>),
+    #[error("the session could not admit its initial hold")]
+    Admission(#[source] Box<Self>),
     #[error("the session startup timed out after {timeout:?}")]
     StartupTimeout { timeout: Duration },
     #[error("the session connection timed out after {timeout:?}")]

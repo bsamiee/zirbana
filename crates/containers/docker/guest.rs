@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
@@ -129,6 +130,11 @@ pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) 
         None => Guest::Make,
         Some(printed) => {
             let Listed { status, cpus: listed, memory: held, param: Param { release } } = read(printed)?;
+            let running = match status {
+                Status::Running => true,
+                Status::Stopped | Status::Broken => false,
+                Status::Installing => return Err(DockerError::GuestInstalling { instance: LIMA_INSTANCE }),
+            };
             let Docker { cpus, memory, start: _ } = docker;
             let edits = [
                 cpus.filter(|count| count.get() != listed).map(|count| format!(".cpus = {count}")),
@@ -138,11 +144,6 @@ pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) 
                     Ok(_) | Err(semver::Error { .. }) => Some(format!(".param.release = \"{RELEASE}\"")),
                 },
             ];
-            let running = match status {
-                Status::Running => true,
-                Status::Stopped | Status::Broken => false,
-                Status::Installing => return Err(DockerError::GuestInstalling { instance: LIMA_INSTANCE }),
-            };
             Guest::Made { running, edits: edits.into_iter().flatten().try_into_nonempty_iter().map(NonEmptyIterator::collect) }
         }
     };
@@ -199,7 +200,7 @@ pub async fn listing(home: &Path, path: &OsStr) -> Result<Option<Vec<u8>>, Docke
             return Err(DockerError::GuestRunner { instance, runner });
         }
         let mut command = limactl(home, path)?;
-        let output = command.args(["list", "--format", "json", LIMA_INSTANCE]).output().await?;
+        let output = command.args(["list", "--format", "json", LIMA_INSTANCE]).output().await.map_err(|source| unrun(&command, source))?;
         ended(&command, output.status, &output.stderr)?;
         Ok((!output.stdout.trim_ascii().is_empty()).then_some(output.stdout))
     } else {
@@ -237,7 +238,7 @@ pub async fn carried(guest: &Guest, file: &str, home: &Path, path: &OsStr) -> Re
     };
     let ran = async |step: &[&str]| {
         let mut command = limactl(home, path)?;
-        let mut child = command.args(step).stdin(input()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut child = command.args(step).stdin(input()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|source| unrun(&command, source))?;
         let fed = OptionFuture::from(child.stdin.take().map(async move |mut stdin| stdin.write_all(file.as_bytes()).await));
         let (output, written) = future::join(child.wait_with_output(), fed).await;
         let output = output?;
@@ -261,10 +262,12 @@ fn limactl(home: &Path, path: &OsStr) -> Result<Command, DockerError> {
     let mut command = Command::new(EngineHome::User(home).path(Location::Limactl));
     command
         .env("LIMA_HOME", EngineHome::User(home).path(Location::Directory(Directory::Lima)))
-        .env("PATH", env::join_paths(iter::chain([bin.clone()], env::split_paths(path))).map_err(|source| DockerError::InvalidSearchPath { path: bin, source })?)
+        .env("PATH", env::join_paths(iter::chain([bin.clone()], env::split_paths(path).filter(|entry| !entry.as_os_str().is_empty()))).map_err(|source| DockerError::InvalidSearchPath { path: bin, source })?)
         .stdin(Stdio::null())
         .kill_on_drop(true);
     Ok(command)
 }
+
+fn unrun(command: &Command, source: io::Error) -> DockerError { DockerError::Unrun { command: format!("{:?}", command.as_std()), source } }
 
 fn ended(command: &Command, status: ExitStatus, stderr: &[u8]) -> Result<(), DockerError> { status.success().ok_or_else(|| DockerError::ended(format!("{:?}", command.as_std()), status, stderr)) }

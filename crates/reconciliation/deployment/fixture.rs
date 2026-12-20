@@ -102,20 +102,21 @@ impl Lease {
                 spelling: &database,
                 extensions: &postgres.extensions,
                 settings: &postgres.settings,
-                folder: files.as_ref().map(|files| Declaration { files, allow: postgres.structure.as_ref().map_or(&[], |structure| structure.allow.as_slice()) }),
+                folder: files.as_ref().zip(postgres.structure.as_ref()).map(|(files, structure)| Declaration { files, allow: &structure.allow }),
                 replicas: FIXTURE_REPLICAS,
                 work: &[],
+                transfers: 0,
                 sender_replicas: &BTreeMap::new(),
             };
             let (changes, failures) = review_databases(docker, &project, &instance, stored, &[share], bound).await?;
             NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
-            let (_, failures) = reconcile_databases(docker, &project, &instance, stored, &changes, bound).await?;
-            NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
+            let (_, rejected) = reconcile_databases(docker, &project, &instance, stored, &changes, bound).await?;
+            NEVec::try_from_vec(rejected).map_or(Ok(()), Err)?;
             record.instances.remove(&instance).ok_or_else(|| DeploymentError::from(unrecorded()))
         };
-        let mut lease = Self { allocation: dedicated.then(|| Allocation::Server(project.clone())), docker: docker.clone(), runtime, bound };
+        let mut lease = Self { allocation: None, docker: docker.clone(), runtime, bound };
         let prepared = async {
-            let server = Box::pin(fixture_server(docker, engine, &project, &instance, (category, member, machine), &installation, bound)).await?;
+            let server = Box::pin(fixture_server(docker, engine, (&project, &instance), (category, member, machine), &installation, bound, dedicated.then_some(&mut lease.allocation))).await?;
             if dedicated {
                 let server = provisioned(server).await?;
                 let login = |role| match server.shares.get(role) {
@@ -125,12 +126,12 @@ impl Lease {
                 let connection = Connection::Database { spelling: &database, password: login(database.as_str())?, reader: login(reader.as_str())? };
                 Ok(outputs(connection, category, &instance, member, &server.ports)?)
             } else {
-                let address = postgres_address(&instance, &server)?;
-                let template = templated(address, &database).await?;
+                let origin = postgres_address(&instance, &server)?;
+                let template = templated(origin, &database).await?;
                 let server = match template {
                     Template::Marked => server,
                     Template::Absent | Template::Unmarked => {
-                        OptionFuture::from((template == Template::Unmarked).then(async || fixed(address, Fixture::Unmade { database: &database }).await)).await.transpose()?;
+                        OptionFuture::from((template == Template::Unmarked).then(async || fixed(origin, Fixture::Unmade { database: &database }).await)).await.transpose()?;
                         let server = provisioned(server).await?;
                         fixed(postgres_address(&instance, &server)?, Fixture::Template { database: &database }).await?;
                         server
@@ -140,11 +141,11 @@ impl Lease {
                 let address = postgres_address(&instance, &server)?;
                 let copy = format!("{database}_{}", numbered(address).await?);
                 let mut random = UnwrapErr(SysRng);
-                let (password, reader) = (draw(Generated::Password, &mut random), draw(Generated::Password, &mut random));
-                let connection = Connection::Database { spelling: &copy, password: &password, reader: &reader };
+                let (password, reader_password) = (draw(Generated::Password, &mut random), draw(Generated::Password, &mut random));
+                let connection = Connection::Database { spelling: &copy, password: &password, reader: &reader_password };
                 let values = outputs(connection, category, &instance, member, &server.ports)?;
                 lease.allocation = Some(Allocation::Database { copy: copy.clone(), instance: instance.clone(), server: server.clone() });
-                let result = fixed(address, Fixture::Copy { settings: &postgres.settings, database: &copy, template: &database, password: &password, reader: &reader }).await;
+                let result = fixed(address, Fixture::Copy { settings: &postgres.settings, database: &copy, template: &database, password: &password, reader: &reader_password }).await;
                 match result {
                     Ok(()) => Ok(values),
                     Err(failure) => {
@@ -204,11 +205,11 @@ pub(crate) async fn source_root(home: &Path) -> io::Result<PathBuf> {
 async fn fixture_server(
     docker: &Docker,
     home: EngineHome<'_>,
-    project: &Project,
-    instance: &Name,
+    (project, instance): (&Project, &Name),
     (category, member, machine): (Category, Member, MachineForm),
     installation: &Installation,
     bound: NonZero<usize>,
+    mut allocation: Option<&mut Option<Allocation>>,
 ) -> Result<Instance, DeploymentError> {
     let (daemon, observed) = tokio::join!(observe_daemon(docker), observe_project(docker, project, bound));
     let (daemon, observed) = Validated::from(daemon).map2(observed.map_or_else(Validated::Fail, Validated::Good), |daemon, observed| (daemon, observed)).ok()?;
@@ -247,20 +248,21 @@ async fn fixture_server(
     let pinned = Image::resolve(installation.image());
     let unrecorded = || PlanError::Unrecorded { instance: instance.clone() };
     let mut first = Some(observed);
-    let mut applied = apply_with_ports(docker, &daemon, slice::from_ref(instance), bound, fresh, async |docker, daemon, refusing: &BTreeSet<NonZero<u16>>, previous| {
-        let observed = match first.take() {
+    let mut applied = apply_with_ports(docker, &daemon, slice::from_ref(instance), bound, fresh, async |client, engine, refusing: &BTreeSet<NonZero<u16>>, prior| {
+        let live = match first.take() {
             Some(seen) => seen,
-            None => observe_project(docker, project, bound).await?,
+            None => observe_project(client, project, bound).await?,
         };
-        let (record, _) = assign_ports(previous, ports(member).iter().map(|&port| (instance, port)), &published(&observed.containers), refusing)?;
+        let (record, _) = assign_ports(prior, ports(member).iter().map(|&port| (instance, port)), &published(&live.containers), refusing)?;
         let stored = record.instances.get(instance).ok_or_else(unrecorded)?;
-        let mut services = machine.services(instance, ServiceMode::Fixture, &stored.secrets).map_err(|secrets| DeploymentError::Undrawn { instance: instance.clone(), secrets })?;
+        let mut services = machine.services(instance, ServiceMode::Fixture, &stored.secrets).map_err(|missing| DeploymentError::Undrawn { instance: instance.clone(), secrets: missing })?;
         installation.configure(services.first_mut(), &BTreeMap::new()).map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
         let held = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services, ports: &stored.ports }];
         let (flags, upload) = crate::services::fronted(&held)?;
-        let staged = parts(project, held, &[], daemon, &flags, &upload, PartLifetime::Session(home))?;
-        let steps = zirbana_docker::rollout::planned(project, &[], &staged, &observed)?;
-        Ok((record, Operations { images: select_acquisitions(&steps, [&pinned]), steps, reloads: Vec::new(), volumes: Vec::new(), handovers: Default::default() }))
+        let staged = parts(project, held, &[], engine, &flags, &upload, PartLifetime::Session(home))?;
+        let steps = zirbana_docker::rollout::planned(project, &[], &staged, &live)?;
+        allocation.take().into_iter().for_each(|slot| *slot = Some(Allocation::Server(project.clone())));
+        Ok((record, Operations { images: select_acquisitions(&steps, [&pinned]), steps, reloads: Vec::new(), volumes: Vec::new(), handovers: BTreeSet::new() }))
     })
     .await?;
     applied.effects?;

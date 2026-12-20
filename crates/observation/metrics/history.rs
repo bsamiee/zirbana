@@ -74,10 +74,12 @@ pub struct Notification {
 
 impl History {
     pub async fn open(path: &Path, retention: Retention) -> Result<Self, HistoryFailure> {
-        let options = SqliteConnectOptions::new().filename(path);
+        let failed = |source| HistoryFailure::Open { path: path.to_owned(), source };
+        let file = std::path::absolute(path).map_err(|source| failed(source.into()))?;
+        let options = SqliteConnectOptions::new().filename(file);
         let writable = options.clone().create_if_missing(true).auto_vacuum(SqliteAutoVacuum::Full).journal_mode(SqliteJournalMode::Wal);
-        let writer = SqlitePoolOptions::new().max_connections(1).connect_with(writable).await?;
-        sqlx::raw_sql(include_str!("history.sql")).execute(&writer).await?;
+        let writer = SqlitePoolOptions::new().max_connections(1).connect_with(writable).await.map_err(failed)?;
+        sqlx::raw_sql(include_str!("history.sql")).execute(&writer).await.map_err(failed)?;
         let readers = SqlitePool::connect_lazy_with(options.read_only(true));
         Ok(Self { access: Access::Writable { writer, readers, retention } })
     }
@@ -163,33 +165,41 @@ impl History {
     }
 
     pub(crate) fn selected(&self, at: Timestamp, query: &Query) -> impl Stream<Item = Result<Recorded, HistoryFailure>> {
-        stream::iter(self.readers())
-            .flat_map(move |readers| {
-                sqlx::query(
-                    "
+        let resource = query
+            .resource
+            .values()
+            .filter_map(|value| match value {
+                Value::StringValue(text) if !text.is_empty() && !text.contains('\0') => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        stream::iter(self.readers().map(|readers| {
+            sqlx::query(
+                "
             SELECT sequence, received, signal, payload FROM observations
             WHERE sequence < ?1 AND received <= ?2 AND ifnull(first_measurement, received) <= ?3 AND ifnull(last_measurement, received) >= ?4
               AND (json_array_length(?5) = 0 OR signal IN (SELECT value FROM json_each(?5)))
               AND ifnull(instr(payload, ?6), TRUE)
-              AND NOT EXISTS (SELECT 1 FROM json_each(?7) WHERE NOT instr(payload, CAST(value ->> 'stringValue' AS BLOB)))
+              AND NOT EXISTS (SELECT 1 FROM json_each(?7) WHERE NOT instr(payload, CAST(value AS BLOB)))
             ORDER BY sequence DESC
             ",
-                )
-                .bind(query.before.unwrap_or(i64::MAX))
-                .bind(time_key(at))
-                .bind(time_key(*query.range.end()))
-                .bind(time_key(*query.range.start()))
-                .bind(Json(&query.signals))
-                .bind(query.trace.map(TraceId::to_bytes))
-                .bind(Json(&query.resource))
-                .try_map(|row: SqliteRow| {
-                    let sequence = row.try_get("sequence")?;
-                    stored(&row, sequence).map_err(|source| sqlx::Error::ColumnDecode { index: format!("values of observation {sequence}"), source })
-                })
-                .fetch(readers)
+            )
+            .bind(query.before.unwrap_or(i64::MAX))
+            .bind(time_key(at))
+            .bind(time_key(*query.range.end()))
+            .bind(time_key(*query.range.start()))
+            .bind(Json(&query.signals))
+            .bind(query.trace.map(TraceId::to_bytes))
+            .bind(Json(resource))
+            .try_map(|row: SqliteRow| {
+                let sequence = row.try_get("sequence")?;
+                stored(&row, sequence).map_err(|source| sqlx::Error::ColumnDecode { index: format!("values of observation {sequence}"), source })
             })
-            .err_into()
-            .try_filter_map(async |mut record: Recorded| Ok(record.batch.select(query, record.received).then_some(record)))
+            .fetch(readers)
+        }))
+        .flatten()
+        .err_into()
+        .try_filter_map(async |mut record: Recorded| Ok(record.batch.select(query, record.received).then_some(record)))
     }
 
     pub async fn advance_alert(&self, identity: &str, through: Timestamp, firing: bool, payload: &str) -> Result<(), HistoryFailure> {
@@ -241,8 +251,11 @@ fn stored(row: &SqliteRow, sequence: i64) -> Result<Recorded, BoxDynError> {
 // --- [SELECTION] ------------------------------------------------------------------------
 
 fn measured(start: u64, end: u64, received: Timestamp) -> [Timestamp; 2] {
-    let start = timestamp(start).unwrap_or(received);
-    [start, timestamp(end).map_or(start, |end| end.max(start))]
+    match (timestamp(start), timestamp(end)) {
+        (Some(start), Some(end)) => [start.min(end), start.max(end)],
+        (Some(at), None) | (None, Some(at)) => [at, at],
+        (None, None) => [received, received],
+    }
 }
 
 fn prune<T>(items: &mut Vec<T>, keep: impl FnMut(&mut T) -> bool) -> bool {

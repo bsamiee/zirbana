@@ -19,7 +19,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::{Label, SessionHome, labelled};
-use zirbana_document::catalog::postgres::POOLER;
+use zirbana_document::catalog::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_document::host::paths::{EngineHome, Location};
 use zirbana_session::Client;
 
@@ -138,7 +138,7 @@ async fn identity(url: &str) -> Result<(String, String, String), sqlx::Error> {
 }
 
 async fn presence(connection: &mut PgConnection, names: &Values) -> Result<(bool, bool, bool), sqlx::Error> {
-    let reader = zirbana_document::catalog::postgres::engine_role(&names.database, zirbana_document::catalog::postgres::EngineRole::Reader);
+    let reader = engine_role(&names.database, EngineRole::Reader);
     sqlx::query_as("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1), EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2), EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $3)")
         .bind(&names.database)
         .bind(&names.user)
@@ -188,6 +188,12 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     let own = sqlx::query_as::<_, (i64, f64)>(insert).bind("private").fetch_one(&mut mine).await?;
     let sibling = sqlx::query_as::<_, (i64, f64)>(insert).bind("sibling").fetch_one(&mut other).await?;
     assert_eq!((own, sibling), ((1, 4.0), (1, 4.0)), "both copies have independent identity sequences and the extension operator");
+    let grantees = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT pg_get_userbyid(a.grantee)::text FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.oid = 'notes'::regclass ORDER BY 1",
+    )
+    .fetch_all(&mut mine)
+    .await?;
+    assert_eq!(grantees, [one_names.user.clone(), engine_role(&one_names.user, EngineRole::Reader)]);
     sqlx::query("ALTER TABLE notes ADD COLUMN archived boolean DEFAULT true").execute(&mut mine).await?;
     let column = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attname = 'archived')";
     assert!(!sqlx::query_scalar::<_, bool>(column).fetch_one(&mut other).await?);
@@ -284,8 +290,8 @@ await lines.next();
         .arg("--tsBuildInfoFile")
         .arg(project.path().join("package.tsbuildinfo"))
         .kill_on_drop(true);
-    let compiled = timeout(DEADLINE, compiler.output()).await??;
-    assert!(compiled.status.success(), "{}{}", String::from_utf8_lossy(&compiled.stdout), String::from_utf8_lossy(&compiled.stderr));
+    let output = timeout(DEADLINE, compiler.output()).await??;
+    assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let mut session = session(home.path()).await?;
     let mut test = Command::new("node")
         .arg("fixture.mjs")

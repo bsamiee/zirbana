@@ -124,7 +124,7 @@ impl Delivery {
         blocked(async {
             let host = project.controller(project.directory()?)?;
             let mut run = Run::new("deliver", host.started).with_signals()?;
-            reconcile(&mut run, &host, project.within(), settings, action, |evidence| evidence.print(json)).await
+            Box::pin(reconcile(&mut run, &host, project.within(), settings, action, |evidence| evidence.print(json))).await
         })
     }
 }
@@ -230,7 +230,7 @@ fn workflow(
 
 async fn trigger(action: Option<Action>, branch: &str) -> Result<Trigger, CliError> {
     match (action, env::var("GITHUB_EVENT_NAME").ok().as_deref()) {
-        (Some(Action::Promote), _) => Ok(Trigger::Head),
+        (Some(Action::Promote), _) | (None, None | Some("workflow_dispatch")) => Ok(Trigger::Head),
         (Some(Action::Drift), _) | (None, Some("schedule")) => Ok(Trigger::Drift),
         (Some(Action::Pull { number }), _) => Ok(Trigger::Pull(number)),
         (None, Some(event @ ("pull_request" | "pull_request_target"))) => {
@@ -244,7 +244,6 @@ async fn trigger(action: Option<Action>, branch: &str) -> Result<Trigger, CliErr
             let production = octocrab::params::repos::Reference::Branch(branch.to_owned());
             Ok(if reference == production.full_ref_url() { Trigger::Head } else { Trigger::Ignore })
         }
-        (None, None | Some("workflow_dispatch")) => Ok(Trigger::Head),
         (None, Some(event)) => Err(DeliveryFailure::DeliveryEvent(event.to_owned()).into()),
         (Some(Action::Workflow { .. }), _) => Ok(Trigger::Ignore),
     }
@@ -284,7 +283,7 @@ async fn pull(
             let basis = observed.generations.get(&preview.pull).copied();
             let mut host = trusted.host;
             host.root = source.path().to_owned();
-            let applied = apply_preview(run, trusted.written.project.into_document(), trusted.declaration, environment, &host, template, preview, basis).await?;
+            let applied = Box::pin(apply_preview(run, (trusted.written.project.into_document(), trusted.declaration), environment, &host, template, preview, basis)).await?;
             applied_report(Ok(applied), emit)
         }
         Pull::Retire(promotion) => {
@@ -352,10 +351,10 @@ impl Checkout<'_> {
         run.bounded(async || self.github.pull(branch, number, lifetime, at).await.map_err(CliError::from)).await
     }
 
-    async fn prepare(&self, run: &mut Run, source: ReleaseSource) -> Result<Prepared, CliError> {
+    async fn prepare(&self, run: &mut Run, revision: ReleaseSource) -> Result<Prepared, CliError> {
         let (checkout, host, python) = run
             .bounded(async || {
-                let checkout = self.github.checkout(source, self.credential, self.scratch.path()).await?;
+                let checkout = self.github.checkout(revision, self.credential, self.scratch.path()).await?;
                 let root = checkout.path();
                 let mut host = Host { root: root.to_owned(), ..self.host.clone() };
                 let python = match Language::detect(root).await? {
@@ -406,7 +405,7 @@ impl Checkout<'_> {
 
 impl Prepared {
     async fn state(&self, run: &mut Run, environment: &Name, repository: NonZero<u64>) -> Result<delivery::State, CliError> {
-        run.bounded(async || delivery::state(self.written.document(), environment, &self.host, repository).await.map_err(CliError::from)).await.map_err(|error| self.written.attach(error))
+        run.bounded(async || Box::pin(delivery::state(self.written.document(), environment, &self.host, repository)).await.map_err(CliError::from)).await.map_err(|error| self.written.attach(error))
     }
 }
 
@@ -430,7 +429,7 @@ async fn dependencies(root: &Path, host: &Host, program: &'static str, args: &[&
 }
 
 async fn retire(run: &mut Run, trusted: &Prepared, environment: &Name, active: &ActivePreview, emit: &mut impl FnMut(Evidence<'_>) -> Result<(), CliError>) -> Result<(), CliError> {
-    let applied = retire_preview(run, trusted.written.document(), &trusted.declaration, environment, &trusted.host, active).await?;
+    let applied = Box::pin(retire_preview(run, trusted.written.document(), &trusted.declaration, environment, &trusted.host, active)).await?;
     applied.map_or(Ok(()), |applied| {
         let printed = emit(Evidence::Retired(&applied));
         CliError::multiple(printed.err().into_iter().chain(applied.partial().then_some(CliError::Partial("preview retirement operations"))))

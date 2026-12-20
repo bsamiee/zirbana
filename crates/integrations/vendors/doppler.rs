@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use reqwest::StatusCode;
+use secrecy::zeroize::Zeroize;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_with::{As, BorrowCow};
@@ -42,11 +43,37 @@ impl Config {
             .bearer_auth(token.expose_secret());
         let call = Call::Doppler { project: project.clone(), config: config.clone() };
         match exchange(&call, request).await? {
-            (StatusCode::OK, body) => read::<BTreeMap<String, SecretString>>(&body)
-                .map(|mut names| Secrets { docker_auth_config: names.remove(DOCKER_AUTH_CONFIG), names })
-                .map_err(|source| VendorsError::Undecoded { call, source }),
-            (status, body) =>
-                Err(VendorsError::Answered { call, status, body: read::<Reasons<'_>>(&body).map_or_else(|_| String::from_utf8_lossy(&body).into_owned(), |reasons| reasons.messages.join("; ")) }),
+            (status @ StatusCode::OK, body) => {
+                let decoded = read::<BTreeMap<String, SecretString>>(&body);
+                if let Ok(mut raw) = body.try_into_mut() {
+                    raw.as_mut().zeroize();
+                }
+                let mut names = decoded.map_err(|source| VendorsError::Undecoded { call: call.clone(), source })?;
+                let mismatch = [("DOPPLER_PROJECT", project.as_ref()), ("DOPPLER_CONFIG", config.as_ref())]
+                    .into_iter()
+                    .filter_map(|(key, expected)| {
+                        names
+                            .get(key)
+                            .map(ExposeSecret::expose_secret)
+                            .filter(|&actual| actual != expected)
+                            .map(|actual| format!("{key} was `{actual}`, expected `{expected}`"))
+                    })
+                    .collect::<Vec<_>>();
+                mismatch
+                    .is_empty()
+                    .then(|| Secrets { docker_auth_config: names.remove(DOCKER_AUTH_CONFIG), names })
+                    .ok_or_else(|| VendorsError::Answered { call, status, body: mismatch.join("; ") })
+            }
+            (status, body) => {
+                let said = read::<Reasons<'_>>(&body)
+                    .ok()
+                    .and_then(|reasons| {
+                        let joined = reasons.messages.into_iter().filter(|message| !message.is_empty()).collect::<Vec<_>>().join("; ");
+                        (!joined.is_empty()).then_some(joined)
+                    })
+                    .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+                Err(VendorsError::Answered { call, status, body: said })
+            }
         }
     }
 }

@@ -5,8 +5,8 @@ use aws_sdk_ec2::Client;
 use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::{
     AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, Filter, HttpTokensState, InstanceIpv6Address, InstanceMetadataOptionsRequest, InstanceNetworkInterface,
-    InstanceNetworkInterfaceAssociation, InstanceNetworkInterfaceSpecification, InstancePrivateIpAddress, InstanceStateName, InstanceType, IpSource, Ipv6AddressAttribute, ResourceType, Subnet, Tag,
-    TagSpecification, VolumeType,
+    InstanceNetworkInterfaceAssociation, InstanceNetworkInterfaceSpecification, InstancePrivateIpAddress, InstanceStateName, InstanceType, IpSource, Ipv6AddressAttribute, ResourceType, Subnet,
+    SubnetCidrBlockState, SubnetCidrBlockStateCode, Tag, TagSpecification, VolumeType,
 };
 use aws_types::SdkConfig;
 use aws_types::request_id::RequestId;
@@ -108,7 +108,13 @@ async fn subnet<'native>(client: &Client, spec: &Ec2, launch: &'native Launch, a
     let () = (wanted_vpc.is_none_or(|vpc| found.vpc_id() == Some(vpc))
         && spec.zone.as_deref().is_none_or(|zone| [Subnet::availability_zone_id(found), Subnet::availability_zone(found)].contains(&Some(zone))))
     .then_some(())
-    .ok_or_else(|| sdk(provider, "match the EC2 launch subnet")(format!("{id} is in {:?}/{:?}, expected VPC {wanted_vpc:?} and zone {:?}", found.vpc_id(), found.availability_zone(), spec.zone)))?;
+    .ok_or_else(|| {
+        let actual_vpc = found.vpc_id().unwrap_or("unreported VPC");
+        let actual_zone = found.availability_zone_id().or_else(|| found.availability_zone()).unwrap_or("unreported zone");
+        let expected_vpc = wanted_vpc.unwrap_or("any VPC");
+        let expected_zone = spec.zone.as_deref().unwrap_or("any zone");
+        sdk(provider, "match the EC2 launch subnet")(format!("{id} is in {actual_vpc}/{actual_zone}, expected {expected_vpc}/{expected_zone}"))
+    })?;
     Ok(id)
 }
 
@@ -123,12 +129,14 @@ pub(super) async fn recover(spec: &Ec2, identity: Uuid, config: SdkConfig) -> Re
         .send()
         .try_collect()
         .await
-        .map_err(sdk(Provider::Aws, "recover the EC2 launch"))?;
-    let mut found =
-        reservations.iter().flat_map(|reservation| reservation.instances().iter().filter(|instance| instance.client_token() == Some(token.as_str())).map(move |instance| (reservation, instance)));
-    match (found.next(), found.next()) {
-        (None, None) => Ok(None),
-        (Some((reservation, instance)), None) => {
+        .map_err(aws_error("recover the EC2 launch"))?;
+    match reservations
+        .iter()
+        .flat_map(|reservation| reservation.instances().iter().filter(|instance| instance.client_token() == Some(token.as_str())).map(move |instance| (reservation, instance)))
+        .at_most_one()
+    {
+        Ok(None) => Ok(None),
+        Ok(Some((reservation, instance))) => {
             let id = instance.instance_id().ok_or_else(|| sdk(Provider::Aws, "identify the recovered EC2 instance")(format!("no instance ID for request {token}")))?;
             match instance.state().and_then(|state| state.name()) {
                 Some(InstanceStateName::ShuttingDown | InstanceStateName::Terminated) => Err(sdk(Provider::Aws, "recover a live EC2 allocation")(format!("{id} for request {token} was terminated"))),
@@ -139,7 +147,7 @@ pub(super) async fn recover(spec: &Ec2, identity: Uuid, config: SdkConfig) -> Re
                 }
             }
         }
-        _ => Err(sdk(Provider::Aws, "recover the EC2 launch")(format!("more than one instance has client token {token}"))),
+        Err(_) => Err(sdk(Provider::Aws, "recover the EC2 launch")(format!("more than one instance has client token {token}"))),
     }
 }
 
@@ -198,8 +206,9 @@ pub(super) async fn adopt(spec: &Ec2, id: &str, ownership: Uuid, config: SdkConf
     let tag_value = ownership.to_string();
     match owner(&current) {
         Some(tag) if tag.value() == Some(tag_value.as_str()) => Ok(None),
-        Some(tag) => Err(sdk(Provider::Aws, "adopt the EC2 instance")(format!("{id} already has recorded owner {:?}", tag.value()))),
+        Some(tag) => Err(sdk(Provider::Aws, "adopt the EC2 instance")(format!("{id} already has recorded owner {}", tag.value().unwrap_or("an unreported owner")))),
         None => {
+            reject_terminal(id, current.state().and_then(|state| state.name()), "adopt the EC2 instance")?;
             let response = client.create_tags().resources(id).tags(Tag::builder().key(ALLOCATION_LABEL).value(tag_value).build()).send().await.map_err(aws_mutation("adopt the EC2 instance"))?;
             Ok(Some(Ec2Change::observed(&response, id, ownership, Effect::Adoption)))
         }
@@ -229,7 +238,7 @@ pub(super) async fn power(spec: &Ec2, (id, ownership): (&str, Uuid), running: bo
             let response = client.stop_instances().instance_ids(id).send().await.map_err(aws_mutation("stop the EC2 instance"))?;
             Ok(Some(Ec2Change::observed(&response, id, ownership, Effect::Power(false))))
         }
-        _ => Err(sdk(Provider::Aws, "change the EC2 instance's power state")(format!("{id} is {state:?}"))),
+        _ => Err(sdk(Provider::Aws, "change the EC2 instance's power state")(format!("{id} is {}", state_label(state)))),
     }
 }
 
@@ -237,8 +246,10 @@ pub(super) async fn resize(spec: &Ec2, (id, ownership): (&str, Uuid), config: Sd
     let client = client(spec, &config)?;
     let current = owned(spec, &client, id, ownership).await?;
     let kind = current.instance_type().map(InstanceType::as_str);
-    match current.state().and_then(|state| state.name()) {
-        _ if kind == Some(&spec.instance_type) => Ok(None),
+    let state = current.state().and_then(|state| state.name());
+    reject_terminal(id, state, "resize the EC2 instance")?;
+    match state {
+        _ if kind.is_some_and(|actual| actual.eq_ignore_ascii_case(&spec.instance_type)) => Ok(None),
         Some(InstanceStateName::Stopped) if current.root_device_type() == Some(&DeviceType::Ebs) => {
             let response = client
                 .modify_instance_attribute()
@@ -249,7 +260,7 @@ pub(super) async fn resize(spec: &Ec2, (id, ownership): (&str, Uuid), config: Sd
                 .map_err(aws_mutation("resize the stopped EC2 instance"))?;
             Ok(Some(Ec2Change::observed(&response, id, ownership, Effect::Resize(spec.instance_type.clone()))))
         }
-        state => Err(sdk(Provider::Aws, "resize the EC2 instance")(format!("{id} needs an EBS-backed boot disk and stopped state, found {state:?}"))),
+        _ => Err(sdk(Provider::Aws, "resize the EC2 instance")(format!("{id} needs an EBS-backed boot disk and stopped state, found {}", state_label(state)))),
     }
 }
 
@@ -258,7 +269,8 @@ pub(super) async fn prepare_retirement(spec: &Ec2, (id, ownership): (&str, Uuid)
     let Some(current) = find(&client, id).await? else { return Ok(None) };
     let _zone = location(spec, &current)?;
     match current.state().and_then(|state| state.name()) {
-        Some(InstanceStateName::ShuttingDown | InstanceStateName::Terminated) => Ok(None),
+        Some(InstanceStateName::Terminated) => Ok(None),
+        Some(InstanceStateName::ShuttingDown) => require_owner(&current, id, ownership).map(|()| None),
         _ => {
             require_owner(&current, id, ownership)?;
             persistent_storage(&current)?;
@@ -282,7 +294,7 @@ pub(super) async fn retire(spec: &Ec2, (id, ownership): (&str, Uuid), storage: S
             let response = client.terminate_instances().instance_ids(id).send().await.map_err(aws_mutation("retire the stopped EC2 instance"))?;
             Ok(Some(Ec2Change::observed(&response, id, ownership, Effect::Retirement)))
         }
-        _ => Err(sdk(Provider::Aws, "retire the EC2 instance")(format!("{id} must be stopped, found {state:?}"))),
+        _ => Err(sdk(Provider::Aws, "retire the EC2 instance")(format!("{id} must be stopped, found {}", state_label(state)))),
     }
 }
 
@@ -297,25 +309,19 @@ pub(super) async fn change_ready(spec: &Ec2, receipt: &Ec2Change, config: SdkCon
     let client = client(spec, &config)?;
     let held = existing(&client, &receipt.instance).await?;
     let _zone = location(spec, &held)?;
+    let state = held.state().and_then(|state| state.name());
     match &receipt.effect {
-        Effect::Adoption => {
-            let expected = receipt.owner.to_string();
-            match owner(&held).and_then(Tag::value) {
-                None => Ok(false),
-                Some(owner) if owner == expected => Ok(true),
-                Some(_) => require_owner(&held, &receipt.instance, receipt.owner).map(|()| true),
-            }
-        }
+        Effect::Adoption => match owner(&held).and_then(Tag::value) {
+            None => reject_terminal(&receipt.instance, state, "confirm EC2 instance adoption").map(|()| false),
+            Some(_) => require_owner(&held, &receipt.instance, receipt.owner).map(|()| true),
+        },
         effect => {
             require_owner(&held, &receipt.instance, receipt.owner)?;
+            reject_terminal(&receipt.instance, state, "confirm the EC2 instance change")?;
             Ok(match effect {
-                Effect::Power(running) =>
-                    held.state().and_then(|state| state.name())
-                        == Some(match running {
-                            true => &InstanceStateName::Running,
-                            false => &InstanceStateName::Stopped,
-                        }),
-                Effect::Resize(size) => held.instance_type().is_some_and(|kind| kind.as_str() == size),
+                Effect::Power(true) => state == Some(&InstanceStateName::Running),
+                Effect::Power(false) => state == Some(&InstanceStateName::Stopped),
+                Effect::Resize(size) => held.instance_type().is_some_and(|kind| kind.as_str().eq_ignore_ascii_case(size)),
                 Effect::Storage(disposition) => storage::settled(&held, *disposition),
                 Effect::Adoption | Effect::Retirement => false,
             })
@@ -336,9 +342,6 @@ pub(super) async fn retired(spec: &Ec2, (id, ownership): (&str, Uuid), config: S
     }
 }
 
-fn request_id(response: &impl RequestId, instance: &str) -> Result<String, VendorsError> {
-    response.request_id().map(str::to_owned).ok_or_else(|| sdk(Provider::Aws, "read the EC2 mutation receipt")(format!("{instance} has no EC2 request ID")))
-}
 
 pub(super) async fn find(client: &Client, id: &str) -> Result<Option<aws_sdk_ec2::types::Instance>, VendorsError> {
     let error = aws_error("describe the EC2 instance");
@@ -366,6 +369,15 @@ async fn owned(spec: &Ec2, client: &Client, id: &str, ownership: Uuid) -> Result
     location(spec, &instance)?;
     require_owner(&instance, id, ownership)?;
     Ok(instance)
+}
+
+fn state_label(state: Option<&InstanceStateName>) -> &str { state.map_or("an unreported state", InstanceStateName::as_str) }
+
+fn reject_terminal(id: &str, state: Option<&InstanceStateName>, operation: &'static str) -> Result<(), VendorsError> {
+    match state {
+        Some(terminal @ (InstanceStateName::ShuttingDown | InstanceStateName::Terminated)) => Err(sdk(Provider::Aws, operation)(format!("{id} is {}", terminal.as_str()))),
+        _ => Ok(()),
+    }
 }
 
 fn require_owner(instance: &aws_sdk_ec2::types::Instance, id: &str, ownership: Uuid) -> Result<(), VendorsError> {
@@ -412,7 +424,7 @@ pub(super) async fn observe(spec: &Ec2, id: &str, config: SdkConfig) -> Result<I
             .then(|| client.describe_subnets().set_subnet_ids(Some(ipv6.iter().map(|(subnet, _)| (*subnet).to_owned()).unique().collect())).into_paginator().items().send().try_collect()),
     );
     let (subnets, specification) = future::join(subnets, aws::specification(&client, size, &region)).await;
-    let subnets = subnets.transpose().map_err(sdk(provider, "read the EC2 IPv6 subnets"))?.unwrap_or_default();
+    let subnets = subnets.transpose().map_err(aws_error("read the EC2 IPv6 subnets"))?.unwrap_or_default();
     let hardware = specification.as_ref().map_or_else(Hardware::unread, aws::hardware);
     let cpus = found
         .cpu_options()
@@ -426,6 +438,7 @@ pub(super) async fn observe(spec: &Ec2, id: &str, config: SdkConfig) -> Result<I
         .iter()
         .filter_map(|subnet| {
             let blocks = subnet.ipv6_cidr_block_association_set().iter().filter_map(|block| {
+                (!matches!(block.ipv6_cidr_block_state().and_then(SubnetCidrBlockState::state), Some(SubnetCidrBlockStateCode::Disassociated | SubnetCidrBlockStateCode::Failed))).then_some(())?;
                 let cidr = block.ipv6_cidr_block()?.parse::<Ipv6Net>().ok()?;
                 Some((cidr, block.ipv6_address_attribute(), block.ip_source()))
             });

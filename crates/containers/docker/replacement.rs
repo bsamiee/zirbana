@@ -1,4 +1,5 @@
 use core::fmt;
+use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -19,7 +20,7 @@ use crate::container::Wanted;
 use crate::endpoint::Docker;
 use crate::error::{DockerError, Held, Holder};
 use crate::network::conflicting_ports;
-use crate::project::{Label, Project, belongs, labelled};
+use crate::project::{Label, Project, belongs, labelled, owns_scope};
 use crate::readiness::{ready_at, ready_existing};
 use crate::rollout::{begun, container_labels, create_with_volumes, discarded, gone, identified, inspect_container, installed, physical, retired, same_revision, upload};
 
@@ -43,18 +44,21 @@ impl Replacement {
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> { self.previous().chain([self.incoming()]) }
 
-    fn receipt(&self, previous: &str, retained: bool) -> String { format!("{}.{previous}.{retained}", self.incoming) }
+    fn receipt(&self, previous: &str, retained: bool, started: bool) -> String { format!("{}.{previous}.{retained}.{started}", self.incoming) }
 
-    fn retained(&self, receipt: &str, previous: &str) -> Option<bool> {
-        let (physical, retained) = receipt.strip_prefix(&self.incoming)?.strip_prefix('.')?.split_once('.')?;
+    fn cutover(&self, receipt: &str, previous: &str) -> Option<(bool, Option<bool>)> {
+        let (physical, rest) = receipt.strip_prefix(&self.incoming)?.strip_prefix('.')?.split_once('.')?;
         (physical == previous).then_some(())?;
-        retained.parse().ok()
+        match rest.split_once('.') {
+            Some((retained, started)) => Some((retained.parse().ok()?, Some(started.parse().ok()?))),
+            None => Some((rest.parse().ok()?, None)),
+        }
     }
 
     fn candidate(&self, previous: &str, observed: &Existing) -> bool {
         let labels = container_labels(&observed.inspected);
         match labelled(labels, Label::Cutover) {
-            Some(receipt) => self.retained(receipt, previous).is_some(),
+            Some(receipt) => self.cutover(receipt, previous).is_some(),
             None => observed.revision,
         }
     }
@@ -64,7 +68,8 @@ impl Replacement {
         let (running, stopped) = Validated::from(formerly_running).map2(Validated::from(formerly_stopped), |left, right| (left, right)).ok()?;
         let Some((prior, was_running)) = self.predecessor(running, stopped)? else { return Ok(current) };
         if prior.id != id {
-            return Err(held(&wanted.name, Some(prior.id)).into());
+            let slot = if was_running { &self.running } else { &self.stopped };
+            return Err(held(slot, Some(prior.id)).into());
         }
         if let Some(active) = &current
             && !self.candidate(id, active)
@@ -89,23 +94,30 @@ impl Replacement {
                     let slot = if was_running { &self.running } else { &self.stopped };
                     return Err(held(slot, Some(prior.id)).into());
                 }
-                if let Some(staging) = incoming {
-                    discarded(docker, &staging.id).await?;
-                }
                 if let Some(active) = &canonical
                     && !self.candidate(id, active)
                 {
                     return Err(held(&wanted.name, Some(active.id.clone())).into());
                 }
-                let retained = canonical.as_ref().and_then(|entry| labelled(container_labels(&entry.inspected), Label::Cutover)).and_then(|receipt| self.retained(receipt, id)) == Some(true);
+                let retained = canonical
+                    .as_ref()
+                    .and_then(|entry| labelled(container_labels(&entry.inspected), Label::Cutover))
+                    .and_then(|receipt| self.cutover(receipt, id))
+                    .is_some_and(|(kept, _)| kept);
                 if let Some(candidate) = canonical.as_ref().filter(|entry| entry.revision) {
+                    if let Some(staging) = incoming {
+                        discarded(docker, &staging.id).await?;
+                    }
                     let result = begun(docker, wanted, &candidate.id).await;
-                    return if retain || retained { result } else { self.settled(docker, wanted, (id, was_running), &candidate.id, (result, false)).await };
+                    return self.settled(docker, wanted, (id, was_running), &candidate.id, (result, retain || retained)).await;
                 }
                 if (retain || retained)
                     && let Some(current) = current_id
                 {
                     return Err(held(&wanted.name, Some(current.to_owned())).into());
+                }
+                if let Some(staging) = incoming {
+                    discarded(docker, &staging.id).await?;
                 }
                 self.restore(docker, wanted, id, current_id, was_running).await?;
                 Some((prior, was_running))
@@ -114,6 +126,9 @@ impl Replacement {
                 if let Some(candidate) = canonical.as_ref().filter(|entry| entry.id != id && entry.revision && self.candidate(id, entry))
                     && labelled(container_labels(&candidate.inspected), Label::Cutover).is_some()
                 {
+                    if let Some(staging) = incoming {
+                        discarded(docker, &staging.id).await?;
+                    }
                     return begun(docker, wanted, &candidate.id).await;
                 }
                 if current_id.is_some_and(|observed| observed != id) {
@@ -136,9 +151,9 @@ impl Replacement {
             };
         };
         let mut prepared = prepare(docker, wanted, previous.mounts()).await?;
-        prepared.body.labels.get_or_insert_default().insert(Label::Cutover.to_string(), self.receipt(&previous.id, retain));
+        prepared.body.labels.get_or_insert_default().insert(Label::Cutover.to_string(), self.receipt(&previous.id, retain, wanted.started));
         let early = wanted.started && can_stage(&prepared.body, &previous.inspected);
-        if retain && previous.running && !early {
+        if retain && (previous.auto_remove() || previous.running && !early) {
             return Err(DockerError::Unretainable { name: wanted.name.clone() }.into());
         }
         let aliases = early.then(|| private(&mut prepared.body));
@@ -170,7 +185,9 @@ impl Replacement {
                 }
                 let result = async {
                     if let Some((_, restart_policy)) = aliases {
-                        docker.update_container(&candidate, ContainerUpdateBody { restart_policy, ..ContainerUpdateBody::default() }).await.map_err(DockerError::from)?;
+                        if restart_policy.is_some() {
+                            docker.update_container(&candidate, ContainerUpdateBody { restart_policy, ..ContainerUpdateBody::default() }).await.map_err(DockerError::from)?;
+                        }
                         renamed(docker, &candidate, &wanted.name).await?;
                         return Ok(());
                     }
@@ -226,10 +243,8 @@ impl Replacement {
         if let Some(candidate) = candidate {
             retired(docker, candidate).await?;
         }
-        if running {
-            resumed(docker, previous).await?;
-        }
-        Ok(renamed(docker, previous, &wanted.name).await?)
+        renamed(docker, previous, &wanted.name).await?;
+        if running { resumed(docker, previous).await } else { Ok(()) }
     }
 }
 
@@ -291,8 +306,9 @@ pub(crate) async fn owned(docker: &Docker, wanted: &Wanted, name: &str) -> Resul
 
 pub(crate) fn same_owner(expected: Option<&HashMap<String, String>>, actual: Option<&HashMap<String, String>>) -> bool {
     let same = |key| labelled(actual, key) == labelled(expected, key);
-    [Label::Project, Label::Name].into_iter().all(|key| labelled(expected, key).is_some() && same(key))
-        && labelled(actual, Label::Home).is_none_or(|owner| labelled(expected, Label::Home) == Some(owner))
+    owns_scope(expected, actual)
+        && labelled(expected, Label::Name).is_some()
+        && same(Label::Name)
         && same(Label::Application)
         && same(Label::Ingress)
         && (labelled(expected, Label::Application).is_none() || [Label::Session, Label::Home, Label::Engine].into_iter().all(same))
@@ -314,7 +330,7 @@ fn handover_candidate<'observed>(slots: &Replacement, project: &Project, previou
     let previous_id = previous.id.as_deref()?;
     let observed_id = observed.id.as_deref()?;
     let owner = container_labels(observed);
-    let retained = labelled(owner, Label::Cutover).map_or(legacy, |receipt| slots.retained(receipt, previous_id) == Some(true));
+    let retained = labelled(owner, Label::Cutover).map_or(legacy, |receipt| slots.cutover(receipt, previous_id).is_some_and(|(kept, _)| kept));
     (retained && previous_id != observed_id && belongs(owner, project) && same_owner(owner, container_labels(previous))).then_some(observed_id)
 }
 
@@ -322,7 +338,9 @@ pub async fn complete_handover(docker: &Docker, project: &Project, name: &str) -
     let slots = Replacement::new(name);
     let Some((prior, _)) = handover_predecessor(docker, &slots).await? else { return Ok(()) };
     let active = inspect_container(docker, name).await?;
-    active.as_ref().and_then(|active| handover_candidate(&slots, project, &prior, active, true)).ok_or_else(|| held(name, prior.id.clone()))?;
+    if active.as_ref().and_then(|active| handover_candidate(&slots, project, &prior, active, true)).is_none() {
+        return Err(held(name, active.and_then(|entry| entry.id).or(prior.id)));
+    }
     retired(docker, physical(&prior, name)?).await
 }
 
@@ -343,7 +361,7 @@ pub async fn rollback_handover(docker: &Docker, project: &Project, name: &str) -
         (Some(active), Some(_)) => return Err(held(name, active.id).into()),
         (None, None) => return Err(held(name, prior.id).into()),
     };
-    let candidate = handover_candidate(&slots, project, &prior, &observed, false).ok_or_else(|| held(name, observed.id.clone()))?;
+    let candidate = handover_candidate(&slots, project, &prior, &observed, false).ok_or_else(|| held(if canonical { name } else { slots.incoming() }, observed.id.clone()))?;
     let previous = physical(&prior, name)?;
     if canonical {
         renamed(docker, candidate, slots.incoming()).await?;
@@ -392,16 +410,27 @@ fn can_run_with(
     let automatic = current.is_some_and(|host| host.auto_remove == Some(true)) || desired.is_some_and(|host| host.auto_remove == Some(true));
     let host_network = |host: &HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
     let exclusive_network = current.is_some_and(host_network) || desired.is_some_and(host_network);
-    let bound = previous.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()).or_else(|| current?.port_bindings.as_ref());
+    let bound = previous.network_settings.as_ref().and_then(|settings| settings.ports.as_ref());
     let wanted = desired.and_then(|host| host.port_bindings.as_ref());
     let previous_networks = previous.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
     let reserved = requested_networks.iter().flat_map(|networks| networks.iter()).any(|(network, next)| {
         let Some(held) = previous_networks.and_then(|networks| networks.get(network)) else { return false };
         let request = next.ipam_config.as_ref();
-        let matched = |requested: Option<&str>, active: Option<&str>| requested.is_some_and(|need| !need.is_empty() && Some(need) == active);
-        matched(request.and_then(|config| config.ipv4_address.as_deref()), held.ip_address.as_deref())
-            || matched(request.and_then(|config| config.ipv6_address.as_deref()), held.global_ipv6_address.as_deref())
-            || matched(next.mac_address.as_deref(), held.mac_address.as_deref())
+        let matched = |requested: Option<&str>, active: Option<&str>, ip: bool| {
+            requested.is_some_and(|need| {
+                !need.is_empty()
+                    && active.is_some_and(|existing| {
+                        if ip {
+                            need.parse::<IpAddr>().ok().zip(existing.parse::<IpAddr>().ok()).map_or_else(|| need == existing, |(left, right)| left == right)
+                        } else {
+                            need.eq_ignore_ascii_case(existing)
+                        }
+                    })
+            })
+        };
+        matched(request.and_then(|config| config.ipv4_address.as_deref()), held.ip_address.as_deref(), true)
+            || matched(request.and_then(|config| config.ipv6_address.as_deref()), held.global_ipv6_address.as_deref(), true)
+            || matched(next.mac_address.as_deref(), held.mac_address.as_deref(), false)
     });
     let inherited_mounts = current.is_some_and(|host| host.volumes_from.iter().flatten().next().is_some() || host.binds.iter().flatten().next().is_some())
         || desired.is_some_and(|host| host.volumes_from.iter().flatten().next().is_some() || host.binds.iter().flatten().next().is_some());
@@ -411,6 +440,7 @@ fn can_run_with(
         && !device_requests_overlap(current, desired)
         && !reserved
         && !conflicting_ports(wanted, bound)
+        && !conflicting_ports(wanted, current.and_then(|host| host.port_bindings.as_ref()))
         && previous.mounts.as_deref().is_some_and(disjoint_storage)
 }
 
@@ -550,58 +580,59 @@ async fn recover_single(docker: &Docker, listed: &BTreeMap<&str, &ContainerSumma
     let stage = Replacement::new(name);
     let incoming = listed.get(stage.incoming()).copied();
     let previous = match (listed.get(stage.running.as_str()), listed.get(stage.stopped.as_str())) {
-        (Some(running), Some(_)) => return Err(held(name, running.id.clone()).into()),
+        (Some(running), Some(_)) => return Err(held(&stage.running, running.id.clone()).into()),
         (Some(running), None) => Some((*running, true)),
         (None, Some(stopped)) => Some((*stopped, false)),
         (None, None) => None,
     };
     let old = previous.map(|(held, was_running)| identified(held).map(|id| (held, id, was_running))).transpose()?;
+    let candidate = match (old, listed.get(name).copied()) {
+        (Some((predecessor, prior, _)), Some(active)) => {
+            let cutover = labelled(active.labels.as_ref(), Label::Cutover)
+                .filter(|_| same_owner(predecessor.labels.as_ref(), active.labels.as_ref()))
+                .and_then(|receipt| stage.cutover(receipt, prior));
+            let (retain, started) = cutover.ok_or_else(|| held(name, active.id.clone()))?;
+            Some((active, retain, started))
+        }
+        _ => None,
+    };
     match (incoming, old) {
-        (Some(incoming), Some((old, ..))) if !same_owner(old.labels.as_ref(), incoming.labels.as_ref()) => return Err(held(name, incoming.id.clone()).into()),
+        (Some(incoming), Some((old, ..))) if !same_owner(old.labels.as_ref(), incoming.labels.as_ref()) => return Err(held(stage.incoming(), incoming.id.clone()).into()),
         (Some(incoming), _) => retired(docker, identified(incoming)?).await?,
         (None, _) => (),
     }
     match old {
         None => Ok(()),
-        Some((old, prior, was_running)) => {
-            let active = listed.get(name).copied();
-            let candidate = active
-                .map(|active| {
-                    let matches =
-                        same_owner(old.labels.as_ref(), active.labels.as_ref()).then(|| labelled(active.labels.as_ref(), Label::Cutover)).flatten().and_then(|receipt| stage.retained(receipt, prior));
-                    matches.map(|retain| (active, retain)).ok_or_else(|| held(name, active.id.clone()))
-                })
-                .transpose()?;
-            match candidate {
-                Some((_, true)) => Ok(()),
-                Some((running, false)) => {
-                    let id = identified(running)?;
-                    let confirmed = match inspect_container(docker, id).await? {
-                        Some(observed) => ready_existing(docker, &observed).await,
-                        None => Err(DockerError::Unanswered { subject: id.to_owned() }.into()),
-                    };
-                    match confirmed {
-                        Ok(()) => Ok(retired(docker, prior).await?),
-                        Err(mut failures) => {
-                            let restored = async {
-                                retired(docker, id).await?;
-                                renamed(docker, prior, name).await?;
-                                if was_running {
-                                    resumed(docker, prior).await?;
-                                }
-                                Ok::<_, NEVec<DockerError>>(())
+        Some((_, prior, was_running)) => match candidate {
+            Some((_, true, _)) => Ok(()),
+            Some((running, false, started)) => {
+                let id = identified(running)?;
+                let confirmed = match (inspect_container(docker, id).await?, started) {
+                    (Some(_), Some(false)) => Ok(()),
+                    (Some(observed), _) => ready_existing(docker, &observed).await,
+                    (None, _) => Err(DockerError::Unanswered { subject: id.to_owned() }.into()),
+                };
+                match confirmed {
+                    Ok(()) => Ok(retired(docker, prior).await?),
+                    Err(mut failures) => {
+                        let restored = async {
+                            retired(docker, id).await?;
+                            renamed(docker, prior, name).await?;
+                            if was_running {
+                                resumed(docker, prior).await?;
                             }
-                            .await;
-                            failures.extend(restored.err().into_iter().flatten());
-                            Err(failures)
+                            Ok::<_, NEVec<DockerError>>(())
                         }
+                        .await;
+                        failures.extend(restored.err().into_iter().flatten());
+                        Err(failures)
                     }
                 }
-                None => {
-                    renamed(docker, prior, name).await?;
-                    if was_running { resumed(docker, prior).await } else { Ok(()) }
-                }
             }
-        }
+            None => {
+                renamed(docker, prior, name).await?;
+                if was_running { resumed(docker, prior).await } else { Ok(()) }
+            }
+        },
     }
 }

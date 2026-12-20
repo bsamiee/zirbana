@@ -221,7 +221,7 @@ async fn package(folder: &Path, config: &str) -> Result<PathBuf, ProjectError> {
     };
     let poetry: Poetry = settings(&mut tool, "poetry", config).map_err(refused)?;
     let uv: Uv = settings(&mut tool, "uv", config).map_err(refused)?;
-    if uv.package == Some(false) || matches!((&import_names, &import_namespaces), (Some(names), None) if names.is_empty()) {
+    if uv.package == Some(false) || matches!((import_names.as_deref(), import_namespaces.as_deref()), (Some([]), None | Some([]))) {
         return generated(folder, false).await;
     }
     let project_name = distribution.or(poetry.name).ok_or_else(|| ProjectError::PythonProjectName { config: folder.join(PYPROJECT) })?;
@@ -251,8 +251,10 @@ async fn package(folder: &Path, config: &str) -> Result<PathBuf, ProjectError> {
         let private = names.values().all(|&private| private);
         names.iter().filter(|&(_, &hidden)| private || !hidden).map(|(name, _)| name.clone()).collect::<Vec<_>>()
     };
-    let namespace = named.is_empty() && !namespaces.is_empty() || uv.backend.namespace;
-    let imports = top_level(published(if named.is_empty() { &namespaces } else { &named }));
+    let has_public = |names: &BTreeMap<String, bool>| names.values().any(|&private| !private);
+    let use_namespaces = if named.is_empty() { !namespaces.is_empty() } else { !has_public(&named) && has_public(&namespaces) };
+    let namespace = use_namespaces || uv.backend.namespace;
+    let imports = top_level(published(if use_namespaces { &namespaces } else { &named }));
     let import = imports.first().filter(|_| imports.len() == 1).map(String::as_str);
     let unique = || (imports.len() <= 1).then_some(()).ok_or_else(|| ProjectError::PythonPackages { config: folder.join(PYPROJECT), packages: imports.clone() });
     let import_path = |name: &str| name.split('.').collect::<PathBuf>();
@@ -268,8 +270,12 @@ async fn package(folder: &Path, config: &str) -> Result<PathBuf, ProjectError> {
         Builder::Hatchling => {
             let Hatch { build } = settings(&mut tool, "hatch", config).map_err(refused)?;
             let candidates = build.targets.wheel.packages.unwrap_or(build.packages);
-            let matches = |candidate: &String| Path::new(candidate).ends_with(import_path(import_name));
-            let (same, different): (Vec<_>, Vec<_>) = candidates.into_iter().partition(matches);
+            let (same, different): (Vec<_>, Vec<_>) = if imports.len() <= 1 {
+                let target = import_path(import_name);
+                candidates.into_iter().partition(|candidate| Path::new(candidate).ends_with(&target))
+            } else {
+                (Vec::new(), candidates)
+            };
             let listed = chosen(if same.is_empty() { different } else { same }, folder)?;
             match (listed, import) {
                 (Some(package), _) => (Vec::new(), folder.join(package)),
@@ -284,8 +290,7 @@ async fn package(folder: &Path, config: &str) -> Result<PathBuf, ProjectError> {
             let maturin: Maturin = settings(&mut tool, "maturin", config).map_err(refused)?;
             maturin.module_name.is_none().then(unique).transpose()?;
             let default = project_name.replace('-', "_");
-            let module = maturin.module_name.as_deref().or(import).unwrap_or(&default);
-            let package = module.rsplit_once('.').map_or(module, |(package, _)| package);
+            let package = maturin.module_name.as_deref().map(|module| module.rsplit_once('.').map_or(module, |(parent, _)| parent)).or(import).unwrap_or(&default);
             (Vec::new(), maturin.python_source.map_or_else(|| folder.to_path_buf(), |python| folder.join(python)).join(import_path(package)))
         }
         Builder::Uv => match uv.backend {
@@ -342,12 +347,13 @@ async fn package(folder: &Path, config: &str) -> Result<PathBuf, ProjectError> {
         }
         Builder::Setuptools => {
             let Setuptools { package_dir, packages } = settings(&mut tool, "setuptools", config).map_err(refused)?;
-            let stated = match (&packages, import) {
-                (Some(PackageSelection::Named(packages)), None) => {
+            let stated = match (&packages, import, imports.len()) {
+                (Some(PackageSelection::Named(packages)), None, 0) => {
                     let exact = packages.iter().find(|name| name.as_str() == import_name);
                     exact.cloned().map_or_else(|| chosen(top_level(packages.clone()), folder), |name| Ok(Some(name)))?
                 }
-                (Some(PackageSelection::Named(_) | PackageSelection::Discovered { .. }) | None, _) => None,
+                (Some(PackageSelection::Named(packages)), None, _) => chosen(top_level(packages.clone()), folder)?,
+                _ => None,
             };
             stated.is_none().then(unique).transpose()?;
             let name = import.or(stated.as_deref()).unwrap_or(import_name);
@@ -359,35 +365,71 @@ async fn package(folder: &Path, config: &str) -> Result<PathBuf, ProjectError> {
                         full if full == name => Some(""),
                         parent => name.strip_prefix(parent).and_then(|rest| rest.strip_prefix('.')),
                     }?;
-                    Some((prefix.len(), folder.join(path).join(import_path(rest))))
+                    let target = if rest.is_empty() { folder.join(path) } else { folder.join(path).join(import_path(rest)) };
+                    Some((prefix.len(), target))
                 })
                 .max_by_key(|(length, _)| *length);
             match (root, packages.as_ref()) {
                 (Some((_, root)), _) => (Vec::new(), root),
-                (None, Some(PackageSelection::Discovered { find })) => (find.roots.iter().map(|directory| folder.join(directory).join(import_path(name))).collect(), folder.join(import_path(name))),
+                (None, Some(PackageSelection::Discovered { find })) => {
+                    let candidates = find.roots.iter().map(|directory| folder.join(directory).join(import_path(name))).collect::<Vec<_>>();
+                    match candidates.first().cloned() {
+                        None => (Vec::new(), folder.join(import_path(name))),
+                        Some(first) if candidates.len() == 1 => (Vec::new(), first),
+                        Some(first) => (candidates, first),
+                    }
+                }
                 (None, Some(PackageSelection::Named(_))) => (Vec::new(), folder.join(import_path(name))),
                 (None, None) => flat_or_source(),
             }
         }
     };
-    let mut observed = otherwise;
-    for candidate in tried {
+    let mut observed = None;
+    for candidate in &tried {
         let marker = if namespace { candidate.clone() } else { candidate.join(MARKER) };
         if stat(&marker).await?.is_some_and(|found| if namespace { found.is_dir() } else { found.is_file() }) {
-            observed = candidate;
+            observed = Some(candidate.clone());
             break;
         }
     }
+    let observed = match observed {
+        Some(found) => found,
+        None if tried.is_empty() => otherwise,
+        None => {
+            let missing = if tried.contains(&otherwise) {
+                true
+            } else {
+                let marker = if namespace { otherwise.clone() } else { otherwise.join(MARKER) };
+                stat(&marker).await?.is_none_or(|found| if namespace { !found.is_dir() } else { !found.is_file() })
+            };
+            if missing {
+                for candidate in &tried {
+                    if let Some(shadow) = module_file(candidate)
+                        && stat(&shadow).await?.is_some_and(|item| item.is_file())
+                    {
+                        return Err(ProjectError::PythonShadow { package: candidate.clone(), module: shadow });
+                    }
+                }
+            }
+            otherwise
+        }
+    };
     generated(&observed, true).await
 }
 
+fn module_file(package: &Path) -> Option<PathBuf> {
+    package.file_name().map(|name| {
+        let mut file = name.to_os_string();
+        file.push(".py");
+        package.with_file_name(file)
+    })
+}
+
 async fn generated(package: &Path, nested: bool) -> Result<PathBuf, ProjectError> {
-    let shadow = package.with_extension("py");
     let sibling = package.join("zirbana.py");
-    let shadowed = if nested && stat(&shadow).await?.is_some_and(|item| item.is_file()) && !stat(&package.join(MARKER)).await?.is_some_and(|item| item.is_file()) {
-        Some(shadow)
-    } else {
-        stat(&sibling).await?.filter(std::fs::Metadata::is_file).map(|_| sibling)
+    let shadowed = match module_file(package).filter(|_| nested) {
+        Some(shadow) if stat(&shadow).await?.is_some_and(|item| item.is_file()) && !stat(&package.join(MARKER)).await?.is_some_and(|item| item.is_file()) => Some(shadow),
+        _ => stat(&sibling).await?.filter(std::fs::Metadata::is_file).map(|_| sibling),
     };
     match shadowed {
         Some(module) => Err(ProjectError::PythonShadow { package: package.to_owned(), module }),

@@ -9,15 +9,15 @@ use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 use opentelemetry_proto::tonic::metrics::v1::{
-    AggregationTemporality, Exemplar, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary, SummaryDataPoint, exemplar, metric,
-    number_data_point, summary_data_point,
+    AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+    Summary, SummaryDataPoint, exemplar, exponential_histogram_data_point, metric, number_data_point, summary_data_point,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use prometheus_scraper::borrowed::{BucketCount, LabelPair, MetricFamily, MetricValue};
-use prometheus_scraper::owned::{MetricType, Number, UnsignedNumber};
+use prometheus_scraper::owned::{MetricType, NativeCounts, Number, UnsignedNumber};
 use prometheus_scraper::{Format, TextFormat, borrowed, owned, parse_payload};
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, Url};
 
 use crate::error::ScrapeFailure;
@@ -28,22 +28,16 @@ use crate::records::scope;
 pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, resource: Resource) -> Result<Batch, ScrapeFailure> {
     let at = Timestamp::now();
     let started = tokio::time::Instant::now();
-    let mut response =
-        client.get(endpoint.clone()).header(ACCEPT, "application/openmetrics-text;version=1.0.0,text/plain;version=0.0.4;q=0.8").timeout(timeout).send().await.map_err(reqwest::Error::without_url)?;
+    let mut response = client
+        .get(endpoint.clone())
+        .header(ACCEPT, "application/openmetrics-text;version=1.0.0,application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.9,text/plain;version=0.0.4;q=0.8")
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     let status = response.status();
     status.is_success().then_some(()).ok_or(ScrapeFailure::Status(status))?;
-    let format = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .map(|header| {
-            let media = header.to_str().ok().and_then(|text| text.split(';').next()).map(str::trim);
-            match media {
-                Some(media) if media.eq_ignore_ascii_case("application/openmetrics-text") => Ok(true),
-                Some(media) if media.eq_ignore_ascii_case("text/plain") => Ok(false),
-                _ => Err(ScrapeFailure::Media(header.clone())),
-            }
-        })
-        .transpose()?;
+    let format = response.headers().get(CONTENT_TYPE).map(content_format).transpose()?;
     let max_bytes = max_bytes.get();
     let allowed = |size| (size <= u128::from(max_bytes)).then_some(()).ok_or(ScrapeFailure::Size(max_bytes));
     let length = response.content_length();
@@ -54,9 +48,12 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
         bytes.extend_from_slice(&chunk);
     }
     let parse = tokio::task::spawn_blocking(move || {
-        let format = if format.unwrap_or_else(|| bytes.trim_ascii_end().rsplit(|&byte| byte == b'\n').next() == Some(b"# EOF".as_slice())) { TextFormat::OpenMetrics } else { TextFormat::Prometheus };
+        let format = format.unwrap_or_else(|| {
+            let last = bytes.trim_ascii_end().rsplit(|&byte| byte == b'\n').next().unwrap_or_default().trim_ascii();
+            Format::Text(if last == b"# EOF".as_slice() { TextFormat::OpenMetrics } else { TextFormat::Prometheus })
+        });
         let received = unix_nanos(at).ok_or(ScrapeFailure::Timestamp { seconds: at.as_second(), nanos: at.subsec_nanosecond() })?;
-        let scope_metrics = parse_payload(&bytes, Format::Text(format))
+        let scope_metrics = parse_payload(&bytes, format)
             .try_fold(BTreeMap::<_, Vec<_>>::new(), |mut scopes, family| {
                 let family = family?;
                 let groups = family.metric.into_iter().fold(BTreeMap::<_, Vec<_>>::new(), |mut groups, mut sample| {
@@ -71,7 +68,7 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
                 });
                 groups.into_iter().try_for_each(|(identity, records)| {
                     let input = MetricFamily { name: family.name.clone(), help: family.help.clone(), unit: family.unit.clone(), r#type: family.r#type, metric: records };
-                    lower(input, received).map(|metric| scopes.entry(identity).or_default().extend(metric))
+                    lower(input, received).map(|metrics| scopes.entry(identity).or_default().extend(metrics))
                 })?;
                 Ok::<_, ScrapeFailure>(scopes)
             })?
@@ -82,6 +79,28 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
         Ok(Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![ResourceMetrics { resource: Some(resource), scope_metrics, ..ResourceMetrics::default() }] }))
     });
     tokio::time::timeout(timeout.saturating_sub(started.elapsed()), parse).await??
+}
+
+fn content_format(header: &HeaderValue) -> Result<Format, ScrapeFailure> {
+    let mut parts = header.to_str().map_err(|_| ScrapeFailure::Media(header.clone()))?.split(';');
+    let media = parts.next().map_or("", str::trim);
+    if media.eq_ignore_ascii_case("application/openmetrics-text") {
+        return Ok(Format::Text(TextFormat::OpenMetrics));
+    }
+    if media.eq_ignore_ascii_case("text/plain") {
+        return Ok(Format::Text(TextFormat::Prometheus));
+    }
+    if media.eq_ignore_ascii_case("application/vnd.google.protobuf") {
+        let (proto, encoding) = parts.fold((None, None), |(proto, encoding), param| match param.split_once('=').map(|(key, value)| (key.trim(), value.trim().trim_matches('"'))) {
+            Some((key, value)) if key.eq_ignore_ascii_case("proto") => (Some(value), encoding),
+            Some((key, value)) if key.eq_ignore_ascii_case("encoding") => (proto, Some(value)),
+            _ => (proto, encoding),
+        });
+        if proto == Some("io.prometheus.client.MetricFamily") && encoding == Some("delimited") {
+            return Ok(Format::Protobuf);
+        }
+    }
+    Err(ScrapeFailure::Media(header.clone()))
 }
 
 fn scope_metrics(identity: Vec<(Cow<'_, str>, Cow<'_, str>)>, metrics: Vec<Metric>) -> ScopeMetrics {
@@ -110,10 +129,11 @@ struct Points {
     counter: Vec<NumberDataPoint>,
     states: Vec<NumberDataPoint>,
     histogram: Vec<HistogramDataPoint>,
+    exponential_histogram: Vec<ExponentialHistogramDataPoint>,
     summary: Vec<SummaryDataPoint>,
 }
 
-fn lower(family: MetricFamily<'_>, received: u64) -> Result<Option<Metric>, ScrapeFailure> {
+fn lower(family: MetricFamily<'_>, received: u64) -> Result<Vec<Metric>, ScrapeFailure> {
     let mut points = Points::default();
     let name = family.name.into_owned();
     family.metric.into_iter().try_for_each(|sample| {
@@ -152,9 +172,24 @@ fn lower(family: MetricFamily<'_>, received: u64) -> Result<Option<Metric>, Scra
                     labels,
                 ));
             }
-            MetricValue::GaugeHistogram(_) | MetricValue::NativeHistogram(_) => (),
-            MetricValue::Histogram(histogram) | MetricValue::HybridHistogram { classic: histogram, .. } => {
+            MetricValue::Histogram(histogram) | MetricValue::GaugeHistogram(histogram) => {
                 points.histogram.extend(histogram_point(histogram, time, labels, &name)?);
+            }
+            MetricValue::NativeHistogram(native) => {
+                points.exponential_histogram.push(native_histogram_point(native, time, labels, &name)?);
+            }
+            MetricValue::HybridHistogram { classic, native } => {
+                let has_count = match &classic.counts {
+                    BucketCount::Int { sample_count, buckets } => sample_count.is_some() || buckets.iter().any(|bucket| bucket.upper_bound.is_infinite() && bucket.upper_bound.is_sign_positive()),
+                    BucketCount::Float { sample_count, buckets } => {
+                        sample_count.is_some() || buckets.iter().any(|bucket| bucket.upper_bound.is_infinite() && bucket.upper_bound.is_sign_positive())
+                    }
+                };
+                if has_count {
+                    points.histogram.extend(histogram_point(classic, time, labels, &name)?);
+                } else {
+                    points.exponential_histogram.push(native_histogram_point(native, time, labels, &name)?);
+                }
             }
             MetricValue::Summary(summary) => {
                 let summary_point = summary
@@ -182,25 +217,25 @@ fn lower(family: MetricFamily<'_>, received: u64) -> Result<Option<Metric>, Scra
         }
         Ok::<_, ScrapeFailure>(())
     })?;
-    let Points { gauge, counter, states, histogram, summary } = points;
+    let Points { gauge, counter, states, histogram, exponential_histogram, summary } = points;
     let cumulative = AggregationTemporality::Cumulative.into();
-    let data = [
+    let description = family.help.map_or_else(String::new, Cow::into_owned);
+    let unit = family.unit.map_or_else(String::new, |unit| unit_name(&unit).to_owned());
+    let metadata = Attributes::from([KeyValue::new("prometheus.type", type_name(family.r#type))]).0;
+    let series = [
         (!gauge.is_empty()).then_some(metric::Data::Gauge(Gauge { data_points: gauge })),
         (!counter.is_empty()).then_some(metric::Data::Sum(Sum { data_points: counter, aggregation_temporality: cumulative, is_monotonic: true })),
         (!states.is_empty()).then_some(metric::Data::Sum(Sum { data_points: states, aggregation_temporality: cumulative, is_monotonic: false })),
         (!histogram.is_empty()).then_some(metric::Data::Histogram(Histogram { data_points: histogram, aggregation_temporality: cumulative })),
+        (!exponential_histogram.is_empty())
+            .then_some(metric::Data::ExponentialHistogram(ExponentialHistogram { data_points: exponential_histogram, aggregation_temporality: cumulative })),
         (!summary.is_empty()).then_some(metric::Data::Summary(Summary { data_points: summary })),
     ]
     .into_iter()
-    .flatten()
-    .next();
-    Ok(data.map(|data| Metric {
-        name,
-        description: family.help.map_or_else(String::new, Cow::into_owned),
-        unit: family.unit.map_or_else(String::new, |unit| unit_name(&unit).to_owned()),
-        data: Some(data),
-        metadata: Attributes::from([KeyValue::new("prometheus.type", type_name(family.r#type))]).0,
-    }))
+    .flatten();
+    Ok(series
+        .map(|data| Metric { name: name.clone(), description: description.clone(), unit: unit.clone(), data: Some(data), metadata: metadata.clone() })
+        .collect())
 }
 
 const fn type_name(kind: MetricType) -> &'static str {
@@ -250,12 +285,14 @@ fn unit_name(unit: &str) -> &str {
 fn histogram_point(histogram: borrowed::Histogram<'_>, time: u64, attributes: Vec<opentelemetry_proto::tonic::common::v1::KeyValue>, name: &str) -> Result<Option<HistogramDataPoint>, ScrapeFailure> {
     let invalid = || ScrapeFailure::Metric { name: name.to_owned(), reason: "histogram bucket population disagrees with its cumulative counts" };
     let (count, mut buckets) = match histogram.counts {
-        BucketCount::Int { sample_count: Some(count), buckets } => (count, buckets.into_iter().map(|bucket| (bucket.upper_bound, bucket.cumulative_count, bucket.exemplar)).collect::<Vec<_>>()),
-        BucketCount::Float { sample_count: Some(count), buckets } => (
-            bucket_count(count).ok_or_else(invalid)?,
+        BucketCount::Int { sample_count, buckets } => (sample_count, buckets.into_iter().map(|bucket| (bucket.upper_bound, bucket.cumulative_count, bucket.exemplar)).collect::<Vec<_>>()),
+        BucketCount::Float { sample_count, buckets } => (
+            sample_count.map(|value| bucket_count(value).ok_or_else(invalid)).transpose()?,
             buckets.into_iter().map(|bucket| Ok((bucket.upper_bound, bucket_count(bucket.cumulative_count).ok_or_else(invalid)?, bucket.exemplar))).collect::<Result<_, ScrapeFailure>>()?,
         ),
-        _ => return Ok(None),
+    };
+    let Some(count) = count.or_else(|| buckets.iter().find(|&&(bound, _, _)| bound.is_infinite() && bound.is_sign_positive()).map(|&(_, total, _)| total)) else {
+        return Ok(None);
     };
     buckets.sort_unstable_by(|first, second| first.0.total_cmp(&second.0));
     let mut previous = 0;
@@ -288,6 +325,110 @@ fn histogram_point(histogram: borrowed::Histogram<'_>, time: u64, attributes: Ve
         exemplars,
         ..HistogramDataPoint::default()
     }))
+}
+
+fn native_histogram_point(
+    histogram: borrowed::NativeHistogram<'_>,
+    time: u64,
+    attributes: Vec<opentelemetry_proto::tonic::common::v1::KeyValue>,
+    name: &str,
+) -> Result<ExponentialHistogramDataPoint, ScrapeFailure> {
+    let invalid = || ScrapeFailure::Metric { name: name.to_owned(), reason: "native histogram bucket population disagrees with its spans or counts" };
+    if !(histogram.zero_threshold.is_finite() && histogram.zero_threshold >= 0.0) {
+        return Err(invalid());
+    }
+    let (zero_count, sample_count, positive, positive_total, negative, negative_total) = match histogram.counts {
+        NativeCounts::Int { sample_count, zero_count, positive_spans, positive_deltas, negative_spans, negative_deltas } => {
+            let (positive, positive_total) = native_buckets(&positive_spans, delta_counts(positive_deltas, &invalid), &invalid)?;
+            let (negative, negative_total) = native_buckets(&negative_spans, delta_counts(negative_deltas, &invalid), &invalid)?;
+            (zero_count, sample_count, positive, positive_total, negative, negative_total)
+        }
+        NativeCounts::Float { sample_count, zero_count, positive_spans, positive_counts, negative_spans, negative_counts } => {
+            let zero_count = bucket_count(zero_count).ok_or_else(invalid)?;
+            let sample_count = sample_count.map(|value| bucket_count(value).ok_or_else(invalid)).transpose()?;
+            let (positive, positive_total) = native_buckets(&positive_spans, positive_counts.into_iter().map(|value| bucket_count(value).ok_or_else(invalid)), &invalid)?;
+            let (negative, negative_total) = native_buckets(&negative_spans, negative_counts.into_iter().map(|value| bucket_count(value).ok_or_else(invalid)), &invalid)?;
+            (zero_count, sample_count, positive, positive_total, negative, negative_total)
+        }
+    };
+    let total = zero_count.checked_add(positive_total).and_then(|sum| sum.checked_add(negative_total)).ok_or_else(invalid)?;
+    let count = match sample_count {
+        Some(expected) if expected == total => expected,
+        None => total,
+        Some(_) => return Err(invalid()),
+    };
+    Ok(ExponentialHistogramDataPoint {
+        attributes,
+        time_unix_nano: time,
+        start_time_unix_nano: creation(histogram.created_timestamp.as_ref(), time)?,
+        count,
+        sum: histogram.sample_sum.map(Number::as_f64),
+        scale: histogram.schema,
+        zero_count,
+        positive,
+        negative,
+        exemplars: histogram.exemplars.into_iter().map(|item| convert_exemplar(item, time)).collect::<Result<_, _>>()?,
+        zero_threshold: histogram.zero_threshold,
+        ..ExponentialHistogramDataPoint::default()
+    })
+}
+
+fn delta_counts(deltas: Vec<i64>, invalid: &impl Fn() -> ScrapeFailure) -> impl Iterator<Item = Result<u64, ScrapeFailure>> {
+    deltas.into_iter().scan(0_i64, move |previous, delta| {
+        Some(
+            previous
+                .checked_add(delta)
+                .and_then(|next| {
+                    *previous = next;
+                    u64::try_from(next).ok()
+                })
+                .ok_or_else(invalid),
+        )
+    })
+}
+
+fn native_buckets(
+    spans: &[owned::BucketSpan],
+    mut values: impl Iterator<Item = Result<u64, ScrapeFailure>>,
+    invalid: &impl Fn() -> ScrapeFailure,
+) -> Result<(Option<exponential_histogram_data_point::Buckets>, u64), ScrapeFailure> {
+    let mut next_index = 0_i64;
+    let mut previous_end = None::<i64>;
+    let mut start_offset = None::<i32>;
+    let mut bucket_counts = Vec::new();
+    let mut total = 0_u64;
+    for span in spans {
+        let start = next_index.checked_add(i64::from(span.offset)).ok_or_else(invalid)?;
+        let length = usize::try_from(span.length).map_err(|_| invalid())?;
+        next_index = start.checked_add(i64::from(span.length)).ok_or_else(invalid)?;
+        if length == 0 {
+            continue;
+        }
+        match previous_end {
+            None => start_offset = Some(start.checked_sub(1).and_then(|value| i32::try_from(value).ok()).ok_or_else(invalid)?),
+            Some(end) => {
+                let gap = start.checked_sub(end).and_then(|value| usize::try_from(value).ok()).ok_or_else(invalid)?;
+                bucket_counts.try_reserve(gap).map_err(|_| invalid())?;
+                bucket_counts.extend(core::iter::repeat_n(0_u64, gap));
+            }
+        }
+        bucket_counts.try_reserve(length).map_err(|_| invalid())?;
+        let mut taken = 0_usize;
+        for count in values.by_ref().take(length) {
+            let count = count?;
+            total = total.checked_add(count).ok_or_else(invalid)?;
+            bucket_counts.push(count);
+            taken += 1;
+        }
+        if taken != length {
+            return Err(invalid());
+        }
+        previous_end = Some(next_index);
+    }
+    if values.next().is_some() {
+        return Err(invalid());
+    }
+    Ok((start_offset.map(|offset| exponential_histogram_data_point::Buckets { offset, bucket_counts }), total))
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "Only exact nonnegative integers strictly below 2^64 are converted")]

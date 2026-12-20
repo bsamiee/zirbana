@@ -20,7 +20,7 @@ pub enum ContainerFailure {
     InspectionDeadline(#[source] tokio::time::error::Elapsed),
     #[error("Docker omitted the container state")]
     NoState,
-    #[error("Docker returned invalid sample time: {0}")]
+    #[error("Docker returned an invalid time")]
     Time(#[from] jiff::Error),
     #[error("Container metrics are unavailable for Docker platform {0}")]
     Platform(String),
@@ -48,7 +48,7 @@ pub enum ExportFailure {
     Setting { name: String, source: InvalidSetting },
     #[error("encode OTLP body")]
     Encode(#[from] io::Error),
-    #[error("send OTLP: {0}")]
+    #[error("send OTLP")]
     Transport(#[from] reqwest::Error),
     #[error("OTLP receiver returned HTTP {status}{}", message.as_deref().map_or_else(String::new, |text| format!(": {text}")))]
     Status { status: StatusCode, retry_after: Option<Duration>, message: Option<String> },
@@ -56,15 +56,15 @@ pub enum ExportFailure {
     ContentType { actual: Option<HeaderValue>, expected: &'static str },
     #[error("OTLP {direction} exceeded {limit} bytes")]
     Size { direction: &'static str, limit: usize },
-    #[error("connect to OTLP: {0}")]
+    #[error("connect to OTLP")]
     Connect(#[from] tonic::transport::Error),
-    #[error("OTLP receiver returned gRPC status: {0}")]
+    #[error("OTLP receiver returned gRPC status")]
     Grpc(#[source] Box<tonic::Status>),
     #[error("OTLP export exceeded its deadline")]
     Deadline(#[from] tokio::time::error::Elapsed),
-    #[error("decode OTLP response: {0}")]
+    #[error("decode OTLP response")]
     Response(#[from] prost::DecodeError),
-    #[error("OTLP JSON: {0}")]
+    #[error("OTLP JSON")]
     Json(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("OTLP receiver reported {reported} rejected records for a batch of {sent}")]
     Count { reported: i64, sent: usize },
@@ -77,26 +77,36 @@ impl From<tonic::Status> for ExportFailure {
 impl ExportFailure {
     pub(crate) fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Status { status: StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT, retry_after, .. } =>
-                Some(retry_after.unwrap_or_default()),
+            Self::Status {
+                status: StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT,
+                retry_after,
+                ..
+            } => Some(retry_after.unwrap_or_default()),
             Self::Grpc(status) => {
                 let delay = status.get_details_retry_info().map(|details| details.retry_delay.unwrap_or_default());
                 match status.code() {
                     Code::ResourceExhausted => delay,
+                    Code::OutOfRange if oversized_codec(status) => None,
                     Code::Cancelled | Code::DeadlineExceeded | Code::Aborted | Code::OutOfRange | Code::Unavailable | Code::DataLoss => Some(delay.unwrap_or_default()),
                     _ => None,
                 }
             }
-            Self::Transport(source) if source.is_connect() || source.is_timeout() || source.is_body() || source.is_request() => Some(Duration::ZERO),
+            Self::Transport(source) if source.is_connect() || source.is_request() => Some(Duration::ZERO),
             _ => None,
         }
     }
 }
 
+fn oversized_codec(status: &tonic::Status) -> bool {
+    status.details().is_empty()
+        && core::error::Error::source(status).is_none()
+        && ["Error, decoded message length too large:", "Error, encoded message length too large:"].into_iter().any(|prefix| status.message().starts_with(prefix))
+}
+
 #[cfg(feature = "prometheus")]
 #[derive(Debug, Error)]
 pub enum ScrapeFailure {
-    #[error("request Prometheus exposition: {0}")]
+    #[error("request Prometheus exposition")]
     Http(#[from] reqwest::Error),
     #[error("Prometheus endpoint returned HTTP {0}")]
     Status(StatusCode),
@@ -104,13 +114,13 @@ pub enum ScrapeFailure {
     Media(HeaderValue),
     #[error("Prometheus exposition exceeded {0} bytes")]
     Size(u64),
-    #[error("decode Prometheus exposition: {0}")]
+    #[error("decode Prometheus exposition")]
     Parse(#[from] prometheus_scraper::ParseError),
     #[error("convert Prometheus metric {name}: {reason}")]
     Metric { name: String, reason: &'static str },
     #[error("Prometheus timestamp cannot be represented in OTLP: {seconds} seconds and {nanos} nanoseconds")]
     Timestamp { seconds: i64, nanos: i32 },
-    #[error("Prometheus parsing task failed: {0}")]
+    #[error("Prometheus parsing task failed")]
     Task(#[from] tokio::task::JoinError),
     #[error("Prometheus parsing exceeded the scrape deadline")]
     Deadline(#[from] tokio::time::error::Elapsed),
@@ -129,11 +139,11 @@ pub enum HistoryFailure {
     Trace(String),
     #[error("batch cursor {0} applies only to raw observations")]
     Cursor(i64),
-    #[error("observe history: {0}")]
+    #[error("observe history")]
     Database(#[from] sqlx::Error),
     #[error("observation batch is {bytes} bytes, exceeding the retained payload limit of {limit}")]
     TooLarge { bytes: usize, limit: u64 },
-    #[error("decode the stored observation timestamp: {0}")]
+    #[error("decode the stored observation timestamp")]
     Time(#[from] jiff::Error),
 }
 

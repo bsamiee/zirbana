@@ -139,10 +139,29 @@ pub struct Postgres {
 fn extensions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<Extension>, D::Error> {
     let extensions = Vec::<Extension>::deserialize(deserializer)?;
     let mut names = BTreeSet::new();
-    extensions
-        .iter()
-        .try_for_each(|extension| names.insert(extension.name()).then_some(()).ok_or_else(|| <D::Error as de::Error>::custom(format!("extension {} is named more than once", extension.name()))))?;
+    extensions.iter().try_for_each(|extension| {
+        let reason = match (extension.name(), extension.version()) {
+            (name, _) if name.is_empty() || name.contains('\0') => Some("extension name cannot be empty or contain NUL".to_owned()),
+            (name, Some(version)) if version.is_empty() || version.contains('\0') => Some(format!("extension `{name}` version cannot be empty or contain NUL")),
+            (name, _) if !names.insert(name) => Some(format!("extension {name} is named more than once")),
+            _ => None,
+        };
+        reason.map_or(Ok(()), |message| Err(<D::Error as de::Error>::custom(message)))
+    })?;
     Ok(extensions.into_iter().collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, strum::AsRefStr, strum::Display)]
+#[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case")]
+pub enum SchemaRisk {
+    DropSchema,
+    DropTable,
+    DropColumn,
+    DropSequence,
+    DropType,
+    AlterColumnType,
+    RestartSequence,
 }
 
 fn folder_or_structure(generator: &mut SchemaGenerator) -> Schema {
@@ -158,9 +177,9 @@ pub struct Structure {
     #[schemars(description = "Folder of SQL.")]
     #[serde_as(deserialize_as = "TryFromInto<PathBuf>")]
     pub folder: Folder,
-    #[schemars(description = "Hazard kinds a change that loses data may carry, in the diff tool's own words.")]
+    #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
     #[serde(default)]
-    pub allow: Vec<String>,
+    pub allow: BTreeSet<SchemaRisk>,
 }
 
 impl<'de> Tagged<'de> for Structure {
@@ -168,7 +187,7 @@ impl<'de> Tagged<'de> for Structure {
 
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
-        Folder::try_from(PathBuf::from(word)).map(|folder| Self { folder, allow: Vec::new() }).map_err(E::custom)
+        Folder::try_from(PathBuf::from(word)).map(|folder| Self { folder, allow: BTreeSet::new() }).map_err(E::custom)
     }
 
     fn entries<A>(map: A) -> Result<Self, A::Error>
@@ -299,7 +318,7 @@ pub enum InstallationError {
     WorkerOwners(NEVec<WorkerConflict>),
     #[error("{setting} already belongs to retained database {owner}, but is requested for {requested}")]
     RetainedOwner { setting: String, owner: String, requested: String },
-    #[error("invalid PostgreSQL configuration entry {}", .0.iter().format_with(", ", |name, write| write(&format_args!("{name:?}"))))]
+    #[error("invalid PostgreSQL configuration entry {}", .0.iter().format_with(", ", |name, write| write(&format_args!("`{name}`"))))]
     InvalidEntries(NEVec<String>),
     #[error("PostgreSQL service owns {}", .0.iter().format(", "))]
     OwnedEntries(NEVec<String>),

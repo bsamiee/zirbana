@@ -38,7 +38,11 @@ pub(super) async fn create(
     let submitted = submit(manager, url.clone(), &body, attempt).await?;
     match submitted {
         Some(operation) => Ok(pending(owner, operation)),
-        None => network(manager, url, region, owner, false).await?.map(Outcome::Ready).ok_or_else(|| missing(owner).unconfirmed()),
+        None => network(manager, url, region, owner, false)
+            .await
+            .and_then(|found| found.ok_or_else(|| missing(owner)))
+            .map(Outcome::Ready)
+            .map_err(VendorsError::unconfirmed),
     }
 }
 
@@ -84,7 +88,11 @@ pub(super) async fn create_subnet(accounts: &Accounts, subscription: &str, group
     let submitted = submit(manager, url.clone(), &body, attempt).await?;
     match submitted {
         Some(operation) => Ok(pending(owner, operation)),
-        None => segment(manager, url, owner).await?.map(Outcome::Ready).ok_or_else(|| missing(owner).unconfirmed()),
+        None => segment(manager, url, owner)
+            .await
+            .and_then(|found| found.ok_or_else(|| missing(owner)))
+            .map(Outcome::Ready)
+            .map_err(VendorsError::unconfirmed),
     }
 }
 
@@ -112,7 +120,8 @@ pub(super) async fn retire(accounts: &Accounts, subscription: &str, group: &str,
     let manager = accounts.azure(&current.id).await?;
     let url = target(subscription, group, parent, subnet.then_some(current.id.as_str()))?;
     let etag = current.revision.as_deref().ok_or_else(|| missing(&current.id))?;
-    let response = manager.mutate("retire the owned virtual network", Method::Delete, &url, Some(Revision::Match(etag)), Some(attempt), None::<&Value>).await?;
+    let action = if subnet { "retire the owned subnet" } else { "retire the owned virtual network" };
+    let response = manager.mutate(action, Method::Delete, &url, Some(Revision::Match(etag)), Some(attempt), None::<&Value>).await?;
     AzureOperation::from_response(&url, &response).map(|operation| operation.map(Receipt::Azure)).map_err(VendorsError::unconfirmed)
 }
 
@@ -147,7 +156,9 @@ fn ready(owner: &str, state: Option<PollerStatus>) -> Result<bool, VendorsError>
     match state {
         Some(PollerStatus::Succeeded) => Ok(true),
         Some(PollerStatus::InProgress) => Ok(false),
-        Some(PollerStatus::UnknownValue(state)) if matches!(state.as_str(), "Creating" | "Updating" | "Deleting") => Ok(false),
+        Some(PollerStatus::UnknownValue(state))
+            if ["Accepted", "Creating", "Updating", "Deleting", "NotStarted", "Running"].into_iter().any(|pending| state.eq_ignore_ascii_case(pending)) =>
+            Ok(false),
         Some(_) => Err(refuse(owner, "the provider reported an unhealthy provisioning state")),
         None => Err(missing(owner)),
     }

@@ -10,6 +10,7 @@ use reqwest::header::{ETAG, HeaderValue, IF_MATCH};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 
 use super::{Instance, PowerState};
@@ -147,8 +148,11 @@ struct StateMemory {
     total: Option<u64>,
 }
 
+#[serde_as]
 #[derive(Deserialize)]
 struct Interface {
+    #[serde_as(as = "DefaultOnNull")]
+    #[serde(default)]
     addresses: Vec<Address>,
 }
 
@@ -288,7 +292,12 @@ impl Client {
             PowerState::Running => self.read::<State>(&["instances", name, "state"]).await?.map(|(state, _)| state),
             _ => None,
         };
-        let memory = state.as_ref().and_then(|state| state.memory?.total).filter(|&bytes| bytes > 0);
+        let memory = instance
+            .expanded_config
+            .get(MEMORY_LIMIT)
+            .and_then(|amount| amount.parse::<ByteSize>().ok())
+            .map(|size| size.as_u64())
+            .or_else(|| state.as_ref().and_then(|state| state.memory?.total).filter(|&bytes| bytes > 0));
         let private = state
             .and_then(|state| state.network)
             .into_iter()
@@ -313,7 +322,7 @@ impl Client {
             size: instance.kind,
             hardware: Hardware {
                 vcpus: instance.expanded_config.get(CPU_LIMIT).and_then(|count| count.parse::<NonZero<u32>>().ok()).map(NonZero::get),
-                memory_bytes: memory.or_else(|| instance.expanded_config.get(MEMORY_LIMIT).and_then(|amount| amount.parse::<ByteSize>().ok()).map(|size| size.as_u64())),
+                memory_bytes: memory,
                 architectures: vec![arch],
                 ..Hardware::default()
             },
@@ -371,7 +380,7 @@ impl Client {
             None => Ok(OperationState::Expired),
             Some((operation, _)) if operation.id != id => Err(sdk(Provider::Incus, "match the operation ID")(format!("requested {id}, received {}", operation.id))),
             Some((operation, _)) => Ok(match operation.status_code {
-                100..=199 => OperationState::Pending,
+                100..=111 | 113..=199 => OperationState::Pending,
                 200 => OperationState::Complete,
                 401 => OperationState::Cancelled,
                 status => OperationState::Failed { status, reason: operation.err },
@@ -398,7 +407,7 @@ impl Client {
             .ok_or_else(|| sdk(Provider::Incus, "identify the instance")(format!("{name} no longer matches its recorded UUID")))?;
         match (action, current.status_code) {
             (Power::Start | Power::Unfreeze, 103 | 113) | (Power::Stop, 102) | (Power::Freeze, 110) => Ok(None),
-            _ => self.modify(self.request(Method::PUT, &["instances", name, "state"])?.json(&Transition { action })).await.map(Some),
+            _ => self.submit(self.request(Method::PUT, &["instances", name, "state"])?.json(&Transition { action })).await,
         }
     }
 
@@ -422,7 +431,7 @@ impl Client {
             }
             InstanceChange::Attach { name: label, device } => {
                 let config = device.config();
-                match instance.expanded_devices.get(label).or_else(|| settings.devices.get(label)) {
+                match settings.devices.get(label).or_else(|| instance.expanded_devices.get(label)) {
                     Some(existing) if existing == &config => false,
                     Some(_) => return Err(sdk(Provider::Incus, "attach the instance device")(format!("device label {label} is already in use"))),
                     None => {
@@ -443,7 +452,7 @@ impl Client {
         };
         if changed {
             let etag = etag.ok_or_else(|| sdk(Provider::Incus, "compare the instance before update")("the provider omitted the instance ETag"))?;
-            self.modify(self.request(Method::PUT, &["instances", name])?.header(IF_MATCH, etag).json(&settings)).await.map(Some)
+            self.submit(self.request(Method::PUT, &["instances", name])?.header(IF_MATCH, etag).json(&settings)).await
         } else {
             Ok(None)
         }
@@ -451,7 +460,7 @@ impl Client {
 
     pub async fn remove(&self, name: &str, ownership: Uuid) -> Result<Option<OperationId>, VendorsError> {
         match self.recover(name, ownership).await? {
-            Some(_) => self.modify(self.request(Method::DELETE, &["instances", name])?).await.map(Some),
+            Some(_) => self.submit(self.request(Method::DELETE, &["instances", name])?).await,
             None => Ok(None),
         }
     }

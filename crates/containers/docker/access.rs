@@ -96,12 +96,14 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
     };
     let unit = async || -> Result<bool, DockerError> {
         let mut show = Command::new("systemctl");
-        show.args(["show", "--value", "--property=LoadState", "docker.socket"]).kill_on_drop(true);
+        show.args(["show", "--value", "--property=LoadState", "docker.socket"]).stdin(process::Stdio::null()).kill_on_drop(true);
         let command = format!("{:?}", show.as_std());
         match show.output().await {
-            Ok(found) if found.stdout.trim_ascii() == b"not-found" => Ok(false),
-            Ok(found) if found.status.success() && !found.stdout.trim_ascii().is_empty() => Ok(true),
-            Ok(found) if found.status.success() => Err(DockerError::Unanswered { subject: command }),
+            Ok(found) if found.status.success() => match found.stdout.trim_ascii() {
+                b"not-found" => Ok(false),
+                b"" => Err(DockerError::Unanswered { subject: command }),
+                _ => Ok(true),
+            },
             Ok(output) => Err(DockerError::ended(command, output.status, &output.stderr)),
             Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(false),
             Err(source) => Err(DockerError::Unrun { command, source }),
@@ -124,7 +126,7 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
                 }
                 false => return Err(DockerError::Stopped { socket: socket.to_owned() }),
             };
-            stream::iter(steps.into_iter().map(Ok)).try_for_each(run).await?;
+            stream::iter(steps.into_iter().map(Ok)).try_for_each(|step| run(step, terminal)).await?;
             UnixStream::connect(socket).await
         }
         outcome => outcome,
@@ -153,18 +155,27 @@ fn raised(step: NEVec<OsString>, uid: u32, terminal: bool) -> NEVec<OsString> {
     }
 }
 
-async fn run(step: NEVec<OsString>) -> Result<(), DockerError> {
+async fn run(step: NEVec<OsString>, terminal: bool) -> Result<(), DockerError> {
     let (program, words) = step.split_first();
     let mut run = Command::new(program);
     run.args(words).kill_on_drop(true);
     let command = format!("{:?}", run.as_std());
-    let output = run.output().await.map_err(|source| DockerError::Unrun { command: command.clone(), source })?;
-    output.status.success().ok_or_else(|| DockerError::ended(command, output.status, &output.stderr))
+    let unrun = |source| DockerError::Unrun { command: command.clone(), source };
+    let (status, said) = if terminal && io::stderr().is_terminal() {
+        let stdout = if io::stdout().is_terminal() { process::Stdio::inherit() } else { process::Stdio::null() };
+        run.stdin(process::Stdio::inherit()).stdout(stdout).stderr(process::Stdio::inherit());
+        (run.status().await.map_err(unrun)?, Vec::new())
+    } else {
+        let stdin = if terminal { process::Stdio::inherit() } else { process::Stdio::null() };
+        let output = run.stdin(stdin).output().await.map_err(unrun)?;
+        (output.status, output.stderr)
+    };
+    status.success().ok_or_else(|| DockerError::ended(command, status, &said))
 }
 
 async fn identity(database: &str, key: &str) -> Result<Vec<u8>, DockerError> {
     let mut lookup = Command::new("getent");
-    lookup.args([database, key]).kill_on_drop(true);
+    lookup.args([database, key]).stdin(process::Stdio::null()).kill_on_drop(true);
     let command = format!("{:?}", lookup.as_std());
     let output = lookup.output().await.map_err(|source| DockerError::Unrun { command: command.clone(), source })?;
     match output.status.code() {

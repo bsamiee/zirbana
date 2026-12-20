@@ -45,6 +45,8 @@ enum Failure {
     Document(#[from] DocumentError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("placement refused the case, first {}", .0.first())]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
@@ -71,13 +73,13 @@ fn signed(reference: &str, host: &str) -> Result<ImageSource, Failure> {
 }
 
 #[track_caller]
-fn assert_fields<const N: usize>(report: &Value, expected: [(&str, Value); N]) {
+fn assert_fields<const N: usize>(report: &Value, expected: &[(&str, Value); N]) {
     assert_eq!(expected.each_ref().map(|(path, _)| (*path, report.pointer(path))), expected.each_ref().map(|(path, value)| (*path, Some(value))), "report fields");
 }
 
 #[track_caller]
-fn assert_conflicts<T: core::fmt::Debug>(result: Result<T, PlanError>, expected: &[PlacementConflict]) {
-    assert_matches!(&result, Err(PlanError::Conflicts(conflicts)) if conflicts.as_ref().as_slice() == expected, "expected {expected:?}");
+fn assert_conflicts<T: core::fmt::Debug>(result: &Result<T, PlanError>, expected: &[PlacementConflict]) {
+    assert_matches!(result, Err(PlanError::Conflicts(conflicts)) if conflicts.as_ref().as_slice() == expected, "expected {expected:?}");
 }
 
 // --- [SECRETS]
@@ -125,7 +127,7 @@ fn timer_effect_depends_on_native_state_and_both_unit_files(
     let held = desired
         .iter()
         .filter_map(|(path, File { kind, bytes })| match edited {
-            Some((unit, replacement)) if unit == *kind => replacement.map(|bytes| (path.clone(), bytes.to_vec())),
+            Some((unit, replacement)) if unit == *kind => replacement.map(|contents| (path.clone(), contents.to_vec())),
             _ => Some((path.clone(), bytes.clone())),
         })
         .collect();
@@ -168,7 +170,7 @@ fn guest_line_names_the_first_effect(#[case] guest: Option<Guest>, #[case] wire:
     let resources = resolved(&document, SYSTEM).map_err(Failure::Refused)?;
     let local = Local { guest, ..Local::default() };
     let plan = Plan::local(&document, &resources, &local, None);
-    assert_fields(&serde_json::to_value(&plan)?, [("/apply/guest", json!(wire))]);
+    assert_fields(&serde_json::to_value(&plan)?, &[("/apply/guest", json!(wire))]);
     let text = plan.to_string();
     assert_eq!(text.lines().filter(|row| row.starts_with("guest:")).collect::<Vec<_>>(), line.into_iter().collect::<Vec<_>>());
     Ok(())
@@ -180,8 +182,8 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
         r#"{"schema":"<version>","backend":"tools","local":{"daemons":[
         {"id":"daemon:sync","command":["/bin/true"]},
         {"id":"daemon:relay","command":["/bin/true"],"after":["daemon:sync"]},
-        {"id":"daemon:backfill","command":["/bin/true"],"scope":"system","after":["daemon:relay"]},
-        {"id":"daemon:exporter","command":["/bin/true"],"after":["daemon:backfill"]}
+        {"id":"daemon:backfill","command":["/bin/true"],"scope":"system"},
+        {"id":"daemon:exporter","command":["/bin/true"],"after":["daemon:relay"]}
     ]}}"#,
     )?;
     let resources = resolved(&document, Os::Linux).map_err(Failure::Refused)?;
@@ -238,7 +240,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
     let rows = report.to_string();
     let exposed = [&text, &rows].iter().any(|printed| printed.contains("registry-reader") || printed.contains("pull-only-fixture"));
     assert!(!exposed, "the pull reports its registry without exposing its credentials: {text}{rows}");
-    let restarted = [("container", "zirbana.tools.local.cache", "restart"), ("container", "builder", "restart")];
+    let restarted_actions = [("container", "zirbana.tools.local.cache", "restart"), ("container", "builder", "restart")];
     let engine = [("engine", "1.4.2 user", "write"), ("timer", "zirbana.tend", "reload"), ("engine", "2.1.0 system", "unchanged"), ("timer", "zirbana.tend.system", "load")];
     let docker = [
         ("image", member_ref.as_str(), "pull"),
@@ -254,20 +256,20 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
         ("network", "zirbana.tools.other", "remove"),
     ];
     let supervised = [
+        ("daemon", "zirbana.tools.local.backfill", "write"),
         ("daemon", "zirbana.tools.local.sync", "remove"),
         ("daemon", "zirbana.tools.local.sync", "load"),
         ("daemon", "zirbana.tools.local.relay", "reload"),
-        ("daemon", "zirbana.tools.local.backfill", "write"),
         ("daemon", "zirbana.tools.local.exporter", "unchanged"),
     ];
-    let stages = [restarted.as_slice(), engine.as_slice(), docker.as_slice(), supervised.as_slice()];
-    let groups = ["restarted", "engine", "containers", "daemons"].into_iter().zip(stages).map(|(group, rows)| {
-        let actions = rows.iter().map(|(kind, name, change)| json!({"kind":kind, "name":name, "change":change})).collect::<Value>();
+    let stages = [restarted_actions.as_slice(), engine.as_slice(), docker.as_slice(), supervised.as_slice()];
+    let groups = ["restarted", "engine", "containers", "daemons"].into_iter().zip(stages).map(|(group, entries)| {
+        let actions = entries.iter().map(|(kind, name, action)| json!({"kind":kind, "name":name, "change":action})).collect::<Value>();
         (group, actions)
     });
     assert_eq!(report.get("apply"), Some(&groups.chain([("guest", json!("restart")), ("services", json!([]))]).collect::<Value>()), "structured local actions preserve each stage");
     let apply = text.lines().skip_while(|line| *line != "Apply").skip(1).take_while(|line| !line.starts_with("Up selects"));
-    let expected = core::iter::once("guest: restart".to_owned()).chain(stages.into_iter().flatten().map(|(kind, name, change)| format!("{kind} {name}: {change}")));
+    let expected = core::iter::once("guest: restart".to_owned()).chain(stages.into_iter().flatten().map(|(kind, name, action)| format!("{kind} {name}: {action}")));
     assert_eq!(apply.collect::<Vec<_>>(), expected.collect::<Vec<_>>(), "apply order for the guest, engine, Docker and supervised jobs");
     Ok(())
 }
@@ -289,7 +291,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let rows = serde_json::to_value(&plan)?;
     assert_fields(
         &rows,
-        [
+        &[
             ("/observed", Value::Null),
             ("/apply/containers", Value::Null),
             (
@@ -306,21 +308,21 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
             ("/applications/jobs/needs/messages/role", json!("receiver")),
             ("/applications/web/settings/ZIRBANA_PRIVATE/input", json!("ZIRBANA_APP_WEB__PRIVATE")),
             ("/applications/web/processes/web/policy/ready/http", json!(":4000/ready")),
-            ("/applications/jobs/processes/web/unavailable", json!("app `jobs` process `web` of `app:jobs` requires an explicit entry")),
+            ("/applications/jobs/processes/web/unavailable", json!("process `web` of `app:jobs` requires an entry command")),
         ],
     );
     let instances = rows.get("instances").and_then(Value::as_array).ok_or(Failure::Missing("service instances"))?;
     let instance = |name| instances.iter().find(|instance| instance.get("name").and_then(Value::as_str) == Some(name));
     let home = instance("main-app-jobs-db").ok_or(Failure::Missing("the receiver's database"))?;
     let forwarding = instance("main-app-web-db").ok_or(Failure::Missing("the sender's database"))?;
-    assert_fields(home, [("/shares/0/owner", json!("jobs.db")), ("/shares/0/queues", json!([{"name":"inbox","retention":"168h","senders":[]}]))]);
-    assert_fields(forwarding, [("/shares/0/owner", json!("web.db")), ("/shares/0/queues", json!([{"name":"inbox","receiver":"jobs"}])), ("/shares/0/roles/mover", json!(["web_db_mover"]))]);
+    assert_fields(home, &[("/shares/0/owner", json!("jobs.db")), ("/shares/0/queues", json!([{"name":"inbox","retention":"168h","senders":[]}]))]);
+    assert_fields(forwarding, &[("/shares/0/owner", json!("web.db")), ("/shares/0/queues", json!([{"name":"inbox","receiver":"jobs"}])), ("/shares/0/roles/mover", json!(["web_db_mover"]))]);
     let text = plan.to_string();
     assert!(text.contains("once Docker answers") && text.contains("main-app-web-db:5432"));
     assert!(!text.contains("value withheld") && !rows.to_string().contains("value withheld"));
 
     let observed = ProjectObservation {
-        containers: serde_json::from_value(json!([
+        containers: serde_path_to_error::deserialize(json!([
             {"Config":{"Labels":{"zirbana.application":"web.web","zirbana.name":"app-container"}},
              "State":{"Status":"running","Running":true,"ExitCode":0,"Health":{"Status":"healthy"}},
              "NetworkSettings":{"Ports":{
@@ -335,12 +337,12 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     };
     let available = Local { containers: Some(Steps::default()), deferred_services: false, ..local };
     let answer = Plan::local(&document, &resources, &available, Some(&observed));
-    let text = answer.to_string();
-    let observed_lines = text.lines().skip_while(|line| *line != "Observed Docker containers").skip(1).take_while(|line| *line != "Desired topology");
+    let answer_text = answer.to_string();
+    let observed_lines = answer_text.lines().skip_while(|line| *line != "Observed Docker containers").skip(1).take_while(|line| *line != "Desired topology");
     assert_eq!(observed_lines.collect::<Vec<_>>(), ["  previous-task exited, exit 17", "  web.web running, health healthy", "    4000/tcp at 127.0.0.1:42001, [::1]:42002"]);
     assert_fields(
         &serde_json::to_value(answer)?,
-        [
+        &[
             ("/apply/containers", json!([])),
             (
                 "/apply/services",
@@ -406,7 +408,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         ]),
         ..Evidence::default()
     };
-    let placement = candidates.schedule(&document, environment, evidence.clone())?.solve(Default::default())?;
+    let placement = candidates.schedule(&document, environment, evidence.clone())?.solve(microlp::SolveOptions::default())?;
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![
         Image { name: index.to_owned(), digest: format!("sha256:{}", "9".repeat(64)).parse()?, source: signed(index, "ghcr.io")? },
@@ -421,7 +423,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     let main = plan.instances.iter().find(|service| service.name.as_ref() == "main").ok_or(Failure::Missing("the declared PostgreSQL instance"))?;
     assert_fields(
         &serde_json::to_value(main)?,
-        [
+        &[
             ("/id", json!("instance:main")),
             ("/on", json!("box")),
             ("/ready/6432/exec/0", json!("psql")),
@@ -431,7 +433,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     );
     assert_fields(
         &rendered,
-        [
+        &[
             ("/scope", json!("named")),
             ("/applications/portfolio/needs/db/instance", json!("main")),
             ("/applications/portfolio/needs/db/owner", json!("portfolio.db")),
@@ -473,7 +475,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     unobserved_gpu.machines.get_mut(&box_host).ok_or(Failure::Missing("the GPU host evidence"))?.gpus = None;
     let task = Workload::Process(ProcessReference { app: "app:portfolio".parse()?, process: literal!(Name, "work") });
     assert_conflicts(
-        candidates.schedule(&document, environment, unobserved_gpu)?.solve(Default::default()),
+        &candidates.schedule(&document, environment, unobserved_gpu)?.solve(microlp::SolveOptions::default()),
         &[PlacementConflict::Capacity { machine: box_host.clone(), resource: Resource::Gpu, required: 1, observed: None }, PlacementConflict::Count { workload: task, copies: 1, assigned: 0 }],
     );
 
@@ -485,7 +487,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     changed.addresses.insert(box_host, BTreeSet::from([Ipv4Addr::new(192, 0, 2, 8).into()]));
     let server = Workload::Process(ProcessReference { app: "app:portfolio".parse()?, process: web.clone() });
     assert_conflicts(
-        placement.admit(&document, environment, &changed).1,
+        &placement.admit(&document, environment, &changed).1,
         &[
             PlacementConflict::Capacity { machine: web.clone(), resource: Resource::Cpu, required: 2, observed: Some(1) },
             PlacementConflict::Unreachable { workload: server, machine: web, dependency: Workload::Instance(literal!(Name, "main")) },

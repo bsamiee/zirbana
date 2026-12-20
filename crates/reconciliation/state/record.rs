@@ -51,42 +51,69 @@ impl Record {
         let requests = placements
             .into_iter()
             .map(|Placement { name, category, member, declared, shares }| {
-                let shares = shares.into_iter().map(|(spelling, owner)| (spelling.to_owned(), owner.clone())).collect();
-                (name.clone(), Ownership { category, member, declared, shares })
+                let shares = shares.into_iter().map(|(spelling, owner)| (spelling.to_owned(), owner.clone())).collect::<Vec<_>>();
+                (name.clone(), (category, member, declared), shares)
             })
             .collect::<Vec<_>>();
-        let owners = &grouped::<_, _, BTreeSet<_>>(self.instances.iter().flat_map(|(name, stored)| stored.ownership.iter().flat_map(|held| held.shares.values()).map(move |owner| (owner, [name]))));
-        let legacy = &grouped::<_, _, BTreeSet<_>>(
-            self.instances.iter().filter(|(_, stored)| stored.ownership.is_none()).flat_map(|(name, stored)| stored.shares.keys().map(move |spelling| (spelling, [name]))),
-        );
-        let conflicts = requests.iter().flat_map(|(instance, requested)| {
-            let recorded = self.instances.get(instance).and_then(|stored| stored.ownership.as_deref());
-            let changed = recorded
-                .filter(|held| (held.category, held.member, held.declared) != (requested.category, requested.member, requested.declared))
-                .map(|&Ownership { category, member, declared, .. }| OwnershipConflict::Member { instance: instance.clone(), category, member, declared });
-            let claimed = requested.shares.iter().flat_map(move |(spelling, owner)| {
-                let taken = recorded.and_then(|held| held.shares.get(spelling)).filter(|&held| held != owner).map(|held| OwnershipConflict::Share {
-                    instance: instance.clone(),
-                    spelling: spelling.clone(),
-                    held: held.clone(),
-                    requested: owner.clone(),
-                });
-                let moved = owners.get(owner).or_else(|| legacy.get(spelling)).filter(|held| !held.contains(instance)).into_iter().flatten().map(move |&held| OwnershipConflict::Moved {
-                    owner: owner.clone(),
-                    held: held.clone(),
-                    requested: instance.clone(),
-                });
-                taken.into_iter().chain(moved)
+        let conflicts = {
+            let owners = &grouped::<_, _, BTreeSet<_>>(self.instances.iter().flat_map(|(name, stored)| stored.ownership.iter().flat_map(|held| held.shares.values()).map(move |owner| (owner, [name]))));
+            let legacy = &grouped::<_, _, BTreeSet<_>>(
+                self.instances.iter().filter(|(_, stored)| stored.ownership.is_none()).flat_map(|(name, stored)| stored.shares.keys().map(move |spelling| (spelling.as_str(), [name]))),
+            );
+            let batch_owners = &grouped::<_, _, BTreeSet<_>>(requests.iter().flat_map(|(name, _, shares)| shares.iter().map(move |(_, owner)| (owner, [name]))));
+            let members = &requests.iter().fold(
+                self.instances.iter().filter_map(|(name, stored)| stored.ownership.as_deref().map(|held| (name, (held.category, held.member, held.declared)))).collect::<BTreeMap<_, _>>(),
+                |mut seen, (name, identity, _)| {
+                    seen.entry(name).or_insert(*identity);
+                    seen
+                },
+            );
+            let held_shares = &requests.iter().flat_map(|(name, _, shares)| shares.iter().map(move |(spelling, owner)| ((name, spelling.as_str()), owner))).fold(
+                self.instances
+                    .iter()
+                    .flat_map(|(name, stored)| stored.ownership.iter().flat_map(move |held| held.shares.iter().map(move |(spelling, owner)| ((name, spelling.as_str()), owner))))
+                    .collect::<BTreeMap<_, _>>(),
+                |mut seen, (key, owner)| {
+                    seen.entry(key).or_insert(owner);
+                    seen
+                },
+            );
+            requests
+                .iter()
+                .flat_map(|(instance, identity, shares)| {
+                    let changed = members
+                        .get(instance)
+                        .filter(|&held| held != identity)
+                        .map(|&(category, member, declared)| OwnershipConflict::Member { instance: instance.clone(), category, member, declared });
+                    let claimed = shares.iter().flat_map(move |(spelling, owner)| {
+                        let taken = held_shares.get(&(instance, spelling.as_str())).filter(|&&held| held != owner).map(|&held| OwnershipConflict::Share {
+                            instance: instance.clone(),
+                            spelling: spelling.clone(),
+                            held: held.clone(),
+                            requested: owner.clone(),
+                        });
+                        let holders = owners
+                            .get(owner)
+                            .map_or_else(|| {
+                                let prior = legacy.get(spelling.as_str()).filter(|held| !held.contains(instance)).into_iter().flatten().copied();
+                                let batch = batch_owners.get(owner).into_iter().flatten().copied().filter(|&other| other != instance);
+                                prior.chain(batch).collect()
+                            }, |held| held.iter().copied().filter(|&other| other != instance).collect::<BTreeSet<_>>());
+                        let moved = holders.into_iter().map(move |held| OwnershipConflict::Moved { owner: owner.clone(), held: held.clone(), requested: instance.clone() });
+                        taken.into_iter().chain(moved)
+                    });
+                    changed.into_iter().chain(claimed)
+                })
+                .collect::<Vec<_>>()
+        };
+        NEVec::try_from_vec(conflicts).map(StateFailure::Ownership).map_or(Ok(()), Err)?;
+        requests
+            .into_iter()
+            .filter(|(_, (category, member, _), _)| form(*category, *member).is_some_and(|service| service.volume().is_some()))
+            .for_each(|(instance, (category, member, declared), shares)| match &mut self.instances.entry(instance).or_default().ownership {
+                Some(recorded) => recorded.shares.extend(shares),
+                vacant => *vacant = Some(Box::new(Ownership { category, member, declared, shares: shares.into_iter().collect() })),
             });
-            changed.into_iter().chain(claimed)
-        });
-        NEVec::try_from_vec(conflicts.collect()).map(StateFailure::Ownership).map_or(Ok(()), Err)?;
-        requests.into_iter().filter(|(_, requested)| form(requested.category, requested.member).is_some_and(|service| service.volume().is_some())).for_each(|(instance, requested)| {
-            match &mut self.instances.entry(instance).or_default().ownership {
-                Some(recorded) => recorded.shares.extend(requested.shares),
-                vacant => *vacant = Some(Box::new(requested)),
-            }
-        });
         Ok(self)
     }
 }
@@ -256,12 +283,12 @@ pub fn draw_credentials<'asked, R>(mut record: Record, instance: &Name, asked: i
 where R: CryptoRng {
     asked.into_iter().for_each(|(share, kind)| {
         let held = record.instances.entry(instance.clone()).or_default();
-        let mut password = || held.share_secret(share, Generated::Password).cloned().unwrap_or_else(|| draw(Generated::Password, &mut random));
+        let mut password = |role: &str| held.share_secret(role, Generated::Password).cloned().unwrap_or_else(|| draw(Generated::Password, &mut random));
         let drawn = match (held.shares.get(share).map(CredentialKind::from), kind) {
             (Some(CredentialKind::Migrated), CredentialKind::Login) => None,
             (Some(stored), requested) if stored == requested => None,
-            (_, CredentialKind::Login) => Some(ShareCredentials::Login { password: password() }),
-            (_, CredentialKind::Migrated) => Some(ShareCredentials::Migrated { password: password(), migrator: draw(Generated::Password, &mut random) }),
+            (_, CredentialKind::Login) => Some(ShareCredentials::Login { password: password(share) }),
+            (_, CredentialKind::Migrated) => Some(ShareCredentials::Migrated { password: password(share), migrator: password(&engine_role(share, EngineRole::Migrator)) }),
             (_, CredentialKind::Key) => Some(ShareCredentials::Key { id: draw(Generated::AccessKeyId, &mut random), secret: draw(Generated::SecretAccessKey, &mut random) }),
         };
         held.shares.extend(drawn.map(|credentials| (share.to_owned(), credentials)));
@@ -286,7 +313,8 @@ pub fn assign_ports<'wanted>(
             reserved => Some(reserved.map(|listener| (owner, listener))),
         })
         .collect::<io::Result<BTreeMap<_, _>>>()?;
-    let assigned = wanted.into_iter().filter(|owner| !kept.contains_key(owner)).map(|owner| Ok((owner, search(&unavailable)?))).collect::<io::Result<Vec<_>>>()?;
+    let mut rejected = Vec::new();
+    let assigned = wanted.into_iter().filter(|owner| !kept.contains_key(owner)).map(|owner| Ok((owner, search(&unavailable, &mut rejected)?))).collect::<io::Result<Vec<_>>>()?;
     let replaced = assigned
         .into_iter()
         .filter_map(|((instance, port), (native, _))| {
@@ -303,13 +331,15 @@ fn reserve(port: NonZero<u16>) -> io::Result<TcpListener> {
     Ok(listener)
 }
 
-fn search(unavailable: &BTreeSet<NonZero<u16>>) -> io::Result<(NonZero<u16>, TcpListener)> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let port = NonZero::new(listener.local_addr()?.port()).filter(|port| !unavailable.contains(port));
-    match port.map(|port| (port, exclusive(port))) {
-        Some((port, Ok(()))) => Ok((port, listener)),
-        None | Some((_, Err(Errno::ADDRINUSE))) => search(unavailable),
-        Some((_, Err(source))) => Err(source.into()),
+fn search(unavailable: &BTreeSet<NonZero<u16>>, rejected: &mut Vec<TcpListener>) -> io::Result<(NonZero<u16>, TcpListener)> {
+    loop {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = NonZero::new(listener.local_addr()?.port()).filter(|port| !unavailable.contains(port));
+        match port.map(|port| (port, exclusive(port))) {
+            Some((port, Ok(()))) => break Ok((port, listener)),
+            None | Some((_, Err(Errno::ADDRINUSE))) => rejected.push(listener),
+            Some((_, Err(source))) => break Err(source.into()),
+        }
     }
 }
 

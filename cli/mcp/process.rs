@@ -108,7 +108,7 @@ impl Capture {
             }
             _ => {
                 let clipped = self.head.utf8_chunks().last().map_or(0, |chunk| match core::str::from_utf8(chunk.invalid()) {
-                    Err(error) if error.error_len().is_none() => chunk.invalid().len(),
+                    Err(incomplete) if incomplete.error_len().is_none() => chunk.invalid().len(),
                     _ => 0,
                 });
                 self.omitted = self.omitted.saturating_add(clipped);

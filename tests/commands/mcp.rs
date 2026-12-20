@@ -37,7 +37,7 @@ impl Client {
         let hello = client.request(
             "hello",
             "initialize",
-            json!({
+            &json!({
                 "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "stdio-consumer", "version": "1"}
             }),
         )?;
@@ -50,7 +50,7 @@ impl Client {
 
     fn send(&mut self, frame: &Value) -> io::Result<()> { writeln!(self.input, "{frame}") }
 
-    fn request(&mut self, id: &str, method: &str, params: Value) -> io::Result<Value> {
+    fn request(&mut self, id: &str, method: &str, params: &Value) -> io::Result<Value> {
         self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))?;
         let reply = receive(&mut self.output)?;
         assert_eq!((reply.get("jsonrpc"), reply.get("id")), (Some(&json!("2.0")), Some(&json!(id))), "{reply}");
@@ -72,7 +72,7 @@ impl Client {
 fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io::Result<()> {
     let root = Project::new(DEFINITION)?;
     let mut client = Client::start(&root)?;
-    let listing = client.request("catalog", "tools/list", json!({}))?;
+    let listing = client.request("catalog", "tools/list", &json!({}))?;
     let tools = listing.pointer("/result/tools").and_then(Value::as_array).ok_or(ErrorKind::InvalidData)?;
     let tool = |name: &str| tools.iter().find(|item| item.get("name").and_then(Value::as_str) == Some(name));
     let exec = tool("exec").ok_or_else(|| io::Error::other(format!("exec missing from {listing}")))?;
@@ -93,7 +93,7 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
     let command = ["/bin/sh", "-c", script, "worker", "--verbatim argument"];
     [("unknown argument", json!({"app":"web", "command":command, "stdni":"wrong"}), "stdni"), ("typed input", json!({"app":"web", "command":command, "stdin":3}), "stdin")].into_iter().try_for_each(
         |(id, arguments, field)| {
-            let refused = client.request(id, "tools/call", json!({"name":"exec", "arguments":arguments}))?;
+            let refused = client.request(id, "tools/call", &json!({"name":"exec", "arguments":arguments}))?;
             assert_eq!(
                 (refused.pointer("/error/code"), refused.pointer("/error/data/argument"), refused.get("result"), fs_err::exists(root.path().join("ran"))?),
                 (Some(&json!(-32602)), Some(&json!(field)), None, false),
@@ -103,7 +103,7 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
         },
     )?;
 
-    let done = client.request("exec", "tools/call", json!({"name":"exec", "arguments":{"app":"web", "command":command, "stdin":"piped line\n"}}))?;
+    let done = client.request("exec", "tools/call", &json!({"name":"exec", "arguments":{"app":"web", "command":command, "stdin":"piped line\n"}}))?;
     let execution = done.pointer("/result/structuredContent").ok_or_else(|| io::Error::other(format!("no execution in {done}")))?;
     assert_eq!(
         (done.pointer("/result/isError"), execution),
@@ -125,10 +125,10 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
 fn structured_tools_return_json_and_large_streams_keep_both_ends() -> io::Result<()> {
     let root = Project::new(DEFINITION)?;
     let mut client = Client::start(&root)?;
-    let emitted = client.request("emit", "tools/call", json!({"name":"emit"}))?;
-    let document = client.request("document", "resources/read", json!({"uri":"zirbana://document"}))?;
+    let emitted = client.request("emit", "tools/call", &json!({"name":"emit"}))?;
+    let document = client.request("document", "resources/read", &json!({"uri":"zirbana://document"}))?;
     let content = document.pointer("/result/contents/0").ok_or(ErrorKind::InvalidData)?;
-    let source: Value = serde_json::from_str(content.get("text").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?)?;
+    let source: Value = zirbana_document::wire::read(content.get("text").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?.as_bytes()).map_err(io::Error::other)?;
     assert_eq!(
         (content.get("mimeType"), emitted.pointer("/result/isError"), emitted.pointer("/result/structuredContent"), source.get("backend"), source.pointer("/apps/0/id")),
         (Some(&json!("application/json")), Some(&json!(false)), Some(&source), Some(&json!("agent")), Some(&json!("app:web"))),
@@ -136,7 +136,7 @@ fn structured_tools_return_json_and_large_streams_keep_both_ends() -> io::Result
     );
 
     let command = ["/bin/sh", "-c", "printf 'begin\\n'; yes café€ | head -n 610007; printf 'end\\n'; printf 'separate\\n' >&2"];
-    let done = client.request("long", "tools/call", json!({"name":"exec","arguments":{"app":"web", "command":command}}))?;
+    let done = client.request("long", "tools/call", &json!({"name":"exec","arguments":{"app":"web", "command":command}}))?;
     let stdout = done.pointer("/result/structuredContent/stdout").ok_or(ErrorKind::InvalidData)?;
     let first = stdout.pointer("/value/first").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?;
     let last = stdout.pointer("/value/last").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?;
@@ -209,25 +209,27 @@ async fn cancelling_a_request_drops_its_inflight_operation_and_leaves_its_siblin
     let (started, entered) = oneshot::channel();
     let (mut operation, completion) = oneshot::channel::<()>();
     let apply = running.bounded(async move || {
-        started.send(()).unwrap();
-        let _ = completion.await;
+        assert_eq!(started.send(()), Ok(()), "cancel task stopped before start");
+        assert_matches!(completion.await, Ok(()), "operation ended before cancellation dropped it");
         Ok::<_, DeploymentError>(())
     });
     let cancel = async {
-        entered.await.unwrap();
+        assert_matches!(entered.await, Ok(()), "apply task stopped before signalling start");
         request.cancel();
         operation.closed().await;
     };
-    let (result, ()) = tokio::time::timeout(super::DEADLINE, async { tokio::join!(apply, cancel) }).await.expect("cancellation drops the operation");
-    assert_matches!(result, Err(DeploymentError::Ended { cancel: Cancel::Requested, .. }));
+    let (cancelled, ()) = tokio::time::timeout(super::DEADLINE, async { tokio::join!(apply, cancel) })
+        .await
+        .map_err(|elapsed| io::Error::new(ErrorKind::TimedOut, format!("cancellation did not drop the operation: {elapsed}")))?;
+    assert_matches!(cancelled, Err(DeploymentError::Ended { cancel: Cancel::Requested, .. }));
     let mut restarted = false;
-    let result = running
+    let retried = running
         .bounded(async || {
             restarted = true;
             pending::<Result<(), DeploymentError>>().await
         })
         .await;
-    assert_matches!(result, Err(DeploymentError::Ended { cancel: Cancel::Requested, .. }));
+    assert_matches!(retried, Err(DeploymentError::Ended { cancel: Cancel::Requested, .. }));
     assert!(!restarted);
     sibling.bounded(async || Ok(())).await
 }

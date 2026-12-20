@@ -145,7 +145,7 @@ fn class(error: &reqwest::Error) -> &'static str {
         _ if error.is_dns() => "dns",
         _ if error.is_connect() => "connect",
         _ if error.is_redirect() => "redirect",
-        _ if error.is_decode() => "body",
+        _ if error.is_decode() || error.is_body() => "body",
         _ => "request",
     }
 }
@@ -309,7 +309,9 @@ impl Objective {
         let origin = self.cadence.slot(through) - i128::from(slots);
         let mut readings =
             readings.into_iter().filter_map(|reading| u32::try_from(self.cadence.slot(reading.started) - origin).ok().filter(|slot| *slot < slots).map(|slot| (slot, reading))).collect::<Vec<_>>();
-        readings.sort_unstable_by_key(|(_, reading)| (reading.started, reading.failure.is_none()));
+        readings.sort_unstable_by(|(left_slot, left), (right_slot, right)| {
+            (left_slot, left.failure.is_none(), left.started, left.failure.as_deref()).cmp(&(right_slot, right.failure.is_none(), right.started, right.failure.as_deref()))
+        });
         readings.dedup_by_key(|(slot, _)| *slot);
         let measure = |range: Range<u32>| {
             let edge = |bound| readings.partition_point(|(slot, _)| *slot < bound);

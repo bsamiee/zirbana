@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
 use zirbana_document::application::{App, ROOT_KEY, Setting, app_secret, machine_key};
+use zirbana_document::category::{Category, Served};
 use zirbana_document::definition::Document;
-use zirbana_document::environment::Environment;
+use zirbana_document::dns::Zone;
+use zirbana_document::environment::{Environment, On, Visibility};
 use zirbana_document::error::{Refusal, Subject};
 use zirbana_document::identity::{Kind, Owner};
 use zirbana_document::literal;
@@ -15,13 +17,14 @@ use zirbana_document::provider::{Form, cloudflare};
 use zirbana_document::secret::Secret;
 
 use crate::placement::Placement;
-use crate::services::Hosting;
+use crate::services::{Hosting, form};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub enum Scope<'placement> {
     Access,
+    Repair,
     Backup,
     Deploy(Vec<(&'placement Name, &'placement Form)>),
 }
@@ -70,27 +73,38 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
         .flat_map(|bucket| [(Secret::Named(literal!(VariableName, ROOT_KEY)), Subject::Backend), (Secret::credential(bucket.credential_scope(), bucket.credential()), Subject::Backend)]);
     let zones = environment.zone.iter().chain(environment.routes.iter().filter_map(|route| route.zone.as_ref()));
     let zones = zones.filter_map(|zone| Some((Secret::credential(zone.credential_scope(), zone.credential()?), Subject::from(zone.id()))));
-    let edges = environment.routes.iter().filter_map(|route| {
-        let cloudflare::Edge::Tunnel(tunnel) = route.edge.as_ref()?;
-        let zone = route.zone.as_ref().or(environment.zone.as_ref())?;
-        Some((Secret::credential(tunnel.credential.as_ref().or(zone.credential_scope()), cloudflare::CREDENTIAL), Subject::from(zone.id())))
-    });
-    let backup = !matches!(scope, Scope::Access);
-    let storage = environment.backup.iter().filter(|_| backup).map(|bucket| (Secret::credential(bucket.credential_scope(), bucket.credential()), Subject::from(&environment.id)));
-    let deployed = match scope {
-        Scope::Access | Scope::Backup => None,
-        Scope::Deploy(forms) => {
-            let overlay = document.network.iter().map(|network| (Secret::credential(network.credential_scope(), network.credential()), Subject::Backend));
-            let networks = environment.networks.iter().filter_map(|network| {
-                let provider = network.provider.as_ref()?;
-                Some((Secret::credential(provider.credential_scope(), provider.credential()), Subject::Network(network.name.clone())))
-            });
-            let settings = document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|apps| apps.contains(&app.id))).flat_map(app_secrets);
-            let hosted = forms.into_iter().map(|(name, vendor)| (Secret::credential(vendor.credential_scope(), vendor.credential()), Subject::Thing { kind: Kind::Instance, name: name.clone() }));
-            Some(overlay.chain(networks).chain(settings).chain(hosted))
+    let edges = environment.routes.iter().filter_map(|route| match (route.visibility, route.edge.as_ref(), route.zone.as_ref().or(environment.zone.as_ref())) {
+        (Visibility::Public, Some(cloudflare::Edge::Tunnel(tunnel)), Some(Zone::Cloudflare(zone))) => {
+            Some((Secret::credential(tunnel.credential.as_ref().or(zone.credential.as_ref()), cloudflare::CREDENTIAL), Subject::from(&zone.id)))
         }
-    };
-    machines.chain(retired).chain(assets).chain(state).chain(zones).chain(edges).chain(storage).chain(deployed.into_iter().flatten()).collect()
+        _ => None,
+    });
+    let backup = matches!(scope, Scope::Backup | Scope::Deploy(_));
+    let storage = environment.backup.iter().filter(|_| backup).map(|bucket| (Secret::credential(bucket.credential_scope(), bucket.credential()), Subject::from(&environment.id)));
+    let mut wanted = machines.chain(retired).chain(assets).chain(state).chain(zones).chain(edges).chain(storage).collect::<BTreeSet<_>>();
+    let vendor = |provider: &Form| Secret::credential(provider.credential_scope(), provider.credential());
+    match scope {
+        Scope::Access | Scope::Backup => return wanted,
+        Scope::Repair => {
+            let relational = Served::Category(Category::RelationalDatabase);
+            let overrides = environment.place.iter().filter_map(|place| match &place.on {
+                Some(On::Form(provider)) if provider.serves() == relational => Some(provider),
+                _ => None,
+            });
+            wanted.extend(form(document, environment, relational).into_iter().chain(overrides).map(|provider| (vendor(provider), Subject::from(&environment.id))));
+        }
+        Scope::Deploy(forms) => {
+            wanted.extend(document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|apps| apps.contains(&app.id))).flat_map(app_secrets));
+            wanted.extend(forms.into_iter().map(|(name, provider)| (vendor(provider), Subject::Thing { kind: Kind::Instance, name: name.clone() })));
+        }
+    }
+    let overlay = document.network.iter().map(|network| (Secret::credential(network.credential_scope(), network.credential()), Subject::Backend));
+    let networks = environment.networks.iter().filter_map(|network| {
+        let provider = network.provider.as_ref()?;
+        Some((Secret::credential(provider.credential_scope(), provider.credential()), Subject::Network(network.name.clone())))
+    });
+    wanted.extend(overlay.chain(networks));
+    wanted
 }
 
 fn app_secrets(app: &App) -> impl Iterator<Item = (Secret, Subject)> {
@@ -103,7 +117,7 @@ fn app_secrets(app: &App) -> impl Iterator<Item = (Secret, Subject)> {
 pub fn input_variables(wanted: &BTreeSet<(Secret, Subject)>) -> BTreeSet<Cow<'_, str>> { wanted.iter().flat_map(|(secret, _)| secret.variables().chain(secret.ancillary_variables())).collect() }
 
 pub fn unheld(wanted: impl IntoIterator<Item = (Secret, Subject)>, held: impl Fn(&str) -> bool, allow_ambient: bool, within: &Subject) -> Result<(), NEVec<Refusal>> {
-    let refused = wanted.into_iter().filter(|(secret, _)| !(allow_ambient && secret.ambient_capable() || secret.satisfied_by(&held)));
+    let refused = wanted.into_iter().filter(|(secret, _)| !(secret.satisfied_by(&held) || allow_ambient && secret.ambient_capable() && !secret.variables().any(|key| held(&key))));
     let refused = refused.map(|(secret, reader)| Refusal::Unresolved { subject: reader, names: Subject::Secret(secret), within: Box::new(within.clone()) });
     NEVec::try_from_vec(refused.collect()).map_or(Ok(()), Err)
 }

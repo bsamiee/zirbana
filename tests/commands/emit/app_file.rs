@@ -1,10 +1,11 @@
+use core::iter;
 use std::collections::BTreeMap;
 use std::fs::{FileTimes, Permissions};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::SystemTime;
-use std::{env, io, iter};
+use std::{env, io};
 
 use rstest::rstest;
 use secrecy::SecretString;
@@ -90,7 +91,7 @@ fn csharp_binding_uses_the_evaluated_namespace_and_explicit_compile_item() -> Re
             "host/dotnet",
             r#"#!/bin/sh
 case "$1/${2##*/}/$PWD" in msbuild/Api.csproj/*/apps/api) ;; *) exit 21 ;; esac
-case " $* " in *' -getItem:Compile '*) ;; *) exit 22 ;; esac
+case " $* " in *' -getItem:Compile,MSBuildItemGlob '*) ;; *) exit 22 ;; esac
 case " $* " in *' -getProperty:'*RootNamespace*) exec cat "${2}.evaluation.json" ;; *) exit 23 ;; esac
 "#,
         ),
@@ -194,7 +195,7 @@ process.stdout.write(JSON.stringify([found.auth.clientId, found.auth.callback, f
     ];
     let supplied = supplied.into_iter().map(|(name, value)| Ok((name.parse()?, SecretString::from(value)))).collect::<Result<Vec<_>, Refusal>>()?;
     let content = public_configuration(app, supplied)?;
-    let public: BTreeMap<&str, &str> = serde_json::from_slice(&content)?;
+    let public: BTreeMap<&str, &str> = zirbana_document::wire::read(&content)?;
     assert_eq!(
         public,
         BTreeMap::from([
@@ -267,7 +268,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
     let wire = document(&output)?;
     assert_eq!(wire.pointer("/apps/0/needs/db/postgres/structure"), Some(&json!("./sql")));
     let read = Command::new("node").arg("read.ts").current_dir(root.path().join("apps/shop")).output()?;
-    let request: Value = serde_json::from_slice(stdout(&read))?;
+    let request: Value = zirbana_document::wire::read(stdout(&read))?;
     assert_eq!(request, json!({"postgres": {"extensions": ["vector"], "structure": {"folder": "apps/shop/sql", "allow": []}}}));
     let records = fs_err::read_dir(home.path().join(".zirbana/roots"))?.map(|entry| entry.and_then(|held| fs_err::read_to_string(held.path()))).collect::<io::Result<Vec<_>>>()?;
     assert_eq!(records.iter().map(Path::new).collect::<Vec<_>>(), [fs_err::canonicalize(root.path())?.as_path()]);
@@ -309,7 +310,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
     RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, ("apps/tiler/src/backend", "user data")],
     ExitCode::IoErr, &["src/backend", "Not a directory"],
 )]
-#[case::rust_ambiguous_binary(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app `shop`", "no one binary, which `bin` must name"])]
+#[case::rust_ambiguous_binary(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app `shop`", "no unique binary", "set `bin`", "available binaries: [\"import\", \"tiler\"]"])]
 #[case::rust_missing_explicit_binary(
     r#"{ rust: { folder: "./apps/tiler", bin: "tiles" } }"#,
     &[("apps/tiler/Cargo.toml", cargo!("default-run = \"tiler\"\n")), MAIN],
@@ -324,7 +325,7 @@ fn app_layout_refusal_preserves_every_existing_file_and_prints_no_document(#[cas
     assert_failed(&output, status, parts);
     assert_eq!(listed(root.path())?, before);
     let contents = files.iter().map(|(path, _)| fs_err::read_to_string(root.path().join(path))).collect::<io::Result<Vec<_>>>()?;
-    assert_eq!(contents, files.iter().map(|(_, contents)| *contents).collect::<Vec<_>>());
+    assert_eq!(contents, files.iter().map(|(_, expected)| *expected).collect::<Vec<_>>());
     Ok(())
 }
 
@@ -349,7 +350,7 @@ fn two_apps_cannot_claim_the_same_binding_through_a_directory_alias() -> io::Res
         ),
         ("shared/package.json", "{}"),
     ])?;
-    symlink("shared", root.path().join("alias"))?;
+    fs_err::os::unix::fs::symlink("shared", root.path().join("alias"))?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["emit"]).output()?;
     assert_failed(&output, ExitCode::CantCreat, &["apps `shop` and `admin` both write", "alias/zirbana/resources.ts"]);
@@ -440,7 +441,7 @@ print(dumps({
     let _document = document(&emitted)?;
     let ran =
         Command::new("python3").args(["-B", "-c", read]).current_dir(root.path().join(from)).env_remove("PYTHONPATH").env_remove("PYTHONHOME").env_remove("PYTHONSAFEPATH").envs(variables).output()?;
-    let resources: Value = serde_json::from_slice(stdout(&ran))?;
+    let resources: Value = zirbana_document::wire::read(stdout(&ran))?;
     assert_eq!(
         resources,
         json!({

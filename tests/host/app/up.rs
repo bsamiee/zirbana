@@ -54,7 +54,7 @@ export default backend("{backend}", {{
     fs_err::tokio::write(app.join("pnpm-lock.yaml"), include_str!("../fixtures/bases/lone/pnpm-lock.yaml")).await?;
     fs_err::tokio::write(
         app.join("server.js"),
-        r#"import { createServer } from 'node:http';
+        "import { createServer } from 'node:http';
 import { createConnection } from 'node:net';
 import { resources } from './zirbana/resources.ts';
 const { db, logLevel } = resources();
@@ -80,7 +80,7 @@ createServer(async ({ url }, response) => {
         response.writeHead(503).end(failure.message);
     }
 }).listen(Number(process.env.PORT), '0.0.0.0');
-"#,
+",
     )
     .await?;
     let git = |arguments: &[&str]| {
@@ -175,13 +175,13 @@ createServer(async ({ url }, response) => {
                 "node",
                 "--input-type=module",
                 "-e",
-                r#"
+                "
 import { resources } from './portfolio/zirbana/resources.ts';
 const { db, logLevel } = resources();
 process.stdout.write(JSON.stringify([db.url, db.poolUrl, db.readUrl, logLevel]));
 process.stderr.write('portfolio command reached');
 process.exitCode = 23;
-"#,
+",
             ])
             .output(),
         )
@@ -199,10 +199,10 @@ process.exitCode = 23;
         assert_ne!(direct_address.port(), pool_address.port());
 
         timeout(Duration::from_mins(1), async {
-            let (mut writer, mut pooled, mut read) = tokio::try_join!(PgConnection::connect(&direct), PgConnection::connect(&pool), PgConnection::connect(&reader))?;
+            let (mut writer, mut transaction, mut read) = tokio::try_join!(PgConnection::connect(&direct), PgConnection::connect(&pool), PgConnection::connect(&reader))?;
             sqlx::raw_sql("CREATE TABLE portfolio_probe (value text NOT NULL); INSERT INTO portfolio_probe VALUES ('indigo')").execute(&mut writer).await?;
             let read_back = async |client: &mut PgConnection| sqlx::query_as::<_, (String, String)>("SELECT current_user::text, value FROM portfolio_probe").fetch_one(client).await;
-            let (direct_row, pooled_row, reader_row) = tokio::try_join!(read_back(&mut writer), read_back(&mut pooled), read_back(&mut read))?;
+            let (direct_row, pooled_row, reader_row) = tokio::try_join!(read_back(&mut writer), read_back(&mut transaction), read_back(&mut read))?;
             let actual = [direct_row, pooled_row, reader_row];
             assert_eq!(
                 actual.each_ref().map(|(role, value)| (role.as_str(), value.as_str())),

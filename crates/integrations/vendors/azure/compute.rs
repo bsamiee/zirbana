@@ -90,6 +90,7 @@ pub(crate) struct Status {
 pub(crate) struct Volume {
     pub unique_id: Option<String>,
     pub provisioning_state: Option<PollerStatus>,
+    #[serde(rename = "diskSizeGB")]
     pub disk_size_gb: Option<i32>,
     pub disk_size_bytes: Option<u64>,
     pub creation_data: Option<DiskSource>,

@@ -12,7 +12,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::application::App;
 use crate::contract::{Fill, Role};
-use crate::delivery::{Delivery, GitHub};
+use crate::delivery::Delivery;
 use crate::environment::Environment;
 use crate::error::{By, Field, Refusal, Rule, Subject, grouped};
 use crate::identity::{Id, Kind};
@@ -134,8 +134,8 @@ impl Document {
                     _ => Vec::new(),
                 })
             }));
-        let delivery = self.delivery.iter().flat_map(|Delivery::GitHub(GitHub { production, preview, .. })| core::iter::once(production).chain(preview.as_ref().map(|policy| &policy.environment)));
-        let unstated = delivery.filter(|target| matches!(environments.get(target), Lookup::Missing)).map(|target| Refusal::Unresolved {
+        let delivery = self.delivery.iter().flat_map(Delivery::targets).map(|(environment, _)| environment);
+        let unstated = delivery.unique().filter(|target| matches!(environments.get(target), Lookup::Missing)).map(|target| Refusal::Unresolved {
             subject: Subject::Backend,
             names: Subject::from(target),
             within: Box::new(Subject::Backend),

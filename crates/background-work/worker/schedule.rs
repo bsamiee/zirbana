@@ -5,8 +5,8 @@ use croner::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
 use jiff::fmt::temporal::{DateTimeParser, DateTimePrinter};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ZonedDateTime};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::error::Fault;
 
@@ -39,18 +39,23 @@ impl DstRule {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(inline))]
+#[serde(deny_unknown_fields)]
+struct Zoned<Text> {
+    expression: Text,
+    #[serde(with = "jiff::fmt::serde::tz::required")]
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    zone: TimeZone,
+    #[serde(default, skip_serializing_if = "is_default")]
+    dst: DstRule,
+}
+
+#[derive(Serialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-#[serde(untagged, deny_unknown_fields)]
+#[serde(untagged)]
 enum Expression<Text> {
     Utc(Text),
-    Zoned {
-        expression: Text,
-        #[serde(with = "jiff::fmt::serde::tz::required")]
-        #[cfg_attr(feature = "schemars", schemars(with = "String"))]
-        zone: TimeZone,
-        #[serde(default, skip_serializing_if = "is_default")]
-        dst: DstRule,
-    },
+    Zoned(Zoned<Text>),
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
@@ -60,7 +65,7 @@ impl Serialize for Cron {
         let expression = self.expression();
         match (self.zone == TimeZone::UTC, self.dst) {
             (true, DstRule::SingleValue) => Expression::Utc(expression),
-            _ => Expression::Zoned { expression, zone: self.zone.clone(), dst: self.dst },
+            _ => Expression::Zoned(Zoned { expression, zone: self.zone.clone(), dst: self.dst }),
         }
         .serialize(serializer)
     }
@@ -68,11 +73,22 @@ impl Serialize for Cron {
 
 impl<'de> Deserialize<'de> for Cron {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match Expression::<String>::deserialize(deserializer)? {
-            Expression::Utc(expression) => expression.parse(),
-            Expression::Zoned { expression, zone, dst } => Self::with_dst(&expression, zone, dst),
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = Cron;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("a cron expression string or an object with expression and zone") }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> { value.parse().map_err(de::Error::custom) }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let Zoned { expression, zone, dst } = Zoned::<String>::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Cron::with_dst(&expression, zone, dst).map_err(de::Error::custom)
+            }
         }
-        .map_err(serde::de::Error::custom)
+
+        deserializer.deserialize_any(Visitor)
     }
 }
 
@@ -125,7 +141,13 @@ impl Cron {
     #[must_use]
     pub fn describe(&self) -> String { self.expression.describe() }
 
-    pub fn matches(&self, at: Timestamp) -> Result<bool, CronError> { self.expression.is_time_matching(&at.to_zoned_datetime(self.zone.clone())) }
+    pub fn matches(&self, at: Timestamp) -> Result<bool, CronError> {
+        match self.expression.find_previous_occurrence(&at.to_zoned_datetime(self.zone.clone()), true) {
+            Ok(slot) => Ok((SignedDuration::ZERO..SignedDuration::from_secs(1)).contains(&at.duration_since(slot.timestamp()))),
+            Err(CronError::TimeSearchLimitExceeded) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
 
     pub fn upcoming(&self, after: Timestamp) -> impl Iterator<Item = Timestamp> + '_ { self.expression.iter_after(after.to_zoned_datetime(self.zone.clone())).map(|slot| slot.timestamp()) }
 

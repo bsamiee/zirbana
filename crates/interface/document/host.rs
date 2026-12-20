@@ -43,7 +43,7 @@ pub enum Scope {
 
 pub const SYSTEM: Os = cfg_select! {
     target_os = "macos" => Os::Macos,
-    _ => Os::Linux,
+    target_os = "linux" => Os::Linux,
 };
 
 pub const HOUSEKEEPING_MINUTES: u8 = 15;

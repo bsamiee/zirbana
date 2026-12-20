@@ -83,8 +83,9 @@ impl<'description> Bindings<'description> {
 
         fn unnarrowed<'description>(scope: Scope<'_, 'description>, narrowed: &BTreeMap<&'description str, BTreeSet<BTreeSet<&'description str>>>) -> impl Iterator<Item = DeclarationError> {
             let held = |name: &str, sets: &BTreeSet<BTreeSet<&str>>| {
-                let fields = scope.shapes.get(name).and_then(|node| node.shape.record());
-                fields.is_some_and(|fields| sets.iter().flatten().all(|field| matches!(fields.get(field), Some(Field { required: false, .. }))))
+                scope.shapes.get(name).is_none_or(|node| {
+                    node.shape.record().is_some_and(|fields| sets.iter().flatten().all(|field| matches!(fields.get(field), Some(Field { required: false, .. }))))
+                })
             };
             let unheld = narrowed.iter().filter(|(name, sets)| !held(name, sets));
             let refused = unheld.map(|(&name, _)| DeclarationError::Name { name: name.to_owned(), fault: NameFault::Narrowed });
@@ -148,17 +149,18 @@ impl<'description> Bindings<'description> {
         fn unreached(read: &Bindings<'_>) -> impl Iterator<Item = DeclarationError> {
             let builders = read.modules.values().flatten();
             let fields = builders.flat_map(|builder| iter::repeat(builder.name).zip(placing(&builder.made)));
-            let fields = fields.map(|(builder, entry)| (builder, entry.key, &entry.field.node));
-            let nodes = fields.flat_map(|(builder, field, node)| {
-                let item = node.shape.item();
-                let listed = item.is_some_and(|item| matches!(item.role, Some(Role::Uncalled(_))));
-                iter::chain([node], item).flat_map(|held| iter::chain([held], held.members())).map(move |held| (builder, field, held, listed))
-            });
             let unmade = |node: &Node<'_>| uncalled(read, node).is_some_and(|found| found.is_empty() || found.len() != words(read, node).len());
-            let unreached = nodes.filter(|(_, _, node, listed)| *listed || unmade(node));
-            let unreached = unreached.map(|(builder, field, _, _)| (builder, field)).collect::<BTreeSet<_>>();
-            let refused = unreached.into_iter().map(|(builder, field)| (builder.to_owned(), field.to_owned()));
-            refused.map(|(builder, field)| DeclarationError::Field { builder, field, fault: FieldFault::Uncalled })
+            let refused = fields
+                .filter(|(_, entry)| {
+                    let node = &entry.field.node;
+                    let item = node.shape.item();
+                    let reachable = iter::chain([node], node.members()).chain(item.into_iter().flat_map(Node::members)).collect::<Vec<_>>();
+                    reachable.iter().any(|&held| unmade(held))
+                        || inline(node, true).any(|(held, _)| matches!(held.role, Some(Role::Uncalled(_))) && !reachable.iter().any(|&seen| core::ptr::eq(seen, held)))
+                })
+                .map(|(builder, entry)| (builder, entry.key))
+                .collect::<BTreeSet<_>>();
+            refused.into_iter().map(|(builder, field)| DeclarationError::Field { builder: builder.to_owned(), field: field.to_owned(), fault: FieldFault::Uncalled })
         }
 
         fn join<'description>(
@@ -289,10 +291,27 @@ impl<'description> Bindings<'description> {
             let placed = modules.iter().flat_map(|(module, held)| iter::repeat(module).zip(held.iter().enumerate()));
             let placed = placed.map(|(module, (index, (builder, absorbed)))| (module, index, builder, *absorbed));
             let made = placed.flat_map(|(module, index, builder, absorbed)| makes(module, index, builder, absorbed));
-            let makers = made.collect::<BTreeMap<_, _>>();
+            let makers = grouped::<_, _, BTreeSet<_>>(made.map(|(key, place)| (key, [place])));
             let modules = modules.into_iter().map(|(module, held)| (module, held.into_iter().map(|(builder, _)| builder).collect::<Vec<_>>())).collect::<BTreeMap<_, _>>();
             (modules, makers)
         });
+        let grouped = match grouped {
+            Validated::Good((modules, makers)) => {
+                let ambiguous = makers
+                    .iter()
+                    .filter(|(_, places)| places.len() > 1)
+                    .map(|(&(_, word), _)| word)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|word| DeclarationError::Name { name: word.to_owned(), fault: NameFault::Twice })
+                    .collect::<Vec<_>>();
+                match NEVec::try_from_vec(ambiguous) {
+                    Some(refused) => Validated::Fail(refused),
+                    None => Validated::Good((modules, makers.into_iter().filter_map(|(key, places)| places.into_iter().next().map(|place| (key, place))).collect())),
+                }
+            }
+            Validated::Fail(refused) => Validated::Fail(refused),
+        };
         let (attached, identities, (modules, makers)) = checked.map4(rowed, identified, grouped, |_, rowed, identified, grouped| (rowed, identified, grouped)).ok()?;
         let shapes = shapes.into_iter().filter_map(|(name, node)| homes.get(name).map(|module| (name, (module.clone(), node)))).collect();
         let mut read = Self { title, shapes, modules, identities, attached, narrowed, keys, makers };
@@ -512,7 +531,7 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
             let unordered = unordered(&fields).map(|field| refused(field, FieldFault::Order));
             let made = Made::Record { tag, fields };
             let identity = naming(&made).and_then(|naming| naming.entry.field.node.shape.named()).map(|(identity_shape, _)| identity_shape);
-            let walk = || Walk { path: Some(Vec::new()), crossed: Vec::new(), named: iter::chain([shape], owner).collect() };
+            let walk = || Walk { path: Some(Vec::new()), crossed: Vec::new(), named: vec![owner.unwrap_or(shape)] };
             let marked = record.iter().flat_map(|(&key, field)| marks(scope, walk(), Some(key), &field.node, false)).collect::<Vec<_>>();
             let attaching = marked.iter().filter_map(|mark| attach(scope, name, &made, identity, mark));
             let keyed = marked.iter().filter_map(|mark| serve(record, mark)).collect::<Vec<_>>();

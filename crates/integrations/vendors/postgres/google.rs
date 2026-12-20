@@ -1,7 +1,9 @@
 use core::num::NonZero;
 use std::sync::Arc;
 
-use google_cloud_sql_v1::model::{SqlAvailabilityType, SqlIpAddressType};
+use google_cloud_sql_v1::model::database_instance::SqlInstanceState;
+use google_cloud_sql_v1::model::dns_name_mapping::{ConnectionType, DnsScope};
+use google_cloud_sql_v1::model::{SqlAvailabilityType, SqlFlagType, SqlInstanceType, SqlIpAddressType};
 use zirbana_document::provider::google::CloudSql;
 
 use super::{Catalog, Endpoint, Instance, Parameter, Role, mismatch};
@@ -53,7 +55,10 @@ pub(super) async fn read(project: &str, region: &str, tier_name: &str, major: Op
                 (
                     flag.name,
                     Parameter {
-                        kind: flag.r#type.name().map(str::to_owned),
+                        kind: match flag.r#type {
+                            SqlFlagType::Unspecified => None,
+                            kind => kind.name().map(str::to_owned),
+                        },
                         versions,
                         allowed_strings: flag.allowed_string_values.into_iter().collect(),
                         allowed_integers: flag.allowed_int_values.into_iter().collect(),
@@ -71,26 +76,31 @@ pub(super) async fn read(project: &str, region: &str, tier_name: &str, major: Op
 
 pub(super) async fn instance(spec: &CloudSql, id: &str, credential: &crate::google::Session) -> Result<Option<Instance>, VendorsError> {
     let client = credential.sql_instances().await?;
-    let observed = match client.get().set_project(&spec.project).set_instance(id).send().await {
-        Err(error) if error.http_status_code() == Some(404) => return Ok(None),
-        result => result.map_err(sdk(Provider::Google, "observe the Cloud SQL instance"))?,
+    let observed = match client.get().set_project(&spec.project).set_instance(id).send().await.map_err(sdk(Provider::Google, "observe the Cloud SQL instance")) {
+        Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => return Ok(None),
+        result => result?,
     };
     let version = observed.database_version.name().and_then(|version| version.strip_prefix("POSTGRES_"));
     let valid = observed.name == id && observed.project == spec.project && observed.region == spec.region && version.is_some();
     valid.then_some(()).ok_or_else(|| mismatch(Provider::Google, id, &format!("{}/{}", spec.project, spec.region)))?;
     let present = |text: String| (!text.is_empty()).then_some(text);
-    let endpoints = observed
-        .ip_addresses
-        .into_iter()
-        .filter_map(|mapping| {
-            let private = match mapping.r#type {
-                SqlIpAddressType::Primary => false,
-                SqlIpAddressType::Private => true,
-                _ => return None,
-            };
-            (!mapping.ip_address.is_empty()).then_some(Endpoint { host: mapping.ip_address, port: 5432, private: Some(private) })
-        })
-        .collect();
+    let ip_endpoints = observed.ip_addresses.into_iter().filter_map(|mapping| {
+        let private = match mapping.r#type {
+            SqlIpAddressType::Primary => false,
+            SqlIpAddressType::Private => true,
+            _ => return None,
+        };
+        (!mapping.ip_address.is_empty()).then_some(Endpoint { host: mapping.ip_address, port: 5432, private: Some(private) })
+    });
+    let dns_endpoints = observed.dns_names.into_iter().filter_map(|mapping| {
+        let private = match (mapping.dns_scope, mapping.connection_type) {
+            (DnsScope::Instance, ConnectionType::Public) => false,
+            (DnsScope::Instance, ConnectionType::PrivateServicesAccess | ConnectionType::PrivateServiceConnect) => true,
+            _ => return None,
+        };
+        (!mapping.name.is_empty()).then_some(Endpoint { host: mapping.name, port: 5432, private: Some(private) })
+    });
+    let endpoints = ip_endpoints.chain(dns_endpoints).collect();
     let connector = present(observed.connection_name);
     let resource = present(observed.self_link).unwrap_or(observed.name);
     let (size, high_availability) = observed.settings.map_or((None, None), |settings| {
@@ -111,8 +121,15 @@ pub(super) async fn instance(spec: &CloudSql, id: &str, credential: &crate::goog
         size,
         region: observed.region,
         zone: present(observed.gce_zone),
-        state: observed.state.name().map(str::to_owned),
-        role: if observed.master_instance_name.is_empty() { Role::Primary } else { Role::Replica },
+        state: match observed.state {
+            SqlInstanceState::Unspecified => None,
+            state => state.name().map(str::to_owned),
+        },
+        role: match (observed.master_instance_name.is_empty(), observed.instance_type) {
+            (false, _) | (_, SqlInstanceType::ReadReplicaInstance | SqlInstanceType::ReadPoolInstance) => Role::Replica,
+            (true, SqlInstanceType::CloudSqlInstance) => Role::Primary,
+            (true, _) => Role::Unknown,
+        },
         high_availability,
         endpoints,
         connector,

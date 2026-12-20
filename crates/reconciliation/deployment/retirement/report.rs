@@ -66,7 +66,7 @@ pub enum Reason {
 impl Kept {
     pub(super) const fn blocks_retirement(&self) -> bool { matches!(self.reason, Reason::Ingress | Reason::Transition | Reason::AutoRemove | Reason::Attached) }
 
-    pub(super) const fn blocks_service_retirement(&self) -> bool { matches!(self.reason, Reason::Ingress | Reason::Recovery | Reason::Transition | Reason::AutoRemove) }
+    pub(super) const fn blocks_service_retirement(&self) -> bool { self.blocks_retirement() || matches!(self.reason, Reason::Recovery) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -135,9 +135,10 @@ impl Outcome {
 impl fmt::Display for Effect {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Docker(step) => match step.activity {
-                Some(activity) => write!(out, "remove {} ({activity}) and discard its writable layer", step.asset.name),
-                None => write!(out, "remove network {}", step.asset.name),
+            Self::Docker(step) => match (step.stage, step.activity) {
+                (Stage::Network, _) => write!(out, "remove network {}", step.asset.name),
+                (_, Some(activity)) if activity != ContainerStateStatusEnum::EMPTY => write!(out, "remove {} ({activity}) and discard its writable layer", step.asset.name),
+                _ => write!(out, "remove {} and discard its writable layer", step.asset.name),
             },
             Self::Machine(impact) => {
                 let storage = match impact.storage {

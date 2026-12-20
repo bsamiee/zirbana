@@ -13,6 +13,8 @@ use super::zones::Located;
 use super::{Authority, ChangeId, ChangeStatus, Concurrency, Edit, Observation, RecordKey, Visibility, absolute, confirmed, failed, observed};
 use crate::error::VendorsError;
 
+const PROVIDER: &str = "Google Cloud DNS";
+
 pub(super) struct Google {
     records: ResourceRecordSets,
     changes: Changes,
@@ -31,11 +33,15 @@ pub(super) async fn google(zone: &GoogleDnsZone, credential: std::sync::Arc<crat
 }
 
 fn google_observation(zone: &GoogleDnsZone, found: &ManagedZone) -> Result<(Observation, String), VendorsError> {
-    const PROVIDER: &str = "Google Cloud DNS";
     let domain = found.dns_name.as_deref().ok_or_else(|| VendorsError::Unreported { provider: PROVIDER, zone: zone.id.clone(), field: "DNS name" })?;
     confirmed(&zone.id, PROVIDER, domain)?;
     let id = found.id.map(|id| id.to_string());
-    let scope = found.name.clone().or_else(|| id.clone()).ok_or_else(|| VendorsError::Unreported { provider: PROVIDER, zone: zone.id.clone(), field: "managed zone name or ID" })?;
+    let scope = found
+        .name
+        .clone()
+        .filter(|name| !name.is_empty())
+        .or_else(|| id.clone())
+        .ok_or_else(|| VendorsError::Unreported { provider: PROVIDER, zone: zone.id.clone(), field: "managed zone name or ID" })?;
     (scope == zone.managed_zone || id.as_deref() == Some(zone.managed_zone.as_str())).then_some(()).ok_or_else(|| VendorsError::Locator {
         provider: PROVIDER,
         zone: zone.id.clone(),
@@ -62,20 +68,22 @@ pub(super) async fn locate_google(zone: &GoogleDnsZone, credential: std::sync::A
             let resolved = GoogleDnsZone { managed_zone: identity, ..zone.clone() };
             Ok(Some(Located { zone: zirbana_document::dns::Zone::Google(resolved), observation, operation: found.description.and_then(|description| description.parse().ok()) }))
         }
-        Err(source) if source.http_status_code() == Some(reqwest::StatusCode::NOT_FOUND.as_u16()) => {
-            let name = absolute(zone.id.domain.as_ref()).map_err(|failure| super::records::failed("address the Cloud DNS zone", failure))?;
-            let existing = client
-                .list()
-                .set_project(&zone.project)
-                .set_dns_name(name.to_ascii())
-                .by_item()
-                .into_stream()
-                .try_collect::<Vec<_>>()
-                .await
-                .map_err(|failure| super::records::failed("look up the Cloud DNS domain", failure))?;
-            existing.iter().all(|candidate| candidate.visibility == Some(managed_zone::Visibility::Private)).then_some(None).ok_or_else(|| VendorsError::OccupiedZone(zone.id.clone()))
-        }
-        Err(source) => Err(super::records::failed("find a public Cloud DNS zone", source)),
+        Err(source) => match super::records::failed("find a public Cloud DNS zone", source) {
+            error if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                let name = absolute(zone.id.domain.as_ref()).map_err(|failure| super::records::failed("address the Cloud DNS zone", failure))?;
+                let existing = client
+                    .list()
+                    .set_project(&zone.project)
+                    .set_dns_name(name.to_ascii())
+                    .by_item()
+                    .into_stream()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map_err(|failure| super::records::failed("look up the Cloud DNS domain", failure))?;
+                existing.iter().all(|candidate| candidate.visibility == Some(managed_zone::Visibility::Private)).then_some(None).ok_or_else(|| VendorsError::OccupiedZone(zone.id.clone()))
+            }
+            error => Err(error),
+        },
     }
 }
 
@@ -95,7 +103,11 @@ pub(super) async fn create_google(zone: &GoogleDnsZone, credential: std::sync::A
         .map_err(crate::error::sdk(crate::account::Provider::Google, "create a public Cloud DNS zone"))
         .map_err(VendorsError::mutation)?;
     let (observation, identity) = google_observation(zone, &found).map_err(VendorsError::unconfirmed)?;
-    Ok((zirbana_document::dns::Zone::Google(GoogleDnsZone { managed_zone: identity, ..zone.clone() }), observation))
+    match observation.visibility {
+        Some(Visibility::Public) => Ok((zirbana_document::dns::Zone::Google(GoogleDnsZone { managed_zone: identity, ..zone.clone() }), observation)),
+        Some(Visibility::Private) => Err(VendorsError::OccupiedZone(zone.id.clone()).unconfirmed()),
+        None => Err(VendorsError::Unreported { provider: PROVIDER, zone: zone.id.clone(), field: "public visibility" }.unconfirmed()),
+    }
 }
 
 impl Google {
@@ -153,7 +165,7 @@ impl super::Driver for Google {
             .await
             .map_err(crate::error::sdk(crate::account::Provider::Google, "change Cloud DNS record sets"))
             .map_err(VendorsError::mutation)?;
-        let id = result.id.ok_or_else(|| super::records::failed("identify the Cloud DNS change", "missing change receipt").unconfirmed())?;
+        let id = result.id.filter(|id| !id.is_empty()).ok_or_else(|| super::records::failed("identify the Cloud DNS change", "missing change receipt").unconfirmed())?;
         Ok(vec![ChangeId::CloudDns(id)])
     }
 }

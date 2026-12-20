@@ -145,29 +145,27 @@ impl Memory {
         let leased = iter::from_fn(|| {
             let (at, id) = self.visible.range(..=(now, u64::MAX)).find(|(_, id)| self.jobs.get(id.as_str()).is_some_and(compatible)).map(|(&at, id)| (at, id.clone()))?;
             self.visible.remove(&at);
-            let delivery = self.issue();
-            let next = self.jobs.get_mut(&id).map(|job| {
-                let available = job.attempt < attempts.get();
-                job.attempt += u32::from(available);
-                job.replayed = 0;
-                job.leased_version = version.map(str::to_owned);
-                job.journal_version = job.journal_version.take().and(job.leased_version.clone());
-                (NonZero::new(job.attempt).filter(|_| available), job)
-            });
-            Some(match next {
-                None => None,
-                Some((None, _)) => {
+            match self.jobs.get(&id).map(|job| job.attempt < attempts.get()) {
+                None => Some(None),
+                Some(false) => {
                     self.finish(&id, JobStatus::Failed { at: wall, cause: DeadCause::Attempts }, now);
-                    None
+                    Some(None)
                 }
-                Some((Some(attempt), job)) => {
+                Some(true) => {
+                    let delivery = self.issue();
+                    let job = self.jobs.get_mut(&id)?;
+                    job.attempt += 1;
+                    let attempt = NonZero::new(job.attempt)?;
+                    job.replayed = 0;
+                    job.leased_version = version.map(str::to_owned);
+                    job.journal_version = job.journal_version.as_ref().and(version).map(str::to_owned);
                     let until = now + duration;
                     job.state = State::Waiting { visible: until, delivery: Some(delivery.clone()) };
                     self.visible.insert((until, job.issued), id.clone());
                     let lease = Lease { id, delivery, attempt };
-                    Some(Envelope { lease, enqueued: job.enqueued, position: None, headers: job.headers.clone(), payload: job.payload.clone() })
+                    Some(Some(Envelope { lease, enqueued: job.enqueued, position: None, headers: job.headers.clone(), payload: job.payload.clone() }))
                 }
-            })
+            }
         })
         .flatten()
         .take(NonZero::<usize>::from(count).get())
@@ -241,6 +239,7 @@ impl Memory {
                 if deadline <= now { Err(Reply::Sleep(true)) } else { Ok(Some(deadline)) }
             }),
             Call::Wait { id, delivery, name, timeout } => {
+                self.sweep(now);
                 let event = self.events.get(&name).cloned();
                 self.recorded(&id, &delivery, OperationKind::Wait, &name, now, |pending| {
                     let deadline = pending.unwrap_or_else(|| now + timeout.get());

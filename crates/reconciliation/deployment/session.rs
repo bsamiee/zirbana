@@ -19,6 +19,7 @@ use zirbana_docker::project::SessionHome;
 use zirbana_docker::sweep::removed;
 use zirbana_document::host::SYSTEM;
 use zirbana_document::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
+use zirbana_document::process::Ready;
 use zirbana_document::service::Request;
 use zirbana_session::endpoint::Endpoint;
 use zirbana_session::server::{Policy, Readiness};
@@ -49,8 +50,10 @@ pub async fn held(home: &Path, engine: &Path, label: &Label) -> Result<Client<Un
         let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(user.path(Location::Log { name: SESSION_NAME })).await?.into_std().await.into_file();
         Command::new(engine).args(["session", "serve", "--home"]).arg(home).stdin(Stdio::null()).stdout(report).stderr(log).spawn()
     };
-    endpoint(user).hold_or_start(label, zirbana_document::process::Ready::within().into(), start).await
-        .map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })
+    endpoint(user).hold_or_start(label, Ready::within().into(), start).await.map_err(|source| match source {
+        zirbana_session::SessionError::Admission(source) => DeploymentError::Session { exchange: Exchange::Hold, source: *source },
+        source => DeploymentError::Session { exchange: Exchange::Start, source },
+    })
 }
 
 pub async fn attach(home: &Path, engine: &Path, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), Failure> {
@@ -84,7 +87,7 @@ pub async fn attach(home: &Path, engine: &Path, stream: impl AsyncRead + AsyncWr
         let (lease, values) = Box::pin(Lease::acquire(&docker, home, &label, root, asked, bound)).await?;
         Ok::<_, DeploymentError>((lease, values.into_iter().map(|(key, value)| (key.to_string(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>()))
     };
-    let decode = |bytes: &[u8]| zirbana_document::wire::read(bytes).map_err(|error| error.to_string());
+    let decode = |bytes: &[u8]| zirbana_document::wire::read(bytes).map_err(|error| error.path().to_string());
     let relay = fixture::Relay { concurrency: bound, .. };
     let outcome = relay.run_with(stream, &label, session.closed(), decode, acquire, Lease::release).await;
     let result = outcome.result.map_err(|source| {
@@ -94,7 +97,11 @@ pub async fn attach(home: &Path, engine: &Path, stream: impl AsyncRead + AsyncWr
         };
         Failure::Deployment(DeploymentError::Session { exchange, source })
     });
-    settled(result, outcome.unreleased.into_iter().map(|(_, _, failure)| failure))
+    let mut failed = outcome.failed_requests;
+    failed.sort_by(|(first, _), (second, _)| first.cmp(second));
+    let mut unreleased = outcome.unreleased;
+    unreleased.sort_by_key(|(handle, _, _)| *handle);
+    settled(result, failed.into_iter().map(|(_, failure)| failure).chain(unreleased.into_iter().map(|(_, _, failure)| failure)))
 }
 
 pub async fn serve(home: &Path, due: Duration, idle: Duration, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), Failure> {
@@ -117,16 +124,17 @@ pub async fn serve(home: &Path, due: Duration, idle: Duration, report: impl Writ
     };
     report.listening()?;
     let clean = async |label: &Label| removed(&docker, &owner, Some(label.as_ref()), bound).await.map_err(DeploymentError::from).inspect(|()| tracing::info!(%label, "removed its objects"));
-    let policy = Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, write_timeout: Some(idle), .. };
+    let transfer = Ready::within().into();
+    let policy = Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, connection_timeout: Some(transfer), write_timeout: Some(transfer), .. };
     let (outcome, guard) = listener.serve(policy, clean, shutdown).await;
     let stop = outcome.stop.map(drop).map_err(Failure::from);
-    let failures = outcome.failed_cleanups.into_iter().map(|(_, error)| error);
     match guard {
         Ok(_guard) => {
             let reaped = removed(&docker, &owner, None, bound).await;
-            settled(stop, failures.chain(reaped.err().map(DeploymentError::from)))
+            settled(stop, outcome.failed_cleanups.into_iter().map(|(_, error)| error).chain(reaped.err().map(DeploymentError::from)))
         }
-        Err(source) => settled(stop, failures.chain([DeploymentError::Session { exchange: Exchange::Hold, source }])),
+        Err(source) if stop.is_ok() && outcome.failed_cleanups.is_empty() => Err(Failure::Endpoint(source)),
+        Err(source) => settled(stop, outcome.failed_cleanups.into_iter().map(|(_, error)| error).chain([DeploymentError::Session { exchange: Exchange::Hold, source }])),
     }
 }
 
@@ -138,8 +146,8 @@ pub enum Failure {
     Namespace(#[source] io::Error),
     #[error("could not read the process table for process {pid}, its parent, and its start")]
     Process { pid: u32, source: Option<sysinfo::Error> },
-    #[error("{}", cleanup_report(preceding.as_deref(), failures))]
-    Cleanup { preceding: Option<Box<Self>>, failures: NEVec<DeploymentError> },
+    #[error("{}", operation_report(preceding.as_deref(), failures))]
+    Operations { preceding: Option<Box<Self>>, failures: NEVec<DeploymentError> },
     #[error(transparent)]
     Deployment(#[from] DeploymentError),
     #[error(transparent)]
@@ -153,14 +161,14 @@ impl From<Failure> for sysexits::ExitCode {
             Failure::Endpoint(zirbana_session::SessionError::Locked { .. }) => Self::TempFail,
             Failure::Endpoint(_) => Self::Protocol,
             Failure::Process { .. } => Self::OsErr,
-            Failure::Cleanup { preceding: Some(error), .. } => (*error).into(),
-            Failure::Cleanup { preceding: None, failures } => failures.into_nonempty_iter().next().0.into(),
+            Failure::Operations { preceding: Some(error), .. } => (*error).into(),
+            Failure::Operations { preceding: None, failures } => failures.into_nonempty_iter().next().0.into(),
             Failure::Deployment(error) => error.into(),
         }
     }
 }
 
-fn cleanup_report<'report>(prior: Option<&'report Failure>, failures: &'report NEVec<DeploymentError>) -> impl core::fmt::Display + 'report {
+fn operation_report<'report>(prior: Option<&'report Failure>, failures: &'report NEVec<DeploymentError>) -> impl core::fmt::Display + 'report {
     core::fmt::from_fn(move |writer| {
         let errors = prior.into_iter().map(|error| Report::new(error).to_string()).chain(failures.iter().map(|error| Report::new(error).to_string()));
         write!(writer, "{}", errors.format("\n"))
@@ -169,7 +177,7 @@ fn cleanup_report<'report>(prior: Option<&'report Failure>, failures: &'report N
 
 fn settled(outcome: Result<(), Failure>, failures: impl IntoIterator<Item = DeploymentError>) -> Result<(), Failure> {
     match NEVec::try_from_vec(failures.into_iter().collect()) {
-        Some(failures) => Err(Failure::Cleanup { preceding: outcome.err().map(Box::new), failures }),
+        Some(failures) => Err(Failure::Operations { preceding: outcome.err().map(Box::new), failures }),
         None => outcome,
     }
 }

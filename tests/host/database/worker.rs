@@ -250,7 +250,7 @@ async fn a_lapsed_lease_no_other_delivery_took_completes_nothing_in_its_callers_
         sqlx::query("UPDATE zirbana.job SET lease_until = clock_timestamp() - interval '1 s', visible_at = clock_timestamp() - interval '1 s' WHERE id = $1::uuid").bind(&id).execute(&media).await?;
         let mut attempt = media.begin().await?;
         sqlx::query("INSERT INTO charge VALUES (17)").execute(&mut *attempt).await?;
-        let rejected = zirbana_worker::postgres::complete(&mut *attempt, &id, &delivery).await;
+        let rejected = postgres::complete(&mut *attempt, &id, &delivery).await;
         assert_matches!(rejected, Err(Fault::Store { code: Code::Lapsed, .. }));
         assert_eq!(sqlstate(sqlx::query("SELECT amount FROM charge").execute(&mut *attempt).await)?.as_deref(), Some("25P02"));
         attempt.rollback().await?;
@@ -454,6 +454,7 @@ async fn desired_work_schema_repairs_drift_without_reissuing_jobs_or_deliveries(
             sqlx::query(r#"SELECT zirbana.send('uploads', '{"n":3}')"#).execute(pool).await?;
             leased(pool, "uploads", "1 day").await?
         };
+        sqlx::query("ALTER TABLE zirbana.job DROP COLUMN dead_cause").execute(&mut *connection).await?;
         let previous = sqlx::query_scalar::<_, String>(
             "INSERT INTO zirbana.job(id, queue, message, headers, state, attempt, visible_at, enqueued_at, finished_at)
              VALUES (uuidv7(), 'uploads', '{\"n\":19}', '{\"dead\":\"attempts\",\"job\":\"invoice\"}', 'dead', 3, now(), now(), now())
@@ -492,7 +493,7 @@ async fn desired_work_schema_repairs_drift_without_reissuing_jobs_or_deliveries(
         postgres::complete(&mut *connection, &id, &delivery).await?;
         let receipts = sqlx::query_as::<_, (String, String, String)>("SELECT job::text, delivery::text, next FROM zirbana.settlement").fetch_all(&mut *connection).await?;
         assert_eq!(receipts, [(id, delivery, "done".to_owned())]);
-        let dead = postgres::dead(&mut *connection, UPLOADS.name, NonZero::MIN).await?;
+        let dead = postgres::dead(&mut *connection, UPLOADS.name, NonZero::<u16>::MIN).await?;
         let [letter] = dead.as_slice() else { return Err(io::Error::other(format!("expected one dead letter, got {dead:?}")).into()) };
         assert_eq!((&letter.id, letter.attempt.get(), letter.cause, letter.stream.is_none()), (&previous, 3, DeadCause::Attempts, true));
         assert_eq!((letter.decode::<Numbered>()?.number, &letter.headers), (19, &BTreeMap::from([("job".to_owned(), "invoice".to_owned())])));
@@ -673,7 +674,7 @@ async fn a_rerun_after_its_home_is_restored_sends_the_ids_of_its_first_run() -> 
         let (id, delivery) = leased(&source, "uploads", "1 min").await?;
         let completed = async |pool: &PgPool, holder: &str| {
             let mut transaction = pool.begin().await?;
-            zirbana_worker::postgres::complete(&mut *transaction, &id, holder).await?;
+            postgres::complete(&mut *transaction, &id, holder).await?;
             let ids = vec![
                 postgres::send(&mut *transaction, "transcoded", &decoded(r#"{"payload":{"r":"720"}}"#)?).await?,
                 postgres::send(&mut *transaction, "transcoded", &decoded(r#"{"payload":{"r":"1080"}}"#)?).await?,
@@ -771,7 +772,7 @@ async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refuse
         let short = sqlstate(sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(&run).bind(&replay).execute(pool).await)?;
         let unbounded = sqlstate(answered(pool, "SELECT zirbana.wait($1::uuid, $2::uuid, 'approved', NULL)::text", &run, &replay).await)?;
         let key = sqlx::query_scalar::<_, String>("SELECT zirbana.key($1::uuid, 'post')::text").bind(&run).fetch_one(pool).await?;
-        let core = match zirbana_worker::postgres::journal(pool, &decoded(&format!(r#"{{"key":{{"id":"{run}","name":"post"}}}}"#))?).await? {
+        let core = match postgres::journal(pool, &decoded(&format!(r#"{{"key":{{"id":"{run}","name":"post"}}}}"#))?).await? {
             zirbana_worker::protocol::Reply::Key(text) => Some(text),
             zirbana_worker::protocol::Reply::Step { result: _ } | zirbana_worker::protocol::Reply::Sleep(_) | zirbana_worker::protocol::Reply::Wait(_) | zirbana_worker::protocol::Reply::Emit(_) =>
                 None,
@@ -1055,11 +1056,11 @@ async fn stream_group_hands_windows_in_order_with_a_delivery_per_entry_attempt_a
         let stale = sqlstate(hand(events, &token, Some((4, &kept)), None, 1).await)?;
         sqlx::query("SELECT zirbana.park('activity', 'api/feed', $1::uuid, NULL, NULL, 3, $2::uuid, 'failed')").bind(&token).bind(&retried).execute(events).await?;
         let after = hand(events, &token, None, None, 1).await?;
-        let dead = postgres::dead(events, ACTIVITY.name, NonZero::MIN).await?;
+        let dead = postgres::dead(events, ACTIVITY.name, NonZero::<u16>::MIN).await?;
         let [letter] = dead.as_slice() else { return Err(io::Error::other(format!("expected one dead letter, got {dead:?}")).into()) };
         let origin = letter.stream.as_ref().map(|entry| (entry.group.clone(), entry.position));
         let replay = postgres::replay(events, &letter.id).await?;
-        let orphan = postgres::dead(events, UPLOADS.name, NonZero::MIN).await?;
+        let orphan = postgres::dead(events, UPLOADS.name, NonZero::<u16>::MIN).await?;
         let parked = (letter.cause, letter.attempt.get(), origin, letter.decode::<Numbered>()?.number, replay, orphan.len());
         let positions = |window: &[(i64, String, i32)]| window.iter().map(|(position, _, attempt)| (*position, *attempt)).collect::<Vec<_>>();
         Ok((moved, (second, positions(&first), positions(&next), (positions(&again), kept != retried), (stale, positions(&after), parked))))

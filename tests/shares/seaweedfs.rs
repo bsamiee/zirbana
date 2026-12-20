@@ -107,7 +107,7 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
     let deadline = Duration::from_secs(8);
     let admin = SecretString::from("administration-id");
     let server = Server::connect(&format!("http://{}", peer.server_addr()), "us-east-1", &admin, &SecretString::from("admin-fixture"), deadline);
-    let served = tokio::task::spawn_blocking(move || {
+    let responses = tokio::task::spawn_blocking(move || {
         let receive = |operation| peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other(operation));
         let signed_by = |request: &tiny_http::Request, id: &str| {
             let auth = format!("AWS4-HMAC-SHA256 Credential={id}/");
@@ -133,14 +133,14 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
 
         let confirm = receive("the SDK never attempted to use the replacement key")?;
         signed_by(&confirm, CURRENT);
-        let (path, query) = confirm.url().split_once('?').expect("ListObjectsV2 query");
-        assert_eq!((confirm.method(), path), (&Method::Get, "/portfolio-files"));
+        let (path, query) = confirm.url().split_once('?').ok_or_else(|| io::Error::other("missing ListObjectsV2 query"))?;
+        assert_eq!((confirm.method(), path), (&Method::Get, "/portfolio-files/"));
         assert_eq!(query.split('&').collect::<BTreeSet<_>>(), ["list-type=2", "max-keys=1"].into());
         confirm.respond(Response::from_string("<Error><Code>AccessDenied</Code><Message>replacement ACL has not loaded</Message></Error>").with_status_code(403))?;
 
         let sibling = receive("the independent bucket creation never reached the peer")?;
         signed_by(&sibling, "administration-id");
-        assert_eq!((sibling.method(), sibling.url()), (&Method::Put, "/shop-files"));
+        assert_eq!((sibling.method(), sibling.url()), (&Method::Put, "/shop-files/"));
         sibling.respond(Response::empty(200).with_header(request_id("created-shop")?))
     });
     let id = SecretString::from(CURRENT);
@@ -152,17 +152,19 @@ async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt()
         Action::CreateBucket { bucket: "shop-files".to_owned() },
     ];
     let outcome = server.apply(&steps, |_| Ok((&id, &secret)), NonZero::<usize>::MIN);
-    let (outcome, served) = tokio::join!(outcome, served);
-    served??;
-    assert_eq!(outcome[BUCKET].completed, [(&steps[0], Some("created-key".to_owned()))]);
+    let (outcome, responses) = tokio::join!(outcome, responses);
+    responses??;
+    let portfolio = outcome.get(BUCKET).ok_or("portfolio outcome missing")?;
+    let shop = outcome.get("shop-files").ok_or("shop outcome missing")?;
+    assert_eq!(portfolio.completed, [(&steps[0], Some("created-key".to_owned()))]);
     assert_matches!(
-        &outcome[BUCKET].failed,
+        &portfolio.failed,
         Some((step, errors)) if *step == &steps[1] && matches!(errors.split_first(),
             (ShareFailure::S3 { call: Call::Seaweedfs { action: "ConfirmAccess", share }, source }, [])
                 if share == BUCKET && source.code() == Some("AccessDenied") && source.message() == Some("replacement ACL has not loaded"))
     );
-    assert_eq!(outcome["shop-files"].completed, [(&steps[3], Some("created-shop".to_owned()))]);
-    assert!(outcome["shop-files"].failed.is_none());
+    assert_eq!(shop.completed, [(&steps[3], Some("created-shop".to_owned()))]);
+    assert!(shop.failed.is_none());
     Ok(())
 }
 

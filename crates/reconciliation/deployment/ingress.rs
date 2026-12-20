@@ -273,8 +273,8 @@ impl<'deployment> Gateway<'deployment> {
             _ => {}
         }
         match member {
-            Member::Traefik => zirbana_docker::rollout::stage_change(self.docker, change).await?,
-            _ => zirbana_docker::rollout::changed(self.docker, change).await?,
+            Member::Traefik => Box::pin(zirbana_docker::rollout::stage_change(self.docker, change)).await?,
+            _ => Box::pin(zirbana_docker::rollout::changed(self.docker, change)).await?,
         }
         Ok(())
     }
@@ -306,11 +306,12 @@ impl<'deployment> Gateway<'deployment> {
         let running = belongs(ownership, self.project) && state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true);
         let network = held.network_settings.as_ref().filter(|_| running)?;
         match origin {
-            Some(ip) => network.ports.as_ref()?.get(&format!("{port}/tcp"))?.as_ref()?.iter().find_map(|binding| {
-                let bound = binding.host_ip.as_ref()?.parse::<IpAddr>().ok()?;
-                let published = binding.host_port.as_ref()?.parse::<NonZero<u16>>().ok()?;
-                (bound == ip).then_some(SocketAddr::new(ip, published.get()))
-            }),
+            Some(ip) => {
+                let target = format!("{port}/tcp");
+                zirbana_docker::network::bindings(network.ports.as_ref()).find_map(|(key, address, published)| {
+                    (key == target && address == Some(ip.to_canonical())).then_some(SocketAddr::new(ip, published?.get()))
+                })
+            }
             None => {
                 let attached = network.networks.as_ref()?.get(&self.bridge)?;
                 let ip = attached.ip_address.iter().chain(&attached.global_ipv6_address).find_map(|address| address.parse::<IpAddr>().ok())?;
@@ -365,27 +366,24 @@ pub(crate) fn origins(paths: &Paths<'_>) -> Result<BTreeMap<Name, IpAddr>, Deplo
 }
 
 pub(crate) async fn reconcile(
-    document: &Document,
-    environment: &Environment,
-    project: &Project,
+    (document, project): (&Document, &Project),
     (paths, origins): (&Paths<'_>, &BTreeMap<Name, IpAddr>),
     engines: &BTreeMap<Name, (Connection, Docker, Daemon)>,
-    backends: &BTreeMap<Name, Vec<Backend>>,
-    claim: &mut Claim<'_>,
-    revision: Revision,
+    assigned_backends: &BTreeMap<Name, Vec<Backend>>,
+    (claim, revision): (&mut Claim<'_>, Revision),
     accounts: &Accounts,
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
-    let placement = paths.placement;
+    let (environment, placement) = (paths.environment, paths.placement);
     let (assigned, routes) = (placement.ingress.as_ref(), placement.routes.as_slice());
     let prior = claim.state()
         .journal()
         .iter()
-        .filter_map(|(id, _)| match &id.target {
-            OperationTarget::Ingress(machine) => Some((id.revision.at, machine)),
+        .filter_map(|(id, operation)| match &id.target {
+            OperationTarget::Ingress(machine) => Some(((operation.at(), id.revision), machine)),
             _ => None,
         })
-        .max_by_key(|(at, _)| *at)
+        .max_by_key(|(key, _)| *key)
         .map(|(_, machine)| machine.clone());
     let owner = match (assigned, prior.as_ref()) {
         (Some(assigned), Some(held)) if assigned != held =>
@@ -403,8 +401,8 @@ pub(crate) async fn reconcile(
     let gateway = Gateway::new(docker, project, owner);
     let engine = |machine: &Name| -> Result<(&Docker, Option<IpAddr>), DeploymentError> {
         match (machine == owner.name(), engines.get(machine), origins.get(machine).copied()) {
-            (true, Some((_, docker, _)), _) => Ok((docker, None)),
-            (false, Some((_, docker, _)), Some(origin)) => Ok((docker, Some(origin))),
+            (true, Some((_, engine, _)), _) => Ok((engine, None)),
+            (false, Some((_, engine, _)), Some(origin)) => Ok((engine, Some(origin))),
             _ => Err(refused(machine, "the backend has no private route to the ingress gateway")),
         }
     };
@@ -413,7 +411,7 @@ pub(crate) async fn reconcile(
             let domain = stated.fqdn.clone();
             let sources = match &stated.route.target {
                 Target::Process(reference) => {
-                    let candidates = backends.iter().flat_map(|(machine, ported)| ported.iter().filter(move |backend| backend.process == *reference).map(move |backend| (machine, backend)));
+                    let candidates = assigned_backends.iter().flat_map(|(machine, ported)| ported.iter().filter(move |backend| backend.process == *reference).map(move |backend| (machine, backend)));
                     stream::iter(candidates)
                         .map(async |(machine, backend)| gateway.endpoint(engine(machine)?, machine, &backend.id, backend.port).await)
                         .buffer_unordered(bound.get())
@@ -479,47 +477,57 @@ pub(crate) async fn reconcile(
         };
         Route { host, path: route.route.path.as_ref(), listener, backends, response_timeout: route.route.timeout.map(Duration::from) }
     }))?;
-    let sources = targets.iter().flat_map(|(_, _, _, sources)| sources.iter().map(|(address, location)| (*address, location))).into_group_map();
-    let backends = sources
-        .into_iter()
-        .map(|(address, owners)| {
-            owners.into_iter().all_equal_value().map(|owner| (address, owner.clone())).map_err(|_| refused(owner.name(), format!("several backend containers share ingress socket {address}")))
-        })
-        .collect::<Result<_, _>>()?;
-    let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
-    claim.intend(&id, Timestamp::now(), Some(owner.clone())).await?;
+    let backends = backend_locations(owner.name(), targets.iter().flat_map(|(_, _, _, sources)| sources))?;
     let subnets = environment.subnets_for(owner).map(|(_, subnet)| subnet.cidr).collect::<Vec<_>>();
     let private = match subnets.as_slice() {
         [] => BTreeSet::new(),
         subnets => paths.active(owner)?.filter(|address| subnets.iter().any(|subnet| subnet.contains(address))).collect(),
     };
-    let proxy = gateway.container(daemon, (&public_addresses, &private), certificate).await?;
     let names = certificate.into_iter().flat_map(|_| direct.iter().map(|(host, _)| (*host).clone())).collect();
     let release = Release { configuration: desired.configuration()?, backends, names };
     let tunnels = public.into_iter().filter_map(|(host, target)| match target {
         PublicationTarget::Tunnel(zone, tunnel) => Some((host, zone, tunnel)),
         PublicationTarget::Direct(_) => None,
     });
-    let published = gateway.switch(proxy, release, None, (claim, id.clone()), (within, bound), async |claim| {
-        for &(domain, zone) in &direct {
-            let target = dns::Destination::Direct { origins: &public_addresses, ttl: ingress.and_then(|entry| entry.ttl) };
-            dns::published((project, owner), (domain, zone), target, claim, revision, accounts, within).await?;
-        }
-        let connectors = edge::prepare((project, owner), tunnels, (&gateway.name, Entry::Edge.port()), claim, revision, accounts).await?;
-        for connector in &connectors {
-            gateway.connector(daemon, connector).await?;
-            edge::published(connector, (project, owner), claim, revision, accounts, within).await?;
-        }
-        Ok(())
-    }).await;
+    let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
+    claim.intend(&id, Timestamp::now(), Some(owner.clone())).await?;
+    let published = async {
+        let proxy = gateway.container(daemon, (&public_addresses, &private), certificate).await?;
+        gateway.switch(proxy, release, None, (claim, id.clone()), (within, bound), async |writer, deadline| {
+            for &(domain, zone) in &direct {
+                let target = dns::Destination::Direct { origins: &public_addresses, ttl: ingress.and_then(|entry| entry.ttl) };
+                dns::published((project, owner), (domain, zone), target, writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
+            }
+            let connectors = edge::prepare((project, owner), tunnels, (&gateway.name, Entry::Edge.port()), writer, revision, accounts).await?;
+            for connector in &connectors {
+                gateway.connector(daemon, connector).await?;
+                edge::published(connector, (project, owner), writer, revision, accounts, deadline.saturating_duration_since(Instant::now())).await?;
+            }
+            Ok(())
+        }).await
+    }.await;
     match published {
         Ok(()) => Ok(zirbana_docker::replacement::complete_handover(docker, project, &gateway.name).await?),
         Err(error) if claim.state().journal().get(&id).is_some_and(|operation| operation.receipts().is_empty()) => {
-            let restored = zirbana_docker::replacement::rollback_handover(docker, project, &gateway.name).await.map_err(DeploymentError::from);
+            let restored = Box::pin(zirbana_docker::replacement::rollback_handover(docker, project, &gateway.name)).await.map_err(DeploymentError::from);
             DeploymentError::cleaned(Err(error), restored)
         }
         Err(error) => Err(error),
     }
+}
+
+fn backend_locations<'release>(
+    machine: &Name,
+    sources: impl Iterator<Item = &'release (SocketAddr, BackendLocation)>,
+) -> Result<BTreeMap<SocketAddr, BackendLocation>, DeploymentError> {
+    grouped::<_, _, Vec<_>>(sources.map(|(address, location)| (*address, [location])))
+        .into_iter()
+        .map(|(address, owners)| {
+            owners.into_iter().all_equal_value().map(|location| (address, location.clone())).map_err(|_| refused(machine, format!("several backend containers share ingress socket {address}")))
+        })
+        .collect::<Validated<_, _>>()
+        .ok()
+        .map_err(DeploymentError::observations)
 }
 
 fn publication(operation: &Operation) -> Result<Option<Publication>, DeploymentError> {
@@ -533,28 +541,29 @@ fn publication(operation: &Operation) -> Result<Option<Publication>, DeploymentE
         .transpose()
 }
 
+fn active_publications(state: &Snapshot) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Operation)> {
+    let active = state
+        .releases()
+        .map(|held| held.revision)
+        .chain(state.journal().unsettled().filter_map(|(id, _)| (id.action == OperationAction::Drain && matches!(id.target, OperationTarget::Ingress(_))).then_some(id.revision)))
+        .collect::<BTreeSet<_>>();
+    state.journal().iter().filter_map(move |(id, operation)| match &id.target {
+        OperationTarget::Ingress(owner) if id.action == OperationAction::Publish && (operation.outcome().is_none() || active.contains(&id.revision)) => Some((owner, operation)),
+        _ => None,
+    })
+}
+
 pub(crate) fn retained_backends(state: &Snapshot) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
-    let releases = state.releases().map(|held| held.revision.id).collect::<BTreeSet<_>>();
-    let receipts = state
-        .journal()
-        .iter()
-        .filter(|(id, operation)| id.action == OperationAction::Publish && matches!(id.target, OperationTarget::Ingress(_)) && (releases.contains(&id.revision.id) || operation.outcome().is_none()))
-        .filter_map(|(_, operation)| publication(operation).transpose())
-        .collect::<Result<Vec<_>, _>>()?;
+    let receipts = active_publications(state).filter_map(|(_, operation)| publication(operation).transpose()).collect::<Result<Vec<_>, _>>()?;
     Ok(grouped(receipts.into_iter().flat_map(|held| held.release.backends.into_values().map(|backend| (backend.machine, [backend.container])))))
 }
 
 pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
-    for (id, operation) in state.journal().iter() {
-        match (&id.target, id.action, operation.outcome()) {
-            (OperationTarget::Ingress(owner), OperationAction::Publish, outcome) if outcome.is_none() || state.releases().any(|release| release.revision == id.revision) => {
-                let found = publication(operation)?
-                    .is_some_and(|held| owner == machine && !held.release.backends.is_empty() || held.release.backends.values().any(|backend| &backend.machine == machine.name()));
-                if found {
-                    return Ok(true);
-                }
-            }
-            _ => (),
+    for (owner, operation) in active_publications(state) {
+        let found = publication(operation)?
+            .is_some_and(|held| owner == machine && !held.release.backends.is_empty() || held.release.backends.values().any(|backend| &backend.machine == machine.name()));
+        if found {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -574,9 +583,10 @@ impl Gateway<'_> {
         expected: Option<&Routes>,
         (claim, id): (&mut Claim<'_>, OperationId),
         (within, bound): (Duration, NonZero<usize>),
-        publish: impl AsyncFnOnce(&mut Claim<'_>) -> Result<(), DeploymentError>,
+        publish: impl AsyncFnOnce(&mut Claim<'_>, Instant) -> Result<(), DeploymentError>,
     ) -> Result<(), DeploymentError> {
         let Self { docker, owner, .. } = self;
+        let deadline = observation_deadline(within)?;
         claim.intend(&id, Timestamp::now(), Some((*owner).clone())).await?;
         let operation = claim.state().journal().get(&id).ok_or_else(|| refused(owner.name(), "the ingress publication has no recorded intent"))?;
         let settled = operation.outcome() == Some(&OperationOutcome::Applied);
@@ -586,7 +596,7 @@ impl Gateway<'_> {
             Some(held) if held.proxy == proxy && held.release == release && (installed.as_deref() == Some(release.configuration.as_slice()) || !settled && installed == held.previous) => held,
             Some(_) => return Err(refused(owner.name(), "the native proxy changed after this publication was dispatched")),
             None => {
-                let active = await_observation(within, async || observed(docker, &proxy).await.map(Some)).await?;
+                let active = observe_until(deadline, async || observed(docker, &proxy).await.map(Some)).await?;
                 if expected.is_some_and(|before| !before.loaded(&active)) {
                     return Err(refused(owner.name(), "the live ingress configuration drifted from the recorded release"));
                 }
@@ -599,33 +609,40 @@ impl Gateway<'_> {
         };
         let target = publication.release.configuration.as_slice();
         if settled {
-            publish(claim).await?;
-            await_observation(within, async || publication.active(docker, &ready).await).await?;
+            Box::pin(publish(claim, deadline)).await?;
+            observe_until(deadline, async || publication.active(docker, &ready).await).await?;
         } else {
-            self.probe(&publication.proxy, ready.upstreams(), within, bound).await?;
-            if installed.as_deref() != Some(target) {
-                self.install(&publication.proxy, Some(target)).await?;
-            }
+            self.probe(&publication.proxy, ready.upstreams(), deadline.saturating_duration_since(Instant::now()), bound).await?;
             let converged = async {
-                await_observation(within, async || Ok(ready.loaded(&observed(docker, &publication.proxy).await?).then_some(()))).await?;
-                publish(claim).await?;
-                await_observation(within, async || publication.active(docker, &ready).await).await
+                if installed.as_deref() != Some(target) {
+                    self.install(&publication.proxy, Some(target)).await?;
+                }
+                observe_until(deadline, async || Ok(ready.loaded(&observed(docker, &publication.proxy).await?).then_some(()))).await?;
+                Box::pin(publish(claim, deadline)).await?;
+                observe_until(deadline, async || publication.active(docker, &ready).await).await
             }.await;
             match converged {
                 Ok(certificates) => finish(claim, &id, certificates).await?,
                 Err(error) => {
-                    let restored = self.install(&publication.proxy, publication.previous.as_deref()).await.map_err(DeploymentError::from);
+                    let restored = async {
+                        let previous = publication.previous.as_deref();
+                        self.install(&publication.proxy, previous).await?;
+                        let routes = Routes::read(previous.unwrap_or_default())?;
+                        await_observation(within, async || Ok(routes.loaded(&observed(docker, &publication.proxy).await?).then_some(()))).await
+                    }.await;
                     return DeploymentError::cleaned(Err(error), restored);
                 }
             }
         }
         if !publication.retired.is_empty() {
             let drain = OperationId { action: OperationAction::Drain, ..id };
-            claim.intend(&drain, Timestamp::now(), Some((*owner).clone())).await?;
-            await_observation(within, async || publication.drained(docker).await)
-                .await
-                .map_err(|error| refused(owner.name(), format!("traffic switched, but old backends have not drained ({error})")))?;
-            finish(claim, &drain, &publication.retired).await?;
+            if claim.state().journal().get(&drain).is_none_or(|prior| prior.outcome() != Some(&OperationOutcome::Applied)) {
+                claim.intend(&drain, Timestamp::now(), Some((*owner).clone())).await?;
+                observe_until(deadline, async || publication.drained(docker).await)
+                    .await
+                    .map_err(|error| refused(owner.name(), format!("traffic switched, but old backends have not drained ({error})")))?;
+                finish(claim, &drain, &publication.retired).await?;
+            }
         }
         Ok(())
     }
@@ -648,8 +665,7 @@ impl Publication {
 }
 
 async fn finish(claim: &mut Claim<'_>, id: &OperationId, evidence: impl Serialize) -> Result<(), DeploymentError> {
-    claim.receive(id, NativeReceipt::Route { state: serde_json::to_value(evidence)? }).await?;
-    Ok(claim.finish(id, OperationOutcome::Applied, Timestamp::now()).await?)
+    Ok(claim.complete(id, NativeReceipt::Route { state: serde_json::to_value(evidence)? }, Timestamp::now()).await?)
 }
 
 pub(crate) async fn detach(
@@ -664,7 +680,7 @@ pub(crate) async fn detach(
     let Some(proxy) = gateway.identity().await? else { return Ok(()) };
     let release = Release { configuration: Routes::new([])?.configuration()?, backends: BTreeMap::new(), names: BTreeSet::new() };
     let id = OperationId { revision, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
-    gateway.switch(proxy, release, None, (claim, id), (within, crate::host::processors()?), async |_| Ok(())).await
+    gateway.switch(proxy, release, None, (claim, id), (within, crate::host::processors()?), async |_, _| Ok(())).await
 }
 
 async fn retained_proxy(docker: &Docker, project: &Project) -> Result<Option<String>, DeploymentError> {
@@ -696,8 +712,15 @@ pub(crate) async fn active_public(docker: &Docker, project: &Project, host: &Dom
 
 fn proxy_name(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.ingress.proxy") }
 
+fn observation_deadline(duration: Duration) -> io::Result<Instant> {
+    Instant::now().checked_add(duration).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ingress deadline exceeds the host clock range"))
+}
+
 async fn await_observation<T>(duration: Duration, observe: impl AsyncFn() -> Result<Option<T>, DeploymentError>) -> Result<T, DeploymentError> {
-    let deadline = Instant::now().checked_add(duration).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ingress deadline exceeds the host clock range"))?;
+    observe_until(observation_deadline(duration)?, observe).await
+}
+
+async fn observe_until<T>(deadline: Instant, observe: impl AsyncFn() -> Result<Option<T>, DeploymentError>) -> Result<T, DeploymentError> {
     let mut pauses = ConstantBuilder::default().without_max_times().build();
     let mut failure = None;
     loop {
@@ -706,7 +729,7 @@ async fn await_observation<T>(duration: Duration, observe: impl AsyncFn() -> Res
         }
         match timeout_at(deadline, observe()).await {
             Ok(Ok(Some(value))) => break Ok(value),
-            Ok(Ok(None)) => {}
+            Ok(Ok(None)) => failure = None,
             Ok(Err(error)) => failure = Some(error),
             Err(timeout) => break Err(failure.unwrap_or_else(|| io::Error::from(timeout).into())),
         }
@@ -741,6 +764,10 @@ async fn queried<T: serde::de::DeserializeOwned>(docker: &Docker, proxy: &str, q
             let port = tunnel.as_ref().map_or(port, zirbana_ssh::forward::Forward::port);
             let observed = async {
                 let request = client.get(format!("http://{}:{port}{query}", Ipv4Addr::LOCALHOST));
+                let request = match &tunnel {
+                    Some(_) => request.header(reqwest::header::CONNECTION, "close"),
+                    None => request,
+                };
                 let response = request.send().await.map_err(io::Error::other)?.error_for_status().map_err(io::Error::other)?.bytes().await.map_err(io::Error::other)?;
                 Ok(zirbana_document::wire::read(&response)?)
             }.await;

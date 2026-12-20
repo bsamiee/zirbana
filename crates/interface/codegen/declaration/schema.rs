@@ -38,10 +38,7 @@ pub(crate) struct Root<'description> {
 impl<'description> Root<'description> {
     pub(super) fn read(schema: &'description schemars::Schema) -> Result<Self, nonempty_collections::NEVec<DeclarationError>> {
         let failed = |source| DeclarationError::Shape { definition: None, source };
-        let Some(entries) = schema.as_object() else {
-            return serde_path_to_error::deserialize(schema.as_value()).map_err(failed).map_err(Into::into);
-        };
-        let Some(definitions) = entries.get("$defs").and_then(serde_json::Value::as_object) else {
+        let Some((entries, definitions)) = schema.as_object().and_then(|entries| entries.get("$defs").and_then(serde_json::Value::as_object).map(|definitions| (entries, definitions))) else {
             return serde_path_to_error::deserialize(schema.as_value()).map_err(failed).map_err(Into::into);
         };
         let definitions = definitions
@@ -85,7 +82,11 @@ impl Node<'_> {
         let Self { doc, role, shape: _, mut exclusive, mut dependencies, key: _ } = self;
         let Self { doc: other_doc, role: other_role, shape, exclusive: more, dependencies: also, key: _ } = member;
         (!matches!((&role, &other_role), (Some(left), Some(right)) if left != right)).then_some(()).ok_or(SchemaFault::Intersection)?;
-        exclusive.extend(more);
+        for fields in more {
+            if !exclusive.contains(&fields) {
+                exclusive.push(fields);
+            }
+        }
         for (field, needed) in also {
             let held = dependencies.entry(field).or_default();
             held.extend(needed);
@@ -138,7 +139,7 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
     type Error = SchemaFault;
 
     fn try_from(
-        Raw { doc, role, mut types, word, words, reference, variants, all, items, min_items, properties, patterns, required, additional, title: _, shapes, dependent_required, not, .. }: Raw<
+        Raw { doc, role, mut types, word, words, reference, variants, all, items, min_items, properties, patterns, required, additional, title: _, shapes, mut dependent_required, not, .. }: Raw<
             'description,
         >,
     ) -> Result<Self, SchemaFault> {
@@ -148,13 +149,20 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             Err(members) if members.is_empty() => Err(SchemaFault::Empty),
             Err(members) => Ok(Shape::Union(members)),
         };
-        let null = |member: &Self| matches!(member.shape, Shape::Null);
+        let null = |member: &Self| matches!(member.shape, Shape::Null) && member.role.is_none() && member.exclusive.is_empty() && member.dependencies.is_empty();
         let unkind = matches!(&role, Some(Role::Kind { word: kind, part: _ })
             if kind.is_empty() || kind.contains(|letter: char| !matches!(letter, 'a'..='z' | '0'..='9' | '.' | '_' | '-')));
-        let stray = (!required.is_empty() && properties.is_none() && reference.is_none()) || shapes.is_some();
+        let record_like = properties.is_some() || reference.is_some() || all.is_some() || variants.is_some();
+        let stray = (!required.is_empty() && properties.as_ref().map_or(reference.is_none(), |held| !required.iter().all(|&name| held.contains_key(name))))
+            || ((!dependent_required.is_empty() || not.is_some()) && !record_like)
+            || shapes.is_some();
         let mut texts = iter::chain(word, words.iter().flatten().copied()).chain(properties.iter().flat_map(BTreeMap::keys).copied());
         (!unkind && !texts.any(|text| text.contains(char::is_control))).ok_or(SchemaFault::Spelling)?;
         (!stray).ok_or(SchemaFault::Placement)?;
+        dependent_required.values_mut().for_each(|needed| {
+            needed.sort_unstable();
+            needed.dedup();
+        });
         let exclusive = not
             .map(|not| {
                 let fields = not.required.into_iter().collect::<BTreeSet<_>>();
@@ -183,6 +191,7 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
         }
         let nullable = types.iter().any(|json| matches!(json, Json::Null));
         types.retain(|json| !matches!(json, Json::Null));
+        let only_null = nullable && types.is_empty();
         let wrapped = nullable && !types.is_empty();
         let patterned = patterns.map(|patterns| <[_; 1]>::try_from(patterns.into_values().collect::<Vec<_>>()));
         let bare = |shape| Self { doc: None, role: None, shape, exclusive: Vec::new(), dependencies: BTreeMap::new(), key: None };
@@ -193,6 +202,7 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
                     let present = members.into_iter().filter(|member| !null(member)).collect::<Vec<_>>();
                     let node = match <[_; 1]>::try_from(present) {
                         Ok([member]) => Self { shape: Shape::Null, ..node }.annotated(member)?,
+                        Err(remaining) if remaining.is_empty() => return Ok((name, Field { required, nullable: false, node: Self { shape: Shape::Null, ..node } })),
                         Err(remaining) => Self { shape: joined(remaining)?, ..node },
                     };
                     (node, true)
@@ -204,13 +214,12 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
         let object = properties.is_some() || patterned.is_some() || additional.is_some();
         let shape = match (reference, word, words, variants, &types, items) {
             (Some(reference), None, None, None, [], None) if !object && !nullable && min_items == 0 =>
-                reference.strip_prefix("#/$defs/").filter(|name| !name.is_empty()).map(|name| Shape::Named { name, required }).ok_or(SchemaFault::Reference),
-            (None, Some(word), None, None, [] | [Json::String], None) if !object && min_items == 0 => Ok(Shape::Word(word)),
-            (None, None, Some(words), None, [] | [Json::String], None) if !words.is_empty() && !object && min_items == 0 => Ok(Shape::Union(words.into_iter().map(Shape::Word).map(bare).collect())),
-            (None, None, None, Some(variants), [], None) if !object && min_items == 0 => match <[_; 1]>::try_from(variants) {
-                Ok([member]) => return outer.annotated(member),
-                Err(variants) => joined(variants),
-            },
+                reference.strip_prefix("#/$defs/").filter(|name| !name.is_empty() && !name.contains('/')).map(|name| Shape::Named { name, required }).ok_or(SchemaFault::Reference),
+            (None, Some(word), None, None, [] | [Json::String], None) if !object && !only_null && min_items == 0 => Ok(Shape::Word(word)),
+            (None, None, Some(words), None, [] | [Json::String], None) if !words.is_empty() && !object && !only_null && min_items == 0 => {
+                Ok(Shape::Union(words.into_iter().map(Shape::Word).map(bare).collect()))
+            }
+            (None, None, None, Some(variants), [], None) if !object && !nullable && min_items == 0 => joined(variants),
             (None, None, None, None, [], None) if nullable && !object && min_items == 0 => Ok(Shape::Null),
             (None, None, None, None, [Json::String], None) if !object && min_items == 0 => Ok(Shape::String),
             (None, None, None, None, [Json::Integer], None) if !object && min_items == 0 => Ok(Shape::Integer),
@@ -372,6 +381,7 @@ struct Raw<'description> {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Forbidden<'description> {
     #[serde(borrow, default)]
     required: Vec<&'description str>,

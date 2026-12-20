@@ -10,13 +10,13 @@ use hickory_resolver::net::client::Client;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::tcp::TcpClientStream;
 use hickory_resolver::net::udp::UdpClientStream;
-use hickory_resolver::net::{DnsHandle, NetError};
+use hickory_resolver::net::{DnsError, DnsHandle, NetError};
 use hickory_resolver::proto::op::{DnsRequestOptions, DnsResponse, Query, ResponseCode};
 use itertools::Itertools;
 use serde::Serialize;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
-use crate::dns::records::failed;
+use crate::dns::records::{absolute_data, failed};
 use crate::dns::{Authority, BoundZone, Name, Observation, RData, RecordSet, RecordType, Visibility, absolute};
 use crate::error::VendorsError;
 
@@ -90,7 +90,8 @@ impl BoundZone {
         apex.zone_of(&key.name).then_some(()).ok_or_else(|| VendorsError::OutsideZone(key.clone()))?;
         (zone.visibility == Some(Visibility::Private)).then_some(()).ok_or_else(|| failed("resolve a private DNS record", "the hosted zone is not private"))?;
         let query = Query::query(key.name.clone(), key.kind);
-        let response = timeout(limit, exchange(resolver, query, true, limit))
+        let deadline = Instant::now() + limit;
+        let response = timeout_at(deadline, exchange(resolver, query, true, deadline))
             .await
             .map_err(|source| failed("resolve a private DNS record", source))?
             .map_err(|source| failed("resolve a private DNS record", source))?;
@@ -126,22 +127,23 @@ async fn observe(zone: &Observation, records: &RecordSet, published: bool, limit
 async fn delegation(resolver: &TokioResolver, apex: &Name, deadline: Instant) -> Result<(BTreeSet<Name>, HashMap<Name, BTreeSet<IpAddr>>), String> {
     let mut parent = apex.base_name();
     let names = loop {
-        let result = timeout_at(deadline, resolver.ns_lookup(parent.clone())).await.map_err(|error| error.to_string())?;
-        let names = result.as_ref().map(|response| {
-            response
-                .answers()
-                .iter()
-                .filter_map(|record| match &record.data {
-                    RData::NS(server) if record.name == parent => Some(server.0.clone()),
-                    _ => None,
-                })
-                .collect::<BTreeSet<_>>()
-        });
-        match names {
-            Ok(names) if !names.is_empty() => break names,
-            _ if parent.is_root() => return Err(result.err().map_or_else(|| "no authoritative parent nameservers were reported".to_owned(), |error| error.to_string())),
-            _ => parent = parent.base_name(),
+        match timeout_at(deadline, resolver.ns_lookup(parent.clone())).await.map_err(|error| error.to_string())? {
+            Ok(response) => {
+                let names = response
+                    .answers()
+                    .iter()
+                    .filter_map(|record| match &record.data {
+                        RData::NS(server) if record.name == parent => Some(server.0.clone()),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>();
+                if !names.is_empty() { break names }
+                if parent.is_root() { return Err("no authoritative parent nameservers were reported".to_owned()) }
+            }
+            Err(NetError::Dns(DnsError::NoRecordsFound(_))) if !parent.is_root() => {}
+            Err(error) => return Err(error.to_string()),
         }
+        parent = parent.base_name();
     };
     let addresses = join_all(names.into_iter().map(|name| timeout_at(deadline, resolver.lookup_ip(name))))
         .await
@@ -149,11 +151,7 @@ async fn delegation(resolver: &TokioResolver, apex: &Name, deadline: Instant) ->
         .filter_map(|result| result.ok()?.ok())
         .flat_map(|answer| answer.iter().collect::<Vec<_>>())
         .collect::<BTreeSet<_>>();
-    let responses = join_all(addresses.into_iter().map(|ip| {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        timeout_at(deadline, exchange(SocketAddr::new(ip, 53), Query::query(apex.clone(), RecordType::NS), false, remaining))
-    }))
-    .await;
+    let responses = join_all(addresses.into_iter().map(|ip| timeout_at(deadline, exchange(SocketAddr::new(ip, 53), Query::query(apex.clone(), RecordType::NS), false, deadline)))).await;
     let referrals = responses
         .into_iter()
         .filter_map(|result| result.ok()?.ok())
@@ -161,6 +159,7 @@ async fn delegation(resolver: &TokioResolver, apex: &Name, deadline: Instant) ->
             let records = response
                 .authorities
                 .iter()
+                .chain(response.metadata.authoritative.then_some(&response.answers).into_iter().flatten())
                 .filter_map(|record| match &record.data {
                     RData::NS(server) if &record.name == apex => Some(server.0.clone()),
                     _ => None,
@@ -209,8 +208,7 @@ async fn sample(resolver: &TokioResolver, server: Name, glue: Option<&BTreeSet<I
 async fn query(ip: IpAddr, apex: &Name, records: &RecordSet, (published, synthesized): (bool, bool), deadline: Instant) -> Answer {
     let key = records.key();
     let address = SocketAddr::new(ip, 53);
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let query = |kind| exchange(address, Query::query(key.name.clone(), kind), false, remaining);
+    let query = |kind| exchange(address, Query::query(key.name.clone(), kind), false, deadline);
     let result = timeout_at(deadline, async {
         let kinds = match (synthesized, published) {
             (true, true) => &[RecordType::A, RecordType::AAAA][..],
@@ -244,31 +242,39 @@ fn evidence(apex: &Name, records: &RecordSet, published: bool, synthesized: bool
                 .into_iter()
                 .flat_map(|response| {
                     let kind = response.queries.first().map(Query::query_type);
-                    response.into_message().answers.into_iter().filter(move |answer| answer.name == key.name && Some(answer.record_type()) == kind)
+                    response.into_message().answers.into_iter().filter(move |answer| {
+                        answer.name == key.name && (Some(answer.record_type()) == kind || answer.record_type() == RecordType::CNAME)
+                    })
                 })
                 .collect::<Vec<_>>();
             let ttl = answer.iter().map(|answer| answer.ttl).min().unwrap_or_default();
-            let values: BTreeSet<_> = answer.into_iter().map(|answer| answer.data).collect();
-            match (published, synthesized) {
+            let values = match answer.into_iter().map(|answer| absolute_data(answer.data)).collect::<Result<BTreeSet<_>, _>>() {
+                Ok(values) => values,
+                Err(error) => return Answer::Unavailable(error.to_string()),
+            };
+            let ips = (published && synthesized).then(|| values.iter().filter_map(RData::ip_addr).collect::<BTreeSet<_>>());
+            match (published, ips) {
                 (_, _) if values.is_empty() && negative => Answer::Absent { code, negative_ttl },
                 (_, _) if values.is_empty() => Answer::WrongAuthority,
-                (true, true) if !values.is_empty() => Answer::Proxied(values.iter().filter_map(RData::ip_addr).collect()),
-                (true, false) if values == *records.values() => Answer::Exact { ttl, values },
+                (true, Some(ips)) if !ips.is_empty() && ips.len() == values.len() => Answer::Proxied(ips),
+                (true, None) if values == *records.values() => Answer::Exact { ttl, values },
                 _ => Answer::Different(values),
             }
         }
     }
 }
 
-async fn exchange(address: SocketAddr, query: Query, recursive: bool, limit: Duration) -> Result<DnsResponse, NetError> {
+async fn exchange(address: SocketAddr, query: Query, recursive: bool, deadline: Instant) -> Result<DnsResponse, NetError> {
     let runtime = TokioRuntimeProvider::default();
     let mut options = DnsRequestOptions::default();
     options.recursion_desired = recursive;
-    let (client, background) = Client::from_sender(UdpClientStream::builder(address, runtime.clone()).with_timeout(Some(limit)).build());
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let (client, background) = Client::from_sender(UdpClientStream::builder(address, runtime.clone()).with_timeout(Some(remaining)).build());
     let answer = response(client, background, query.clone(), options).await?;
     if answer.metadata.truncation {
-        let (stream, sender) = TcpClientStream::new(address, None, Some(limit), runtime);
-        let (stream_client, reader) = Client::with_timeout(stream.await?, sender, limit);
+        let tcp_budget = deadline.saturating_duration_since(Instant::now());
+        let (stream, sender) = TcpClientStream::new(address, None, Some(tcp_budget), runtime);
+        let (stream_client, reader) = Client::with_timeout(stream.await?, sender, tcp_budget);
         response(stream_client, reader, query, options).await
     } else {
         Ok(answer)

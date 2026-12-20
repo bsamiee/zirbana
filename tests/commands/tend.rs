@@ -74,7 +74,7 @@ fn a_user_sweep_requires_a_home_and_reports_the_missing_argument() -> io::Result
     let output = Process::captured(engine(home.path()).arg("tend").env_remove("HOME"))?;
     assert_eq!(
         (ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()),
-        (Ok(ExitCode::Usage), b"".as_slice(), b"error: the user operation requires a home directory through `HOME` or `--home`\n".as_slice())
+        (Ok(ExitCode::Usage), b"".as_slice(), b"error: a home directory is required through `HOME` or `--home`\n".as_slice())
     );
     assert_eq!(listed(home.path())?, BTreeSet::new(), "the command touched none of the supplied working directory");
     Ok(())

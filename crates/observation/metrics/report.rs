@@ -105,12 +105,12 @@ impl Filter {
                     .filter(|(_, span)| first_span(&mut seen, span))
                     .filter_map(|(resource, span)| {
                         timestamp(span.end_time_unix_nano).filter(|at| query.range.contains(at))?;
-                        let endpoint = |key| string_attribute(&span.attributes, key);
+                        let endpoint = |key| string_attribute(&span.attributes, key).filter(|value| !value.is_empty());
                         let (kind, route, method) = match span.kind() {
                             SpanKind::Server if endpoint(HTTP_REQUEST_METHOD).is_some() || Batch::attribute(&span.attributes, HTTP_RESPONSE_STATUS_CODE).is_some() =>
                                 ("http", endpoint(HTTP_ROUTE), endpoint(HTTP_REQUEST_METHOD)),
                             SpanKind::Server if endpoint(RPC_METHOD).is_some() || endpoint("rpc.service").is_some() =>
-                                ("rpc", endpoint("rpc.service").or_else(|| endpoint(RPC_SYSTEM_NAME)), endpoint(RPC_METHOD)),
+                                ("rpc", endpoint("rpc.service").or_else(|| endpoint(RPC_SYSTEM_NAME)).or_else(|| endpoint("rpc.system")), endpoint(RPC_METHOD)),
                             SpanKind::Consumer if endpoint(MESSAGING_DESTINATION_NAME).is_some() || endpoint(MESSAGING_OPERATION_NAME).is_some() =>
                                 ("messaging", endpoint(MESSAGING_DESTINATION_NAME), endpoint(MESSAGING_OPERATION_NAME)),
                             _ => return None,
@@ -336,7 +336,17 @@ impl fmt::Display for Incident {
         match self {
             Self::Exception(group) => write!(out, "{} · {} · {} span events and {} log records", group.last, group.kind(), group.span_events, group.log_records),
             Self::FailedSpan { at, span, .. } => write!(out, "{at} · failed span {}", span.name),
-            Self::ErrorLog { at, log, .. } => write!(out, "{at} · {} {}", log.severity_text, log.event_name),
+            Self::ErrorLog { at, log, .. } => {
+                let severity = Some(log.severity_text.as_str()).filter(|text| !text.is_empty()).unwrap_or_else(|| log.severity_number().as_str_name());
+                let detail = Some(log.event_name.as_str())
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| match log.body.as_ref()?.value.as_ref()? {
+                        Value::StringValue(text) if !text.is_empty() => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("log");
+                write!(out, "{at} · {severity} {detail}")
+            }
         }
     }
 }

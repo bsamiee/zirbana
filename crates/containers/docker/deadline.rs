@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig};
+use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig, ImageInspect, ImageManifestSummaryKindEnum};
 use bollard::query_parameters::{CreateImageOptions, InspectImageOptions};
 use futures::future::OptionFuture;
 use futures::{TryStreamExt, future};
@@ -24,7 +24,6 @@ use zirbana_document::wire::read;
 
 use crate::command::{ExecLimits, Temporary};
 use crate::container::{log_config, unchecked};
-use crate::download::staged;
 use crate::endpoint::Docker;
 use crate::error::DockerError;
 use crate::project::{Label, Project, labelled, labels};
@@ -55,8 +54,9 @@ impl Expiry {
 
     pub(crate) fn observed(labels: Option<&HashMap<String, String>>) -> Option<Self> {
         let identity = labelled(labels, Label::Expiry)?;
-        hex::decode_to_slice(identity, &mut [0; 32]).ok()?;
-        Some(Self(identity.to_owned()))
+        let mut digest = [0; 32];
+        hex::decode_to_slice(identity, &mut digest).ok()?;
+        Some(Self(hex::encode(digest)))
     }
 }
 
@@ -98,12 +98,12 @@ pub async fn held(file: &Path) -> Result<Option<Record>, DockerError> {
 
 pub(crate) async fn stored(file: PathBuf, record: &Record) -> Result<(), DockerError> {
     let bytes = serde_json::to_vec(record)?;
-    let wrote = task::spawn_blocking(move || staged(&file, 0o600, bytes.as_slice())).await;
+    let wrote = task::spawn_blocking(move || zirbana_files::replace(&file, 0o600, bytes.as_slice())).await;
     Ok(wrote.map_err(io::Error::from)??)
 }
 
 pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Record>, NEVec<DockerError>> {
-    async fn accepted(docker: &Docker, id: &str) -> Result<u64, DockerError> {
+    async fn accepted(docker: &Docker, id: &str) -> Result<Option<u64>, DockerError> {
         const COUNTER: &str = crate::readiness::IMAGES.kube_proxy;
         const COUNTED: &str = r#"for link in /sys/class/net/*; do link=${link##*/}; [ "$link" = lo ] || devices="${devices:+$devices, }\"$link\""; done
 {
@@ -126,19 +126,19 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             packets: u64,
         }
         fn ruled(container: &str, networks: &HashMap<String, EndpointSettings>) -> Result<String, DockerError> {
+            fn stated(text: Option<&str>) -> Option<&str> { text.filter(|held| !held.is_empty()) }
             let parsed = |address: &str, length: i64| {
                 let prefixed = format!("{address}/{length}");
                 prefixed.parse::<IpNet>().map_err(|source| DockerError::Addressed { container: container.to_owned(), address: prefixed, source })
             };
-            let stated = |text: Option<&String>| text.filter(|held| !held.is_empty()).map(String::to_owned);
             let held = networks.values().flat_map(|endpoint| {
                 [
-                    (stated(endpoint.ip_address.as_ref()), endpoint.ip_prefix_len, stated(endpoint.gateway.as_ref()), 32),
-                    (stated(endpoint.global_ipv6_address.as_ref()), endpoint.global_ipv6_prefix_len, stated(endpoint.ipv6_gateway.as_ref()), 128),
+                    (stated(endpoint.ip_address.as_deref()), endpoint.ip_prefix_len, stated(endpoint.gateway.as_deref()), 32),
+                    (stated(endpoint.global_ipv6_address.as_deref()), endpoint.global_ipv6_prefix_len, stated(endpoint.ipv6_gateway.as_deref()), 128),
                 ]
             });
             let (subnets, gateways): (Vec<_>, Vec<_>) =
-                held.map(|(address, length, gateway, host)| (address.zip(length).map(|(at, length)| parsed(&at, length)), gateway.map(|at| parsed(&at, host)))).unzip();
+                held.map(|(address, length, gateway, host)| (address.zip(length).map(|(at, length)| parsed(at, length)), gateway.map(|at| parsed(at, host)))).unzip();
             let subnets = subnets.into_iter().flatten().map_ok(|subnet| subnet.trunc()).collect::<Result<BTreeSet<_>, _>>()?;
             let gateways = gateways.into_iter().flatten().collect::<Result<BTreeSet<_>, _>>()?;
             let family = |net: &IpNet| match net {
@@ -151,14 +151,26 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             Ok(to.chain(inside).sorted().map(|(at, not, set)| format!("add rule netdev zirbana egress {at} daddr {not}{{ {set} }} {counted}")).join("\n"))
         }
         let target = inspect_container(docker, id).await?.ok_or_else(|| DockerError::Unanswered { subject: id.to_owned() })?;
+        if target.state.as_ref().is_none_or(|state| state.running != Some(true)) {
+            return Ok(None);
+        }
         let network = target.host_config.as_ref().and_then(|host| host.network_mode.as_deref());
         if network.is_some_and(|mode| mode == "host" || mode.starts_with("container:")) {
             return Err(DockerError::ActivityScope { container: id.to_owned() });
         }
         let version = docker.version().await?;
-        let platform = version.os.zip(version.arch).map(|(os, arch)| format!("{os}/{arch}")).ok_or(DockerError::Platformless)?;
-        let inspect = InspectImageOptions { platform: Some(platform.clone()), manifests: true };
-        let missing = gone(docker.inspect_image(COUNTER, Some(inspect)).await)?.is_none();
+        let (os, arch) = version.os.as_deref().zip(version.arch.as_deref()).filter(|(os, arch)| !os.is_empty() && !arch.is_empty()).ok_or(DockerError::Platformless)?;
+        let platform = format!("{os}/{arch}");
+        let present = |image: ImageInspect| match image.manifests {
+            Some(manifests) => manifests.into_iter().any(|entry| {
+                entry.available
+                    && matches!(entry.kind, None | Some(ImageManifestSummaryKindEnum::IMAGE | ImageManifestSummaryKindEnum::EMPTY))
+                    && entry.image_data.is_some_and(|data| data.platform.os.as_deref() == Some(os) && data.platform.architecture.as_deref() == Some(arch))
+            }),
+            None => image.os.as_deref() == Some(os) && image.architecture.as_deref() == Some(arch),
+        };
+        let inspect = InspectImageOptions { manifests: true, platform: None };
+        let missing = gone(docker.inspect_image(COUNTER, Some(inspect)).await)?.is_none_or(|image| !present(image));
         let pull = missing.then(|| {
             docker
                 .create_image(Some(CreateImageOptions { from_image: Some(COUNTER.to_owned()), platform: platform.clone(), ..CreateImageOptions::default() }), None, None)
@@ -192,12 +204,12 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             Ok(listing.nftables.1.counter.packets)
         }
         .await;
-        DockerError::cleaned(counted, container.close().await)
+        DockerError::cleaned(counted, container.close().await).map(Some)
     }
     let id = identified(container)?;
     let sampling = (container.state == Some(ContainerSummaryStateEnum::RUNNING)).then(|| accepted(docker, id));
     let (sampled, record) = future::join(OptionFuture::from(sampling), held(file)).await;
-    let (accepted, record) = Validated::from(sampled.transpose()).map2(Validated::from(record), |count, kept| (count, kept)).ok()?;
+    let (accepted, record) = Validated::from(sampled.transpose().map(Option::flatten)).map2(Validated::from(record), |count, kept| (count, kept)).ok()?;
     let next = renewal(record.as_ref(), container, accepted, now)?;
     if let Some(next) = next {
         stored(file.to_owned(), &next).await?;

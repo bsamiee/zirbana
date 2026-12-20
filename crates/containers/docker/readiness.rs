@@ -201,48 +201,77 @@ pub(crate) async fn wait_ready(docker: &Docker, name: &str, container: &str, gat
         let mut observed = inspect(container).await?;
         let id = observed.id.clone().ok_or_else(unanswered)?;
         watched = Some(id.clone());
-        let options = EventsOptions {
-            since: Some(since),
-            filters: Some(HashMap::from([
-                ("container".to_owned(), vec![id.clone()]),
-                ("event".to_owned(), ["die", "destroy", "start", "stop", "restart", "pause", "unpause", "oom", "health_status"].map(str::to_owned).into()),
-            ])),
-            ..EventsOptions::default()
-        };
-        let mut events = pin!(docker.events(Some(options)).fuse());
+        let mut events = pin!(match docker.reach() {
+            Reach::Machine(_) => None,
+            Reach::Socket(_) | Reach::Lima(_) => {
+                let options = EventsOptions {
+                    since: Some(since),
+                    filters: Some(HashMap::from([
+                        ("container".to_owned(), vec![id.clone()]),
+                        ("event".to_owned(), ["die", "destroy", "start", "stop", "restart", "pause", "unpause", "oom", "health_status"].map(str::to_owned).into()),
+                    ])),
+                    ..EventsOptions::default()
+                };
+                Some(docker.events(Some(options)).fuse())
+            }
+        });
         let mut delay = minimum;
         let mut wait = async || {
             let timer = pin!(sleep(delay));
             delay = delay.saturating_mul(2).min(retry);
-            match docker.reach() {
-                Reach::Machine(_) => timer.await,
-                Reach::Socket(_) | Reach::Lima(_) => match future::select(events.next(), timer).await {
+            match events.as_mut().as_pin_mut() {
+                None => timer.await,
+                Some(mut stream) => match future::select(stream.next(), timer).await {
                     future::Either::Left((Some(Ok(_)), _)) | future::Either::Right(((), _)) => (),
                     future::Either::Left((None | Some(Err(_)), timer)) => timer.await,
                 },
             }
         };
+        let command = |inspected: &ContainerInspectResponse| inspected.path.as_deref().into_iter().chain(inspected.args.iter().flatten().map(String::as_str)).join(" ");
         let mut run = None;
         loop {
             match observed.state.as_ref() {
                 Some(ContainerState { paused: Some(true), .. }) => return Err(not_ready(Unready::Paused)),
                 Some(ContainerState { restarting: Some(true), exit_code, .. }) => {
-                    restart = observed.path.clone().zip(*exit_code);
+                    restart = observed.path.as_ref().map(|_| command(&observed)).zip(*exit_code);
                 }
                 Some(ContainerState { running: Some(true), started_at, health, .. }) => {
                     restart = None;
+                    if let Some(started) = started_at
+                        && run.as_ref() != Some(started)
+                    {
+                        last_failure = Unready::Unprobed;
+                        if let Some(helper) = probe_container.take() {
+                            helper.close().await?;
+                        }
+                        run = Some(started.clone());
+                    }
                     let passed = match gate {
-                        None => health.as_ref().and_then(|health| health.status).is_none_or(|status| matches!(status, HealthStatusEnum::EMPTY | HealthStatusEnum::NONE | HealthStatusEnum::HEALTHY)),
+                        None => {
+                            let healthy = health.as_ref().and_then(|report| report.status).is_none_or(|state| matches!(state, HealthStatusEnum::EMPTY | HealthStatusEnum::NONE | HealthStatusEnum::HEALTHY));
+                            if !healthy
+                                && let Some(last) = health.as_ref().and_then(|report| report.log.as_deref()).and_then(<[_]>::last)
+                                && let Some(code) = last.exit_code.filter(|&exit| exit != 0)
+                            {
+                                let check = observed
+                                    .config
+                                    .as_ref()
+                                    .and_then(|config| config.healthcheck.as_ref())
+                                    .and_then(|config| config.test.as_deref())
+                                    .map_or_else(|| "healthcheck".to_owned(), |test| test.join(" "));
+                                let said = last.output.as_deref().map(|output| output.trim_end().to_owned()).filter(|text| !text.is_empty());
+                                last_failure = Unready::Failed { command: check, status: code, said };
+                            }
+                            healthy
+                        }
                         Some(Gate { probe, .. }) => {
-                            let started = started_at.as_ref().ok_or_else(unanswered)?;
-                            if run.as_ref() != Some(started) {
-                                last_failure = Unready::Unprobed;
-                                if let Some(helper) = probe_container.take() {
-                                    helper.close().await?;
-                                }
-                                run = Some(started.clone());
+                            if started_at.is_none() {
+                                return Err(unanswered());
                             }
                             let left = ends.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                return Err(not_ready(core::mem::replace(&mut last_failure, Unready::Unprobed)));
+                            }
                             let within = match probe {
                                 Probe::Exec(_) => left,
                                 Probe::Http(_) | Probe::Tcp(_) => left.min(attempt),
@@ -280,14 +309,16 @@ pub(crate) async fn wait_ready(docker: &Docker, name: &str, container: &str, gat
                                 return Ok(());
                             }
                             last_failure = Unready::Unforwarded;
+                        } else if let Some(next) = refreshed {
+                            observed = next;
+                            continue;
                         }
                     }
                 }
                 Some(ContainerState { oom_killed: Some(true), .. }) => return Err(not_ready(Unready::OutOfMemory)),
                 Some(ContainerState { exit_code: Some(status), .. }) => {
-                    let command = observed.path.as_deref().into_iter().chain(observed.args.iter().flatten().map(String::as_str)).join(" ");
                     let said = docker.tail_logs(&id, 8, 8192, retry).await.ok().filter(|said| !said.is_empty());
-                    return Err(not_ready(Unready::Failed { command, status: *status, said }));
+                    return Err(not_ready(Unready::Failed { command: command(&observed), status: *status, said }));
                 }
                 _ => return Err(not_ready(Unready::Exited)),
             }
@@ -313,15 +344,16 @@ pub(crate) async fn wait_ready(docker: &Docker, name: &str, container: &str, gat
 
 async fn prepared<'held>(docker: &Docker, target: &str, left: Duration, held: &'held mut Option<Temporary>) -> Result<Option<&'held str>, DockerError> {
     if held.is_none() {
-        let container = Temporary::create(docker, expiring_helper(format!("container:{target}"), left)?, None).await?;
-        match docker.start_container(container.id(), None).await {
+        let created = held.insert(Temporary::create(docker, expiring_helper(format!("container:{target}"), left)?, None).await?);
+        match docker.start_container(created.id(), None).await {
+            Ok(_) => (),
             Err(Error::DockerResponseServerError { status_code: 404 | 409, message: _ }) => {
-                container.close().await?;
+                if let Some(stale) = held.take() {
+                    stale.close().await?;
+                }
+                return Ok(None);
             }
-            started => {
-                started?;
-                *held = Some(container);
-            }
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(held.as_ref().map(Temporary::id))
@@ -347,13 +379,20 @@ async fn forwarded(id: &str, inspected: &ContainerInspectResponse) -> Result<boo
         live.map(Some).chain(core::iter::repeat_n(None, configured)).take(configured)
     });
     let reached = future::join_all(bindings.map(async |binding| {
-        let Some((ip, port)) = binding.and_then(|binding| binding.host_ip.as_deref().zip(binding.host_port.as_deref())) else { return Ok(false) };
-        let ip = match ip.parse::<IpAddr>().map_err(|source| DockerError::ForwardAddress { container: id.to_owned(), source })? {
-            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            ip => ip,
+        let Some(binding) = binding else { return Ok(false) };
+        let Some(port) = binding.host_port.as_deref().filter(|port| !port.is_empty()) else { return Ok(false) };
+        let ip = match binding.host_ip.as_deref().filter(|ip| !ip.is_empty()) {
+            None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some(ip) => match ip.parse::<IpAddr>().map_err(|source| DockerError::ForwardAddress { container: id.to_owned(), source })? {
+                IpAddr::V4(addr) if addr.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(addr) if addr.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                addr => addr,
+            },
         };
         let port = port.parse::<u16>().map_err(|source| DockerError::Ported { container: id.to_owned(), source })?;
+        if port == 0 {
+            return Ok(false);
+        }
         match timeout(Duration::from_millis(500), TcpStream::connect((ip, port))).await {
             Ok(Ok(_)) => Ok(true),
             Ok(Err(refused)) if refused.kind() == io::ErrorKind::AddrNotAvailable => Ok(!ip.is_loopback()),
@@ -363,6 +402,5 @@ async fn forwarded(id: &str, inspected: &ContainerInspectResponse) -> Result<boo
         }
     }))
     .await;
-    let reached = reached.into_iter().collect::<Result<Vec<_>, _>>()?;
-    Ok(reached.into_iter().all(core::convert::identity))
+    reached.into_iter().try_fold(true, |all, outcome| outcome.map(|ok| all && ok))
 }

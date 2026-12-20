@@ -111,7 +111,7 @@ pub enum ImageError {
     Manifest { call: Call, source: Box<OciDistributionError> },
     #[error("could not configure the OCI registry client")]
     RegistryClient { source: Box<OciDistributionError> },
-    #[error("publishing with Docker needs a tag on `{reference}`")]
+    #[error("publishing with Docker needs a tag without a digest on `{reference}`")]
     RegistryTag { reference: Box<Reference> },
     #[error("`{command}` {at} exited {status}{}", fmt::from_fn(|line| if said.is_empty() { Ok(()) } else { write!(line, ": {said}") }))]
     Exited { at: At, command: String, status: i64, said: String },
@@ -133,6 +133,8 @@ pub enum ImageError {
     Unlocked { folder: PathBuf, lockfile: &'static str },
     #[error("`{}` is no member of the workspace at `{}`", folder.display(), root.display())]
     Unlisted { folder: PathBuf, root: PathBuf },
+    #[error("invalid Cargo workspace pattern `{pattern}`")]
+    WorkspacePattern { pattern: String, source: glob::PatternError },
     #[error("`{}` names a path outside the repository", path.display())]
     Escapes { path: PathBuf },
     #[error("build input `{}` cannot be represented as UTF-8", path.display())]
@@ -192,6 +194,10 @@ fn build_result(build: &Result<Digest, Box<ImageError>>) -> impl fmt::Display {
     })
 }
 
+impl From<Refusal> for ImageError {
+    fn from(reason: Refusal) -> Self { Self::Refused(NEVec::new(reason)) }
+}
+
 impl From<Error> for ImageError {
     fn from(value: Error) -> Self { Self::Docker(DockerError::from(value)) }
 }
@@ -203,18 +209,29 @@ impl From<ImageError> for NEVec<ImageError> {
 impl From<&ImageError> for ExitCode {
     fn from(value: &ImageError) -> Self {
         match value {
-            ImageError::Manifest { source, .. } if matches!(source.as_ref(), OciDistributionError::RequestError(error) if error.is_builder()) => Self::Software,
             ImageError::RegistryClient { .. } | ImageError::Untunnelled => Self::Config,
-            ImageError::Manifest { call: _, source } if manifest::refused(source) => Self::NoPerm,
-            error @ ImageError::Manifest { .. } if manifest::throttled(error) => Self::TempFail,
-            ImageError::Manifest { call: _, source } if matches!(source.as_ref(), OciDistributionError::RegistryError { code: 404, .. } | OciDistributionError::ServerError { code: 404, .. }) =>
-                Self::DataErr,
-            ImageError::Manifest { call: _, source }
-                if matches!(
-                    source.as_ref(),
-                    OciDistributionError::DigestError(_) | OciDistributionError::JsonError(_) | OciDistributionError::ManifestParsingError(_) | OciDistributionError::ManifestEncodingError(_)
-                ) =>
-                Self::Protocol,
+            ImageError::Manifest { call: _, source } => match source.as_ref() {
+                OciDistributionError::RequestError(error) if error.is_builder() => Self::Software,
+                failure if manifest::refused(failure) => Self::NoPerm,
+                OciDistributionError::RequestError(error) if error.is_timeout() => Self::TempFail,
+                _ if manifest::throttled(value) => Self::TempFail,
+                OciDistributionError::RegistryError { code: 404, .. }
+                | OciDistributionError::ServerError { code: 404, .. }
+                | OciDistributionError::ImageManifestNotFoundError(_)
+                | OciDistributionError::DigestRequired(_) => Self::DataErr,
+                OciDistributionError::DigestError(_)
+                | OciDistributionError::JsonError(_)
+                | OciDistributionError::ManifestParsingError(_)
+                | OciDistributionError::ManifestEncodingError(_)
+                | OciDistributionError::RegistryNoDigestError
+                | OciDistributionError::RegistryNoLocationError
+                | OciDistributionError::RegistryTokenDecodeError(_)
+                | OciDistributionError::SpecViolationError(_)
+                | OciDistributionError::VersionedParsingError(_)
+                | OciDistributionError::HeaderValueError(_) => Self::Protocol,
+                OciDistributionError::IoError(error) => error.kind().into(),
+                _ => Self::Unavailable,
+            },
             ImageError::Exited { at: At::Container(_), command: _, status: _, said: _ }
             | ImageError::Unsolved { .. }
             | ImageError::Unsnapped { refused: _ }
@@ -225,6 +242,7 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Refused(_)
             | ImageError::Unlocked { folder: _, lockfile: _ }
             | ImageError::Unlisted { folder: _, root: _ }
+            | ImageError::WorkspacePattern { .. }
             | ImageError::Escapes { path: _ }
             | ImageError::NonUtf8Path { path: _ }
             | ImageError::MissingInput { path: _ }
@@ -243,7 +261,6 @@ impl From<&ImageError> for ExitCode {
             | ImageError::RegistryTag { .. }
             | ImageError::Unrolled { path: _, version: _, roll: _ } => Self::DataErr,
             ImageError::Registry { image: _, source: _ }
-            | ImageError::Manifest { call: _, source: _ }
             | ImageError::Exited { at: At::Here, command: _, status: _, said: _ }
             | ImageError::Signalled { at: _, command: _, signal: _ }
             | ImageError::Exchange { .. } => Self::Unavailable,

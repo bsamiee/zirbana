@@ -63,7 +63,7 @@ async fn fixture_pipeline_preserves_input_order_and_releases_each_binding_on_its
 
         client.release(fast.handle).await?;
         assert_eq!(released.recv().await.as_deref(), Some("fast"));
-        assert_matches!(timeout(Duration::from_millis(expiry.get()) - TICK, released.recv()).await, Err(_));
+        assert_matches!(timeout(Duration::from_millis(expiry.get()).checked_sub(TICK).ok_or_else(|| io::Error::other("expiry shorter than one tick"))?, released.recv()).await, Err(_));
         assert_eq!(released.recv().await.as_deref(), Some("slow"), "the timed binding expires while the connection stays open");
         assert_matches!(client.release(slow.handle).await, Err(SessionError::Refused(error)) if error.code == -32602 && error.data.as_deref() == Some(r#""handle""#));
         drop(client);
@@ -71,7 +71,8 @@ async fn fixture_pipeline_preserves_input_order_and_releases_each_binding_on_its
         Ok::<_, Failure>(())
     };
 
-    let (outcome, ()) = timeout(DEADLINE, async { tokio::try_join!(async { Ok(drive.await) }, consume) }).await??;
+    let (outcome, consumed) = timeout(DEADLINE, async { tokio::join!(drive, consume) }).await?;
+    consumed?;
     outcome.result?;
     assert!(outcome.unreleased.is_empty());
     assert_matches!(released.try_recv(), Err(mpsc::error::TryRecvError::Disconnected), "each successful binding was released once");
@@ -92,7 +93,7 @@ async fn cancellation_recovers_a_late_allocation_and_returns_the_failed_final_re
     let drive = relay.run_cancellable(server, &label, async {
         drop(owner.await);
         SessionError::Closed
-    }, |bytes| serde_json::from_slice::<Acquisition<String>>(bytes).map_err(|error| error.to_string()), async move |request, token: CancellationToken| {
+    }, |bytes| zirbana_document::wire::read::<Acquisition<String>>(bytes).map_err(|error| error.to_string()), async move |request, token: CancellationToken| {
         if request.request.as_str() == "ledger" {
             started.send(()).map_err(io::Error::other)?;
             token.cancelled().await;
@@ -116,14 +117,15 @@ async fn cancellation_recovers_a_late_allocation_and_returns_the_failed_final_re
 
         send(&mut peer, &json!({"jsonrpc":"2.0", "id":22, "method":"fixture", "params":{"request":"dashboard"}})).await?;
         let frame = response(&mut peer).await?;
-        assert_eq!((&frame["jsonrpc"], &frame["id"]), (&json!("2.0"), &json!(22)));
-        let Binding { handle, values }: Binding<String> = serde_json::from_value(frame["result"].clone())?;
+        assert_eq!((frame.get("jsonrpc"), frame.get("id")), (Some(&json!("2.0")), Some(&json!(22))));
+        let Binding { handle, values }: Binding<String> = serde_path_to_error::deserialize(frame.get("result").ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?).map_err(io::Error::other)?;
         assert_eq!(values, "dashboard.example");
         lost.send(()).map_err(|()| io::Error::other("the relay stopped before the owner closed"))?;
         Ok::<_, Failure>(handle)
     };
 
-    let (outcome, dashboard) = timeout(DEADLINE, async { tokio::try_join!(async { Ok(drive.await) }, consume) }).await??;
+    let (outcome, dashboard) = timeout(DEADLINE, async { tokio::join!(drive, consume) }).await?;
+    let dashboard = dashboard?;
     assert_matches!(outcome.result, Err(SessionError::LeaseLost(cause)) if matches!(*cause, SessionError::Closed));
     let attempts = [released.try_recv().map_err(io::Error::other)?, released.try_recv().map_err(io::Error::other)?];
     assert_eq!(BTreeSet::from(attempts), BTreeSet::from(["ledger".to_owned(), "dashboard".to_owned()]));

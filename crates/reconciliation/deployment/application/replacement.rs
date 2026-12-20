@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use bollard::models::{
     ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, Mount, MountType, NetworkConnectRequest, NetworkDisconnectRequest, RestartPolicy, RestartPolicyNameEnum,
-    Volume, VolumeCreateRequest,
+    VolumeCreateRequest,
 };
 use bollard::query_parameters::ListContainersOptions;
 use futures::{StreamExt, stream};
@@ -38,21 +38,9 @@ impl Stored {
         Ok((storage, mount))
     }
 
-    async fn found(&self, docker: &Docker) -> Result<bool, DockerError> {
-        gone(docker.inspect_volume(&self.name).await)?.map(|volume| self.accepted(&volume)).transpose().map(|volume| volume.is_some())
-    }
-
     pub(super) async fn kept(&self, docker: &Docker) -> Result<(), DockerError> {
-        if self.found(docker).await? {
-            Ok(())
-        } else {
-            let request = VolumeCreateRequest { name: Some(self.name.clone()), labels: Some(self.labels.clone()), ..VolumeCreateRequest::default() };
-            self.accepted(&docker.create_volume(request).await?)
-        }
-    }
-
-    fn accepted(&self, volume: &Volume) -> Result<(), DockerError> {
-        self.labels.iter().all(|(key, value)| volume.labels.get(key) == Some(value)).then_some(()).ok_or_else(|| DockerError::Held(nev![Held { name: self.name.clone(), holder: Holder::Volume }]))
+        let request = VolumeCreateRequest { name: Some(self.name.clone()), labels: Some(self.labels.clone()), ..VolumeCreateRequest::default() };
+        docker.ensure_volume(request).await.map(drop)
     }
 }
 
@@ -76,7 +64,7 @@ impl Replacement {
         let observed = self.owned(docker, &desired.name, desired).await?;
         let previous = self.owned(docker, &self.previous, desired).await?;
         match (previous, observed.as_ref().is_some_and(reusable)) {
-            (Some(previous), false) if observed.as_ref().is_some_and(running) => {
+            (Some(previous), false) if observed.as_ref().is_some_and(|held| running(held) || successful_task(held)) => {
                 retired(docker, &identified(previous, &self.previous)?).await?;
                 Ok(observed)
             }
@@ -114,10 +102,28 @@ impl Replacement {
         let same_process = previous.as_ref().is_some_and(|container| canonical(container.config.as_ref().and_then(|config| config.labels.as_ref())).as_deref() == Some(desired.name.as_str()));
         let mut staged = zirbana_docker::replacement::prepare(docker, desired, if same_process { mounts } else { &[] }).await?;
         let overlap = previous.as_ref().is_some_and(|held| can_stage(&staged.body, held));
-        let old = previous.map(|container| identified(container, &desired.name)).transpose()?;
+        let old = previous
+            .map(|container| {
+                let name = container.name.as_deref().map_or(desired.name.as_str(), |name| name.trim_start_matches('/'));
+                container.id.ok_or_else(|| DockerError::Unanswered { subject: name.to_owned() })
+            })
+            .transpose()?;
+        let stage_aliases = overlap && !once;
         staged.body.host_config.iter_mut().for_each(|config| config.restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }));
-        for endpoint in staged.body.networking_config.iter_mut().flat_map(|net| net.endpoints_config.iter_mut()).flat_map(HashMap::values_mut) {
-            endpoint.aliases = None;
+        if stage_aliases {
+            for endpoint in staged.body.networking_config.iter_mut().flat_map(|net| net.endpoints_config.iter_mut()).flat_map(HashMap::values_mut) {
+                if endpoint.aliases.as_deref().is_some_and(|aliases| !aliases.is_empty()) {
+                    endpoint.aliases = None;
+                }
+            }
+        }
+        if let Some(stale) = self.staged(docker, desired).await? {
+            retired(docker, &stale).await?;
+        }
+        if live
+            && let Some(stale) = self.owned(docker, &self.previous, desired).await?
+        {
+            retired(docker, &identified(stale, &self.previous)?).await?;
         }
         let candidate = staged.create(docker, &self.incoming).await?;
         prepare(&candidate).await?;
@@ -131,9 +137,9 @@ impl Replacement {
             docker.start_container(&candidate, None).await.map_err(DockerError::from)?;
             ready(&candidate).await?;
         }
-        if !once {
+        if stage_aliases {
             let networks = desired.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter()).flat_map(HashMap::iter);
-            for (network, endpoint) in networks.filter(|(_, endpoint)| endpoint.aliases.is_some()) {
+            for (network, endpoint) in networks.filter(|(_, endpoint)| endpoint.aliases.as_deref().is_some_and(|aliases| !aliases.is_empty())) {
                 docker.disconnect_network(network, NetworkDisconnectRequest { container: candidate.clone(), force: None }).await.map_err(DockerError::from)?;
                 docker.connect_network(network, NetworkConnectRequest { container: candidate.clone(), endpoint_config: Some(endpoint.clone()) }).await.map_err(DockerError::from)?;
             }
@@ -163,7 +169,7 @@ impl Replacement {
         let active = inspect_container(docker, candidate).await?.filter(running).ok_or_else(|| DockerError::Unanswered { subject: candidate.to_owned() })?;
         let actual = previous.config.as_ref().and_then(|config| config.labels.as_ref());
         let expected = active.config.as_ref().and_then(|config| config.labels.as_ref());
-        let owned = labelled(actual, Label::Project) == labelled(expected, Label::Project)
+        let owned = labelled(expected, Label::Project).is_some_and(|project| labelled(actual, Label::Project) == Some(project))
             && session_scope(actual, expected)
             && application(expected).is_some_and(|app| application(actual) == Some(app))
             && canonical(actual).is_some();
@@ -188,13 +194,15 @@ impl Replacement {
                 restored(docker, previous, active.as_deref(), staged.as_deref()).await
             }
             _ => {
-                if let Some(staged) = staged {
-                    retired(docker, &staged).await?;
-                }
-                if let Some(candidate) = activated.filter(|_| !holds_task) {
-                    retired(docker, candidate).await?;
-                }
-                Ok(())
+                let staged = match staged {
+                    Some(staged) => retired(docker, &staged).await,
+                    None => Ok(()),
+                };
+                let candidate = match activated.filter(|_| !holds_task) {
+                    Some(candidate) => retired(docker, candidate).await,
+                    None => Ok(()),
+                };
+                staged.and(candidate)
             }
         }
     }
@@ -211,7 +219,7 @@ impl Replacement {
                 let expected = desired.body.labels.as_ref();
                 let same_application = application(expected).is_some_and(|app| application(actual) == Some(app));
                 let address = canonical(actual);
-                let owns = labelled(actual, Label::Project) == labelled(expected, Label::Project)
+                let owns = labelled(expected, Label::Project).is_some_and(|project| labelled(actual, Label::Project) == Some(project))
                     && session_scope(actual, expected)
                     && ((address.as_deref() == Some(desired.name.as_str()) && labelled(actual, Label::Application) == labelled(expected, Label::Application))
                         || (name == self.previous && same_application && address.is_some()));
@@ -233,7 +241,7 @@ pub(crate) async fn retain(docker: &Docker, project: &Project, id: &str) -> Resu
     if !owned {
         return Err(DockerError::Held(nev![Held { name: staged, holder: Holder::Container(held.id) }]));
     }
-    if running(&held) {
+    if holds_resources(&held) {
         docker.stop_container(id, None).await?;
     }
     match held.name.as_deref().map(|name| name.trim_start_matches('/')) {
@@ -257,17 +265,14 @@ pub(crate) async fn historical(docker: &Docker, project: &Project, name: &str, p
 }
 
 pub(crate) fn interrupts(current: Option<&ContainerInspectResponse>, retained: Option<&ContainerInspectResponse>) -> bool {
-    current.zip(retained).is_some_and(|(current, retained)| {
-        let holds_resources = current.state.as_ref().is_some_and(|state| state.running == Some(true) || state.restarting == Some(true));
-        current.id != retained.id && holds_resources && !can_overlap(current, retained)
-    })
+    current.zip(retained).is_some_and(|(current, retained)| current.id != retained.id && holds_resources(current) && !can_overlap(current, retained))
 }
 
 pub(crate) async fn restage(docker: &Docker, current: Option<&ContainerInspectResponse>, retained: &ContainerInspectResponse, name: &str) -> Result<(), NEVec<DockerError>> {
     let prior = retained.id.as_deref().ok_or_else(|| DockerError::Unanswered { subject: name.to_owned() })?;
     let stopped = current.filter(|_| interrupts(current, Some(retained))).and_then(|held| held.id.as_deref());
-    if let Some(current) = stopped {
-        docker.stop_container(current, None).await.map_err(DockerError::from)?;
+    if let Some(id) = stopped {
+        docker.stop_container(id, None).await.map_err(DockerError::from)?;
     }
     let start = !running(retained);
     let started = async {
@@ -281,11 +286,11 @@ pub(crate) async fn restage(docker: &Docker, current: Option<&ContainerInspectRe
         Ok(()) => Ok(()),
         Err(mut failures) => {
             let recovered = async {
-                if start {
+                if start || stopped.is_some() {
                     gone(docker.stop_container(prior, None).await)?;
                 }
-                if let Some(current) = stopped {
-                    docker.start_container(current, None).await.map_err(DockerError::from)?;
+                if let Some(id) = stopped {
+                    docker.start_container(id, None).await.map_err(DockerError::from)?;
                 }
                 Ok::<_, DockerError>(())
             }
@@ -425,6 +430,10 @@ fn canonical(labels: Option<&HashMap<String, String>>) -> Option<Cow<'_, str>> {
 
 fn session_scope(actual: Option<&HashMap<String, String>>, expected: Option<&HashMap<String, String>>) -> bool {
     [Label::Session, Label::Home, Label::Engine].into_iter().all(|key| labelled(actual, key) == labelled(expected, key))
+}
+
+fn holds_resources(container: &ContainerInspectResponse) -> bool {
+    container.state.as_ref().is_some_and(|state| state.running == Some(true) || state.restarting == Some(true) || state.paused == Some(true))
 }
 
 pub(super) fn running(container: &ContainerInspectResponse) -> bool {

@@ -1,5 +1,4 @@
 use core::fmt;
-use std::path::PathBuf;
 use std::process;
 
 use clap::{Args, Subcommand};
@@ -12,7 +11,7 @@ use zirbana_deployment::host::{Host, Run};
 use zirbana_document::definition::Document;
 use zirbana_document::names::Name;
 
-use crate::error::{CliError, Operation};
+use crate::error::CliError;
 use crate::invocation::{EnvironmentReport, EnvironmentSelection, NamedReport, Outcome};
 use crate::project::Project;
 use crate::report::show;
@@ -61,8 +60,6 @@ enum Action {
         #[command(flatten)]
         report: EnvironmentReport,
     },
-    #[command(hide = true)]
-    Scheduled { profile: PathBuf },
 }
 
 #[derive(Debug, Args)]
@@ -123,10 +120,6 @@ impl Command {
             }),
             Action::Snapshot { request, report: EnvironmentReport { environment: EnvironmentSelection { environment }, json } } =>
                 project.run("backup snapshot", async |run, _, document, host| show(&continuity::recover(run, document, &environment, host, &request).await?, json)),
-            Action::Scheduled { profile } => {
-                let path = if profile.is_absolute() { profile } else { project.directory()?.join(profile) };
-                return Ok(Outcome::Replace { operation: Operation::ScheduledBackup, command: Box::new(continuity::scheduled_invocation(&path)?) });
-            }
         };
         result.map(|()| Outcome::Exit(process::ExitCode::SUCCESS))
     }
@@ -158,7 +151,7 @@ pub(crate) async fn verify(
     let id = match archive {
         ArchiveId::Exact(id) => id,
         ArchiveId::Latest =>
-            continuity::backups(run, document, environment, host, Some(database)).await?.first().map(|archive| archive.id).ok_or_else(|| CliError::ArchiveMissing(database.clone()))?,
+            continuity::backups(run, document, environment, host, Some(database)).await?.first().map(|latest| latest.id).ok_or_else(|| CliError::ArchiveMissing(database.clone()))?,
     };
     Ok(continuity::restore(run, document, environment, host, database, id, machine).await?)
 }

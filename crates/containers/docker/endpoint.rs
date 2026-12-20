@@ -251,9 +251,10 @@ async fn open(reach: &Reach, commands: &Commands) -> Result<impl AsyncRead + Asy
             } else {
                 match machine.direct(Target::Unix(PathBuf::from(SOCKET))).await {
                     Ok(stream) => Ok(Either::Right(Either::Left(stream))),
-                    Err(SshError::ChannelOpen { .. }) => {
+                    Err(source @ SshError::ChannelOpen { .. }) if !source.is_resource_shortage() => {
+                        let stream = process().await?;
                         commands.use_fallback.store(true, Ordering::Relaxed);
-                        process().await
+                        Ok(stream)
                     }
                     Err(source) => Err(source.into()),
                 }
@@ -332,13 +333,14 @@ pub fn outdated(status: u16, message: &str) -> bool { status == 400 && message.s
 
 fn gateway(bridge: Option<NetworkInspect>) -> Result<Gateway, DockerError> {
     let configs = bridge.and_then(|network| network.ipam?.config).into_iter().flatten();
-    let addresses = configs.filter_map(|config| config.gateway).map(|stated| stated.parse::<IpAddr>().map_err(DockerError::Gateway)).collect::<Result<Vec<_>, _>>()?;
+    let addresses = configs.filter_map(|config| config.gateway).filter(|stated| !stated.is_empty()).map(|stated| stated.parse::<IpAddr>().map_err(DockerError::Gateway)).collect::<Result<Vec<_>, _>>()?;
     Ok(addresses.into_iter().min_by_key(IpAddr::is_ipv6).map_or(Gateway::Native, Gateway::Bridge))
 }
 
 fn daemon(version: SystemVersion, info: SystemInfo, gateway: Gateway) -> Result<Daemon, DockerError> {
     const SNAPSHOTTER: [&str; 2] = ["driver-type", "io.containerd.snapshotter.v1"];
-    let (system, architecture) = version.os.as_deref().zip(version.arch.as_deref()).ok_or(DockerError::Platformless)?;
+    let (system, architecture) = version.os.as_deref().zip(version.arch.as_deref())
+        .filter(|(os, arch)| !os.is_empty() && !arch.is_empty()).ok_or(DockerError::Platformless)?;
     let mut platform = Platform::default();
     platform.set_os(system.into()).set_architecture(architecture.into());
     let store = if info.driver_status.iter().flatten().any(|pair| *pair == SNAPSHOTTER) { Store::Containerd } else { Store::Graph };

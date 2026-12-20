@@ -1,4 +1,4 @@
-#![feature(adt_const_params, default_field_values, deref_patterns, iter_next_chunk, iterator_try_collect)]
+#![feature(adt_const_params, default_field_values, iter_next_chunk, iterator_try_collect)]
 
 pub mod application;
 pub mod catalog;

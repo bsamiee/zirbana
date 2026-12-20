@@ -32,7 +32,9 @@ enum Failure {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("a document reads as no JSON")]
-    Decode(#[from] serde_json::Error),
+    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -70,7 +72,7 @@ fn listed(folder: &Path) -> io::Result<BTreeSet<PathBuf>> {
 #[track_caller]
 fn document(output: &Output) -> Result<Value, Failure> {
     assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "status: {}", String::from_utf8_lossy(&output.stderr));
-    Ok(serde_json::from_slice(&output.stdout)?)
+    Ok(zirbana_document::wire::read(&output.stdout)?)
 }
 
 #[track_caller]
@@ -90,7 +92,7 @@ fn each_declaration_host_preserves_the_owners_and_targets_on_the_wire(#[case] fi
     let root = folder(&[(file, source)])?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["emit"]).output()?;
-    assert_eq!((document(&output)?, listed(root.path())?), (serde_json::from_str::<Value>(&wanted)?, before), "{file}");
+    assert_eq!((document(&output)?, listed(root.path())?), (zirbana_document::wire::read::<Value>(wanted.as_bytes())?, before), "{file}");
     Ok(())
 }
 

@@ -705,9 +705,11 @@ impl<'model> Model<'model> {
             proxy.map(|proxy| proxy.suitable(machine, self.evidence, self.paths, self.provisional_routes)).transpose()?;
             let maximum = Resource::requested(pending)
                 .filter_map(|resource| {
-                    let demand = NonZero::new(request.demand(resource))?;
                     let reserved = proxy.map_or(0, |proxy| proxy.demand(resource));
-                    Some(limits.capacity(resource).unwrap_or_default().saturating_sub(reserved) / demand)
+                    match limits.capacity(resource).unwrap_or_default().checked_sub(reserved) {
+                        Some(available) => available.checked_div(request.demand(resource)),
+                        None => Some(0),
+                    }
                 })
                 .min()
                 .and_then(|value| usize::try_from(value).ok())
@@ -787,18 +789,22 @@ impl<'model> Model<'model> {
         loop {
             let current = &choices;
             let blocked = self.dependencies.iter().flat_map(|edge| {
-                let origin = current.get(&edge.workload);
-                let sources = origin.into_iter().flat_map(|choice| &choice.active);
+                let sources = current.get(&edge.workload).into_iter().flat_map(|choice| &choice.active);
                 let targets = current.get(&edge.target).into_iter().flat_map(|choice| &choice.active);
                 let forward_targets = targets.clone();
                 let forwards = sources.clone().filter_map(move |(&source, _)| {
                     (!forward_targets.clone().any(|(&target, _)| self.reachable(source, target, edge.connectivity))).then_some(((&edge.workload, source), [&edge.target]))
                 });
+                let source_copies = self.requests.get(&edge.workload).map_or(0, |request| request.copies);
+                let single_target = self.requests.get(&edge.target).is_some_and(|request| request.copies == 1);
+                let source_total = sources.clone().try_fold(0_usize, |sum, (_, (bounds, _))| sum.checked_add(*bounds.end()));
                 let backwards = targets.clone().filter_map(move |(&target, _)| {
-                    let single_target = self.requests.get(&edge.target).is_some_and(|request| request.copies == 1);
-                    let last_source = origin.is_some_and(|eligible| eligible.active.len() == 1);
-                    (single_target && sources.clone().any(|(&source, (bounds, _))| (*bounds.start() > 0 || last_source) && !self.reachable(source, target, edge.connectivity)))
-                        .then_some(((&edge.target, target), [&edge.workload]))
+                    (single_target
+                        && sources.clone().any(|(&source, (bounds, _))| {
+                            (*bounds.start() > 0 || source_total.is_some_and(|total| total - *bounds.end() < source_copies))
+                                && !self.reachable(source, target, edge.connectivity)
+                        }))
+                    .then_some(((&edge.target, target), [&edge.workload]))
                 });
                 forwards.chain(backwards)
             });
@@ -919,12 +925,16 @@ impl<'model> Model<'model> {
         });
         let mut refused = Vec::new();
         let mut activation = BTreeMap::new();
+        let mut forced_hosts = BTreeSet::new();
         for (id, (limits, slots)) in hosts {
             let pending = self.disks_pending(id.name(), limits);
             let proxied = slots.iter().filter(|(request, _, _, _)| request.proxy);
             let proxy = self.proxies.get(id).filter(|_| proxied.clone().next().is_some());
             let fixed_proxy = proxy.filter(|_| proxied.clone().any(|(_, _, lower, _)| *lower > 0)).map(|proxy| (&proxy.demand, 1));
             refused.extend(host_conflicts(id.name(), limits, pending, slots.iter().map(|&(request, _, lower, _)| (request, lower)).chain(fixed_proxy)));
+            if !evidence.allocating.contains(id.name()) && slots.iter().any(|(_, _, lower, _)| *lower > 0) {
+                forced_hosts.insert(id.name());
+            }
             let proxy_count = proxy.map(|proxy| {
                 let used = problem.add_binary_var(0.0);
                 for (_, slot, _, _) in proxied.clone() {
@@ -953,6 +963,10 @@ impl<'model> Model<'model> {
                 problem.add_constraint(terms, ComparisonOp::Le, 1.0);
             }
         }
+        refused.extend(evidence.quotas.iter().filter_map(|quota| {
+            let forced = forced_hosts.iter().filter_map(|machine| quota.by_machine.get(*machine)).map(|&charge| u128::from(charge));
+            quota.conflict(forced.fold(quota.fixed(evidence), u128::saturating_add))
+        }));
         NEVec::try_from_vec(refused).map_or(Ok(()), |conflicts| Err(SolveError::Conflicts(conflicts)))?;
         for quota in &evidence.quotas {
             let remaining = quota.remaining.saturating_sub(u64::try_from(quota.fixed(evidence)).unwrap_or(u64::MAX));
@@ -961,10 +975,7 @@ impl<'model> Model<'model> {
                 .iter()
                 .filter(|(machine, _)| !evidence.allocating.contains(*machine))
                 .filter_map(|(machine, &charge)| Some((*activation.get(machine)?, NonZero::new(charge)?.get(), 1)));
-            capacity(&mut problem, terms.clone().filter(|(_, weight, _)| *weight <= remaining), remaining);
-            for (used, _, _) in terms.filter(|(_, weight, _)| *weight > remaining) {
-                problem.add_constraint([(used, 1.0)], ComparisonOp::Eq, 0.0);
-            }
+            capacity(&mut problem, terms, remaining);
         }
 
         for edge in dependencies.iter().filter(|edge| component.contains(&edge.workload)) {

@@ -12,6 +12,7 @@ const LENGTH: u32 = 65;
 const SYNC: u32 = 74;
 
 const READ: &str = r#"
+    test -n "$1" || exec cat -- "$1"
     if test -e "$1" || test -L "$1"; then exec cat -- "$1"; fi
     case "$1" in /*) parent=$1;; *) parent=./$1;; esac
     while ! test -d "$parent"; do
@@ -27,10 +28,12 @@ const STAGE: &str = r#"
     set -e
     target=$1
     case "$target" in /*) :;; *) target=./$target;; esac
+    name=${target##*/}
+    case "$name" in ''|.|..) printf '%s: not a file path\n' "$1" >&2; exit 1;; esac
     parent=${target%/*}
     parent=${parent:-/}
     mkdir -p -- "$parent"
-    staged=$(mktemp "$parent/.${target##*/}.XXXXXX")
+    staged=$(mktemp "$parent/.$name.XXXXXX")
     trap 'rm -f -- "$staged"' EXIT
     trap 'exit 1' HUP INT TERM
     cat > "$staged"

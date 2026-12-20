@@ -38,18 +38,19 @@ async fn routes(client: &Routes, project: &str, parent: &str, owner: &str) -> Re
             row(route, owner).map(|row| (row.destination, (row, priority)))
         })
         .collect::<Result<Vec<_>, _>>()
-        .map(|rows| rows.into_iter().into_group_map().into_iter().collect())
+        .map(|rows| {
+            let mut grouped: BTreeMap<IpNet, Vec<(CloudRoute, u32)>> = rows.into_iter().into_group_map().into_iter().collect();
+            grouped.values_mut().for_each(|group| group.sort_by(|left, right| route_order(left).cmp(&route_order(right))));
+            grouped
+        })
 }
+
+const fn route_order((route, priority): &(CloudRoute, u32)) -> (bool, u32, &str) { (!route.ready, *priority, route.id.as_str()) }
 
 fn visible(group: &[(CloudRoute, u32)]) -> Vec<CloudRoute> {
     match group {
-        [] => Vec::new(),
-        [(route, _)] => vec![route.clone()],
         [first, second] if first.0.managed && second.0.managed => {
-            let mut selected = match (first.0.ready, second.0.ready, first.1 <= second.1) {
-                (true, false, _) | (true, true, true) | (false, false, true) => first.0.clone(),
-                _ => second.0.clone(),
-            };
+            let mut selected = first.0.clone();
             selected.ready = false;
             vec![selected]
         }
@@ -150,7 +151,7 @@ fn interface<'instance>(instance: &'instance Instance, parent: &str, subnet: &st
     instance
         .network_interfaces
         .iter()
-        .filter(|nic| nic.network.as_deref() == Some(parent) && nic.subnetwork.as_deref() == Some(subnet))
+        .filter(|nic| nic.network.as_deref().is_some_and(|link| path(link) == path(parent)) && nic.subnetwork.as_deref().is_some_and(|link| path(link) == path(subnet)))
         .exactly_one()
         .map_err(|_| refuse(owner, "one interface in this VPC and subnet is required"))
 }
@@ -178,7 +179,7 @@ pub(crate) async fn reconcile(
     (same && current.iter().all(|(route, _)| route.managed)).then_some(()).ok_or_else(|| refuse(owner, "the managed route changed before the request"))?;
     match (hop, current.as_slice()) {
         (None, []) => Ok(Outcome::Ready(None)),
-        (None, [(held, _), ..]) => {
+        (None, [.., (held, _)]) => {
             let request = Uuid::new_v5(&attempt, held.identity.as_bytes());
             let (done, receipt) = remove(&client, project, held, request).await?;
             finished(&client, project, parent, owner, destination, None, (done, receipt)).await
@@ -188,16 +189,19 @@ pub(crate) async fn reconcile(
         (Some(hop @ NextHop::Address(address)), group) => {
             let suffix = attempt.simple().to_string();
             let name = format!("{}{suffix:.20}", generation(owner, destination));
-            let candidate = group.iter().find(|(route, _)| route.id == name || route.next_hop.as_ref() == Some(hop));
-            match (candidate, group.len()) {
-                (Some((candidate, _)), 2) if candidate.ready && candidate.next_hop.as_ref() == Some(hop) => {
+            let by_name = group.iter().find(|(route, _)| route.id == name);
+            let by_hop = group.iter().find(|(route, _)| route.next_hop.as_ref() == Some(hop));
+            match (by_name, by_hop, group.len()) {
+                (Some((existing, _)), _, _) if existing.next_hop.as_ref() != Some(hop) => Err(refuse(owner, "a replacement route already exists with another next hop or attempt")),
+                (_, Some((candidate, _)), 2) if candidate.ready => {
                     let (old, _) = group.iter().find(|(route, _)| route.id != candidate.id).ok_or_else(|| missing(owner))?;
                     let request = Uuid::new_v5(&attempt, old.identity.as_bytes());
                     let (done, receipt) = remove(&client, project, old, request).await?;
                     finished(&client, project, parent, owner, destination, Some(hop), (done, receipt)).await
                 }
-                (Some((candidate, _)), _) if candidate.next_hop.as_ref() == Some(hop) => recover_pending(accounts, project, owner, &candidate.id, attempt).await,
-                (None, 0 | 1) => {
+                (Some((candidate, _)), _, _) => recover_pending(accounts, project, owner, &candidate.id, attempt).await,
+                (None, Some((candidate, _)), _) => Err(refuse(&candidate.id, "the existing route with this next hop is not ready")),
+                (None, None, 0 | 1) => {
                     let priority = group.first().map_or(1_000_u32, |(_, priority)| match priority {
                         1_000 => 999,
                         _ => 1_000,
@@ -282,8 +286,12 @@ async fn recover_pending(accounts: &Accounts, project: &str, owner: &str, route:
         .await
         .map_err(sdk(Provider::Google, "recover a scoped static route operation"))?;
     match found.into_iter().at_most_one() {
-        Ok(Some(operation)) => submitted(project, OperationScope::Global, route, attempt, operation).map(|(_, receipt)| receipt.pending(route)),
-        _ => Err(missing(route).unconfirmed()),
+        Ok(Some(operation)) => match submitted(project, OperationScope::Global, route, attempt, operation)? {
+            (false, receipt) => Ok(receipt.pending(route)),
+            (true, _) => Err(refuse(route, "the route operation finished before the route became ready")),
+        },
+        Ok(None) => Err(missing(route).unconfirmed()),
+        Err(_) => Err(VendorsError::Ambiguous { provider: Provider::Google, resource: route.to_owned() }),
     }
 }
 

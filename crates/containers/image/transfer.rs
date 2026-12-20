@@ -1,14 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use core::pin::pin;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::pin::pin;
 
 use bollard::query_parameters::{ExportImageOptions, ImportImageOptions};
 use futures::{StreamExt, TryStreamExt, stream};
 use nonempty_collections::{NEVec, nev};
 use oci_client::manifest::{IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE, IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE};
-use oci_spec::image::{Descriptor, Digest, ImageConfiguration, ImageIndex, ImageManifest, Platform};
+use oci_spec::image::{Arch, Digest, ImageConfiguration, ImageManifest, MediaType, Os, Platform, SCHEMA_VERSION};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
@@ -75,9 +76,9 @@ impl Archive {
     }
 
     pub fn digests(&self, platform: &Platform) -> Result<&Digests, ImageError> {
-        let mut matching = self.variants.iter().filter(|(available, _)| matches_platform(available, platform));
-        match (matching.next(), matching.next()) {
-            (Some((_, digests)), None) => Ok(digests),
+        let mut matching = self.variants.iter().filter(|(available, _)| matches_platform(available, platform)).map(|(_, digests)| digests);
+        match matching.next() {
+            Some(digests) if matching.all(|other| other == digests) => Ok(digests),
             _ => Err(ImageError::ArchivePlatform { required: spell_platform(platform), available: self.variants.iter().map(|(variant, _)| spell_platform(variant)).collect() }),
         }
     }
@@ -110,48 +111,119 @@ impl Archive {
 
 // --- [OPERATIONS] ------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Index {
+    schema_version: u32,
+    artifact_type: Option<MediaType>,
+    manifests: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    media_type: MediaType,
+    digest: Digest,
+    size: u64,
+    artifact_type: Option<MediaType>,
+    annotations: Option<HashMap<String, String>>,
+    platform: Option<EntryPlatform>,
+}
+
+#[derive(Deserialize)]
+struct EntryPlatform {
+    os: Os,
+    architecture: Arch,
+    variant: Option<String>,
+    #[serde(rename = "os.version")]
+    os_version: Option<String>,
+    #[serde(rename = "os.features")]
+    os_features: Option<Vec<String>>,
+    features: Option<Vec<String>>,
+}
+
+impl From<EntryPlatform> for Platform {
+    fn from(platform: EntryPlatform) -> Self {
+        let mut decoded = Self::default();
+        decoded
+            .set_os(platform.os)
+            .set_architecture(platform.architecture)
+            .set_variant(platform.variant)
+            .set_os_version(platform.os_version)
+            .set_os_features(platform.os_features)
+            .set_features(platform.features);
+        decoded
+    }
+}
+
 fn archived(mut reader: File, call: &Call) -> Result<NEVec<(Platform, Digests)>, ImageError> {
     let absent = || ImageError::TransferArchive { call: call.clone() };
+    let file_len = reader.metadata()?.len();
     let entries = tar::Archive::new(&mut reader)
         .entries_with_seek()?
         .filter_map(|entry| match entry {
-            Ok(entry) => entry.header().entry_type().is_file().then(|| Ok((entry.path()?.into_owned(), (entry.raw_file_position(), entry.size())))),
-            Err(error) => Some(Err(error)),
+            Ok(entry) if entry.header().entry_type().is_file() => {
+                let (offset, size) = (entry.raw_file_position(), entry.size());
+                if offset.checked_add(size).is_none_or(|end| end > file_len) {
+                    return Some(Err(absent()));
+                }
+                match entry.path() {
+                    Ok(path) => path.normalize_lexically().ok().map(|normalized| Ok((normalized, (offset, size)))),
+                    Err(error) => Some(Err(error.into())),
+                }
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error.into())),
         })
-        .collect::<io::Result<HashMap<_, _>>>()?;
+        .collect::<Result<HashMap<_, _>, ImageError>>()?;
     let position = |path: &Path| entries.get(path).copied().ok_or_else(absent);
-    let blob = |descriptor: &Descriptor| {
-        let digest = descriptor.digest();
+    let blob = |digest: &Digest, size: u64| {
         let path = Path::new("blobs").join(digest.algorithm().to_string()).join(digest.digest());
-        let entry = position(&path)?;
-        (entry.1 == descriptor.size()).ok_or_else(absent)?;
-        Ok::<_, ImageError>(entry)
+        let located = position(&path)?;
+        (located.1 == size).ok_or_else(absent)?;
+        Ok::<_, ImageError>(located)
     };
-    let index: ImageIndex = decode(&mut reader, position(Path::new("index.json"))?, call)?;
-    let mut pending = index.manifests().iter().cloned().map(|descriptor| (descriptor, None)).collect::<Vec<_>>();
-    let mut visited = HashSet::new();
+    let index: Index = decode(&mut reader, position(Path::new("index.json"))?, call)?;
+    (index.schema_version == SCHEMA_VERSION && index.artifact_type.is_none()).ok_or_else(absent)?;
+    let mut pending = index.manifests.into_iter().map(|entry| (entry, None)).collect::<Vec<_>>();
+    let mut visited: HashMap<Digest, Vec<Option<Platform>>> = HashMap::new();
     let mut variants = Vec::new();
-    while let Some((descriptor, inherited)) = pending.pop() {
-        let platform = descriptor.platform().clone().or(inherited);
-        let manifest = descriptor.digest().clone();
-        match (descriptor.artifact_type(), descriptor.media_type().as_ref(), platform.as_ref()) {
-            (Some(_), _, _) => {}
-            (_, _, Some(platform)) if !runnable_platform(platform) => {}
-            (_, _, _) if descriptor.annotations().as_ref().and_then(|annotations| annotations.get("vnd.docker.reference.type")).is_some_and(|kind| kind == "attestation-manifest") => {}
-            (None, OCI_IMAGE_INDEX_MEDIA_TYPE | IMAGE_MANIFEST_LIST_MEDIA_TYPE, _) =>
-                if visited.insert(manifest) {
-                    let nested: ImageIndex = decode(&mut reader, blob(&descriptor)?, call)?;
-                    pending.extend(nested.manifests().iter().cloned().map(|entry| (entry, platform.clone())));
-                },
-            (None, OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE, _) => {
-                let content: ImageManifest = decode(&mut reader, blob(&descriptor)?, call)?;
+    while let Some((entry, inherited)) = pending.pop() {
+        let platform = entry.platform.map(Platform::from).or(inherited);
+        if entry.artifact_type.is_some()
+            || platform.as_ref().is_some_and(|target| !runnable_platform(target))
+            || entry.annotations.as_ref().and_then(|annotations| annotations.get("vnd.docker.reference.type")).is_some_and(|kind| kind == "attestation-manifest")
+        {
+            continue;
+        }
+        let manifest = entry.digest;
+        match entry.media_type.as_ref() {
+            OCI_IMAGE_INDEX_MEDIA_TYPE | IMAGE_MANIFEST_LIST_MEDIA_TYPE => {
+                let seen = visited.entry(manifest.clone()).or_default();
+                if !seen.contains(&platform) {
+                    seen.push(platform.clone());
+                    let nested: Index = decode(&mut reader, blob(&manifest, entry.size)?, call)?;
+                    (nested.schema_version == SCHEMA_VERSION).ok_or_else(absent)?;
+                    if nested.artifact_type.is_none() {
+                        pending.extend(nested.manifests.into_iter().map(|child| (child, platform.clone())));
+                    }
+                }
+            }
+            OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE => {
+                let content: ImageManifest = decode(&mut reader, blob(&manifest, entry.size)?, call)?;
                 if content.artifact_type().is_some() || !matches!(content.config().media_type().as_ref(), IMAGE_CONFIG_MEDIA_TYPE | IMAGE_DOCKER_CONFIG_MEDIA_TYPE) {
                     continue;
                 }
-                let platform = match platform {
-                    Some(platform) => platform,
+                let config_entry = blob(content.config().digest(), content.config().size())?;
+                for layer in content.layers() {
+                    if layer.urls().as_ref().is_none_or(Vec::is_empty) && layer.data().is_none() {
+                        blob(layer.digest(), layer.size())?;
+                    }
+                }
+                let resolved = match platform {
+                    Some(known) => known,
                     None => {
-                        let config: ImageConfiguration = decode(&mut reader, blob(content.config())?, call)?;
+                        let config: ImageConfiguration = decode(&mut reader, config_entry, call)?;
                         let mut decoded = Platform::default();
                         decoded
                             .set_os(config.os().clone())
@@ -162,9 +234,9 @@ fn archived(mut reader: File, call: &Call) -> Result<NEVec<(Platform, Digests)>,
                         decoded
                     }
                 };
-                let entry = (platform, Digests { manifest, config: content.config().digest().clone() });
-                if runnable_platform(&entry.0) && !variants.contains(&entry) {
-                    variants.push(entry);
+                let variant = (resolved, Digests { manifest, config: content.config().digest().clone() });
+                if runnable_platform(&variant.0) && !variants.contains(&variant) {
+                    variants.push(variant);
                 }
             }
             _ => {}

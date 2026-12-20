@@ -56,35 +56,64 @@ pub(crate) async fn reconcile(
             let Hosting::Vendor(Form::DigitaloceanPostgres(provider)) = &instance.placed.form else {
                 return Err(refuse(name, unsupported(instance).unwrap_or_default()));
             };
-            (instance.shares.is_empty() || !claim.state().volumes.contains_key(name)).ok_or_else(|| refuse(name, "the existing database volume needs a data transfer"))?;
             unsupported(instance).map_or(Ok(()), |reason| Err(refuse(name, reason)))?;
+            (instance.shares.is_empty() || !claim.state().volumes.contains_key(name)).ok_or_else(|| refuse(name, "the existing database volume needs a data transfer"))?;
             let resource = format!("db-{}", hex::encode(&hmac_sha256::Hash::hash(format!("{backend}/{}/{name}", environment.id.name()).as_bytes())[..12]));
             let version = instance.placed.major.map(|major| major.to_string());
             let settings = postgres(&resource, provider, version.as_deref());
             let request = NativeReceipt::ProviderOperation { locator: resource.clone(), operation: serde_json::to_value((provider, &version))? };
             let account = accounts.scope(provider.credential.as_ref());
             let target = OperationTarget::ManagedDatabase(name.clone());
-            let (operation, prior) = claim.state().journal().latest_where(&target, |id, _| id.action == OperationAction::Create)
-                .map_or_else(|| (OperationId { revision, target: target.clone(), action: OperationAction::Create }, None), |(id, operation)| (id.clone(), Some(operation)));
-            let fresh = prior.is_none();
-            let held = prior.map(cluster_receipt).transpose()?.flatten();
-            if let Some(OperationOutcome::Rejected { reason }) = prior.and_then(Operation::outcome) {
-                return Err(refuse(name, reason));
-            }
-            let settled = prior.and_then(Operation::outcome) == Some(&OperationOutcome::Applied);
-            let attempt = claim.intend(&operation, Timestamp::now(), None).await?;
-            if fresh {
-                claim.receive(&operation, request.clone()).await?;
-            }
+            let current_create = OperationId { revision, target: target.clone(), action: OperationAction::Create };
+            let prior = claim.state().journal()
+                .latest_where(&target, |id, operation| id.action == OperationAction::Create && !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. })))
+                .map(|(id, operation)| (id.clone(), cluster_receipt(operation), operation.outcome() == Some(&OperationOutcome::Applied), operation.request()));
+            let (operation, attempt, fresh, held, settled) = match prior {
+                None => {
+                    if let Some(OperationOutcome::Rejected { reason }) = claim.state().journal().get(&current_create).and_then(Operation::outcome) {
+                        return Err(refuse(name, reason));
+                    }
+                    let attempt = claim.dispatch(&current_create, Timestamp::now(), None, request.clone()).await?;
+                    (current_create, attempt, true, None, false)
+                }
+                Some((id, held, settled, attempt)) => {
+                    let held = held?;
+                    claim.require_current().await?;
+                    (id, attempt, false, held, settled)
+                }
+            };
             let cluster = match (held, settings.observe(&account, attempt).await?) {
                 (Some(held), Some(found)) if held.id == found.id => found,
-                (None, Some(found)) => found,
-                (None, None) if fresh => {
-                    let created = settings.create(&account, attempt).await?;
-                    claim.receive(&operation, evidence(&created)?).await?;
-                    created
+                (None, Some(found)) => {
+                    claim.receive(&operation, evidence(&found)?).await?;
+                    found
                 }
+                (None, None) if fresh => match settings.create(&account, attempt).await {
+                    Ok(created) => {
+                        claim.receive(&operation, evidence(&created)?).await?;
+                        created
+                    }
+                    Err(error) if error.rejected() => {
+                        claim.finish(&operation, OperationOutcome::Rejected { reason: error.to_string() }, Timestamp::now()).await?;
+                        return Err(error.into());
+                    }
+                    Err(error) => return Err(error.into()),
+                },
                 _ => return Err(refuse(name, "the recorded provider request has no matching database cluster")),
+            };
+            let mut pending_resize = match claim.state().journal().unsettled_for(&target, OperationAction::Resize) {
+                Some((id, entry)) => {
+                    let mismatched = entry.receipts().iter().rev().find_map(|receipt| match receipt {
+                        NativeReceipt::ProviderOperation { .. } => Some(receipt != &request),
+                        _ => None,
+                    });
+                    if mismatched == Some(true) {
+                        return Err(refuse(name, "a resize operation is already pending for a different database configuration"));
+                    }
+                    let submitted = entry.receipts().iter().any(|receipt| matches!(receipt, NativeReceipt::ProviderAllocation { .. }));
+                    Some((id.clone(), submitted))
+                }
+                None => None,
             };
             let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
             let capacity = |current: &Cluster| current.size.as_deref() == Some(settings.size) && current.num_nodes == Some(settings.nodes);
@@ -100,18 +129,32 @@ pub(crate) async fn reconcile(
                             claim.complete(&operation, evidence(&current)?, Timestamp::now()).await?;
                             created = true;
                         }
-                        let resize = OperationId { revision, target: target.clone(), action: OperationAction::Resize };
-                        if claim.state().journal().get(&resize).is_none() {
-                            claim.intend(&resize, Timestamp::now(), None).await?;
-                            claim.receive(&resize, request.clone()).await?;
-                            claim.receive(&resize, evidence(&current)?).await?;
-                            settings.resize(&account, &current, attempt).await?;
+                        if pending_resize.is_none() {
+                            let resize = OperationId { revision, target: target.clone(), action: OperationAction::Resize };
+                            match claim.state().journal().get(&resize).and_then(Operation::outcome) {
+                                Some(OperationOutcome::Rejected { reason }) => return Err(refuse(name, reason)),
+                                Some(OperationOutcome::Applied) => return Err(refuse(name, "the recorded resize completed without reaching the requested capacity")),
+                                None => (),
+                            }
+                            claim.dispatch(&resize, Timestamp::now(), None, request.clone()).await?;
+                            pending_resize = Some((resize, false));
+                        }
+                        if let Some((resize, submitted)) = pending_resize.as_mut()
+                            && !*submitted
+                        {
+                            claim.receive(resize, evidence(&current)?).await?;
+                            if let Err(error) = settings.resize(&account, &current, attempt).await {
+                                if error.rejected() {
+                                    claim.finish(resize, OperationOutcome::Rejected { reason: error.to_string() }, Timestamp::now()).await?;
+                                }
+                                return Err(error.into());
+                            }
+                            *submitted = true;
                         }
                     }
                     let delay = delays.next().ok_or_else(|| refuse(name, "the cluster did not become ready"))?;
                     sleep(delay).await;
-                    let observed = settings.observe(&account, attempt).await?;
-                    if let Some(observed) = observed {
+                    if let Some(observed) = settings.observe(&account, attempt).await? {
                         (observed.id == current.id).ok_or_else(|| refuse(name, "the provider returned a different database cluster"))?;
                         current = observed;
                     }
@@ -120,35 +163,36 @@ pub(crate) async fn reconcile(
             if !created {
                 claim.complete(&operation, evidence(&cluster)?, Timestamp::now()).await?;
             }
-            let resize = OperationId { revision, target, action: OperationAction::Resize };
-            if claim.state().journal().get(&resize).is_some_and(|operation| operation.outcome().is_none()) {
+            if let Some((resize, _)) = pending_resize {
                 claim.complete(&resize, evidence(&cluster)?, Timestamp::now()).await?;
             }
             let access = settings.connection(&account, &cluster, attempt, false).await?;
             let (host, port) = endpoint(name, &access.endpoint)?;
-            let maintenance = access.database.as_deref().ok_or_else(|| refuse(name, "the provider supplied no maintenance database"))?;
-            let database = Hosted::new(&access.endpoint.host, port, &access.user, &access.password, maintenance)?;
-            let logins = instance.shares.iter().flat_map(|share| [share.spelling.clone(), engine_role(&share.spelling, EngineRole::Reader)]).collect::<Vec<_>>();
-            claim.update(|state| {
-                state.record = draw_credentials(core::mem::take(&mut state.record), name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
-                Ok::<_, DeploymentError>(())
-            }).await?;
-            let stored = claim.state().record.instances.get(name).ok_or_else(|| refuse(name, "the database credentials were not recorded"))?;
             let mut pools = BTreeMap::new();
-            let capacity = if instance.shares.is_empty() { 0 } else { u32::try_from(database.pool_capacity().await?).map_err(|error| refuse(name, error.to_string()))? };
-            let demand = instance.shares.iter().try_fold(0_u32, |total, share| {
-                u32::try_from(share.replicas.max(1)).ok().and_then(|next| total.checked_add(next))
-            }).ok_or_else(|| refuse(name, "connection demand exceeds PostgreSQL capacity"))?;
-            (demand <= capacity).ok_or_else(|| refuse(name, format!("{demand} connections requested, {capacity} available")))?;
-            for share in &instance.shares {
-                let password = |role: &str| stored.share_secret(role, Generated::Password).ok_or_else(|| refuse(name, format!("database role {role} is unrecorded")));
-                let writer = password(&share.spelling)?;
-                database.reconcile(&share.spelling, writer, password(&engine_role(&share.spelling, EngineRole::Reader))?).await?;
-                let size = u32::try_from(share.replicas.max(1)).ok().and_then(NonZero::new).ok_or_else(|| refuse(name, "invalid pool size"))?;
-                let (native, pooled) = settings.pool(&account, &cluster, attempt, PoolSpec { database: &share.spelling, user: &share.spelling, size, private: false }).await?;
-                let (host, port) = endpoint(name, &native)?;
-                database.pooled(&native.host, port, &pooled, &share.spelling, writer).await?;
-                pools.insert(share.spelling.clone(), BTreeMap::from([(share.spelling.clone(), NamedPool { host, port, database: pooled })]));
+            if !instance.shares.is_empty() {
+                let maintenance = access.database.as_deref().ok_or_else(|| refuse(name, "the provider supplied no maintenance database"))?;
+                let database = Hosted::new(&access.endpoint.host, port, &access.user, &access.password, maintenance)?;
+                let logins = instance.shares.iter().flat_map(|share| [share.spelling.clone(), engine_role(&share.spelling, EngineRole::Reader)]).collect::<Vec<_>>();
+                claim.update(|state| {
+                    state.record = draw_credentials(core::mem::take(&mut state.record), name, logins.iter().map(|role| (role.as_str(), CredentialKind::Login)), UnwrapErr(SysRng));
+                    Ok::<_, DeploymentError>(())
+                }).await?;
+                let stored = claim.state().record.instances.get(name).ok_or_else(|| refuse(name, "the database credentials were not recorded"))?;
+                let available = u32::try_from(database.pool_capacity().await?).map_err(|error| refuse(name, error.to_string()))?;
+                let demand = instance.shares.iter().try_fold(0_u32, |total, share| {
+                    u32::try_from(share.replicas.max(1)).ok().and_then(|next| total.checked_add(next))
+                }).ok_or_else(|| refuse(name, "connection demand exceeds PostgreSQL capacity"))?;
+                (demand <= available).ok_or_else(|| refuse(name, format!("{demand} connections requested, {available} available")))?;
+                for share in &instance.shares {
+                    let password = |role: &str| stored.share_secret(role, Generated::Password).ok_or_else(|| refuse(name, format!("database role {role} is unrecorded")));
+                    let writer = password(&share.spelling)?;
+                    database.reconcile(&share.spelling, writer, password(&engine_role(&share.spelling, EngineRole::Reader))?).await?;
+                    let size = u32::try_from(share.replicas.max(1)).ok().and_then(NonZero::new).ok_or_else(|| refuse(name, "invalid pool size"))?;
+                    let (native, pooled) = settings.pool(&account, &cluster, attempt, PoolSpec { database: &share.spelling, user: &share.spelling, size, private: false }).await?;
+                    let (pool_host, pool_port) = endpoint(name, &native)?;
+                    database.pooled(&native.host, pool_port, &pooled, &share.spelling, writer).await?;
+                    pools.insert(share.spelling.clone(), BTreeMap::from([(share.spelling.clone(), NamedPool { host: pool_host, port: pool_port, database: pooled })]));
+                }
             }
             Ok::<_, DeploymentError>(HostedEndpoint { host, port, pool: Some(PostgresPool::Named(pools)), reader: None, region: Some(cluster.region), tls: Tls::Require })
         };
@@ -167,12 +211,20 @@ fn postgres<'settings>(resource: &'settings str, provider: &'settings Postgres, 
 }
 
 pub(crate) async fn repair(accounts: &Accounts, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
-    let Some(operation) = claim.state().journal().get(id).filter(|entry| entry.outcome().is_none()) else { return Ok(false) };
-    let Some((name, provider, version)) = operation.receipts().iter().find_map(|receipt| match receipt {
+    let Some(entry) = claim.state().journal().get(id).filter(|entry| entry.outcome().is_none()) else { return Ok(false) };
+    let Some((name, provider, version)) = entry.receipts().iter().rev().find_map(|receipt| match receipt {
         NativeReceipt::ProviderOperation { locator, operation } => Some(serde_path_to_error::deserialize::<_, (Postgres, Option<String>)>(operation).map(|(provider, version)| (locator, provider, version))),
         _ => None,
     }).transpose()? else { return Ok(false) };
-    let Some((_, origin)) = claim.state().journal().latest_where(&id.target, |id, _| id.action == OperationAction::Create) else { return Ok(false) };
+    let origin = match id.action {
+        OperationAction::Create => entry,
+        _ => match claim.state().journal().latest_where(&id.target, |prior, operation| {
+            prior.action == OperationAction::Create && !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. }))
+        }) {
+            Some((_, origin)) => origin,
+            None => return Ok(false),
+        },
+    };
     let settings = postgres(name, &provider, version.as_deref());
     let account = accounts.scope(provider.credential.as_ref());
     let expected = cluster_receipt(origin)?;
@@ -195,12 +247,12 @@ fn endpoint(name: &Name, Endpoint { host, port, .. }: &Endpoint) -> Result<(url:
         Err(_) => format!("{host}:{port}"),
     };
     let url = reqwest::Url::parse(&format!("https://{authority}")).map_err(|source| refuse(name, source.to_string()))?;
-    let host = url.host().map(|host| host.to_owned()).ok_or_else(|| refuse(name, "the database service returned an invalid endpoint"))?;
-    Ok((host, port))
+    let parsed = url.host().map(|value| value.to_owned()).ok_or_else(|| refuse(name, "the database service returned an invalid endpoint"))?;
+    Ok((parsed, port))
 }
 
 fn cluster_receipt(operation: &Operation) -> Result<Option<Cluster>, DeploymentError> {
-    operation.receipts().last().map(|receipt| receipt.provider_data().map(|held| held.map(|(_, cluster)| cluster))).transpose().map(Option::flatten).map_err(DeploymentError::from)
+    operation.receipts().iter().rev().find_map(|receipt| receipt.provider_data().transpose()).transpose().map(|held| held.map(|(_, cluster)| cluster)).map_err(DeploymentError::from)
 }
 
 fn evidence(cluster: &Cluster) -> Result<NativeReceipt, DeploymentError> {

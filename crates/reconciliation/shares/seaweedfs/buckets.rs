@@ -21,10 +21,10 @@ pub struct Configuration {
 
 impl Configuration {
     pub(super) async fn read(client: &Client, bucket: &str) -> Validated<Option<Self>, ShareFailure> {
-        match client.head_bucket().bucket(bucket).send().await.map_err(aws_sdk_s3::Error::from) {
+        match client.head_bucket().bucket(bucket).send().await {
             Ok(_) => (),
-            Err(aws_sdk_s3::Error::NotFound(_)) => return Validated::Good(None),
-            Err(source) => return Validated::from(Err(failed(bucket, "HeadBucket")(source))),
+            Err(error) if error.as_service_error().is_some_and(|service| service.is_not_found() || ProvideErrorMetadata::code(service) == Some("NoSuchBucket")) => return Validated::Good(None),
+            Err(source) => return Validated::from(Err(failed(bucket, "HeadBucket")(source.into()))),
         }
         let (policy, lifecycle) = futures::future::join(client.get_bucket_policy().bucket(bucket).send(), client.get_bucket_lifecycle_configuration().bucket(bucket).send()).await;
         let lifecycle = match lifecycle {
@@ -109,8 +109,21 @@ impl Configuration {
             .transpose()?;
         let owned = |rule: &&LifecycleRule| rule.id() == Some(ID);
         let observed = self.lifecycle.as_ref().map_or(&[][..], GetBucketLifecycleConfigurationOutput::rules);
-        let held = observed.iter().filter(owned);
-        (!held.eq(wanted.iter()))
+        let same = |actual: &LifecycleRule, expected: &LifecycleRule| {
+            actual == expected
+                || (actual.filter == Some(LifecycleRuleFilter::builder().build()) && {
+                    let mut normalized = actual.clone();
+                    normalized.filter.clone_from(&expected.filter);
+                    &normalized == expected
+                })
+        };
+        let mut held = observed.iter().filter(owned);
+        let unchanged = match (held.next(), held.next(), &wanted) {
+            (None, _, None) => true,
+            (Some(actual), None, Some(expected)) => same(actual, expected),
+            _ => false,
+        };
+        (!unchanged)
             .then(|| {
                 let rules = observed.iter().filter(|rule| !owned(rule)).cloned().chain(wanted).collect::<Vec<_>>();
                 match rules.as_slice() {

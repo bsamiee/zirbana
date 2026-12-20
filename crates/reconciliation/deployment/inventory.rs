@@ -185,7 +185,7 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
     let (project, config) = (&document.backend, named.secret_configuration());
     let empty = || Secrets { names: BTreeMap::new(), docker_auth_config: None };
     let mut missing = Vec::new();
-    let held = match (managed, &host.doppler_token) {
+    let mut held = match (managed, &host.doppler_token) {
         (true, _) if wanted.is_empty() => empty(),
         (true, Some(token)) => (Config { project: project.clone(), name: config.clone() }).download(token).await.unwrap_or_else(|error| {
             missing.push(error.to_string());
@@ -203,12 +203,13 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
             Secrets { names: values.collect(), docker_auth_config: host.auth_config.clone() }
         }
     };
+    held.names.retain(|_, value| !value.expose_secret().is_empty());
     if !missing.is_empty() {
         missing.extend(wanted.into_iter().map(|(name, subject)| format!("{name} required by {subject} could not be read")));
         return (held, missing, false);
     }
     let within = if managed { Subject::Config { project: project.clone(), config: config.clone() } } else { Subject::Backend };
-    let present = |name: &str| held.names.get(name).is_some_and(|value| !value.expose_secret().is_empty());
+    let present = |name: &str| held.names.contains_key(name);
     missing.extend(unheld(wanted, present, !managed, &within).err().iter().flatten().map(ToString::to_string));
     (held, missing, !managed)
 }
@@ -221,12 +222,8 @@ pub(crate) async fn inventory<Machines, Processes>(
     bound: NonZero<usize>,
     missing: Vec<String>,
 ) -> Inventory {
-    let requests = named
-        .machines
-        .iter()
-        .filter(|machine| !matches!(machine.server, Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. })))
-        .map(|machine| &machine.capacity)
-        .collect::<BTreeSet<_>>();
+    let skips_catalog = |machine: &zirbana_document::machine::Machine| matches!(machine.server, Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. }));
+    let requests = named.machines.iter().filter(|machine| !skips_catalog(machine)).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let at = Timestamp::now();
     let capacities = stream::iter(requests).map(async |capacity| (capacity, observe(capacity, accounts, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
     let authorities = iter::chain(named.zone.iter(), named.routes.iter().filter_map(|route| route.zone.as_ref())).collect::<BTreeSet<_>>();
@@ -283,7 +280,7 @@ pub(crate) async fn inventory<Machines, Processes>(
         .machines
         .iter()
         .map(|machine| {
-            let (observed, catalog_error) = match capacities.get(&machine.capacity) {
+            let (observed, catalog_error) = match (!skips_catalog(machine)).then(|| capacities.get(&machine.capacity)).flatten() {
                 Some(Ok(offering)) => (offering.clone(), None),
                 None => (None, None),
                 Some(Err(error)) => (None, Some(error.to_string())),
@@ -355,9 +352,9 @@ impl Inventory {
     ) -> BTreeMap<Name, Connection> {
         let mut machines = BTreeMap::new();
         let seen = stream::iter(reached)
-            .map(async |(name, reached)| {
+            .map(async |(name, access)| {
                 let observed = async {
-                    let Access { instance, connection, provision } = reached?;
+                    let Access { instance, connection, provision } = access?;
                     let evidence = match &connection {
                         Ok(Some(connection)) => {
                             let useful = requested.processes.iter().filter(|run| run.on.machines.iter().any(|machine| machine.name() == &name));
@@ -377,7 +374,7 @@ impl Inventory {
                 .await;
                 (name, observed)
             })
-            .buffer_unordered(bound.get());
+            .buffered(bound.get());
         let mut seen = core::pin::pin!(seen);
         while let Some((name, observed)) = seen.next().await {
             match (self.machines.get_mut(&name), observed) {
@@ -416,7 +413,9 @@ impl Inventory {
             || self.databases.values().any(|catalog| !catalog.unresolved.is_empty())
             || self.buckets.iter().any(|evidence| !evidence.bucket.unresolved.is_empty())
             || self.machines.values().any(|machine| {
-                !machine.constraints.is_empty() || machine.server.is_none() && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|catalog| !catalog.unresolved.is_empty()))
+                !machine.constraints.is_empty()
+                    || (machine.server.is_none() || machine.provision == Some(Provision::Resize))
+                        && (machine.catalog_error.is_some() || machine.observed.as_ref().is_some_and(|catalog| !catalog.unresolved.is_empty()))
             })
     }
 }
@@ -427,7 +426,8 @@ pub(crate) fn overlay_addresses(addresses: &BTreeMap<Name, BTreeSet<IpAddr>>, pe
         .iter()
         .filter_map(|(name, addresses)| {
             let peer = peers.get(name.as_ref())?.iter().copied().exactly_one().ok()?;
-            (peer.connected != Some(false)).then(|| (name.clone(), addresses.intersection(&peer.addresses).copied().collect()))
+            let shared = (peer.connected != Some(false)).then(|| addresses.intersection(&peer.addresses).copied().collect::<BTreeSet<_>>())?;
+            (!shared.is_empty()).then_some((name.clone(), shared))
         })
         .collect()
 }

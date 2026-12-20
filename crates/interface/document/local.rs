@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEVec;
 use nutype::nutype;
 use oci_spec::distribution::Reference;
-use oci_spec::image::Digest;
 use schemars::JsonSchema;
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -280,7 +279,7 @@ where I: From<Reference>
     fn deserialize_as<D>(deserializer: D) -> Result<I, D::Error>
     where D: Deserializer<'de> {
         let text = String::deserialize(deserializer)?;
-        referenced(&text).map(I::from).map_err(D::Error::custom)
+        crate::registry::referenced(&text).map(|(reference, _)| I::from(reference)).map_err(D::Error::custom)
     }
 }
 
@@ -320,10 +319,3 @@ const fn rooted(text: &[u8], program: bool) -> bool {
 }
 
 const fn ended(text: &[u8]) -> bool { !matches!(text, [.., b'/'] | [.., b'/', b'.'] | [.., b'/', b'.', b'.']) }
-
-pub(crate) fn referenced(text: &str) -> Result<Reference, Refusal> {
-    text.parse::<Reference>()
-        .ok()
-        .filter(|reference| reference.digest().is_none_or(|digest| digest.parse::<Digest>().is_ok()))
-        .ok_or_else(|| Refusal::Value { rule: Rule::Image, found: text.to_owned() })
-}

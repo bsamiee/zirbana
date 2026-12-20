@@ -36,6 +36,7 @@ pub(crate) struct Reload {
     name: String,
     id: String,
     bytes: Vec<u8>,
+    was_loaded: bool,
     drain: Option<(NonZero<u16>, SecretString)>,
 }
 
@@ -49,11 +50,11 @@ struct ConfigurationRollback {
 
 impl Reload {
     pub(super) async fn apply(self, docker: &Docker) -> Result<(), DriverError> {
-        let Self { name, id, bytes, drain } = self;
+        let Self { name, id, bytes, was_loaded, drain } = self;
         let reconnect = async || {
             OptionFuture::from(drain.as_ref().map(|(port, password)| {
-                crate::shares::with_pooler(docker, *port, password, async |port, password| {
-                    Ok::<_, DriverError>(zirbana_shares::postgres::pooler::reconnect(port, password, None).await?)
+                crate::shares::with_pooler(docker, *port, password, async |local, credential| {
+                    Ok::<_, DriverError>(zirbana_shares::postgres::pooler::reconnect(local, credential, None).await?)
                 })
             })).await.transpose().map(drop)
         };
@@ -68,23 +69,25 @@ impl Reload {
             return reconnect().await;
         }
         written(docker, &id, CONFIG, USER, &bytes).await?;
-        let applied = async {
-            reload(docker, &id).await?;
-            reconnect().await
-        }.await;
-        match applied {
-            result @ Ok(()) => result,
-            Err(source) => {
-                let rollback = async {
-                    written(docker, &id, CONFIG, USER, &previous).await?;
-                    reload(docker, &id).await
-                }
-                .await;
-                match rollback {
-                    Ok(()) => Err(source),
-                    Err(rollback) => Err(io::Error::other(ConfigurationRollback { unit: name, source, rollback }).into()),
-                }
-            }
+        let source = match reload(docker, &id).await {
+            Ok(()) => match reconnect().await {
+                result @ Ok(()) => return result,
+                Err(source) if !was_loaded => return Err(source),
+                Err(source) => source,
+            },
+            Err(source) => source,
+        };
+        if previous == bytes {
+            return Err(source);
+        }
+        let rollback = async {
+            written(docker, &id, CONFIG, USER, &previous).await?;
+            reload(docker, &id).await
+        }
+        .await;
+        match rollback {
+            Ok(()) => Err(source),
+            Err(rollback) => Err(io::Error::other(ConfigurationRollback { unit: name, source, rollback }).into()),
         }
     }
 }
@@ -132,7 +135,12 @@ async fn reload(docker: &Docker, id: &str) -> Result<(), DriverError> {
     docker.output(id, command("postgres", RELOAD)).await?;
     let missing = || DriverError::from(io::Error::other(format!("PostgreSQL {id} did not load {CONFIG}")));
     tokio::time::timeout(Duration::from(Ready::within()), async {
-        let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
+        let mut delays = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(10))
+            .with_max_delay(Duration::from_secs(1))
+            .with_jitter()
+            .without_max_times()
+            .build();
         loop {
             let answer = docker.output(id, command("postgres", LOADED)).await?;
             match answer.trim_ascii() {
@@ -172,7 +180,7 @@ pub(super) async fn configure(
         let bytes = file(&desired);
         row.uploads.push(upload(bytes.clone()));
         let held = existing.get(row.name.as_str()).filter(|held| expected.is_some() || same_revision(row, held))?;
-        Some((&row.name, held.id.as_ref()?, held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true)), desired, expected, bytes, pooler))
+        Some((&row.name, held.id.as_ref()?, held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true)), desired, expected, bytes, pooler))
     });
     let (observations, failures): (Vec<_>, Vec<_>) = stream::iter(managed)
         .map(async |(name, id, running, desired, expected, bytes, pooler)| {
@@ -183,7 +191,7 @@ pub(super) async fn configure(
             let restart = !changes.restart.is_empty();
             let reload = (!restart && (!changes.loaded || !changes.reload.is_empty())).then(|| {
                 let drain = (!changes.reconnect.is_empty()).then(|| (pooler.pooler, pooler.password.clone()));
-                Reload { name: name.clone(), id: id.clone(), bytes, drain }
+                Reload { name: name.clone(), id: id.clone(), bytes, was_loaded: changes.loaded, drain }
             });
             Ok::<_, DriverError>((restart.then(|| id.clone()), reload))
         })

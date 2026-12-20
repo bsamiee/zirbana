@@ -252,9 +252,7 @@ end $$;
 
 create or replace function zirbana.complete(id uuid, delivery uuid) returns void language plpgsql as $$
 begin
-    if not zirbana.fence_completion(complete.id, complete.delivery) then
-        raise exception 'delivery % of job % has already completed', complete.delivery, complete.id using errcode = 'ZW001';
-    end if;
+    perform zirbana.fence_completion(complete.id, complete.delivery);
 end $$;
 
 create or replace function zirbana.lift() returns boolean language plpgsql as $$

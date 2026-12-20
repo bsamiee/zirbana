@@ -7,10 +7,10 @@ macro_rules! resources {
         pub(crate) fn cleared(host: HostConfig) -> HostConfig { HostConfig { restart_policy: None, memory_swap: None, pids_limit: None, $($updated: None,)+ $($device: None,)+ ..host } }
 
         pub(crate) fn matches_fixed(wanted: &HostConfig, held: &HostConfig) -> bool {
-            fn requested<T: PartialEq>(wanted: Option<&T>, held: Option<&T>) -> bool {
-                wanted.is_none_or(|value| held == Some(value))
+            fn same<T: Default + PartialEq>(wanted: Option<T>, held: Option<T>) -> bool {
+                wanted.unwrap_or_default() == held.unwrap_or_default()
             }
-            let same = |wanted: Option<bool>, held: Option<bool>| wanted.unwrap_or_default() == held.unwrap_or_default();
+            let swappiness = |value: Option<i64>| value.filter(|&level| level != -1);
             wanted.devices.as_deref().unwrap_or_default() == held.devices.as_deref().unwrap_or_default()
                 && wanted.device_cgroup_rules.as_deref().unwrap_or_default() == held.device_cgroup_rules.as_deref().unwrap_or_default()
                 && wanted.device_requests.as_deref().unwrap_or_default() == held.device_requests.as_deref().unwrap_or_default()
@@ -18,11 +18,11 @@ macro_rules! resources {
                 && same(wanted.init, held.init)
                 && same(wanted.oom_kill_disable, held.oom_kill_disable)
                 && wanted.cgroup_parent.as_deref().unwrap_or_default() == held.cgroup_parent.as_deref().unwrap_or_default()
-                && requested(wanted.memory_swappiness.as_ref(), held.memory_swappiness.as_ref())
-                && requested(wanted.cpu_count.as_ref(), held.cpu_count.as_ref())
-                && requested(wanted.cpu_percent.as_ref(), held.cpu_percent.as_ref())
-                && requested(wanted.io_maximum_iops.as_ref(), held.io_maximum_iops.as_ref())
-                && requested(wanted.io_maximum_bandwidth.as_ref(), held.io_maximum_bandwidth.as_ref())
+                && swappiness(wanted.memory_swappiness) == swappiness(held.memory_swappiness)
+                && same(wanted.cpu_count, held.cpu_count)
+                && same(wanted.cpu_percent, held.cpu_percent)
+                && same(wanted.io_maximum_iops, held.io_maximum_iops)
+                && same(wanted.io_maximum_bandwidth, held.io_maximum_bandwidth)
         }
 
         pub(crate) fn updated(wanted: &HostConfig, held: &HostConfig) -> Option<ContainerUpdateBody> {
@@ -37,7 +37,7 @@ macro_rules! resources {
             where T: Clone + PartialEq {
                 let (wanted, held) = (wanted.unwrap_or_default(), held.unwrap_or_default());
                 held.iter().all(|current| wanted.iter().any(|declared| same_device(current, declared)))
-                    .then(|| wanted.iter().any(|declared| !held.contains(declared)).then(|| wanted.to_vec()))
+                    .then(|| (wanted.iter().any(|declared| !held.contains(declared)) || held.iter().any(|current| !wanted.contains(current))).then(|| wanted.to_vec()))
             }
             let ContainerUpdateBody { restart_policy: _, memory_swap: _, pids_limit: _, $($updated: _,)+ $($device: _,)+ $($fixed: _),+ } = ContainerUpdateBody::default();
             let memory = wanted.memory.filter(|&limit| limit > 0);

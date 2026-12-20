@@ -25,8 +25,8 @@ pub(in crate::compute) async fn reserve(manager: &ResourceManager, location: (&s
     match recover(manager, location, attempt).await? {
         Some(current)
             if same_id(current.location.as_deref(), Some(region))
-                && current.sku.as_ref().is_some_and(|sku| sku.name.as_deref() == Some("Standard") && sku.tier.as_deref() == Some("Regional"))
-                && current.properties.as_ref().is_some_and(|properties| properties.version.as_deref() == Some(version) && properties.method.as_deref() == Some("Static")) =>
+                && current.sku.as_ref().is_some_and(|sku| same_id(sku.name.as_deref(), Some("Standard")) && same_id(sku.tier.as_deref(), Some("Regional")))
+                && current.properties.as_ref().is_some_and(|properties| same_id(properties.version.as_deref(), Some(version)) && same_id(properties.method.as_deref(), Some("Static"))) =>
             Ok(observed(&url)),
         Some(_) => Err(sdk(Provider::Azure, "reserve the Azure public address")(format!("{} already has a different location, address family, SKU or allocation method", url.path()))),
         None => {
@@ -83,7 +83,7 @@ pub(in crate::compute) async fn assignment(
                 && (attach || same_id(entry.properties.as_ref().and_then(|properties| properties.public_ip_address.as_ref()?.id.as_deref()), Some(&address.id)))
         })
         .at_most_one()
-        .map_err(|_| sdk(provider, "select the Azure IP configuration")(format!("{interface} has multiple configurations matching {config:?}")))?;
+        .map_err(|_| sdk(provider, "select the Azure IP configuration")(format!("{interface} has multiple configurations matching {}", config.unwrap_or("any"))))?;
     let Some((index, selected)) = selected else {
         return match (attach, reserved_properties.ip_configuration.as_ref(), reserved_properties.nat_gateway.as_ref()) {
             (false, None, None) => Ok(None),
@@ -92,28 +92,27 @@ pub(in crate::compute) async fn assignment(
     };
     let configuration_name = selected.name.as_deref().ok_or_else(|| sdk(provider, "identify the Azure IP configuration")(format!("{interface} omitted the configuration name")))?;
     let attached = selected.properties.as_ref().ok_or_else(|| sdk(provider, "read the Azure IP configuration")(format!("{interface}/{configuration_name} omitted its properties")))?;
+    let update = match (attach, attached.public_ip_address.as_ref().and_then(|value| value.id.as_deref())) {
+        (true, Some(current)) if current.eq_ignore_ascii_case(&address.id) => return Ok(None),
+        (false, Some(current)) if current.eq_ignore_ascii_case(&address.id) => None,
+        (_, Some(current)) => return Err(sdk(provider, "change the Azure public address assignment")(format!("{interface}/{configuration_name} already uses {current}"))),
+        (true, None)
+            if reserved_properties.ip_configuration.is_none()
+                && reserved_properties.nat_gateway.is_none()
+                && reserved_properties.version.as_deref().zip(attached.private_ip_address_version.as_deref()).is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
+                && reserved.location.as_deref().zip(held.location.as_deref()).is_some_and(|(left, right)| left.eq_ignore_ascii_case(right)) =>
+            Some(json!({ "id": address.id })),
+        (_, None) => return Err(sdk(provider, "change the Azure public address assignment")(format!("{} must match the interface's region, address family and current assignment", address.id))),
+    };
     let etag = held.etag.as_deref().or_else(|| response.headers().get_optional_str(&ETAG)).ok_or_else(|| sdk(provider, "compare the Azure network interface")(format!("{interface} has no ETag")))?;
     let fields = body
         .pointer_mut(&format!("/properties/ipConfigurations/{index}/properties"))
         .and_then(Value::as_object_mut)
         .ok_or_else(|| sdk(provider, "read the Azure IP configuration")(format!("{interface}/{configuration_name} omitted its properties")))?;
-    match (attach, attached.public_ip_address.as_ref().and_then(|value| value.id.as_deref())) {
-        (true, Some(current)) if current.eq_ignore_ascii_case(&address.id) => return Ok(None),
-        (false, Some(current)) if current.eq_ignore_ascii_case(&address.id) => {
-            fields.remove("publicIPAddress");
-        }
-        (_, Some(current)) => return Err(sdk(provider, "change the Azure public address assignment")(format!("{interface}/{configuration_name} already uses {current}"))),
-        (true, None)
-            if reserved_properties.ip_configuration.is_none()
-                && reserved_properties.nat_gateway.is_none()
-                && reserved_properties.version.is_some()
-                && reserved_properties.version == attached.private_ip_address_version
-                && same_id(reserved.location.as_deref(), held.location.as_deref()) =>
-        {
-            fields.insert("publicIPAddress".to_owned(), json!({ "id": address.id }));
-        }
-        (_, None) => return Err(sdk(provider, "change the Azure public address assignment")(format!("{} must match the interface's region, address family and current assignment", address.id))),
-    }
+    match update {
+        Some(reference) => fields.insert("publicIPAddress".to_owned(), reference),
+        None => fields.remove("publicIPAddress"),
+    };
     let accepted = manager.mutate("change the Azure public address assignment", Method::Put, &nic, Some(Revision::Match(etag)), Some(attempt), Some(&body)).await?;
     receipt(&nic, &nic, &accepted, None, true).map(Some).map_err(VendorsError::unconfirmed)
 }

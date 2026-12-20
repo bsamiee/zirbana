@@ -24,7 +24,7 @@ use base64::engine::general_purpose::URL_SAFE;
 use bollard::auth::DockerCredentials;
 use bollard::models::{
     ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig,
-    ImageConfig, ImageInspect, Mount, MountType, Network, NetworkCreateRequest, NetworkSettings, PortBinding, PortMap, RestartPolicy, RestartPolicyNameEnum,
+    ImageConfig, ImageInspect, Mount, MountType, Network, NetworkCreateRequest, NetworkSettings, PortBinding, PortMap, RestartPolicy, RestartPolicyNameEnum, SystemInfo, SystemVersion,
 };
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
@@ -292,10 +292,10 @@ fn docker_expiry_labels_distinguish_fixed_and_activity_renewal(#[case] fields: &
 fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated: Value, #[case] in_place: bool) -> Result<(), Failure> {
     let current = search("", Os::Linux)?;
     let observed = ProjectObservation { containers: vec![holding(&current)], networks: vec![owned()], ..ProjectObservation::default() };
-    let patch: serde_json::Map<String, Value> = serde_json::from_value(stated.clone())?;
-    let mut settings = serde_json::to_value(current.body.host_config.as_ref()).and_then(serde_json::from_value::<serde_json::Map<String, Value>>)?;
+    let patch = stated.as_object().ok_or_else(|| io::Error::other("the expected Docker update must be an object"))?;
+    let mut settings: serde_json::Map<String, Value> = serde_path_to_error::deserialize(serde_json::to_value(&current.body.host_config)?)?;
     settings.extend(patch.clone());
-    let wanted = Wanted { body: ContainerCreateBody { host_config: Some(serde_json::from_value(Value::Object(settings))?), ..current.body }, ..current };
+    let wanted = Wanted { body: ContainerCreateBody { host_config: Some(serde_path_to_error::deserialize(Value::Object(settings))?), ..current.body }, ..current };
     let steps = planned(&tools()?, slice::from_ref(&wanted), &[], &observed)?;
     let id = format!("id-{SEARCH}");
     assert_eq!((steps.prepared.as_slice(), steps.cleared.as_slice()), (&[][..], &[][..]), "ancillary operations for {stated}");
@@ -306,11 +306,11 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
     match (in_place, change) {
         (true, [Change::Update { id: held, name, body }]) => {
             let updated = serde_json::to_value(body)?;
-            let applied = patch.keys().map(|field| (field.clone(), updated[field].clone())).collect::<serde_json::Map<_, _>>();
-            assert_eq!((held, name.as_str(), applied), (&id, SEARCH, patch), "live update for {stated}");
+            let applied = patch.keys().filter_map(|field| Some((field.clone(), updated.get(field)?.clone()))).collect::<serde_json::Map<_, _>>();
+            assert_eq!((held, name.as_str(), &applied), (&id, SEARCH, patch), "live update for {stated}");
         }
         (false, _) => assert_eq!(change, [recreated(wanted, Drift::FixedResources)], "creation settings for {stated}"),
-        (true, _) => panic!("expected a live update for {stated}, got {change:?}"),
+        (true, other) => assert_matches!(other, [Change::Update { .. }], "expected a live update for {stated}, got {other:?}"),
     }
     Ok(())
 }
@@ -413,7 +413,7 @@ fn native_drift_distinguishes_image_identity_from_inherited_settings_and_assigne
     })?;
     let observed = holding(&requested);
     let live = |port: &str| {
-        serde_json::from_value::<PortMap>(json!({
+        serde_path_to_error::deserialize::<_, PortMap>(json!({
             "8080/tcp": [{"HostIp":"0.0.0.0","HostPort":"49160"}, {"HostIp":"::","HostPort":port}]
         }))
     };
@@ -427,7 +427,7 @@ fn native_drift_distinguishes_image_identity_from_inherited_settings_and_assigne
             ..observed.config.unwrap_or_default()
         }),
         state: Some(ContainerState { running: Some(true), status: Some(ContainerStateStatusEnum::RUNNING), ..ContainerState::default() }),
-        network_settings: Some(serde_json::from_value(json!({
+        network_settings: Some(serde_path_to_error::deserialize(json!({
             "Ports": live("49160")?,
             "Networks": {"zirbana.tools.local": {"Aliases": ["search"], "NetworkID": "project-bridge", "IPAddress": "172.31.0.2"}}
         }))?),
@@ -456,7 +456,7 @@ fn native_drift_distinguishes_image_identity_from_inherited_settings_and_assigne
     assert_eq!(plan(observed.clone(), other)?.waves, replace(nev![Drift::ImageIdentity]));
 
     let misconnected = ContainerInspectResponse {
-        network_settings: Some(serde_json::from_value(json!({
+        network_settings: Some(serde_path_to_error::deserialize(json!({
             "Ports": live("49160")?,
             "Networks": {"zirbana.tools.local": {"Aliases": ["search"], "NetworkID": "previous-bridge", "IPAddress": "172.31.0.2"}}
         }))?),
@@ -630,8 +630,8 @@ fn only_the_same_expiry_policy_and_project_carry_a_prior_deadline_across_replace
     let attempts = [(replacement, held.clone(), "2026-11-25T08:00:00Z"), (changed_policy, held, "2026-11-26T10:00:00Z"), (replacement, wrong_owner, "2026-11-26T10:00:00Z")];
     let (measured, expected): (Vec<_>, Vec<_>) = attempts
         .into_iter()
-        .map(|(fields, held, expected)| {
-            let candidate = wanted_of(&row("search", fields, Os::Linux)?, Os::Linux, &[held], &BTreeMap::new())?;
+        .map(|(fields, prior, expected)| {
+            let candidate = wanted_of(&row("search", fields, Os::Linux)?, Os::Linux, &[prior], &BTreeMap::new())?;
             Ok::<_, Failure>((candidate.body.labels.and_then(|mut labels| labels.remove("zirbana.deadline")), Some(expected.to_owned())))
         })
         .collect::<Result<Vec<_>, _>>()?
@@ -651,7 +651,7 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
         manifest: "sha256:1111111111111111111111111111111111111111111111111111111111111111".parse::<Digest>()?,
         config: "sha256:2222222222222222222222222222222222222222222222222222222222222222".parse::<Digest>()?,
     };
-    let daemon = Daemon { platform: platform("amd64")?, store, loopback: true, gateway: Gateway::Native, info: Default::default(), version: Default::default() };
+    let daemon = Daemon { platform: platform("amd64")?, store, loopback: true, gateway: Gateway::Native, info: SystemInfo::default(), version: SystemVersion::default() };
     let reference = "127.0.0.1:43901/tools/web@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned();
     let want = Image { name: held.to_owned(), digest: held.parse()?, source: ImageSource { reference, signer: None } };
     assert_eq!(Image::from_tunnel(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &daemon)?, want, "the image of `web` on {store:?}");

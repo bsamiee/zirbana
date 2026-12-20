@@ -1,4 +1,5 @@
 use core::assert_matches;
+use core::net::Ipv4Addr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -66,7 +67,8 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
     let environment = definition.environments.first().ok_or(Failure::Environment)?;
     let (web, storage) = ("machine:web".parse::<Id<{ Kind::Machine }>>()?, "machine:box".parse::<Id<{ Kind::Machine }>>()?);
     let mut evidence = observed(environment);
-    evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from(["10.30.1.7".parse().unwrap()])), (storage.name().clone(), BTreeSet::from(["10.30.1.8".parse().unwrap()]))]);
+    evidence.addresses =
+        BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (storage.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
     let placement = solved(&definition, environment, evidence)?;
     let got = placement.allocations().map(|allocation| (allocation.workload, allocation.machine.clone(), allocation.copies)).sorted_unstable().collect::<Vec<_>>();
     let want = [
@@ -91,10 +93,11 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
         })
         .collect::<Vec<_>>();
     assert_eq!(hosted, [(Category::ObjectStorage, &Form::CloudflareR2)]);
-    for (source, destination, address) in [(&web, &storage, "10.30.1.8"), (&storage, &web, "10.30.1.7")] {
-        let paths = placement.paths_between(source, destination).map(|path| (path.network.as_ref().map(Name::as_ref), path.source, path.destination, path.kind.as_ref(), path.observed));
-        let subnet = "10.30.1.0/24".parse().unwrap();
-        assert_eq!(paths.collect::<Vec<_>>(), [(Some("office"), subnet, subnet, None, Some(address.parse().unwrap()))], "{source} -> {destination}");
+    for (source, destination, address) in [(&web, &storage, Ipv4Addr::new(10, 30, 1, 8)), (&storage, &web, Ipv4Addr::new(10, 30, 1, 7))] {
+        let paths =
+            placement.paths_between(source, destination).map(|path| (path.network.as_ref().map(Name::as_ref), path.source.to_string(), path.destination.to_string(), path.kind.as_ref(), path.observed));
+        let subnet = "10.30.1.0/24".to_owned();
+        assert_eq!(paths.collect::<Vec<_>>(), [(Some("office"), subnet.clone(), subnet, None, Some(address.into()))], "{source} -> {destination}");
     }
     Ok(())
 }
@@ -134,19 +137,19 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     let workload = Workload::Container("container:search".parse()?);
     let (box_name, web) = (Name::try_new("box")?, Name::try_new("web")?);
     let mut evidence = observed(environment);
-    evidence.machines.get_mut(&box_name).expect("box evidence").available = false;
+    evidence.machines.get_mut(&box_name).ok_or(Failure::Missing("box evidence"))?.available = false;
     let intent = placed(&definition, environment).map_err(Failure::Declaration)?;
     let initial = intent.schedule(&definition, environment, evidence.clone())?;
     let unavailable = PlacementConflict::Unavailable { workload: workload.clone(), machine: box_name };
     let eligible = initial.eligibility(&workload).map(|(host, bounds)| (host.name().as_ref(), bounds)).collect::<BTreeMap<_, _>>();
     assert_eq!(eligible, BTreeMap::from([("box", Err(unavailable.clone())), ("web", Ok(0..=1))]));
-    let placement = initial.solve(Default::default())?;
+    let placement = initial.solve(microlp::SolveOptions::default())?;
     assert_eq!(placement.allocations().map(|entry| (entry.workload, entry.machine.name(), entry.copies)).collect::<Vec<_>>(), [(workload.clone(), &web, 1)]);
 
     evidence.machines.remove(&web);
     let unobserved = PlacementConflict::Unobserved { workload: workload.clone(), machine: web };
     assert_matches!(placement.admit(&definition, environment, &evidence).1, Err(PlanError::Conflicts(conflicts)) if conflicts.as_ref().as_slice() == [unobserved.clone()]);
-    let outcome = intent.schedule(&definition, environment, evidence)?.solve(Default::default());
+    let outcome = intent.schedule(&definition, environment, evidence)?.solve(microlp::SolveOptions::default());
     assert_matches!(outcome, Err(PlanError::Conflicts(conflicts)) if conflicts.as_ref().as_slice() == [
         unavailable,
         unobserved,

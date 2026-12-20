@@ -36,7 +36,7 @@ enum Position {
 enum Quote {
     Out,
     In,
-    Escaped,
+    Escaped(bool),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -115,51 +115,54 @@ pub(crate) fn files(
 
 pub(crate) fn parsed(unit: &str) -> Option<Filed> {
     const WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
-    fn unquoted(line: &str) -> Vec<String> {
+    fn unquoted(line: &str) -> Option<Vec<String>> {
         let line = line.trim_start_matches(['@', '-', ':', '+', '!']);
-        let input = line.chars().map(Some).chain([None]);
-        let words = input.scan((Quote::Out, None::<String>), |(quote, word), character| {
-            let (next, letter) = match (*quote, character) {
-                (_, None) | (Quote::Out, Some(' ' | '\t')) => return Some(word.take()),
-                (Quote::Out, Some('"')) => (Quote::In, None),
-                (Quote::In, Some('"')) => (Quote::Out, None),
-                (Quote::In, Some('\\')) => (Quote::Escaped, None),
-                (Quote::Escaped, Some('n')) => (Quote::In, Some('\n')),
-                (Quote::Escaped, Some('r')) => (Quote::In, Some('\r')),
-                (Quote::Escaped, other) => (Quote::In, other),
-                (Quote::In | Quote::Out, other) => (*quote, other),
+        let (quote, word, mut words) = line.chars().fold((Quote::Out, None::<String>, Vec::new()), |(quote, mut word, mut words), character| {
+            let (next, letter) = match (quote, character) {
+                (Quote::Out, ' ' | '\t') => {
+                    words.extend(word.take());
+                    return (Quote::Out, None, words);
+                }
+                (Quote::Out, '"') => (Quote::In, None),
+                (Quote::In, '"') => (Quote::Out, None),
+                (Quote::In, '\\') => (Quote::Escaped(true), None),
+                (Quote::Out, '\\') => (Quote::Escaped(false), None),
+                (Quote::Escaped(true), 'n') => (Quote::In, Some('\n')),
+                (Quote::Escaped(true), 'r') => (Quote::In, Some('\r')),
+                (Quote::Escaped(quoted), other) => (if quoted { Quote::In } else { Quote::Out }, Some(other)),
+                (Quote::In | Quote::Out, other) => (quote, Some(other)),
             };
-            *quote = next;
             word.get_or_insert_default().extend(letter);
-            Some(None)
+            (next, word, words)
         });
-        words.flatten().map(|word| word.replace("%%", "%")).collect()
+        matches!(quote, Quote::Out).then(|| {
+            words.extend(word);
+            words.into_iter().map(|argument| argument.replace("%%", "%")).collect()
+        })
     }
-    let physical = unit.lines().filter(|line| !line.trim_start_matches(WHITESPACE).starts_with(['#', ';']));
-    let logical = physical.scan(String::new(), |pending, line| {
-        pending.push_str(line);
-        Some(if continued(pending) {
+    let mut pending = String::new();
+    let mut physical = unit.lines().filter(|line| !line.trim_start_matches(WHITESPACE).starts_with(['#', ';']));
+    let (_, words) = physical.try_fold((false, BTreeSet::new()), |(service, mut words), segment| {
+        pending.push_str(segment);
+        if continued(&pending) {
             pending.replace_range(pending.len() - 1.., " ");
-            None
-        } else {
-            Some(mem::take(pending))
-        })
-    });
-    let commands = logical.flatten().scan(false, |service, joined| {
+            return Some((service, words));
+        }
+        let joined = mem::take(&mut pending);
         let line = joined.trim_matches(WHITESPACE);
-        Some(match line.strip_prefix('[').and_then(|header| header.strip_suffix(']')) {
-            Some(header) => {
-                *service = header == "Service";
-                None
+        let next = match line.strip_prefix('[').and_then(|header| header.strip_suffix(']')) {
+            Some(header) => header == "Service",
+            None => {
+                let directive = line.split_once('=').filter(|(key, _)| service && matches!(key.trim_end_matches(WHITESPACE), "ExecStart" | "ExecStartPost"));
+                if let Some((_, value)) = directive {
+                    words.extend(unquoted(value.trim_start_matches(WHITESPACE))?);
+                }
+                service
             }
-            None => line
-                .split_once('=')
-                .filter(|(key, _)| *service && matches!(key.trim_end_matches(WHITESPACE), "ExecStart" | "ExecStartPost"))
-                .map(|(_, value)| unquoted(value.trim_start_matches(WHITESPACE))),
-        })
-    });
-    let words = commands.flatten().flatten().collect();
-    (!unit.trim_ascii_end().ends_with('\\')).then_some(Filed { logs: None, words })
+        };
+        Some((next, words))
+    })?;
+    pending.is_empty().then_some(Filed { logs: None, words })
 }
 
 pub(crate) fn link(os: Os, home: EngineHome<'_>, name: &str) -> Option<PathBuf> {
@@ -288,7 +291,7 @@ pub(crate) async fn observed(
             Ok::<_, SupervisorError>((BTreeMap::new(), None, Some(scope)))
         }
     };
-    let (user, system) = future::join(scoped(Scope::User), scoped(Scope::System)).await;
+    let (user, system) = future::join(Box::pin(scoped(Scope::User)), scoped(Scope::System)).await;
     Validated::from(user)
         .map2(Validated::from(system), |(mut user, nofile, user_offline), (system, _, system_offline)| {
             user.extend(system);
@@ -390,6 +393,9 @@ pub(crate) async fn apply(on: Endpoint<'_>, home: &Path, change: &Change) -> Res
             let unit = format!("{name}.{}", if timer { "timer" } else { "service" });
             let running = managed(on, scope).await?;
             laid(on, home, change, files).await?;
+            if timer && !files.values().any(|file| file.kind == Kind::Environment) {
+                removed(on, scope, [scoped.path(Location::Environment { name })]).await?;
+            }
             match (running, on) {
                 (true, _) => execute(&["--no-reload", "reenable", "--", &unit], &[0]).await?,
                 (false, Endpoint::Machine(_)) => {
@@ -400,12 +406,8 @@ pub(crate) async fn apply(on: Endpoint<'_>, home: &Path, change: &Change) -> Res
                 (false, Endpoint::Here(_)) => (),
             }
             match (running, act) {
-                (false, _) => Ok(()),
-                (true, Act::Load(_) | Act::Write(_)) if timer => {
-                    execute(&["daemon-reload"], &[0]).await?;
-                    execute(&["start", "--", &unit], &[0]).await
-                }
-                (true, Act::Load(_) | Act::Reload(_)) => {
+                (true, Act::Write(_)) if !timer => execute(&["daemon-reload"], &[0]).await,
+                (true, Act::Load(_) | Act::Reload(_) | Act::Write(_)) => {
                     execute(&["daemon-reload"], &[0]).await?;
                     reset(on, scope, &unit, matches!(act, Act::Reload(_))).await?;
                     let action = match act {
@@ -414,7 +416,7 @@ pub(crate) async fn apply(on: Endpoint<'_>, home: &Path, change: &Change) -> Res
                     };
                     execute(&[action, "--", &unit], &[0]).await
                 }
-                (true, _) => execute(&["daemon-reload"], &[0]).await,
+                (false, _) | (true, Act::Unchanged | Act::Blocked(_) | Act::Remove(_)) => Ok(()),
             }
         }
         Act::Remove(paths) => {
@@ -429,6 +431,7 @@ pub(crate) async fn apply(on: Endpoint<'_>, home: &Path, change: &Change) -> Res
                 execute(&arguments, &[0, 5]).await?;
                 let cleaned = timer.as_deref().map(async |unit| ran(on, systemctl(on, scope, scope).args(["clean", "--what=state", "--", unit]), &[]).await);
                 OptionFuture::from(cleaned).await.transpose()?;
+                OptionFuture::from(timer.as_deref().map(|unit| reset(on, scope, unit, false))).await.transpose()?;
                 reset(on, scope, &service, false).await
             }))
             .await
@@ -450,6 +453,7 @@ pub(crate) async fn ensure_linger(on: Endpoint<'_>) -> Result<(), SupervisorErro
                     let enable = async |scope| ran(on, command(on, scope, "loginctl").args(["--no-ask-password", "enable-linger", "--", user]), &[]).await;
                     match enable(Scope::User).await? {
                         (_, zirbana_ssh::exec::CommandOutput { status: 0, .. }) => Ok(()),
+                        answer if user == "root" => succeeded(on, answer).map(drop),
                         _ => succeeded(on, enable(Scope::System).await?).map(drop),
                     }
                 }
@@ -585,7 +589,29 @@ fn status(name: &str, exit: u32, output: &str, properties: &BTreeMap<&str, &str>
         _ => None,
     };
     let fragment = properties.get("FragmentPath").filter(|path| !path.is_empty()).map(PathBuf::from);
-    let drop_ins = properties.get("DropInPaths").into_iter().flat_map(|paths| paths.split_whitespace()).map(PathBuf::from).collect();
+    let drop_ins = properties.get("DropInPaths").copied().map_or_else(Vec::new, drop_in_paths);
     let restarts = properties.get("NRestarts").and_then(|value| value.parse().ok());
     Ok(Shown { status, reload, drop_ins, activity, enabled, fragment, masked, restarts })
+}
+
+fn drop_in_paths(raw: &str) -> Vec<PathBuf> {
+    let mut remaining = raw.trim_ascii();
+    iter::from_fn(|| {
+        let current = remaining;
+        (!current.is_empty()).then(|| {
+            let split = current.match_indices(".conf").find_map(|(index, marker)| {
+                let end = index + marker.len();
+                let after = current.get(end..)?.strip_prefix(' ')?.trim_start_matches(' ');
+                after.starts_with('/').then_some((current.get(..end)?, after))
+            });
+            match split {
+                Some((path, next)) => {
+                    remaining = next;
+                    PathBuf::from(path)
+                }
+                None => PathBuf::from(mem::take(&mut remaining)),
+            }
+        })
+    })
+    .collect()
 }

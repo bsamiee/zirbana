@@ -54,8 +54,6 @@ pub(crate) enum Operation {
     Read,
     #[display("print the document")]
     PrintDocument,
-    #[display("start the scheduled backup")]
-    ScheduledBackup,
     #[display("restart under the Docker group")]
     Regroup,
     #[display("start captured command execution")]
@@ -193,7 +191,7 @@ impl From<CliError> for ExitCode {
             CliError::Io { operation: Operation::Start(_), .. } | CliError::Mcp(_) | CliError::Partial(_) => Self::Unavailable,
             CliError::Io { source, .. } => source.into(),
             CliError::Log(_) | CliError::MissingHome | CliError::RetirementSelection | CliError::RollbackSelection => Self::Usage,
-            CliError::Definition(DefinitionError::Definitions { found: Found::Neither }) => Self::NoInput,
+            CliError::ArchiveMissing(_) | CliError::Definition(DefinitionError::Definitions { found: Found::Neither }) => Self::NoInput,
             CliError::Definition(DefinitionError::Definitions { found: Found::Both } | DefinitionError::Failed { .. } | DefinitionError::Unwritten { .. } | DefinitionError::Unmapped { .. }) =>
                 Self::Config,
             CliError::Definition(DefinitionError::Shaped { .. } | DefinitionError::Refused(_)) => Self::DataErr,
@@ -205,7 +203,6 @@ impl From<CliError> for ExitCode {
             },
             CliError::Multiple(errors) => (*errors).into_iter().map(Self::from).max_by_key(|code| (severity(*code), u8::from(*code))).unwrap_or(Self::Unavailable),
             CliError::Cleanup { source, .. } => (*source).into(),
-            CliError::ArchiveMissing(_) => Self::NoInput,
             CliError::Delivery(error) => (*error).into(),
             CliError::Observation(error) => error.exit_code(),
             CliError::Supervisor(error) => Self::from(&error),
@@ -216,7 +213,7 @@ impl From<CliError> for ExitCode {
 impl From<DeliveryFailure> for ExitCode {
     fn from(error: DeliveryFailure) -> Self {
         match error {
-            DeliveryFailure::GitHub(GitHubError::Origin)
+            DeliveryFailure::GitHub(GitHubError::Origin | GitHubError::InvalidBranch(_))
             | DeliveryFailure::DeliveryRepository
             | DeliveryFailure::DeliveryEnvironment
             | DeliveryFailure::WorkflowRunner

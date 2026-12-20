@@ -73,40 +73,27 @@ impl Endpoint {
     }
 
     pub async fn hold_or_start(&self, label: &Label, startup: Duration, start: impl AsyncFnOnce(OwnedFd) -> io::Result<Child>) -> Result<Client<UnixStream>, SessionError> {
-        let mut start = Some(start);
-        let mut open = async || {
-            timeout(startup, async {
-                let mut waits = rendezvous_backoff();
-                loop {
-                    if let Some(client) = self.connect().await? {
-                        break Ok::<_, SessionError>(client);
-                    }
-                    let found = {
-                        let _exclusive = lock(&self.socket_lock, File::try_lock).await?;
-                        match self.connected().await? {
-                            Some(stream) => Some(stream),
-                            None if taken(&self.session_lock)? => None,
-                            None => Some(self.start(start.take().ok_or(SessionError::Closed)?).await?),
-                        }
+        timeout(startup, async {
+            let shared = lock(&self.socket_lock, File::try_lock_shared).await?;
+            let (stream, _guard) = match self.connected().await? {
+                Some(stream) => (stream, shared),
+                None => {
+                    drop(shared);
+                    let exclusive = lock(&self.socket_lock, File::try_lock).await?;
+                    let stream = match self.connected().await? {
+                        Some(stream) => stream,
+                        None if taken(&self.session_lock)? => self.connected().await?.ok_or_else(|| SessionError::Locked { path: self.session_lock.clone() })?,
+                        None => self.start(start).await?,
                     };
-                    match found {
-                        Some(stream) => break Ok(Client::new(stream)),
-                        None => sleep(waits.next().unwrap_or_default()).await,
-                    }
+                    (stream, exclusive)
                 }
-            })
-            .await
-            .map_err(|_| SessionError::StartupTimeout { timeout: startup })?
-        };
-        let mut client = open().await?;
-        match client.hold(label).await {
-            Err(SessionError::Closed | SessionError::Io(_)) => {
-                let mut replacement = open().await?;
-                replacement.hold(label).await?;
-                Ok(replacement)
-            }
-            result => result.map(|()| client),
-        }
+            };
+            let mut client = Client::new(stream);
+            client.hold(label).await.map_err(|source| SessionError::Admission(Box::new(source)))?;
+            Ok(client)
+        })
+        .await
+        .map_err(|_| SessionError::StartupTimeout { timeout: startup })?
     }
 
     async fn connected(&self) -> Result<Option<UnixStream>, SessionError> {
@@ -216,7 +203,10 @@ async fn lock(path: &Path, try_lock: fn(&File) -> Result<(), TryLockError>) -> R
 fn unlink(path: &Path, identity: Option<(u64, u64)>) -> Result<(), SessionError> {
     match fs_err::symlink_metadata(path) {
         Ok(metadata) if identity.is_some_and(|expected| expected != (metadata.dev(), metadata.ino())) => Ok(()),
-        Ok(metadata) if metadata.file_type().is_socket() => fs_err::remove_file(path).map_err(at(path)),
+        Ok(metadata) if metadata.file_type().is_socket() => match fs_err::remove_file(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            result => result.map_err(at(path)),
+        },
         Ok(_) => Err(SessionError::NotSocket { path: path.to_owned() }),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(at(path)(error)),
@@ -295,4 +285,15 @@ fn nonblocking_pipe(fd: BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> {
 }
 
 #[cfg(target_os = "linux")]
-fn reopened<T>(path: &Path, open: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<Option<T>> { fs_err::metadata(path)?.file_type().is_fifo().then(|| open(path)).transpose() }
+fn reopened<T>(path: &Path, open: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<Option<T>> {
+    fs_err::metadata(path)?
+        .file_type()
+        .is_fifo()
+        .then(|| match open(path) {
+            Ok(pipe) => Ok(Some(pipe)),
+            Err(error) if rustix::io::Errno::from_io_error(&error) == Some(rustix::io::Errno::NXIO) => Ok(None),
+            Err(error) => Err(error),
+        })
+        .transpose()
+        .map(Option::flatten)
+}

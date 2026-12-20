@@ -60,7 +60,7 @@ impl RecordSet {
     }
 
     pub fn new(name: Name, ttl: Ttl, values: impl IntoIterator<Item = RData>) -> Result<Self, VendorsError> {
-        let name = name.append_domain(&Name::root()).map_err(|source| failed("make the record name absolute", source))?;
+        let name = name.append_domain(&Name::root()).map(|name| name.to_lowercase()).map_err(|source| failed("make the record name absolute", source))?;
         let values = values.into_iter().map(absolute_data).collect::<Result<BTreeSet<_>, _>>()?;
         let kind = values.first().ok_or_else(|| VendorsError::Empty(name.clone()))?.record_type();
         let key = RecordKey { name, kind };
@@ -91,8 +91,8 @@ impl RecordSet {
     pub const fn values(&self) -> &BTreeSet<RData> { &self.values }
 }
 
-fn absolute_data(value: RData) -> Result<RData, VendorsError> {
-    let root = |name: Name| name.append_domain(&Name::root()).map_err(|error| failed("make the record target absolute", error));
+pub(super) fn absolute_data(value: RData) -> Result<RData, VendorsError> {
+    let root = |name: Name| name.append_domain(&Name::root()).map(|name| name.to_lowercase()).map_err(|error| failed("make the record target absolute", error));
     let svcb = |mut record: SVCB| {
         record.target_name = root(record.target_name)?;
         Ok(record)
@@ -105,6 +105,10 @@ fn absolute_data(value: RData) -> Result<RData, VendorsError> {
         RData::SRV(value) => root(value.target).map(|target| RData::SRV(SRV::new(value.priority, value.weight, value.port, target))),
         RData::SVCB(value) => svcb(value).map(RData::SVCB),
         RData::HTTPS(HTTPS(value)) => svcb(value).map(|value| RData::HTTPS(HTTPS(value))),
+        RData::CAA(mut value) => {
+            value.tag.make_ascii_lowercase();
+            Ok(RData::CAA(value))
+        }
         value => Ok(value),
     }
 }
@@ -318,10 +322,13 @@ impl BoundZone {
                 let tagged = rows.clone().all(|row| row.owner.as_deref() == Some(owner));
                 let partially_applied = dispatched
                     && observed.as_ref().is_some_and(|found| {
-                        matches!(observation.authority, Authority::Cloudflare { .. } | Authority::Digitalocean)
-                            && [prior, after].into_iter().flatten().any(|set| (set.ttl, set.proxied) == (found.ttl, found.proxied))
+                        [prior, after].into_iter().flatten().any(|set| (set.ttl, set.proxied) == (found.ttl, found.proxied))
                             && found.values.iter().all(|value| [prior, after].into_iter().flatten().any(|set| set.values.contains(value)))
-                            && (cloudflare && tagged || prior.is_some_and(|set| found.values.is_subset(&set.values)))
+                            && match observation.authority {
+                                Authority::Cloudflare { .. } => tagged || prior.is_some_and(|set| found.values.is_subset(&set.values)),
+                                Authority::Digitalocean => true,
+                                _ => false,
+                            }
                     });
                 let managed = observed.is_none() || observed.as_ref() == prior || observed.as_ref() == after && (dispatched || tagged) || partially_applied;
                 let unobstructed = at_name
@@ -355,7 +362,7 @@ fn combine<'record>(mut values: impl Iterator<Item = Option<&'record RecordSet>>
     let Some(first) = values.next() else { return Ok(None) };
     let first = first.ok_or(())?;
     let values = values.try_fold(first.values.clone(), |mut combined, set| {
-        let set = set.filter(|set| set.ttl == first.ttl && set.proxied == first.proxied).ok_or(())?;
+        let set = set.filter(|set| first.key.kind != RecordType::CNAME && set.ttl == first.ttl && set.proxied == first.proxied).ok_or(())?;
         combined.is_disjoint(&set.values).then_some(()).ok_or(())?;
         combined.extend(set.values.clone());
         Ok::<_, ()>(combined)
@@ -442,7 +449,7 @@ const fn supports(authority: &Authority, kind: RecordType) -> bool {
 }
 
 pub(super) fn remote_key(name: &str, kind: &str) -> Result<RecordKey, VendorsError> {
-    let name = absolute(name).map_err(|source| failed("decode a provider record name", source))?;
+    let name = absolute(name).map(|name| name.to_lowercase()).map_err(|source| failed("decode a provider record name", source))?;
     Ok(RecordKey { name, kind: kind.parse().unwrap_or(RecordType::Unknown(0)) })
 }
 
@@ -484,7 +491,7 @@ pub(super) fn parse_value(key: &RecordKey, value: &str, bare_txt: bool) -> Resul
     match key.kind {
         RecordType::A => value.parse::<core::net::Ipv4Addr>().map(RData::from).map_err(|source| failed("decode an A record", source)),
         RecordType::AAAA => value.parse::<core::net::Ipv6Addr>().map(RData::from).map_err(|source| failed("decode an AAAA record", source)),
-        RecordType::CNAME => absolute(value).map(|target| RData::CNAME(CNAME(target))).map_err(|source| failed("decode a CNAME record", source)),
+        RecordType::CNAME => absolute(value).map(|target| RData::CNAME(CNAME(target.to_lowercase()))).map_err(|source| failed("decode a CNAME record", source)),
         RecordType::TXT if bare_txt && !value.starts_with('"') => TXT::try_from(value.to_owned()).map(RData::TXT).map_err(|source| failed("decode a TXT record", source)),
         RecordType::TXT => txt(value).map(RData::TXT),
         RecordType::CAA => parse_caa(value),

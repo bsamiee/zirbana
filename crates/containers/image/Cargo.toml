@@ -15,7 +15,7 @@ doctest = false
 bench   = false
 
 [dependencies]
-atomic-write-file.workspace = true
+backon.workspace = true
 base64.workspace = true
 bollard-buildkit-proto = { workspace = true, features = ["grpc"] }
 bollard.workspace = true
@@ -24,6 +24,7 @@ derive_more = { workspace = true, features = ["as_ref", "deref", "display", "fro
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 gix.workspace = true
+glob.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
 hyper = { workspace = true, features = ["http2", "server"] }
@@ -62,6 +63,7 @@ url.workspace = true
 validated.workspace = true
 zirbana-docker.workspace = true
 zirbana-document.workspace = true
+zirbana-files.workspace = true
 zirbana-ssh.workspace = true
 
 [lints]

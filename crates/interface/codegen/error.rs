@@ -20,19 +20,19 @@ pub enum FieldFault {
     Duplicate,
     #[display("is required, and follows a field taken by position that can be left out")]
     Order,
-    #[display("is marked to print keys of a field, and no builder whose record holds it holds that field as a map")]
+    #[display("is marked to print keys of a field, and no builder whose record holds it outside a list holds that field as a map")]
     Unkeyed,
     #[display("is marked to print keys of a field that two builders hold as maps of different values")]
     Rekeyed,
-    #[display("is marked to print keys of a field whose values hold that field again with no named shape between")]
+    #[display("is marked to print keys of a field whose map values cycle through a keyed field with no named shape between")]
     Recursive,
-    #[display("is marked to attach a reference its builder cannot make of its own identity and a key, or cannot type")]
+    #[display("is marked to attach a reference whose row shape conflicts across builders, or that its builder cannot make of its own identity and a key, or cannot type")]
     Unattached,
-    #[display("is marked to take a builder uncalled, and a word it holds no builder of that shape makes")]
+    #[display("is marked to take a builder uncalled outside a direct union or list item, holds no words, or holds a word no builder of that shape makes")]
     Uncalled,
     #[display("is a parameter, and its key spells no parameter of some language")]
     Unspelled,
-    #[display("is a parameter, and some language names it as it names another parameter or its kernel")]
+    #[display("is a parameter, and some language names it as it names another parameter, its kernel, or a generated binding")]
     Collides,
 }
 
@@ -63,17 +63,17 @@ pub enum KindFault {
 pub enum NameFault {
     #[display("is referred to, and the description names no shape by it")]
     Unknown,
-    #[display("names two things of one module")]
+    #[display("names more than one definition, binding in one module, or builder making the same shape")]
     Twice,
-    #[display("is a union holding itself with no record, list, or map between")]
+    #[display("refers to itself with no record, list, or map between")]
     Cycle,
-    #[display("is reserved or cannot be written as a TypeScript and Python identifier")]
+    #[display("is reserved or cannot be written as a TypeScript or Python identifier")]
     Unspelled,
     #[display("is the last segment of two modules, the name each language exports a module by")]
     Shared,
     #[display("is referred to as requiring a field it holds as no optional field")]
     Narrowed,
-    #[display("is the name each generated module binds its kernel under")]
+    #[display("is the name a generated module binds its kernel under")]
     Kernel,
 }
 

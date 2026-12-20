@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use futures::future::join;
 use redis::acl::Rule;
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncConnectionConfig, Client, Cmd, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError, RedisResult, ToRedisArgs};
+use redis::{AsyncConnectionConfig, Client, Cmd, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError, ToRedisArgs, Value};
 use secrecy::{ExposeSecret, SecretString};
 use validated::Validated;
 use zirbana_document::catalog::redis::acl_password_hash;
@@ -90,6 +90,15 @@ fn rules(user: &str, password: &SecretString, discovery: &[&str]) -> Vec<Rule> {
 
 fn failed(user: &str, command: &'static str) -> impl FnOnce(RedisError) -> ShareFailure { move |source| ShareFailure::Redis { call: Call::Redis { user: user.to_owned(), command }, source } }
 
+fn settled(user: &str, command: &'static str, reply: Value, accepted: fn(&Value) -> bool) -> Result<(), ShareFailure> {
+    let valid = accepted(&reply);
+    match (valid, reply) {
+        (true, _) => Ok(()),
+        (false, Value::ServerError(source)) => Err(failed(user, command)(source.into())),
+        (false, _) => Err(failed(user, command)((ErrorKind::UnexpectedReturnType, "EXEC returned an unexpected ACL reply").into())),
+    }
+}
+
 impl Server {
     pub async fn connect(port: NonZero<u16>, password: &SecretString, timeout: Duration) -> Result<Self, ShareFailure> {
         let opened = async {
@@ -108,32 +117,37 @@ impl Server {
         let users = async { Cmd::acl_list().query_async::<Vec<Vec<u8>>>(&mut self.0.clone()).await.map_err(failed(ADMIN, "ACL LIST")) };
         let commands = async { redis::cmd("COMMAND").arg(("LIST", "FILTERBY", "PATTERN", "ts.*")).query_async::<Vec<String>>(&mut self.0.clone()).await.map_err(failed(ADMIN, "COMMAND LIST")) };
         let (users, commands) = join(users, commands).await;
-        Validated::from(users).map2(Validated::from(commands), |users, commands| Users::new(users, &commands)).ok().map_err(ShareFailure::Independent)
+        Validated::from(users).map2(Validated::from(commands), |users, commands| Users::new(users, &commands)).ok().map_err(ShareFailure::independent)
     }
 
     pub async fn apply<'changes>(&self, changes: &'changes [Change]) -> Result<Application<'changes>, ShareFailure> {
         let mut batch = redis::pipe();
-        batch.atomic().ignore_errors();
-        let calls = changes
-            .iter()
-            .map(|change| match change {
-                Change::Set { user, rules } => {
-                    batch.acl_setuser(user).arg(Rule::Reset).arg(rules);
-                    (user.as_str(), "ACL SETUSER")
-                }
-                Change::Delete { user } => {
-                    batch.acl_deluser(&[user]);
-                    (user.as_str(), "ACL DELUSER")
-                }
-            })
-            .collect::<Vec<_>>();
-        let mut replies = batch.acl_save().query_async::<Vec<RedisResult<()>>>(&mut self.0.clone()).await.map_err(failed(ADMIN, "EXEC"))?;
+        batch.atomic();
+        for change in changes {
+            match change {
+                Change::Set { user, rules } => batch.acl_setuser(user).arg(Rule::Reset).arg(rules),
+                Change::Delete { user } => batch.acl_deluser(&[user]),
+            };
+        }
+        batch.acl_save();
+        let mut exec = self.0.clone().send_packed_commands(&batch, batch.len() + 1, 1).await.map_err(failed(ADMIN, "EXEC"))?;
+        let count = exec.len();
+        let mut replies = match (count, exec.pop()) {
+            (1, Some(Value::Array(replies))) => replies,
+            (1, Some(Value::ServerError(source))) => return Err(failed(ADMIN, "EXEC")(source.into())),
+            _ => return Err(failed(ADMIN, "EXEC")((ErrorKind::UnexpectedReturnType, "EXEC did not return an array of replies").into())),
+        };
         let saved = replies
             .pop()
-            .filter(|_| replies.len() == calls.len())
-            .ok_or_else(|| failed(ADMIN, "EXEC")((ErrorKind::UnexpectedReturnType, "EXEC did not return one reply per ACL command").into()))?
-            .map_err(failed(ADMIN, "ACL SAVE"));
-        let users = iter::zip(calls, replies).map(|((user, command), result)| (user, result.map_err(failed(user, command)))).collect();
+            .filter(|_| replies.len() == changes.len())
+            .ok_or_else(|| failed(ADMIN, "EXEC")((ErrorKind::UnexpectedReturnType, "EXEC did not return one reply per ACL command").into()))?;
+        let saved = settled(ADMIN, "ACL SAVE", saved, |reply| matches!(reply, Value::Okay));
+        let users = iter::zip(changes, replies)
+            .map(|(change, reply)| match change {
+                Change::Set { user, .. } => (user.as_str(), settled(user, "ACL SETUSER", reply, |reply| matches!(reply, Value::Okay))),
+                Change::Delete { user } => (user.as_str(), settled(user, "ACL DELUSER", reply, |reply| matches!(reply, Value::Int(0 | 1)))),
+            })
+            .collect();
         Ok(Application { users, saved })
     }
 }

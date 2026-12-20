@@ -180,7 +180,7 @@ pub(crate) async fn applied_services(
                 PartLifetime::Development { home, durable: &durable }
             }
         };
-        let operations = services.changes(&record, host, (engine, host_daemon), (containers, None, None), observed, lifetime, None).await?;
+        let operations = services.changes(&record, (host, engine, host_daemon), (containers, None, None), observed, lifetime, None).await?;
         if let LocalApply::Durable(plan) = &mut mode {
             plan.execute_local(&operations);
         }
@@ -192,16 +192,16 @@ pub(crate) async fn applied_services(
     }
     applied.effects?;
     if !names.is_empty() {
-        let effects = crate::application::seeds::claimed(document, host, async |claim| {
+        crate::application::seeds::claimed(document, host, async |claim| {
             let revision = zirbana_state::unit::Revision::new(host.started);
             let claim = tokio::sync::Mutex::new(claim);
             let effects = services.reconcile(docker, &applied.record, async |instance, plan| {
-                crate::application::seeds::intend(document, instances, instance, plan, revision, None, &mut *claim.lock().await).await
+                crate::application::seeds::intend(document, instances, instance, plan, revision, None, *claim.lock().await).await
             }).await?;
-            crate::application::seeds::acknowledge((docker, project), document, instances, (&effects.created, effects.failures.is_none()), None, claim.into_inner()).await?;
-            Ok(effects)
+            let acknowledged = crate::application::seeds::acknowledge((docker, project), document, instances, (&effects.created, effects.failures.is_none()), None, claim.into_inner()).await;
+            let failures = effects.failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).collect::<Vec<_>>();
+            NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors)))
         }).await?;
-        effects.failures.map_or(Ok(()), Err)?;
     }
     Ok((applied.record, replaced))
 }
@@ -232,8 +232,8 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
                 None => Ok(()),
             }
         };
-        let (services, supervisor) = tokio::join!(services, async { daemons.apply(Endpoint::Here(SYSTEM), &host.home, bound).await.map_err(DeploymentError::from) });
-        let failures = [services, supervisor].into_iter().filter_map(Result::err).map(|error| (literal!(Name, LOCAL), error)).collect();
+        let applied = tokio::join!(services, async { daemons.apply(Endpoint::Here(SYSTEM), &host.home, bound).await.map_err(DeploymentError::from) });
+        let failures = <[_; 2]>::from(applied).into_iter().filter_map(Result::err).map(|error| (literal!(Name, LOCAL), error)).collect();
         drop(holding);
         Ok(Applied { plan, release: None, machines: BTreeMap::new(), failures })
     })

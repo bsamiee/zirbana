@@ -111,13 +111,13 @@ enum Request {
 // --- [ZONES] ---------------------------------------------------------------------------
 
 pub(super) async fn open(zone: &ZoneId, api: Api) -> Result<(Observation, Driver), VendorsError> {
-    let apex = absolute(zone.domain.as_ref()).map_err(super::failed(zone, "read a DigitalOcean domain"))?;
+    let apex = absolute(zone.domain.as_ref()).map(|name| name.to_lowercase()).map_err(super::failed(zone, "read a DigitalOcean domain"))?;
     let driver = Driver { api, apex, domain: zone.domain.to_string() };
     let names = driver
         .list(&driver.domain, Some("NS"))
         .await?
         .into_iter()
-        .filter_map(|record| (record.name == "@" || record.name.trim_end_matches('.').eq_ignore_ascii_case(&driver.domain)).then_some(record.fields.data).flatten());
+        .filter_map(|record| (record.name == "@" || record.name.strip_suffix('.').is_some_and(|name| name.eq_ignore_ascii_case(&driver.domain))).then_some(record.fields.data).flatten());
     Ok((observed(zone, Authority::Digitalocean, Some(Visibility::Public), names), driver))
 }
 
@@ -168,7 +168,7 @@ impl super::Driver for Driver {
     const CONCURRENCY: Concurrency = Concurrency::ReadBeforeRecord;
 
     async fn records(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Live<Row>>, VendorsError> {
-        let names: BTreeSet<_> = keys.iter().map(|key| key.name.to_ascii()).collect();
+        let names: BTreeSet<_> = keys.iter().map(|key| key.name.to_ascii().to_ascii_lowercase()).collect();
         let pages = futures::future::join_all(names.iter().map(|name| self.list(name.trim_end_matches('.'), None))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         exact_rows(
             pages.into_iter().flatten(),
@@ -176,7 +176,7 @@ impl super::Driver for Driver {
             |row| {
                 let name = match row.name.as_str() {
                     "@" => Ok(self.apex.clone()),
-                    name => Name::from_ascii(name).and_then(|label| if label.is_fqdn() || self.apex.zone_of(&label) { label.append_domain(&Name::root()) } else { label.append_domain(&self.apex) }),
+                    name => Name::from_ascii(name).and_then(|label| if label.is_fqdn() { Ok(label) } else { label.append_domain(&self.apex) }).map(|name| name.to_lowercase()),
                 }
                 .map_err(|source| failed("decode a DigitalOcean record name", source))?;
                 Ok(RecordKey { name, kind: row.kind.parse::<RecordType>().unwrap_or(RecordType::Unknown(0)) })

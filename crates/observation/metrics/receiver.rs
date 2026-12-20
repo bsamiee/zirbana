@@ -1,5 +1,8 @@
+use core::fmt;
 use core::num::NonZero;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use std::error::Report;
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -91,9 +94,8 @@ pub fn router(history: History, limits: Limits) -> Router {
         .merge(grpc_routes(receiver))
 }
 
-async fn scrape(State(receiver): State<Arc<Receiver>>, headers: HeaderMap) -> Result<Response, StatusCode> {
+async fn scrape(State(receiver): State<Arc<Receiver>>, headers: HeaderMap) -> Response {
     let openmetrics = "application/openmetrics-text; version=1.0.0; charset=utf-8";
-    let mut output = String::new();
     let accepted = headers.get_all(ACCEPT);
     let preference = |kind: &str, content_type: &str, version: &str| {
         accepted
@@ -109,8 +111,8 @@ async fn scrape(State(receiver): State<Arc<Receiver>>, headers: HeaderMap) -> Re
                     _ => return None,
                 };
                 let (quality, version) = values.filter_map(|parameter| parameter.split_once('=')).try_fold((1.0_f32, false), |(quality, exact), (name, value)| match name.trim() {
-                    "version" => (value.trim().trim_matches('"') == version).then_some((quality, true)),
-                    "q" => value.trim().parse::<f32>().ok().filter(|value| (0.0..=1.0).contains(value)).map(|weight| (weight, exact)),
+                    name if name.eq_ignore_ascii_case("version") => (value.trim().trim_matches('"') == version).then_some((quality, true)),
+                    name if name.eq_ignore_ascii_case("q") => value.trim().parse::<f32>().ok().filter(|value| (0.0..=1.0).contains(value)).map(|weight| (weight, exact)),
                     _ => Some((quality, exact)),
                 })?;
                 Some(((specificity, version), quality))
@@ -118,20 +120,21 @@ async fn scrape(State(receiver): State<Arc<Receiver>>, headers: HeaderMap) -> Re
             .max_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.total_cmp(&right.1)))
             .map_or(0.0, |(_, quality)| quality)
     };
-    let open = preference("application", "application/openmetrics-text", "1.0.0");
-    let plain = preference("text", "text/plain", "0.0.4");
-    let preferred = match (open, plain) {
-        (0.0, 0.0) if accepted.iter().next().is_some() => return Err(StatusCode::NOT_ACCEPTABLE),
-        (open, plain) if plain > open => {
-            prometheus_text::encode(&mut output, &receiver.registry).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            prometheus_text::CONTENT_TYPE
-        }
-        _ => {
-            text::encode(&mut output, &receiver.registry).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            openmetrics
+    let encode = |content_type: &'static str, format: fn(&mut String, &Registry) -> fmt::Result| {
+        let mut output = String::new();
+        match format(&mut output, &receiver.registry) {
+            Ok(()) => ([(CONTENT_TYPE, content_type)], output).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     };
-    Ok(([(CONTENT_TYPE, preferred), (VARY, "Accept")], output).into_response())
+    let open = preference("application", "application/openmetrics-text", "1.0.0");
+    let plain = preference("text", "text/plain", "0.0.4");
+    let response = match (open, plain) {
+        (0.0, 0.0) if accepted.iter().next().is_some() => StatusCode::NOT_ACCEPTABLE.into_response(),
+        (open, plain) if plain > open => encode(prometheus_text::CONTENT_TYPE, prometheus_text::encode),
+        _ => encode(openmetrics, text::encode),
+    };
+    ([(VARY, "Accept")], response).into_response()
 }
 
 async fn query(State(receiver): State<Arc<Receiver>>, Path(view): Path<View>, Query(filter): Query<Filter>) -> Result<Response, (StatusCode, String)> {
@@ -167,7 +170,7 @@ fn query_error(error: &HistoryFailure) -> (StatusCode, String) {
         HistoryFailure::Times { .. } | HistoryFailure::Trace(_) | HistoryFailure::Cursor(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, error.to_string())
+    (status, Report::new(error).to_string())
 }
 
 async fn receive(State(receiver): State<Arc<Receiver>>, Path(signal): Path<Signal>, request: Request) -> Response {
@@ -196,12 +199,15 @@ async fn store(receiver: &Receiver, signal: Signal, request: Request, format: En
     let arrived = Timestamp::now();
     let start = Instant::now();
     let slot = Arc::clone(&receiver.slots).try_acquire_owned().map_err(|_| Rejection::retry("Observation server is busy"))?;
-    let encoding = request.headers().get(CONTENT_ENCODING);
-    let compressed = match encoding.and_then(|header| header.to_str().ok()) {
-        Some(value) if value.eq_ignore_ascii_case("gzip") => true,
-        Some(value) if value.eq_ignore_ascii_case("identity") => false,
-        None if encoding.is_none() => false,
-        _ => return Err(Rejection::media("Expected gzip or identity content encoding")),
+    let mut encodings = request.headers().get_all(CONTENT_ENCODING).iter();
+    let compressed = match (encodings.next(), encodings.next()) {
+        (None, _) => false,
+        (Some(header), None) => match header.to_str().ok().map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("gzip") => true,
+            Some(value) if value.eq_ignore_ascii_case("identity") => false,
+            _ => return Err(Rejection::media("Expected gzip or identity content encoding")),
+        },
+        (Some(_), Some(_)) => return Err(Rejection::media("Expected gzip or identity content encoding")),
     };
     let encoded =
         tokio::time::timeout(receiver.limits.body_timeout, Bytes::from_request(request, receiver)).await.map_err(|_| Rejection::retry("Timed out reading the observation body"))?.map_err(|error| {
@@ -239,7 +245,7 @@ impl Receiver {
         let retained = self.history.record(&batch, arrived, None).await.map_err(|error| match error {
             HistoryFailure::TooLarge { .. } => Rejection::size(error.to_string()),
             error => {
-                tracing::error!(%error, "Could not store OTLP observations");
+                tracing::error!(error = %Report::new(error), "Could not store OTLP observations");
                 Rejection::retry("Could not store OTLP observations")
             }
         })?;
@@ -272,24 +278,35 @@ impl Rejection {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Arrival(Timestamp, Instant);
+#[derive(Clone)]
+struct Arrival {
+    at: Timestamp,
+    started: Instant,
+    received: Arc<AtomicBool>,
+}
 
 async fn receive_grpc(receiver: Arc<Receiver>, signal: Signal, mut request: Request, next: Next) -> Response {
     let labels = SignalLabel { signal: signal.into() };
     let response = match receiver.slots.try_acquire() {
         Ok(_slot) => {
-            request.extensions_mut().insert(Arrival(Timestamp::now(), Instant::now()));
-            match tokio::time::timeout(receiver.limits.body_timeout, next.run(request)).await {
+            let complete = Arc::new(AtomicBool::new(false));
+            request.extensions_mut().insert(Arrival { at: Timestamp::now(), started: Instant::now(), received: Arc::clone(&complete) });
+            let mut call = core::pin::pin!(next.run(request));
+            match tokio::time::timeout(receiver.limits.body_timeout, &mut call).await {
                 Ok(response) => response,
+                Err(_) if complete.load(Ordering::Acquire) => call.await,
                 Err(_) => tonic::Status::unavailable("Timed out receiving observations").into_http(),
             }
         }
         Err(_) => tonic::Status::unavailable("Observation server is busy").into_http(),
     };
-    response.extensions().get::<tonic::Status>().cloned().or_else(|| tonic::Status::from_header_map(response.headers())).filter(|status| status.code() != Code::Ok).into_iter().for_each(|_| {
+    let refused = response
+        .extensions()
+        .get::<tonic::Status>()
+        .map_or_else(|| tonic::Status::from_header_map(response.headers()).is_some_and(|status| status.code() != Code::Ok), |status| status.code() != Code::Ok);
+    if refused {
         receiver.refused.get_or_create(&labels).inc();
-    });
+    }
     response
 }
 
@@ -299,7 +316,9 @@ macro_rules! grpc_signals {
             #[tonic::async_trait]
             impl $service for Receiver {
                 async fn export(&self, request: tonic::Request<$request>) -> Result<tonic::Response<$reply>, tonic::Status> {
-                    let Arrival(at, started) = request.extensions().get::<Arrival>().copied().ok_or_else(|| tonic::Status::internal("Missing request arrival"))?;
+                    let Arrival { at, started, received } = request.extensions().get::<Arrival>().ok_or_else(|| tonic::Status::internal("Missing request arrival"))?;
+                    received.store(true, Ordering::Release);
+                    let (at, started) = (*at, *started);
                     self.ingest(Batch::$signal(request.into_inner()), at, started).await.map_err(|Rejection(_, code, message)| tonic::Status::new(code, message))?;
                     Ok(tonic::Response::new($reply::default()))
                 }

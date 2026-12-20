@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde::{Deserialize, Serialize};
 
+use crate::application::source::{Base, Files, Source};
 use crate::definition::{Document, Project};
+use crate::delivery::Delivery;
 use crate::environment::Environment;
-use crate::error::{Field, Refusal, Row, Subject, grouped};
+use crate::error::{By, Field, Refusal, Row, Subject, grouped};
 use crate::identity::{Kind, LOCAL, Owner, ProcessReference, Thing};
 use crate::wire::decode;
 
@@ -98,12 +100,40 @@ impl Path {
 // --- [OCCURRENCES] ---------------------------------------------------------------------
 
 #[derive(Debug)]
-pub(crate) struct Index(BTreeMap<Subject, Vec<Path>>);
+pub(crate) struct Index {
+    definitions: BTreeMap<Subject, Vec<Path>>,
+    delivery: BTreeMap<Subject, Vec<Path>>,
+    retirements: BTreeMap<Subject, Vec<Path>>,
+    build_env: BTreeMap<Subject, Vec<Path>>,
+}
 
 impl Index {
-    pub(crate) fn new(document: &Document) -> Self { Self(grouped(records(document).map(|(subject, path)| (subject, [path])))) }
+    pub(crate) fn new(document: &Document) -> Self {
+        let definitions = grouped(records(document).map(|(subject, path)| (subject, [path])));
+        let delivery = grouped(document.delivery.iter().flat_map(Delivery::targets).map(|(target, keys)| {
+            (Subject::from(target), [keys.iter().fold(Path::default().key("delivery"), |path, key| path.key(key))])
+        }));
+        let retirements = grouped(
+            document
+                .environments
+                .iter()
+                .enumerate()
+                .flat_map(|(ordinal, environment)| {
+                    Path::default().key("environments").index(ordinal).key("retireMachines").rows(&environment.retire_machines, |retired| Subject::from(&retired.machine))
+                })
+                .map(|(subject, path)| (subject, [path])),
+        );
+        let build_env = grouped(document.apps.iter().enumerate().flat_map(|(index, app)| {
+            let app_path = Path::default().key("apps").index(index);
+            base_path(&app.source, &app_path).into_iter().flat_map(move |(base, root)| {
+                let env_root = root.key("env");
+                base.environment().keys().map(move |name| (Subject::Variable { app: app.id.clone(), name: name.to_string() }, [env_root.key(name.as_ref())]))
+            })
+        }));
+        Self { definitions, delivery, retirements, build_env }
+    }
 
-    fn paths(&self, subject: &Subject) -> &[Path] { self.0.get(subject).map_or_default(Vec::as_slice) }
+    fn paths(&self, subject: &Subject) -> &[Path] { self.definitions.get(subject).map_or_default(Vec::as_slice) }
 
     pub(crate) fn locate(&self, environment: Option<&Environment>, refusal: Refusal) -> Diagnostic {
         let is_scope = |target: &Subject| matches!(target, Subject::Local | Subject::Thing { kind: Kind::Environment, .. });
@@ -117,7 +147,23 @@ impl Index {
         let selected = environment.map(|named| Subject::from(&named.id));
         let scope = scope.filter(|target| is_scope(target)).or(selected.as_ref()).map_or_else(<&[Path]>::default, |holder| self.paths(holder));
         let belongs = |path: &&Path| scope.is_empty() || scope.iter().any(|scope| path.0.starts_with(&scope.0)) || path.global();
-        let exact = self.paths(&subject).iter().filter(belongs);
+        let is_retirement = matches!(&refusal, Refusal::Unhonored { field: Field::RetireMachine, .. })
+            || matches!(
+                &refusal,
+                Refusal::Duplicate { subject: Subject::Thing { kind: Kind::Machine, .. }, by }
+                    if by.len() == NonZero::<usize>::MIN && by.iter().any(|owner| matches!(owner, Subject::Thing { kind: Kind::Environment, .. }))
+            );
+        let is_build_env = matches!(
+            (&refusal, &subject),
+            (Refusal::Unhonored { field: Field::Env(_), .. } | Refusal::Unresolved { .. }, Subject::Variable { .. })
+        ) || matches!(&refusal, Refusal::Duplicate { subject: Subject::Variable { .. }, by } if by.iter().any(|cause| *cause == Subject::Backend));
+        let sites = match &refusal {
+            Refusal::Unresolved { subject: Subject::Backend, names, .. } => self.delivery.get(names).map(Vec::as_slice),
+            _ if is_retirement => self.retirements.get(&subject).map(Vec::as_slice),
+            _ if is_build_env => self.build_env.get(&subject).map(Vec::as_slice),
+            _ => None,
+        };
+        let exact = sites.unwrap_or_else(|| self.paths(&subject)).iter().filter(belongs);
         let witnesses = duplicates
             .into_iter()
             .flat_map(|by| by.iter().filter(move |&cause| !(is_scope(cause) || by.len() == NonZero::<usize>::MIN && *cause == Subject::Backend)))
@@ -133,23 +179,51 @@ impl Index {
             None => exact.clone().min_by_key(|path| path.global()),
         }
         .or_else(fallback);
-        let related = exact.chain(witnesses).chain(target.iter().filter(belongs)).filter(|path| Some(*path) != primary).collect::<BTreeSet<_>>().into_iter().cloned().collect();
-        let path = primary.cloned().unwrap_or_default();
+        let state = matches!(refusal, Refusal::Unhonored { field: Field::Backup, by: By::Backup, .. }).then(|| Path::default().key("state"));
+        let conflicting = matches!(refusal, Refusal::Unhonored { field: Field::RetireMachine, by: By::Retired, .. }).then(|| self.paths(&subject)).unwrap_or_default();
+        let secret_setting = match (field, &subject) {
+            (Some(Field::Env(setting)), Subject::Variable { app, .. }) => self.paths(&Subject::Owner(Owner::App { app: app.clone(), key: setting.clone() })),
+            _ => &[],
+        };
+        let initial = primary.cloned().unwrap_or_default();
+        let (resolved, prefix_related) = match field {
+            Some(Field::Prefix(prefix)) => {
+                let candidates = self.paths(&Subject::Prefix(prefix.trunc()));
+                match candidates.iter().find(|candidate| candidate.0.starts_with(&initial.0)) {
+                    Some(found) => (found.clone(), [].as_slice()),
+                    None => (initial, candidates),
+                }
+            }
+            _ => (initial, [].as_slice()),
+        };
+        let related = exact
+            .chain(witnesses)
+            .chain(target.iter().filter(belongs))
+            .chain(conflicting.iter().filter(belongs))
+            .chain(secret_setting.iter().filter(belongs))
+            .chain(prefix_related.iter().filter(belongs))
+            .chain(&state)
+            .filter(|candidate| Some(*candidate) != primary)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
         let path = match field {
-            Some(Field::Prefix(prefix)) => self.paths(&Subject::Prefix(prefix.trunc())).iter().find(|candidate| candidate.0.starts_with(&path.0)).cloned().unwrap_or(path),
-            Some(Field::Postgres) if matches!(subject, Subject::Owner(_)) => path.key("postgres").key("settings"),
-            Some(Field::NatUplink) => path.key("nat").key("uplink"),
-            Some(Field::Callback) => path.key("identity").key("callback"),
-            Some(Field::Value(key)) => path.key("values").key(key.as_ref()),
-            Some(Field::Start) => path.key("keep").key("start"),
-            Some(Field::Restart) => path.key("keep").key("restart"),
-            Some(Field::Attempts) => path.key("keep").key("attempts"),
-            Some(Field::Ready) => path.key("keep").key("ready"),
-            Some(Field::Signal) => path.key("keep").key("stop").key("signal"),
-            Some(Field::Memory) => path.key("limits").key("memory"),
-            Some(Field::Cpus) => path.key("limits").key("cpus"),
-            Some(Field::Files) => path.key("limits").key("files"),
-            Some(field) => path.key(match field {
+            Some(Field::Postgres) if matches!(subject, Subject::Owner(_)) => resolved.key("postgres").key("settings"),
+            Some(Field::Structure | Field::StructureFile(_)) if matches!(subject, Subject::Owner(_)) => resolved.key("postgres").key("structure"),
+            Some(Field::NatUplink) => resolved.key("nat").key("uplink"),
+            Some(Field::Callback) => resolved.key("identity").key("callback"),
+            Some(Field::Value(key)) => resolved.key("values").key(key.as_ref()),
+            Some(Field::Program(_)) => resolved.key("command").index(0),
+            Some(Field::Start) => resolved.key("keep").key("start"),
+            Some(Field::Restart) => resolved.key("keep").key("restart"),
+            Some(Field::Attempts) => resolved.key("keep").key("attempts"),
+            Some(Field::Ready) => resolved.key("keep").key("ready"),
+            Some(Field::Signal) => resolved.key("keep").key("stop").key("signal"),
+            Some(Field::Memory) => resolved.key("limits").key("memory"),
+            Some(Field::Cpus) => resolved.key("limits").key("cpus"),
+            Some(Field::Files) => resolved.key("limits").key("files"),
+            Some(field) => resolved.key(match field {
                 Field::Nat => "nat",
                 Field::RoutePath => "path",
                 Field::Gateway => "via",
@@ -201,7 +275,7 @@ impl Index {
                 | Field::Callback
                 | Field::NatUplink => "",
             }),
-            None => path,
+            None => resolved,
         };
         Diagnostic { path, related, refusal }
     }
@@ -284,7 +358,6 @@ fn records(document: &Document) -> impl Iterator<Item = (Subject, Path)> {
         let zone = environment.zone.as_ref().map(|zone| (Subject::from(zone.id()), path.key("zone")));
         iter::once((Subject::from(&environment.id), path.clone()))
             .chain(path.key("machines").rows(&environment.machines, |machine| Subject::from(&machine.id)))
-            .chain(path.key("retireMachines").rows(&environment.retire_machines, |retired| Subject::from(&retired.machine)))
             .chain(path.key("machineAssets").rows(environment.machine_assets.assets(), |asset| Subject::MachineAsset(asset.key())))
             .chain(path.key("instances").rows(&environment.instances, |instance| Subject::from(&instance.id)))
             .chain(path.key("containers").rows(&environment.containers, |container| Subject::from(&container.id)))
@@ -307,9 +380,23 @@ fn records(document: &Document) -> impl Iterator<Item = (Subject, Path)> {
         .chain(scoped)
 }
 
+fn base_path<'document>(source: &'document Source, app_path: &Path) -> Option<(&'document Base, Path)> {
+    let (base, root) = match source {
+        Source::Base(base) => (base, app_path.key("source")),
+        Source::Files(Files { from: Some(base), .. }) => (base, app_path.key("source").key("files").key("from")),
+        Source::Files(Files { from: None, .. }) | Source::Image(_) => return None,
+    };
+    let tag = match base {
+        Base::Node(_) => "node",
+        Base::Python(_) => "python",
+        Base::Dotnet(_) => "dotnet",
+        Base::Rust(_) => "rust",
+    };
+    Some((base, root.key(tag)))
+}
+
 fn holder(subject: &Subject) -> Option<Subject> {
     match subject {
-        Subject::Zone(zone) => Some(Subject::from(zone)),
         Subject::Peering { network, .. } => Some(Subject::Network(network.clone())),
         Subject::Owner(Owner::App { app, .. }) | Subject::Variable { app, .. } | Subject::Process(ProcessReference { app, .. }) => Some(Subject::from(app)),
         Subject::Row(row) => match row.as_ref() {

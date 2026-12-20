@@ -110,6 +110,9 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
 #[case::window_past_the_last_hour(r#""window":{"weekdays":["mon"],"start":23,"end":24}"#, "environments[0].window", "`23 to 24` is not a window")]
 #[case::window_without_a_weekday(r#""window":{"weekdays":[],"start":23,"end":4}"#, "environments[0].window", "`[]` is not a window")]
 #[case::window_weekday_repeated(r#""window":{"weekdays":["sat","sat"],"start":2,"end":4}"#, "environments[0].window.weekdays", "invalid entry: found duplicate value")]
+#[case::repeated_machine(r#""machines":[@web],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:far"]}]"#, "environments[0].place[0].on", "invalid entry: found duplicate value")]
+#[case::repeated_app(r#""apps":["app:shop","app:portfolio","app:shop"]"#, "environments[0].apps", "invalid entry: found duplicate value")]
+#[case::repeated_queue(r#""instances":[{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}},{"queue":{"name":"thumbs"}}]}]"#, "environments[0].instances[0].serves", "invalid entry: found duplicate value")]
 fn invalid_environment_field_reports_what_it_rejected(#[case] fields: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(&production(fields), path, reason); }
 
 #[test]
@@ -178,8 +181,8 @@ fn maintenance_windows_open_on_the_declared_utc_weekday() -> Result<(), Box<dyn 
 // --- [CHECK]
 
 #[rstest]
-#[case::machine_outside_named_twice(
-    r#""machines":[@web],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:far"]}]"#,
+#[case::machine_outside_the_environment(
+    r#""machines":[@web],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:web"]}]"#,
     || Ok(vec![unresolved(row(Thing::Process(process("portfolio", "work")?)), thing(Kind::Machine, "far")?, production_id()?)])
 )]
 #[case::container_the_environment_lacks(
@@ -223,7 +226,7 @@ fn place_row_breaking_a_rule_is_refused_by_its_row(#[case] fields: &str, #[case]
 }
 
 #[rstest]
-#[case::app_apps_names_twice_and_the_backend_lacks(r#""apps":["app:shop","app:portfolio","app:shop"]"#, || Ok(vec![unresolved(production_id()?, thing(Kind::App, "shop")?, Subject::Backend)]))]
+#[case::app_apps_names_and_the_backend_lacks(r#""apps":["app:shop","app:portfolio"]"#, || Ok(vec![unresolved(production_id()?, thing(Kind::App, "shop")?, Subject::Backend)]))]
 #[case::app_serves_names_and_the_backend_lacks(
     r#""instances":[{"part":"postgres","id":"instance:jobs","serves":["app:shop"]}]"#,
     || Ok(vec![unresolved(thing(Kind::Instance, "jobs")?, thing(Kind::App, "shop")?, Subject::Backend)])
@@ -232,8 +235,8 @@ fn place_row_breaking_a_rule_is_refused_by_its_row(#[case] fields: &str, #[case]
     r#""apps":["app:docs"],"instances":[{"part":"postgres","id":"instance:jobs","serves":["app:portfolio"]}]"#,
     || Ok(vec![unresolved(thing(Kind::Instance, "jobs")?, thing(Kind::App, "portfolio")?, production_id()?)])
 )]
-#[case::queue_no_app_requests_named_twice(
-    r#""instances":[{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}},{"queue":{"name":"thumbs"}}]}]"#,
+#[case::queue_no_app_requests(
+    r#""instances":[{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"thumbs"}},{"queue":{"name":"uploads"}}]}]"#,
     || Ok(vec![unresolved(thing(Kind::Instance, "jobs")?, Subject::Owner(Owner::Backend { name: name("thumbs")? }), Subject::Backend)])
 )]
 #[case::instance_twice_of_two_parts(
@@ -412,7 +415,7 @@ fn conflicting_public_hosts_locate_the_routes_across_environments() -> Result<()
 fn route_addresses_respect_the_total_dns_name_limit() -> Result<(), Box<dyn core::error::Error>> {
     let subdomain = "a".repeat(63);
     let zone = format!("{}.{}.{}", "b".repeat(63), "c".repeat(63), "d".repeat(61));
-    let declaration = |zone: &str| production(&format!(r#""routes":[{{"target":"identity","subdomain":"{subdomain}","zone":{{"externalZone":{{"id":"zone:{zone}"}}}}}}]"#));
+    let declaration = |domain: &str| production(&format!(r#""routes":[{{"target":"identity","subdomain":"{subdomain}","zone":{{"externalZone":{{"id":"zone:{domain}"}}}}}}]"#));
     let accepted = project(&declaration(&zone))?;
     let environment = accepted.environment(&Name::try_new("production")?).ok_or("production")?;
     let route = environment.routes.first().ok_or("the route")?;

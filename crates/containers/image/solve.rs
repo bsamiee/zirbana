@@ -3,6 +3,7 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::pin::pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use bollard_buildkit_proto::moby::buildkit::v1::control_client::ControlClient;
@@ -83,9 +84,14 @@ pub async fn build(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError>
         Some(context) => match context.await? {
             Some(context) => {
                 let opened = identifier();
+                let shared = if snapshot.prefix.as_os_str().is_empty() {
+                    snapshot.tree.to_string()
+                } else {
+                    hash(&[snapshot.tree.as_bytes(), b"\0".as_slice(), snapshot.prefix.as_os_str().as_encoded_bytes()].concat()).to_string()
+                };
                 let source = SourceOp {
                     identifier: format!("local://{BUILD_INPUT}"),
-                    attrs: BTreeMap::from([("local.session".to_owned(), opened.clone()), ("local.sharedkeyhint".to_owned(), snapshot.tree.to_string())]),
+                    attrs: BTreeMap::from([("local.session".to_owned(), opened.clone()), ("local.sharedkeyhint".to_owned(), shared)]),
                 };
                 let attributes = iter::chain(attributes, [(format!("context:{BUILD_INPUT}"), format!("input:{BUILD_INPUT}"))]);
                 let options = Some((opened.as_str(), definition(op::Op::Source(source), &["source.local", "source.local.sessionid", "source.local.sharedkeyhint"])));
@@ -222,19 +228,32 @@ pub async fn request(docker: &Docker, name: &str, mut request: SolveRequest) -> 
         let status = StatusRequest { r#ref: request.r#ref.clone() };
         let mut logs = HashMap::<String, Vec<u8>>::new();
         let mut latest = String::new();
-        let mut failure = None;
+        let mut failures = Vec::new();
         let mut update = |StatusResponse { vertexes, logs: chunks, warnings, .. }: StatusResponse| {
             const LIMIT: usize = 64 * 1024;
-            failure = vertexes.into_iter().find(|vertex| !vertex.error.is_empty()).map(|vertex| vertex.digest).or_else(|| failure.take());
+            vertexes
+                .into_iter()
+                .filter(|vertex| !vertex.error.is_empty() && !matches!(vertex.error.as_str(), "canceled" | "context canceled"))
+                .for_each(|vertex| {
+                    if !failures.contains(&vertex.digest) {
+                        failures.push(vertex.digest);
+                    }
+                });
             warnings.iter().for_each(|warning| tracing::warn!(build = name, vertex = %warning.vertex, "{}", String::from_utf8_lossy(&warning.short)));
-            chunks.into_iter().filter(|log| !log.msg.trim_ascii().is_empty()).for_each(|log| {
-                tracing::info!(build = name, vertex = %log.vertex, stream = log.stream, "{}", String::from_utf8_lossy(&log.msg).trim_end());
-                let output = logs.entry(log.vertex.clone()).or_default();
-                let skip = log.msg.len().saturating_sub(LIMIT);
-                let bytes = log.msg.into_iter().skip(skip);
-                drop(output.drain(..(output.len() + bytes.len()).saturating_sub(LIMIT)));
-                output.extend(bytes);
-                latest = log.vertex;
+            chunks.into_iter().for_each(|log| {
+                let blank = log.msg.trim_ascii().is_empty();
+                let output = match (blank, logs.entry(log.vertex)) {
+                    (true, Entry::Vacant(_)) => return,
+                    (true, Entry::Occupied(entry)) => entry.into_mut(),
+                    (false, entry) => {
+                        tracing::info!(build = name, vertex = %entry.key(), stream = log.stream, "{}", String::from_utf8_lossy(&log.msg).trim_end());
+                        latest.clone_from(entry.key());
+                        entry.or_default()
+                    }
+                };
+                let tail = log.msg.get(log.msg.len().saturating_sub(LIMIT)..).unwrap_or_default();
+                drop(output.drain(..(output.len() + tail.len()).saturating_sub(LIMIT)));
+                output.extend_from_slice(tail);
             });
         };
         let mut receive = |received| match received {
@@ -268,7 +287,7 @@ pub async fn request(docker: &Docker, name: &str, mut request: SolveRequest) -> 
             }
         };
         answer.map(tonic::Response::into_inner).map_err(|source| {
-            let diagnose = failure.as_ref().and_then(|vertex| logs.get(vertex)).or_else(|| logs.get(&latest));
+            let diagnose = failures.iter().find_map(|vertex| logs.get(vertex)).or_else(|| logs.get(&latest));
             let output = String::from_utf8_lossy(diagnose.map_or(&[], Vec::as_slice)).trim_end().into();
             ImageError::Unsolved { name: name.to_owned(), output, source: Box::new(source) }
         })

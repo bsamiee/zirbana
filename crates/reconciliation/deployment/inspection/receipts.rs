@@ -55,10 +55,9 @@ pub(super) fn recorded(state: &Snapshot, id: &OperationId, entry: &Operation) ->
         (OperationTarget::Task { .. } | OperationTarget::Seed { .. }, OperationAction::Run, Some(NativeReceipt::Task { exit: Some(code), .. })) if *code != 0 => Some(exit_outcome(*code, None)),
         (OperationTarget::Machine(machine), OperationAction::Adopt, Some(NativeReceipt::Machine { identity, action: None })) => {
             let name = machine.name();
-            let provider = state.servers.get(name).filter(|allocation| allocation.operation.as_ref() == Some(id));
-            let retained = match (provider, state.hosts.get(name)) {
-                (Some(allocation), _) => allocation.immutable_id.as_ref() == Some(identity),
-                (None, key) => key == Some(identity),
+            let retained = match state.servers.get(name) {
+                Some(allocation) => allocation.operation.as_ref() == Some(id) && allocation.immutable_id.as_ref() == Some(identity),
+                None => state.hosts.get(name) == Some(identity),
             };
             retained.then_some(OperationOutcome::Applied)
         }
@@ -112,19 +111,31 @@ async fn task(
     };
     let labels = container.config.as_ref().and_then(|config| config.labels.as_ref());
     let reference = ProcessReference { app: app.clone(), process: process.clone() }.hostname().to_string();
-    let owned = belongs(labels, project) && labelled(labels, Label::Name) == Some(name.as_str()) && labelled(labels, Label::Application) == Some(reference.as_str());
+    let matches_owner = belongs(labels, project) && labelled(labels, Label::Name) == Some(name.as_str()) && labelled(labels, Label::Application) == Some(reference.as_str());
     let final_image = container.image.as_deref();
     let at = entry.machine().map(Id::name);
-    let artifacts = || state.journal().iter().filter(|(key, _)| key.revision == id.revision);
-    let mut replicas = artifacts().filter(|(key, _)| matches!(&key.target, OperationTarget::ArtifactReplica { app: owner, at: machine, .. } if owner == app && Some(machine) == at)).peekable();
-    let matches_image = |(_, image): (_, &Operation)| image.receipts().iter().any(|receipt| matches!(receipt, NativeReceipt::Artifact { digest } if Some(digest.as_ref()) == final_image));
-    let artifact = match replicas.peek() {
-        Some(_) => replicas.any(matches_image),
-        None => artifacts().filter(|(key, _)| matches!(&key.target, OperationTarget::Artifact { app: owner, .. } if owner == app)).any(matches_image),
+    let is_seed = matches!(id.target, OperationTarget::Seed { .. });
+    let matches_image = |image: &Operation| image.receipts().iter().any(|receipt| matches!(receipt, NativeReceipt::Artifact { digest } if Some(digest.as_ref()) == final_image));
+    let matches_revision = |entries: &[(OperationId, Operation)]| {
+        let mut replicas = entries.iter().filter(|(key, _)| matches!(&key.target, OperationTarget::ArtifactReplica { app: owner, at: machine, .. } if owner == app && Some(machine) == at)).peekable();
+        match replicas.peek() {
+            Some(_) => replicas.any(|(_, image)| matches_image(image)),
+            None => entries.iter().filter(|(key, _)| matches!(&key.target, OperationTarget::Artifact { app: owner, .. } if owner == app)).any(|(_, image)| matches_image(image)),
+        }
     };
-    match (owned, expected, container.id, artifact, container.state) {
-        (true, expected, Some(container), artifact, Some(state)) if expected.map_or(artifact, |expected| expected == container) => match (state.status, state.exit_code) {
-            (Some(ContainerStateStatusEnum::EXITED), Some(code)) => Ok(Evidence::Exited { container, code, message: state.error }),
+    let artifact = state
+        .journal()
+        .releases()
+        .filter(|(revision, _)| *revision == id.revision || (is_seed && revision.at >= id.revision.at))
+        .any(|(_, entries)| matches_revision(entries));
+    match (matches_owner, expected, container.id, artifact, container.state) {
+        (true, expected, Some(container), artifact, Some(status)) if expected.map_or(artifact, |expected| expected == container) => match (status.status, status.exit_code) {
+            (Some(ContainerStateStatusEnum::EXITED), Some(code)) => {
+                let message = (status.oom_killed == Some(true))
+                    .then(|| "Docker killed the process after it ran out of memory".to_owned())
+                    .or_else(|| status.error.filter(|error| !error.is_empty()));
+                Ok(Evidence::Exited { container, code, message })
+            }
             _ => Ok(Evidence::Pending("the native task has no final exit status")),
         },
         _ => Ok(Evidence::Pending("the native container does not match the recorded task and artifact")),

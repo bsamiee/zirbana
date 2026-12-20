@@ -3,8 +3,8 @@ use core::num::NonZero;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::machine::assets::{AddressFamily, DiskPlacement, DiskSlot};
-use zirbana_document::machine::{Capacity, ProviderLocation, ProviderScope};
+use zirbana_document::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot};
+use zirbana_document::machine::{Capacity, ProviderScope};
 use zirbana_document::measure::Size;
 use zirbana_document::names::VariableName;
 
@@ -164,20 +164,10 @@ impl<'definition> Assets<'definition> {
     }
 
     #[must_use]
-    pub fn accepts(&self, capacity: &Capacity) -> bool {
-        use ProviderLocation::{Aws, Azure, Digitalocean, Google, Incus};
-
-        let selected = self.capacity.provider_scope().map(|scope| scope.location);
-        let destination = capacity.provider_scope().map(|scope| scope.location);
-        match (selected, destination) {
-            (Some(Aws { region, .. }), Some(Aws { region: target, .. })) => region == target,
-            (Some(Azure { subscription, region, .. }), Some(Azure { subscription: target, region: location, .. })) =>
-                subscription.eq_ignore_ascii_case(target) && region.eq_ignore_ascii_case(location),
-            (Some(Digitalocean { region }), Some(Digitalocean { region: target })) => region.zip(target).is_none_or(|(region, target)| region == target),
-            (Some(Google { project, zone }), Some(Google { project: target, zone: location })) => project == target && zone == location,
-            (Some(Incus { endpoint, project }), Some(Incus { endpoint: target, project: location })) => endpoint == target && project == location,
-            _ => false,
-        }
+    pub fn accepts(&self, capacity: &Capacity, asset: &Asset, credential: Option<&VariableName>) -> bool {
+        self.scope().0.zip(capacity.provider_scope()).is_some_and(|(source, target)| {
+            source.credential == credential.or(target.credential) && asset.compatible_with(source.location, target.location)
+        })
     }
 
     #[must_use]

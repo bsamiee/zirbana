@@ -68,6 +68,13 @@ pub enum Cancel {
 pub enum DriverError {
     #[error("{owner} requests a {category} without a provisioning driver")]
     Unshared { owner: Owner, category: Category },
+    #[error("could not apply schema {schema} in database {database}{}", match completed.as_slice() {
+        [] => String::new(),
+        names => format!(" after applying {}", names.iter().format(", ")),
+    })]
+    SchemaApply { database: String, schema: String, completed: Vec<String>, #[source] source: Box<Self> },
+    #[error("the PostgreSQL helper also failed to close: {}", Report::new(cleanup.as_ref()))]
+    HelperCleanup { #[source] source: Box<Self>, cleanup: Box<DockerError> },
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
@@ -209,10 +216,18 @@ impl DeploymentError {
 
     #[must_use]
     pub fn recovery(&self) -> Option<Recovery<'_>> {
+        fn store(error: &StateFailure) -> Option<Recovery<'_>> {
+            match error {
+                StateFailure::Held { unit, .. } => Some(Recovery::Unlock(unit)),
+                StateFailure::Changed { .. } | StateFailure::Stale { .. } => Some(Recovery::Replan),
+                StateFailure::Occupied { .. } | StateFailure::Operation { .. } | StateFailure::ImportUnconfirmed { .. } => Some(Recovery::InspectState),
+                StateFailure::Independent(errors) => errors.iter().find_map(store),
+                StateFailure::Unreleased { source, release } => store(source).or_else(|| store(release)),
+                _ => None,
+            }
+        }
         match self {
-            Self::Store(StateFailure::Held { unit, .. }) => Some(Recovery::Unlock(unit)),
-            Self::Store(StateFailure::Changed { .. } | StateFailure::Stale { .. }) => Some(Recovery::Replan),
-            Self::Store(StateFailure::Occupied { .. } | StateFailure::Operation { .. } | StateFailure::ImportUnconfirmed { .. }) => Some(Recovery::InspectState),
+            Self::Store(error) => store(error),
             Self::Retirement(error) => match error.as_ref() {
                 retirement::RemovalError::ProviderPending => Some(Recovery::ResumeRetirement),
                 retirement::RemovalError::Drift | retirement::RemovalError::DifferentEngine { .. } => Some(Recovery::Replan),
@@ -220,6 +235,7 @@ impl DeploymentError {
                 _ => None,
             },
             Self::Backup(continuity::BackupError::Missing { .. } | continuity::BackupError::Independent(_)) => Some(Recovery::VerifyBackup),
+            Self::Applications(errors) => errors.iter().find_map(|error| error.source.recovery()),
             Self::Machines(errors) | Self::Networks(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Assets(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Observations(errors) => errors.iter().find_map(Self::recovery),
@@ -282,9 +298,10 @@ where DriverError: From<E>
     fn from(value: NEVec<E>) -> Self { Self::Driver(value.into_nonempty_iter().map(DriverError::from).collect()) }
 }
 
-impl From<DeploymentError> for ExitCode {
-    fn from(value: DeploymentError) -> Self {
-        let driver = |error: &DriverError| match error {
+impl From<&DriverError> for ExitCode {
+    fn from(error: &DriverError) -> Self {
+        match error {
+            DriverError::SchemaApply { source, .. } | DriverError::HelperCleanup { source, .. } => source.as_ref().into(),
             DriverError::Unshared { .. } => Self::Unavailable,
             DriverError::Plan(_) => Self::DataErr,
             DriverError::Docker(source) => source.into(),
@@ -293,7 +310,12 @@ impl From<DeploymentError> for ExitCode {
             DriverError::Machine(error) => error.into(),
             DriverError::Shares(source) => source.into(),
             DriverError::Io(source) => source.kind().into(),
-        };
+        }
+    }
+}
+
+impl From<DeploymentError> for ExitCode {
+    fn from(value: DeploymentError) -> Self {
         match value {
             DeploymentError::Io { operation: Operation::Signal | Operation::Run, source }
             | DeploymentError::File(source) => source.into(),
@@ -317,7 +339,7 @@ impl From<DeploymentError> for ExitCode {
             DeploymentError::Decode(_) | DeploymentError::Rollback(_) | DeploymentError::AppOption { .. } | DeploymentError::Unsupported { .. } | DeploymentError::Refused { .. } | DeploymentError::Unexposed { .. } =>
                 Self::DataErr,
             DeploymentError::Session { .. } => Self::Protocol,
-            DeploymentError::Driver(errors) => driver(errors.first()),
+            DeploymentError::Driver(errors) => errors.first().into(),
             DeploymentError::Observations(errors) => Self::from(errors.into_nonempty_iter().next().0),
             DeploymentError::Cleanup { source, .. } => (*source).into(),
             DeploymentError::Networks(errors) | DeploymentError::Machines(errors) => {

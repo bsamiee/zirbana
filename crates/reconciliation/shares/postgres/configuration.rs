@@ -34,7 +34,7 @@ const LIBRARIES: &str = r"SELECT DISTINCT pg_catalog.format('LOAD %L',
     JOIN pg_catalog.pg_depend ON refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND refobjid = pg_extension.oid AND deptype = 'e'
     JOIN pg_catalog.pg_proc ON classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND objid = pg_proc.oid
     JOIN pg_catalog.pg_language ON pg_language.oid = prolang AND lanname = 'c'
-    WHERE extname::text = ANY($1) AND pg_proc.probin IS NOT NULL
+    WHERE pg_proc.probin IS NOT NULL AND (extname::text = ANY($1)) = $2
     ORDER BY 1";
 
 const CANONICAL: &str = "WITH original AS MATERIALIZED (
@@ -78,21 +78,23 @@ async fn scoped<'declared>(connection: &mut PgConnection, database: &str, settin
     let known = async |session: &mut PgConnection| {
         sqlx::query_as::<_, (String, String)>(SETTINGS).bind(declarations.keys().map(String::as_str).bind_iter()).fetch_all(session).await.map(|rows| rows.into_iter().collect::<BTreeMap<_, _>>())
     };
-    let catalog = known(connection).await.map_err(&rejected)?;
+    let mut catalog = known(connection).await.map_err(&rejected)?;
     let namespaces = declarations.keys().filter(|&name| !catalog.contains_key(name)).filter_map(|name| name.split_once('.').map(|(namespace, _)| namespace)).collect::<BTreeSet<_>>();
-    let catalog = if namespaces.is_empty() {
-        catalog
-    } else {
-        let libraries = sqlx::query_scalar::<_, String>(LIBRARIES).bind(namespaces.into_iter().bind_iter()).fetch_all(&mut *connection).await.map_err(&rejected)?;
-        if libraries.is_empty() {
-            catalog
-        } else {
+    if !namespaces.is_empty() {
+        for matched in [true, false] {
+            let libraries = sqlx::query_scalar::<_, String>(LIBRARIES).bind(namespaces.iter().copied().bind_iter()).bind(matched).fetch_all(&mut *connection).await.map_err(&rejected)?;
+            let loaded = !libraries.is_empty();
             for load in libraries {
                 sqlx::raw_sql(AssertSqlSafe(load)).execute(&mut *connection).await.map_err(&rejected)?;
             }
-            known(connection).await.map_err(rejected)?
+            if loaded {
+                catalog = known(connection).await.map_err(&rejected)?;
+            }
+            if !declarations.keys().any(|name| name.contains('.') && !catalog.contains_key(name)) {
+                break;
+            }
         }
-    };
+    }
     let (usable, unavailable): (BTreeMap<_, _>, Vec<_>) = declarations
         .into_iter()
         .map(|(name, value)| {
@@ -178,10 +180,10 @@ pub(super) async fn configured(connection: &mut PgConnection, database: &str, se
         issued(&mut transaction, default).await.map_err(&rejected)?;
     }
     for (name, value) in desired.into_iter().filter(|(name, value)| current.get(name) != Some(value)) {
-        let statement = match (name.as_str(), scopes.get(&name)) {
-            ("default_transaction_read_only" | "statement_timeout" | "lock_timeout" | "transaction_timeout" | "idle_in_transaction_session_timeout" | "idle_session_timeout", _) =>
-                sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I SET %I TO %L', $1::text, $2::text, $3::text)").bind(database).bind(name).bind(value),
-            (_, Some((_, Scope::Session))) => sqlx::query_scalar(APPLY).bind(database).bind(name).bind(value),
+        let statement = match scopes.get(&name) {
+            Some((_, Scope::Session))
+                if !matches!(name.as_str(), "default_transaction_read_only" | "statement_timeout" | "lock_timeout" | "transaction_timeout" | "idle_in_transaction_session_timeout" | "idle_session_timeout") =>
+                sqlx::query_scalar(APPLY).bind(database).bind(name).bind(value),
             _ => sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I SET %I TO %L', $1::text, $2::text, $3::text)").bind(database).bind(name).bind(value),
         };
         issued(&mut transaction, statement).await.map_err(&rejected)?;
@@ -228,7 +230,7 @@ pub(super) async fn pending(connection: &mut PgConnection, database: &str, waiti
 
 pub const OBSERVE: &str = "
 WITH files AS MATERIALIZED (SELECT * FROM pg_catalog.pg_file_settings),
-managed AS (SELECT lower(name) AS key, setting FROM files
+managed AS (SELECT lower(name) AS key, setting, applied FROM files
     WHERE sourcefile = current_setting('config_file') AND name IS NOT NULL AND setting IS NOT NULL)
 SELECT json_build_object(
     'system', (pg_control_system()).system_identifier,
@@ -236,7 +238,7 @@ SELECT json_build_object(
     'contexts', (SELECT json_object_agg(lower(name), context) FROM pg_settings),
     'overrides', coalesce((SELECT json_agg(lower(name)) FROM files WHERE sourcefile = current_setting('data_directory') || '/postgresql.auto.conf' AND name IS NOT NULL), '[]'),
     'pending', coalesce((SELECT json_agg(lower(name)) FROM pg_settings WHERE pending_restart), '[]'),
-    'loaded', coalesce((SELECT setting = current_setting('zirbana.revision', true) FROM managed WHERE key = 'zirbana.revision'), false)
+    'loaded', coalesce((SELECT bool_and(setting = current_setting('zirbana.revision', true) AND applied) FROM managed WHERE key = 'zirbana.revision'), false)
         AND NOT EXISTS (SELECT FROM files WHERE error IS NOT NULL)
 )";
 
@@ -318,9 +320,11 @@ impl ServerSettings {
             .collect();
         NEVec::try_from_vec(unsupported).map_or(Ok(()), |settings| Err(ShareFailure::UnavailableSettings { server: server.to_owned(), settings }))?;
         let (reload, mut restart): (BTreeSet<_>, _) = changed.cloned().partition(|name| {
-            contexts.get(name).is_some_and(|context| *context != Context::Postmaster)
-                && !matches!(name.as_str(), "session_preload_libraries" | "local_preload_libraries")
-                && !Installation::worker_restart_settings().contains(&name.as_str())
+            let reloadable = match contexts.get(name) {
+                Some(context) => *context != Context::Postmaster,
+                None => name.contains('.'),
+            };
+            reloadable && !matches!(name.as_str(), "session_preload_libraries" | "local_preload_libraries") && !Installation::worker_restart_settings().contains(&name.as_str())
         });
         let reconnect = reload.iter().filter(|name| matches!(contexts.get(*name), Some(Context::Backend | Context::SuperuserBackend))).cloned().collect();
         pending.append(&mut restart);

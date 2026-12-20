@@ -28,8 +28,8 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
                 .args(args),
         )?;
         assert_eq!((ExitCode::try_from(output.status), output.stderr.as_slice()), (Ok(ExitCode::Ok), b"".as_slice()), "{args:?}");
-        let mut report: serde_json::Map<String, Value> = serde_json::from_slice(&output.stdout)?;
-        let evaluated: Timestamp = serde_json::from_value(report.remove("evaluated_at").ok_or("the report omitted its evaluation time")?)?;
+        let mut report: serde_json::Map<String, Value> = zirbana_document::wire::read(&output.stdout)?;
+        let evaluated: Timestamp = serde_path_to_error::deserialize(report.remove("evaluated_at").ok_or("the report omitted its evaluation time")?)?;
         assert!(evaluated >= through.parse()?, "a historical objective was evaluated at {evaluated}");
         Ok(Value::Object(report))
     };
@@ -60,7 +60,7 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
             Ok::<_, Box<dyn Error>>(LogRecord {
                 time_unix_nano: u64::try_from(at.parse::<Timestamp>()?.as_nanosecond())?,
                 event_name: "probe.http".to_owned(),
-                attributes: [attribute("probe.vantage", vantage)].into_iter().chain(cause.map(|cause| attribute("error.type", cause))).collect(),
+                attributes: core::iter::once(attribute("probe.vantage", vantage)).chain(cause.map(|cause| attribute("error.type", cause))).collect(),
                 ..LogRecord::default()
             })
         })
@@ -78,8 +78,9 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
     let retained = History::open(&path, retention()).await?.record(&sample, Timestamp::now(), None).await?;
     assert!(retained.sequence.is_some(), "recorded probe samples must reach the history");
 
+    let uncertain = objective(&["--target", "0.75", "--window", "4m"])?;
     assert_eq!(
-        objective(&["--target", "0.75", "--window", "4m"])?,
+        uncertain,
         json!({
             "probe": probe,
             "through": through,
@@ -88,7 +89,7 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
             "every": { "secs": 60, "nanos": 0 },
             "measured": { "expected": 4, "available": 1, "failed": 1 },
             "availability": 0.5,
-            "met": false,
+            "met": null,
             "spent": 1.0,
             "outages": [{
                 "began": began,
@@ -98,7 +99,8 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
             }],
             "alerts": []
         }),
-        "the objective uses only its declared vantage and reports the observed recovery"
+        "the observed outage is recorded, but missing slots could still bring availability to 75%"
     );
+    assert_eq!(objective(&["--target", "0.76", "--window", "4m"])?.get("met"), Some(&json!(false)), "one failed slot makes any target above 75% impossible");
     Ok(())
 }

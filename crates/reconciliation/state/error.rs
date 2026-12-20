@@ -62,7 +62,7 @@ pub enum StateFailure {
     Stale { expected: StateBasis, actual: StateBasis },
     #[error("cannot record {id}: {issue}")]
     Operation { id: Box<OperationId>, issue: JournalConflict },
-    #[error("the state claim could not be released after the operation failed: {release}")]
+    #[error("the state claim could not be released after the operation failed: {}", Report::new(release.as_ref()))]
     Unreleased { source: Box<Self>, release: Box<Self> },
     #[error("`{bucket}` does not implement the conditional PutObject required for remote state")]
     Unconditional { bucket: String },
@@ -105,9 +105,10 @@ pub enum StateFailure {
 impl StateFailure {
     pub(crate) fn write_uncertain(&self) -> bool {
         match self {
-            Self::Untagged { .. } => true,
-            Self::Answered { status, .. } => status.is_server_error(),
-            Self::Exchanged { source, .. } => matches!(**source, SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) | SdkError::ResponseError(_)),
+            Self::Independent(_) | Self::Untagged { .. } | Self::ImportUnconfirmed { .. } => true,
+            Self::Unreleased { source, .. } => source.write_uncertain(),
+            Self::Answered { status, .. } => status.is_server_error() && !matches!(*status, StatusCode::NOT_IMPLEMENTED | StatusCode::HTTP_VERSION_NOT_SUPPORTED),
+            Self::Exchanged { source, .. } => !matches!(**source, SdkError::ConstructionFailure(_) | SdkError::ServiceError(_)),
             _ => false,
         }
     }
@@ -133,7 +134,8 @@ impl From<&StateFailure> for ExitCode {
             | StateFailure::Stale { .. }
             | StateFailure::FileHeld { .. }
             | StateFailure::Recorded { .. }
-            | StateFailure::PendingRelease { .. } => Self::TempFail,
+            | StateFailure::PendingRelease { .. }
+            | StateFailure::Answered { status: StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED, .. } => Self::TempFail,
             StateFailure::Unreleased { source, .. } | StateFailure::ImportUnconfirmed { source, .. } => source.as_ref().into(),
             StateFailure::Setting { .. } | StateFailure::EmptyKey | StateFailure::InvalidKey { .. } => Self::Config,
             StateFailure::Answered { status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, .. } => Self::NoPerm,
@@ -174,6 +176,8 @@ pub enum JournalConflict {
     Missing,
     #[error("recover pending request {request} for {prior} before changing this resource")]
     Pending { request: Uuid, prior: Box<OperationId> },
+    #[error("the revision identifier was already used with a different start time")]
+    Revision,
     #[error("the operation was accepted for a different machine")]
     Placement,
     #[error("the receipt conflicts with the recorded evidence or the operation target")]

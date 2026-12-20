@@ -8,7 +8,7 @@ use std::thread;
 
 use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::signal::unix::{self, SignalKind, signal};
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
@@ -160,21 +160,25 @@ impl Run {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn store(backend: &Name, bucket: &Bucket, held: &std::collections::BTreeMap<String, SecretString>) -> Result<Store, DeploymentError> {
-    if matches!(bucket, Bucket::Backblaze(_)) {
+    if !bucket.supports_conditional_writes() {
         return Err(StateFailure::Unconditional { bucket: bucket.name().to_owned() }.into());
     }
 
     let credentials = bucket
         .variables()
         .filter_map(|variable| {
-            let value = held.get(variable.as_ref()).cloned().or_else(|| std::env::var(variable.as_ref()).ok().filter(|value| !value.is_empty()).map(SecretString::from))?;
+            let value = held
+                .get(variable.as_ref())
+                .filter(|value| !value.expose_secret().is_empty())
+                .cloned()
+                .or_else(|| std::env::var(variable.as_ref()).ok().filter(|value| !value.is_empty()).map(SecretString::from))?;
             Some((variable.into_owned(), value))
         })
         .collect();
     let accounts = zirbana_vendors::account::Accounts::new(&credentials, true);
     let client = zirbana_vendors::objects::store(bucket, &accounts).await?.connect();
     let name = bucket.name();
-    client.config().region().ok_or_else(|| StateFailure::Setting { bucket: name.to_owned(), variable: "AWS_REGION".into() })?;
+    client.config().region().filter(|region| !region.as_ref().is_empty()).ok_or_else(|| StateFailure::Setting { bucket: name.to_owned(), variable: "AWS_REGION".into() })?;
     Ok(Store::from_client(backend.clone(), name.to_owned(), &client))
 }
 
@@ -201,7 +205,7 @@ pub fn tried(lock: &Path, take: fn(&fs_err::File) -> Result<(), TryLockError>) -
 }
 
 fn opened(lock: &Path) -> io::Result<fs_err::File> {
-    lock.parent().map(fs_err::create_dir_all).transpose()?;
+    lock.parent().filter(|parent| !parent.as_os_str().is_empty()).map(fs_err::create_dir_all).transpose()?;
     fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(lock)
 }
 

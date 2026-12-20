@@ -137,6 +137,14 @@ fn derived(category: Category, owner: Option<&Owner>) -> Result<Name, Refusal> {
     Name::derived(&service, &claim, (category == Category::RelationalDatabase).then_some(zirbana_document::catalog::postgres::POOLER))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ShareNamespace<'instance> {
+    Instance(&'instance Name),
+    AwsObjectStorage,
+    DigitaloceanSpaces(&'instance str),
+    Vendor(&'instance Form),
+}
+
 pub(crate) fn collisions<P: InstanceForm>(instances: &[Instance<P>], within: &Subject) -> impl Iterator<Item = Refusal> {
     let claims = instances.iter().flat_map(|instance| {
         let name = instance.name();
@@ -147,13 +155,18 @@ pub(crate) fn collisions<P: InstanceForm>(instances: &[Instance<P>], within: &Su
     let (claims, invalid): (Vec<_>, Vec<_>) = claims.partition_result();
     let duplicates = repeated(claims).into_iter().map(|(name, by)| Refusal::Duplicate { subject: Subject::Thing { kind: Kind::Instance, name }, by });
     let spellings = instances.iter().flat_map(|instance| {
-        let namespace = instance.placed.vendor().filter(|_| instance.category == Category::ObjectStorage).map_or(itertools::Either::Left(instance.name()), itertools::Either::Right);
+        let namespace = match instance.placed.vendor().filter(|_| instance.category == Category::ObjectStorage) {
+            Some(Form::AwsObjectStorage(_)) => ShareNamespace::AwsObjectStorage,
+            Some(Form::DigitaloceanSpaces(spaces)) => ShareNamespace::DigitaloceanSpaces(spaces.region.as_str()),
+            Some(vendor) => ShareNamespace::Vendor(vendor),
+            None => ShareNamespace::Instance(instance.name()),
+        };
         instance.shares.iter().map(move |share| ((namespace, &share.spelling), Subject::Owner(share.owner.clone())))
     });
     let duplicate_shares = repeated(spellings).into_iter().map(|((namespace, _), by)| {
         let subject = match namespace {
-            itertools::Either::Left(name) => Subject::Thing { kind: Kind::Instance, name: name.clone() },
-            itertools::Either::Right(_) => within.clone(),
+            ShareNamespace::Instance(name) => Subject::Thing { kind: Kind::Instance, name: name.clone() },
+            ShareNamespace::AwsObjectStorage | ShareNamespace::DigitaloceanSpaces(_) | ShareNamespace::Vendor(_) => within.clone(),
         };
         Refusal::Duplicate { subject, by }
     });
@@ -277,7 +290,7 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         let mut matching = specific.into_iter().flatten().chain(general.into_iter().flatten()).copied();
         let placing = matching.next();
         if matching.next().is_some() {
-            return Err(refuse(Field::Place, By::Ambiguous));
+            return (None, Err(refuse(Field::Place, By::Ambiguous)));
         }
         let hosted = match placing {
             Some(Place { on: Some(On::Form(form)), .. }) => Some(form),
@@ -294,14 +307,16 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         let copies = placing.and_then(|row| row.replicas).filter(|count| hosted.is_some() && count.get() > 1).map(|_| refuse(Field::Replicas, By::Copies));
         let instance = landing.and_then(|form| Instance::new(stated.map(|instance| instance.id.clone()), category, held, Placed { form, major, r#move }).map_err(|error| vec![error]));
         let refused = iter::chain(uncataloged, unformed).chain(copies).flatten().collect::<Vec<_>>();
-        match refused.as_slice() {
+        let result = match refused.as_slice() {
             [] => instance,
             _ => Err(refused.into_iter().chain(instance.err().into_iter().flatten()).collect()),
-        }
+        };
+        (hosted.is_none().then_some((category, member)), result)
     });
-    let (instances, placing): (Vec<_>, Vec<_>) = placed.partition_result();
-    let selected = |override_value: &MemberOverride| instances.iter().any(|instance| instance.placed.member().is_some_and(|member| override_value.targets().contains(&(instance.category, member))));
-    let dropped = environment.members.iter().filter(|value| !selected(value)).filter_map(|value| {
+    let (machine_members, instances): (Vec<_>, Vec<_>) = placed.unzip();
+    let (instances, placing): (Vec<_>, Vec<_>) = instances.into_iter().partition_result();
+    let selected = machine_members.into_iter().flatten().collect::<BTreeSet<_>>();
+    let dropped = environment.members.iter().unique_by(|value| core::mem::discriminant(*value)).filter(|value| !value.targets().iter().any(|target| selected.contains(target))).filter_map(|value| {
         let hosted = value
             .targets()
             .iter()

@@ -17,7 +17,7 @@ use zirbana_vendors::account::{Accounts, Provider};
 use zirbana_vendors::compute::lifecycle::Completion;
 use zirbana_vendors::network::{Attachment, CloudRoute, CloudRoutes, Instance, Scope, NextHop, Outcome, RouteTable, VirtualMachine};
 
-use super::{Network, Resource, completed, latest, ownership, provider_operation, receive, refuse, retained};
+use super::{Network, Resource, completed, latest, ownership, provider_operation, refuse, retained};
 use crate::DeploymentError;
 
 mod gateway;
@@ -39,9 +39,17 @@ pub(crate) async fn reconcile_cloud_routes(
         let owner = ownership(backend, environment, network);
         let Some(vpc) = Scope::new(accounts, network, &owner).filter(|vpc| vpc.provider() != Provider::Digitalocean) else { continue };
         let Some(report) = planned.get(&network.name) else { continue };
-        let peer_routes = match vpc.provider() {
-            Provider::Aws => super::peering::routes(environment, network, claim.state())?,
-            _ => BTreeMap::new(),
+        let peer_routes = if vpc.provider() == Provider::Aws && network.subnets.iter().any(|subnet| !subnet.machines.is_empty()) {
+            match super::peering::routes(environment, network, claim.state()) {
+                Ok(routes) => routes,
+                Err(error @ DeploymentError::Store(_)) => return Err(error),
+                Err(error) => {
+                    failures.push((network.name.clone(), error));
+                    continue;
+                }
+            }
+        } else {
+            BTreeMap::new()
         };
         for subnet in network.subnets.iter().filter(|subnet| !subnet.routes.is_empty() || !subnet.machines.is_empty() && !peer_routes.is_empty() || report.cloud_routes.get(&subnet.cidr).is_some_and(|table| table.routes.iter().any(|route| route.managed))) {
             let result = async {
@@ -52,14 +60,15 @@ pub(crate) async fn reconcile_cloud_routes(
                 attached.ok_or_else(|| refuse(&network.name, format!("subnet {} has a machine outside its native attachment", subnet.cidr)))?;
                 let observed = api.observe().await?;
                 let unchanged = match (report.subnets.get(&subnet.cidr), report.cloud_routes.get(&subnet.cidr)) {
-                    (Some(None), None) => observed.managed.is_none() && observed.attached.is_none() && observed.routes.is_empty(),
+                    (Some(prior), None) if prior.as_ref().is_none_or(|prior| !prior.ready && prior.identity == actual.identity) =>
+                        observed.managed.is_none() && observed.attached.is_none() && observed.routes.is_empty(),
                     (Some(Some(prior)), Some(routes)) => prior.identity == actual.identity && routes == &observed,
                     _ => false,
                 };
                 unchanged.ok_or_else(|| refuse(&network.name, format!("routes of {} changed after planning", subnet.cidr)))?;
                 let mut journal = Journal { network: &network.name, revision, claim };
                 let peers = if subnet.machines.is_empty() { BTreeMap::new() } else { peer_routes.clone() };
-                reconcile(&api, environment, subnet, &actual.identity, observed, peers, &mut journal).await
+                Box::pin(reconcile(&api, environment, subnet, &actual.identity, observed, peers, &mut journal)).await
             }
             .await;
             match result {
@@ -133,29 +142,32 @@ async fn reconcile(api: &CloudRoutes<'_>, environment: &Environment, subnet: &Su
             .await?;
     }
     match table {
-        Some(table) => {
+        Some(table) if applies || attached.is_some() => {
             let correct = |held: &zirbana_vendors::network::TableAttachment| held.ready && held.table.eq_ignore_ascii_case(&table.id);
             journal.converge((api, attachment_target), OperationAction::Attach, false, attached, |held| (&held.identity, correct(held)), async |request| Ok(api.attach_table(&table, request).await?)).await?;
         }
         None if applies => {
             let machines = subnet.machines.iter().map(|member| machine(environment, journal.claim.state(), member.name())).collect::<Result<Vec<_>, _>>()?;
             let active = scoped(api, &machines).await?;
-            let observed = latest(journal.claim.state(), &attachment_target).map(|_| subnet_identity);
+            let observed = latest(journal.claim.state(), &attachment_target)
+                .filter(|(id, held)| !(id.action == OperationAction::Retire && held.outcome() == Some(&OperationOutcome::Applied)))
+                .map(|_| subnet_identity);
             let attempt = match journal.resume(api, &attachment_target, OperationAction::Attach).await? {
                 Some(attempt) => Some(attempt),
                 None => journal.operation(&attachment_target, observed, active, OperationAction::Attach, false)?,
             };
             if let Some(attempt) = attempt {
                 let request = journal.begin(&attempt).await?;
-                for member in &subnet.machines {
-                    let requested = api.scope_instance(machine(environment, journal.claim.state(), member.name())?, Some((true, request))).await?;
-                    completed(journal.claim, &attempt, network, requested).await?.ok_or_else(|| refuse(network, format!("{} has no native subnet selector", member.name())))?;
+                if !active {
+                    for member in &subnet.machines {
+                        let requested = api.scope_instance(machine(environment, journal.claim.state(), member.name())?, Some((true, request))).await?;
+                        completed(journal.claim, &attempt, network, requested).await?.ok_or_else(|| refuse(network, format!("{} has no native subnet selector", member.name())))?;
+                    }
                 }
-                receive(journal.claim, &attempt, subnet_identity.to_owned(), &prefix).await?;
-                journal.claim.finish(&attempt, OperationOutcome::Applied, Timestamp::now()).await?;
+                journal.claim.complete(&attempt, evidence(subnet_identity, &prefix)?, Timestamp::now()).await?;
             }
         }
-        None => (),
+        _ => (),
     }
     Ok(())
 }
@@ -199,6 +211,9 @@ pub(crate) async fn repair(
             _ => return Ok(false),
         }
     }
+    if operation.action == OperationAction::Retire {
+        return Ok(false);
+    }
     let receipt = match &operation.target {
         OperationTarget::SubnetRouteTable { .. } => observed.managed.filter(|table| table.ready).map(|table| evidence(&table.identity, &table)).transpose()?,
         OperationTarget::SubnetRouteAttachment { .. } if api.scoped_to_instances() => {
@@ -207,8 +222,8 @@ pub(crate) async fn repair(
         }
         OperationTarget::SubnetRouteAttachment { .. } => observed
             .attached
-            .filter(|held| held.ready && observed.managed.as_ref().is_some_and(|table| table.id.eq_ignore_ascii_case(&held.table)))
-            .map(|held| evidence(&held.identity, &held))
+            .filter(|known| known.ready && observed.managed.as_ref().is_some_and(|table| table.ready && table.id.eq_ignore_ascii_case(&known.table)))
+            .map(|known| evidence(&known.identity, &known))
             .transpose()?,
         OperationTarget::SubnetRoute { destination, .. } => {
             let desired = match subnet.routes.iter().find(|route| route.to == *destination) {
@@ -246,6 +261,8 @@ impl Journal<'_, '_, '_> {
     fn operation(&self, target: &OperationTarget, observed: Option<&str>, desired: bool, initial: OperationAction, replay: bool) -> Result<Option<OperationId>, DeploymentError> {
         let operation = |action| Some(OperationId { revision: self.revision, target: target.clone(), action });
         match (latest(self.claim.state(), target), observed) {
+            (Some((id, held)), _) if id.action == OperationAction::Retire && held.outcome().is_none() =>
+                Err(refuse(self.network, format!("{target} has an unsettled retirement"))),
             (None, None) => Ok(operation(initial)),
             (Some((id, held)), None) if id.action == OperationAction::Retire && held.outcome() == Some(&OperationOutcome::Applied) => Ok(operation(initial)),
             (Some((id, held)), None) if replay && id.revision == self.revision && held.outcome().is_none() && held.receipts().is_empty() => Ok(Some(id.clone())),
@@ -311,8 +328,7 @@ impl Journal<'_, '_, '_> {
 fn owns(held: &Operation, identity: &str) -> bool {
     match held.receipts().last() {
         Some(NativeReceipt::ProviderAllocation { identity: recorded, .. }) => recorded == identity,
-        Some(NativeReceipt::ProviderOperation { .. }) => held.outcome().is_none(),
-        None => held.outcome().is_none(),
+        Some(NativeReceipt::ProviderOperation { .. }) | None => held.outcome().is_none(),
         Some(_) => false,
     }
 }

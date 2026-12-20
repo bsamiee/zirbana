@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use itertools::{EitherOrBoth, Itertools};
 use jiff::Timestamp;
@@ -130,11 +131,20 @@ fn inventory(answer: &[u8], inventory: &'static str) -> Result<Inventory, ShareF
     let mut rows = answer.trim_ascii_end().split(|&byte| byte == b'\n');
     let decode = |source| ShareFailure::RecoveryDecode { inventory, source };
     let header = zirbana_document::wire::read(rows.next().filter(|line| !line.is_empty()).ok_or(ShareFailure::RecoveryInventory { inventory })?).map_err(decode)?;
-    let counts = rows
-        .map(|line| {
-            let (schema, relation, count): (String, String, Option<u64>) = zirbana_document::wire::read(line).map_err(decode)?;
-            Ok(((schema, relation), count))
-        })
-        .collect::<Result<_, ShareFailure>>()?;
+    let mut counts = BTreeMap::new();
+    for line in rows {
+        let (schema, relation, count) = match &header {
+            Header::Catalog { .. } => zirbana_document::wire::read(line),
+            Header::Legacy(_) => zirbana_document::wire::read::<(String, String, u64)>(line).map(|(schema, relation, count)| (schema, relation, Some(count))),
+        }
+        .map_err(decode)?;
+        match counts.entry((schema, relation)) {
+            Entry::Vacant(row) => { row.insert(count); }
+            Entry::Occupied(row) => {
+                let (namespace, name) = row.key().clone();
+                return Err(ShareFailure::RecoveryDuplicate { inventory, schema: namespace, relation: name });
+            }
+        }
+    }
     Ok(Inventory { header, rows: counts })
 }

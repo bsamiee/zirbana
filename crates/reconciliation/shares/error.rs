@@ -2,17 +2,19 @@ use core::fmt;
 use core::net::SocketAddr;
 use core::num::NonZero;
 use core::time::Duration;
+use std::error::Report;
 use std::io;
 use std::path::PathBuf;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use sysexits::ExitCode;
 use zirbana_document::catalog::Member;
 use zirbana_document::error::Refusal;
 use zirbana_document::measure::Days;
 use zirbana_document::names::Name;
 use zirbana_document::secret::Generated;
+use zirbana_worker::error::Fault;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -39,7 +41,7 @@ pub enum PostgresObject {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShareFailure {
-    #[error("{}", _0.iter().format("\n"))]
+    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Independent(NEVec<Self>),
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
@@ -65,14 +67,20 @@ pub enum ShareFailure {
     UnavailableSettings { server: String, settings: NEVec<String> },
     #[error("database {database} requires structure.allow for {}", hazards.iter().format(", "))]
     SchemaHazards { database: String, hazards: NEVec<crate::postgres::structure::SchemaHazard> },
+    #[error("database {database} cannot change {object} while schema {dependent} depends on it")]
+    SchemaDependency { database: String, object: String, dependent: String },
+    #[error("database {database} changes mutually dependent schemas: {}", schemas.iter().format(", "))]
+    SchemaCycle { database: String, schemas: Vec<String> },
     #[error("PostgreSQL could not roll back extension work in `{database}`: {rollback}")]
     ExtensionRollback { database: String, source: Box<Self>, rollback: Box<sqlx::Error> },
     #[error("could not reconcile the work schema in database `{database}`")]
-    Work { database: String, source: zirbana_worker::error::Fault },
+    Work { database: String, source: Fault },
     #[error("PostgreSQL did not return the required {inventory} inventory")]
     RecoveryInventory { inventory: &'static str },
     #[error("could not decode the PostgreSQL {inventory} inventory")]
     RecoveryDecode { inventory: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("the {inventory} inventory lists {schema}.{relation} more than once")]
+    RecoveryDuplicate { inventory: &'static str, schema: String, relation: String },
     #[error("restored {schema}.{relation} {} and source {schema}.{relation} {}", actual, expected)]
     RecoveryRelation { schema: String, relation: String, expected: RelationRows, actual: RelationRows },
     #[error("restored large-object inventory {actual:?} differs from source {expected:?}")]
@@ -100,7 +108,7 @@ pub enum ShareFailure {
     #[error("bucket `{bucket}` has a separate anonymous-access policy")]
     PublicPolicy { bucket: String },
     #[error("could not walk the folder `{}`", folder.display())]
-    Folder { folder: PathBuf, source: ignore::Error },
+    Folder { folder: PathBuf, source: walkdir::Error },
     #[error("HTTP route for {host}{path} contains a query")]
     RouteQuery { host: String, path: String },
     #[error("HTTP route for {host}{path} appears more than once on {entry_point}")]
@@ -123,6 +131,15 @@ pub enum ShareFailure {
     Io(#[from] io::Error),
 }
 
+impl ShareFailure {
+    pub(crate) fn independent(failures: NEVec<Self>) -> Self {
+        match failures.len().get() {
+            1 => failures.into_nonempty_iter().next().0,
+            _ => Self::Independent(failures),
+        }
+    }
+}
+
 impl From<ShareFailure> for NEVec<ShareFailure> {
     fn from(value: ShareFailure) -> Self { Self::new(value) }
 }
@@ -134,7 +151,11 @@ impl From<&ShareFailure> for ExitCode {
             ShareFailure::Options => Self::Config,
             ShareFailure::ExtensionRollback { source, .. } => source.as_ref().into(),
             ShareFailure::Unshared { member: _ } | ShareFailure::Toml(_) | ShareFailure::RouteJson(_) => Self::Software,
-            ShareFailure::Work { database: _, source } if source.transient() => Self::Unavailable,
+            ShareFailure::Work { source, .. } => match source {
+                Fault::UnexpectedReply => Self::Protocol,
+                other if other.transient() || matches!(other, Fault::CommitUnknown { .. } | Fault::SendUnconfirmed { .. } | Fault::Ended { .. }) => Self::Unavailable,
+                _ => Self::DataErr,
+            },
             ShareFailure::Refused(_)
             | ShareFailure::Occupied { .. }
             | ShareFailure::DatabaseConfiguration { .. }
@@ -142,13 +163,14 @@ impl From<&ShareFailure> for ExitCode {
             | ShareFailure::ConfigurationOverrides { .. }
             | ShareFailure::UnavailableSettings { .. }
             | ShareFailure::SchemaHazards { .. }
+            | ShareFailure::SchemaDependency { .. }
+            | ShareFailure::SchemaCycle { .. }
             | ShareFailure::Unported { instance: _, port: _ }
             | ShareFailure::Unkept { instance: _, word: _ }
             | ShareFailure::Keyless { instance: _, share: _, word: _ }
             | ShareFailure::Expiry { bucket: _, days: _ }
             | ShareFailure::PublicPolicy { bucket: _ }
             | ShareFailure::S3Input { .. }
-            | ShareFailure::Work { database: _, source: _ }
             | ShareFailure::RouteQuery { .. }
             | ShareFailure::RouteDuplicate { .. }
             | ShareFailure::RouteTimeout(_)
@@ -157,20 +179,37 @@ impl From<&ShareFailure> for ExitCode {
             | ShareFailure::RecoveryRelation { .. }
             | ShareFailure::RecoveryObjects { .. }
             | ShareFailure::RecoveryExtension { .. }
-            | ShareFailure::RecoverySetting { .. }
-            | ShareFailure::Folder { folder: _, source: _ } => Self::DataErr,
-            ShareFailure::Postgres { source, .. } => match source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() {
-                Some("42501") => Self::NoPerm,
-                Some(code) if code.starts_with("28") => Self::NoPerm,
-                Some(code) if code.starts_with("22") || code.starts_with("23") || code.starts_with("42") => Self::DataErr,
+            | ShareFailure::RecoverySetting { .. } => Self::DataErr,
+            ShareFailure::Folder { source, .. } => source.io_error().map_or(Self::DataErr, |error| error.kind().into()),
+            ShareFailure::Postgres { source, .. } => match source.as_ref() {
+                sqlx::Error::Database(error) => match sqlx::error::DatabaseError::code(error.as_ref()).as_deref() {
+                    Some(code) if code == "42501" || code.starts_with("28") => Self::NoPerm,
+                    Some(code) if code.starts_with("22") || code.starts_with("23") || code.starts_with("42") => Self::DataErr,
+                    _ => Self::Unavailable,
+                },
+                sqlx::Error::Configuration(_) => Self::Config,
+                sqlx::Error::InvalidArgument(_) => Self::DataErr,
+                sqlx::Error::Protocol(_)
+                | sqlx::Error::ColumnNotFound(_)
+                | sqlx::Error::ColumnIndexOutOfBounds { .. }
+                | sqlx::Error::ColumnDecode { .. }
+                | sqlx::Error::Decode(_) => Self::Protocol,
                 _ => Self::Unavailable,
             },
-            ShareFailure::Redis { call: _, source: _ } | ShareFailure::S3 { call: _, source: _ } | ShareFailure::Iam { call: _, source: _ } => Self::Unavailable,
+            ShareFailure::Redis { source, .. } => match source.kind() {
+                redis::ErrorKind::AuthenticationFailed | redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm) => Self::NoPerm,
+                redis::ErrorKind::InvalidClientConfig => Self::Config,
+                redis::ErrorKind::Parse | redis::ErrorKind::UnexpectedReturnType => Self::Protocol,
+                _ => Self::Unavailable,
+            },
+            ShareFailure::S3 { source, .. } => service_exit(aws_sdk_s3::error::ProvideErrorMetadata::code(source.as_ref())),
+            ShareFailure::Iam { source, .. } => service_exit(aws_sdk_iam::error::ProvideErrorMetadata::code(source.as_ref())),
             ShareFailure::Undecoded { .. }
             | ShareFailure::Incomplete { .. }
             | ShareFailure::RouteToml(_)
             | ShareFailure::RouteText(_)
             | ShareFailure::RecoveryInventory { .. }
+            | ShareFailure::RecoveryDuplicate { .. }
             | ShareFailure::RecoveryDecode { .. } => Self::Protocol,
             ShareFailure::Io(source) => source.kind().into(),
         }
@@ -201,5 +240,14 @@ impl fmt::Display for RelationRows {
             Self::Unpopulated => out.write_str("is unpopulated"),
             Self::Missing => out.write_str("is missing"),
         }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn service_exit(code: Option<&str>) -> ExitCode {
+    match code {
+        Some("AccessDenied" | "InvalidAccessKeyId" | "InvalidClientTokenId" | "SignatureDoesNotMatch" | "ExpiredToken" | "ExpiredTokenException") => ExitCode::NoPerm,
+        _ => ExitCode::Unavailable,
     }
 }

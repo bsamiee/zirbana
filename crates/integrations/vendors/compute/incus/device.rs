@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use futures::future::join_all;
 use itertools::Itertools;
 use serde::Deserialize;
+use serde_with::{DefaultOnNull, serde_as};
 
 use super::{Client, InstanceCreate};
 use crate::account::Provider;
@@ -34,9 +35,12 @@ fn config<'value>(entries: impl IntoIterator<Item = (&'value str, &'value str)>)
 
 impl Client {
     pub(super) async fn launch_devices(&self, profiles: &[String], input: &InstanceCreate<'_>) -> Result<BTreeMap<String, BTreeMap<String, String>>, VendorsError> {
+        #[serde_as]
         #[derive(Deserialize)]
         struct Profile {
             name: String,
+            #[serde_as(as = "DefaultOnNull")]
+            #[serde(default)]
             devices: BTreeMap<String, BTreeMap<String, String>>,
         }
 
@@ -54,31 +58,32 @@ impl Client {
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
         let effective: BTreeMap<_, _> = loaded.into_iter().flatten().chain(local.clone()).collect();
-        local.extend(input.pool.map(|pool| root_device(&effective, pool)).transpose()?);
+        local.extend(input.pool.map(|pool| root_device(&effective, pool)).transpose()?.flatten());
         local.extend(input.network.map(|network| network_device(&effective, network)).transpose()?.flatten());
         local.extend(
             input
                 .cloud_init
-                .filter(|_| !effective.values().any(|device| value(device, "source") == Some("cloud-init:config")))
+                .filter(|_| !effective.values().any(|device| value(device, "type") == Some("disk") && value(device, "source") == Some("cloud-init:config")))
                 .map(|_| (free_label(&effective, "cloud-init"), config([("type", "disk"), ("source", "cloud-init:config")]))),
         );
         Ok(local)
     }
 }
 
-fn root_device(devices: &BTreeMap<String, BTreeMap<String, String>>, pool: &str) -> Result<(String, BTreeMap<String, String>), VendorsError> {
+fn root_device(devices: &BTreeMap<String, BTreeMap<String, String>>, pool: &str) -> Result<Option<(String, BTreeMap<String, String>)>, VendorsError> {
     let root = devices
         .iter()
         .filter(|(_, device)| value(device, "type") == Some("disk") && value(device, "path") == Some("/"))
         .at_most_one()
         .map_err(|_| sdk(Provider::Incus, "select the root disk")("multiple device labels define the root disk"))?;
     Ok(match root {
+        Some((_, device)) if value(device, "pool") == Some(pool) => None,
         Some((label, device)) => {
             let mut device = device.clone();
             device.insert("pool".to_owned(), pool.to_owned());
-            (label.clone(), device)
+            Some((label.clone(), device))
         }
-        None => (free_label(devices, "root"), Device::Root { pool }.config()),
+        None => Some((free_label(devices, "root"), Device::Root { pool }.config())),
     })
 }
 

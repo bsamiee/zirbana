@@ -9,7 +9,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::{DurationMicroSeconds, SerializeDisplay};
-use shlex::Shlex;
 use uuid::Uuid;
 use zirbana_ssh::connection::Connection;
 
@@ -78,7 +77,9 @@ pub struct Stall {
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-const SOURCES: [&str; 8] = ["/etc/os-release", "/proc/sys/kernel/random/boot_id", "/proc/stat", "/proc/meminfo", "/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"];
+const RELEASE: &str = "/etc/os-release";
+const VENDOR_RELEASE: &str = "/usr/lib/os-release";
+const SOURCES: [&str; 8] = [RELEASE, "/proc/sys/kernel/random/boot_id", "/proc/stat", "/proc/meminfo", "/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"];
 
 impl Host {
     #[must_use]
@@ -87,17 +88,32 @@ impl Host {
         let [host, operating_system, kernel, machine] = [native.nodename(), native.sysname(), native.release(), native.machine()].map(|name| name.to_string_lossy());
         let platform = platform([&operating_system, &kernel, &machine]);
         cfg_select! {
-            target_os = "linux" => Self::linux(&host, platform, SOURCES.map(|source| fs_err::read_to_string(source).map_err(unreadable(&host, source)))),
+            target_os = "linux" => {
+                Self::linux(
+                    &host,
+                    platform,
+                    SOURCES.map(|source| match fs_err::read_to_string(source) {
+                        Err(error) if source == RELEASE && error.kind() == std::io::ErrorKind::NotFound => {
+                            fs_err::read_to_string(VENDOR_RELEASE).map_err(unreadable(&host, VENDOR_RELEASE))
+                        }
+                        result => result.map_err(unreadable(&host, source)),
+                    }),
+                )
+            }
             target_os = "macos" => Self::macos(&host, platform),
         }
     }
 
     pub async fn observe(connection: &Connection) -> Result<Self, MachineError> {
-        let commands: [_; SOURCES.len() + 1] = array::from_fn(|index| SOURCES.get(index).map_or_else(|| "uname -srm".to_owned(), |source| format!("cat {source}")));
+        let commands: [_; SOURCES.len() + 1] = array::from_fn(|index| match SOURCES.get(index).copied() {
+            Some(RELEASE) => format!("test -e {RELEASE} || exec cat {VENDOR_RELEASE}; exec cat {RELEASE}"),
+            Some(source) => format!("cat {source}"),
+            None => "uname -srm".to_owned(),
+        });
         let mut outputs = probe::batch(connection, commands.each_ref().map(String::as_str), [""; 0]).await?.into_iter();
         let [readings @ .., names] = commands.map(|command| {
-            let output = outputs.next().ok_or_else(|| MachineError::reading(connection, command.as_str()))?.require_success(connection.host(), || command)?;
-            Ok::<_, MachineError>(String::from_utf8_lossy_owned(output.stdout))
+            let output = outputs.next().ok_or_else(|| MachineError::reading(connection, command.as_str()))?.require_success(connection.host(), || command.clone())?;
+            String::from_utf8(output.stdout).map_err(|source| MachineError::decoding(connection, command, source))
         });
         let names = names?;
         let names = names.split_ascii_whitespace().next_chunk().map_err(|_| MachineError::reading(connection, "kernel platform"))?;
@@ -113,13 +129,22 @@ impl Host {
             architecture,
             operating_system,
             kernel,
-            distribution: decode(host, "distribution", release, |text| Shlex::new(text).filter_map(|word| word.split_once('=').map(|(name, value)| (name.to_owned(), value.to_owned()))).collect()),
-            boot_id: decode(host, "boot identity", boot, |text| text.trim_ascii().into()),
-            cpus: decode(host, "online CPU count", stat, |text| text.lines().filter(|line| line.strip_prefix("cpu").is_some_and(|rest| !rest.starts_with(' '))).count().into()),
-            memory: decode(host, "memory", meminfo, |text| text.lines().filter_map(|line| line.split_once(':')).map(|(name, amount)| (name, bytes(amount.trim_ascii()))).collect()),
-            load: decode(host, "load average", loadavg, |text| text.split_ascii_whitespace().take(3).map(scalar).collect()),
+            distribution: decode(host, "distribution", release, |text| {
+                Some(shlex::split(text)?.into_iter().filter_map(|word| word.split_once('=').map(|(name, value)| (name.to_owned(), value.to_owned()))).collect())
+            }),
+            boot_id: decode(host, "boot identity", boot, |text| Some(text.trim_ascii().into())),
+            cpus: decode(host, "online CPU count", stat, |text| {
+                Some(
+                    text.lines()
+                        .filter(|line| line.strip_prefix("cpu").and_then(|rest| rest.split_once(' ')).is_some_and(|(index, _)| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())))
+                        .count()
+                        .into(),
+                )
+            }),
+            memory: decode(host, "memory", meminfo, |text| Some(text.lines().filter_map(|line| line.split_once(':')).map(|(name, amount)| (name, bytes(amount.trim_ascii()))).collect())),
+            load: decode(host, "load average", loadavg, |text| Some(text.split_ascii_whitespace().take(3).map(scalar).collect())),
             pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)]
-                .map(|(resource, report)| (resource, decode(host, &format!("{resource} pressure"), report, |text| stalls(resource, text))))
+                .map(|(resource, report)| (resource, decode(host, &format!("{resource} pressure"), report, |text| Some(stalls(resource, text)))))
                 .into(),
         }
     }
@@ -139,7 +164,7 @@ impl Host {
                 .and_then(|version| Ok(Distribution { id: Some(System::distribution_id()), version: Some(version), name: Some(System::long_os_version()?) }))
                 .map_err(unreadable(host, "distribution"))
                 .into(),
-            boot_id: decode(host, "boot identity", Ctl::new("kern.bootsessionuuid").and_then(|control| control.value_string()).map_err(unreadable(host, "boot identity")), |text| text.into()),
+            boot_id: decode(host, "boot identity", Ctl::new("kern.bootsessionuuid").and_then(|control| control.value_string()).map_err(unreadable(host, "boot identity")), |text| Some(text.into())),
             cpus: thread::available_parallelism().and_then(|count| NonZero::try_from(count).map_err(io::Error::other)).map_err(unreadable(host, "online CPU count")).into(),
             memory: System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()))
                 .map_err(unreadable(host, "memory"))
@@ -159,9 +184,12 @@ fn unreadable<E: Into<Box<dyn Error + Send + Sync>>>(host: &str, subject: &str) 
     move |source| MachineError::Unavailable { host: host.to_owned(), operation: format!("read {subject}"), source: Some(source.into()) }
 }
 
-fn decode<T: DeserializeOwned>(host: &str, field: &str, text: Result<String, MachineError>, shape: impl FnOnce(&str) -> Value) -> Evidence<T> {
-    text.and_then(|text| serde_path_to_error::deserialize(shape(&text)).map_err(|source| MachineError::Reading { host: host.to_owned(), field: field.to_owned(), source: Some(Box::new(source)) }))
-        .into()
+fn decode<T: DeserializeOwned>(host: &str, field: &str, text: Result<String, MachineError>, shape: impl FnOnce(&str) -> Option<Value>) -> Evidence<T> {
+    text.and_then(|text| {
+        let reading = |source| MachineError::Reading { host: host.to_owned(), field: field.to_owned(), source };
+        serde_path_to_error::deserialize(shape(&text).ok_or_else(|| reading(None))?).map_err(|source| reading(Some(Box::new(source))))
+    })
+    .into()
 }
 
 // --- [FORMATS] -------------------------------------------------------------------------
@@ -174,6 +202,7 @@ fn platform([operating_system, kernel, machine]: [&str; 3]) -> (Os, String, Arch
         "aarch64_be" => Arch::ARM64be,
         "loongarch64" => Arch::LoongArch64,
         arm if arm.starts_with("armv") && arm.ends_with('l') => Arch::ARM,
+        arm if arm == "armbe" || (arm.starts_with("armv") && arm.ends_with('b')) => Arch::ARMbe,
         native => Arch::from(native),
     };
     (Os::from(&*operating_system.to_ascii_lowercase()), kernel.to_owned(), architecture)

@@ -35,6 +35,8 @@ enum Failure {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
+    Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error(transparent)]
     Io(#[from] io::Error),
 }
 
@@ -79,7 +81,7 @@ fn a_backup_cannot_target_the_backends_state_bucket() {
 #[test]
 fn a_claim_preserves_its_holder_wire_fields() -> Result<(), Failure> {
     const LOCK: &str = include_str!("../fixtures/store/lock.json");
-    assert_eq!(serde_json::to_value(ann()?)?, serde_json::from_str::<Value>(LOCK)?, "user, host, engine version, command, and start, and no expiry");
+    assert_eq!(serde_json::to_value(ann()?)?, zirbana_document::wire::read::<Value>(LOCK.as_bytes())?, "user, host, engine version, command, and start, and no expiry");
     Ok(())
 }
 
@@ -109,7 +111,7 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
     let holder = ann()?;
     let contender = Holder { user: "bob".into(), ..holder.clone() };
     let later = include_str!("../fixtures/store/lock.json").trim_end().replace('}', r#","pid":4242}"#);
-    let held: Value = serde_json::from_str(&later)?;
+    let held: Value = zirbana_document::wire::read(later.as_bytes())?;
     let body = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8", "claim":held, "state":null, "credentials":null, "history":null, "archive":null});
     let peer = tokio::task::spawn_blocking(move || {
         let request = server.recv_timeout(Duration::from_secs(15))?.ok_or_else(|| io::Error::other("S3 peer received no request for the active record"))?;
@@ -122,8 +124,8 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
         request.respond(Response::from_string(body.to_string()).with_header(tag))
     });
     let claim = tokio::time::timeout(Duration::from_secs(15), store.lock(unit.clone(), &contender));
-    let (refused, served) = tokio::join!(claim, peer);
-    served.map_err(io::Error::from)??;
+    let (refused, answered) = tokio::join!(claim, peer);
+    answered.map_err(io::Error::from)??;
     let refused = refused.map_err(io::Error::other)?;
     assert_matches!(&refused, Err(StateFailure::Held { backend: actual, unit: scope, holder: claimed }) if *actual == backend && *scope == unit && **claimed == holder,
         "the operation returns the existing holder and the requested scope");
@@ -145,10 +147,10 @@ async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(
             let body = match request.method() {
                 Method::Get => stored.to_string(),
                 Method::Put => {
-                    let tag = stored["version"].to_string();
+                    let tag = stored.get("version").ok_or_else(|| io::Error::other("missing record version"))?.to_string();
                     assert!(request.headers().iter().any(|value| value.field.equiv("If-Match") && value.value.as_str() == tag));
-                    let incoming: Value = serde_json::from_reader(request.as_reader())?;
-                    if !refused && incoming["state"] != stored["state"] {
+                    let incoming: Value = zirbana_document::wire::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
+                    if !refused && incoming.get("state") != stored.get("state") {
                         refused = true;
                         request.respond(Response::from_string("<Error><Code>AccessDenied</Code></Error>").with_status_code(403))?;
                         continue;
@@ -156,11 +158,11 @@ async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(
                     stored = incoming;
                     String::new()
                 }
-                method => panic!("unexpected S3 operation {method}"),
+                method => return Err(io::Error::other(format!("unexpected S3 operation {method}"))),
             };
-            let tag = header("ETag", &stored["version"].to_string())?;
+            let tag = header("ETag", &stored.get("version").ok_or_else(|| io::Error::other("missing record version"))?.to_string())?;
             request.respond(Response::from_string(body).with_header(tag))?;
-            if refused && stored["claim"].is_null() {
+            if refused && stored.get("claim") == Some(&Value::Null) {
                 return Ok(stored);
             }
         }
@@ -209,7 +211,7 @@ async fn a_refused_import_releases_only_the_legacy_claim_it_acquired() -> Result
                     assert!(refused && request.headers().iter().any(|header| header.field.equiv("If-Match") && header.value == tag.value));
                     return request.respond(Response::empty(204));
                 }
-                step => panic!("unexpected import request {step:?}"),
+                step => return Err(io::Error::other(format!("unexpected import request {step:?}"))),
             }
         }
     });
@@ -243,7 +245,7 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
                 (Method::Get, CURRENT) => request.respond(Response::from_string(current.to_string()).with_header(tag.clone()))?,
                 (Method::Put, CURRENT) => {
                     assert!(request.headers().iter().any(|value| value.field.equiv("If-Match") && value.value == tag.value), "a mutable object uses its last observed ETag");
-                    current = serde_json::from_reader(request.as_reader())?;
+                    current = zirbana_document::wire::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
                     writes += 1;
                     tag = header("ETag", &format!("\"{writes}\""))?;
                     request.respond(Response::empty(200).with_header(tag.clone()))?;
@@ -269,11 +271,11 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
                 }
                 (Method::Get, path) if path == peer_key => {
                     let (body, link) = history.ok_or_else(|| io::Error::other("read an archive that was never committed"))?;
-                    assert!(current["claim"].is_null());
+                    assert_eq!(current.get("claim"), Some(&Value::Null));
                     request.respond(Response::from_data(body).with_header(link).with_header(header("ETag", "\"archived\"")?))?;
                     return Ok(current);
                 }
-                step => panic!("unexpected S3 request {step:?}"),
+                step => return Err(io::Error::other(format!("unexpected S3 request {step:?}"))),
             }
         }
     });

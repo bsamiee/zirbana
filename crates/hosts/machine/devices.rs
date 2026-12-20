@@ -42,9 +42,9 @@ impl Accelerators {
         const GROUPS: &str = "grep -Eos '[0-9a-f]{64}' /proc/[0-9]*/cgroup";
         const PROCESSES: &str = "exec nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader";
         let host = connection.host();
-        let offered = discovered.ok_or_else(|| MachineError::MissingCdiInventory { host: host.to_owned() })?;
-        let offered = offered
-            .iter()
+        let offered = discovered
+            .into_iter()
+            .flatten()
             .filter_map(|device| {
                 let name = device.id.as_deref()?;
                 (name.starts_with("nvidia.com/gpu=")).then_some(name)
@@ -106,24 +106,32 @@ fn gpu(name: &str) -> Option<String> {
 }
 
 fn distinct<'gpu>(offered: &BTreeSet<&'gpu str>, gpus: &'gpu BTreeMap<String, BTreeSet<String>>) -> BTreeMap<&'gpu BTreeSet<String>, &'gpu str> {
-    offered
-        .iter()
-        .copied()
-        .rev()
+    let mut names = offered.iter().copied().filter(|&name| name != "nvidia.com/gpu=all").collect::<Vec<_>>();
+    names.sort_by_key(|&name| (uuid(name), core::cmp::Reverse(name)));
+    names
+        .into_iter()
         .filter_map(|name| {
-            let (kind, id) = name.split_once('=')?.1.split_once('-')?;
-            (matches!(kind, "GPU" | "MIG") && Uuid::try_parse(id).is_ok()).then_some((gpus.get(name)?, name))
+            let nodes = gpus.get(name)?;
+            (!gpus.values().any(|part| part != nodes && part.is_subset(nodes))).then_some((nodes, name))
         })
-        .filter(|(nodes, _)| !gpus.values().any(|part| part != *nodes && part.is_subset(nodes)))
         .collect()
+}
+
+fn uuid(name: &str) -> bool {
+    name.split_once('=').and_then(|(_, identity)| identity.split_once('-')).is_some_and(|(kind, identity)| matches!(kind, "GPU" | "MIG") && Uuid::try_parse(identity).is_ok())
 }
 
 fn active(container: &ContainerInspectResponse) -> bool {
     let state = container.state.as_ref();
     let policy = container.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()?.name);
-    !matches!(state.and_then(|state| state.status), Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED))
-        || policy == Some(RestartPolicyNameEnum::ALWAYS)
-        || policy == Some(RestartPolicyNameEnum::ON_FAILURE) && state.and_then(|state| state.exit_code) != Some(0)
+    match state.and_then(|state| state.status) {
+        Some(ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED) => false,
+        Some(ContainerStateStatusEnum::EXITED) => {
+            policy == Some(RestartPolicyNameEnum::ALWAYS)
+                || policy == Some(RestartPolicyNameEnum::ON_FAILURE) && state.and_then(|state| state.exit_code) != Some(0)
+        }
+        _ => true,
+    }
 }
 
 fn selected(container: &ContainerInspectResponse) -> Vec<String> {
@@ -134,15 +142,24 @@ fn selected(container: &ContainerInspectResponse) -> Vec<String> {
             None => request.capabilities.iter().flatten().flatten().any(|capability| matches!(capability.as_str(), "gpu" | "nvidia")),
         };
         let count = request.count.unwrap_or_default();
-        let counted = (0..count).map(|index| index.to_string()).chain((count < 0).then(|| "all".to_owned()));
+        let has_ids = request.device_ids.as_deref().is_some_and(|ids| !ids.is_empty());
+        let counted = (nvidia && !has_ids).then(|| (0..count).map(|index| index.to_string()).chain((count < 0).then(|| "all".to_owned())));
         let named = request.device_ids.iter().flatten().filter(move |id| nvidia || id.starts_with("nvidia.com/gpu=")).cloned();
-        named.chain(nvidia.then_some(counted).into_iter().flatten())
+        named.chain(counted.into_iter().flatten())
     });
     let requested = requests.filter_map(|name| gpu(&name)).collect::<Vec<_>>();
     match host.and_then(|host| host.runtime.as_deref()) {
         Some(runtime) if requested.is_empty() && runtime.starts_with("nvidia") => {
-            let variables = container.config.iter().flat_map(|config| config.env.iter().flatten());
-            let visible = variables.filter_map(|pair| pair.strip_prefix("NVIDIA_VISIBLE_DEVICES=")).flat_map(|names| names.split(','));
+            let visible = container
+                .config
+                .as_ref()
+                .and_then(|config| config.env.as_deref())
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .find_map(|pair| pair.strip_prefix("NVIDIA_VISIBLE_DEVICES="))
+                .into_iter()
+                .flat_map(|names| names.split(','));
             visible.map(str::trim_ascii).filter(|name| !matches!(*name, "" | "none" | "void")).filter_map(gpu).collect()
         }
         _ => requested,
@@ -175,7 +192,7 @@ fn specified(connection: &Connection, report: &[u8]) -> Result<BTreeMap<String, 
         host_path: Option<String>,
     }
     let Specification { devices, container_edits } = probe::json(connection, "NVIDIA CDI specification", report)?;
-    let path = |node: Node| node.host_path.unwrap_or(node.path);
+    let path = |node: Node| node.host_path.filter(|host_path| !host_path.is_empty()).unwrap_or(node.path);
     let shared = container_edits.device_nodes.into_iter().map(path).collect::<BTreeSet<_>>();
     Ok(devices
         .into_iter()

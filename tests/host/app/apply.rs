@@ -123,7 +123,7 @@ async fn acquisition_rejects_a_pulled_image_that_lacks_the_planned_digest() -> R
     let image = Image { name: BASE.to_owned(), digest, source: ImageSource { reference: BASE.to_owned(), signer: None } };
     let errors = acquire(&docker, &image).await.err().ok_or("Docker reported the synthetic digest as acquired")?;
     assert!(matches!(errors.split_first(), (ImageError::Moved { image: reference, digest }, []) if reference == BASE && digest == &image.digest), "{errors:?}");
-    let held = docker.inspect_image(BASE, None).await?;
+    let held = docker.inspect_image(BASE, None::<bollard::query_parameters::InspectImageOptions>).await?;
     assert!(held.id.is_some_and(|id| id != image.digest.as_ref()), "Docker retains the pulled image under its actual identity");
     Ok(())
 }

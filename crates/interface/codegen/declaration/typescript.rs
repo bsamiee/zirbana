@@ -66,10 +66,10 @@ pub(crate) fn modules(read: &Bindings<'_>) -> Result<Vec<(PathBuf, String)>, NEV
         let vendor = module.vendor();
         let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).collect::<Vec<_>>();
         let imported = builders.iter().flat_map(|built| declaration::placing(&built.made)).flat_map(|entry| reached(read, &entry.field.node));
-        let imported = imported.filter(|uncalled| uncalled.module != module).map(|uncalled| uncalled.module.vendor().unwrap_or(uncalled.builder.name));
+        let imported = imported.filter(|uncalled| uncalled.module != module).map(|uncalled| (uncalled.module, uncalled.module.vendor().unwrap_or(uncalled.builder.name)));
         let imported = imported.collect::<BTreeSet<_>>();
         let declared = shapes.iter().map(|(name, _)| **name);
-        let bound = builders.iter().map(|built| built.name).chain(vendor).chain(imported).chain(declared).collect::<Vec<_>>();
+        let bound = builders.iter().map(|built| built.name).chain(vendor).chain(imported.iter().map(|&(_, name)| name)).chain(declared).collect::<Vec<_>>();
         let twice = bound.iter().copied().duplicates().map(|name| DeclarationError::Name { name: name.to_owned(), fault: NameFault::Twice });
         let unspelled = iter::chain([module.package], module.segments.iter().copied())
             .chain(shapes.iter().map(|(name, _)| **name))
@@ -273,6 +273,18 @@ fn annotation(site: Site<'_, '_>, node: &Node<'_>, referred: bool, words: &BTree
     let read = site.read;
     let passed = role.then(|| declaration::valued(read, node)).flatten();
     match &node.shape {
+        _ if role
+            && referred
+            && let Some(builders) = declaration::uncalled(read, node) =>
+            quote!($(for uncalled in builders join ($[' ']|$[' ']) => typeof $(builder(site.module, uncalled.module, uncalled.builder.name)))),
+        shape
+            if !matches!(shape, Shape::Map(_))
+                && role
+                && let Some(target) = declaration::keyed_builder(read, node) =>
+        {
+            let printed = returns(site, target);
+            if referred { printed } else { quote!($(annotation(site, node, false, words, false)) | $printed) }
+        }
         shape
             if !matches!(shape, Shape::Map(_))
                 && let Some(other) = passed =>
@@ -286,12 +298,13 @@ fn annotation(site: Site<'_, '_>, node: &Node<'_>, referred: bool, words: &BTree
         Shape::Boolean => quote!(boolean),
         Shape::Word(word) if words.contains(word) => quote!(import($(quoted(kernel_path(site.module)))).Distinct<$(quoted(*word))>),
         Shape::Word(word) => quote!($(quoted(*word))),
-        Shape::List { item, non_empty } => match (typed(site, item, referred, words), non_empty) {
+        Shape::List { item, non_empty } => match (typed(site, item, referred, &BTreeSet::new()), non_empty) {
             (item, false) => quote!(ReadonlyArray<$item>),
             (item, true) => quote!(readonly [$(&item), ...ReadonlyArray<$item>]),
         },
         Shape::Map(item) => {
-            let values = declaration::alternatives(item, passed, referred).map(|value| typed(site, value, false, words));
+            let unkeyed = BTreeSet::new();
+            let values = declaration::alternatives(item, passed, referred).map(|value| typed(site, value, false, if passed.is_some_and(|held| core::ptr::eq(held, value)) { words } else { &unkeyed }));
             let projected = referred.then(|| declaration::projected_map(read, node)).into_iter().flatten().map(|reference| {
                 let row = read.attached.get(reference).map(|row| named(site, row));
                 let marker = kernel(site.module, "reference");
@@ -299,10 +312,13 @@ fn annotation(site: Site<'_, '_>, node: &Node<'_>, referred: bool, words: &BTree
             });
             quote!({ readonly [key: string]: $(for value in values join ($[' ']|$[' ']) => $value)$(for arm in projected => $arm) })
         }
-        Shape::Record(fields) => record(fields.iter().map(|(&name, field)| {
-            let value = typed(site, &field.node, false, words);
-            (name, declaration::lines(&field.node), field.required, nullable(field, value))
-        })),
+        Shape::Record(fields) => {
+            let unkeyed = BTreeSet::new();
+            record(fields.iter().map(|(&name, field)| {
+                let value = typed(site, &field.node, false, &unkeyed);
+                (name, declaration::lines(&field.node), field.required, nullable(field, value))
+            }))
+        }
         Shape::Union(members)
             if let Some(primitives) = members.iter().map(|member| primitive(read, member)).collect::<Option<Vec<_>>>()
                 && let [first, ..] = primitives.as_slice()
@@ -310,10 +326,12 @@ fn annotation(site: Site<'_, '_>, node: &Node<'_>, referred: bool, words: &BTree
             typed(site, first, referred, words),
         Shape::Union(members) => {
             let open = members.iter().any(|member| known(read, member));
-            let members = members.iter().map(|member| match declaration::uncalled(read, member).filter(|_| referred) {
-                Some(builders) => quote!($(for uncalled in builders join ($[' ']|$[' ']) => typeof $(builder(site.module, uncalled.module, uncalled.builder.name)))),
-                None if open && matches!(member.shape, Shape::String) => quote!((string & {})),
-                None => typed(site, member, referred, words),
+            let members = members.iter().map(|member| {
+                if open && matches!(member.shape, Shape::String) && declaration::valued(read, member).is_none() && declaration::keyed_builder(read, member).is_none() {
+                    quote!((string & {}))
+                } else {
+                    typed(site, member, referred, words)
+                }
             });
             quote!($(for member in members join ($[' ']|$[' ']) => $member))
         }
@@ -354,11 +372,7 @@ fn returns(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
 
 fn accepted(site: Site<'_, '_>, entry: &declaration::RecordField<'_>, narrowed: &[&str]) -> js::Tokens {
     let (field, placed) = (entry.key, &entry.field);
-    let value = match &entry.step {
-        _ if narrowed.contains(&field) => quote!($(kept(field))),
-        Some(step) if step.uncalled => quote!($(for uncalled in &step.builders join ($[' ']|$[' ']) => typeof $(builder(site.module, &uncalled.module, uncalled.name)))),
-        Some(_) | None => typed(site, &placed.node, true, &BTreeSet::new()),
-    };
+    let value = if narrowed.contains(&field) { quote!($(kept(field))) } else { typed(site, &placed.node, true, &BTreeSet::new()) };
     nullable(placed, value)
 }
 

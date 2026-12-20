@@ -76,8 +76,8 @@ impl Image {
 
     pub(crate) fn pinned(reference: &Reference, digest: Digest, signer: Option<RegistryAuth>) -> Self {
         let pinned = match reference.digest() {
-            Some(_) => reference.to_string(),
-            None => reference.clone_with_digest(digest.to_string()).to_string(),
+            Some(existing) if existing == digest.as_ref() => reference.to_string(),
+            _ => reference.clone_with_digest(digest.to_string()).to_string(),
         };
         Self { name: pinned.clone(), digest, source: ImageSource { reference: pinned, signer } }
     }
@@ -158,17 +158,26 @@ pub async fn observe_image(docker: &Docker, image: &str, platform: Option<&Platf
     let id = call.digest(held.id.clone().ok_or_else(missing)?)?;
     let (manifest, config, identity) = match (platform, &held.manifests) {
         (Some(platform), Some(manifests)) => {
-            let inspection = InspectImageOptions { manifests: false, platform: Some(platform_json(platform)) };
-            let Some(selected) = gone(docker.inspect_image(id.as_ref(), Some(inspection)).await)? else { return Ok(None) };
-            let child = selected.id.ok_or_else(missing)?;
-            let available = manifests
+            let candidates = manifests
                 .iter()
-                .filter(|entry| entry.available && entry.id == child && matches!(entry.kind, None | Some(ImageManifestSummaryKindEnum::IMAGE)))
-                .filter_map(|entry| entry.image_data.as_ref());
-            let matched = available.into_iter().find(|data| decode_platform(&data.platform).is_some_and(|variant| matches_platform(&variant, platform)));
-            match matched {
-                Some(data) => (Some(call.digest(child)?), selected.config, selected.identity.or_else(|| data.identity.clone())),
-                None => return Ok(None),
+                .filter(|entry| entry.available && matches!(entry.kind, None | Some(ImageManifestSummaryKindEnum::IMAGE)))
+                .filter_map(|entry| {
+                    let data = entry.image_data.as_ref()?;
+                    decode_platform(&data.platform).filter(|variant| matches_platform(variant, platform)).map(|_| (entry, data))
+                })
+                .collect::<Vec<_>>();
+            match candidates.as_slice() {
+                [] => return Ok(None),
+                [(entry, data)] if entry.id.as_str() == id.as_ref() => (Some(id.clone()), held.config, held.identity.or_else(|| data.identity.clone())),
+                _ => {
+                    let inspection = InspectImageOptions { manifests: false, platform: Some(platform_json(platform)) };
+                    let Some(selected) = gone(docker.inspect_image(id.as_ref(), Some(inspection)).await)? else { return Ok(None) };
+                    let child = selected.id.ok_or_else(missing)?;
+                    match candidates.into_iter().find(|(entry, _)| entry.id == child) {
+                        Some((_, data)) => (Some(call.digest(child)?), selected.config, selected.identity.or_else(|| data.identity.clone())),
+                        None => return Ok(None),
+                    }
+                }
             }
         }
         (Some(wanted), None) if !on_platform(&held, wanted) => return Ok(None),
@@ -215,7 +224,7 @@ pub fn parse_platform(written: &str) -> Option<Platform> {
 #[must_use]
 pub fn matches_platform(available: &Platform, wanted: &Platform) -> bool {
     fn variant(platform: &Platform) -> Option<&str> {
-        platform.variant().as_deref().or(match platform.architecture() {
+        nonempty(platform.variant().as_deref()).or(match platform.architecture() {
             Arch::Amd64 => Some("v1"),
             Arch::ARM64 => Some("v8"),
             Arch::ARM => Some("v7"),
@@ -225,13 +234,16 @@ pub fn matches_platform(available: &Platform, wanted: &Platform) -> bool {
     available.os() == wanted.os()
         && available.architecture() == wanted.architecture()
         && variant(available) == variant(wanted)
-        && wanted.os_version().as_ref().is_none_or(|version| available.os_version().as_ref() == Some(version))
+        && nonempty(wanted.os_version().as_deref()).is_none_or(|version| nonempty(available.os_version().as_deref()) == Some(version))
         && wanted.os_features().iter().flatten().all(|feature| available.os_features().as_ref().is_some_and(|features| features.contains(feature)))
 }
 
 pub(crate) fn runnable_platform(platform: &Platform) -> bool {
-    !matches!(platform.os(), Os::Other(os) if os == "unknown") && !matches!(platform.architecture(), Arch::Other(arch) if arch == "unknown")
+    !matches!(platform.os(), Os::Other(os) if os.is_empty() || os == "unknown")
+        && !matches!(platform.architecture(), Arch::Other(arch) if arch.is_empty() || arch == "unknown")
 }
+
+fn nonempty(value: Option<&str>) -> Option<&str> { value.filter(|text| !text.is_empty()) }
 
 fn on_platform(image: &ImageInspect, wanted: &Platform) -> bool {
     decode_platform(&OciPlatform { os: image.os.clone(), architecture: image.architecture.clone(), variant: image.variant.clone(), os_version: image.os_version.clone(), os_features: None })
@@ -241,10 +253,10 @@ fn on_platform(image: &ImageInspect, wanted: &Platform) -> bool {
 fn decode_platform(platform: &OciPlatform) -> Option<Platform> {
     let mut decoded = Platform::default();
     decoded
-        .set_os(Os::from(platform.os.as_deref()?))
-        .set_architecture(Arch::from(platform.architecture.as_deref()?))
-        .set_variant(platform.variant.clone())
-        .set_os_version(platform.os_version.clone())
+        .set_os(Os::from(nonempty(platform.os.as_deref())?))
+        .set_architecture(Arch::from(nonempty(platform.architecture.as_deref())?))
+        .set_variant(nonempty(platform.variant.as_deref()).map(str::to_owned))
+        .set_os_version(nonempty(platform.os_version.as_deref()).map(str::to_owned))
         .set_os_features(platform.os_features.clone());
     Some(decoded)
 }

@@ -41,7 +41,7 @@ impl Host {
             let capacity = [(SYSTEM_CPU_LOGICAL_COUNT, "{cpu}", self.logical_cpus), (SYSTEM_MEMORY_LIMIT, "By", self.memory_bytes), (SYSTEM_MEMORY_LINUX_AVAILABLE, "By", self.available_memory_bytes)]
                 .into_iter()
                 .filter_map(move |(name, unit, amount)| series(name, unit).reading(number(amount?), Some(false)));
-            let pressure = || {
+            let entries = || {
                 self.pressure
                     .iter()
                     .flat_map(|pressure| [("some", Some(pressure.some)), ("full", pressure.full)].into_iter().filter_map(move |(scope, stall)| Some((&pressure.resource, scope, stall?))))
@@ -49,17 +49,17 @@ impl Host {
             let labels = |resource: &str, scope| [KeyValue::new("system.linux.pressure.resource", resource.to_owned()), KeyValue::new("system.linux.pressure.scope", scope)];
             let average = series("system.linux.pressure.average", "1");
             let average = average.metric(
-                pressure()
+                entries()
                     .flat_map(|(resource, scope, stall)| {
-                        [(10_i64, stall.avg10), (60, stall.avg60), (300, stall.avg300)].into_iter().map(move |(window, percent)| {
-                            average.point(Value::AsDouble(percent / 100.0), labels(resource, scope).into_iter().chain([KeyValue::new("system.linux.pressure.window", window)]))
-                        })
+                        [(10_i64, stall.avg10), (60, stall.avg60), (300, stall.avg300)].into_iter()
+                            .filter(|(_, percent)| percent.is_finite() && *percent >= 0.0)
+                            .map(move |(window, percent)| average.point(Value::AsDouble(percent / 100.0), labels(resource, scope).into_iter().chain([KeyValue::new("system.linux.pressure.window", window)])))
                     })
                     .collect(),
                 None,
             );
             let stalled = series("system.linux.pressure.stall_time", "s");
-            let stalled = stalled.metric(pressure().map(|(resource, scope, stall)| stalled.point(Value::AsDouble(stall.stalled.as_secs_f64()), labels(resource, scope))).collect(), Some(true));
+            let stalled = stalled.metric(entries().map(|(resource, scope, stall)| stalled.point(Value::AsDouble(stall.stalled.as_secs_f64()), labels(resource, scope))).collect(), Some(true));
             capacity.chain(average).chain(stalled)
         })
     }

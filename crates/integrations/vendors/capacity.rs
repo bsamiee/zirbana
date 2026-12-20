@@ -111,7 +111,8 @@ pub(crate) fn architecture(name: &str) -> Arch {
     match name.to_ascii_lowercase().as_str() {
         "x86_64" | "x86-64" | "x64" => Arch::Amd64,
         "aarch64" => Arch::ARM64,
-        "ppc64le" | "powerpc64le" => Arch::PowerPC64le,
+        "i386" | "i686" => Arch::i386,
+        "powerpc64le" => Arch::PowerPC64le,
         name => Arch::from(name),
     }
 }
@@ -279,14 +280,16 @@ impl fmt::Display for Offering {
         if self.catalog_free_tier_eligible == Some(true) {
             f.write_str(", eligible SKU for the free tier")?;
         }
-        self.quotas.iter().try_for_each(|quota| write!(f, ", {} {}/{} in use, {} required", quota.name, quota.used, quota.limit, quota.required))?;
-        self.reserved_stock.iter().try_for_each(|stock| write!(f, ", reservation {} has {} available in {} at {}", stock.reservation, stock.available, stock.zone, stock.observed))?;
+        self.quotas.iter().try_for_each(|quota| write!(f, ", {} ({}) {}/{} in use, {} required", quota.name, quota.scope, quota.used, quota.limit, quota.required))?;
+        self.reserved_stock
+            .iter()
+            .try_for_each(|stock| write!(f, ", reservation {} ({}) has {} available in {} at {}", stock.reservation, stock.account, stock.available, stock.zone, stock.observed))?;
         self.host_resources.iter().try_for_each(|host| {
+            write!(f, ", responding host {} has {} CPU threads", host.architecture, host.cpu_threads)?;
+            host.gpus.iter().try_for_each(|gpus| write!(f, ", {gpus} GPUs"))?;
             write!(
                 f,
-                ", responding host {} has {} CPU threads and {} of {} memory in use at {}",
-                host.architecture,
-                host.cpu_threads,
+                " and {} of {} memory in use at {}",
                 ByteSize::b(host.used_memory_bytes).display().iec(),
                 ByteSize::b(host.memory_bytes).display().iec(),
                 host.observed

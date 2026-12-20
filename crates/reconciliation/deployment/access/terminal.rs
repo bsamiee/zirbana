@@ -16,29 +16,41 @@ use zirbana_terminal::tty::Terminal;
 
 use crate::{DeploymentError, DriverError};
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Logs,
+    Exec { tty: bool },
+}
+
 pub(super) async fn print(
     messages: impl Stream<Item = Result<LogOutput, Error>>,
     (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
 ) -> Result<(), DeploymentError> {
-    relay(messages, &mut Outputs::new(stdout, stderr), false).await
+    relay(messages, &mut Outputs::new(stdout, stderr), Mode::Logs).await
 }
 
 async fn relay(
     messages: impl Stream<Item = Result<LogOutput, Error>>,
     output: &mut Outputs<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
-    interactive: bool,
+    mode: Mode,
 ) -> Result<(), DeploymentError> {
     let mut messages = pin!(messages);
     while let Some(frame) = messages.next().await {
         let written = match frame.map_err(DriverError::from)? {
             LogOutput::StdErr { message } => output.stderr(&message).await,
-            frame => output.stdout(frame.as_ref()).await,
+            LogOutput::StdOut { message } | LogOutput::Console { message } => output.stdout(&message).await,
+            LogOutput::StdIn { message: _ } => continue,
         };
         match written {
-            Err(error) if interactive => tracing::error!(error = %Report::new(error), "could not write Docker exec output"),
+            Err(error) if matches!(mode, Mode::Exec { tty: true }) => {
+                tracing::error!(error = %Report::new(error), "could not write Docker exec output");
+            }
             outcome => outcome?,
         }
-        if !interactive && output.any_closed() {
+        if match mode {
+            Mode::Logs => output.any_closed(),
+            Mode::Exec { tty } => !tty && output.all_closed(),
+        } {
             break;
         }
     }
@@ -51,16 +63,26 @@ pub(super) async fn attached(
 ) -> Result<Termination, DeploymentError> {
     let tty = console.terminal().is_some();
     let size = console.terminal().map(Terminal::size).transpose()?;
+    let term = tty
+        .then(|| std::env::var("TERM").ok())
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .filter(|_| !execution.env.iter().flatten().any(|entry| entry.starts_with("TERM=")));
+    let env = match (execution.env, term) {
+        (entries, Some(value)) => Some(entries.into_iter().flatten().chain([format!("TERM={value}")]).collect()),
+        (entries, None) => entries,
+    };
     let config = ExecConfig {
         tty: Some(tty),
         attach_stdin: Some(true),
         console_size: size.map(|window| vec![usize::from(window.ws_row), usize::from(window.ws_col)]),
+        env,
         ..execution
     };
     let AttachedExec { id, input, output } = docker.attach_exec(container, config).await?;
     console.interact(
         input,
-        async |streams| relay(output, streams, tty).await,
+        async |streams| relay(output, streams, Mode::Exec { tty }).await,
         async |window| {
             let options = ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() };
             if let Err(error) = docker.resize_exec(&id, options).await {

@@ -4,11 +4,11 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use backon::{ConstantBuilder, Retryable};
+use backon::{BackoffBuilder, ConstantBuilder};
 use bollard::models::ExecConfig;
 use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::{ExposeSecret, SecretString};
 use strum::VariantArray;
@@ -123,6 +123,7 @@ pub(crate) async fn review(
             let (changes, failures): (Vec<_>, Vec<_>) = read
                 .into_iter()
                 .map(|(name, observed)| {
+                    let observed = observed?;
                     let request = desired
                         .get(name)
                         .map(|&policy| {
@@ -130,7 +131,7 @@ pub(crate) async fn review(
                             Ok::<_, ShareFailure>((key.expose_secret(), policy))
                         })
                         .transpose()?;
-                    seaweedfs::plan(name, request, &observed?)
+                    seaweedfs::plan(name, request, &observed)
                 })
                 .partition_result();
             Ok((SharePlan::Buckets(changes.into_iter().flatten().collect()), failures.into_iter().flatten().map(DriverError::from).collect()))
@@ -159,6 +160,7 @@ pub(crate) async fn review_databases(
 ) -> Result<(Plan, Vec<DriverError>), NEVec<DriverError>> {
     let pooler = container(project, instance, Some(POOLER))?;
     let target = container(project, instance, None)?;
+    let address = postgres_address(instance, record)?;
     let command = r#"for executable in /proc/[0-9]*/exe; do
 case "$(readlink "$executable")" in
     */pgbouncer|*/pgbouncer\ \(deleted\)) exec cat "${executable%/*}/limits";;
@@ -171,9 +173,18 @@ exit 1"#;
         docker.output(&pooler, ExecConfig { cmd: Some(["sh", "-c", command].map(str::to_owned).into()), ..ExecConfig::default() }),
         postgres_space(docker, &target),
     );
-    let limits = limits.map_err(DriverError::from)?;
-    let nofile = zirbana_shares::postgres::pooler_nofile(&process.map_err(DriverError::from)?).map_err(DriverError::from)?;
-    let address = postgres_address(instance, record)?;
+    let (limits, nofile) = match (
+        limits.map_err(DriverError::from),
+        process.map_err(DriverError::from).and_then(|bytes| zirbana_shares::postgres::pooler_nofile(&bytes).map_err(DriverError::from)),
+    ) {
+        (Ok(limits), Ok(nofile)) => (limits, nofile),
+        (Err(first), Err(second)) => {
+            let mut errors = NEVec::new(first);
+            errors.push(second);
+            return Err(errors);
+        }
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(NEVec::new(error)),
+    };
     let credentials = record
         .shares
         .iter()
@@ -202,7 +213,7 @@ exit 1"#;
         .buffered(bound.get())
         .collect::<Vec<_>>()
         .await;
-    let (structures, errors): (Vec<_>, Vec<_>) = observed.into_iter().partition_result();
+    let (structures, errors): (Vec<_>, Vec<_>) = observed.into_iter().partition_map(core::convert::identity);
     let rejected = errors.iter().map(|(database, _)| database.as_str()).collect::<BTreeSet<_>>();
     let excluded = rejected.iter().flat_map(|&database| iter::once(database.to_owned()).chain(EngineRole::VARIANTS.iter().map(move |&kind| engine_role(database, kind)))).collect::<BTreeSet<_>>();
     planned.steps.extend(structures.into_iter().flatten().filter(|step| match step.target() {
@@ -226,16 +237,18 @@ async fn prepare_structure(
     server: &Server,
     changing: &BTreeSet<String>,
     change: Change,
-) -> Result<Option<Change>, (String, DriverError)> {
+) -> Either<Option<Change>, (String, DriverError)> {
     let Change::Apply { database, structure: Structure::Declared { files, allow }, hash } = change else {
-        return Ok(Some(change));
+        return Either::Left(Some(change));
     };
     let found = server.shares.get(&database).and_then(|share| share.database.as_ref()).filter(|_| !changing.contains(&database));
     let Some(found) = found else {
-        return Ok(Some(Change::Apply { database, structure: Structure::Declared { files, allow }, hash }));
+        return Either::Left(Some(Change::Apply { database, structure: Structure::Declared { files, allow }, hash }));
     };
-    let native = structure::prepare(docker, project, instance, &database, secret, &files, &allow).await.map_err(|source| (database.clone(), source))?;
-    Ok((!native.is_empty() || found.structure.digest() != Some(&hash)).then_some(Change::Apply { database, structure: Structure::Planned(native), hash }))
+    match structure::prepare(docker, project, instance, &database, secret, &files, &allow).await {
+        Ok(native) => Either::Left((!native.is_empty() || found.structure.digest() != Some(&hash)).then_some(Change::Apply { database, structure: Structure::Planned(native), hash })),
+        Err(source) => Either::Right((database, source)),
+    }
 }
 
 pub async fn apply(docker: &Docker, project: &Project, instance: &Name, record: &zirbana_state::record::Instance, steps: &SharePlan) -> Result<BTreeSet<String>, NEVec<DriverError>> {
@@ -272,12 +285,25 @@ pub(crate) async fn reconcile(
             let proxy = container(project, instance, None)?;
             let wanted = Routes::read(file).map_err(DriverError::from)?;
             written(docker, &proxy, BUCKETS, zirbana_document::catalog::traefik::USER, file).await.map_err(DriverError::from)?;
-            let until_loaded = async || {
-                wanted.buckets_loaded(&crate::ingress::local_query(docker, &proxy, "/api/rawdata").await?).ok_or_else(|| DriverError::from(io::Error::other(format!("Traefik has yet to load the bucket routes on {proxy}"))))
+            let deadline = tokio::time::Instant::now() + core::time::Duration::from(Ready::within());
+            let mut pauses = ConstantBuilder::default().without_max_times().build();
+            let mut last = None;
+            let expired = |error: Option<DriverError>| {
+                NEVec::new(error.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, format!("Traefik has yet to load the bucket routes on {proxy}")).into()))
             };
-            tokio::time::timeout(core::time::Duration::from(Ready::within()), until_loaded.retry(ConstantBuilder::default().without_max_times()))
-                .await
-                .map_err(|source| DriverError::from(io::Error::new(io::ErrorKind::TimedOut, source)))??;
+            loop {
+                match tokio::time::timeout_at(deadline, crate::ingress::local_query(docker, &proxy, "/api/rawdata")).await {
+                    Ok(Ok(observed)) if wanted.buckets_loaded(&observed) => break,
+                    Ok(Ok(_)) => last = None,
+                    Ok(Err(error)) => last = Some(error),
+                    Err(_) => return Err(expired(last)),
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(expired(last));
+                }
+                tokio::time::sleep(pauses.next().unwrap_or_default().min(remaining)).await;
+            }
             Ok((BTreeSet::new(), Vec::new()))
         }
     }
@@ -307,8 +333,7 @@ pub(crate) async fn reconcile_databases(
             let native = match wanted {
                 Structure::Planned(native) => native,
                 Structure::Declared { files, allow } => {
-                    let secret = postgres_admin(record, instance)?;
-                    prepared = structure::prepare(docker, project, instance, database, secret, files, allow).await?;
+                    prepared = structure::prepare(docker, project, instance, database, address.password, files, allow).await?;
                     &prepared
                 }
             };
@@ -334,6 +359,7 @@ pub(crate) async fn reconcile_databases(
         .collect();
     let failures = applied.into_values().filter_map(|outcome| match outcome.interruption {
         Some(Interruption::Failed { error, .. }) => Some(raised(error)),
+        Some(Interruption::Close(error)) => Some(NEVec::new(error.into())),
         Some(Interruption::Blocked { .. }) | None => None,
     });
     let errors = failures.chain(outcomes.into_iter().chain(pool).filter_map(Result::err)).flat_map(|failures| failures.into_nonempty_iter().into_iter()).collect();
@@ -354,7 +380,15 @@ where E: From<DockerError> {
     let local = forward.as_ref().map_or(port, Forward::port);
     let observed = run(local, password).await;
     let closed = OptionFuture::from(forward.map(Forward::close)).await.transpose().map_err(DockerError::from);
-    observed.and_then(|value| closed.map(|_| value).map_err(E::from))
+    match (observed, closed) {
+        (Ok(value), Ok(_)) => Ok(value),
+        (Ok(_), Err(error)) => Err(E::from(error)),
+        (Err(error), Ok(_)) => Err(error),
+        (Err(error), Err(close)) => {
+            tracing::warn!(%close, "could not close forwarded pooler port");
+            Err(error)
+        }
+    }
 }
 
 fn port(input: &StoredService<'_, '_>, member: Member) -> Result<NonZero<u16>, DriverError> {
@@ -371,11 +405,11 @@ fn object_server(input: &StoredService<'_, '_>) -> Result<seaweedfs::Server, Dri
 }
 
 pub(crate) fn postgres_port(record: &zirbana_state::record::Instance, instance: &Name, port: NonZero<u16>) -> Result<NonZero<u16>, DriverError> {
-    record.ports.get(&port).copied().ok_or_else(|| ShareFailure::Unported { instance: instance.clone(), port }.into())
+    Ok(StoredService { name: instance, record }.port(port)?)
 }
 
 pub(crate) fn postgres_admin<'record>(record: &'record zirbana_state::record::Instance, instance: &Name) -> Result<&'record SecretString, DriverError> {
-    record.secrets.get(&Generated::Password).ok_or_else(|| ShareFailure::Unkept { instance: instance.clone(), word: Generated::Password }.into())
+    Ok(StoredService { name: instance, record }.secret(Generated::Password)?)
 }
 
 fn raised(failures: NEVec<ShareFailure>) -> NEVec<DriverError> { failures.into_nonempty_iter().map(DriverError::from).collect() }

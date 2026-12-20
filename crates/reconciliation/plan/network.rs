@@ -77,12 +77,25 @@ impl PrivatePath {
         let observed = |name| addresses.get(name);
         let pending = |name| deferred && !overlay && evidence.pending_network.contains(name);
         let gateway = match &self.kind {
-            Some(PathKind::Gateway { machine }) => evidence.machines.get(machine.name()).is_some_and(|limits| limits.available),
+            Some(PathKind::Gateway { machine }) =>
+                evidence.machines.get(machine.name()).is_some_and(|limits| limits.available)
+                    && evidence.addresses.get(machine.name()).is_none_or(|listed| listed.iter().any(|&ip| private_address(ip) && ip.is_ipv4() == self.source.addr().is_ipv4())),
             _ => true,
         };
         gateway
             && observed(source).map_or_else(|| pending(source), |listed| listed.iter().any(|&ip| self.accepts_source(ip)))
             && observed(target).map_or_else(|| pending(target), |listed| self.address(listed.iter().copied()).is_some())
+    }
+
+    fn pairs_with(&self, reverse: &Self) -> bool {
+        let same_domain = match (&self.network, &self.kind, &reverse.network, &reverse.kind) {
+            (origin, Some(PathKind::Overlay), remote, Some(PathKind::Overlay)) => origin == remote,
+            (Some(origin), Some(PathKind::Peering { destination_network }), Some(remote), Some(PathKind::Peering { destination_network: back })) =>
+                origin == back && remote == destination_network,
+            (Some(origin), None | Some(PathKind::Gateway { .. }), Some(remote), None | Some(PathKind::Gateway { .. })) => origin == remote,
+            _ => false,
+        };
+        same_domain && reverse.source.contains(&self.destination) && reverse.destination.contains(&self.source)
     }
 }
 
@@ -117,7 +130,7 @@ impl Routes {
                     .machines
                     .iter()
                     .flat_map(|machine| evidence.overlay_addresses.get(machine.id.name()).into_iter().flatten().copied().filter(|&ip| overlay_address(ip)).map(|ip| (&machine.id, ip)));
-                peers.clone().cartesian_product(peers).filter(|((source, from), (target, to))| source != target && from.is_ipv4() == to.is_ipv4()).map(|((source, from), (target, to))| {
+                peers.clone().cartesian_product(peers).filter(|((source, from), (target, to))| source != target && from != to && from.is_ipv4() == to.is_ipv4()).map(|((source, from), (target, to))| {
                     (source, target, PrivatePath { network: None, source: from.into(), destination: to.into(), kind: Some(PathKind::Overlay), observed: Some(to) })
                 })
             });
@@ -156,6 +169,7 @@ impl Routes {
         Self(alternatives)
     }
 
+    #[must_use]
     pub fn between(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> &[PrivatePath] {
         self.0.get(source).and_then(|destinations| destinations.get(destination)).map_or_default(Vec::as_slice)
     }
@@ -165,9 +179,7 @@ impl Routes {
             || private
                 && self.between(source, destination).iter().any(|path| {
                     path.available(source.name(), destination.name(), evidence, deferred)
-                        && self.between(destination, source).iter().any(|reverse| {
-                            reverse.source.contains(&path.destination) && reverse.destination.contains(&path.source) && reverse.available(destination.name(), source.name(), evidence, deferred)
-                        })
+                        && self.between(destination, source).iter().any(|reverse| path.pairs_with(reverse) && reverse.available(destination.name(), source.name(), evidence, deferred))
                 })
     }
 

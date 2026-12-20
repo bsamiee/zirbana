@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::cell::RefCell;
@@ -6,6 +7,7 @@ use std::io;
 use std::sync::nonpoison::Mutex;
 
 use bollard::models::{ContainerInspectResponse, Network, PortBinding};
+use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use proptest::collection::vec;
 use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
@@ -29,7 +31,7 @@ enum Kind {
 
 struct Walked {
     steps: Vec<(Step, Kind)>,
-    outcome: Result<(), NEVec<Step>>,
+    outcome: Result<(), NEVec<FixtureFailure<Step>>>,
     ended: Vec<Step>,
     stages: Vec<usize>,
     peak: usize,
@@ -41,6 +43,13 @@ struct Walked {
 struct Step {
     stage: usize,
     change: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum FixtureFailure<T> {
+    Failed(T),
+    Missing(String),
+    Unexpected(Box<Change>),
 }
 
 struct Walk {
@@ -72,9 +81,9 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
     let contained = async |change| {
         let name = match change {
             Change::Unchanged { name } | Change::Remove { name, .. } => name,
-            unexpected => panic!("unexpected effect in stage fixture: {unexpected:?}"),
+            unexpected => return Err(NEVec::new(FixtureFailure::Unexpected(Box::new(unexpected)))),
         };
-        let &(step, kind) = &walk.planned[&name];
+        let &(step, kind) = walk.planned.get(&name).ok_or_else(|| NEVec::new(FixtureFailure::Missing(name)))?;
         let open = walk.open.fetch_add(1, Ordering::SeqCst) + 1;
         walk.peak.fetch_max(open, Ordering::SeqCst);
         walk.stages.lock().push(step.stage);
@@ -83,11 +92,11 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
         walk.stages.lock().push(step.stage);
         walk.ended.lock().push(step);
         match kind {
-            Kind::Failing => Err(NEVec::new(step)),
+            Kind::Failing => Err(NEVec::new(FixtureFailure::Failed(step))),
             Kind::Unchanged | Kind::Made => Ok(()),
         }
     };
-    let outcome = Builder::new_current_thread().build()?.block_on(stepped.apply(async |_: Image| Ok::<(), NEVec<Step>>(()), contained, bound, Vec::new(), Image::selector));
+    let outcome = Builder::new_current_thread().build()?.block_on(stepped.apply(async |_: Image| Ok::<(), NEVec<FixtureFailure<Step>>>(()), contained, bound, Vec::new(), Image::selector));
     let Walk { planned: _, open: _, peak, stages, ended } = walk;
     let mut ended = ended.into_inner();
     ended.sort_unstable();
@@ -133,12 +142,15 @@ proptest! {
             Kind::Failing => Some(*step),
             Kind::Made | Kind::Unchanged => None,
         }).collect::<Vec<_>>();
-        let mut recorded = outcome.err().into_iter().flatten().collect::<Vec<_>>();
+        let (mut recorded, invalid): (Vec<_>, Vec<_>) = outcome.err().into_iter().flatten().partition_map(|failure| match failure {
+            FixtureFailure::Failed(step) => Either::Left(step),
+            other => Either::Right(other),
+        });
         recorded.sort_unstable();
         prop_assert_eq!(
-            (recorded, ended),
-            (failures, carried.collect::<Vec<_>>()),
-            "failures of the attempted changes and changes carried out, under a bound of {} over {:?}", bound, plan
+            (invalid, recorded, ended),
+            (Vec::new(), failures, carried.collect::<Vec<_>>()),
+            "unexpected errors, failures of the attempted changes, and changes carried out, under a bound of {} over {:?}", bound, plan
         );
     }
 }
@@ -166,7 +178,7 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
     let worker = wanted(&project, &row("worker", "", Os::Linux)?, Gateway::Bridge(BRIDGE.into()), &provision.selector(), NOW, &[], &BTreeMap::new())?;
     let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some("49160".to_owned()) };
     target.configure(|body| body.host_config.get_or_insert_default().port_bindings = Some(HashMap::from([("7700/tcp".to_owned(), Some(vec![binding]))])))?;
-    let held = serde_json::from_value::<Vec<ContainerInspectResponse>>(json!([{
+    let held = serde_path_to_error::deserialize::<_, Vec<ContainerInspectResponse>>(json!([{
         "Id": old_id,
         "Name": format!("/{old}"),
         "State": {"Running":true},
@@ -199,17 +211,17 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
     let acquisitions = select_acquisitions(&steps, [&image, &provision]);
     let pulls = RefCell::new(Vec::new());
     let changes = RefCell::new(Vec::new());
-    let outcome: Result<(), NEVec<&str>> = steps.apply(
-        async |image: Image| {
-            pulls.borrow_mut().push((image.name.clone(), image.digest.to_string()));
-            pull_failure.filter(|_| image.name == IMAGE).map_or(Ok(()), |reason| Err(NEVec::new(reason)))
+    let outcome: Result<(), NEVec<FixtureFailure<&str>>> = steps.apply(
+        async |pulled: Image| {
+            pulls.borrow_mut().push((pulled.name.clone(), pulled.digest.to_string()));
+            pull_failure.filter(|_| pulled.name == IMAGE).map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
         },
         async |change: Change| {
             let (operation, name, subject) = match change {
                 Change::Remove { name, id } => ("remove", name, id),
                 Change::Create(wanted) => ("create", wanted.name, wanted.image.name),
                 Change::RemoveNetwork { name, id } => ("remove bridge", name, id),
-                unexpected => panic!("unexpected Docker operation {unexpected:?}"),
+                unexpected => return Err(NEVec::new(FixtureFailure::Unexpected(Box::new(unexpected)))),
             };
             let failure = match (operation, name.as_str(), subject.as_str()) {
                 ("remove", _, id) if id == old_id => release_failure,
@@ -217,7 +229,7 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
                 _ => None,
             };
             changes.borrow_mut().push((pulls.borrow().len(), operation, name, subject));
-            failure.map_or(Ok(()), |reason| Err(NEVec::new(reason)))
+            failure.map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
         },
         NonZero::<usize>::MIN,
         acquisitions,
@@ -226,8 +238,7 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
     .await;
     let retire = pull_failure.is_none().then_some(("remove", old, old_id));
     let promoted = (pull_failure.is_none() && release_failure.is_none()).then_some((("create", SEARCH, IMAGE), ("remove bridge", departing, "id-search-retired-bridge")));
-    let expected = [("remove", datagrams, datagrams_id)]
-        .into_iter()
+    let expected = iter::once(("remove", datagrams, datagrams_id))
         .chain(retire)
         .chain(promoted.map(|(create, _)| create))
         .chain([("create", sibling, provision.name.as_str())])
@@ -236,7 +247,7 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
     let mut pulls = pulls.into_inner();
     pulls.sort_unstable();
     assert_eq!(pulls, [(&provision.name, &provision.digest), (&image.name, &image.digest)].map(|(name, digest)| (name.clone(), digest.to_string())));
-    assert_eq!(outcome.err().map_or_default(Vec::from).as_slice(), failures);
+    assert_eq!(outcome.err().map_or_default(Vec::from), failures.iter().copied().map(FixtureFailure::Failed).collect::<Vec<_>>());
     assert_eq!(changes.into_inner(), expected.into_iter().map(|(action, name, subject)| (2, action, name.to_owned(), subject.to_owned())).collect::<Vec<_>>());
     Ok(())
 }

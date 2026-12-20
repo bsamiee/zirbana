@@ -21,7 +21,7 @@ MachineId = NewType("MachineId", str)
 ZoneId = NewType("ZoneId", str)
 
 class Acme(TypedDict):
-    directory: NotRequired[str | None]
+    directory: NotRequired[Endpoint | None]
     """The ACME directory URL. Omit it to use the ingress provider's default."""
     email: str
     """Contact address for the ACME account."""
@@ -111,10 +111,7 @@ class AwsObjectStorage(TypedDict):
     region: str
     """The AWS region."""
 
-type _AwsRdsClass = str
-type _AwsRdsCredential = str
-type _AwsRdsRegion = str
-AwsRds = TypedDict("AwsRds", {"class": _AwsRdsClass, "credential": NotRequired[_AwsRdsCredential | None], "region": _AwsRdsRegion})
+AwsRds = TypedDict("AwsRds", {"class": str, "credential": NotRequired[str | None], "region": str})
 """Amazon RDS for PostgreSQL in an AWS region."""
 
 class AwsS3(TypedDict):
@@ -326,6 +323,9 @@ class Crate(TypedDict):
     folder: str
     """Crate folder, from the repository's root."""
 
+type Cron5 = str
+"""A five-field GitHub Actions cron expression."""
+
 class Daemon(TypedDict):
     """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux."""
 
@@ -502,6 +502,8 @@ type Duration = str
 A day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.
 """
 
+type Endpoint = str
+
 class Environment(TypedDict):
     """An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives."""
 
@@ -537,6 +539,8 @@ class Environment(TypedDict):
     """Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records."""
     postgres: NotRequired[Mapping[str, PostgresSetting]]
     """Server-start settings for PostgreSQL instances on machines in this environment."""
+    prometheus: NotRequired[Sequence[Scrape]]
+    """Prometheus endpoints to scrape while observing the environment."""
     retireMachines: NotRequired[Sequence[RetireMachine]]
     """Recorded machines to retire. Omitting a machine from the deployment never retires it."""
     routes: NotRequired[Sequence[Route]]
@@ -557,7 +561,7 @@ class Environment(TypedDict):
 type ExistingPolicy = Literal["observe", "adopt", "resize"]
 
 class Exporter(TypedDict):
-    endpoint: str
+    endpoint: Endpoint
     """Exact endpoint for this signal, including its complete path for OTLP over HTTP."""
     protocol: NotRequired[OtlpProtocol | None]
     """Transport for this signal. Inherits the collector protocol when omitted."""
@@ -569,9 +573,8 @@ class ExtensionNameVersion(TypedDict):
     name: str
     version: str
 
-type _FilesFolder = str
 type _FilesFrom = Base
-Files = TypedDict("Files", {"folder": _FilesFolder, "from": NotRequired[_FilesFrom | None]})
+Files = TypedDict("Files", {"folder": str, "from": NotRequired[_FilesFrom | None]})
 """A folder of files a file server serves: one that needs no build, or the output folder of a base's build."""
 
 type Form = FormAwsRds | FormAzureFlexibleServer | FormGoogleCloudSql | FormDigitaloceanPostgres | FormAwsObjectStorage | FormDigitaloceanSpaces | Literal["cloudflare.r2", "doppler.project"]
@@ -600,7 +603,7 @@ class GitHubDelivery(TypedDict):
 
     branch: NotRequired[str | None]
     """Production branch, using the repository's default when omitted."""
-    drift: NotRequired[str | None]
+    drift: NotRequired[Cron5 | None]
     """Cron schedule for GitHub Actions to inspect drift and expire previews."""
     preview: NotRequired[PreviewPolicy | None]
     """Isolated deployments for open pull requests and when to retire them."""
@@ -710,7 +713,7 @@ class IncusLaunch(TypedDict):
     private: NotRequired[bool | None]
     """Use the guest's private address. Omit for the usual Incus private network."""
     profiles: NotRequired[Sequence[str]]
-    remote: NotRequired[str | None]
+    remote: NotRequired[Endpoint | None]
     user: NotRequired[UserName]
 
 class IncusMachine(TypedDict):
@@ -1005,9 +1008,8 @@ class ProcessReference(TypedDict):
 
 type _QueueDatabase = str | RequestPostgres
 type _QueueFrom = str | RequestPostgres
-type _QueueName = str
 type _QueueRetention = Duration
-Queue = TypedDict("Queue", {"database": NotRequired[_QueueDatabase], "from": NotRequired[_QueueFrom], "name": NotRequired[ReadOnly[_QueueName]], "retention": NotRequired[_QueueRetention]})
+Queue = TypedDict("Queue", {"database": NotRequired[_QueueDatabase], "from": NotRequired[_QueueFrom], "name": NotRequired[ReadOnly[str]], "retention": NotRequired[_QueueRetention]})
 """A queue an app requests by its name, its retention, its database, or more, each stated with a value: the backend's where it states a name, and its app's alone otherwise."""
 
 class QueueName(Queue):
@@ -1100,7 +1102,7 @@ class ReservedAddress(TypedDict):
     attachment: NotRequired[AddressAttachment | None]
     credential: NotRequired[str | None]
     name: str
-    resource_group: NotRequired[str | None]
+    resourceGroup: NotRequired[str | None]
     """Azure resource group for the public address. Omit elsewhere."""
     scope: MachineId
     """Machine capacity identifying the provider and location of this address."""
@@ -1146,14 +1148,28 @@ class S3Compatible(TypedDict):
     bucket: str
     credential: NotRequired[str | None]
     """Prefix for this bucket's S3 credentials."""
-    endpoint: str
+    endpoint: Endpoint
     region: str
 
 type Scheduling = Literal["machine", "cluster"]
 """How an environment places what runs on its machines."""
 
+type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence"]
+
 type Scope = Literal["user", "system"]
 """Whose supervisor runs a daemon."""
+
+class Scrape(TypedDict):
+    """An application or service endpoint that publishes Prometheus metrics in this environment."""
+
+    endpoint: Endpoint
+    """Exact HTTP or HTTPS metrics endpoint, including its path."""
+    maximum: NotRequired[Size | None]
+    """Maximum response size to ingest from this endpoint."""
+    service: str
+    """Name identifying the service in the captured metrics."""
+    timeout: NotRequired[Duration | None]
+    """Time allowed for one scrape before recording the endpoint as unavailable."""
 
 class Seed(TypedDict):
     seed: SeedTarget
@@ -1285,17 +1301,16 @@ class Stop(TypedDict):
 
 type StorageDisposition = Literal["retain", "delete"]
 
-class Stream(TypedDict):
-    """How long a stream keeps an entry no group read, each send trimming by it."""
-
-    retention: NotRequired[Duration]
-    """How long an entry no group read is kept: 7 days unless stated."""
+type _StreamFrom = str | RequestPostgres
+type _StreamRetention = Duration
+Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "retention": NotRequired[_StreamRetention]})
+"""A stream with separate retained history and an optional transactional publishing database."""
 
 class Structure(TypedDict):
     """Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry."""
 
-    allow: NotRequired[Sequence[str]]
-    """Hazard kinds a change that loses data may carry, in the diff tool's own words."""
+    allow: NotRequired[Sequence[SchemaRisk]]
+    """Kinds of potentially destructive changes permitted when reconciling this database."""
     folder: str
     """Folder of SQL."""
 
@@ -1311,7 +1326,7 @@ class Subnet(TypedDict):
     routes: NotRequired[Sequence[StaticRoute]]
 
 class Telemetry(TypedDict):
-    endpoint: str
+    endpoint: Endpoint
     """Collector base URL. HTTP exporters append the path for each signal."""
     logs: NotRequired[Exporter | None]
     metrics: NotRequired[Exporter | None]
@@ -1387,8 +1402,8 @@ class ZoneExternalZoneFields(TypedDict):
     id: ZoneId
     """The identity of the zone, including its domain."""
 
-def acme(email: str, /, *, directory: str | None | EllipsisType = ...) -> Acme:
-    return _kernel.written({"email": email, **({"directory": None if directory is None else directory} if not (isinstance(directory, EllipsisType)) else {})})
+def acme(email: str, /, *, directory: Endpoint | None | EllipsisType = ...) -> Acme:
+    return _kernel.written({"email": email, **({"directory": directory} if not (isinstance(directory, EllipsisType)) else {})})
 
 def allocate_address(family: AddressFamily, /) -> AddressSourceAllocateAddress:
     return _kernel.written({"allocateAddress": {"family": family}})
@@ -1415,16 +1430,16 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request | _kernel.R
         processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
         settings: Each setting this app reads, under its key.
     """
-    return _kernel.written({"id": AppId(_kernel.named("app", name, "app", "name")), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"needs": _kernel.keyed(_kernel.project(needs), needs, [[None, "queue", "database"], [None, "queue", "from"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"], [None, "receive", "queue", "queue", "from"]])} if not (needs is None) else {}), **({"processes": cast(Mapping[str, _kernel.Row[ProcessReference]], _kernel.attach(_kernel.keyed(processes, needs, [[None, "once", "seed", "database"]]), lambda key: {"app": AppId(_kernel.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if not (processes is None) else {}), **({"settings": settings} if not (settings is None) else {})})
+    return _kernel.written({"id": AppId(_kernel.named("app", name, "app", "name")), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"needs": _kernel.keyed(_kernel.project(needs), needs, [[None, "stream", "from"], [None, "queue", "database"], [None, "queue", "from"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"], [None, "receive", "queue", "queue", "from"]])} if not (needs is None) else {}), **({"processes": cast(Mapping[str, _kernel.Row[ProcessReference]], _kernel.attach(_kernel.keyed(processes, needs, [[None, "once", "seed", "database"]]), lambda key: {"app": AppId(_kernel.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if not (processes is None) else {}), **({"settings": settings} if not (settings is None) else {})})
 
 def disk(name: str, scope: Machine, source: DiskSource, /, *, attachment: DiskAttachment | None | EllipsisType = ..., credential: str | None | EllipsisType = ..., placement: DiskPlacement | None | EllipsisType = ...) -> AssetDisk:
-    return _kernel.written({"disk": {"name": name, "scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "disk", "scope")), "source": source, **({"attachment": None if attachment is None else attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {}), **({"placement": None if placement is None else placement} if not (isinstance(placement, EllipsisType)) else {})}})
+    return _kernel.written({"disk": {"name": name, "scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "disk", "scope")), "source": source, **({"attachment": attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"placement": placement} if not (isinstance(placement, EllipsisType)) else {})}})
 
 def disk_snapshot(name: str, source: SnapshotSource, /) -> AssetDiskSnapshot:
     return _kernel.written({"diskSnapshot": {"name": name, "source": source}})
 
 def reserved_address(name: str, scope: Machine, source: AddressSource, /, *, attachment: AddressAttachment | None | EllipsisType = ..., credential: str | None | EllipsisType = ..., resource_group: str | None | EllipsisType = ...) -> AssetReservedAddress:
-    return _kernel.written({"reservedAddress": {"name": name, "scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "reserved_address", "scope")), "source": source, **({"attachment": None if attachment is None else attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {}), **({"resource_group": None if resource_group is None else resource_group} if not (isinstance(resource_group, EllipsisType)) else {})}})
+    return _kernel.written({"reservedAddress": {"name": name, "scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "reserved_address", "scope")), "source": source, **({"attachment": attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"resourceGroup": resource_group} if not (isinstance(resource_group, EllipsisType)) else {})}})
 
 def machine_image(name: str, machine: Machine, /) -> AssetMachineImage:
     return _kernel.written({"machineImage": {"name": name, "machine": cast(MachineId, _kernel.refer(machine, _kernel.Accepted(kinds=("machine",)), "machine_image", "machine"))}})
@@ -1438,7 +1453,7 @@ def node(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., ca
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return _kernel.written({"node": {"folder": folder, **({"build": None if build is None else build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return _kernel.written({"node": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def python(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BasePython:
     """A project folder of a uv workspace.
@@ -1449,7 +1464,7 @@ def python(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., 
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return _kernel.written({"python": {"folder": folder, **({"build": None if build is None else build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return _kernel.written({"python": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def dotnet(project: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
     """A .NET project file.
@@ -1460,7 +1475,7 @@ def dotnet(project: str, /, *, build: Sequence[str] | None | EllipsisType = ...,
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return _kernel.written({"dotnet": {"project": project, **({"build": None if build is None else build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return _kernel.written({"dotnet": {"project": project, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def rust(folder: str, /, *, bin: str | None | EllipsisType = ..., build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseRust:
     """A crate folder of a Cargo workspace.
@@ -1472,19 +1487,19 @@ def rust(folder: str, /, *, bin: str | None | EllipsisType = ..., build: Sequenc
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return _kernel.written({"rust": {"folder": folder, **({"bin": None if bin is None else bin} if not (isinstance(bin, EllipsisType)) else {}), **({"build": None if build is None else build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return _kernel.written({"rust": {"folder": folder, **({"bin": bin} if not (isinstance(bin, EllipsisType)) else {}), **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def file(file: str, /) -> BinaryFile:
     """A file the engine uploads, by its path."""
     return _kernel.written({"file": file})
 
-def s3_compatible(bucket: str, /, *, credential: str | None | EllipsisType = ..., endpoint: str, region: str) -> BucketS3Compatible:
+def s3_compatible(bucket: str, /, *, credential: str | None | EllipsisType = ..., endpoint: Endpoint, region: str) -> BucketS3Compatible:
     """An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match.
 
     Args:
         credential: Prefix for this bucket's S3 credentials.
     """
-    return _kernel.written({"s3.compatible": {"bucket": bucket, **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {}), "endpoint": endpoint, "region": region}})
+    return _kernel.written({"s3.compatible": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "endpoint": endpoint, "region": region}})
 
 def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> CapacitySsh:
     """A machine a project owns, reached over SSH.
@@ -1509,7 +1524,7 @@ def container(name: str, /, *, command: Sequence[str] | None | EllipsisType = ..
         logs: Its output, which Docker's `json-file` driver writes and rotates.
         port: Port it listens on, which a route to it and a `ready` probe naming no port reach.
     """
-    return _kernel.written({"id": ContainerId(_kernel.named("container", name, "container", "name")), **({"command": None if command is None else command} if not (isinstance(command, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), "image": image, **({"keep": keep} if not (keep is None) else {}), **({"lifetime": lifetime} if not (lifetime is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"port": None if port is None else port} if not (isinstance(port, EllipsisType)) else {})})
+    return _kernel.written({"id": ContainerId(_kernel.named("container", name, "container", "name")), **({"command": command} if not (isinstance(command, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), "image": image, **({"keep": keep} if not (keep is None) else {}), **({"lifetime": lifetime} if not (lifetime is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"port": port} if not (isinstance(port, EllipsisType)) else {})})
 
 def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: WorkingDirectory | None | EllipsisType = ..., env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None | EllipsisType = ..., user: UserName | None | EllipsisType = ...) -> Daemon:
     """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
@@ -1527,13 +1542,13 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
         scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
         user: User it runs as, under system scope: root unless stated.
     """
-    return _kernel.written({"id": DaemonId(_kernel.named("daemon", name, "daemon", "name")), **({"after": cast(Sequence[DaemonId], _kernel.refer(after, _kernel.Accepted(each=_kernel.Accepted(kinds=("daemon",))), "daemon", "after"))} if not (after is None) else {}), **({"binary": binary} if not (binary is None) else {}), "command": command, **({"cwd": None if cwd is None else cwd} if not (isinstance(cwd, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), **({"keep": keep} if not (keep is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"scope": None if scope is None else scope} if not (isinstance(scope, EllipsisType)) else {}), **({"user": None if user is None else user} if not (isinstance(user, EllipsisType)) else {})})
+    return _kernel.written({"id": DaemonId(_kernel.named("daemon", name, "daemon", "name")), **({"after": cast(Sequence[DaemonId], _kernel.refer(after, _kernel.Accepted(each=_kernel.Accepted(kinds=("daemon",))), "daemon", "after"))} if not (after is None) else {}), **({"binary": binary} if not (binary is None) else {}), "command": command, **({"cwd": cwd} if not (isinstance(cwd, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), **({"keep": keep} if not (keep is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"scope": scope} if not (isinstance(scope, EllipsisType)) else {}), **({"user": user} if not (isinstance(user, EllipsisType)) else {})})
 
 def new_disk(size: Size, /) -> DiskSourceNewDisk:
     return _kernel.written({"newDisk": {"size": size}})
 
 def adopt_disk(id: str, /, *, size: Size | None | EllipsisType = ...) -> DiskSourceAdoptDisk:
-    return _kernel.written({"adoptDisk": {"id": id, **({"size": None if size is None else size} if not (isinstance(size, EllipsisType)) else {})}})
+    return _kernel.written({"adoptDisk": {"id": id, **({"size": size} if not (isinstance(size, EllipsisType)) else {})}})
 
 def restore_disk(snapshot: str, size: Size, /) -> DiskSourceRestoreDisk:
     return _kernel.written({"restoreDisk": {"snapshot": snapshot, "size": size}})
@@ -1555,9 +1570,9 @@ def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: git
 
             Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
     """
-    return _kernel.written({"backend": backend, **({"apps": apps} if not (apps is None) else {}), **({"delivery": None if delivery is None else delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"environments": environments} if not (environments is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": None if network is None else network} if not (isinstance(network, EllipsisType)) else {}), "schema": _version.version, **({"state": None if state is None else state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": None if telemetry is None else telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": None if timeout is None else timeout} if not (isinstance(timeout, EllipsisType)) else {})}, _kernel.Declared)
+    return _kernel.written({"backend": backend, **({"apps": apps} if not (apps is None) else {}), **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"environments": environments} if not (environments is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": _version.version, **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, _kernel.Declared)
 
-def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, ingress: Ingress | None | EllipsisType = ..., instances: Sequence[Instance] | None = None, label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
+def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, ingress: Ingress | None | EllipsisType = ..., instances: Sequence[Instance] | None = None, label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, prometheus: Sequence[Scrape] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
     """An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.
 
     Args:
@@ -1577,6 +1592,7 @@ def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ...
         networks: Private address spaces, subnet membership and static routes. Each network has its own routing table.
         place: Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records.
         postgres: Server-start settings for PostgreSQL instances on machines in this environment.
+        prometheus: Prometheus endpoints to scrape while observing the environment.
         retire_machines: Recorded machines to retire. Omitting a machine from the deployment never retires it.
         routes: Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.
         scheduling: Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated.
@@ -1586,13 +1602,13 @@ def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ...
         window: Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated.
         zone: Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.
     """
-    return _kernel.written({"id": EnvironmentId(_kernel.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], _kernel.refer(apps, _kernel.Accepted(each=_kernel.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": None if backup is None else backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": None if backup_policy is None else backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"containers": containers} if not (containers is None) else {}), **({"daemons": daemons} if not (daemons is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"ingress": None if ingress is None else ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"instances": instances} if not (instances is None) else {}), **({"label": None if label is None else label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"machines": machines} if not (machines is None) else {}), **({"members": members} if not (members is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": None if secret_config is None else secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": None if telemetry is None else telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": None if window is None else window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": None if zone is None else zone} if not (isinstance(zone, EllipsisType)) else {})})
+    return _kernel.written({"id": EnvironmentId(_kernel.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], _kernel.refer(apps, _kernel.Accepted(each=_kernel.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"containers": containers} if not (containers is None) else {}), **({"daemons": daemons} if not (daemons is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"ingress": ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"instances": instances} if not (instances is None) else {}), **({"label": label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"machines": machines} if not (machines is None) else {}), **({"members": members} if not (members is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"prometheus": prometheus} if not (prometheus is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
 
-def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None | EllipsisType = ...) -> Exporter:
-    return _kernel.written({"endpoint": endpoint, **({"protocol": None if protocol is None else protocol} if not (isinstance(protocol, EllipsisType)) else {})})
+def otlp(endpoint: Endpoint, /, *, protocol: OtlpProtocol | None | EllipsisType = ...) -> Exporter:
+    return _kernel.written({"endpoint": endpoint, **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {})})
 
 def ingress(machine: Machine, /, *, addresses: Sequence[str] | None = None, certificates: Acme | None | EllipsisType = ..., ttl: int | None | EllipsisType = ...) -> Ingress:
-    return _kernel.written({"machine": cast(MachineId, _kernel.refer(machine, _kernel.Accepted(kinds=("machine",)), "ingress", "machine")), **({"addresses": addresses} if not (addresses is None) else {}), **({"certificates": None if certificates is None else certificates} if not (isinstance(certificates, EllipsisType)) else {}), **({"ttl": None if ttl is None else ttl} if not (isinstance(ttl, EllipsisType)) else {})})
+    return _kernel.written({"machine": cast(MachineId, _kernel.refer(machine, _kernel.Accepted(kinds=("machine",)), "ingress", "machine")), **({"addresses": addresses} if not (addresses is None) else {}), **({"certificates": certificates} if not (isinstance(certificates, EllipsisType)) else {}), **({"ttl": ttl} if not (isinstance(ttl, EllipsisType)) else {})})
 
 def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], name: str, /, *, major: int | None | EllipsisType = ..., move: Move | None | EllipsisType = ..., serves: Sequence[InstanceServesItemQueue | App] | None | EllipsisType = ...) -> Instance:
     """An instance a writer names, for a part that needs its own values.
@@ -1604,7 +1620,7 @@ def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket]
         move: Method of the move a change of its machine or form takes, in place of the method the plan derives.
         serves: Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.
     """
-    return _kernel.written({"part": cast(Part, _kernel.refer(part, _kernel.Accepted(builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "instance", "part")), "id": InstanceId(_kernel.named("instance", name, "instance", "name")), **({"major": None if major is None else major} if not (isinstance(major, EllipsisType)) else {}), **({"move": None if move is None else move} if not (isinstance(move, EllipsisType)) else {}), **({"serves": None if serves is None else cast(Sequence[InstanceServesItemQueue | AppId], _kernel.refer(serves, _kernel.Accepted(each=_kernel.Accepted(kinds=("app",), tags=("queue",))), "instance", "serves"))} if not (isinstance(serves, EllipsisType)) else {})})
+    return _kernel.written({"part": cast(Part, _kernel.refer(part, _kernel.Accepted(builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "instance", "part")), "id": InstanceId(_kernel.named("instance", name, "instance", "name")), **({"major": major} if not (isinstance(major, EllipsisType)) else {}), **({"move": move} if not (isinstance(move, EllipsisType)) else {}), **({"serves": None if serves is None else cast(Sequence[InstanceServesItemQueue | AppId], _kernel.refer(serves, _kernel.Accepted(each=_kernel.Accepted(kinds=("app",), tags=("queue",))), "instance", "serves"))} if not (isinstance(serves, EllipsisType)) else {})})
 
 def ephemeral() -> Literal["ephemeral"]:
     """Removed when it stops, or when its session's last connection closes."""
@@ -1617,7 +1633,7 @@ def expiring(time: Duration, /, *, renew: Renew | None | EllipsisType = ...) -> 
         time: Time until it is removed.
         renew: What renews that time.
     """
-    return _kernel.written({"expiring": {"time": time, **({"renew": None if renew is None else renew} if not (isinstance(renew, EllipsisType)) else {})}})
+    return _kernel.written({"expiring": {"time": time, **({"renew": renew} if not (isinstance(renew, EllipsisType)) else {})}})
 
 def stable() -> Literal["stable"]:
     """Removed by a stated act of a person alone."""
@@ -1631,7 +1647,7 @@ def machine(name: str, capacity: Capacity, /, *, server: Server | None | Ellipsi
         capacity: What it runs on: a server a vendor rents, or a machine a project owns.
         server: An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.
     """
-    return _kernel.written({"id": MachineId(_kernel.named("machine", name, "machine", "name")), "capacity": capacity, **({"server": None if server is None else server} if not (isinstance(server, EllipsisType)) else {})})
+    return _kernel.written({"id": MachineId(_kernel.named("machine", name, "machine", "name")), "capacity": capacity, **({"server": server} if not (isinstance(server, EllipsisType)) else {})})
 
 def redis() -> Literal["redis"]:
     """Use Redis for cache and durable key-value storage."""
@@ -1642,7 +1658,7 @@ def rustfs() -> Literal["rustfs"]:
     return _kernel.written("rustfs")
 
 def nat(*, address: str | None | EllipsisType = ..., existing: str | None | EllipsisType = ..., size: int | None | EllipsisType = ..., uplink: Ipv4Net | None | EllipsisType = ...) -> Nat:
-    return _kernel.written({**({"address": None if address is None else address} if not (isinstance(address, EllipsisType)) else {}), **({"existing": None if existing is None else existing} if not (isinstance(existing, EllipsisType)) else {}), **({"size": None if size is None else size} if not (isinstance(size, EllipsisType)) else {}), **({"uplink": None if uplink is None else uplink} if not (isinstance(uplink, EllipsisType)) else {})})
+    return _kernel.written({**({"address": address} if not (isinstance(address, EllipsisType)) else {}), **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {}), **({"size": size} if not (isinstance(size, EllipsisType)) else {}), **({"uplink": uplink} if not (isinstance(uplink, EllipsisType)) else {})})
 
 def override(app: App, values: Mapping[str, str], /) -> Override:
     """Values of one app's plain settings in an environment.
@@ -1661,7 +1677,7 @@ def place(thing: _kernel.Row[ProcessReference] | Container | Daemon | Instance |
         on: Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated.
         replicas: How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated.
     """
-    return _kernel.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, _kernel.refer(thing, _kernel.Accepted(kinds=("container", "daemon", "instance"), rows=True, builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "place", "thing")), **({"on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, _kernel.refer(on, _kernel.Accepted(kinds=("machine",), words=("cloudflare.r2", "doppler.project"), tags=("aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"), each=_kernel.Accepted(kinds=("machine",))), "place", "on"))} if not (isinstance(on, EllipsisType)) else {}), **({"replicas": None if replicas is None else replicas} if not (isinstance(replicas, EllipsisType)) else {})})
+    return _kernel.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, _kernel.refer(thing, _kernel.Accepted(kinds=("container", "daemon", "instance"), rows=True, builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "place", "thing")), **({"on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, _kernel.refer(on, _kernel.Accepted(kinds=("machine",), words=("cloudflare.r2", "doppler.project"), tags=("aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"), each=_kernel.Accepted(kinds=("machine",))), "place", "on"))} if not (isinstance(on, EllipsisType)) else {}), **({"replicas": replicas} if not (isinstance(replicas, EllipsisType)) else {})})
 
 def postgres(*, extensions: Sequence[Extension] | None = None, settings: Mapping[str, PostgresSetting] | None = None, structure: str | Structure | None | EllipsisType = ...) -> RequestPostgres:
     """A PostgreSQL database.
@@ -1671,7 +1687,7 @@ def postgres(*, extensions: Sequence[Extension] | None = None, settings: Mapping
         settings: Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.
         structure: Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
     """
-    return _kernel.written({"postgres": {**({"extensions": extensions} if not (extensions is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"structure": None if structure is None else structure} if not (isinstance(structure, EllipsisType)) else {})}})
+    return _kernel.written({"postgres": {**({"extensions": extensions} if not (extensions is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"structure": structure} if not (isinstance(structure, EllipsisType)) else {})}})
 
 def bucket(name: str | None = None, /, *, expire: Days | None | EllipsisType = ..., lock: bool | None = None, public: bool | None = None) -> RequestBucket:
     """A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
@@ -1682,7 +1698,7 @@ def bucket(name: str | None = None, /, *, expire: Days | None | EllipsisType = .
         lock: Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
         public: Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
     """
-    return _kernel.written({"bucket": {**({"name": name} if not (name is None) else {}), **({"expire": None if expire is None else expire} if not (isinstance(expire, EllipsisType)) else {}), **({"lock": lock} if not (lock is None) else {}), **({"public": public} if not (public is None) else {})}})
+    return _kernel.written({"bucket": {**({"name": name} if not (name is None) else {}), **({"expire": expire} if not (isinstance(expire, EllipsisType)) else {}), **({"lock": lock} if not (lock is None) else {}), **({"public": public} if not (public is None) else {})}})
 
 def cache() -> Literal["cache"]:
     """Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels."""
@@ -1692,13 +1708,14 @@ def kv() -> Literal["kv"]:
     """Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it."""
     return _kernel.written("kv")
 
-def stream(*, retention: Duration | None = None) -> RequestStream:
+def stream(*, from_: RequestPostgres | None = None, retention: Duration | None = None) -> RequestStream:
     """A stream, with how long it keeps an entry no group read.
 
     Args:
+        from_: The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted.
         retention: How long an entry no group read is kept: 7 days unless stated.
     """
-    return _kernel.written({"stream": {**({"retention": retention} if not (retention is None) else {})}})
+    return _kernel.written({"stream": {**({"from": from_} if not (from_ is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
 
 class RequestQueueName(RequestQueue):
     queue: ReadOnly[QueueName]
@@ -1736,7 +1753,7 @@ def receive(queue: ReceiveQueue, /, *, database: RequestPostgres | None | Ellips
         queue: The queue, as `needs` prints its value.
         database: The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key.
     """
-    return _kernel.written({"receive": {"queue": queue, **({"database": None if database is None else database} if not (isinstance(database, EllipsisType)) else {})}})
+    return _kernel.written({"receive": {"queue": queue, **({"database": database} if not (isinstance(database, EllipsisType)) else {})}})
 
 def identity(*, callback: str | None | EllipsisType = ..., native: Sequence[Redirect] | None = None) -> RequestIdentity:
     """The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it states one.
@@ -1745,7 +1762,7 @@ def identity(*, callback: str | None | EllipsisType = ..., native: Sequence[Redi
         callback: Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app.
         native: Redirects of a native client, given a client of its own where it lists one: none unless stated.
     """
-    return _kernel.written({"identity": {**({"callback": None if callback is None else callback} if not (isinstance(callback, EllipsisType)) else {}), **({"native": native} if not (native is None) else {})}})
+    return _kernel.written({"identity": {**({"callback": callback} if not (isinstance(callback, EllipsisType)) else {}), **({"native": native} if not (native is None) else {})}})
 
 def retire_machine(machine: Machine, capacity: Capacity, provider_id: str, /, *, storage: StorageDisposition | None = None) -> RetireMachine:
     return _kernel.written({"machine": cast(MachineId, _kernel.refer(machine, _kernel.Accepted(kinds=("machine",)), "retire_machine", "machine")), "capacity": capacity, "providerId": provider_id, **({"storage": storage} if not (storage is None) else {})})
@@ -1760,7 +1777,18 @@ def route(target: _kernel.Row[ProcessReference] | Container | Callable[..., Requ
         timeout: How long the reverse proxy waits for an answer: its member's own unless stated.
         zone: Zone it answers under, where it is another than its environment's.
     """
-    return _kernel.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], _kernel.refer(target, _kernel.Accepted(kinds=("container",), rows=True, builders=((identity, "identity"),)), "route", "target")), **({"edge": None if edge is None else edge} if not (isinstance(edge, EllipsisType)) else {}), **({"path": None if path is None else path} if not (isinstance(path, EllipsisType)) else {}), **({"subdomain": None if subdomain is None else subdomain} if not (isinstance(subdomain, EllipsisType)) else {}), **({"timeout": None if timeout is None else timeout} if not (isinstance(timeout, EllipsisType)) else {}), **({"visibility": visibility} if not (visibility is None) else {}), **({"zone": None if zone is None else zone} if not (isinstance(zone, EllipsisType)) else {})})
+    return _kernel.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], _kernel.refer(target, _kernel.Accepted(kinds=("container",), rows=True, builders=((identity, "identity"),)), "route", "target")), **({"edge": edge} if not (isinstance(edge, EllipsisType)) else {}), **({"path": path} if not (isinstance(path, EllipsisType)) else {}), **({"subdomain": subdomain} if not (isinstance(subdomain, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {}), **({"visibility": visibility} if not (visibility is None) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
+
+def scrape(endpoint: Endpoint, service: str, /, *, maximum: Size | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Scrape:
+    """An application or service endpoint that publishes Prometheus metrics in this environment.
+
+    Args:
+        endpoint: Exact HTTP or HTTPS metrics endpoint, including its path.
+        service: Name identifying the service in the captured metrics.
+        maximum: Maximum response size to ingest from this endpoint.
+        timeout: Time allowed for one scrape before recording the endpoint as unavailable.
+    """
+    return _kernel.written({"endpoint": endpoint, "service": service, **({"maximum": maximum} if not (isinstance(maximum, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})})
 
 def existing(id: str, /, *, policy: ExistingPolicy | None = None, port: int | None = None, private: bool | None = None, user: UserName | None = None) -> ServerExisting:
     return _kernel.written({"existing": {"id": id, **({"policy": policy} if not (policy is None) else {}), **({"port": port} if not (port is None) else {}), **({"private": private} if not (private is None) else {}), **({"user": user} if not (user is None) else {})}})
@@ -1777,7 +1805,7 @@ def copy_disk(disk: str, /) -> SnapshotSourceCopyDisk:
     return _kernel.written({"copyDisk": {"disk": disk}})
 
 def adopt_snapshot(scope: Machine, id: str, /, *, credential: str | None | EllipsisType = ...) -> SnapshotSourceAdoptSnapshot:
-    return _kernel.written({"adoptSnapshot": {"scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "adopt_snapshot", "scope")), "id": id, **({"credential": None if credential is None else credential} if not (isinstance(credential, EllipsisType)) else {})}})
+    return _kernel.written({"adoptSnapshot": {"scope": cast(MachineId, _kernel.refer(scope, _kernel.Accepted(kinds=("machine",)), "adopt_snapshot", "scope")), "id": id, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
 
 def files(folder: str, from_: Base | None | EllipsisType = ..., /) -> SourceFiles:
     """A folder served as it is.
@@ -1786,7 +1814,7 @@ def files(folder: str, from_: Base | None | EllipsisType = ..., /) -> SourceFile
         folder: Folder served, from the repository's root, or inside the output of `from`.
         from_: Base whose build writes the folder.
     """
-    return _kernel.written({"files": {"folder": folder, **({"from": None if from_ is None else from_} if not (isinstance(from_, EllipsisType)) else {})}})
+    return _kernel.written({"files": {"folder": folder, **({"from": from_} if not (isinstance(from_, EllipsisType)) else {})}})
 
 def image(reference: str, /) -> SourceImage:
     """An image built by a consumer's own means.
@@ -1800,13 +1828,13 @@ def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
     return _kernel.written({"to": to, "via": cast(MachineId, _kernel.refer(via, _kernel.Accepted(kinds=("machine",)), "static_route", "via"))})
 
 def subnet(cidr: IpNet, /, *, existing: str | None | EllipsisType = ..., location: str | None | EllipsisType = ..., machines: Sequence[Machine] | None = None, nat: Nat | None | EllipsisType = ..., routes: Sequence[StaticRoute] | None = None) -> Subnet:
-    return _kernel.written({"cidr": cidr, **({"existing": None if existing is None else existing} if not (isinstance(existing, EllipsisType)) else {}), **({"location": None if location is None else location} if not (isinstance(location, EllipsisType)) else {}), **({"machines": cast(Sequence[MachineId], _kernel.refer(machines, _kernel.Accepted(each=_kernel.Accepted(kinds=("machine",))), "subnet", "machines"))} if not (machines is None) else {}), **({"nat": None if nat is None else nat} if not (isinstance(nat, EllipsisType)) else {}), **({"routes": routes} if not (routes is None) else {})})
+    return _kernel.written({"cidr": cidr, **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {}), **({"location": location} if not (isinstance(location, EllipsisType)) else {}), **({"machines": cast(Sequence[MachineId], _kernel.refer(machines, _kernel.Accepted(each=_kernel.Accepted(kinds=("machine",))), "subnet", "machines"))} if not (machines is None) else {}), **({"nat": nat} if not (isinstance(nat, EllipsisType)) else {}), **({"routes": routes} if not (routes is None) else {})})
 
-def telemetry(endpoint: str, /, *, logs: Exporter | None | EllipsisType = ..., metrics: Exporter | None | EllipsisType = ..., protocol: OtlpProtocol | None | EllipsisType = ..., traces: Exporter | None | EllipsisType = ...) -> Telemetry:
-    return _kernel.written({"endpoint": endpoint, **({"logs": None if logs is None else logs} if not (isinstance(logs, EllipsisType)) else {}), **({"metrics": None if metrics is None else metrics} if not (isinstance(metrics, EllipsisType)) else {}), **({"protocol": None if protocol is None else protocol} if not (isinstance(protocol, EllipsisType)) else {}), **({"traces": None if traces is None else traces} if not (isinstance(traces, EllipsisType)) else {})})
+def telemetry(endpoint: Endpoint, /, *, logs: Exporter | None | EllipsisType = ..., metrics: Exporter | None | EllipsisType = ..., protocol: OtlpProtocol | None | EllipsisType = ..., traces: Exporter | None | EllipsisType = ...) -> Telemetry:
+    return _kernel.written({"endpoint": endpoint, **({"logs": logs} if not (isinstance(logs, EllipsisType)) else {}), **({"metrics": metrics} if not (isinstance(metrics, EllipsisType)) else {}), **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {}), **({"traces": traces} if not (isinstance(traces, EllipsisType)) else {})})
 
 def vpc(name: str, blocks: Sequence[IpNet], /, *, peers: Sequence[str] | None = None, provider: NetworkProvider | None | EllipsisType = ..., subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
-    return _kernel.written({"name": name, "blocks": blocks, **({"peers": peers} if not (peers is None) else {}), **({"provider": None if provider is None else provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})
+    return _kernel.written({"name": name, "blocks": blocks, **({"peers": peers} if not (peers is None) else {}), **({"provider": provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})
 
 def external_zone(domain: str, /) -> ZoneExternalZone:
     """An externally managed domain, observed through DNS without a provider credential.

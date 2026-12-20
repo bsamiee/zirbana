@@ -41,7 +41,7 @@ pub(super) mod postgres;
 mod schedule;
 
 pub(crate) use schedule::schedule;
-pub use schedule::{scheduled_basis, scheduled_invocation};
+pub use schedule::scheduled_basis;
 
 // --- [MODELS] ---------------------------------------------------------------------------
 
@@ -177,20 +177,26 @@ pub async fn restore(run: &mut Run, document: &Document, environment: &Name, hos
     let deadline = run.deadline();
     run.bounded(async || {
         let named = crate::plan::environment(document, environment)?;
+        let declared = machine.map(|name| named.machines.iter().find(|item| item.id.name() == name && item.uses_ssh()).ok_or_else(|| unreached(name))).transpose()?;
         let (held, native) = inputs(document, named, host).await;
         let accounts = Accounts::new(&held.names, native);
+        let storage = storage(document, named, &accounts).await?;
+        let destination = match declared {
+            None => itertools::Either::Left(local(SYSTEM, EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?),
+            Some(declared) => itertools::Either::Right(declared),
+        };
         let file = NamedTempFile::new()?;
-        let metadata = storage(document, named, &accounts).await?.get(database, id, &file).await?;
-        let docker = match machine {
-            None => local(SYSTEM, EngineHome::User(&host.home)).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?,
-            Some(machine) => {
-                let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
-                let (mut machines, _) = remote::access(document, named, host, &held, &accounts, [declared], processors()?).await?;
-                let connection = machines.remove(machine).ok_or_else(|| unreached(machine))??.connected(machine)?;
+        let metadata = storage.get(database, id, &file).await?;
+        let docker = match destination {
+            itertools::Either::Left(docker) => docker,
+            itertools::Either::Right(target) => {
+                let name = target.id.name();
+                let (mut machines, _) = remote::access(document, named, host, &held, &accounts, [target], processors()?).await?;
+                let connection = machines.remove(name).ok_or_else(|| unreached(name))??.connected(name)?;
                 dialed(&connection)?
             }
         };
-        postgres::restore(&docker, database, &metadata, &file, remaining(deadline), held.docker_auth_config.as_ref().or(host.auth_config.as_ref())).await
+        postgres::restore(&docker, database, &metadata, &file, deadline, held.docker_auth_config.as_ref().or(host.auth_config.as_ref())).await
     })
     .await
 }
@@ -209,7 +215,7 @@ struct ArchiveSource<'source> {
 impl ArchiveSource<'_> {
     async fn save(&self, database: &Database, claim: &mut Claim<'_>) -> Result<Archive, DeploymentError> {
         let target = OperationTarget::Backup { instance: database.instance.clone(), database: database.name.clone() };
-        let pending = claim.state().journal().unsettled().find(|(id, _)| id.action == OperationAction::Backup && id.target == target).map(|(id, operation)| (id.clone(), operation.request()));
+        let pending = claim.state().journal().unsettled_for(&target, OperationAction::Backup).map(|(id, operation)| (id.clone(), operation.request()));
         let operation = pending.as_ref().map_or_else(|| OperationId { revision: Revision::new(Timestamp::now()), target, action: OperationAction::Backup }, |(id, _)| id.clone());
         let ready = futures::future::OptionFuture::from(pending.as_ref().map(|(_, id)| self.storage.head(database, *id))).await.transpose()?.flatten();
         let archive = match ready {
@@ -217,16 +223,27 @@ impl ArchiveSource<'_> {
             None => {
                 let machine = claim.state().volumes.get(&database.instance).ok_or_else(|| unrecorded(database))?.clone();
                 let owner = Id::<{ Kind::Machine }>::try_from(machine.clone()).map_err(io::Error::other)?;
-                let id = claim.intend(&operation, Timestamp::now(), Some(owner)).await?;
                 let declared = self.environment.machines.iter().find(|item| item.id.name() == &machine).ok_or_else(|| unreached(&machine))?;
+                claim.state().record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(database))?;
+                let existing = match pending {
+                    Some((_, id)) => {
+                        claim.intend(&operation, Timestamp::now(), Some(owner.clone())).await?;
+                        Some(id)
+                    }
+                    None => None,
+                };
                 let connection = remote::server::observe(self.project, declared, self.accounts, &self.held.names, claim.state()).await?.connected(&machine)?;
                 let docker = dialed(&connection)?;
                 let record = claim.state().record.instances.get(&database.instance).ok_or_else(|| unrecorded(database))?;
                 let (captured, file) = postgres::capture(&docker, self.project, database, record, Some(&connection), self.deadline).await?;
-                claim.require_current().await?;
-                if pending.is_some() {
-                    self.storage.abort_unfinished(database, id).await?;
-                }
+                let id = match existing {
+                    Some(id) => {
+                        claim.require_current().await?;
+                        self.storage.abort_unfinished(database, id).await?;
+                        id
+                    }
+                    None => claim.intend(&operation, Timestamp::now(), Some(owner)).await?,
+                };
                 self.storage.put(database, id, &captured, &file).await?
             }
         };
@@ -264,7 +281,9 @@ async fn storage<'environment>(document: &'environment Document, named: &'enviro
     Ok(objects::Storage::new(&store, bucket.name(), &document.backend, named.id.name()))
 }
 
-fn remaining(deadline: Option<Instant>) -> core::time::Duration { deadline.map_or(HELPER_LIMIT, |end| end.saturating_duration_since(tokio::time::Instant::now().into_std())) }
+fn remaining(deadline: Option<Instant>) -> core::time::Duration {
+    deadline.map_or(HELPER_LIMIT, |end| end.saturating_duration_since(tokio::time::Instant::now().into_std()).max(core::time::Duration::from_millis(1)))
+}
 
 fn unreached(machine: &Name) -> DeploymentError { DeploymentError::Unsupported { target: machine.clone(), reason: "no reachable recorded host for the PostgreSQL backup".to_owned() } }
 
@@ -299,12 +318,12 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
     run.bounded(async || {
         let home = EngineHome::User(&host.home);
         let local_engine = async || local(SYSTEM, home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() });
-        let (docker, project, database, mut record, connection) = match target.environment(document)? {
+        let (docker, project, database, mut record, connection, auth) = match target.environment(document)? {
             None => {
                 let resources = crate::plan::local_resources(document)?;
                 let database = selected(document, &resources.instances, request)?;
                 let record = zirbana_state::file::read(&home.path(Location::Directory(Directory::Store)), &document.backend).await?;
-                (local_engine().await?, project(&document.backend, &literal!(Name, LOCAL)), database, record, None)
+                (local_engine().await?, project(&document.backend, &literal!(Name, LOCAL)), database, record, None, host.auth_config.clone())
             }
             Some(named) => {
                 let placement = placement(document, named)?;
@@ -314,15 +333,17 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 let store = environment_store(document, host, &held).await?;
                 let state = store.read(named.id.name()).await?;
                 let machine = state.volumes.get(&database.instance).ok_or_else(|| unrecorded(&database))?;
+                state.record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(&database))?;
                 let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
                 let project = project(&document.backend, named.id.name());
                 let connection = remote::server::observe(&project, declared, &accounts, &held.names, &state).await?.connected(machine)?;
-                (dialed(&connection)?, project, database, state.record, Some(connection))
+                let auth = held.docker_auth_config.or_else(|| host.auth_config.clone());
+                (dialed(&connection)?, project, database, state.record, Some(connection), auth)
             }
         };
         let current = record.instances.remove(&database.instance).ok_or_else(|| unrecorded(&database))?;
         let (captured, file) = postgres::capture(&docker, &project, &database, &current, connection.as_ref(), deadline).await?;
-        postgres::restore(&docker, &database, &captured, &file, remaining(deadline), host.auth_config.as_ref()).await
+        postgres::restore(&docker, &database, &captured, &file, deadline, auth.as_ref()).await
     })
     .await
 }

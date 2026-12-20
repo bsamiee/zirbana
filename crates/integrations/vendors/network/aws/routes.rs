@@ -15,12 +15,18 @@ use crate::network::{CloudRoute, NextHop, RouteTable, SourceDestinationCheck, Ta
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-pub(crate) async fn observe(accounts: &Accounts, region: &str, parent: &str, subnet: &str, owner: &str) -> Result<RouteTable, VendorsError> {
-    let client = Client::new(&accounts.aws(region, owner).await?);
-    table_state(&client, parent, subnet, owner).await
+struct TableSnapshot {
+    state: RouteTable,
+    managed_free: bool,
+    main_prefix_lists: bool,
 }
 
-async fn table_state(client: &Client, parent: &str, subnet: &str, owner: &str) -> Result<RouteTable, VendorsError> {
+pub(crate) async fn observe(accounts: &Accounts, region: &str, parent: &str, subnet: &str, owner: &str) -> Result<RouteTable, VendorsError> {
+    let client = Client::new(&accounts.aws(region, owner).await?);
+    table_state(&client, parent, subnet, owner).await.map(|snapshot| snapshot.state)
+}
+
+async fn table_state(client: &Client, parent: &str, subnet: &str, owner: &str) -> Result<TableSnapshot, VendorsError> {
     let tables = client.describe_route_tables().filters(filter("vpc-id", parent)).into_paginator().items().send().try_collect().await.map_err(aws_error("read VPC route tables"))?;
     let ambiguous = || VendorsError::Ambiguous { provider: Provider::Aws, resource: subnet.to_owned() };
     let managed = tables.iter().filter(|table| owns(table, owner)).at_most_one().map_err(|_| ambiguous())?;
@@ -32,21 +38,27 @@ async fn table_state(client: &Client, parent: &str, subnet: &str, owner: &str) -
     let main = tables.iter().filter(|table| table.associations().iter().any(|association| association.main() == Some(true))).at_most_one().map_err(|_| ambiguous())?;
     let id = managed.map(table_identity).transpose()?;
     let attached = explicit.map(|(table, association)| table_attachment(table, association)).transpose()?;
-    let inherited = main.into_iter().flat_map(|table| table.routes().iter()).filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable));
-    let range = |route: &Route| destination(route, owner);
-    let inherited = inherited.map(range).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+    let inherited = main
+        .into_iter()
+        .flat_map(aws_sdk_ec2::types::RouteTable::routes)
+        .filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable))
+        .filter_map(|route| destination(route, owner).transpose())
+        .collect::<Result<_, _>>()?;
     let routes = managed
+        .zip(id.as_ref())
         .into_iter()
-        .chain(explicit.map(|(table, _)| table).filter(|table| Some(*table) != managed))
-        .flat_map(|table| {
-            let native_id = table.route_table_id().ok_or_else(|| missing(owner));
-            table.routes().iter().map(move |route| native_id.as_ref().map_err(|_| missing(owner)).and_then(|route_table| route_row(route_table, route, owns(table, owner))))
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-    Ok(RouteTable { managed: id, attached, routes, inherited })
+        .map(|(table, identity)| (table, identity.id.as_str(), true))
+        .chain(
+            explicit
+                .zip(attached.as_ref())
+                .filter(|(_, link)| id.as_ref().is_none_or(|identity| identity.id != link.table))
+                .map(|((table, _), link)| (table, link.table.as_str(), false)),
+        )
+        .flat_map(|(table, table_id, is_managed)| table.routes().iter().filter_map(move |route| route_row(table_id, route, is_managed).transpose()))
+        .collect::<Result<_, _>>()?;
+    let managed_free = managed.is_some_and(|table| table.associations().is_empty());
+    let main_prefix_lists = main.is_some_and(|table| table.routes().iter().any(|route| route.destination_prefix_list_id().is_some()));
+    Ok(TableSnapshot { state: RouteTable { managed: id, attached, routes, inherited }, managed_free, main_prefix_lists })
 }
 
 fn table_identity(table: &aws_sdk_ec2::types::RouteTable) -> Result<TableIdentity, VendorsError> {
@@ -98,56 +110,52 @@ pub(crate) async fn create_table(accounts: &Accounts, region: &str, parent: &str
         .send()
         .await
         .map_err(aws_mutation("create the subnet's route table"))?;
-    table_identity(result.route_table().ok_or_else(|| missing(owner))?)
+    table_identity(result.route_table().ok_or_else(|| missing(owner))?).map_err(VendorsError::unconfirmed)
 }
 
 pub(crate) async fn attach_table(accounts: &Accounts, region: &str, parent: &str, subnet: &str, owner: &str, target: &TableIdentity) -> Result<TableAttachment, VendorsError> {
     let client = Client::new(&accounts.aws(region, owner).await?);
     let before = table_state(&client, parent, subnet, owner).await?;
-    (before.managed.as_ref() == Some(target)).ok_or_else(|| refuse(owner, "the managed route table changed"))?;
-    match before.attached {
+    (before.state.managed.as_ref() == Some(target)).ok_or_else(|| refuse(owner, "the managed route table changed"))?;
+    match before.state.attached {
         Some(held) if held.table == target.id => return Ok(held),
         Some(_) => return Err(refuse(owner, "the subnet already has another explicit route table")),
         None => {}
     }
-    let table = client.describe_route_tables().route_table_ids(&target.id).send().await.map_err(aws_error("inspect route table associations"))?;
-    let subnet_is_free = table.route_tables().iter().all(|table| table.associations().is_empty());
-    subnet_is_free.ok_or_else(|| refuse(owner, "the route table is associated with another subnet or gateway"))?;
-    let main = client
-        .describe_route_tables()
-        .set_filters(Some(vec![filter("vpc-id", parent), filter("association.main", "true")]))
-        .send()
-        .await
-        .map_err(sdk(Provider::Aws, "read inherited prefix-list routes"))?;
-    main.route_tables()
-        .iter()
-        .flat_map(aws_sdk_ec2::types::RouteTable::routes)
-        .all(|route| route.destination_prefix_list_id().is_none())
-        .ok_or_else(|| refuse(owner, "associating the table would remove inherited prefix-list routes"))?;
-    let routes = before.routes.iter().filter(|route| route.ready).map(|route| route.destination).collect::<BTreeSet<_>>();
-    before.inherited.iter().all(|route| routes.contains(route)).ok_or_else(|| refuse(owner, "associating the table would remove inherited routes"))?;
+    before.managed_free.ok_or_else(|| refuse(owner, "the route table is associated with another subnet or gateway"))?;
+    (!before.main_prefix_lists).ok_or_else(|| refuse(owner, "associating the table would remove inherited prefix-list routes"))?;
+    let routes = before.state.routes.iter().filter(|route| route.ready).map(|route| route.destination).collect::<BTreeSet<_>>();
+    before.state.inherited.iter().all(|route| routes.contains(route)).ok_or_else(|| refuse(owner, "associating the table would remove inherited routes"))?;
     let result = client
         .associate_route_table()
         .route_table_id(&target.id)
         .subnet_id(subnet)
         .customize()
-        .config_override(Builder::new().retry_config(RetryConfig::disabled()))
+        .config_override(once())
         .send()
         .await
         .map_err(aws_mutation("associate the subnet's route table"))?;
-    let identity = result.association_id().ok_or_else(|| missing(owner))?.to_owned();
+    let identity = result.association_id().ok_or_else(|| missing(owner).unconfirmed())?.to_owned();
     let ready = result.association_state().and_then(|state| state.state()) == Some(&RouteTableAssociationStateCode::Associated);
     Ok(TableAttachment { table: target.id.clone(), identity, ready })
 }
 
 pub(crate) async fn detach_table(accounts: &Accounts, region: &str, parent: &str, subnet: &str, owner: &str, expected: &TableAttachment) -> Result<(), VendorsError> {
     let client = Client::new(&accounts.aws(region, owner).await?);
-    let observed = table_state(&client, parent, subnet, owner).await?;
+    let observed = table_state(&client, parent, subnet, owner).await?.state;
     match (observed.attached, observed.managed) {
         (None, _) => Ok(()),
         (Some(held), Some(table)) if held.table == table.id => {
             (held == *expected).ok_or_else(|| refuse(subnet, "the managed route table attachment changed"))?;
-            client.disassociate_route_table().association_id(&held.identity).send().await.map(|_| ()).map_err(aws_mutation("detach the route table from the subnet"))
+            client
+                .disassociate_route_table()
+                .association_id(&held.identity)
+                .customize()
+                .config_override(once())
+                .send()
+                .await
+                .map(|_| ())
+                .map_err(aws_mutation("detach the route table from the subnet"))
         }
         _ => Err(refuse(subnet, "the managed route table attachment changed")),
     }
@@ -156,9 +164,20 @@ pub(crate) async fn detach_table(accounts: &Accounts, region: &str, parent: &str
 pub(crate) async fn retire_table(accounts: &Accounts, region: &str, parent: &str, subnet: &str, owner: &str, expected: &TableIdentity) -> Result<(), VendorsError> {
     let client = Client::new(&accounts.aws(region, owner).await?);
     let observed = table_state(&client, parent, subnet, owner).await?;
-    match (observed.managed, observed.attached) {
+    match (observed.state.managed, observed.state.attached) {
         (None, _) => Ok(()),
-        (Some(table), None) if table == *expected => client.delete_route_table().route_table_id(&table.id).send().await.map(|_| ()).map_err(aws_mutation("retire the managed route table")),
+        (Some(table), None) if table == *expected => {
+            observed.managed_free.ok_or_else(|| refuse(owner, "the managed route table remains associated with another subnet or gateway"))?;
+            client
+                .delete_route_table()
+                .route_table_id(&table.id)
+                .customize()
+                .config_override(once())
+                .send()
+                .await
+                .map(|_| ())
+                .map_err(aws_mutation("retire the managed route table"))
+        }
         _ => Err(refuse(owner, "the managed route table changed or remains attached")),
     }
 }
@@ -169,7 +188,12 @@ pub(crate) async fn next_hop(accounts: &Accounts, region: &str, parent: &str, su
     let client = Client::new(&accounts.aws(region, machine.reference).await?);
     let interface = gateway(&client, parent, subnet, machine).await?;
     (interface.source_dest_check() == Some(false)).ok_or_else(|| refuse(machine.reference, "the gateway interface is not configured to forward traffic"))?;
-    let addresses = interface.private_ip_address().into_iter().chain(interface.ipv6_addresses().iter().filter_map(|value| value.ipv6_address()));
+    let addresses = interface
+        .private_ip_address()
+        .into_iter()
+        .chain(interface.private_ip_addresses().iter().filter_map(|value| value.private_ip_address()))
+        .chain(interface.ipv6_address())
+        .chain(interface.ipv6_addresses().iter().filter_map(|value| value.ipv6_address()));
     let addresses = addresses.map(str::parse).collect::<Result<Vec<core::net::IpAddr>, _>>().map_err(sdk(Provider::Aws, "decode gateway interface addresses"))?;
     addresses.iter().any(|address| prefix.contains(address)).ok_or_else(|| refuse(machine.reference, "the gateway has no address in this subnet"))?;
     Ok(NextHop::Interface(interface.network_interface_id().ok_or_else(|| missing(machine.reference))?.to_owned()))
@@ -192,7 +216,10 @@ pub(crate) async fn source_destination_check(
     let before = read(&current)?;
     let Some((expected, enabled)) = change else { return Ok(before) };
     (&before == expected).ok_or_else(|| refuse(machine.reference, "the interface or forwarding state changed before it was reconciled"))?;
-    if enabled && !before.enabled {
+    if before.enabled == enabled {
+        return Ok(before);
+    }
+    if enabled {
         let visible = client
             .describe_route_tables()
             .filters(filter("vpc-id", parent))
@@ -201,11 +228,11 @@ pub(crate) async fn source_destination_check(
             .send()
             .try_collect()
             .await
-            .map_err(sdk(Provider::Aws, "inspect remaining routes to the gateway"))?;
+            .map_err(aws_error("inspect remaining routes to the gateway"))?;
         visible
             .iter()
             .flat_map(aws_sdk_ec2::types::RouteTable::routes)
-            .all(|route| route.network_interface_id() != Some(before.interface.as_str()))
+            .all(|route| route.network_interface_id() != Some(before.interface.as_str()) && route.instance_id() != Some(machine.reference))
             .ok_or_else(|| refuse(machine.reference, "a native route still uses the forwarding interface"))?;
     }
     client
@@ -215,7 +242,7 @@ pub(crate) async fn source_destination_check(
         .send()
         .await
         .map_err(aws_mutation("set the owned gateway interface source-destination check"))?;
-    read(&gateway(&client, parent, subnet, machine).await?)
+    read(&gateway(&client, parent, subnet, machine).await?).map_err(VendorsError::unconfirmed)
 }
 
 async fn gateway(client: &Client, parent: &str, subnet: &str, machine: VirtualMachine<'_>) -> Result<NetworkInterface, VendorsError> {
@@ -226,10 +253,9 @@ async fn gateway(client: &Client, parent: &str, subnet: &str, machine: VirtualMa
         .into_paginator()
         .items()
         .send();
-    let first = observed.try_next().await.map_err(sdk(Provider::Aws, "read gateway network interfaces"))?;
-    let (Some(interface), None) = (first, observed.try_next().await.map_err(sdk(Provider::Aws, "read gateway network interfaces"))?) else {
-        return Err(refuse(machine.reference, "the gateway must have exactly one interface in the selected subnet"));
-    };
+    let single = || refuse(machine.reference, "the gateway must have exactly one interface in the selected subnet");
+    let interface = observed.try_next().await.map_err(aws_error("read gateway network interfaces"))?.ok_or_else(single)?;
+    observed.try_next().await.map_err(aws_error("read gateway network interfaces"))?.is_none().ok_or_else(single)?;
     Ok(interface)
 }
 
@@ -259,6 +285,7 @@ pub(crate) async fn reconcile(
     };
     match (previous, next_hop) {
         (Some(route), _) if !route.managed => return Err(refuse(owner, "the route belongs to another owner or the VPC's connected prefix")),
+        (Some(route), Some(_)) if route.ready && route.next_hop.as_ref() == next_hop => return Ok(observed),
         (Some(_), Some(_)) => {
             client
                 .replace_route()
@@ -279,23 +306,36 @@ pub(crate) async fn reconcile(
                 .set_vpc_peering_connection_id(peering)
                 .set_destination_cidr_block(v4)
                 .set_destination_ipv6_cidr_block(v6)
+                .customize()
+                .config_override(once())
                 .send()
                 .await
                 .map_err(aws_mutation("create the subnet route"))?;
         }
         (Some(_), None) => {
-            client.delete_route().route_table_id(&table.id).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6).send().await.map_err(aws_mutation("delete the subnet route"))?;
+            client
+                .delete_route()
+                .route_table_id(&table.id)
+                .set_destination_cidr_block(v4)
+                .set_destination_ipv6_cidr_block(v6)
+                .customize()
+                .config_override(once())
+                .send()
+                .await
+                .map_err(aws_mutation("delete the subnet route"))?;
         }
         (None, None) => return Ok(None),
     }
-    route_lookup(&client, owner, table, destination).await
+    route_lookup(&client, owner, table, destination).await.map_err(VendorsError::unconfirmed)
 }
 
 async fn route_lookup(client: &Client, owner: &str, identity: &TableIdentity, to: IpNet) -> Result<Option<CloudRoute>, VendorsError> {
-    let observed = client.describe_route_tables().route_table_ids(&identity.id).send().await.map_err(aws_error("read the resulting route"))?;
+    let observed = client.describe_route_tables().route_table_ids(&identity.id).send().await.map_err(aws_error("read the route"))?;
     let table = observed.route_tables().iter().filter(|table| owns(table, owner)).exactly_one().map_err(|_| refuse(owner, "the route table identity or owner no longer matches"))?;
-    let routes = table.routes().iter().map(|route| route_row(&identity.id, route, true)).collect::<Result<Vec<_>, _>>()?;
-    routes.into_iter().flatten().filter(|route| route.destination == to).at_most_one().map_err(|_| VendorsError::Ambiguous { provider: Provider::Aws, resource: format!("{}/{to}", identity.id) })
+    let routes = table.routes().iter().filter_map(|route| route_row(&identity.id, route, true).transpose()).collect::<Result<Vec<_>, _>>()?;
+    routes.into_iter().filter(|route| route.destination == to).at_most_one().map_err(|_| VendorsError::Ambiguous { provider: Provider::Aws, resource: format!("{}/{to}", identity.id) })
 }
+
+fn once() -> Builder { Builder::new().retry_config(RetryConfig::disabled()) }
 
 fn refuse(resource: &str, reason: &'static str) -> VendorsError { VendorsError::Configuration { provider: Provider::Aws, resource: resource.to_owned(), reason } }

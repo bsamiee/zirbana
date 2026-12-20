@@ -103,13 +103,13 @@ impl Deployment {
                     (None, Some(environment)) => rollback::plan(run, declaration, &environment, host, to).await?,
                     (Some(_), Some(_)) | (None, None) => return Err(CliError::RollbackSelection),
                 };
-                if !apply {
-                    let saved = out.map(|path| plan.save(&host.root.join(path))).transpose().map_err(CliError::from);
-                    CliError::multiple(saved.err().into_iter().chain(show(&plan, json).err()))
-                } else {
+                if apply {
                     (!json).then(|| show(&plan, false)).transpose()?;
                     let revision = plan.apply(run, declaration, host).await?;
                     show(&RollbackApplied { plan, revision }, json)
+                } else {
+                    let saved = out.map(|path| plan.save(&host.root.join(path))).transpose().map_err(CliError::from);
+                    CliError::multiple(saved.err().into_iter().chain(show(&plan, json).err()))
                 }
             }),
             Self::Plan(EnvironmentReport { environment: EnvironmentSelection { environment }, json }) => project.run(invocation, async |run, _, declaration, host| {

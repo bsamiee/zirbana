@@ -75,7 +75,7 @@ pub enum Fault {
     Position { position: u64 },
     #[error("the payload could not be encoded")]
     Payload { source: Arc<serde_json::Error> },
-    #[error("the payload could not be decoded at {source}")]
+    #[error("the payload could not be decoded")]
     Decode { source: Arc<serde_path_to_error::Error<serde_json::Error>> },
     #[cfg(feature = "postgres")]
     #[error("PostgreSQL did not confirm the commit")]
@@ -125,16 +125,6 @@ impl From<serde_json::Error> for Fault {
 
 impl From<serde_path_to_error::Error<serde_json::Error>> for Fault {
     fn from(source: serde_path_to_error::Error<serde_json::Error>) -> Self { Self::Decode { source: Arc::new(source) } }
-}
-
-impl Fault {
-    pub(crate) const fn commit_unknown(&self) -> bool {
-        match self {
-            #[cfg(feature = "postgres")]
-            Self::CommitUnknown { .. } => true,
-            _ => false,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -14,7 +14,7 @@ use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_vendors::account::{Accounts, Provider};
-use zirbana_vendors::network::digitalocean::{Account, NatGateway, NatPlacement, NatRequest};
+use zirbana_vendors::network::digitalocean::{Account, NatGateway, NatPlacement, NatRequest, NatTimeouts};
 use zirbana_vendors::network::{Instance, Outcome, RouteTarget, SubnetRoutes};
 
 use super::{Network, Resource, label, receive, refuse, retained, routes};
@@ -23,7 +23,7 @@ use crate::DeploymentError;
 // --- [OBSERVATIONS] --------------------------------------------------------------------
 
 pub(super) async fn observe(backend: &Name, environment: &Environment, network: &VirtualNetwork, accounts: &Accounts) -> Result<BTreeMap<IpNet, Option<NatGateway>>, DeploymentError> {
-    let Some(NetworkProvider::Digitalocean { credential, region, .. }) = &network.provider else {
+    let Some(NetworkProvider::Digitalocean { credential, .. }) = &network.provider else {
         network.subnets.iter().all(|subnet| subnet.nat.is_none()).ok_or_else(|| refuse(&network.name, "the declared provider has no NAT deployment path"))?;
         return Ok(BTreeMap::new());
     };
@@ -34,14 +34,7 @@ pub(super) async fn observe(backend: &Name, environment: &Environment, network: 
         .then(async |(cidr, desired)| {
             let found = match desired.existing.as_deref() {
                 Some(id) => api.nat(uuid(&network.name, id)?).await?,
-                None => {
-                    let name = gateway_label(backend, environment, &network.name, cidr)?;
-                    nat.iter()
-                        .filter(|gateway| gateway.name == name.as_ref() && gateway.region == *region)
-                        .at_most_one()
-                        .map_err(|_| refuse(&network.name, format!("{cidr} matches multiple native NAT gateways")))?
-                        .cloned()
-                }
+                None => matching(&nat, &network.name, cidr, &gateway_label(backend, environment, &network.name, cidr)?)?.cloned(),
             };
             Ok::<_, DeploymentError>((cidr, found))
         })
@@ -102,23 +95,51 @@ impl Gateway<'_> {
         current: Option<NatGateway>,
         claim: &mut Claim<'_>,
     ) -> Result<NatGateway, DeploymentError> {
-        let name = current.as_ref().filter(|_| self.desired.existing.is_some()).map_or(self.name.as_ref(), |current| current.name.as_str()).to_owned();
-        let desired = self.desired(claim.state(), parent, &name, current.as_ref())?;
+        let existing = self.desired.existing.is_some();
+        let created = current.is_none();
+        let name = current.as_ref().filter(|_| existing).map_or(self.name.as_ref(), |current| current.name.as_str()).to_owned();
+        let desired = match current.as_ref() {
+            Some(observed) => {
+                let desired = self.desired(claim.state(), parent, &name, Some(observed))?;
+                self.compatible(&operation, observed, &desired)?;
+                Some(desired)
+            }
+            None if existing => None,
+            None => Some(self.desired(claim.state(), parent, &name, None)?),
+        };
         let (acquisition, gateway) = operation.acquire(
             current,
-            self.desired.existing.is_some(),
+            existing,
             Provider::Digitalocean,
             |gateway| gateway.id.to_string(),
-            (async |_| api.create_nat(&desired).await.map(Outcome::Ready), async |_| Ok(zirbana_vendors::compute::lifecycle::Completion::Pending)),
+            (
+                async |_| match desired.as_ref() {
+                    Some(desired) => api.create_nat(desired).await.map(Outcome::Ready),
+                    None => Err(zirbana_vendors::VendorsError::Configuration {
+                        provider: Provider::Digitalocean,
+                        resource: self.network.to_string(),
+                        reason: "a new NAT gateway requires capacity",
+                    }),
+                },
+                async |_| Ok(zirbana_vendors::compute::lifecycle::Completion::Pending),
+            ),
             claim,
         ).await?;
-        if !gateway.attached(desired.placement) || gateway.region != self.region || desired.egress.is_some_and(|ip| gateway.public_ip().is_some_and(|found| found != ip)) {
-            return Err(operation.refuse("the native NAT gateway belongs to another location, subnet or fixed address"));
+        let desired = match desired {
+            Some(desired) => desired,
+            None => self.desired(claim.state(), parent, &name, Some(&gateway))?,
+        };
+        if created && let Err(error) = self.compatible(&operation, &gateway, &desired) {
+            receive(claim, &acquisition, gateway.id.to_string(), &gateway).await?;
+            return Err(error);
         }
-        let (id, gateway) = if !(gateway.active() && gateway.size != desired.size) { (acquisition, gateway) } else {
+        let (id, gateway) = if gateway.active() && gateway.size != desired.size {
             let id = match (acquisition.action, claim.state().journal().get(&acquisition).and_then(Operation::outcome)) {
                 (_, Some(OperationOutcome::Rejected { reason })) => return Err(operation.refuse(reason)),
-                (OperationAction::Resize, None) => acquisition,
+                (OperationAction::Resize, None) => {
+                    receive(claim, &acquisition, gateway.id.to_string(), &gateway).await?;
+                    acquisition
+                }
                 (OperationAction::Create, None) => {
                     receive(claim, &acquisition, gateway.id.to_string(), &gateway).await?;
                     return Err(operation.refuse("the created NAT gateway has a different capacity"));
@@ -128,15 +149,19 @@ impl Gateway<'_> {
                     operation.settle(&acquisition, gateway.id.to_string(), &gateway, gateway.ready(&observed), claim).await?;
                     let resized = operation.operation(OperationAction::Resize);
                     claim.state().journal().get(&resized).and_then(Operation::outcome).is_none().ok_or_else(|| operation.refuse("the gateway changed after this revision resized it"))?;
-                    claim.intend(&resized, Timestamp::now(), None).await?;
+                    claim.dispatch(&resized, Timestamp::now(), None, allocation(gateway.id, &gateway)?).await?;
                     resized
                 }
             };
-            receive(claim, &id, gateway.id.to_string(), &gateway).await?;
             (id, api.resize_nat(&gateway, desired.size, desired.timeouts).await?)
-        };
+        } else { (acquisition, gateway) };
         operation.settle(&id, gateway.id.to_string(), &gateway, gateway.ready(&desired), claim).await?;
         Ok(gateway)
+    }
+
+    fn compatible(&self, operation: &Resource<'_>, gateway: &NatGateway, desired: &NatRequest<'_>) -> Result<(), DeploymentError> {
+        (gateway.attached(desired.placement) && gateway.region == self.region && desired.egress.zip(gateway.public_ip()).is_none_or(|(ip, found)| ip == found))
+            .ok_or_else(|| operation.refuse("the native NAT gateway belongs to another location, subnet or fixed address"))
     }
 
     fn desired<'request>(&'request self, state: &Snapshot, parent: &Instance, name: &'request str, current: Option<&NatGateway>) -> Result<NatRequest<'request>, DeploymentError> {
@@ -157,7 +182,7 @@ impl Gateway<'_> {
             size: self.desired.size.or_else(|| current.map(|current| current.size)).ok_or_else(|| refuse(self.network, "a new NAT gateway requires capacity"))?,
             placement: NatPlacement { vpc, subnet, default_gateway },
             egress: self.desired.address,
-            timeouts: Default::default(),
+            timeouts: NatTimeouts::default(),
         })
     }
 
@@ -192,29 +217,45 @@ pub(super) async fn repair(
     claim: &mut Claim<'_>,
     id: &OperationId,
 ) -> Result<bool, DeploymentError> {
+    if !matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Resize) {
+        return Ok(false);
+    }
     let Some(held) = claim.state().journal().get(id).filter(|held| held.outcome().is_none()) else { return Ok(false) };
-    let Some(NativeReceipt::ProviderAllocation { identity, .. }) = held.receipts().last() else { return Ok(false) };
-    match &id.target {
-        OperationTarget::Nat { network, subnet } => {
-            let Some(declared) = environment.networks.iter().find(|declared| declared.name == *network) else { return Ok(false) };
-            let Some(NetworkProvider::Digitalocean { credential, region, .. }) = &declared.provider else { return Ok(false) };
-            let Some(subnet) = declared.subnets.iter().find(|item| item.cidr == *subnet) else { return Ok(false) };
-            let Some(desired) = &subnet.nat else { return Ok(false) };
-            let account = Account::connect(&accounts.scope(credential.as_ref()), network.as_ref())?;
-            let Some(found) = account.nat(uuid(network, identity)?).await? else { return Ok(false) };
-            let parent = vpc(claim.state(), network)?;
-            let request = Gateway { name: gateway_label(backend, environment, network, subnet.cidr)?, network, region, subnet, desired };
-            let name = if desired.existing.is_some() { found.name.as_str() } else { request.name.as_ref() };
-            let desired = request.desired(claim.state(), &parent, name, Some(&found))?;
-            let desired = match id.action {
-                OperationAction::Adopt => NatRequest { size: found.size, ..desired },
-                _ => desired,
-            };
-            if found.ready(&desired) { receive(claim, id, found.id.to_string(), &found).await? } else { return Ok(false) }
+    let OperationTarget::Nat { network, subnet } = &id.target else { return Ok(false) };
+    let Some(declared) = environment.networks.iter().find(|declared| declared.name == *network) else { return Ok(false) };
+    let Some(NetworkProvider::Digitalocean { credential, region, .. }) = &declared.provider else { return Ok(false) };
+    let Some(subnet) = declared.subnets.iter().find(|item| item.cidr == *subnet) else { return Ok(false) };
+    let Some(nat) = &subnet.nat else { return Ok(false) };
+    if (id.action == OperationAction::Create && nat.existing.is_some()) || (id.action == OperationAction::Adopt && nat.existing.is_none()) {
+        return Ok(false);
+    }
+    let account = Account::connect(&accounts.scope(credential.as_ref()), network.as_ref())?;
+    let name = gateway_label(backend, environment, network, subnet.cidr)?;
+    let recorded = held.receipts().iter().rev().find_map(|receipt| match receipt {
+        NativeReceipt::ProviderAllocation { identity, .. } => Some(identity.as_str()),
+        _ => None,
+    });
+    let found = match (recorded, id.action, nat.existing.as_deref()) {
+        (Some(identity), _, _) | (None, OperationAction::Adopt, Some(identity)) => account.nat(uuid(network, identity)?).await?,
+        (None, OperationAction::Create, None) => {
+            let gateways = account.nat_gateways().await?;
+            matching(&gateways, network, subnet.cidr, &name)?.cloned()
         }
         _ => return Ok(false),
+    };
+    let Some(found) = found else { return Ok(false) };
+    let parent = vpc(claim.state(), network)?;
+    let request = Gateway { name, network, region, subnet, desired: nat };
+    let label = if nat.existing.is_some() { found.name.as_str() } else { request.name.as_ref() };
+    let desired = request.desired(claim.state(), &parent, label, Some(&found))?;
+    let desired = match id.action {
+        OperationAction::Adopt => NatRequest { size: found.size, ..desired },
+        _ => desired,
+    };
+    if !found.ready(&desired) {
+        return Ok(false);
     }
-    claim.finish(id, OperationOutcome::Applied, Timestamp::now()).await?;
+    claim.complete(id, allocation(found.id, &found)?, Timestamp::now()).await?;
     Ok(true)
 }
 
@@ -228,6 +269,18 @@ fn segment(state: &Snapshot, network: &Name, subnet: IpNet) -> Result<Instance, 
     retained::<Instance>(state, &OperationTarget::Subnet { network: network.clone(), subnet })?
         .filter(|instance| instance.ready)
         .ok_or_else(|| refuse(network, format!("no ready receipt was recorded for subnet {subnet}")))
+}
+
+fn matching<'nat>(gateways: &'nat [NatGateway], network: &Name, cidr: IpNet, name: &Name) -> Result<Option<&'nat NatGateway>, DeploymentError> {
+    gateways
+        .iter()
+        .filter(|gateway| gateway.name == name.as_ref())
+        .at_most_one()
+        .map_err(|_| refuse(network, format!("{cidr} matches multiple native NAT gateways")))
+}
+
+fn allocation(id: Uuid, evidence: &NatGateway) -> Result<NativeReceipt, DeploymentError> {
+    Ok(NativeReceipt::ProviderAllocation { identity: id.to_string(), receipt: serde_json::to_value(evidence)? })
 }
 
 fn uuid(network: &Name, value: &str) -> Result<Uuid, DeploymentError> { value.parse().map_err(|error| refuse(network, format!("the native DigitalOcean identity {value} is invalid: {error}"))) }

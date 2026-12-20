@@ -23,21 +23,21 @@ impl Connection {
         let line = launch.map(|(command, privilege)| self.command(command, privilege)).transpose()?;
         let label = line.as_deref().map_or_else(|| "login shell".to_owned(), describe);
         let failed = |source| SshError::ShellIo { host: self.host().to_owned(), source };
+        let pty = console.terminal().map(|terminal| terminal.size().map(|size| (dimensions(size), modes(terminal)))).transpose().map_err(failed)?;
         let (mut read, mut channel) = self.session().await?;
         let write = channel.write.clone();
-        if let Some(terminal) = console.terminal() {
-            let [cols, rows, width, height] = dimensions(terminal.size().map_err(failed)?);
-            write.request_pty(true, terminal_name, cols, rows, width, height, &modes(terminal)).await.map_err(|source| self.failure("request a terminal", source))?;
+        if let Some(([cols, rows, width, height], terminal_modes)) = pty {
+            write.request_pty(true, terminal_name, cols, rows, width, height, &terminal_modes).await.map_err(|source| self.failure("request a terminal", source))?;
             acknowledge(&mut read, &mut channel, &label, Unended::Terminal).await?;
         }
-        channel.interrupt = true;
         match line {
             None => write.request_shell(true).await,
             Some(line) => write.exec(true, line).await,
         }
         .map_err(|source| self.failure("request the interactive process", source))?;
+        channel.interrupt = true;
         acknowledge(&mut read, &mut channel, &label, Unended::Refused).await?;
-        let outcome = console
+        let completion = console
             .interact(
                 write.make_writer(),
                 async |output| {
@@ -48,7 +48,7 @@ impl Connection {
                             Some(ChannelMsg::ExtendedData { data, ext: 1 }) => output.stderr(&data).await.map_err(failed)?,
                             Some(ChannelMsg::Close) | None => {
                                 channel.closed = true;
-                                break completion.result(self, || label.clone(), &[]);
+                                break Ok(completion);
                             }
                             message => completion = completion.record(message),
                         }
@@ -64,14 +64,12 @@ impl Connection {
                 },
                 failed,
             )
-            .await;
-        match outcome {
-            Ok(status) => u8::try_from(status).map(Termination::Exited).map_err(|_| SshError::ExitRange { host: self.host().to_owned(), command: label, status }),
-            Err(error) => match &error {
-                SshError::Signalled { exit, .. } => signalled(&exit.signal).ok_or(error),
-                _ => Err(error),
-            },
-        }
+            .await?;
+        let status = match &completion {
+            Completion::Signal(exit) if let Some(termination) = signalled(&exit.signal) => return Ok(termination),
+            other => other.result(self, || label.clone(), &[])?,
+        };
+        u8::try_from(status).map(Termination::Exited).map_err(|_| SshError::ExitRange { host: self.host().to_owned(), command: label, status })
     }
 }
 
@@ -131,8 +129,12 @@ fn signalled(signal: &Sig) -> Option<Termination> {
         Sig::USR1 => Signal::USR1,
         Sig::Custom(name) => match name.as_str() {
             "BUS" => Signal::BUS,
+            "IOT" => Signal::ABORT,
+            "PROF" => Signal::PROF,
+            "SYS" => Signal::SYS,
             "TRAP" => Signal::TRAP,
             "USR2" => Signal::USR2,
+            "VTALRM" => Signal::VTALARM,
             "XCPU" => Signal::XCPU,
             "XFSZ" => Signal::XFSZ,
             _ => return None,

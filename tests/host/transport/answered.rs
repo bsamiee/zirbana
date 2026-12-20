@@ -152,7 +152,7 @@ async fn an_exec_probe_can_use_more_than_one_second_of_its_deadline() -> Result<
             "-c".to_owned(),
             r#"/bin/sleep 2 && printf 'ready\n' > "$1""#.to_owned(),
             "sh".to_owned(),
-            receipt.to_str().ok_or(ErrorKind::InvalidData)?.to_owned()
+            receipt.to_str().ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?.to_owned()
         ]),
         within: "5s".parse()?,
     };
@@ -174,12 +174,12 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
         *) exit 99 ;;
     esac"#,
     )?;
-    let script_name = script.to_str().ok_or(ErrorKind::InvalidData)?;
-    let receipt_path = receipt.to_str().ok_or(ErrorKind::InvalidData)?;
+    let script_name = script.to_str().ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
+    let receipt_path = receipt.to_str().ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
     let within = "1s".parse()?;
     let ready = Ready::Probe { probe: Probe::Exec(nev!["/bin/sh".to_owned(), script_name.to_owned(), receipt_path.to_owned()]), within };
     let outcome = time::timeout(Duration::from_secs(3), wait(ENDPOINT, Scope::User, NAME, &ready)).await;
-    let pid = Pid::from_raw(fs_err::tokio::read_to_string(receipt).await?.trim().parse()?).ok_or(ErrorKind::InvalidData)?;
+    let pid = Pid::from_raw(fs_err::tokio::read_to_string(receipt).await?.trim().parse()?).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
     let cleanup = DropGuard::new(pid, |pid| {
         let _sent = kill_process(pid, Signal::KILL);
     });

@@ -1,4 +1,5 @@
-#![feature(deref_patterns)]
+#![cfg_attr(any(feature = "application", feature = "declaration"), feature(deref_patterns))]
+#![cfg_attr(feature = "application", feature(normalize_lexically))]
 
 use std::path::PathBuf;
 

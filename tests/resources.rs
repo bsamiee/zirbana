@@ -124,7 +124,7 @@ enum Failure {
     #[error(transparent)]
     Placed(#[from] ProjectError),
     #[error(transparent)]
-    Decoded(#[from] serde_json::Error),
+    Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("`{}` takes no app file", project.display())]
     Unplaced { project: PathBuf },
 }
@@ -315,7 +315,7 @@ fn dotnet(project: &Path) -> Result<PathBuf, Failure> {
 )]
 #[case::rust(
     Language::Rust,
-    r#"{
+    stringify!({
     let found = backend::resources()?;
     let refreshed = backend::Resources::read(|name| match name {
         "ZIRBANA_CACHE_PORT" => Ok("1".to_owned()),
@@ -327,7 +327,7 @@ fn dotnet(project: &Path) -> Result<PathBuf, Failure> {
     format!("[{port},{},{},{},{},{},{:?},{:?},{:?},{:?},{:?},{:?}]",
         refreshed.cache.port, found.sessions.port, found.media.tls, refreshed.media.tls, found.db.tls,
         found.jobs.store, refreshed.jobs.store, found.jobs.name, found.uploads.name, found.uploads.role(), found.log_level)
-}"#
+})
 )]
 #[case::csharp(
     Language::CSharp,
@@ -342,11 +342,10 @@ fn dotnet(project: &Path) -> Result<PathBuf, Failure> {
         });
     }))()"#
 )]
-#[expect(clippy::literal_string_with_formatting_args, reason = "Rust fixture formatting arguments belong to the downstream compiler")]
 fn app_reads_distinct_needs_and_refreshes_values_without_changing_the_previous_result(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, variables(&[("ZIRBANA_LOG_LEVEL", Some(""))]), read)?;
     assert_eq!(
-        serde_json::from_str::<Value>(&found)?,
+        zirbana_document::wire::read::<Value>(found.as_bytes())?,
         json!([6380, 1, 65535, true, false, false, "postgres", "standby", "portfolio_jobs", "uploads", "receiver", ""]), "{language:?}",
     );
     Ok(())
@@ -407,11 +406,11 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
 )]
 #[case::rust(
     Language::Rust,
-    r#"{
+    stringify!({
     let found = backend::resources()?;
     format!("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e{found:?}", found.db.password, found.db.url, found.db.pool_url,
         found.db.read_url, found.files.secret_access_key, found.cache.password, found.events.url, found.stripe_key)
-}"#
+})
 )]
 #[case::csharp(
     Language::CSharp,
@@ -421,7 +420,6 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
         return string.Join('\u001e', fields, System.Text.Json.JsonSerializer.Serialize(found), found.ToString());
     }))()"
 )]
-#[expect(clippy::literal_string_with_formatting_args, reason = "Fixture interpolation belongs to the app languages")]
 fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, VARIABLES, read)?;
     let mut forms = found.split('\u{1e}');
@@ -450,16 +448,15 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] la
     }"#
 )]
 #[case::csharp(Language::CSharp, r#""[" + string.Join(",", Fixtures.Jobs.Request, Fixtures.Uploads.Request, Fixtures.Db.Request, Fixtures.Media.Request) + "]""#)]
-#[expect(clippy::literal_string_with_formatting_args, reason = "Rust fixture formatting arguments belong to the downstream compiler")]
 fn fixture_requests_preserve_the_wire_and_rebase_sql_to_the_definition_root(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, [], read)?;
     let want = json!([
         "queue",
         { "receive": { "queue": { "queue": { "name": "uploads" } } } },
-        { "postgres": { "extensions": ["vector"], "structure": { "folder": "apps/portfolio/sql", "allow": ["<hazard>"] } } },
+        { "postgres": { "extensions": ["vector"], "structure": { "folder": "apps/portfolio/sql", "allow": ["drop-column"] } } },
         { "bucket": { "public": true, "expire": "30d", "lock": true } },
     ]);
-    assert_eq!(serde_json::from_str::<Value>(&found)?, want, "{language:?}: requests from the application's fixture API");
+    assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, want, "{language:?}: requests from the application's fixture API");
     Ok(())
 }
 
@@ -509,7 +506,7 @@ fn app_process_connections_use_observed_addresses_or_the_declared_peer_without_a
         .connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, socket)]))
         .map_err(Failure::Connections)?;
     let found = ran(language, app, values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())), read)?;
-    assert_eq!(serde_json::from_str::<Value>(&found)?, json!([
+    assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, json!([
         ["2001:db8::25", 9188, "http://[2001:db8::25]:9188/"],
         ["catalog.health", 8299, "http://catalog.health:8299/"], []
     ]), "{language:?}");
@@ -631,7 +628,7 @@ fn python_reads_the_identity_capabilities_of_each_app() -> Result<(), Failure> {
             _ => (name, value),
         });
         let found = ran(Language::Python, &stated(IDENTITY, app)?, values, read)?;
-        assert_eq!(serde_json::from_str::<Value>(&found)?, json!(["https://auth.example.com", "301", true, client, callback, confidential]), "{app}");
+        assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, json!(["https://auth.example.com", "301", true, client, callback, confidential]), "{app}");
     }
     Ok(())
 }
@@ -678,7 +675,6 @@ public static class Check
 }
 
 #[test]
-#[expect(clippy::literal_string_with_formatting_args, reason = "The literal is Rust source the compiled program reads, whose own `format!` takes its arguments")]
 fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(), Failure> {
     let read = r#"{
         let fixture: backend::Fixture<backend::Cache> = backend::fixtures::CACHE;
@@ -707,12 +703,12 @@ fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(),
 #[case::python(Language::Python, "json.dumps((lambda files: [
     files.bucket, files.endpoint, files.force_path_style, files.request_checksum_calculation, files.tls, file.resources().files.bucket
 ])(file.fixtures.files.read(os.environ)))")]
-#[case::rust(Language::Rust, r#"{
+#[case::rust(Language::Rust, stringify!({
     let fixture: backend::Fixture<backend::ObjectStorage> = backend::fixtures::FILES;
     let files = (fixture.read)(&|name| std::env::var(name).ok())?;
     format!("[{:?},{:?},{},{:?},{},{:?}]", files.bucket, files.endpoint, files.force_path_style,
         files.request_checksum_calculation, files.tls, backend::resources()?.files.bucket)
-}"#)]
+}))]
 #[case::csharp(Language::CSharp, "((System.Func<string>)(() => {
     var values = new System.Collections.Generic.Dictionary<string, string>();
     foreach (System.Collections.DictionaryEntry entry in System.Environment.GetEnvironmentVariables())
@@ -722,14 +718,13 @@ fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(),
         files.Bucket, files.Endpoint, files.ForcePathStyle, files.RequestChecksumCalculation, files.Tls, Resources.Load().Files.Bucket
     });
 }))()")]
-#[expect(clippy::literal_string_with_formatting_args, reason = "Rust fixture formatting belongs to the downstream compiler")]
 fn a_fixture_reads_its_own_bucket_properties_alongside_the_running_app(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let fixture = [
         ("ENDPOINT", "https://fixture-storage:8333"), ("REGION", "us-east-1"), ("BUCKET", "fixture-files"), ("ACCESS_KEY_ID", "fixture-id"),
         ("SECRET_ACCESS_KEY", "fixture-value"), ("TLS", "true"), ("FORCE_PATH_STYLE", "false"), ("REQUEST_CHECKSUM_CALCULATION", "WHEN_SUPPORTED"),
     ];
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, VARIABLES.into_iter().chain(fixture), read)?;
-    assert_eq!(serde_json::from_str::<Value>(&found)?, json!([
+    assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, json!([
         "fixture-files", "https://fixture-storage:8333", false, "WHEN_SUPPORTED", true, "portfolio-files"
     ]), "{language:?}");
     Ok(())
@@ -764,11 +759,11 @@ fn csharp_connection_settings_preserve_each_endpoints_address_and_session_semant
     let want = json!([
         { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db",
             "ssl mode": "VerifyFull", "options": "-c search_path=billing" },
-        { "host": "pool.example.test", "port": "6445", "username": "pool+client", "database": "portfolio-db", "ssl mode": "VerifyFull", "no reset on close": "true" },
+        { "host": "pool.example.test", "port": "6445", "username": "pool+client", "database": "portfolio-db", "ssl mode": "VerifyFull", "no reset on close": "True" },
         { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "VerifyCA",
             "options": "-c statement_timeout=500", "application name": "reports+jobs=\"night\"", "channel binding": "require" },
         { "host": "127.0.0.1", "port": "5432", "username": "local", "database": "portfolio", "ssl mode": "Disable" }
     ]);
-    assert_eq!(serde_json::from_str::<Value>(&found)?, want);
+    assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, want);
     Ok(())
 }

@@ -3,10 +3,12 @@ use core::num::NonZero;
 use core::pin::Pin;
 use core::task::Poll;
 use std::collections::VecDeque;
+use std::error::Report;
 use std::io::{self, ErrorKind, Write};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt};
+use jsonrpsee_types::error::{OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG};
 use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, InvalidRequest, Notification, Request, Response, ResponsePayload, TwoPointZero};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -75,10 +77,11 @@ impl Decoder for Frame {
 
     fn decode_eof(&mut self, buffer: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         match self.decode(buffer)? {
-            None if !buffer.is_empty() => {
+            None => {
+                let unterminated = !buffer.is_empty();
                 *buffer = BytesMut::new();
                 self.lines = LinesCodec::new_with_max_length(self.limit.get());
-                Ok(Some(Err(SessionError::Unterminated)))
+                Ok(unterminated.then_some(Err(SessionError::Unterminated)))
             }
             result => Ok(result),
         }
@@ -94,16 +97,23 @@ impl Encoder<Bytes> for Frame {
     }
 }
 
+pub(crate) enum Step {
+    Received(Result<String, SessionError>),
+    Flushed,
+    Closed,
+}
+
 #[derive(Debug)]
 pub(crate) struct Channel<T> {
     stream: Framed<T, Frame>,
     pending: VecDeque<Bytes>,
+    flushing: bool,
     next: u64,
 }
 
 impl<T> Channel<T> {
     pub(crate) fn new(transport: T, limit: NonZero<usize>, first: u64) -> Self {
-        Self { stream: Framed::new(transport, Frame { lines: LinesCodec::new_with_max_length(limit.get()), limit }), pending: VecDeque::new(), next: first }
+        Self { stream: Framed::new(transport, Frame { lines: LinesCodec::new_with_max_length(limit.get()), limit }), pending: VecDeque::new(), flushing: false, next: first }
     }
 
     pub(crate) fn request<P: Serialize>(&mut self, method: Method, params: Option<&P>) -> Result<(Id<'static>, Bytes), SessionError> {
@@ -118,7 +128,7 @@ impl<T> Channel<T> {
 
     pub(crate) const fn pending(&self) -> usize { self.pending.len() }
 
-    pub(crate) fn has_output(&self) -> bool { !self.pending.is_empty() || !self.stream.write_buffer().is_empty() }
+    pub(crate) const fn has_output(&self) -> bool { !self.pending.is_empty() || self.flushing }
 
     pub(crate) fn into_inner(self) -> T { self.stream.into_inner() }
 }
@@ -128,9 +138,11 @@ impl<T: AsyncRead + Unpin> Channel<T> {
 
     pub(crate) async fn answer<R: DeserializeOwned>(&mut self, expected: &Id<'_>) -> Result<R, SessionError> {
         let line = self.read().await?;
-        let (id, reply) = answer(&line)?;
-        (id == *expected).ok_or_else(|| SessionError::Identity { expected: format_id(expected), received: format_id(&id) })?;
-        reply
+        match answer(&line)? {
+            (id, reply) if id == *expected => reply,
+            (Id::Null, Err(error @ SessionError::Refused(_))) => Err(error),
+            (id, _) => Err(SessionError::Identity { expected: format_id(expected), received: format_id(&id) }),
+        }
     }
 }
 
@@ -141,7 +153,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Channel<T> {
         self.answer(&id).await
     }
 
-    pub(crate) async fn step(&mut self, read: bool) -> Result<Option<Result<String, SessionError>>, SessionError> {
+    pub(crate) async fn step(&mut self, read: bool) -> Result<Step, SessionError> {
         poll_fn(|context| {
             let mut stream = Pin::new(&mut self.stream);
             while !self.pending.is_empty() {
@@ -149,16 +161,19 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Channel<T> {
                     Poll::Ready(()) =>
                         if let Some(frame) = self.pending.pop_front() {
                             stream.as_mut().start_send(frame)?;
+                            self.flushing = true;
                         },
                     Poll::Pending => break,
                 }
             }
-            let flushed = self.pending.is_empty() && stream.as_mut().poll_flush(context)?.is_ready();
-            match read {
-                true => stream.poll_next(context).map(Option::transpose),
-                false if flushed => Poll::Ready(Ok(None)),
-                false => Poll::Pending,
+            if self.pending.is_empty() && (self.flushing || !read) && stream.as_mut().poll_flush(context)?.is_ready() {
+                self.flushing = false;
+                return Poll::Ready(Ok(Step::Flushed));
             }
+            if !read {
+                return Poll::Pending;
+            }
+            stream.poll_next(context).map(|line| line.transpose().map(|input| input.map_or(Step::Closed, Step::Received)))
         })
         .await
     }
@@ -166,12 +181,29 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Channel<T> {
 
 // --- [MESSAGES] ------------------------------------------------------------------------
 
-pub(crate) fn response<R: Serialize>(id: &Id<'_>, result: Result<&R, &ErrorObject<'_>>, limit: NonZero<usize>) -> Result<Bytes, SessionError> {
-    let payload = match result {
-        Ok(value) => ResponsePayload::success(value),
-        Err(error) => ResponsePayload::error_borrowed(error.borrow()),
-    };
-    encode(&Response::new(payload, id.clone()), limit)
+pub(crate) fn response(id: &Id<'_>, value: &impl Serialize, limit: NonZero<usize>) -> Result<Bytes, SessionError> {
+    success(id, value, limit).or_else(|error| refusal(id, &error, limit))
+}
+
+pub(crate) fn success(id: &Id<'_>, value: &impl Serialize, limit: NonZero<usize>) -> Result<Bytes, ErrorObjectOwned> {
+    encode(&Response::new(ResponsePayload::success(value), id.clone()), limit).map_err(|error| match error {
+        SessionError::Oversized { .. } => ErrorObject::owned(OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG, None::<()>),
+        _ => internal(Report::new(&error)),
+    })
+}
+
+pub(crate) fn refusal(id: &Id<'_>, error: &ErrorObject<'_>, limit: NonZero<usize>) -> Result<Bytes, SessionError> {
+    let frame = |request: &Id<'_>, cause: &ErrorObject<'_>| encode(&Response::new(ResponsePayload::<()>::error_borrowed(cause.borrow()), request.clone()), limit);
+    match frame(id, error) {
+        Err(SessionError::Oversized { .. }) => {
+            let brief = ErrorCode::from(error.code()).into();
+            match frame(id, &brief) {
+                Err(SessionError::Oversized { .. }) if *id != Id::Null => frame(&Id::Null, &brief),
+                result => result,
+            }
+        }
+        result => result,
+    }
 }
 
 fn encode(value: &impl Serialize, limit: NonZero<usize>) -> Result<Bytes, SessionError> {
@@ -233,16 +265,22 @@ pub(crate) enum Incoming<'line> {
 
 pub(crate) fn incoming(line: &str) -> Result<Incoming<'_>, (Id<'static>, ErrorObjectOwned)> {
     let input = line.as_bytes();
-    let invalid = || (Id::Null, ErrorCode::InvalidRequest.into());
     let malformed = |error: &SessionError| match error {
-        SessionError::Decode { source, .. } if source.classify() == Category::Data => {
+        SessionError::Decode { source, .. } if source.classify() == Category::Data && decode::<serde::de::IgnoredAny>(input).is_ok() => {
             let id = decode::<InvalidRequest<'_>>(input).map_or(Id::Null, |request| request.id.into_owned());
             (id, ErrorCode::InvalidRequest.into())
         }
         _ => (Id::Null, ErrorCode::ParseError.into()),
     };
     if !line.trim_start().starts_with('{') {
-        return Err(decode::<serde::de::IgnoredAny>(input).map_or_else(|error| malformed(&error), |_| invalid()));
+        return Err((
+            Id::Null,
+            match decode::<serde::de::IgnoredAny>(input) {
+                Ok(_) => ErrorCode::InvalidRequest,
+                Err(_) => ErrorCode::ParseError,
+            }
+            .into(),
+        ));
     }
     decode(input).map(Incoming::Request).or_else(|error| {
         #[derive(Deserialize)]

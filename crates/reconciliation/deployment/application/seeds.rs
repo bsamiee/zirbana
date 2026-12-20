@@ -19,7 +19,7 @@ use zirbana_plan::services::Instance;
 use zirbana_plan::PlanError;
 use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot, ClaimStore};
-use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget};
 use zirbana_state::record::Record;
 
 use super::{LaunchFailure, image, plain, process};
@@ -53,12 +53,38 @@ pub(crate) async fn intend(
     if operations.is_empty() { Ok(()) } else { claim.update(|state| {
         let journal = state.journal_mut();
         let now = Timestamp::now();
+        let machine = assigned.map(|(_, machine)| machine);
         for (database, tasks) in operations {
-            let target = OperationTarget::DatabaseSeed { instance: instance.clone(), database };
-            if journal.unsettled_for(&target, OperationAction::Create).is_none() {
-                let id = OperationId { revision, target, action: OperationAction::Create };
-                journal.intend(&id, now, assigned.map(|(_, machine)| machine.clone()))?;
-                journal.receive(&id, NativeReceipt::ProviderOperation { locator: instance.to_string(), operation: serde_json::to_value(tasks)? })?;
+            let target = OperationTarget::DatabaseSeed { instance: instance.clone(), database: database.clone() };
+            match journal.unsettled_for(&target, OperationAction::Create) {
+                Some((prior_id, prior_op)) => {
+                    if prior_op.machine() != machine {
+                        return Err(DeploymentError::Unsupported {
+                            target: instance.clone(),
+                            reason: format!("database seed creation for {instance}/{database} is already pending on another machine ({prior_id})"),
+                        });
+                    }
+                    let prior_tasks = latest_tasks(prior_op, instance)?.unwrap_or_default();
+                    let prior_len = prior_tasks.len();
+                    let mut merged = prior_tasks;
+                    for task in tasks {
+                        if !merged.contains(&task) {
+                            merged.push(task);
+                        }
+                    }
+                    if merged.len() != prior_len {
+                        let prior_id = prior_id.clone();
+                        journal.receive(&prior_id, NativeReceipt::ProviderOperation { locator: instance.to_string(), operation: serde_json::to_value(merged)? })?;
+                    }
+                }
+                None => {
+                    let mut id = OperationId { revision, target, action: OperationAction::Create };
+                    if journal.get(&id).is_some() {
+                        id.revision = Revision::new(now);
+                    }
+                    journal.intend(&id, now, machine.cloned())?;
+                    journal.receive(&id, NativeReceipt::ProviderOperation { locator: instance.to_string(), operation: serde_json::to_value(tasks)? })?;
+                }
             }
         }
         Ok::<_, DeploymentError>(())
@@ -84,41 +110,56 @@ pub(crate) async fn acknowledge(
             Err(source) => failures.push(LaunchFailure { app: app.id.name().clone(), source: Box::new(source) }),
         }
     }
-    for ((instance, spelling), owner) in owners {
-        let written: Result<_, DeploymentError> = try {
-            let creation = OperationTarget::DatabaseSeed { instance: instance.clone(), database: spelling.to_owned() };
-            let known = claim.state().journal().unsettled_for(&creation, OperationAction::Create).map(|(id, _)| id.clone());
-            if let Some(known) = known && (created.contains(&(instance.clone(), spelling.to_owned())) || reconciled) {
-                repair(docker, project, claim, &known).await?;
+    let machine = assigned.map(|(_, machine)| machine);
+    let pending = claim
+        .state()
+        .journal()
+        .unsettled()
+        .filter_map(|(id, operation)| match (&id.target, id.action) {
+            (OperationTarget::DatabaseSeed { instance, database }, OperationAction::Create)
+                if operation.machine() == machine
+                    && instances.iter().any(|held| held.name() == instance)
+                    && (created.contains(&(instance.clone(), database.clone())) || reconciled) =>
+            {
+                let owner = owners
+                    .get(&(instance, database.as_str()))
+                    .map(|name| (*name).clone())
+                    .or_else(|| latest_tasks(operation, instance).ok().flatten()?.into_iter().next().map(|task| task.app.name().clone()))
+                    .unwrap_or_else(|| instance.clone());
+                Some((id.clone(), owner))
             }
-        };
-        match written {
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (known, owner) in pending {
+        match repair(docker, project, claim, &known).await {
             Err(error @ DeploymentError::Store(_)) => return Err(error),
-            Err(source) => failures.push(LaunchFailure { app: owner.clone(), source: Box::new(source) }),
-            Ok(()) => (),
+            Err(source) => failures.push(LaunchFailure { app: owner, source: Box::new(source) }),
+            Ok(_) => (),
         }
     }
     NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Applications(failures)))
 }
 
 pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
-    let OperationTarget::DatabaseSeed { instance, database } = &id.target else { return Ok(false) };
+    let OperationTarget::DatabaseSeed { instance, database: spelling } = &id.target else { return Ok(false) };
     let Some(operation) = claim.state().journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
-    let Some(tasks) = operation.receipts().iter().find_map(|receipt| match receipt {
-        NativeReceipt::ProviderOperation { locator, operation } if locator == instance.as_ref() => Some(serde_path_to_error::deserialize::<_, Vec<ProcessReference>>(operation)),
-        _ => None,
-    }).transpose()? else { return Ok(false) };
+    let Some(tasks) = latest_tasks(operation, instance)? else { return Ok(false) };
     let machine = operation.machine().cloned();
-    let database = database_identity(docker, project, instance, database).await?;
+    let database = database_identity(docker, project, instance, spelling).await?;
     claim.update(|state| {
+        if state.journal().get(id).is_none_or(|current| current.outcome().is_some()) {
+            return Ok(false);
+        }
+        check_cluster(&state.record, instance, spelling, database)?;
         let now = Timestamp::now();
         let intents = tasks.into_iter().filter_map(|ProcessReference { app, process }| {
             let target = OperationTarget::Seed { app, process, database };
             recorded(state, &target).is_none().then_some(OperationId { revision: id.revision, target, action: OperationAction::Run })
         }).collect::<Vec<_>>();
         let journal = state.journal_mut();
-        for operation in intents {
-            journal.intend(&operation, now, machine.clone())?;
+        for task in intents {
+            journal.intend(&task, now, machine.clone())?;
         }
         journal.complete(id, NativeReceipt::ProviderAllocation { identity: database.to_string(), receipt: serde_json::to_value(database)? }, now)?;
         Ok::<_, DeploymentError>(true)
@@ -144,29 +185,27 @@ pub(super) async fn run(
         let proxy = instances.iter().find(|instance| instance.category == zirbana_document::category::Category::ReverseProxy).map(Instance::name);
         let mut blocked = BTreeSet::new();
         let mut failures = Vec::new();
-        for (app, name, process, database) in seeds {
+        for (app, name, process, request) in seeds {
             if blocked.contains(&app.id) {
                 continue;
             }
             let outcome = async {
                 let failure = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
-                let (instance, spelling) = binding(app, &bindings, database)?.ok_or_else(|| failure(format!("{name} has no bound database request {database}")))?;
+                let (instance, spelling) = binding(app, &bindings, request)?.ok_or_else(|| failure(format!("{name} has no bound database request {request}")))?;
                 let database = database_identity(docker, project, instance, spelling).await?;
+                check_cluster(record, instance, spelling, database)?;
                 let seed = OperationTarget::Seed { app: app.id.clone(), process: name.clone(), database };
-                let (operation, held) = recorded(claim.state(), &seed).ok_or_else(|| failure(format!("{name} has no recorded intent for a newly created database")))?;
-                match held.outcome() {
-                    Some(OperationOutcome::Applied) => return Ok(()),
-                    Some(OperationOutcome::Rejected { reason }) => return Err(failure(reason.clone())),
-                    None => (),
-                }
-                let operation = operation.clone();
-                let input = match app.source {
-                    Source::Image(_) => None,
-                    Source::Base(_) | Source::Files(_) => Some(snapshot.get_or_try_init(|| image::input(&host.home, &host.root)).await?),
+                let operation = recorded(claim.state(), &seed).ok_or_else(|| failure(format!("{name} has no recorded intent for a newly created database")))?.0.clone();
+                let prepare = async {
+                    let input = match app.source {
+                        Source::Image(_) => None,
+                        Source::Base(_) | Source::Files(_) => Some(snapshot.get_or_try_init(|| image::input(&host.home, &host.root)).await?),
+                    };
+                    let image = image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound)).await?;
+                    let variables = super::runtime_values(document, app, instances, &values, proxy)?;
+                    Ok((image, variables))
                 };
-                let image = image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound)).await?;
-                let variables = super::runtime_values(document, app, instances, &values, proxy)?;
-                process::task(target, app, (&name, process), &image, &variables, None, None, &operation, claim).await
+                Box::pin(process::task(target, app, (&name, process), prepare, (None, None), &operation, claim)).await
             }
             .await;
             match outcome {
@@ -181,6 +220,31 @@ pub(super) async fn run(
         Ok(failures)
     })
     .await
+}
+
+fn latest_tasks(entry: &Operation, instance: &Name) -> Result<Option<Vec<ProcessReference>>, DeploymentError> {
+    entry
+        .receipts()
+        .iter()
+        .rev()
+        .find_map(|receipt| match receipt {
+            NativeReceipt::ProviderOperation { locator, operation } if locator == instance.as_ref() => {
+                Some(serde_path_to_error::deserialize::<_, Vec<ProcessReference>>(operation))
+            }
+            _ => None,
+        })
+        .transpose()
+        .map_err(DeploymentError::from)
+}
+
+pub(crate) fn check_cluster(record: &Record, instance: &Name, spelling: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {
+    match record.instances.get(instance).and_then(|held| held.system_identifier) {
+        Some(expected) if database.cluster != expected => Err(DeploymentError::Unsupported {
+            target: instance.clone(),
+            reason: format!("database `{spelling}` reports cluster {}, expected recorded cluster {expected}", database.cluster),
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn requests(document: &Document) -> impl Iterator<Item = (&App, Name, &Process, &Key)> {

@@ -109,10 +109,19 @@ pub(in crate::compute) async fn change(client: &Client, spec: &Ec2, change: Chan
             let native = storage::attach(client, machine.id, &current, &volume, &device).await?;
             Ok(Ec2AssetReceipt::record(&disk.id, native.as_ref().and_then(RequestId::request_id), Effect::Attach { instance: machine.id.to_owned(), device }))
         }
-        Change::DetachDisk { disk, machine, owner, .. } => {
+        Change::DetachDisk { disk, machine, interface, owner } => {
             let (current_result, prerequisite) = futures::join!(asset_machine(client, spec, machine), disk_for_change(client, disk, owner));
             let current = current_result?;
             prerequisite?;
+            let mismatch = interface.is_some_and(|expected| {
+                current
+                    .block_device_mappings()
+                    .iter()
+                    .find(|mapping| mapping.ebs().and_then(|ebs| ebs.volume_id()) == Some(disk.id.as_str()))
+                    .and_then(|mapping| mapping.device_name())
+                    .is_some_and(|actual| actual != expected)
+            });
+            (!mismatch).then_some(()).ok_or_else(|| rejected("the EBS volume is attached at a different device"))?;
             let native = storage::detach(client, machine.id, &current, &disk.id).await?;
             Ok(Ec2AssetReceipt::record(&disk.id, native.as_ref().and_then(RequestId::request_id), Effect::Detach(machine.id.to_owned())))
         }
@@ -148,7 +157,11 @@ pub(in crate::compute) async fn change(client: &Client, spec: &Ec2, change: Chan
 }
 
 fn disk_device(instance: &str, current: &Instance, volume: &Volume) -> Result<String, VendorsError> {
-    let present = volume.attachments().iter().find(|attached| attached.instance_id() == Some(instance)).and_then(|attached| attached.device());
+    let present = volume
+        .attachments()
+        .iter()
+        .find(|attached| attached.instance_id() == Some(instance) && matches!(attached.state(), Some(VolumeAttachmentState::Attached | VolumeAttachmentState::Attaching)))
+        .and_then(|attached| attached.device());
     match present {
         Some(device) => Ok(device.to_owned()),
         None => {
@@ -181,10 +194,12 @@ async fn disk_for_change(client: &Client, identity: &Identity, owner: Option<Uui
 }
 
 fn nic(current: &Instance, instance: &str, requested: Option<&str>) -> Result<String, VendorsError> {
-    let mut interfaces = current
-        .network_interfaces()
-        .iter()
-        .filter(|interface| requested.map_or_else(|| interface.attachment().is_some_and(|attachment| attachment.device_index() == Some(0)), |id| interface.network_interface_id() == Some(id)));
+    let mut interfaces = current.network_interfaces().iter().filter(|interface| {
+        requested.map_or_else(
+            || interface.attachment().is_some_and(|attachment| attachment.device_index() == Some(0) && attachment.network_card_index().unwrap_or(0) == 0),
+            |id| interface.network_interface_id() == Some(id),
+        )
+    });
     let first = interfaces.next().and_then(|interface| interface.network_interface_id());
     first.filter(|_| interfaces.next().is_none()).map(str::to_owned).ok_or_else(|| sdk(Provider::Aws, "identify the EC2 network interface")(instance.to_owned()))
 }
@@ -196,13 +211,14 @@ fn disk(volume: &Volume) -> Result<Resource, VendorsError> {
     let attached = volume
         .attachments()
         .iter()
+        .filter(|attachment| attachment.state() != Some(&VolumeAttachmentState::Detached))
         .map(|attached| {
-            let machine = attached.instance_id().map(str::to_owned).ok_or_else(|| missing("the provider omitted the attached instance"))?;
+            let machine = attached.instance_id().or_else(|| attached.associated_resource()).map(str::to_owned).ok_or_else(|| missing("the provider omitted the attached instance"))?;
             Ok::<_, VendorsError>(Attachment { machine, interface: attached.device().map(str::to_owned) })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let ready =
-        matches!(volume.state(), Some(VolumeState::Available | VolumeState::InUse)) && volume.attachments().iter().all(|attachment| attachment.state() == Some(&VolumeAttachmentState::Attached));
+    let ready = matches!(volume.state(), Some(VolumeState::Available | VolumeState::InUse))
+        && volume.attachments().iter().all(|attachment| matches!(attachment.state(), Some(VolumeAttachmentState::Attached | VolumeAttachmentState::Detached)));
     let mut observed = resource(id, id, ready, Details::Disk { bytes: Some(bytesize::ByteSize::gib(gib).as_u64()), attached });
     observed.owner = storage::volume_owner(volume).and_then(|value| value.parse().ok());
     Ok(observed)
@@ -240,11 +256,24 @@ pub(in crate::compute) async fn retire(client: &Client, kind: Kind, identity: &I
 
 async fn retired(client: &Client, kind: Kind, id: &str) -> Result<bool, VendorsError> {
     match kind {
-        Kind::Disk => storage::find_volume(client, id).await.map(|found| found.is_none()),
+        Kind::Disk => storage::find_volume(client, id).await.map(|found| found.is_none_or(|volume| volume.state() == Some(&VolumeState::Deleted))),
         Kind::Snapshot => storage::find_snapshot(client, id).await.map(|found| found.is_none()),
         Kind::Image => storage::find_image(client, id).await.map(|found| found.is_none_or(|image| image.state() == Some(&ImageState::Deregistered))),
         Kind::Address => addresses::find(client, id).await.map(|found| found.is_none()),
     }
+}
+
+fn terminal_volume(volume: &Volume, id: &str) -> Option<String> {
+    match volume.state() {
+        Some(state @ (VolumeState::Error | VolumeState::Deleting | VolumeState::Deleted)) => Some(format!("the EBS volume {id} is in state {}", state.as_str())),
+        _ => None,
+    }
+}
+
+async fn live_volume(client: &Client, id: &str) -> Result<Volume, VendorsError> {
+    let failed = |detail| sdk(Provider::Aws, "observe the EC2 asset operation")(detail);
+    let volume = storage::find_volume(client, id).await?.ok_or_else(|| failed(format!("{id} is absent")))?;
+    terminal_volume(&volume, id).map_or(Ok(volume), |reason| Err(failed(reason)))
 }
 
 pub(in crate::compute) async fn applied(client: &Client, receipt: &Ec2AssetReceipt) -> Result<bool, VendorsError> {
@@ -253,53 +282,78 @@ pub(in crate::compute) async fn applied(client: &Client, receipt: &Ec2AssetRecei
     match &receipt.effect {
         Effect::Retire(kind) => retired(client, *kind, id).await,
         Effect::Ready { kind, owner } => {
-            let found = match kind {
-                Kind::Disk => storage::find_volume(client, id).await?.as_ref().map(disk),
-                Kind::Snapshot => storage::find_snapshot(client, id).await?.map(|native| match native.state() {
-                    Some(SnapshotState::Error) => Err(failed(format!("the snapshot {id} failed"))),
-                    _ => snapshot(&native),
+            let observed = match kind {
+                Kind::Disk => storage::find_volume(client, id).await?.map(|native| disk(&native).map(|resource| (resource, terminal_volume(&native, id)))),
+                Kind::Snapshot => storage::find_snapshot(client, id).await?.map(|native| {
+                    let terminal = (native.state() == Some(&SnapshotState::Error)).then(|| format!("the snapshot {id} failed"));
+                    snapshot(&native).map(|resource| (resource, terminal))
                 }),
-                Kind::Image => storage::find_image(client, id).await?.map(|native| match native.state() {
-                    Some(ImageState::Error | ImageState::Failed | ImageState::Invalid | ImageState::Deregistered) => Err(failed(format!("the machine image {id} is in state {:?}", native.state()))),
-                    _ => image(&native),
+                Kind::Image => storage::find_image(client, id).await?.map(|native| {
+                    let terminal = match native.state() {
+                        Some(state @ (ImageState::Error | ImageState::Failed | ImageState::Invalid | ImageState::Disabled | ImageState::Deregistered)) => {
+                            Some(format!("the machine image {id} is in state {}", state.as_str()))
+                        }
+                        _ => None,
+                    };
+                    image(&native).map(|resource| (resource, terminal))
                 }),
-                Kind::Address => addresses::find(client, id).await?.as_ref().map(address),
+                Kind::Address => addresses::find(client, id).await?.map(|native| address(&native).map(|resource| (resource, None))),
             }
             .transpose()?;
-            match found {
-                Some(found) if found.owner == Some(*owner) => Ok(found.ready),
-                Some(found) if found.owner.is_some() => Err(failed(format!("{id} does not belong to {owner}"))),
+            match observed {
+                Some((found, _)) if found.owner.is_some() && found.owner != Some(*owner) => Err(failed(format!("{id} does not belong to {owner}"))),
+                Some((_, Some(reason))) => Err(failed(reason)),
+                Some((found, None)) if found.owner == Some(*owner) => Ok(found.ready),
                 _ => Ok(false),
             }
         }
-        Effect::Adopt(owner) => storage::find_volume(client, id).await.map(|volume| volume.is_some_and(|volume| storage::volume_owner(&volume) == Some(owner.to_string().as_str()))),
+        Effect::Adopt(owner) => {
+            let volume = live_volume(client, id).await?;
+            let expected = owner.to_string();
+            match storage::volume_owner(&volume) {
+                Some(actual) if actual == expected => Ok(true),
+                Some(_) => Err(failed(format!("{id} does not belong to {owner}"))),
+                None => Ok(false),
+            }
+        }
         Effect::Grow(size) => {
             let modifications = match client.describe_volumes_modifications().volume_ids(id).send().await {
-                Err(error) if error.as_service_error().and_then(aws_sdk_ec2::error::ProvideErrorMetadata::code) == Some("InvalidVolumeModification.NotFound") => {
-                    return storage::find_volume(client, id).await.map(|volume| volume.and_then(|volume| volume.size()).is_some_and(|actual| actual >= *size));
-                }
-                result => result.map_err(aws_error("observe the EBS volume modification"))?,
+                Err(error) if error.as_service_error().and_then(aws_sdk_ec2::error::ProvideErrorMetadata::code) == Some("InvalidVolumeModification.NotFound") => None,
+                result => Some(result.map_err(aws_error("observe the EBS volume modification"))?),
             };
-            let status = modifications.volumes_modifications().iter().find(|modification| modification.volume_id() == Some(id) && modification.target_size() == Some(*size));
+            let status = modifications
+                .as_ref()
+                .and_then(|output| output.volumes_modifications().iter().find(|modification| modification.volume_id() == Some(id) && modification.target_size() == Some(*size)));
             match status.and_then(|modification| modification.modification_state()) {
                 Some(VolumeModificationState::Failed) => Err(failed(format!("the EBS volume resize {id} failed: {}", status.and_then(|value| value.status_message()).unwrap_or_default()))),
                 Some(VolumeModificationState::Modifying) => Ok(false),
-                _ => storage::find_volume(client, id).await.map(|volume| volume.and_then(|volume| volume.size()).is_some_and(|actual| actual >= *size)),
+                _ => Ok(live_volume(client, id).await?.size().is_some_and(|actual| actual >= *size)),
             }
         }
-        Effect::Attach { instance, device } => storage::find_volume(client, id).await.map(|volume| {
-            volume.is_some_and(|volume| {
-                volume
-                    .attachments()
-                    .iter()
-                    .any(|attachment| attachment.instance_id() == Some(instance) && attachment.device() == Some(device) && attachment.state() == Some(&VolumeAttachmentState::Attached))
-            })
-        }),
-        Effect::Detach(instance) => storage::find_volume(client, id).await.map(|volume| {
-            volume.is_some_and(|volume| volume.attachments().iter().all(|attachment| attachment.instance_id() != Some(instance) || attachment.state() == Some(&VolumeAttachmentState::Detached)))
-        }),
-        Effect::Associate(interface) =>
-            addresses::find(client, id).await.map(|address| address.is_some_and(|address| address.network_interface_id() == Some(interface) && address.association_id().is_some())),
-        Effect::Disassociate => addresses::find(client, id).await.map(|address| address.is_some_and(|address| address.association_id().is_none() && address.network_interface_id().is_none())),
+        Effect::Attach { instance, device } => {
+            let volume = live_volume(client, id).await?;
+            match volume.attachments().iter().find(|attachment| attachment.instance_id() == Some(instance) && attachment.state() != Some(&VolumeAttachmentState::Detached)) {
+                Some(attachment) if attachment.device() != Some(device) => Err(failed(format!("{id} is attached to {instance} at {}, expected {device}", attachment.device().unwrap_or("unknown")))),
+                Some(attachment) => Ok(attachment.state() == Some(&VolumeAttachmentState::Attached)),
+                None => Ok(false),
+            }
+        }
+        Effect::Detach(instance) => Ok(live_volume(client, id)
+            .await?
+            .attachments()
+            .iter()
+            .all(|attachment| attachment.instance_id() != Some(instance) || attachment.state() == Some(&VolumeAttachmentState::Detached))),
+        Effect::Associate(interface) => match addresses::find(client, id).await? {
+            None => Err(failed(format!("{id} is absent"))),
+            Some(address) => match (address.network_interface_id(), address.association_id()) {
+                (Some(actual), association) if actual == interface.as_str() => Ok(association.is_some()),
+                (Some(actual), _) => Err(failed(format!("{id} is associated with {actual}, expected {interface}"))),
+                (None, _) => Ok(false),
+            },
+        },
+        Effect::Disassociate => match addresses::find(client, id).await? {
+            None => Err(failed(format!("{id} is absent"))),
+            Some(address) => Ok(address.association_id().is_none() && address.network_interface_id().is_none()),
+        },
     }
 }

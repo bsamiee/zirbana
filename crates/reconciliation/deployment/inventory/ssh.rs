@@ -212,9 +212,12 @@ impl fmt::Display for Observation {
                 write!(f, ", Docker {}", version.as_deref().unwrap_or("version unavailable"))?;
                 name.iter().try_for_each(|name| write!(f, " on {name}"))?;
                 match storage {
-                    Storage::Observed { filesystem } => match storage.writable_bytes() {
+                    Storage::Observed { filesystem } => match filesystem.writable_bytes() {
                         Some(bytes) => write!(f, ", {} available storage", bytesize::ByteSize(bytes)),
-                        None => filesystem.mount.0.as_ref().err().map_or(Ok(()), |error| write!(f, ", Docker storage unknown ({})", Report::new(error.as_ref()))),
+                        None => match filesystem.mount.0.as_ref() {
+                            Ok(_) => f.write_str(", Docker storage writability unknown"),
+                            Err(error) => write!(f, ", Docker storage unknown ({})", Report::new(error.as_ref())),
+                        },
                     },
                     Storage::Unreadable { storage_error } => write!(f, ", Docker storage unknown ({storage_error})"),
                     Storage::Unreported => f.write_str(", Docker storage root unreported"),
@@ -234,7 +237,7 @@ impl fmt::Display for Observation {
                 write!(f, ", {resource} pressure {:.2}% over 10s", pressure.some.avg10)?;
                 pressure.full.iter().try_for_each(|stall| write!(f, " ({:.2}% all non-idle tasks stalled)", stall.avg10))
             }
-            Err(error) => write!(f, ", {resource} pressure unknown ({error})"),
+            Err(error) => write!(f, ", {resource} pressure unknown ({})", Report::new(error.as_ref())),
         })
     }
 }
@@ -280,7 +283,7 @@ async fn collect(
         let engine = engine.map_err(|error| Report::new(error).to_string())?;
         let info = engine.info().await.map_err(|error| Report::new(error).to_string())?;
         let storage = async {
-            match info.docker_root_dir.as_deref() {
+            match info.docker_root_dir.as_deref().filter(|path| !path.is_empty()) {
                 Some(path) => match Filesystem::observe(connection, Path::new(path)).await {
                     Ok(filesystem) => Storage::Observed { filesystem: Box::new(filesystem) },
                     Err(error) => Storage::Unreadable { storage_error: Report::new(error).to_string() },
@@ -313,10 +316,10 @@ async fn collect(
             accelerators,
         ))
     };
-    let (machine, docker, interfaces) = tokio::join!(Host::observe(connection), docker, Interface::observe(connection));
+    let (machine, docker, interfaces) = tokio::join!(Host::observe(connection), Box::pin(docker), Interface::observe(connection));
     let (docker, accelerators) = docker.unwrap_or_else(|error| (Docker::Unavailable { error }, None));
     let connectivity = interfaces.map_err(Arc::new);
-    Ok(Observation { machine: machine.map_err(DriverError::from)?, docker, accelerators, connectivity, running: BTreeMap::new(), running_error: None, bootstrap: false })
+    Ok(Observation { machine: machine.map_err(DriverError::from)?, docker, connectivity, accelerators, running: BTreeMap::new(), running_error: None, bootstrap: false })
 }
 
 fn interfaces<S: serde::Serializer>(reading: &Result<Vec<Interface>, Arc<MachineError>>, serializer: S) -> Result<S::Ok, S::Error> {

@@ -32,7 +32,7 @@ fn project_tree(files: &[(&str, &str)]) -> Result<(TempDir, PathBuf), Failure> {
 fn workspace(root: &Path) -> Workspace<'_> { Workspace::new(root).with_toolchain(Toolchain { compiler_root: Some(Path::new(ROOT)), ..Toolchain::default() }) }
 
 async fn generated(root: &Path, source: Value) -> Result<Artifact, Failure> {
-    let app = App { source: serde_json::from_value(source)?, ..stated(PORTFOLIO, "portfolio")? };
+    let app = App { source: serde_path_to_error::deserialize(source)?, ..stated(PORTFOLIO, "portfolio")? };
     workspace(root).generate(&app).await?.ok_or_else(|| Failure::Unplaced { project: root.to_owned() })
 }
 
@@ -194,7 +194,7 @@ async fn python_places_resources_inside_the_backend_package(
 async fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject: &str, #[case] cause: fn(&ProjectError, &Path) -> bool) -> Result<(), Failure> {
     let (_temp, root) = project_tree(&[("apps/api/pyproject.toml", pyproject)])?;
     let config = root.join(API).join("pyproject.toml");
-    let source: Source = serde_json::from_value(json!({"python": {"folder": API}}))?;
+    let source: Source = serde_path_to_error::deserialize(json!({"python": {"folder": API}}))?;
     assert_matches!(
         workspace(&root).locate(&source).await,
         Err(error) if cause(&error, &config),
@@ -210,7 +210,7 @@ async fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject
 async fn python_project_reports_each_declared_import_when_there_is_no_single_owner(#[case] pyproject: &str) -> Result<(), Failure> {
     let (_temp, root) = project_tree(&[("apps/api/pyproject.toml", pyproject)])?;
     let config = root.join(API).join("pyproject.toml");
-    let source: Source = serde_json::from_value(json!({"python": {"folder": API}}))?;
+    let source: Source = serde_path_to_error::deserialize(json!({"python": {"folder": API}}))?;
     assert_matches!(
         workspace(&root).locate(&source).await,
         Err(ProjectError::PythonPackages { config: refused, packages })
@@ -253,13 +253,13 @@ async fn csharp_refuses_to_place_a_binding_when_msbuild_excludes_it(#[case] conf
     let project = root.join("Api.csproj");
     let target = root.join("zirbana/Zirbana.g.cs");
     write_csproj(&project, "Library", configuration)?;
-    let source: Source = serde_json::from_value(json!({"dotnet": {"project": "Api.csproj"}}))?;
+    let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"project": "Api.csproj"}}))?;
     assert_matches!(
         workspace(&root).locate(&source).await,
         Err(ProjectError::DotnetExcluded { project: refused, target: excluded, framework })
             if refused == project && excluded == target && framework.as_deref() == Some(DOTNET_FRAMEWORK),
         "{} excludes {} with {configuration}", project.display(), target.display(),
     );
-    assert!(!target.exists(), "placement must leave the excluded output absent");
+    assert!(!fs_err::exists(&target)?, "placement must leave the excluded output absent");
     Ok(())
 }

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use globset::GlobBuilder;
+use itertools::Itertools;
 use serde::Deserialize;
 
 use super::{on, run, tool};
@@ -53,8 +54,8 @@ struct CompileGlob {
 }
 
 pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>) -> Result<Option<Placement>, ProjectError> {
-    let Some(stem) = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| project.extension().is_some_and(|ext| ext == "csproj")) else { return Ok(None) };
-    let Some(folder) = project.parent() else { return Ok(None) };
+    let Some(stem) = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))) else { return Ok(None) };
+    let folder = project.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let metadata = match fs_err::tokio::metadata(project).await {
         Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
         observed => observed.map_err(on(project))?,
@@ -69,15 +70,15 @@ pub(super) async fn locate(project: &Path, toolchain: Toolchain<'_>) -> Result<O
     };
 
     let evaluated = evaluate(folder, project, None, toolchain).await?;
-    let mut targets = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty()).peekable();
+    let mut targets = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty()).unique().peekable();
     let mut names = Vec::new();
-    match (evaluated.properties.target_framework.is_empty(), targets.peek()) {
+    match (evaluated.properties.target_framework.trim().is_empty(), targets.peek()) {
         (true, Some(_)) =>
             for framework in targets {
                 let inner = evaluate(folder, project, Some(framework), toolchain).await?;
-                names.push(inspect(inner, project, &path, relative, actual.as_deref()).await?);
+                names.push(inspect(inner, folder, project, &path, relative, actual.as_deref()).await?);
             },
-        _ => names.push(inspect(evaluated, project, &path, relative, actual.as_deref()).await?),
+        _ => names.push(inspect(evaluated, folder, project, &path, relative, actual.as_deref()).await?),
     }
     let namespaces = names
         .iter()
@@ -110,20 +111,20 @@ async fn evaluate(folder: &Path, project: &Path, framework: Option<&str>, toolch
     zirbana_document::wire::read(&output.stdout).map_err(|source| tool(project, "MSBuild")(ToolFailure::Output(source)))
 }
 
-async fn inspect(Evaluation { properties, items }: Evaluation, project: &Path, path: &Path, relative: &Path, actual: Option<&Path>) -> Result<String, ProjectError> {
-    let disabled = [&properties.enable_default_items, &properties.enable_default_compile_items].iter().any(|value| value.eq_ignore_ascii_case("false"));
+async fn inspect(Evaluation { properties, items }: Evaluation, folder: &Path, project: &Path, path: &Path, relative: &Path, actual: Option<&Path>) -> Result<String, ProjectError> {
+    let disabled = [&properties.enable_default_items, &properties.enable_default_compile_items].iter().any(|value| value.trim().eq_ignore_ascii_case("false"));
     let matches = |list: &str| {
         list.split(';').map(str::trim).filter(|pattern| !pattern.is_empty()).any(|pattern| {
-            let pattern = pattern
-                .split_inclusive(['*', '?'])
-                .map(|part| match part.strip_suffix(['*', '?']) {
-                    Some(literal) => format!("{}{}", globset::escape(&literal.replace('\\', "/")), part.chars().last().unwrap_or_default()),
-                    None => globset::escape(&part.replace('\\', "/")),
-                })
-                .collect::<String>();
-            GlobBuilder::new(pattern.trim_start_matches("./")).literal_separator(true).case_insensitive(true).build().is_ok_and(|glob| {
-                let matcher = glob.compile_matcher();
-                matcher.is_match(relative) || matcher.is_match(path)
+            let spec = PathBuf::from(escape_pattern(&pattern.replace('\\', "/")));
+            let Some(glob) = spec.normalize_lexically().ok().or_else(|| Path::new(&globset::escape(folder.to_str()?)).join(&spec).normalize_lexically().ok()) else { return false };
+            let Some(source) = glob.to_str() else { return false };
+            GlobBuilder::new(source).literal_separator(true).case_insensitive(true).build().is_ok_and(|compiled| {
+                let matcher = compiled.compile_matcher();
+                if glob.is_absolute() {
+                    matcher.is_match(path) || actual.is_some_and(|actual| matcher.is_match(actual))
+                } else {
+                    matcher.is_match(relative)
+                }
             })
         })
     };
@@ -132,7 +133,7 @@ async fn inspect(Evaluation { properties, items }: Evaluation, project: &Path, p
             disabled || [&properties.default_item_excludes, &properties.default_item_excludes_in_project_folder, &properties.default_excludes_in_project_folder].into_iter().any(|list| matches(list)),
         globs => !globs.iter().any(|glob| matches(&glob.include) && !matches(&glob.exclude) && !matches(&glob.remove)),
     };
-    let direct = items.compile.iter().any(|item| item.full_path == path);
+    let direct = items.compile.iter().any(|item| item.full_path == path || item.full_path.normalize_lexically().is_ok_and(|normalized| normalized == path));
     let mut included = direct;
     if !direct && let Some(actual) = actual {
         for item in items.compile {
@@ -143,14 +144,28 @@ async fn inspect(Evaluation { properties, items }: Evaluation, project: &Path, p
         }
     }
     if !included && (omitted || actual.is_some()) {
-        Err(ProjectError::DotnetExcluded { project: project.into(), target: path.into(), framework: (!properties.target_framework.is_empty()).then_some(properties.target_framework) })
+        let framework = properties.target_framework.trim();
+        Err(ProjectError::DotnetExcluded { project: project.into(), target: path.into(), framework: (!framework.is_empty()).then(|| framework.to_owned()) })
     } else {
         Ok(properties.root_namespace)
     }
 }
 
+fn escape_pattern(pattern: &str) -> String {
+    pattern
+        .split_inclusive(['*', '?'])
+        .map(|part| match part.strip_suffix('*').map(|literal| (literal, '*')).or_else(|| part.strip_suffix('?').map(|literal| (literal, '?'))) {
+            Some((literal, wildcard)) => format!("{}{wildcard}", globset::escape(literal)),
+            None => globset::escape(part),
+        })
+        .collect()
+}
+
 pub(in crate::application) fn namespace(stem: &str) -> Option<String> {
     let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let (leading, name) = trimmed.strip_prefix('.').map_or(("", trimmed), |name| ("_", name));
     let (name, trailing) = name.strip_suffix('.').map_or((name, ""), |name| (name, "_"));
     let name = format!("{leading}{name}{trailing}");
@@ -170,7 +185,7 @@ pub(in crate::application) fn namespace(stem: &str) -> Option<String> {
             Some(_) => safe,
         }
     });
-    (!trimmed.is_empty()).then(|| segments.collect::<Vec<_>>().join("."))
+    Some(segments.collect::<Vec<_>>().join("."))
 }
 
 fn keyword(word: &str) -> bool {

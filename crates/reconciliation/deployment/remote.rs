@@ -21,7 +21,7 @@ use zirbana_ssh::connection::Connection;
 use zirbana_state::bucket::StateKey;
 use zirbana_state::environment::{Claim, Snapshot, ClaimStore};
 use zirbana_state::error::StateFailure;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationOutcome, OperationTarget, ReleaseSource};
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget, ReleaseSource};
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::doppler::Secrets;
 
@@ -84,7 +84,7 @@ pub(crate) async fn apply(run: &mut Run, plan: Plan, deployment: Deployment<'_>,
     let authenticated = Host { auth_config: held.docker_auth_config, ..host.clone() };
     let project = zirbana_docker::project::project(&document.backend, target);
     let mut work =
-        machine::Work { deadline: run.readiness_deadline(document.timeout), project: &project, document, environment: named, host: &authenticated, runs: &placement.processes, images: &images, bound, secrets: &held.names, unsettled: BTreeMap::new(), native };
+        machine::Work { project: &project, document, environment: named, host: &authenticated, runs: &placement.processes, images: &images, bound, deadline: run.readiness_deadline(document.timeout), secrets: &held.names, native, unsettled: BTreeMap::new() };
     let result = run
         .bounded(async || {
             if let Some(expected) = promotion.and_then(|promotion| promotion.expected)
@@ -134,11 +134,13 @@ async fn deploy(
     let project = work.project;
     let (mut reviewed, mut failures): (BTreeMap<_, _>, Vec<_>) = targets
         .iter()
-        .map(|(&id, assigned)| {
+        .partition_map(|(&id, assigned)| {
             let prepared = || Ok::<_, DeploymentError>((crate::worker::routes(&assigned.instances, id)?, Services::resolve_captured(project, &assigned.instances, &named.postgres, bound, &captured)?));
-            prepared().map(|prepared| (id, prepared)).map_err(|error| (id.clone(), error))
-        })
-        .partition_result();
+            match prepared() {
+                Ok(services) => itertools::Either::Left((id, services)),
+                Err(error) => itertools::Either::Right((id.clone(), error)),
+            }
+        });
     let schemas = captured.digests().collect::<Vec<_>>();
     let scheduled = work.runs.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
     let settings = document.apps.iter().filter(|app| scheduled.contains(&app.id)).map(|app| (&app.id, crate::application::plain(app, Some(named)))).collect::<Vec<_>>();
@@ -147,18 +149,18 @@ async fn deploy(
     let digests = work.images.iter().map(|(reference, image)| (reference.to_string(), image.digest.to_string())).collect::<BTreeMap<_, _>>();
     let intent = (plan.declaration()?, &policy, source, &schemas, settings, digests, named.telemetry.as_ref().or(document.telemetry.as_ref()));
     let (mut release, operation) = claim.update(|state| {
-        let release = Release::new(document, named, work.host, work.runs, &intent, work.secrets, state, input)?;
+        let release = Release::new((document, named), work.host, work.runs, &intent, work.secrets, state, input)?;
         state.record = core::mem::take(&mut state.record).place(targets.values().flat_map(|machine| &machine.instances).map(crate::services::state_placement))?;
         let operation = state.begin_release(release.identity.clone(), OperationAction::Apply, source.map(NativeReceipt::ReleaseSource), Timestamp::now())?;
         Ok::<_, DeploymentError>((release, operation))
     }).await?;
     let revision = release.identity.revision;
     let accounts = Accounts::new(work.secrets, work.native);
-    crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, work.deadline)).await?;
+    Box::pin(crate::storage::prepare(named, &accounts, plan.assets(), revision, claim, (bound, work.deadline))).await?;
     let planned_networks = plan.inventory().map(|evidence| &evidence.connectivity).ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
     let (attachments, peerings) = crate::network::prepare(&document.backend, named, &accounts, planned_networks, revision, claim, (bound, work.deadline)).await?;
     failures.extend(Box::pin(server::provision(work, plan, &attachments, &mut machines, claim)).await?);
-    Box::pin(crate::network::reconcile_routes(&document.backend, named, &accounts, planned_networks, &attachments, &machines, (revision, work.deadline), claim)).await?;
+    Box::pin(crate::network::reconcile_routes((&document.backend, named), &accounts, planned_networks, &attachments, &machines, (revision, work.deadline), claim)).await?;
     let mut engines = BTreeMap::new();
     for machine in &named.machines {
         let id = &machine.id;
@@ -232,7 +234,7 @@ async fn deploy(
                 daemons::install(&outcome.connection, id, &work.host.engine).await?;
             }
             let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
-            daemons::reconcile(&outcome.connection, document, named, id, &desired, bound, &work.host.engine).await?;
+            Box::pin(daemons::reconcile(&outcome.connection, document, named, id, &desired, bound, &work.host.engine)).await?;
             let services = destination
                 .instances
                 .iter()
@@ -257,7 +259,11 @@ async fn deploy(
             }
             Ok(None) => (),
             Err(error) => {
-                recover(work).await;
+                if let Some(docker) = work.unsettled.get(id.name()).cloned()
+                    && recover_machine(project, id.name(), docker).await
+                {
+                    work.unsettled.remove(id.name());
+                }
                 failed(id.name(), error, &mut failures)?;
             }
         }
@@ -266,7 +272,7 @@ async fn deploy(
     for machine in &named.machines {
         let id = &machine.id;
         let Some(outcome) = prepared.get_mut(id.name()) else { continue };
-        let crate::network::connectivity::Bindings { values, refused } = private.values((id, &outcome.docker, project), document, placement, &claim.state().record, &hosted, &connected, work.secrets, bound).await;
+        let crate::network::connectivity::Bindings { values, refused } = private.values((id, &outcome.docker, project), (document, placement), (&claim.state().record, &hosted), &connected, work.secrets, bound).await;
         outcome.values = values;
         let refused = refused
             .into_iter()
@@ -346,7 +352,7 @@ async fn deploy(
         work.unsettled.extend(wave_hosts.iter().map(|(machine, outcome, ..)| (machine.name().clone(), outcome.docker.clone())));
         let host = work.host;
         let outcomes = stream::iter(wave_hosts).map(async |(id, outcome, images, blocked)| {
-            let runtime = Runtime { values: &outcome.values, images, selected: wave, blocked: &blocked, routed: &routed, origin: origins.get(id.name()).copied(), devices: &outcome.devices, release: revision };
+            let runtime = Runtime { values: &outcome.values, images, blocked: &blocked, selected: wave, routed: &routed, origin: origins.get(id.name()).copied(), devices: &outcome.devices, release: revision };
             let result = crate::application::deployed((&outcome.docker, &outcome.daemon, project), host, document, named, (id, placement), &runtime, bound).await;
             (id, result)
         }).buffer_unordered(bound.get());
@@ -386,7 +392,7 @@ async fn deploy(
                 )
             })
             .collect();
-        let published = Box::pin(crate::ingress::reconcile(document, named, project, (&paths, &origins), &engines, &backends, claim, revision, &accounts, bound)).await;
+        let published = Box::pin(crate::ingress::reconcile((document, project), (&paths, &origins), &engines, &backends, (claim, revision), &accounts, bound)).await;
         match published {
             Ok(()) =>
                 for machine in &named.machines {
@@ -453,7 +459,7 @@ async fn tasks(
             let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
             let Some((machine, _)) = placement.get(&reference).and_then(|assigned| assigned.iter().next()) else { continue };
             let id = machine.name();
-            if prepared.get(id).is_some_and(|machine| machine.blocked.contains(&app.id)) {
+            if prepared.get(id).is_some_and(|outcome| outcome.blocked.contains(&app.id)) {
                 blocked.insert(app.id.clone());
                 break;
             }
@@ -466,27 +472,28 @@ async fn tasks(
                         let (instance, spelling) = seeds::binding(app, &zirbana_plan::connection::Bindings::new(&target.instances), key)?
                             .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("{reference} has no bound database request {key} on {machine}") })?;
                         let database = crate::services::database_identity(&outcome.docker, work.project, instance, spelling).await?;
+                        seeds::check_cluster(&claim.state().record, instance, spelling, database)?;
                         let seed = OperationTarget::Seed { app: app.id.clone(), process: reference.process.clone(), database };
                         match seeds::recorded(claim.state(), &seed) {
-                            Some((_, held)) if matches!(held.outcome(), Some(OperationOutcome::Applied)) => return Ok(()),
                             Some((recorded, _)) => recorded.clone(),
                             None => return Err(DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("{reference} has no recorded intent for a newly created database") }),
                         }
                     }
                     Once::Continuous => return Ok(()),
                 };
-                let artifact = release.runnable.get(id).and_then(|images| images.get(&app.id)).ok_or_else(|| zirbana_image::ImageError::Unanswered { subject: app.id.to_string() })?;
-                let provided = outcome.values.get(&app.id).cloned().ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
-                let (variables, _) = crate::application::deployment_configuration(app, &crate::application::plain(app, Some(work.environment)), provided)?;
+                let prepare = async {
+                    let artifact = release.runnable.get(id).and_then(|images| images.get(&app.id)).ok_or_else(|| zirbana_image::ImageError::Unanswered { subject: app.id.to_string() })?;
+                    let provided = outcome.values.get(&app.id).cloned().ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
+                    let (variables, _) = crate::application::deployment_configuration(app, &crate::application::plain(app, Some(work.environment)), provided)?;
+                    Ok((artifact, variables))
+                };
                 let device = outcome.devices.get(&(reference.clone(), NonZero::<usize>::MIN));
                 crate::application::process::task(
                     (&outcome.docker, &outcome.daemon, work.project),
                     app,
                     (&reference.process, process),
-                    artifact,
-                    &variables,
-                    device,
-                    Some(machine),
+                    prepare,
+                    (device, Some(machine)),
                     &operation,
                     claim,
                 )
@@ -507,21 +514,26 @@ async fn tasks(
     Ok(blocked)
 }
 
+async fn recover_machine(project: &zirbana_docker::project::Project, machine: &Name, docker: zirbana_docker::endpoint::Docker) -> bool {
+    let docker = docker.with_request_timeout(core::time::Duration::from(zirbana_document::process::Ready::within()));
+    let (services, applications) = tokio::join!(
+        zirbana_docker::replacement::recover_project(&docker, project),
+        crate::application::replacement::recover(&docker, project, NonZero::<usize>::MIN),
+    );
+    if let Err(errors) = &services {
+        errors.iter().for_each(|error| tracing::error!(%machine, %error, "service recovery failed"));
+    }
+    if let Err(error) = &applications {
+        tracing::error!(%machine, %error, "application recovery failed");
+    }
+    services.is_ok() && applications.is_ok()
+}
+
 async fn recover(work: &mut machine::Work<'_>) {
     let (project, bound) = (work.project, work.bound);
     let recovering = stream::iter(core::mem::take(&mut work.unsettled))
         .map(async |(machine, docker)| {
-            let docker = docker.with_request_timeout(core::time::Duration::from(zirbana_document::process::Ready::within()));
-            let (services, applications) = tokio::join!(
-                zirbana_docker::replacement::recover_project(&docker, project),
-                crate::application::replacement::recover(&docker, project, NonZero::<usize>::MIN),
-            );
-            if let Err(errors) = services {
-                errors.iter().for_each(|error| tracing::error!(%machine, %error, "service recovery failed"));
-            }
-            if let Err(error) = applications {
-                tracing::error!(%machine, %error, "application recovery failed");
-            }
+            recover_machine(project, &machine, docker).await;
         })
         .buffer_unordered(bound.get());
     recovering.for_each(async |()| ()).await;

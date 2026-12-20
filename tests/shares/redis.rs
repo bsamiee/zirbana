@@ -28,16 +28,17 @@ fn granted(flags: &str, pattern: &str) -> String { format!("{flags} {HASH} ~{pat
 #[case::valkey(USER, "on", "portfolio_cache:*")]
 #[case::redis(USER, "on sanitize-payload", "portfolio_cache:*")]
 #[case::literal_glob_characters(r"worker[*]?\cache", "on", r"worker\[\*\]\?\\cache:*")]
-fn a_matching_user_keeps_its_password_and_literal_prefix(#[case] user: &str, #[case] flags: &str, #[case] pattern: &str) {
+fn a_matching_user_keeps_its_password_and_literal_prefix(#[case] user: &str, #[case] flags: &str, #[case] pattern: &str) -> Result<(), Box<dyn Error>> {
     let password = SecretString::from(PASSWORD);
     let expected = granted("on", pattern);
     let observed = Users::new([format!("user {user} {}", granted(flags, pattern)).into_bytes(), b"user another on ~\xff -@all".to_vec()], &[]);
     assert_eq!(observed.plan(user, Some(&password)), None);
 
     let empty = Users::new([], &[]);
-    let Some(Change::Set { user: requested, rules, .. }) = empty.plan(user, Some(&password)) else { panic!("a missing {user} needs an ACL entry") };
+    let Some(Change::Set { user: requested, rules, .. }) = empty.plan(user, Some(&password)) else { return Err(format!("missing ACL grant for {user}").into()) };
     assert_eq!(requested, user);
     assert_eq!(rules.to_redis_args().join(&b' '), expected.into_bytes());
+    Ok(())
 }
 
 #[rstest]
@@ -51,27 +52,29 @@ fn a_matching_user_keeps_its_password_and_literal_prefix(#[case] user: &str, #[c
 #[case::limited_database(|line: String| line.replace(" -@all", " db=1 -@all"))]
 #[case::selector_added(|line: String| format!("{line} (~shop_cache:* resetchannels -@all +get)"))]
 #[case::role_added(|line: String| format!("{line} role=operator"))]
-fn a_changed_user_is_restored_to_the_declaration(#[case] drift: fn(String) -> String) {
+fn a_changed_user_is_restored_to_the_declaration(#[case] drift: fn(String) -> String) -> Result<(), Box<dyn Error>> {
     let expected = granted("on", "portfolio_cache:*");
     let line = drift(format!("user {USER} {expected}"));
     let users = Users::new([line.into_bytes()], &[]);
-    let Some(Change::Set { user, rules, .. }) = users.plan(USER, Some(&SecretString::from(PASSWORD))) else { panic!("drift needs a replacement ACL entry") };
+    let Some(Change::Set { user, rules, .. }) = users.plan(USER, Some(&SecretString::from(PASSWORD))) else { return Err("drift needs a replacement ACL entry".into()) };
     assert_eq!(user, USER);
     assert_eq!(rules.to_redis_args().join(&b' '), expected.into_bytes());
+    Ok(())
 }
 
 #[test]
-fn observed_time_series_discovery_commands_are_removed_in_acl_order() {
+fn observed_time_series_discovery_commands_are_removed_in_acl_order() -> Result<(), Box<dyn Error>> {
     let base = granted("on", "portfolio_cache:*");
     let entry = |rules: &str| format!("user {USER} {rules}").into_bytes();
     let commands = ["ts.mrevrange", "TS.GET", "TS.QUERYLABELS", "ts.queryindex_preview", "ts.mrange", "TS.QUERYINDEX", "ts.mget"].map(str::to_owned);
     let password = SecretString::from(PASSWORD);
     let redis = Users::new([entry(&base)], &commands);
-    let Some(Change::Set { rules, .. }) = redis.plan(USER, Some(&password)) else { panic!("the ACL must account for installed time series discovery commands") };
+    let Some(Change::Set { rules, .. }) = redis.plan(USER, Some(&password)) else { return Err("the ACL must account for installed time series discovery commands".into()) };
     let restricted = format!("{base} -ts.queryindex -ts.querylabels -ts.mget -ts.mrange -ts.mrevrange");
     assert_eq!(rules.to_redis_args().join(&b' '), restricted.as_bytes());
     assert_eq!(Users::new([entry(&restricted)], &commands).plan(USER, Some(&password)), None);
     assert_eq!(Users::new([entry(&base)], &[]).plan(USER, Some(&password)), None);
+    Ok(())
 }
 
 #[test]
@@ -88,7 +91,7 @@ fn retirement_keeps_the_administrator_roles_and_other_user_names() {
 
 // --- [REDIS TRANSACTIONS] ----------------------------------------------------------------
 
-async fn request(peer: &mut Framed<TcpStream, ValueCodec>) -> Result<Vec<String>, Box<dyn Error>> { Ok(from_redis_value(peer.next().await.expect("Redis client closed before sending a command")?)?) }
+async fn request(peer: &mut Framed<TcpStream, ValueCodec>) -> Result<Vec<String>, Box<dyn Error>> { Ok(from_redis_value(peer.next().await.ok_or("Redis client closed before sending a command")??)?) }
 
 async fn login(listener: &TcpListener) -> Result<Framed<TcpStream, ValueCodec>, Box<dyn Error>> {
     let mut peer = Framed::new(listener.accept().await?.0, ValueCodec::default());
@@ -104,8 +107,9 @@ async fn batch(peer: &mut Framed<TcpStream, ValueCodec>, changes: bool, reply: &
     peer.get_mut().write_all(b"+OK\r\n").await?;
     if changes {
         let set = request(peer).await?;
-        assert_eq!(set[..4], ["ACL", "SETUSER", USER, "reset"]);
-        assert_eq!(set[4..].join(" "), granted("on", "portfolio_cache:*"));
+        let (command, rules) = set.split_at_checked(4).ok_or("incomplete ACL SETUSER")?;
+        assert_eq!(command, ["ACL", "SETUSER", USER, "reset"]);
+        assert_eq!(rules.join(" "), granted("on", "portfolio_cache:*"));
         peer.get_mut().write_all(b"+QUEUED\r\n").await?;
         assert_eq!(request(peer).await?, ["ACL", "DELUSER", "old_cache"]);
         peer.get_mut().write_all(b"+QUEUED\r\n").await?;
@@ -120,17 +124,17 @@ async fn batch(peer: &mut Framed<TcpStream, ValueCodec>, changes: bool, reply: &
 #[tokio::test]
 async fn each_acl_command_and_durability_have_independent_outcomes() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let port = NonZero::new(listener.local_addr()?.port()).expect("assigned Redis port");
+    let port = NonZero::new(listener.local_addr()?.port()).ok_or("assigned Redis port")?;
     let password = SecretString::from(PASSWORD);
     let budget = Duration::from_secs(3);
-    let served = async {
+    let responses = async {
         let mut peer = login(&listener).await?;
         peer.get_mut().write_all(b"+OK\r\n+OK\r\n+OK\r\n").await?;
         let entries = b"*2\r\n$24\r\nuser old_cache off -@all\r\n$22\r\nuser foreign\xff on -@all\r\n";
         let mut observation = BTreeMap::from([(["ACL", "LIST"].map(str::to_owned).to_vec(), entries.as_slice()), (["COMMAND", "LIST", "FILTERBY", "PATTERN", "ts.*"].map(str::to_owned).to_vec(), b"*0\r\n".as_slice())]);
         for _ in 0..observation.len() {
             let requested = request(&mut peer).await?;
-            let answer = observation.remove(&requested).unwrap_or_else(|| panic!("unexpected Redis observation request {requested:?}"));
+            let answer = observation.remove(&requested).ok_or_else(|| format!("unexpected Redis observation request {requested:?}"))?;
             peer.get_mut().write_all(answer).await?;
         }
         batch(&mut peer, true, b"*3\r\n-ERR Error in ACL SETUSER modifier\r\n:1\r\n+OK\r\n").await?;
@@ -142,12 +146,13 @@ async fn each_acl_command_and_durability_have_independent_outcomes() -> Result<(
         peer.get_mut().write_all(b"-NOPERM this user has no permissions to run the 'acl|save' command\r\n").await?;
         assert_eq!(request(&mut peer).await?, ["EXEC"]);
         peer.get_mut().write_all(b"-EXECABORT Transaction discarded because of previous errors.\r\n").await?;
+        batch(&mut peer, true, b"*3\r\n$-1\r\n:1\r\n:1\r\n").await?;
         batch(&mut peer, false, b"*0\r\n").await
     };
     let applied = async {
         let server = Server::connect(port, &password, budget).await?;
         let observed = server.observe().await?;
-        let changes = [observed.plan(USER, Some(&password)).expect("missing grant"), observed.plan("old_cache", None).expect("held user")];
+        let changes = [observed.plan(USER, Some(&password)).ok_or("missing grant")?, observed.plan("old_cache", None).ok_or("held user")?];
         let first = server.apply(&changes).await?;
         assert_matches!(first.users.as_slice(), [(user, Err(ShareFailure::Redis { call: Call::Redis { user: subject, command: "ACL SETUSER" }, source })), ("old_cache", Ok(()))]
             if *user == USER && subject == USER && source.code() == Some("ERR") && source.detail() == Some("Error in ACL SETUSER modifier"));
@@ -165,24 +170,30 @@ async fn each_acl_command_and_durability_have_independent_outcomes() -> Result<(
         assert_matches!(server.apply(&[]).await, Err(ShareFailure::Redis { call: Call::Redis { user, command: "EXEC" }, source })
             if user == "default" && source.code() == Some("EXECABORT") && source.clone().into_server_errors().is_some_and(|errors| matches!(errors.as_ref(), [(0, error)]
                 if error.code() == "NOPERM" && error.details() == Some("this user has no permissions to run the 'acl|save' command"))));
+        let malformed = server.apply(&changes).await?;
+        assert_matches!(malformed.users.as_slice(), [(USER, Err(ShareFailure::Redis { call: Call::Redis { command: "ACL SETUSER", .. }, source })), ("old_cache", Ok(()))]
+            if source.kind() == ErrorKind::UnexpectedReturnType);
+        assert_matches!(malformed.saved, Err(ShareFailure::Redis { call: Call::Redis { command: "ACL SAVE", .. }, source }) if source.kind() == ErrorKind::UnexpectedReturnType);
         assert_matches!(server.apply(&[]).await, Err(ShareFailure::Redis { call: Call::Redis { user, command: "EXEC" }, source })
             if user == "default" && source.kind() == ErrorKind::UnexpectedReturnType);
         Ok::<(), Box<dyn Error>>(())
     };
-    timeout(budget, async { tokio::try_join!(served, applied) }).await??;
+    let (delivered, settled) = timeout(budget, async { tokio::join!(responses, applied) }).await?;
+    delivered?;
+    settled?;
     Ok(())
 }
 
 #[tokio::test]
 async fn the_supplied_deadline_bounds_authentication_and_later_replies() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let port = NonZero::new(listener.local_addr()?.port()).expect("assigned Redis port");
+    let port = NonZero::new(listener.local_addr()?.port()).ok_or("assigned Redis port")?;
     let password = SecretString::from(PASSWORD);
     let budget = Duration::from_millis(80);
     let watchdog = Duration::from_millis(400);
-    let (outcome, silent) = timeout(watchdog, async { tokio::join!(Server::connect(port, &password, budget), login(&listener)) }).await?;
+    let (authentication, silent) = timeout(watchdog, async { tokio::join!(Server::connect(port, &password, budget), login(&listener)) }).await?;
     let silent = silent?;
-    assert_matches!(outcome, Err(ShareFailure::Redis { call: Call::Probe { port: subject }, source }) if subject == port && source.is_timeout());
+    assert_matches!(authentication, Err(ShareFailure::Redis { call: Call::Probe { port: subject }, source }) if subject == port && source.is_timeout());
     drop(silent);
 
     let refused = async {
@@ -190,9 +201,9 @@ async fn the_supplied_deadline_bounds_authentication_and_later_replies() -> Resu
         peer.get_mut().write_all(b"-WRONGPASS invalid username-password pair or user is disabled.\r\n+OK\r\n+OK\r\n").await?;
         Ok::<_, Box<dyn Error>>(peer)
     };
-    let (outcome, peer) = timeout(watchdog, async { tokio::join!(Server::connect(port, &password, budget), refused) }).await?;
-    drop(peer?);
-    assert_matches!(outcome, Err(ShareFailure::Redis { call: Call::Redis { user, command: "AUTH" }, source })
+    let (denied, rejected) = timeout(watchdog, async { tokio::join!(Server::connect(port, &password, budget), refused) }).await?;
+    drop(rejected?);
+    assert_matches!(denied, Err(ShareFailure::Redis { call: Call::Redis { user, command: "AUTH" }, source })
         if user == "default" && source.kind() == ErrorKind::AuthenticationFailed && source.code() == Some("WRONGPASS"));
 
     let withheld = async {

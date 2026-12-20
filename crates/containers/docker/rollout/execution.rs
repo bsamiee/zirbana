@@ -48,14 +48,21 @@ impl Steps {
                 errors.extend(faults.into_iter().map(F::from));
             }
         };
+        let port_blocked = |resource: &Resource, failed: &BTreeSet<Resource>| match resource {
+            Resource::Container(name) => dependencies.ports.get(name).is_some_and(|holders| holders.iter().any(|holder| failed.contains(&Resource::Container(holder.clone())))),
+            _ => false,
+        };
         record_failures(stage(prepared).await, &mut unavailable);
         for wave in waves {
             let (waiting, ready): (Vec<_>, Vec<_>) = wave.into_iter().partition(|change| {
-                let previous = match change.resource() {
-                    Resource::Container(name) => dependencies.previous.get(&name),
+                let resource = change.resource();
+                let previous = match &resource {
+                    Resource::Container(name) => dependencies.previous.get(name),
                     _ => None,
                 };
-                previous.is_some_and(|name| unavailable.contains(&Resource::Container(name.clone()))) || change.units().iter().any(|unit| blocked(unit, &missing, &unavailable))
+                previous.is_some_and(|name| unavailable.contains(&Resource::Container(name.clone())))
+                    || port_blocked(&resource, &unavailable)
+                    || change.units().iter().any(|unit| blocked(unit, &missing, &unavailable))
             });
             unavailable.extend(waiting.iter().map(Change::resource));
             let releases = ready
@@ -68,10 +75,7 @@ impl Steps {
                 .filter_map(|holder| deferred.remove(&Resource::Container(holder.clone())))
                 .collect();
             record_failures(stage(releases).await, &mut unavailable);
-            let (held, ready): (Vec<_>, Vec<_>) = ready.into_iter().partition(|change| match change.resource() {
-                Resource::Container(name) => dependencies.ports.get(&name).is_some_and(|holders| holders.iter().any(|holder| unavailable.contains(&Resource::Container(holder.clone())))),
-                _ => false,
-            });
+            let (held, ready): (Vec<_>, Vec<_>) = ready.into_iter().partition(|change| port_blocked(&change.resource(), &unavailable));
             unavailable.extend(held.iter().map(Change::resource));
             record_failures(stage(ready).await, &mut unavailable);
         }

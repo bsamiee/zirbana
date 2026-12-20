@@ -7,7 +7,7 @@
             "id": "app:portfolio",
             "source": { "node": { "folder": "./apps/portfolio" } },
             "needs": {
-                "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } },
+                "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["drop-column"] } } },
                 "files": { "bucket": {} },
                 "cache": "cache",
                 "events": { "stream": {} },

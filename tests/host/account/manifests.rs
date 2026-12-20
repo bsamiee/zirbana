@@ -58,7 +58,7 @@ async fn published(
                 (platform.os == Os::Linux && entry.artifact_type.is_none() && matches!(entry.media_type.as_str(), OCI_IMAGE_MEDIA_TYPE | IMAGE_MANIFEST_MEDIA_TYPE))
                     .then_some((entry.digest, platform))
             });
-            try_join_all(linux.map(|(digest, platform)| async move {
+            try_join_all(linux.map(async |(digest, platform)| {
                 let pinned = reference.clone_with_digest(digest.clone());
                 let (child, _) = client.pull_image_manifest(&pinned, auth).await?;
                 Ok::<_, Box<dyn core::error::Error>>(Variant {
@@ -84,7 +84,7 @@ async fn registry_reads_pin_native_digests_and_record_only_required_signers(#[ca
     let registry = registry::Client::new(config.as_ref())?;
     for &(written, private) in images {
         let reference = written.parse::<Reference>()?;
-        let host = Registry::from(&reference);
+        let host = Registry::try_from(&reference)?;
         let signer = config.as_ref().filter(|_| private).map(|config| credential(config, &host).map(|credential| RegistryAuth { host, credential })).transpose()?;
         let auth = signer.as_ref().map_or(secrets::RegistryAuth::Anonymous, |signer| signer.credential.oci());
         let client = Client::default();
@@ -132,7 +132,7 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
 
     let within = Box::new(Subject::Secret(Secret::Named(DOCKER_AUTH_CONFIG.parse::<VariableName>()?)));
     for (reference, result) in found {
-        let host = Registry::from(reference);
+        let host = Registry::try_from(reference)?;
         let reference = reference.whole();
         match written {
             None => {

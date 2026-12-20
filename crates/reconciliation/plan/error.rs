@@ -31,7 +31,7 @@ pub enum PlacementConflict {
     Unreachable { workload: Workload, machine: Name, dependency: Workload },
     #[display("{workload} cannot reach ingress on {ingress} from {machine}")]
     Ingress { workload: Workload, machine: Name, ingress: Name },
-    #[display("{machine} needs {}, observed {}", quantity(*resource, *required), observed_capacity(*resource, *observed))]
+    #[display("{machine} needs {}", capacity(*resource, *required, *observed))]
     Capacity { machine: Name, resource: Resource, required: u128, observed: Option<u64> },
     #[display("{machine} cannot publish TCP port {port} for {}", workloads.iter().format(", "))]
     Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Workload> },
@@ -41,18 +41,28 @@ pub enum PlacementConflict {
     Quota { scope: String, name: String, required: u128, remaining: u64 },
 }
 
-fn quantity(resource: Resource, amount: u128) -> impl fmt::Display {
-    fmt::from_fn(move |formatter| match (resource, u64::try_from(amount)) {
-        (Resource::Memory | Resource::Disk, Ok(bytes)) => write!(formatter, "{} of {resource}", bytesize::ByteSize::b(bytes).display().iec()),
-        (Resource::Memory | Resource::Disk, Err(_)) => write!(formatter, "{amount} bytes of {resource}"),
-        _ => write!(formatter, "{amount} {resource}"),
-    })
-}
-
-fn observed_capacity(resource: Resource, observed: Option<u64>) -> impl fmt::Display {
-    fmt::from_fn(move |formatter| match observed {
-        Some(amount) => write!(formatter, "{}", quantity(resource, u128::from(amount))),
-        None => formatter.write_str("unknown"),
+fn capacity(resource: Resource, required: u128, observed: Option<u64>) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        let unit = match resource {
+            Resource::Memory | Resource::Disk => {
+                let display = |amount| bytesize::ByteSize::b(amount).display().iec().to_string();
+                if let Ok(needed) = u64::try_from(required) {
+                    let need = display(needed);
+                    match observed.map(display) {
+                        None => return write!(out, "{need} of {resource}, observed unknown"),
+                        Some(have) if need != have || observed == Some(needed) => return write!(out, "{need} of {resource}, observed {have} of {resource}"),
+                        Some(_) => {}
+                    }
+                }
+                " bytes of"
+            }
+            Resource::Cpu | Resource::Gpu => "",
+        };
+        write!(out, "{required}{unit} {resource}, observed ")?;
+        match observed {
+            Some(value) => write!(out, "{value}{unit} {resource}"),
+            None => out.write_str("unknown"),
+        }
     })
 }
 

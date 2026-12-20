@@ -6,7 +6,6 @@ use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgConnectOptions, PgPoolOptions};
-use sqlx::types::Json;
 use sqlx::{Connection, FromRow, PgConnection, PgExecutor, PgPool};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -85,23 +84,34 @@ impl Mover {
             PgAdvisoryLock::with_key(PgAdvisoryLockKey::BigInt(key)).try_acquire(connection).await
         });
         let Some(elected) = shutdown.run_until_cancelled(elect).await else { return Ok(()) };
-        let sqlx::Either::Left(mut leader) = elected.map_err(timed_out)?? else { return Ok(()) };
+        let mut leader = match elected.map_err(timed_out)?? {
+            sqlx::Either::Left(leader) => leader,
+            sqlx::Either::Right(connection) => {
+                drop(shutdown.run_until_cancelled(timeout(LEASE, connection.close())).await);
+                return Ok(());
+            }
+        };
         let failed = {
             let mut lanes = FuturesUnordered::<BoxFuture<'_, Result<(), Fault>>>::new();
             lanes.push(Box::pin(Self::advance(leader.as_mut(), shutdown.clone())));
             lanes.push(Box::pin(Self::trim(partitions, shutdown.clone())));
             lanes.extend(targets.iter().map(|target| Self::deliver(source, target, shutdown.clone()).boxed()));
-            let mut failed = None;
-            while let Some(done) = lanes.next().await {
-                done.err().into_iter().for_each(|error| {
-                    failed.get_or_insert(error);
-                    shutdown.cancel();
-                });
-            }
-            failed
+            lanes.filter_map(|done| core::future::ready(done.err())).inspect(|_| shutdown.cancel())
+                .fold(None::<Fault>, |prior, error| core::future::ready(prior.filter(|failure| !failure.transient() || error.transient()).or(Some(error)))).await
         };
-        let unlocked = timeout(LEASE, leader.release_now()).await.map_err(timed_out).and_then(core::convert::identity);
-        failed.map_or_else(|| unlocked.map(drop).map_err(Fault::from), Err)
+        match failed {
+            Some(error) => Err(error),
+            None => {
+                timeout(LEASE, async {
+                    let connection = leader.release_now().await?;
+                    drop(connection.close().await);
+                    Ok::<_, sqlx::Error>(())
+                })
+                .await
+                .map_err(timed_out)??;
+                Ok(())
+            }
+        }
     }
 
     async fn deliver(pool: &PgPool, home: &PgPool, shutdown: CancellationToken) -> Result<(), Fault> {
@@ -112,13 +122,9 @@ impl Mover {
         let mut upkeep = Instant::now();
         let builder = ExponentialBuilder::new().with_min_delay(REST).with_max_delay(LEASE).with_jitter().without_max_times();
         let mut backoff = builder.build();
-        let mut degraded = false;
+        let mut degraded = None;
         while !shutdown.is_cancelled() {
-            let due = Instant::now() >= upkeep;
             let delivery = async {
-                if due {
-                    retire(pool, home).await?;
-                }
                 let (regressed, entries) = transfer_state(pool, home).await?;
                 if regressed {
                     reopen(pool, home).await?;
@@ -129,23 +135,34 @@ impl Mover {
             };
             match timeout(LEASE, delivery).await.map_err(|elapsed| Fault::from(timed_out(elapsed))).and_then(core::convert::identity) {
                 Err(error) => {
-                    (!degraded).then(|| {
-                        if error.transient() {
+                    let transient = error.transient();
+                    (degraded != Some(transient)).then(|| {
+                        if transient {
                             tracing::warn!(database, target, %error, "Outbox transfer interrupted");
                         } else {
                             tracing::error!(database, target, %error, "Outbox route cannot deliver");
                         }
                     });
-                    degraded = true;
+                    degraded = Some(transient);
                     shutdown.run_until_cancelled(sleep(backoff.next().unwrap_or(LEASE))).await;
                 }
                 Ok(entries) => {
-                    degraded.then(|| tracing::info!(database, target, "Outbox transfers resumed"));
-                    degraded = false;
+                    degraded.is_some().then(|| tracing::info!(database, target, "Outbox transfers resumed"));
+                    degraded = None;
                     backoff = builder.build();
-                    due.then(|| upkeep = Instant::now() + LEASE);
                     let conflicts = entries.iter().filter(|entry| **entry == Disposition::Conflict).count();
                     (conflicts > 0).then(|| tracing::error!(database, target, conflicts, "Outbox entries parked after conflicting receipts"));
+                    if !shutdown.is_cancelled() && Instant::now() >= upkeep {
+                        let budget = if entries.is_empty() { LEASE } else { REST };
+                        retire_within(pool, home, budget, &shutdown).await.err().into_iter().for_each(|error| {
+                            if error.transient() {
+                                tracing::warn!(database, target, %error, "Outbox receipt retirement interrupted");
+                            } else {
+                                tracing::error!(database, target, %error, "Outbox receipt retirement failed");
+                            }
+                        });
+                        upkeep = Instant::now() + LEASE;
+                    }
                     OptionFuture::from(entries.is_empty().then(|| shutdown.run_until_cancelled(sleep(REST)))).await;
                 }
             }
@@ -156,24 +173,26 @@ impl Mover {
     async fn advance(leader: &mut PgConnection, shutdown: CancellationToken) -> Result<(), Fault> {
         let mut upkeep = Instant::now();
         while !shutdown.is_cancelled() {
-            let active = timeout(LEASE, async {
-                let (_, streams) = sqlx::query_as::<_, (bool, Vec<String>)>(
+            let (_, streams) = timeout(
+                LEASE,
+                sqlx::query_as::<_, (bool, Vec<String>)>(
                     "SELECT zirbana.lift(), ARRAY(SELECT h.stream FROM zirbana.head h WHERE EXISTS (SELECT FROM zirbana.intake i WHERE i.stream = h.stream) ORDER BY h.stream)",
                 )
-                .fetch_one(&mut *leader)
-                .await?;
-                let mut active = false;
-                for name in streams {
-                    active |= append(&mut *leader, &name).await? > 0;
-                }
-                if Instant::now() >= upkeep {
-                    sweep(&mut *leader).await?;
-                    upkeep = Instant::now() + LEASE;
-                }
-                Ok::<_, Fault>(active)
-            })
+                .fetch_one(&mut *leader),
+            )
             .await
             .map_err(timed_out)??;
+            if !shutdown.is_cancelled() && Instant::now() >= upkeep {
+                timeout(LEASE, sweep(&mut *leader)).await.map_err(timed_out)??;
+                upkeep = Instant::now() + LEASE;
+            }
+            let mut active = false;
+            for name in streams {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                active |= timeout(LEASE, append(&mut *leader, &name)).await.map_err(timed_out)?? > 0;
+            }
             OptionFuture::from((!active).then(|| shutdown.run_until_cancelled(sleep(REST)))).await;
         }
         Ok(())
@@ -212,18 +231,36 @@ async fn transfer_state(source: &PgPool, home: &PgPool) -> Result<(bool, Vec<Dis
     if occupied {
         let admitted = sqlx::query_scalar::<_, Box<RawValue>>("SELECT zirbana.admit($1::json)").bind(taken.get()).fetch_one(home).await?;
         let admitted_rows: Vec<Admitted> = serde_path_to_error::deserialize(admitted.as_ref())?;
-        sqlx::query("SELECT zirbana.ack($1::json)").bind(admitted.get()).execute(source).await?;
+        if !admitted_rows.is_empty() {
+            sqlx::query("SELECT zirbana.ack($1::json)").bind(admitted.get()).execute(source).await?;
+        }
         Ok((false, admitted_rows.into_iter().map(|row| row.disposition).collect()))
     } else {
         Ok((regressed, Vec::new()))
     }
 }
 
-pub async fn retire(source: &PgPool, home: &PgPool) -> Result<i64, Fault> {
+async fn retire_source(source: &PgPool) -> Result<(uuid::Uuid, Box<RawValue>), sqlx::Error> {
     let origin = sqlx::query_scalar::<_, uuid::Uuid>("SELECT origin FROM zirbana.self").fetch_one(source).await?;
-    let Json(marks) = sqlx::query_scalar::<_, Json<Box<RawValue>>>("SELECT zirbana.marks()").fetch_one(source).await?;
+    let marks = sqlx::query_scalar::<_, Box<RawValue>>("SELECT zirbana.marks()").fetch_one(source).await?;
+    Ok((origin, marks))
+}
+
+async fn retire_batch(origin: uuid::Uuid, marks: &RawValue, home: &PgPool) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar::<_, i32>("SELECT zirbana.retire($1, $2::json)").bind(origin).bind(marks.get()).fetch_one(home).await
+}
+
+async fn retire_within(source: &PgPool, home: &PgPool, budget: core::time::Duration, shutdown: &CancellationToken) -> Result<(), Fault> {
+    let until = Instant::now() + budget;
+    let (origin, marks) = timeout(LEASE, retire_source(source)).await.map_err(timed_out)??;
+    while !shutdown.is_cancelled() && timeout(LEASE, retire_batch(origin, &marks, home)).await.map_err(timed_out)?? != 0 && Instant::now() < until {}
+    Ok(())
+}
+
+pub async fn retire(source: &PgPool, home: &PgPool) -> Result<i64, Fault> {
+    let (origin, marks) = retire_source(source).await?;
     stream::try_unfold((), async |()| {
-        let gone = sqlx::query_scalar::<_, i32>("SELECT zirbana.retire($1, $2::json)").bind(origin).bind(marks.get()).fetch_one(home).await?;
+        let gone = retire_batch(origin, &marks, home).await?;
         Ok::<_, Fault>((gone != 0).then_some((i64::from(gone), ())))
     })
     .try_fold(0, async |total, gone| Ok(total + gone))
@@ -231,7 +268,7 @@ pub async fn retire(source: &PgPool, home: &PgPool) -> Result<i64, Fault> {
 }
 
 pub async fn reopen(source: &PgPool, home: &PgPool) -> Result<i32, Fault> {
-    let Json(homed) = sqlx::query_scalar::<_, Json<Box<RawValue>>>("SELECT zirbana.homed()").fetch_one(home).await?;
+    let homed = sqlx::query_scalar::<_, Box<RawValue>>("SELECT zirbana.homed()").fetch_one(home).await?;
     Ok(sqlx::query_scalar::<_, i32>("SELECT zirbana.reopen($1::json)").bind(homed.get()).fetch_one(source).await?)
 }
 

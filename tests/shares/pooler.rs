@@ -94,7 +94,7 @@ fn a_share_with_no_pooled_session_reports_its_own_capacity_refusal(#[case] repli
 proptest! {
     #[test]
     fn postgres_reserves_direct_and_pooled_connections_under_the_server_ceiling(
-        shares in proptest::collection::vec((0_usize..4, proptest::bool::ANY, proptest::bool::ANY), 1..5),
+        shares in proptest::collection::vec((0_u8..4, proptest::bool::ANY, proptest::bool::ANY), 1..5),
         (max_connections, superuser_reserved_connections, reserved_connections) in (85_u32..400, 0_u32..6, 0_u32..4),
         concurrent in 1_usize..9,
     ) {
@@ -104,37 +104,36 @@ proptest! {
         let work = [Row { name: "jobs".to_owned(), stream: false, home: Home::There { receiver: "worker".to_owned() } }];
         let files = BTreeMap::new();
         let wanted = owners.iter().zip(&spellings).zip(&shares).map(|((owner, spelling), &(replicas, worker, structured))| Desired {
-            replicas,
-            work: worker.then_some(work.as_slice()).unwrap_or_default(),
-            folder: structured.then_some(Declaration { files: &files, allow: &[] }),
+            replicas: usize::from(replicas),
+            work: if worker { &work } else { &[] },
+            folder: structured.then_some(Declaration { files: &files, allow: const { &BTreeSet::new() } }),
             ..requested(owner, spelling)
         }).collect::<Vec<_>>();
         let capacity = Capacity { max_connections, superuser_reserved_connections, reserved_connections, ..CAPACITY };
-        let planned = plan(&wanted, &server(capacity), None, NonZero::new(concurrent).expect("positive concurrency"), &Subject::Local).map_err(ShareFailure::Refused)?;
+        let planned = plan(&wanted, &server(capacity), None, NonZero::new(concurrent).ok_or_else(|| io::Error::other("zero concurrency"))?, &Subject::Local).map_err(ShareFailure::Refused)?;
         let limits = role_limits(&planned.steps);
-        let file = planned.limits.expect("new PgBouncer configuration");
+        let file = planned.limits.ok_or_else(|| io::Error::other("new PgBouncer configuration"))?;
         let text = str::from_utf8(&file)?;
-        let (_, users) = text.split_once("\n\n[users]\n").expect("PgBouncer user settings");
+        let (_, users) = text.split_once("\n\n[users]\n").ok_or_else(|| io::Error::other("PgBouncer user settings"))?;
         let pooled = users.lines().map(|row| {
-            let (role, settings) = row.split_once(" = ").expect("PgBouncer user row");
-            let limit = settings.split_ascii_whitespace().find_map(|value| value.strip_prefix("max_user_connections=")).expect("explicit PgBouncer server cap");
-            Ok((role, limit.parse::<i32>()?))
-        }).collect::<Result<BTreeMap<_, _>, core::num::ParseIntError>>()?;
+            let (role, settings) = row.split_once(" = ").ok_or_else(|| io::Error::other("PgBouncer user row"))?;
+            let limit = settings.split_ascii_whitespace().find_map(|value| value.strip_prefix("max_user_connections=")).ok_or_else(|| io::Error::other("explicit PgBouncer server cap"))?;
+            Ok((role, limit.parse::<i32>().map_err(io::Error::other)?))
+        }).collect::<io::Result<BTreeMap<_, _>>>()?;
 
-        let mut expected = vec![("postgres".to_owned(), i32::try_from(concurrent.min(shares.len()))?)];
-        expected.extend(spellings.iter().zip(&shares).flat_map(|(spelling, &(replicas, worker, structured))| {
-            let direct = i32::try_from(replicas).expect("generated replica range") + 1;
+        let admin_clients = i64::try_from(concurrent.min(shares.len()))?;
+        let expected = spellings.iter().zip(&shares).flat_map(|(spelling, &(replicas, worker, structured))| {
+            let direct = i32::from(replicas) + 1;
             [(spelling.clone(), direct), (format!("{spelling}_read"), direct)].into_iter()
                 .chain(worker.then(|| (format!("{spelling}_mover"), 3)))
                 .chain(structured.then(|| (format!("{spelling}_owner"), 1)))
-        }));
+        }).collect::<BTreeMap<_, _>>();
         let actual = pooled.iter().filter_map(|(&role, &pool)| limits.get(role).map(|total| (role.to_owned(), total - pool))).collect::<BTreeMap<_, _>>();
-        let admin = pooled.get("postgres").copied().expect("PgBouncer administration role");
-        prop_assert_eq!(admin, 1);
+        prop_assert_eq!(pooled.get("postgres"), Some(&1));
         prop_assert_eq!(limits.len(), actual.len());
-        prop_assert_eq!(actual, expected.iter().skip(1).cloned().collect::<BTreeMap<_, _>>(), "shares {:?}, capacity {:?}", shares, capacity);
-        prop_assert_eq!(pooled.len(), expected.len());
-        let admitted = limits.values().copied().map(i64::from).sum::<i64>() + i64::from(admin) + i64::from(expected[0].1);
+        prop_assert_eq!(pooled.len(), expected.len() + 1);
+        prop_assert_eq!(actual, expected, "shares {:?}, capacity {:?}", shares, capacity);
+        let admitted = limits.values().copied().map(i64::from).sum::<i64>() + 1 + admin_clients;
         let ceiling = i64::from(max_connections - superuser_reserved_connections - reserved_connections);
         prop_assert!((ceiling - i64::try_from(shares.len())? + 1..=ceiling).contains(&admitted), "{admitted} sessions over {capacity:?}, for {shares:?}");
     }
@@ -168,7 +167,7 @@ fn sender_admission_shares_the_remaining_descriptors_across_unequal_demands() ->
         Desired { work: &shop_work, sender_replicas: &shop_senders, ..requested(&shop, "shop_db") },
     ];
     let observed = server(Capacity { max_connections: 80, nofile: 31, ..CAPACITY });
-    let Plan { steps, limits } = plan(&wanted, &observed, None, NonZero::<usize>::MIN, &Subject::Local).map_err(ShareFailure::Refused)?;
+    let independent = plan(&wanted, &observed, None, NonZero::<usize>::MIN, &Subject::Local).map_err(ShareFailure::Refused)?;
     let expected = "max_client_conn = 12\n\n[users]\n\
                     postgres = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                     shop_db = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
@@ -179,23 +178,23 @@ fn sender_admission_shares_the_remaining_descriptors_across_unequal_demands() ->
                     studio_db_mover = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                     studio_db_read = pool_size=1 max_user_connections=1 max_user_client_connections=1\n\
                     studio_publish = pool_size=1 max_user_connections=1 max_user_client_connections=2\n";
-    assert_eq!(limits.as_deref(), Some(expected.as_bytes()), "21 descriptors after overhead, nine server connections and three waiting clients");
+    assert_eq!(independent.limits.as_deref(), Some(expected.as_bytes()), "21 descriptors after overhead, nine server connections and three waiting clients");
     assert_eq!(
-        role_limits(&steps),
+        role_limits(&independent.steps),
         [("shop_db", 3), ("shop_db_mover", 4), ("shop_db_read", 3), ("shop_upload", 2), ("studio_db", 3), ("studio_db_mover", 4), ("studio_db_read", 3), ("studio_publish", 2),].into()
     );
 
     let shared_work = [Row { name: "jobs".to_owned(), stream: false, home: Home::Here { retention: SignedDuration::from_hours(24), senders: ["media_publish".to_owned()].into() } }];
     let shared_sender = BTreeMap::from([("media_publish".to_owned(), 2)]);
     let wanted = wanted.map(|share| Desired { work: &shared_work, sender_replicas: &shared_sender, ..share });
-    let Plan { steps, limits } = plan(&wanted, &observed, None, NonZero::<usize>::MIN, &Subject::Local).map_err(ShareFailure::Refused)?;
-    let file = String::from_utf8(limits.expect("a new pooler include file"))?;
+    let shared = plan(&wanted, &observed, None, NonZero::<usize>::MIN, &Subject::Local).map_err(ShareFailure::Refused)?;
+    let file = str::from_utf8(shared.limits.as_deref().ok_or("missing shared pooler limits")?)?;
     assert_eq!(
         file.lines().filter(|line| line.starts_with("media_publish = ")).collect::<Vec<_>>(),
         ["media_publish = pool_size=1 max_user_connections=2 max_user_client_connections=5"],
         "the sender serves two databases and can use the three remaining client sockets"
     );
-    let limits = role_limits(&steps);
+    let limits = role_limits(&shared.steps);
     assert_eq!(limits.get("media_publish"), Some(&3), "two pooled server connections and one direct session share a PostgreSQL role");
     assert_eq!(limits.len(), 7, "four app roles, two mover roles, and the shared sender");
     Ok(())

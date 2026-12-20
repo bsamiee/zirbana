@@ -1,12 +1,10 @@
 use core::fmt;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use core::error::Error;
 use std::error::Report;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use atomic_write_file::AtomicWriteFile;
 use jiff::Timestamp;
 use tokio::time::Instant;
 use serde::{Deserialize, Serialize};
@@ -17,7 +15,6 @@ use zirbana_docker::rollout::{gone, inspect_container, retire_container};
 use zirbana_document::definition::Document;
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::names::Name;
-use zirbana_document::process::Ready;
 use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, StateBasis};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
@@ -119,9 +116,8 @@ impl Retirement {
 
     pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
         let write = |source| RemovalError::Save { path: path.to_owned(), source };
-        let mut file = AtomicWriteFile::open(path).map_err(write)?;
-        serde_json::to_writer_pretty(&mut file, self).map_err(|error| write(io::Error::from(error)))?;
-        Ok(file.commit().map_err(write)?)
+        let contents = serde_json::to_vec_pretty(self).map_err(|error| write(io::Error::from(error)))?;
+        zirbana_files::replace(path, 0o600, contents.as_slice()).map_err(|source| write(source).into())
     }
 
     pub fn actions(&self) -> impl Iterator<Item = (&OperationTarget, &Effect)> { self.actions.iter().map(|(target, effect)| (target, effect)) }
@@ -141,10 +137,13 @@ impl Retirement {
         let result = run
             .bounded(async || {
                 claim.require_basis(self.basis).await?;
+                if let (Selection::Obsolete, Some(pending)) = (self.selection, claim.state().pending()) {
+                    return Err(RemovalError::Deploying(pending.revision).into());
+                }
                 let project = project(&self.backend, &self.environment);
                 let accounts = Accounts::new(&inputs.held.names, inputs.native);
-                let live = inputs.discover(&project, &accounts, claim.state(), self.selection, self.revision, processors()?).await;
-                self.execute((document, &inputs), (&project, &accounts), live, &mut claim, deadline).await
+                let live = inputs.discover(&project, &accounts, claim.state(), self.selection, self.revision, processors()?).await?;
+                self.execute(&inputs, (&project, &accounts), live, &mut claim, deadline).await
             })
             .await;
         crate::host::released(claim, result).await
@@ -152,20 +151,21 @@ impl Retirement {
 
     async fn execute(
         &self,
-        (document, inputs): (&Document, &Inputs<'_>),
+        inputs: &Inputs<'_>,
         (project, accounts): (&Project, &Accounts),
         Discovery { machines, actions, mut outcomes, mut proposals }: Discovery,
         claim: &mut Claim<'_>,
         deadline: Instant,
     ) -> Result<Applied, DeploymentError> {
-        let within = Duration::from(document.timeout.unwrap_or_else(Ready::within));
         let excluded = inputs.named.retire_machines.iter().map(|request| request.machine.name()).collect::<BTreeSet<_>>();
-        outcomes.extend(
-            machines
-                .iter()
-                .filter(|(machine, live)| self.engines.get(*machine) != Some(&live.engine))
-                .map(|(machine, _)| unavailable(Location::Machine(machine.name().clone()), RemovalError::Drift)),
-        );
+        outcomes.extend(machines.iter().filter_map(|(machine, live)| match self.engines.get(machine) {
+            Some(expected) if expected == &live.engine => None,
+            Some(expected) => Some(unavailable(
+                Location::Machine(machine.name().clone()),
+                RemovalError::DifferentEngine { expected: expected.clone(), actual: live.engine.clone() },
+            )),
+            None => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::Drift)),
+        }));
         let mut failed = BTreeSet::new();
         for (target, observed) in &actions {
             let included = self.actions.iter().any(|(approved, _)| approved == target);
@@ -187,7 +187,7 @@ impl Retirement {
                         let Some(Effect::Dns { publication: approved, records: observed }) = current else { return Err(RemovalError::Drift.into()) };
                         (publication == approved && observed.is_subset(records)).then_some(()).ok_or(RemovalError::Drift)?;
                         let proposal = proposals.remove(domain).ok_or(RemovalError::Drift)?;
-                        publication.remove((inputs.named, project), proposal, accounts, claim, within).await?;
+                        publication.remove((inputs.named, project), proposal, accounts, claim, deadline.saturating_duration_since(Instant::now())).await?;
                         Ok::<_, DeploymentError>(Outcome::Removed(publication.operation.clone()))
                     }
                     (OperationTarget::Machine(machine), Effect::Machine(expected)) => {
@@ -205,15 +205,20 @@ impl Retirement {
                         (&view.engine == engine).then_some(()).ok_or_else(|| RemovalError::DifferentEngine { expected: engine.clone(), actual: view.engine.clone() })?;
                         let docker = &view.docker;
                         let network = matches!(target, OperationTarget::Network { .. });
-                        let (id, recovered) = match (effect, current) {
-                            (Effect::Recover(id), Some(Effect::Recover(pending))) if id == pending && &id.target == target => {
+                        let recovering = match (effect, current) {
+                            (Effect::Recover(id), Some(Effect::Recover(pending))) if id == pending && &id.target == target => Some(pending),
+                            (Effect::Docker(_), Some(Effect::Recover(pending))) if &pending.target == target => Some(pending),
+                            _ => None,
+                        };
+                        let (id, recovered) = match (recovering, effect) {
+                            (Some(pending), _) => {
                                 let absent = if network { gone(docker.inspect_network(identity, None).await).map(|held| held.is_none()) } else { inspect_container(docker, identity).await.map(|held| held.is_none()) }
                                 .map_err(RemovalError::from)?;
                                 absent.then_some(()).ok_or(RemovalError::Drift)?;
-                                (id.clone(), true)
+                                (pending.clone(), true)
                             }
-                            (Effect::Docker(step), sighting) => {
-                                let approved = matches!(sighting, Some(Effect::Docker(found)) if step == found);
+                            (None, Effect::Docker(step)) => {
+                                let approved = matches!(current, Some(Effect::Docker(found)) if step == found);
                                 (approved || !present(&view.view, identity)).then_some(()).ok_or(RemovalError::Drift)?;
                                 (!step.dependencies.iter().any(|id| failed.contains(&(machine, id.as_str())))).then_some(()).ok_or(RemovalError::Attachment)?;
                                 (!clients || matches!(step.stage, Stage::Workload | Stage::Network)).then_some(()).ok_or(RemovalError::Clients)?;
@@ -241,9 +246,12 @@ impl Retirement {
                         _ => Location::Native(target.clone()),
                     };
                     match target {
-                        OperationTarget::Container { machine, identity, .. } | OperationTarget::Network { machine, identity, .. } => {
+                        OperationTarget::Container { machine, identity, .. } => {
                             failed.insert((machine, identity.as_str()));
-                            clients |= matches!(expected, Effect::Docker(step) if step.stage == Stage::Workload);
+                            clients |= matches!(expected, Effect::Recover(_)) || matches!(expected, Effect::Docker(step) if step.stage == Stage::Workload);
+                        }
+                        OperationTarget::Network { machine, identity, .. } => {
+                            failed.insert((machine, identity.as_str()));
                         }
                         _ => (),
                     }
@@ -289,7 +297,7 @@ pub async fn plan(document: &Document, environment: &Name, host: &Host, selectio
     let revision = Revision::new(host.started);
     let project = project(&document.backend, environment);
     let accounts = Accounts::new(&inputs.held.names, inputs.native);
-    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&project, &accounts, &state, selection, revision, processors()?).await;
+    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&project, &accounts, &state, selection, revision, processors()?).await?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
     Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, revision, basis: state.basis()?, engines, actions, outcomes })
 }

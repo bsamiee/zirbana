@@ -23,6 +23,7 @@ struct Configuration<Http> {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Http {
+    #[serde(default)]
     routers: BTreeMap<String, Router>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     middlewares: BTreeMap<String, Middleware>,
@@ -76,6 +77,7 @@ struct Service {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LoadBalancer {
+    #[serde(default)]
     servers: Vec<Server>,
     #[serde(skip_serializing_if = "Option::is_none")]
     servers_transport: Option<String>,
@@ -258,6 +260,7 @@ impl Routes {
     pub fn loaded(&self, observed: &Observed) -> bool {
         let Http { routers, services, .. } = &self.0;
         observed.routes_match(routers, |_| true)
+            && observed.services.keys().filter(|id| id.ends_with("@file")).count() == services.len()
             && services.iter().all(|(id, service)| {
                 observed.services.get(&format!("{id}@file")).is_some_and(|active| {
                     active.status == Status::Enabled
@@ -287,7 +290,7 @@ impl Routes {
             .into_iter()
             .map(|(front, bucket)| {
                 let front = front.to_string();
-                let rule = path_rule(&format!("/{bucket}"), |value| if value.contains(['`', '\r', '\n']) { literal(value) } else { Ok(format!("`{value}`")) })?;
+                let rule = path_rule(&format!("/{bucket}"), |value| if value.contains(['`', '\r', '\n', '{', '}']) { literal(value) } else { Ok(format!("`{value}`")) })?;
                 Ok((format!("{front}_bucket_{bucket}"), Router { entry_points: BTreeSet::from([front.clone()]), rule, priority: 3, service: front, middlewares: Vec::new(), tls: None }))
             })
             .collect::<Result<_, ShareFailure>>()?;
@@ -295,7 +298,8 @@ impl Routes {
     }
 
     pub fn changed(&self, previous: Option<&[u8]>) -> Result<Option<Vec<u8>>, ShareFailure> {
-        let http = (!self.0.routers.is_empty()).then_some(&self.0);
+        let Http { routers, middlewares, services, transports } = &self.0;
+        let http = (!(routers.is_empty() && middlewares.is_empty() && services.is_empty() && transports.is_empty())).then_some(&self.0);
         let rendered = render(http)?;
         Ok((previous != Some(rendered.as_slice())).then_some(rendered))
     }
@@ -347,8 +351,9 @@ impl Certificate {
         let available = certificates
             .into_iter()
             .filter(|certificate| (certificate.not_before..certificate.not_after).contains(&now))
-            .flat_map(|certificate| certificate.sans.into_iter().map(move |name| (name, certificate.name.clone())))
-            .collect::<BTreeMap<_, _>>();
-        names.into_iter().map(|name| available.get_key_value(name.as_ref()).map(|(host, receipt)| (host.clone(), receipt.clone()))).collect()
+            .flat_map(|certificate| certificate.sans.into_iter().map(move |name| (name, (certificate.not_after, certificate.name.clone()))))
+            .into_grouping_map()
+            .max_by(|_, left, right| left.cmp(right));
+        names.into_iter().map(|name| available.get_key_value(name.as_ref()).map(|(host, (_, receipt))| (host.clone(), receipt.clone()))).collect()
     }
 }

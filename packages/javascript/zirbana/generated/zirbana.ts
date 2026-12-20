@@ -4,7 +4,7 @@ import {attach, distinct, keyed, named, project, refer, reference, version, writ
 
 export type Acme = {
     /** The ACME directory URL. Omit it to use the ingress provider's default. */
-    readonly directory?: string | null;
+    readonly directory?: Endpoint | null;
     /** Contact address for the ACME account. */
     readonly email: string;
 };
@@ -272,6 +272,9 @@ export type Crate = {
     readonly folder: string;
 };
 
+/** A five-field GitHub Actions cron expression. */
+export type Cron5 = string;
+
 /** A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux. */
 export type Daemon = {
     /** Daemons it starts after. */
@@ -444,6 +447,8 @@ export type Dotnet = {
  */
 export type Duration = string;
 
+export type Endpoint = string;
+
 /** An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives. */
 export type Environment = {
     /** Apps of the backend that run here, at least one: every app unless stated. */
@@ -478,6 +483,8 @@ export type Environment = {
     readonly place?: ReadonlyArray<Place>;
     /** Server-start settings for PostgreSQL instances on machines in this environment. */
     readonly postgres?: { readonly [key: string]: PostgresSetting };
+    /** Prometheus endpoints to scrape while observing the environment. */
+    readonly prometheus?: ReadonlyArray<Scrape>;
     /** Recorded machines to retire. Omitting a machine from the deployment never retires it. */
     readonly retireMachines?: ReadonlyArray<RetireMachine>;
     /** Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives. */
@@ -500,7 +507,7 @@ export type ExistingPolicy = "observe" | "adopt" | "resize";
 
 export type Exporter = {
     /** Exact endpoint for this signal, including its complete path for OTLP over HTTP. */
-    readonly endpoint: string;
+    readonly endpoint: Endpoint;
     /** Transport for this signal. Inherits the collector protocol when omitted. */
     readonly protocol?: OtlpProtocol | null;
 };
@@ -539,7 +546,7 @@ export type GitHubDelivery = {
     /** Production branch, using the repository's default when omitted. */
     readonly branch?: string | null;
     /** Cron schedule for GitHub Actions to inspect drift and expire previews. */
-    readonly drift?: string | null;
+    readonly drift?: Cron5 | null;
     /** Isolated deployments for open pull requests and when to retire them. */
     readonly preview?: PreviewPolicy | null;
     /** Environment to promote after a revision reaches the production branch. */
@@ -647,7 +654,7 @@ export type IncusLaunch = {
     /** Use the guest's private address. Omit for the usual Incus private network. */
     readonly private?: boolean | null;
     readonly profiles?: ReadonlyArray<string>;
-    readonly remote?: string | null;
+    readonly remote?: Endpoint | null;
     readonly user?: UserName;
 };
 
@@ -991,7 +998,7 @@ export type Request = {
     readonly postgres: Postgres;
 } | {
     readonly bucket: Objects;
-} | import("../kernel.ts").Distinct<"cache"> | import("../kernel.ts").Distinct<"kv"> | {
+} | "cache" | "kv" | {
     readonly stream: Stream;
 } | {
     readonly queue: Queue;
@@ -999,14 +1006,14 @@ export type Request = {
     readonly receive: Receive;
 } | {
     readonly identity: Identity;
-} | ProcessReference | import("../kernel.ts").Distinct<"queue">;
+} | ProcessReference | "queue";
 
 export type ReservedAddress = {
     readonly attachment?: AddressAttachment | null;
     readonly credential?: string | null;
     readonly name: string;
     /** Azure resource group for the public address. Omit elsewhere. */
-    readonly resource_group?: string | null;
+    readonly resourceGroup?: string | null;
     /** Machine capacity identifying the provider and location of this address. */
     readonly scope: `machine:${string}`;
     readonly source: AddressSource;
@@ -1054,15 +1061,29 @@ export type S3Compatible = {
     readonly bucket: string;
     /** Prefix for this bucket's S3 credentials. */
     readonly credential?: string | null;
-    readonly endpoint: string;
+    readonly endpoint: Endpoint;
     readonly region: string;
 };
 
 /** How an environment places what runs on its machines. */
 export type Scheduling = "machine" | "cluster";
 
+export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence";
+
 /** Whose supervisor runs a daemon. */
 export type Scope = "user" | "system";
+
+/** An application or service endpoint that publishes Prometheus metrics in this environment. */
+export type Scrape = {
+    /** Exact HTTP or HTTPS metrics endpoint, including its path. */
+    readonly endpoint: Endpoint;
+    /** Maximum response size to ingest from this endpoint. */
+    readonly maximum?: Size | null;
+    /** Name identifying the service in the captured metrics. */
+    readonly service: string;
+    /** Time allowed for one scrape before recording the endpoint as unavailable. */
+    readonly timeout?: Duration | null;
+};
 
 export type Seed = {
     readonly seed: SeedTarget;
@@ -1178,16 +1199,20 @@ export type Stop = {
 
 export type StorageDisposition = "retain" | "delete";
 
-/** How long a stream keeps an entry no group read, each send trimming by it. */
+/** A stream with separate retained history and an optional transactional publishing database. */
 export type Stream = {
+    /** The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted. */
+    readonly from?: string | {
+        readonly postgres: Postgres;
+    };
     /** How long an entry no group read is kept: 7 days unless stated. */
     readonly retention?: Duration;
 };
 
 /** Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry. */
 export type Structure = {
-    /** Hazard kinds a change that loses data may carry, in the diff tool's own words. */
-    readonly allow?: ReadonlyArray<string>;
+    /** Kinds of potentially destructive changes permitted when reconciling this database. */
+    readonly allow?: ReadonlyArray<SchemaRisk>;
     /** Folder of SQL. */
     readonly folder: string;
 };
@@ -1206,7 +1231,7 @@ export type Subnet = {
 
 export type Telemetry = {
     /** Collector base URL. HTTP exporters append the path for each signal. */
-    readonly endpoint: string;
+    readonly endpoint: Endpoint;
     readonly logs?: Exporter | null;
     readonly metrics?: Exporter | null;
     /** Export transport. Defaults to OTLP over HTTP with binary protobuf. */
@@ -1308,7 +1333,7 @@ export function app(name: string, source: Source, options: Omit<App, "id" | "sou
     readonly needs?: { readonly [key: string]: Request | (Process & { readonly [reference]: ProcessReference }) };
 } = {}): App {
     const { needs: _0, processes: _1, ..._options } = options;
-    return written({ ..._options, id: named("app", name, "app", "name"), source: keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { needs: keyed(project(_0), options.needs, [[null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"], [null, "receive", "queue", "queue", "database"], [null, "receive", "queue", "queue", "from"]]) }), ...(_1 !== undefined && { processes: attach(keyed(_1, options.needs, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }) });
+    return written({ ..._options, id: named("app", name, "app", "name"), source: keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { needs: keyed(project(_0), options.needs, [[null, "stream", "from"], [null, "queue", "database"], [null, "queue", "from"], [null, "receive", "database"], [null, "receive", "queue", "queue", "database"], [null, "receive", "queue", "queue", "from"]]) }), ...(_1 !== undefined && { processes: attach(keyed(_1, options.needs, [[null, "once", "seed", "database"]]), (key): ProcessReference => ({ app: named("app", name, "app", "name"), process: key }), "app", "processes") }) });
 }
 
 /** @param scope Machine capacity declaration identifying this disk's provider and location. The disk can outlive the machine. */
@@ -1488,7 +1513,7 @@ export function environment(name: string, options: Omit<Environment, "id" | "app
 }
 
 /** @param endpoint Exact endpoint for this signal, including its complete path for OTLP over HTTP. */
-export function otlp(endpoint: string, options: Omit<Exporter, "endpoint"> = {}): Exporter {
+export function otlp(endpoint: Endpoint, options: Omit<Exporter, "endpoint"> = {}): Exporter {
     return written({ ...options, endpoint: endpoint });
 }
 
@@ -1623,17 +1648,22 @@ export function bucket(name?: string | BucketOptions, options: BucketOptions = {
 }
 
 /** Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels. */
-export function cache(): import("../kernel.ts").Distinct<"cache"> {
-    return distinct("cache");
+export function cache(): "cache" {
+    return "cache";
 }
 
 /** Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it. */
-export function kv(): import("../kernel.ts").Distinct<"kv"> {
-    return distinct("kv");
+export function kv(): "kv" {
+    return "kv";
 }
 
 /** A stream, with how long it keeps an entry no group read. */
-export function stream(options: Stream = {}): {
+export function stream(options: Omit<Stream, "from"> & {
+    /** The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted. */
+    readonly from?: {
+        readonly postgres: Postgres;
+    };
+} = {}): {
     readonly stream: Stream;
 } {
     return written({ stream: { ...options } });
@@ -1651,24 +1681,24 @@ type QueueOptions = Omit<Queue, "name" | "database" | "from"> & {
 };
 
 /** A queue its app alone holds, kept at its default retention. */
-export function queue(): import("../kernel.ts").Distinct<"queue">;
+export function queue(): "queue";
 /**
  * A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
  *
  * @param name Name of the queue, under which the backend owns it.
  */
 export function queue(name: string, options?: QueueOptions & { readonly database?: never }): { readonly queue: Queue & Required<Pick<Queue, "name">> };
-export function queue(options: QueueOptions & { readonly from?: never; } & (Required<Pick<QueueOptions & { readonly from?: never; }, "database">> | Required<Pick<QueueOptions & { readonly from?: never; }, "retention">>)): {
+export function queue(options: QueueOptions & { readonly from?: never; } & (Required<Pick<QueueOptions, "database">> | Required<Pick<QueueOptions, "retention">>)): {
     readonly queue: Queue;
 };
-export function queue(options: QueueOptions & { readonly from?: never; }): import("../kernel.ts").Distinct<"queue"> | {
+export function queue(options: QueueOptions & { readonly from?: never; }): "queue" | {
     readonly queue: Queue;
 };
-export function queue(name?: string | QueueOptions, options: QueueOptions = {}): import("../kernel.ts").Distinct<"queue"> | {
+export function queue(name?: string | QueueOptions, options: QueueOptions = {}): "queue" | {
     readonly queue: Queue;
 } {
     if (typeof name === "object") [name, options] = [undefined, name];
-    return name === undefined && options.database === undefined && options.from === undefined && options.retention === undefined ? distinct("queue") : written({ queue: { ...options, ...(name !== undefined && { name: name }) } });
+    return name === undefined && options.database === undefined && options.from === undefined && options.retention === undefined ? "queue" : written({ queue: { ...options, ...(name !== undefined && { name: name }) } });
 }
 
 /**
@@ -1711,6 +1741,16 @@ export function retireMachine(machine: Machine, capacity: Capacity, providerId: 
  */
 export function route(target: Process & { readonly [reference]: ProcessReference } | Container | typeof identity, options: Omit<Route, "target"> = {}): Route {
     return written({ ...options, target: refer<ProcessReference | `container:${string}` | "identity">(target, { kinds: ["container"], rows: true, builders: [[identity, "identity"]] }, "route", "target") });
+}
+
+/**
+ * An application or service endpoint that publishes Prometheus metrics in this environment.
+ *
+ * @param endpoint Exact HTTP or HTTPS metrics endpoint, including its path.
+ * @param service Name identifying the service in the captured metrics.
+ */
+export function scrape(endpoint: Endpoint, service: string, options: Omit<Scrape, "endpoint" | "service"> = {}): Scrape {
+    return written({ ...options, endpoint: endpoint, service: service });
 }
 
 /** @param id The Droplet ID, EC2 instance ID, Compute Engine instance name, Azure VM resource ID or Hostinger VPS ID. */
@@ -1802,7 +1842,7 @@ export function subnet(cidr: IpNet, options: Omit<Subnet, "cidr" | "machines"> &
 }
 
 /** @param endpoint Collector base URL. HTTP exporters append the path for each signal. */
-export function telemetry(endpoint: string, options: Omit<Telemetry, "endpoint"> = {}): Telemetry {
+export function telemetry(endpoint: Endpoint, options: Omit<Telemetry, "endpoint"> = {}): Telemetry {
     return written({ ...options, endpoint: endpoint });
 }
 

@@ -2,9 +2,9 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::nev;
 use oci_client::client::ClientConfig;
 use oci_client::errors::{OciDistributionError, OciErrorCode};
 use oci_client::manifest::{
@@ -53,9 +53,9 @@ impl InspectedImage {
 impl super::Client {
     pub fn new(held: Option<&SecretString>) -> Result<Self, ImageError> {
         let options = || ClientConfig { connect_timeout: Some(Duration::from_secs(30)), read_timeout: Some(Duration::from_mins(2)), ..ClientConfig::default() };
-        let host = Registry::try_new("mirror.gcr.io").map_err(|reason| ImageError::Refused(nev![reason]))?;
+        let host = Registry::try_new("mirror.gcr.io")?;
         let origins = ["docker.io", "registry-1.docker.io"].into_iter().map(|origin| Registry::try_new(origin).map(|origin| (origin, host.clone())));
-        let mirrors = origins.collect::<Result<_, _>>().map_err(|reason| ImageError::Refused(nev![reason]))?;
+        let mirrors = origins.collect::<Result<_, _>>()?;
         Self::with_config(options, held.map_or_else(|| Ok(AuthConfig::default()), |text| text.expose_secret().parse()), mirrors)
     }
 
@@ -98,7 +98,7 @@ impl super::Client {
     }
 
     pub(super) fn signer(&self, reference: &Reference) -> Result<Option<RegistryAuth>, ImageError> {
-        let host = Registry::from(reference);
+        let host = Registry::try_from(reference)?;
         match &self.credentials {
             Ok(config) => Ok(config.auths.get(&host).cloned().map(|credential| RegistryAuth { host, credential })),
             Err(invalid) => Err(ImageError::Unsigned { reference: reference.whole(), host, source: Box::new(invalid.clone()) }),
@@ -133,10 +133,10 @@ impl super::Client {
         match found {
             Ok((digest, variants)) => Ok(InspectedImage { image: Image::pinned(reference, digest, None), variants }),
             Err(ImageError::Manifest { source, .. }) if refused(&source) => {
-                let signer = self.signer(reference)?.ok_or_else(|| {
+                let Some(signer) = self.signer(reference)? else {
                     let within = Box::new(Subject::Secret(Secret::Named(literal!(VariableName, DOCKER_AUTH_CONFIG))));
-                    ImageError::Refused(nev![Refusal::Unresolved { subject: Subject::Image(reference.whole()), names: Subject::Registry(Registry::from(reference)), within }])
-                })?;
+                    return Err(Refusal::Unresolved { subject: Subject::Image(reference.whole()), names: Subject::Registry(Registry::try_from(reference)?), within }.into());
+                };
                 authenticated(signer).await
             }
             Err(failed) if throttled(&failed) => {
@@ -145,7 +145,7 @@ impl super::Client {
                     Ok(None) => Err(failed),
                     Err(error) => Err(error),
                 };
-                match (retried, reference.digest().zip(self.mirrors.get(&Registry::from(reference)))) {
+                match (retried, reference.digest().zip(self.mirrors.get(&Registry::try_from(reference)?))) {
                     (Err(error), Some((digest, host))) => {
                         let mirror = Reference::with_digest(host.to_string(), reference.repository().to_owned(), digest.to_owned());
                         match anonymous(&mirror).await {
@@ -188,12 +188,17 @@ pub(super) async fn inspect(
 ) -> Result<(Digest, Vec<Variant>), ImageError> {
     let pull_manifest = async |target: &Reference| {
         let _permit = requests.acquire().await.map_err(std::io::Error::other)?;
-        client.pull_manifest(target, auth).await.map_err(|source| ImageError::manifest(target, source))
+        (|| client.pull_manifest(target, auth))
+            .retry(ExponentialBuilder::default().with_jitter())
+            .when(rate_limited)
+            .await
+            .map_err(|source| ImageError::manifest(target, source))
     };
     let (first, reported) = pull_manifest(reference).await?;
     let call = Call::Manifest { reference: reference.whole() };
-    let mut visited = HashMap::from([(reported.clone(), vec![None])]);
-    let root = call.digest(reference.digest().map_or(reported, str::to_owned))?;
+    let root = call.digest(reference.digest().map_or_else(|| reported.clone(), str::to_owned))?;
+    let mut visited = HashMap::from([(reported, vec![None])]);
+    visited.entry(root.as_ref().to_owned()).or_insert_with(|| vec![None]);
     let mut read = vec![(first, root.clone(), None)];
     let mut variants = Vec::new();
     while !read.is_empty() {
@@ -233,9 +238,9 @@ pub(super) async fn inspect(
                 None => {
                     let _permit = requests.acquire().await.map_err(std::io::Error::other)?;
                     let mut bytes = Vec::new();
-                    client.pull_blob(reference, &image.config, &mut bytes).await.map_err(|source| ImageError::manifest(reference, source))?;
-                    let config = zirbana_document::wire::read::<ImageConfiguration>(&bytes)
-                        .map_err(|source| ImageError::Undecoded { call: Call::Configuration { reference: reference.whole(), digest: image.config.digest.clone() }, source })?;
+                    let config_call = Call::Configuration { reference: reference.whole(), digest: image.config.digest.clone() };
+                    client.pull_blob(reference, &image.config, &mut bytes).await.map_err(|source| ImageError::Manifest { call: config_call.clone(), source: Box::new(source) })?;
+                    let config = zirbana_document::wire::read::<ImageConfiguration>(&bytes).map_err(|source| ImageError::Undecoded { call: config_call, source })?;
                     let mut platform = Platform::default();
                     platform
                         .set_architecture(config.architecture().clone())
@@ -250,12 +255,17 @@ pub(super) async fn inspect(
                 .then(|| call.digest(image.config.digest).map(|config| Variant { platform, manifest: digest, config }))
                 .transpose()
         });
-        variants.extend(configured.buffered(bound.get()).try_collect::<Vec<_>>().await?.into_iter().flatten());
+        for variant in configured.buffered(bound.get()).try_collect::<Vec<_>>().await?.into_iter().flatten() {
+            if !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
         read = stream::iter(pending)
             .map(async |(child, platform)| {
-                let target = reference.clone_with_digest(child.clone());
+                let digest = call.digest(child)?;
+                let target = reference.clone_with_digest(digest.as_ref().to_owned());
                 let (manifest, _) = pull_manifest(&target).await?;
-                Ok::<_, ImageError>((manifest, call.digest(child)?, platform))
+                Ok::<_, ImageError>((manifest, digest, platform))
             })
             .buffered(bound.get())
             .try_collect()

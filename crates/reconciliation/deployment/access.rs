@@ -28,6 +28,7 @@ use zirbana_plan::connection::{Binding, Bindings};
 use zirbana_document::host::paths::{EngineHome, Location, Directory};
 use zirbana_plan::PlanError;
 use zirbana_plan::services::{Instance, InstanceForm};
+use zirbana_ssh::SshError;
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::Privilege;
 use zirbana_shares::error::ShareFailure;
@@ -201,7 +202,7 @@ impl Subject {
 }
 
 impl Container {
-    async fn execution(&self, document: &Document, target: &Target, host: &Host, stored: Record) -> Result<ExecConfig, DeploymentError> {
+    async fn execution(&self, document: &Document, target: &Target, host: &Host, snapshot: Record) -> Result<ExecConfig, DeploymentError> {
         let account = match &self.client {
             Client::Shell => None,
             Client::Postgres(account) | Client::Redis { account, .. } => account.as_ref(),
@@ -211,7 +212,7 @@ impl Container {
                 let folder = EngineHome::User(&host.home).path(Location::Directory(Directory::Store));
                 zirbana_state::file::read(&folder, &document.backend).await?
             }
-            _ => stored,
+            _ => snapshot,
         };
         let account = account.map(|(instance, user)| {
             let stored = record.instances.get(instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
@@ -321,13 +322,13 @@ impl Address {
                 let targets = async {
                     let docker = docker?;
                     let containers = docker.project_containers(&project).await.map_err(DriverError::from)?;
-                    let task = (intent == Intent::Logs).then(|| self.task_log(&state, &machine)).flatten();
+                    let task = (intent == Intent::Logs).then(|| self.task_log(&state, &machine, referenced)).flatten();
                     Ok::<_, DeploymentError>(
                         containers
                             .into_iter()
                             .filter(|container| intent == Intent::Logs || container.state == Some(ContainerSummaryStateEnum::RUNNING))
                             .filter_map(|container| self.candidate(&project, container, service_matches, referenced, task))
-                            .map(|(target, id, client)| Destination::Container(Box::new(Container { machine: machine.clone(), target, docker: docker.clone(), id, client })))
+                            .map(|(resource, id, client)| Destination::Container(Box::new(Container { machine: machine.clone(), target: resource, docker: docker.clone(), id, client })))
                             .collect::<Vec<_>>(),
                     )
                 };
@@ -356,7 +357,7 @@ impl Address {
         }
     }
 
-    fn task_log<'state>(&self, state: &'state Snapshot, machine: &Name) -> Option<&'state str> {
+    fn task_log<'state>(&self, state: &'state Snapshot, machine: &Name, referenced: Option<&ProcessReference>) -> Option<(&'state str, Option<NonZero<usize>>)> {
         state
             .journal()
             .iter()
@@ -366,15 +367,18 @@ impl Address {
                     OperationTarget::Seed { app, process, .. } => (app, process, None),
                     _ => return None,
                 };
-                match (id.action, entry.machine(), entry.receipts().last(), &self.subject) {
-                    (OperationAction::Run, Some(owner), Some(NativeReceipt::Task { container, .. }), Subject::Process { process: Some(_), .. } | Subject::Request { process: Some(_), .. })
-                        if owner.name() == machine && self.subject.matches_process(app.name(), process, replica) =>
-                        Some((entry.at(), container.as_str())),
+                let targeted = matches!(&self.subject, Subject::Process { process: Some(_), .. } | Subject::Request { process: Some(_), .. })
+                    && self.subject.matches_process(app.name(), process, replica);
+                let aliased = referenced.is_some_and(|target| &target.app == app && &target.process == process);
+                match (id.action, entry.machine(), entry.receipts().last()) {
+                    (OperationAction::Run, Some(owner), Some(NativeReceipt::Task { container, .. }))
+                        if owner.name() == machine && (targeted || aliased) =>
+                        Some((entry.at(), id.revision, container.as_str(), replica)),
                     _ => None,
                 }
             })
             .max()
-            .map(|(_, container)| container)
+            .map(|(_, _, container, replica)| (container, replica))
     }
 
     fn candidate(
@@ -383,7 +387,7 @@ impl Address {
         container: ContainerSummary,
         services: &BTreeMap<Name, (String, Client)>,
         referenced: Option<&ProcessReference>,
-        task: Option<&str>,
+        task: Option<(&str, Option<NonZero<usize>>)>,
     ) -> Option<(String, String, Client)> {
         let labels = container.labels.as_ref();
         let actual = container.names.as_deref()?.first()?.trim_start_matches('/');
@@ -394,12 +398,12 @@ impl Address {
                 let reference = ProcessReference::from_hostname(label).ok()?;
                 let (app, process) = (reference.app.name(), &reference.process);
                 let prefix = process_name(project, app, process, None);
-                let index = match actual.strip_prefix(&prefix)? {
-                    "" => None,
-                    _ if task == Some(id.as_str()) && stored == actual => None,
-                    suffix => Some(replica(suffix.strip_prefix('.')?)?),
+                let index = match (actual.strip_prefix(&prefix)?, task) {
+                    ("", _) => None,
+                    (_, Some((task_id, task_replica))) if task_id == id.as_str() && stored == actual => task_replica,
+                    (suffix, _) => Some(replica(suffix.strip_prefix('.')?)?),
                 };
-                let session = labelled(labels, Label::Session).is_some() && stored.parse::<Id<{ Kind::Container }>>().is_ok_and(|id| id.name() == process);
+                let session = labelled(labels, Label::Session).is_some() && stored.parse::<Id<{ Kind::Container }>>().is_ok_and(|candidate| candidate.name() == process);
                 let selected = self.subject.matches_process(app, process, index) || referenced == Some(&reference);
                 (selected && (stored == actual || session)).then_some(())?;
                 let replica = index.map_or_else(String::new, |index| format!(".{index}"));
@@ -437,7 +441,7 @@ pub async fn connect(run: &mut Run, document: &Document, target: &Target, host: 
 
 pub async fn connect_captured(
     run: &mut Run, document: &Document, target: &Target, host: &Host, address: &Address, command: &[OsString],
-    input: Option<&[u8]>, (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
+    (input, stdout, stderr): (Option<&[u8]>, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
 ) -> Result<CapturedExit<Cancel>, DeploymentError> {
     let result = run.bounded(async || {
         let destination = opened(document, target, host, address, command).await?;
@@ -448,9 +452,12 @@ pub async fn connect_captured(
         Ok(Termination::Exited(code)) => exit.code = Some(code.into()),
         Ok(Termination::Signalled(signal)) => exit.signal = Some(signal.as_raw()),
         Err(DeploymentError::Ended { cancel, .. }) => exit.interruption = Some(cancel),
-        Err(DeploymentError::Terminal(TerminalError::SendInput(error) | TerminalError::ReadInput(error))) => exit.input_error = Some(error),
-        Err(DeploymentError::Terminal(TerminalError::WriteOutput(error))) => exit.stdout_error = Some(error),
-        Err(DeploymentError::Terminal(TerminalError::WriteError(error))) => exit.stderr_error = Some(error),
+        Err(DeploymentError::Terminal(TerminalError::SendInput(error) | TerminalError::ReadInput(error))
+            | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::SendInput(error) | TerminalError::ReadInput(error), .. })) => exit.input_error = Some(error),
+        Err(DeploymentError::Terminal(TerminalError::WriteOutput(error))
+            | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::WriteOutput(error), .. })) => exit.stdout_error = Some(error),
+        Err(DeploymentError::Terminal(TerminalError::WriteError(error))
+            | DeploymentError::Ssh(SshError::ShellIo { source: TerminalError::WriteError(error), .. })) => exit.stderr_error = Some(error),
         Err(error) => return Err(error),
     }
     Ok(exit)
@@ -502,12 +509,12 @@ pub struct LogOptions {
 
 pub async fn logs(
     run: &mut Run, document: &Document, target: &Target, host: &Host, address: &Address,
-    options: LogOptions, output: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
+    request: LogOptions, output: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
 ) -> Result<(), DeploymentError> {
     let seconds = |time: Option<Timestamp>| {
         time.map(|at| i32::try_from(at.as_second()).map_err(|_| unavailable(&address.written, format!("{at} is outside Docker's log timestamp range")))).transpose().map(Option::unwrap_or_default)
     };
-    let LogOptions { follow, timestamps, tail, since, until } = options;
+    let LogOptions { follow, timestamps, tail, since, until } = request;
     let options = LogsOptions {
         stdout: true, stderr: true, follow, timestamps, since: seconds(since)?, until: seconds(until)?,
         tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),

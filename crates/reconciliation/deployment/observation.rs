@@ -27,7 +27,7 @@ pub enum Failure {
     ProbeUnavailable,
     #[error(transparent)]
     Http(#[from] reqwest::Error),
-    #[error("encode objective notification: {0}")]
+    #[error("encode objective notification")]
     NotificationPayload(#[from] serde_json::Error),
     #[error("the availability webhook returned HTTP {0}")]
     Webhook(reqwest::StatusCode),
@@ -41,11 +41,37 @@ impl Failure {
     #[must_use]
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Io(error) => error.kind().into(),
-            Self::History(HistoryFailure::Times { .. } | HistoryFailure::Trace(_) | HistoryFailure::Cursor(_)) => ExitCode::DataErr,
-            Self::History(_) | Self::NotificationPayload(_) => ExitCode::IoErr,
-            Self::Http(_) | Self::Webhook(_) | Self::Export(_) | Self::PartialRelease | Self::ProbeUnavailable => ExitCode::Unavailable,
-            Self::Environment | Self::Probe(_) => ExitCode::DataErr,
+            Self::Io(error) | Self::Export(ExportFailure::Encode(error)) => error.kind().into(),
+            Self::Environment => ExitCode::Usage,
+            Self::Export(ExportFailure::Setting { .. }) => ExitCode::Config,
+            Self::Probe(_)
+            | Self::History(
+                HistoryFailure::Times { .. }
+                | HistoryFailure::Trace(_)
+                | HistoryFailure::Cursor(_)
+                | HistoryFailure::TooLarge { .. }
+                | HistoryFailure::Time(_),
+            )
+            | Self::Export(ExportFailure::Size { .. }) => ExitCode::DataErr,
+            Self::History(HistoryFailure::ReadOnly) | Self::NotificationPayload(_) => ExitCode::Software,
+            Self::History(HistoryFailure::Open { .. } | HistoryFailure::Database(_)) => ExitCode::IoErr,
+            Self::Export(
+                ExportFailure::ContentType { .. }
+                | ExportFailure::Response(_)
+                | ExportFailure::Json(_)
+                | ExportFailure::Count { .. },
+            ) => ExitCode::Protocol,
+            Self::Http(_)
+            | Self::Webhook(_)
+            | Self::Export(
+                ExportFailure::Transport(_)
+                | ExportFailure::Status { .. }
+                | ExportFailure::Connect(_)
+                | ExportFailure::Grpc(_)
+                | ExportFailure::Deadline(_),
+            )
+            | Self::PartialRelease
+            | Self::ProbeUnavailable => ExitCode::Unavailable,
         }
     }
 }

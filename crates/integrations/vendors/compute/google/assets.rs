@@ -66,10 +66,17 @@ pub(in crate::compute) async fn find(credential: Arc<Session>, spec: &Compute, o
             let Some(found) = found else { return Ok(None) };
             let ip = found.address.as_deref().map(str::parse).transpose().map_err(sdk(Provider::Google, "decode the public address"))?;
             let assigned = attachments(spec, credential, found.users, |instance| {
+                let target = found.address.as_deref()?;
                 instance
                     .network_interfaces
                     .iter()
-                    .find(|interface| interface.access_configs.iter().any(|config| config.nat_ip.is_some() && config.nat_ip == found.address))
+                    .find(|interface| {
+                        interface
+                            .access_configs
+                            .iter()
+                            .chain(&interface.ipv_6_access_configs)
+                            .any(|config| config.nat_ip.as_deref() == Some(target) || config.external_ipv_6.as_deref() == Some(target))
+                    })
                     .and_then(|interface| interface.name.as_deref())
             })
             .await?;
@@ -122,16 +129,27 @@ pub(in crate::compute) async fn change(credential: Arc<Session>, spec: &Compute,
             zonal(&disk.id, operation, current.id, attempt).map_err(unconfirmed)
         }
         Change::AttachDisk { disk, machine, slot, owner } => {
+            let requested = match slot {
+                Some(DiskSlot::Device(device)) => Some(device.as_str()),
+                None => None,
+                Some(DiskSlot::Lun(_)) => return Err(denied("a Compute Engine attachment uses a device name")),
+            };
             let client = google::client(credential.clone()).await?;
             let (current_result, prerequisite) = futures::join!(machine_observed(spec, machine, &client), source_disk(disk, owner, &credential));
             let current = current_result?;
             prerequisite?;
-            let device_name = match slot {
-                Some(DiskSlot::Device(device)) => device,
-                None => &disk.id,
-                Some(DiskSlot::Lun(_)) => return Err(denied("a Compute Engine attachment uses a device name")),
-            };
-            let body = AttachedDisk::new().set_device_name(device_name).set_source(disk_ref(&disk.id)).set_auto_delete(false);
+            let source = disk_ref(&disk.id);
+            let device_name = requested
+                .or_else(|| {
+                    let target = google::resource(spec, &source);
+                    current
+                        .disks
+                        .iter()
+                        .find(|attached| attached.source.as_deref().is_some_and(|path| google::resource(spec, path) == target))
+                        .and_then(|attached| attached.device_name.as_deref())
+                })
+                .unwrap_or(&disk.id);
+            let body = AttachedDisk::new().set_device_name(device_name).set_source(source).set_auto_delete(false);
             let native = storage::attach(&client, spec, machine.id, &current, body, attempt).await?;
             Ok(changed(&disk.id, native.map(lifecycle::Receipt::Google)))
         }
@@ -147,33 +165,39 @@ pub(in crate::compute) async fn change(credential: Arc<Session>, spec: &Compute,
             source_disk(disk, owner, &credential).await?;
             let client = credential.snapshots().await?;
             let (name, operation) = storage::snapshot(&client, &spec.project, &disk_ref(&disk.id), attempt).await?;
-            scoped(name, &operation, None, attempt).map_err(unconfirmed)
+            scoped(name, &operation, None, None, attempt).map_err(unconfirmed)
         }
         Change::CaptureImage { machine } => {
             let current = machine_observed(spec, machine, &google::client(credential.clone()).await?).await?;
             let disk = current
                 .disks
                 .iter()
-                .filter_map(|disk| (disk.boot == Some(true)).then_some(disk.source.as_deref()).flatten())
+                .filter(|disk| disk.boot == Some(true))
                 .exactly_one()
-                .map_err(|_| denied("image capture requires a single persistent boot disk"))?;
+                .ok()
+                .and_then(|disk| disk.source.as_deref())
+                .ok_or_else(|| denied("image capture requires a single persistent boot disk"))?;
             let client = credential.images().await?;
             let (name, operation) = storage::image(&client, &spec.project, disk, attempt).await?;
-            scoped(name, &operation, None, attempt).map_err(unconfirmed)
+            scoped(name, &operation, None, None, attempt).map_err(unconfirmed)
         }
         Change::ReserveAddress { family: AddressFamily::Ipv4 } => {
             let region = region(spec, credential.clone()).await?;
             let client = credential.addresses().await?;
             let body = Address::new().set_address_type(address::AddressType::External).set_ip_version(address::IpVersion::Ipv4);
             let (name, operation) = addresses::reserve(&client, &spec.project, &region, body, attempt).await?;
-            scoped(name, &operation, Some(region), attempt).map_err(unconfirmed)
+            scoped(name, &operation, Some(region), None, attempt).map_err(unconfirmed)
         }
         Change::ReserveAddress { .. } => Err(denied("a Compute Engine external IPv6 range needs a subnet and an endpoint type")),
-        Change::AssignAddress { address, machine, interface, .. } | Change::UnassignAddress { address, machine, interface } => {
+        Change::AssignAddress { configuration: Some(_), .. } => Err(denied("a Compute Engine address assignment does not support a named access configuration")),
+        Change::AssignAddress { address, machine, interface, configuration: None } | Change::UnassignAddress { address, machine, interface } => {
+            let expected = numeric(&address.immutable)?;
             let region = region(spec, credential.clone()).await?;
             let client = credential.addresses().await?;
             let found = client.get().set_project(&spec.project).set_region(&region).set_address(&address.id).send().await.map_err(sdk(Provider::Google, "read the regional public address"))?;
-            (found.id == Some(numeric(&address.immutable)?)).then_some(()).ok_or_else(|| denied("the address no longer has the recorded numeric identity"))?;
+            (found.id == Some(expected) && found.name.as_deref() == Some(address.id.as_str()))
+                .then_some(())
+                .ok_or_else(|| denied("the address no longer has the recorded identity"))?;
             let subnet_client = google::client(credential).await?;
             let current = machine_observed(spec, machine, &subnet_client).await?;
             let native = match change {
@@ -281,12 +305,13 @@ fn zonal(id: &str, operation: Option<Operation>, immutable: Option<u64>, attempt
     Ok(Receipt { id: Some(id.to_owned()), native })
 }
 
-fn scoped(id: String, operation: &Operation, region: Option<String>, attempt: Uuid) -> Result<Receipt, VendorsError> {
-    let native = google::receipt(id.clone(), operation, None, attempt)?.operation.map(|operation| lifecycle::Receipt::GoogleResource { operation, region });
+fn scoped(id: String, operation: &Operation, region: Option<String>, immutable: Option<u64>, attempt: Uuid) -> Result<Receipt, VendorsError> {
+    let native = google::receipt(id.clone(), operation, immutable, attempt)?.operation.map(|operation| lifecycle::Receipt::GoogleResource { operation, region });
     Ok(Receipt { id: Some(id), native })
 }
 
 pub(in crate::compute) async fn retire(credential: Arc<Session>, spec: &Compute, kind: Kind, identity: &Identity, attempt: Uuid) -> Result<Receipt, VendorsError> {
+    let immutable = numeric(&identity.immutable)?;
     let request = attempt.to_string();
     let id = identity.id.as_str();
     let submit = |error| sdk(Provider::Google, "retire the owned Compute Engine asset")(error).mutation();
@@ -294,23 +319,23 @@ pub(in crate::compute) async fn retire(credential: Arc<Session>, spec: &Compute,
         Kind::Disk => {
             let client = credential.disks().await?;
             let native = client.delete().set_project(&spec.project).set_zone(&spec.zone).set_disk(id).set_request_id(request).with_idempotency(true).send().await.map_err(submit)?;
-            zonal(id, Some(native), Some(numeric(&identity.immutable)?), attempt).map_err(VendorsError::unconfirmed)
+            zonal(id, Some(native), Some(immutable), attempt).map_err(VendorsError::unconfirmed)
         }
         Kind::Snapshot => {
             let client = credential.snapshots().await?;
             let native = client.delete().set_project(&spec.project).set_snapshot(id).set_request_id(request).with_idempotency(true).send().await.map_err(submit)?;
-            scoped(identity.id.clone(), &native, None, attempt).map_err(VendorsError::unconfirmed)
+            scoped(identity.id.clone(), &native, None, Some(immutable), attempt).map_err(VendorsError::unconfirmed)
         }
         Kind::Image => {
             let client = credential.images().await?;
             let native = client.delete().set_project(&spec.project).set_image(id).set_request_id(request).with_idempotency(true).send().await.map_err(submit)?;
-            scoped(identity.id.clone(), &native, None, attempt).map_err(VendorsError::unconfirmed)
+            scoped(identity.id.clone(), &native, None, Some(immutable), attempt).map_err(VendorsError::unconfirmed)
         }
         Kind::Address => {
             let region = region(spec, credential.clone()).await?;
             let client = credential.addresses().await?;
             let native = client.delete().set_project(&spec.project).set_region(&region).set_address(id).set_request_id(request).with_idempotency(true).send().await.map_err(submit)?;
-            scoped(identity.id.clone(), &native, Some(region), attempt).map_err(VendorsError::unconfirmed)
+            scoped(identity.id.clone(), &native, Some(region), Some(immutable), attempt).map_err(VendorsError::unconfirmed)
         }
     }
 }

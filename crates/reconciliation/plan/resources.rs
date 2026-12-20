@@ -54,11 +54,18 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
     let ported = document
         .apps
         .iter()
-        .flat_map(|app| app.processes.iter().filter_map(|(name, process)| Some((process.port?, Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() })))));
+        .flat_map(|app| {
+            app.processes.iter().filter_map(|(name, process)| {
+                let port = process.port.filter(|_| !process.once.is_task())?;
+                Some((port, Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() })))
+            })
+        });
     let ported = repeated(ported).into_iter().map(|(port, by)| Refusal::Duplicate { subject: Subject::Port(port), by });
     let processes = document.apps.iter().flat_map(|app| app.processes().filter_map(|(name, process)| resolve_run(app, name, process, Ok(()), &Subject::Local, Start::Manual).err())).flatten();
     let refused = iter::chain(doubled, members).chain(held).chain(asked).chain(served).chain(unnamed).chain(unformed).chain(ported).chain(processes);
-    let fronted = instances.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied));
+    let fronted = instances
+        .iter()
+        .any(|instance| matches!(interface(instance.category).routing, Routing::Proxied) && zirbana_document::catalog::form(instance.category, instance.placed).is_some());
     let proxy = fronted.then(|| front(None, core::convert::identity)).transpose();
     let (proxy, unfitted) = proxy.map_or_else(|error| (None, Some(error)), |proxy| (proxy.flatten(), None));
     let refused = refused.chain(unfitted).collect::<Vec<_>>();

@@ -29,7 +29,7 @@ async fn request_head(peer: &mut BufReader<impl AsyncRead + Unpin>) -> io::Resul
     .await
 }
 
-fn headers<'a>(head: &'a [String], name: &str) -> Vec<&'a str> {
+fn headers<'head>(head: &'head [String], name: &str) -> Vec<&'head str> {
     head.iter().filter_map(|line| line.split_once(':')).filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim()).collect()
 }
 

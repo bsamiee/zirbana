@@ -116,15 +116,13 @@ pub(crate) fn written(app: &App, access: Access<'_>, namespace: &str) -> String 
     }
     const KEYWORDS: &str = r#"file static class __ZirbanaConnection
 {
-    internal static string Keywords(string url, bool tls, bool pooled = false)
+    internal static string Keywords(string url, bool tls, bool pooled)
     {
         Uri uri = new(url);
         string[] user = uri.UserInfo.Split(':', 2);
-        DbConnectionStringBuilder keywords = new()
-        {
-            ["Host"] = uri.DnsSafeHost,
-            ["Username"] = Uri.UnescapeDataString(user[0]),
-        };
+        DbConnectionStringBuilder keywords = new();
+        if (uri.DnsSafeHost.Length > 0) keywords["Host"] = uri.DnsSafeHost;
+        if (user[0].Length > 0) keywords["Username"] = Uri.UnescapeDataString(user[0]);
         if (uri.Port > 0) keywords["Port"] = uri.Port;
         if (user is [_, string password] && password.Length > 0) keywords["Password"] = Uri.UnescapeDataString(password);
         string database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'));
@@ -214,7 +212,7 @@ pub(crate) fn written(app: &App, access: Access<'_>, namespace: &str) -> String 
     let declared = records(&access.needs).into_iter().map(|(name, need)| nested(&name, need)).collect::<Vec<_>>();
     let keyed = declared.iter().any(|(_, keyed)| *keyed);
     let fixtures = needs.iter().filter_map(|(field, need)| {
-        let (request, variable) = (quoted(fixture(app, need)?), quoted(need.variable.to_string()));
+        let (request, variable) = (quoted(fixture(app, need)?.to_string()), quoted(need.variable.to_string()));
         let typed = format!("{}Values", record(need));
         Some(quote!(public static readonly Fixture<Resources.$(&typed)> $field = new($request, $variable, Resources.$(&typed).Load);))
     });
@@ -228,7 +226,7 @@ pub(crate) fn written(app: &App, access: Access<'_>, namespace: &str) -> String 
         $("#nullable enable")
         $(if !namespace.is_empty() => global using $namespace;$['\r'])
         using System;
-        using System.Collections.Generic;
+        $(if !found.is_empty() => using System.Collections.Generic;)
         $(if access.readers.contains(&Encoding::Port) => using System.Globalization;)
         $(if hidden => using System.Text;)
         $(if malformed_read => using System.Text.Json;)

@@ -254,7 +254,7 @@ impl<Writer> Sink<Writer> {
 impl<Writer: AsyncWrite + Unpin> Sink<Writer> {
     pub(crate) async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         match &mut self.0 {
-            Some(writer) => write(writer, bytes).await.inspect_err(|_| self.0 = None).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).then_some(()).ok_or(error)),
+            Some(writer) => write(writer, bytes).await.inspect_err(|_| self.0 = None).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).ok_or(error)),
             None => Ok(()),
         }
     }

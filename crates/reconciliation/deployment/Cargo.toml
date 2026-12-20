@@ -15,7 +15,6 @@ doctest = false
 bench   = false
 
 [dependencies]
-atomic-write-file.workspace = true
 aws-s3-transfer.workspace = true
 aws-sdk-s3.workspace = true
 backon.workspace = true
@@ -36,7 +35,7 @@ nonempty-collections.workspace = true
 octocrab.workspace = true
 oci-spec.workspace = true
 percent-encoding.workspace = true
-petgraph = { workspace = true, features = ["graphmap", "std"] }
+petgraph = { workspace = true, features = ["std"] }
 opentelemetry.workspace = true
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
@@ -66,6 +65,7 @@ validated.workspace = true
 zirbana-codegen = { workspace = true, features = ["application"] }
 zirbana-docker.workspace = true
 zirbana-document.workspace = true
+zirbana-files.workspace = true
 zirbana-image.workspace = true
 zirbana-machine.workspace = true
 zirbana-metrics = { workspace = true, features = ["history", "prometheus", "redis"] }

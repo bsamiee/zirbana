@@ -36,13 +36,13 @@ fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Failure> {
     ];
     let lines = source.lines().collect::<Vec<_>>();
     let errors = printed.lines().filter(|line| line.contains("error TS")).collect::<Vec<_>>();
-    let diagnostics = errors.iter().filter_map(|line| {
-        let (location, message) = line.split_once(": error ")?;
-        let (file, position) = location.rsplit_once('(')?;
-        let (line, _) = position.split_once(',')?;
+    let diagnostics = errors.iter().filter_map(|entry| {
+        let (location, message) = entry.split_once(": error ")?;
+        let (path, position) = location.rsplit_once('(')?;
+        let (row, _) = position.split_once(',')?;
         let (code, _) = message.split_once(':')?;
-        let index = line.parse::<usize>().ok()?.checked_sub(1)?;
-        Some((Path::new(file).file_name(), lines.get(index).copied(), code))
+        let index = row.parse::<usize>().ok()?.checked_sub(1)?;
+        Some((Path::new(path).file_name(), lines.get(index).copied(), code))
     }).collect::<Vec<_>>();
     assert!(!output.status.success(), "{printed}");
     assert_eq!(errors.len(), diagnostics.len(), "{printed}");

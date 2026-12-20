@@ -134,6 +134,15 @@ impl SshError {
 
     #[must_use]
     pub fn is_boot_transient(&self) -> bool { self.is_transport_loss() || matches!(self, Self::Unreached { .. } | Self::Unended { reason: Unended::Statusless, source: None, .. }) }
+
+    #[must_use]
+    pub fn is_resource_shortage(&self) -> bool {
+        match self {
+            Self::ChannelOpen { reason, .. } => matches!(reason, ChannelOpenFailure::ResourceShortage),
+            Self::Transport { source, .. } | Self::Ssh(source) => matches!(source.as_ref(), russh::Error::ChannelOpenFailure(ChannelOpenFailure::ResourceShortage)),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn transport_loss(source: &russh::Error) -> bool {
@@ -163,6 +172,8 @@ impl From<&SshError> for ExitCode {
             SshError::HostKey { .. } | SshError::HostCertificate { .. } | SshError::CertificateIdentity { .. } | SshError::Login { .. } | SshError::Unidentified { .. } => Self::NoPerm,
             SshError::PrivateKey { .. } | SshError::ExternalTransport { .. } => Self::Config,
             SshError::Command(_) | SshError::EmptyCommand | SshError::StreamPath { .. } => Self::Usage,
+            #[cfg(feature = "terminal")]
+            SshError::ShellIo { source, .. } => source.kind().into(),
             SshError::BoundPort { .. } | SshError::ExitRange { .. } | SshError::FileLength { .. } => Self::Protocol,
             _ => Self::Unavailable,
         }

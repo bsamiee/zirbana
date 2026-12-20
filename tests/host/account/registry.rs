@@ -21,7 +21,7 @@ const DEADLINE: Duration = Duration::from_secs(90);
 async fn docker_pulls_the_pinned_repository_with_the_selected_registry_credential() -> Result<(), Box<dyn core::error::Error>> {
     let reference = GHCR_PRIVATE.parse::<Reference>()?;
     let docker = local_docker().await?.with_request_timeout(DEADLINE);
-    let host = Registry::from(&reference);
+    let host = Registry::try_from(&reference)?;
     let allowed = credential(&configured()?, &host)?;
     let refused = credential(&SecretString::from(GHCR_REFUSED), &host)?;
     let repository = format!("{}/{}", reference.registry(), reference.repository());

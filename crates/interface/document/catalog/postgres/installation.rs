@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, NEVec};
+use nonempty_collections::{IntoNonEmptyIterator, NEBTreeSet, NEVec, NonEmptyIterator};
 use serde::{Deserialize, Serialize};
 
 use super::{DuplicateSetting, Extension, InstallationError, Setting, WorkerConflict};
@@ -106,11 +106,19 @@ impl Installation {
         };
         self.spatial |= previous.is_none_or(|installed| installed.spatial);
         self.libraries.extend(previous.into_iter().flat_map(|installed| installed.libraries.iter().cloned()));
-        previous.into_iter().flat_map(|installed| &installed.databases).try_for_each(|(key, owner)| {
-            let requested = self.databases.entry(key.clone()).or_insert_with(|| owner.clone());
-            (requested == owner).ok_or_else(|| InstallationError::RetainedOwner { setting: key.clone(), owner: owner.clone(), requested: requested.clone() })
-        })?;
-        Ok(self)
+        let conflicts = previous
+            .into_iter()
+            .flat_map(|installed| &installed.databases)
+            .filter_map(|(key, owner)| {
+                let requested = self.databases.entry(key.clone()).or_insert_with(|| owner.clone());
+                (requested != owner).then(|| InstallationError::RetainedOwner { setting: key.clone(), owner: owner.clone(), requested: requested.clone() })
+            })
+            .collect();
+        match NEVec::try_from_vec(conflicts) {
+            None => Ok(self),
+            Some(conflicts) if conflicts.len().get() == 1 => Err(conflicts.into_nonempty_iter().next().0),
+            Some(conflicts) => Err(InstallationError::Parameters(Box::new(conflicts))),
+        }
     }
 
     #[must_use]
@@ -132,10 +140,9 @@ impl Installation {
         let squeeze = self.libraries.contains("pg_squeeze");
         problems.extend(
             [
-                (active && values.get("wal_level").is_some_and(|wal| !wal.eq_ignore_ascii_case("logical"))).then_some(InstallationError::ActiveWal),
-                (active && values.get("track_commit_timestamp").is_some_and(|enabled| !matches!(enabled.to_ascii_lowercase().as_str(), "true" | "on" | "1" | "yes")))
-                    .then_some(InstallationError::CommitTimestamp),
-                (squeeze && !active && values.get("wal_level").is_some_and(|wal| wal.eq_ignore_ascii_case("minimal"))).then_some(InstallationError::SqueezeWal),
+                (active && values.get("wal_level").is_some_and(|wal| !wal.trim_ascii().eq_ignore_ascii_case("logical"))).then_some(InstallationError::ActiveWal),
+                (active && values.get("track_commit_timestamp").is_some_and(|enabled| !pg_bool_true(enabled))).then_some(InstallationError::CommitTimestamp),
+                (squeeze && !active && values.get("wal_level").is_some_and(|wal| wal.trim_ascii().eq_ignore_ascii_case("minimal"))).then_some(InstallationError::SqueezeWal),
             ]
             .into_iter()
             .flatten(),
@@ -198,23 +205,31 @@ pub(crate) fn configuration(settings: &BTreeMap<String, Setting>) -> (BTreeMap<S
     (values, problems)
 }
 
+fn pg_bool_true(value: &str) -> bool {
+    let trimmed = value.trim_ascii();
+    ["true", "tru", "tr", "t", "yes", "ye", "y", "on", "1"].iter().any(|word| trimmed.eq_ignore_ascii_case(word))
+}
+
 fn extend_libraries<'name>(value: &mut String, required: impl Iterator<Item = &'name str>) {
     let mut quoted = false;
-    let explicit = value
-        .split(|character| {
-            quoted ^= character == '"';
-            character == ',' && !quoted
-        })
-        .map(|name| {
-            let name = name.trim_ascii();
-            name.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(name)
-        })
-        .collect::<BTreeSet<_>>();
-    let additional = required.filter(|name| !explicit.contains(name)).join(",");
+    let additional = {
+        let explicit = value
+            .split(|character| {
+                quoted ^= character == '"';
+                character == ',' && !quoted
+            })
+            .map(|raw| {
+                let name = raw.trim_ascii();
+                let name = name.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(name);
+                name.strip_prefix("$libdir/").unwrap_or(name)
+            })
+            .collect::<BTreeSet<_>>();
+        required.filter(|&name| !explicit.contains(name)).join(",")
+    };
     if !additional.is_empty() {
-        if value.trim_ascii().is_empty() {
-            value.clear();
-        } else {
+        let len = if quoted { value.len() } else { value.trim_end_matches(|character: char| character.is_ascii_whitespace() || character == ',').len() };
+        value.truncate(len);
+        if !value.is_empty() {
             value.push(',');
         }
         value.push_str(&additional);

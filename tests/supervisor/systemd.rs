@@ -101,20 +101,22 @@ fn systemd_reads_unit_dependencies_process_settings_and_install_target_in_their_
     requirements.sort_unstable();
     let mut want = BTreeMap::from([("Unit", requirements), ("Service", execution)]);
     want.extend((!enrollment.is_empty()).then(|| ("Install", enrollment.to_vec())));
-    assert_eq!(sections(service), want, "{stated}");
+    assert_eq!(sections(service)?, want, "{stated}");
     Ok(())
 }
 
-pub(super) fn sections(unit: &str) -> BTreeMap<&str, Vec<&str>> {
-    unit.trim_start_matches('[')
+pub(super) fn sections(unit: &str) -> Result<BTreeMap<&str, Vec<&str>>, super::Failure> {
+    Ok(unit.trim_start_matches('[')
         .split("\n[")
-        .map(|section| section.split_once("]\n").expect("native unit section header"))
+        .map(|section| section.split_once("]\n").ok_or(super::Failure::Unit))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .into_group_map()
         .into_iter()
         .map(|(name, directives)| {
             (name, directives.into_iter().flat_map(str::lines).filter(|line| !line.is_empty()).sorted_unstable().collect())
         })
-        .collect()
+        .collect())
 }
 
 #[rstest]
@@ -129,7 +131,7 @@ pub(super) fn sections(unit: &str) -> BTreeMap<&str, Vec<&str>> {
 fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home: &str, #[case] want: &str) -> Result<(), Failure> {
     let written = rendered(&format!(r#"{{"id":"daemon:sync",{fields}}}"#), home)?;
     let key = want.split_once('=').ok_or(Failure::Unstated)?.0;
-    let directives = written.iter().find(|(path, _)| path.extension().is_some_and(|ext| ext == "service")).map(|(_, text)| sections(text)).ok_or(Failure::Unstated)?;
+    let directives = written.iter().find(|(path, _)| path.extension().is_some_and(|ext| ext == "service")).map(|(_, text)| sections(text)).ok_or(Failure::Unstated)??;
     let service = directives.get("Service").ok_or(Failure::Unstated)?;
     assert_eq!(service.iter().copied().filter(|line| line.split_once('=').is_some_and(|(name, _)| name == key)).collect::<Vec<_>>(), [want], "{fields} under {home}:\n{}", printed(&written));
     Ok(())
@@ -143,7 +145,7 @@ fn a_systemd_exec_probe_runs_as_the_service_user_and_shares_its_start_deadline()
         "/home/dev",
     )?;
     let path = Path::new("/etc/systemd/system/zirbana.tools.local.sync.service");
-    let service = sections(written.get(path).ok_or(Failure::Unstated)?);
+    let service = sections(written.get(path).ok_or(Failure::Unstated)?)?;
     let directives = service.get("Service").ok_or(Failure::Unstated)?;
     let probe = concat!(
         "ExecStartPost=:/usr/local/sbin/zirbana/engine/",
@@ -194,8 +196,16 @@ fn systemd_timer_persists_and_runs_the_installed_engine(#[case] scope: Scope, #[
     let (service_path, service) = service.ok_or(Failure::Unstated)?;
     assert_eq!(written.len(), 2);
     assert_eq!((timer_path.parent(), service_path.parent(), timer_path.file_stem()), (Some(Path::new(units)), Some(Path::new(units)), service_path.file_stem()));
-    assert_eq!(sections(timer), BTreeMap::from([("Timer", vec!["OnCalendar=*:0/15", "Persistent=true"]), ("Install", vec!["WantedBy=timers.target"])]));
-    let directives = sections(service);
+    let timer = sections(timer)?;
+    let calendar = timer.get("Timer").and_then(|directives| match directives.as_slice() {
+        [calendar, "Persistent=true"] => Some(*calendar),
+        _ => None,
+    }).ok_or(Failure::Unstated)?;
+    let minutes = calendar.strip_prefix("OnCalendar=*-*-* *:").and_then(|calendar| calendar.strip_suffix(":00 UTC")).ok_or(Failure::Unstated)?;
+    let phase = minutes.split(',').next().and_then(|minute| minute.parse::<u8>().ok()).filter(|&minute| minute < 15).ok_or(Failure::Unstated)?;
+    assert_eq!(minutes, format!("{phase:02},{:02},{:02},{:02}", phase + 15, phase + 30, phase + 45));
+    assert_eq!(timer, BTreeMap::from([("Timer", vec![calendar, "Persistent=true"]), ("Install", vec!["WantedBy=timers.target"])]));
+    let directives = sections(service)?;
     let unit = directives.get("Service").ok_or(Failure::Unstated)?;
     assert_matches!(unit.as_slice(), [exec, "IOSchedulingClass=idle", "Nice=1", "Type=oneshot"]
         if exec.starts_with("ExecStart=:/bin/sh -c ") && exec.ends_with(command), "{service}");

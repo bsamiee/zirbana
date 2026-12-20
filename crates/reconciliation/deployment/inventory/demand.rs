@@ -43,9 +43,9 @@ pub(crate) fn overlaps<'machine>(hosts: impl IntoIterator<Item = (&'machine Name
     let observations = hosts.into_iter().collect::<Vec<_>>();
     let boot = observations.iter().filter_map(|&(name, host)| Some((host.machine.boot_id.0.as_ref().ok().copied()?, [name])));
     let docker = observations.iter().filter_map(|&(name, host)| Some((host.docker.identity()?, [name])));
-    let groups = |names: &[_]| names.len() > 1;
-    let boots = grouped::<_, _, Vec<_>>(boot).into_values().filter(|names| groups(names)).map(|names| (names, [SharedIdentity::Boot]));
-    let engines = grouped::<_, _, Vec<_>>(docker).into_values().filter(|names| groups(names)).map(|names| (names, [SharedIdentity::Docker]));
+    let unique = |names: BTreeSet<_>| (names.len() > 1).then(|| names.into_iter().collect::<Vec<_>>());
+    let boots = grouped::<_, _, BTreeSet<_>>(boot).into_values().filter_map(unique).map(|names| (names, [SharedIdentity::Boot]));
+    let engines = grouped::<_, _, BTreeSet<_>>(docker).into_values().filter_map(unique).map(|names| (names, [SharedIdentity::Docker]));
     grouped::<_, _, BTreeSet<_>>(boots.chain(engines)).into_iter().map(|(names, kinds)| {
         let reason = format!("Machines {} share the same {}", names.iter().format(", "), kinds.iter().format(" and "));
         (names, reason)
@@ -74,15 +74,16 @@ impl Machine {
         let capacity = self.host.as_ref().filter(|_| !resized).map_or_else(
             || {
                 let hardware = actual.filter(|_| !resized).map(|server| &server.hardware);
+                let needs_offering = matches!(self.provision, Some(Provision::Allocate | Provision::Resize)) || (self.provision.is_none() && actual.is_none());
                 Limits {
                     available: !matches!(declaration.capacity, Capacity::Ssh(_))
                         && (self.provision.is_some() || actual.is_some() || (declaration.server.is_none() && catalog.is_some()))
-                        && catalog.is_none_or(|offering| !offering.unavailable()),
+                        && (!needs_offering || catalog.is_none_or(|offering| !offering.unavailable())),
                     cpus: hardware.and_then(|bits| bits.vcpus).or_else(|| catalog?.hardware.vcpus),
                     memory_bytes: hardware.and_then(|bits| bits.memory_bytes).or_else(|| catalog?.hardware.memory_bytes),
                     gpus: self.provision.and_then(|_| hardware.and_then(|bits| bits.gpus).or_else(|| catalog?.hardware.gpus)),
                     disk_bytes: self.provision.and_then(|provision| match (provision, catalog?.storage) {
-                        (Provision::Allocate, Some(Storage::Included(bytes))) => Some(bytes),
+                        (Provision::Allocate | Provision::Initialize, Some(Storage::Included(bytes))) => Some(bytes),
                         _ => None,
                     }),
                     ..Limits::default()
@@ -94,10 +95,12 @@ impl Machine {
     }
 
     fn architectures(&self) -> &[Arch] {
+        let resized = self.provision == Some(Provision::Resize);
         self.host
             .as_ref()
+            .filter(|_| !resized)
             .map(|host| core::slice::from_ref(&host.machine.architecture))
-            .or_else(|| self.server.as_ref().map(|instance| instance.hardware.architectures.as_slice()).filter(|arches| !arches.is_empty()))
+            .or_else(|| self.server.as_ref().filter(|_| !resized).map(|instance| instance.hardware.architectures.as_slice()).filter(|arches| !arches.is_empty()))
             .or_else(|| self.observed.as_ref().map(|offering| offering.hardware.architectures.as_slice()))
             .unwrap_or_default()
     }
@@ -113,7 +116,7 @@ impl Inventory {
         retained: Option<&BTreeMap<Name, Name>>,
         deadline: Option<Instant>,
     ) -> Option<Placement> {
-        let allocating = self.machines.iter().filter_map(|(name, machine)| (machine.provision == Some(Provision::Allocate)).then(|| name.clone())).collect();
+        let allocating = self.machines.iter().filter(|(_, machine)| machine.provision == Some(Provision::Allocate)).map(|(name, _)| name.clone()).collect();
         let (quotas, diagnostics) = self.quotas(&allocating);
         self.quota_diagnostics = diagnostics;
         let mut conflicting = BTreeSet::new();
@@ -150,9 +153,9 @@ impl Inventory {
             let native = &machine.server.as_ref()?.private;
             (!native.is_empty()).then(|| (name.clone(), native.iter().copied().collect()))
         }).chain(live).collect();
-        let pending_network = self.machines.iter().filter_map(|(name, machine)| {
-            (machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize))).then(|| name.clone())
-        }).collect();
+        let pending_network = self.machines.iter().filter(|(_, machine)| {
+            machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize))
+        }).map(|(name, _)| name.clone()).collect();
         let running = requested
             .processes
             .iter()
@@ -170,7 +173,7 @@ impl Inventory {
                 (Workload::Process(run.process.clone()), running)
             })
             .collect();
-        let pending_disk = self.machines.iter().filter_map(|(name, machine)| machine.host.as_ref()?.bootstrap.then(|| name.clone())).collect();
+        let pending_disk = self.machines.iter().filter(|(_, machine)| machine.host.as_ref().is_some_and(|host| host.bootstrap)).map(|(name, _)| name.clone()).collect();
         let evidence = Evidence { machines, addresses, overlay_addresses, pending_network, running, pending_disk, quotas, allocating, retained: retained.cloned().unwrap_or_default(), ..Evidence::default() };
         let plan = async {
             let schedule = requested.schedule(document, environment, evidence).map_err(|error| error.to_string())?;
@@ -187,7 +190,7 @@ impl Inventory {
         let accepted = match plan {
             Ok(placement) => Some(placement),
             Err(error) => {
-                self.unscheduled = Some(error.to_string());
+                self.unscheduled = Some(error);
                 None
             }
         };
@@ -201,10 +204,10 @@ impl Inventory {
 
     fn quotas(&self, allocating: &BTreeSet<Name>) -> (Vec<Quota>, Vec<String>) {
         let offerings = allocating.iter().map(|name| (name, self.machines.get(name).and_then(|machine| machine.observed.as_ref())));
-        let readings = offerings.clone().filter_map(|(name, offering)| Some((name, offering?))).flat_map(|(machine, offering)| {
+        let reported = offerings.clone().filter_map(|(name, offering)| Some((name, offering?))).flat_map(|(machine, offering)| {
             offering.quotas.iter().map(move |reading| ((offering.provider, &reading.scope, &reading.name), [(machine, reading)]))
         });
-        let observed = grouped::<_, _, Vec<_>>(readings);
+        let observed = grouped::<_, _, Vec<_>>(reported);
         let limits = observed.iter().map(|((provider, scope, name), readings)| {
             let remaining = readings.iter().map(|(_, reading)| reading.limit.saturating_sub(reading.used)).min().unwrap_or_default();
             let by_machine = grouped::<_, _, BTreeSet<_>>(readings.iter().map(|(machine, reading)| ((*machine).clone(), [reading.required])));

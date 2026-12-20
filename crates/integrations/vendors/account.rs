@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use zirbana_document::machine::Capacity;
 use zirbana_document::names::VariableName;
-use zirbana_document::provider::{aws, azure, google, incus};
+use zirbana_document::provider::{aws, azure, backblaze, google, incus, tailscale};
 use zirbana_document::secret::credential_variable;
 use zirbana_document::wire::read;
 
@@ -78,7 +78,7 @@ struct Sdks {
     incus: Mutex<BTreeMap<(String, String), Arc<OnceLock<Client>>>>,
     digitalocean: OnceLock<crate::digitalocean::Api>,
     hostinger: OnceLock<crate::compute::hostinger::VpsClient>,
-    backblaze: OnceCell<(String, reqwest::Url)>,
+    backblaze: OnceCell<crate::objects::Store>,
     azure: OnceCell<ResourceManager>,
     tailscale: OnceLock<Arc<crate::network::overlay::OAuth>>,
 }
@@ -111,16 +111,11 @@ impl Accounts {
         VendorsError::MissingCredential { target: target.to_string(), credential: zirbana_document::secret::Secret::credential(self.prefix(), alternatives) }
     }
 
-    pub(super) fn select(&self, alternatives: &'static [&'static [&'static str]], target: impl core::fmt::Display) -> Result<Vec<&str>, VendorsError> {
-        let selected = alternatives.iter().find_map(|set| set.iter().map(|name| self.value(name)).collect());
-        selected.ok_or_else(|| self.missing_credential(alternatives, target))
-    }
-
     pub(crate) fn keys<const N: usize>(&self, alternatives: &'static [&'static [&'static str]], target: impl core::fmt::Display) -> Result<[&str; N], VendorsError> {
         alternatives
             .iter()
             .filter_map(|names| <&[&str; N]>::try_from(*names).ok())
-            .find_map(|names| names.each_ref().map(|name| self.value(name)).into_iter().collect::<Option<Vec<_>>>()?.try_into().ok())
+            .find_map(|names| names.try_map(|name| self.value(name)))
             .ok_or_else(|| self.missing_credential(alternatives, target))
     }
 
@@ -134,8 +129,11 @@ impl Accounts {
         self.selected.hostinger.get_or_try_init(|| crate::compute::hostinger::VpsClient::connect(self.token(zirbana_document::provider::hostinger::CREDENTIAL, target)?)).cloned()
     }
 
-    pub(crate) fn tailscale(&self, client_id: &str, secret: &str) -> Arc<crate::network::overlay::OAuth> {
-        Arc::clone(self.selected.tailscale.get_or_init(|| Arc::new(crate::network::overlay::OAuth::new(client_id, secret))))
+    pub(crate) fn tailscale(&self, target: impl core::fmt::Display) -> Result<Arc<crate::network::overlay::OAuth>, VendorsError> {
+        self.selected.tailscale.get_or_try_init(|| {
+            let [id, secret] = self.keys(tailscale::CREDENTIAL, target)?;
+            Ok(Arc::new(crate::network::overlay::OAuth::new(id, secret)))
+        }).cloned()
     }
 
     pub async fn aws(&self, region: &str, target: impl core::fmt::Display) -> Result<SdkConfig, VendorsError> { self.aws_in(Some(region), target).await }
@@ -222,8 +220,11 @@ impl Accounts {
         .cloned()
     }
 
-    pub(crate) async fn backblaze(&self, id: &str, secret: &str) -> Result<&(String, reqwest::Url), VendorsError> {
-        self.selected.backblaze.get_or_try_init(|| crate::objects::backblaze_endpoint(id, secret)).await
+    pub(crate) async fn backblaze(&self, target: impl core::fmt::Display) -> Result<crate::objects::Store, VendorsError> {
+        self.selected.backblaze.get_or_try_init(async || {
+            let [id, secret] = self.keys(backblaze::CREDENTIAL, target)?;
+            crate::objects::backblaze(id, secret).await
+        }).await.cloned()
     }
 
     const fn native(&self) -> bool { self.native && self.prefix.is_none() }

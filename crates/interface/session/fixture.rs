@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::ops::ControlFlow;
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Report;
@@ -15,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use crate::wire::{self, Channel, Incoming, Method};
+use crate::wire::{self, Channel, Incoming, Method, Step, refusal};
 use crate::{Label, SessionError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -122,14 +123,18 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
                 break None;
             }
             let response = match self.channel.step(true).await {
-                Ok(Some(Ok(line))) => wire::answer(&line),
-                Ok(Some(Err(error))) | Err(error) => Err(error),
-                Ok(None) => Err(SessionError::Closed),
+                Ok(Step::Received(Ok(line))) => wire::answer(&line),
+                Ok(Step::Received(Err(error))) | Err(error) => Err(error),
+                Ok(Step::Closed) => Err(SessionError::Closed),
+                Ok(Step::Flushed) => continue,
             };
             match response {
                 Ok((id, reply)) => match awaiting.remove(&id).and_then(|index| ordered.get_mut(index)) {
                     Some(slot) => *slot = Some(reply),
-                    None => break Some(SessionError::Unexpected),
+                    None => break Some(match (id, reply) {
+                        (Id::Null, Err(error)) => error,
+                        _ => SessionError::Unexpected,
+                    }),
                 },
                 Err(error) => break Some(error),
             }
@@ -154,6 +159,7 @@ pub struct Relay {
 #[derive(Debug)]
 pub struct Outcome<L, E> {
     pub result: Result<(), SessionError>,
+    pub failed_requests: Vec<(Id<'static>, E)>,
     pub unreleased: Vec<(Handle, L, E)>,
 }
 
@@ -239,19 +245,21 @@ impl Relay {
         let mut channel = Channel::new(stream, self.frame_limit, 0);
         tokio::pin!(lost);
         let greeting = async {
-            channel.queue(wire::response(&Id::Number(0), Ok(label), self.frame_limit)?);
+            channel.queue(wire::response(&Id::Number(0), label, self.frame_limit)?);
             channel.step(false).await.map(|_| ())
         };
         let greeted = tokio::select! {
-            error = &mut lost => Err(SessionError::LeaseLost(Box::new(error))),
+            biased;
             result = greeting => result,
+            error = &mut lost => Err(SessionError::LeaseLost(Box::new(error))),
         };
         if let Err(error) = greeted {
-            return Outcome { result: Err(error), unreleased: Vec::new() };
+            return Outcome { result: Err(error), failed_requests: Vec::new(), unreleased: Vec::new() };
         }
 
         let mut phase = Phase::Open;
         let mut outcome = Ok(());
+        let mut failed_requests = Vec::new();
         let mut slots = Allocations::new();
         let mut work = FuturesUnordered::new();
         loop {
@@ -278,30 +286,39 @@ impl Relay {
             let reading = phase == Phase::Open && channel.pending() < self.max_pending.get();
             let flushing = phase == Phase::Closing && work.is_empty();
             let expiry = slots.expiry();
+            let live = phase != Phase::Aborted;
+            let step = async {
+                tokio::select! {
+                    frame = channel.step(reading), if live && (reading || flushing || channel.has_output()) => match frame {
+                        Ok(Step::Closed) => {
+                            phase = Phase::Closing;
+                            ControlFlow::Continue(Ok(None))
+                        }
+                        Ok(Step::Flushed) if flushing => ControlFlow::Break(()),
+                        Ok(Step::Flushed) => ControlFlow::Continue(Ok(None)),
+                        Ok(Step::Received(frame)) => ControlFlow::Continue(slots.receive(frame, &decode, self)),
+                        Err(error) => ControlFlow::Continue(Err(error)),
+                    },
+                    Some(completed) = work.next() => ControlFlow::Continue(slots.completed(completed, phase, self.frame_limit, &mut failed_requests)),
+                    () = async {
+                        match expiry {
+                            Some(at) => sleep_until(at).await,
+                            None => core::future::pending().await,
+                        }
+                    }, if phase == Phase::Open => {
+                        slots.expire(Instant::now());
+                        ControlFlow::Continue(Ok(None))
+                    },
+                    else => ControlFlow::Break(()),
+                }
+            };
             let reply = tokio::select! {
-                error = &mut lost, if phase != Phase::Aborted => Err(SessionError::LeaseLost(Box::new(error))),
-                frame = channel.step(reading), if phase != Phase::Aborted && (reading || flushing || channel.has_output()) => match frame {
-                    Ok(None) if reading => {
-                        slots.cancelled.cancel();
-                        phase = Phase::Closing;
-                        Ok(None)
-                    }
-                    Ok(None) if flushing => break,
-                    Ok(None) => Ok(None),
-                    Ok(Some(frame)) => slots.receive(frame, &decode, self),
-                    Err(error) => Err(error),
+                biased;
+                error = &mut lost, if live => Err(SessionError::LeaseLost(Box::new(error))),
+                action = step => match action {
+                    ControlFlow::Continue(reply) => reply,
+                    ControlFlow::Break(()) => break,
                 },
-                Some(completed) = work.next() => slots.completed(completed, phase, self.frame_limit),
-                () = async {
-                    match expiry {
-                        Some(at) => sleep_until(at).await,
-                        None => core::future::pending().await,
-                    }
-                }, if phase == Phase::Open => {
-                    slots.expire(Instant::now());
-                    Ok(None)
-                },
-                else => break,
             };
             match reply {
                 Ok(Some(message)) if phase != Phase::Aborted => channel.queue(message),
@@ -327,7 +344,7 @@ impl Relay {
             .filter_map(core::future::ready)
             .collect()
             .await;
-        Outcome { result: outcome, unreleased }
+        Outcome { result: outcome, failed_requests, unreleased }
     }
 }
 
@@ -337,10 +354,10 @@ impl<R, L> Allocations<R, L> {
     fn receive(&mut self, frame: Result<String, SessionError>, decode: impl Fn(&[u8]) -> Result<Acquisition<R>, String>, relay: Relay) -> Result<Option<Bytes>, SessionError> {
         let frame = match frame {
             Ok(line) => line,
-            Err(error) => return refusal(&Id::Null, &wire::parse_refusal(&error), relay.frame_limit),
+            Err(error) => return refusal(&Id::Null, &wire::parse_refusal(&error), relay.frame_limit).map(Some),
         };
         match wire::incoming(&frame) {
-            Err((id, error)) => refusal(&id, &error, relay.frame_limit),
+            Err((id, error)) => refusal(&id, &error, relay.frame_limit).map(Some),
             Ok(Incoming::Notification(notification)) => {
                 if Method::parse(&notification.method) == Some(Method::Cancel)
                     && let Some(raw) = notification.params
@@ -359,6 +376,7 @@ impl<R, L> Allocations<R, L> {
                     _ if duplicate => Err(ErrorCode::InvalidRequest.into()),
                     Some(Method::Fixture) if self.jobs.len() >= relay.max_pending.get() => Err(ErrorCode::ServerIsBusy.into()),
                     Some(Method::Fixture) => wire::params(params, decode).and_then(|requested| {
+                        requested.ttl_ms.map(|ms| Instant::now().checked_add(Duration::from_millis(ms.get())).ok_or_else(|| wire::invalid("ttl_ms"))).transpose()?;
                         let handle = self.next.ok_or_else(|| wire::internal("no fixture handles remain"))?;
                         self.next = handle.checked_add(1);
                         let cancel = self.cancelled.child_token();
@@ -373,14 +391,20 @@ impl<R, L> Allocations<R, L> {
                 };
                 match admitted {
                     Ok(()) => Ok(None),
-                    Err(error) if duplicate => refusal(&Id::Null, &error, relay.frame_limit),
-                    Err(error) => refusal(&id, &error, relay.frame_limit),
+                    Err(error) if duplicate => refusal(&Id::Null, &error, relay.frame_limit).map(Some),
+                    Err(error) => refusal(&id, &error, relay.frame_limit).map(Some),
                 }
             }
         }
     }
 
-    fn completed<V: Serialize, E: core::error::Error>(&mut self, completed: Completed<L, V, E>, phase: Phase, limit: NonZero<usize>) -> Result<Option<Bytes>, SessionError> {
+    fn completed<V: Serialize, E: core::error::Error>(
+        &mut self,
+        completed: Completed<L, V, E>,
+        phase: Phase,
+        limit: NonZero<usize>,
+        failed_requests: &mut Vec<(Id<'static>, E)>,
+    ) -> Result<Option<Bytes>, SessionError> {
         match completed {
             Completed::Acquired { id, handle, ttl, result } => {
                 let cancelled = self.requests.remove(&id).flatten().is_some_and(|token| token.is_cancelled());
@@ -391,7 +415,7 @@ impl<R, L> Allocations<R, L> {
                             _ => ttl
                                 .map(|ttl| Instant::now().checked_add(ttl).ok_or_else(|| wire::invalid("ttl_ms")))
                                 .transpose()
-                                .and_then(|expires| encode_binding(&id, handle, values, limit).map(|frame| (frame, expires))),
+                                .and_then(|expires| wire::success(&id, &Binding { handle, values }, limit).map(|frame| (frame, expires))),
                         };
                         match admitted {
                             Ok((frame, expires)) => {
@@ -403,30 +427,34 @@ impl<R, L> Allocations<R, L> {
                                 self.jobs.push_front(Job::Release { id: None, handle, resource });
                                 match phase {
                                     Phase::Aborted => Ok(None),
-                                    Phase::Open | Phase::Closing => refusal(&id, &error, limit),
+                                    Phase::Open | Phase::Closing => refusal(&id, &error, limit).map(Some),
                                 }
                             }
                         }
                     }
-                    Some(Err(error)) if !cancelled => refusal(&id, &driver_failure(handle, &error), limit),
+                    Some(Err(error)) if !cancelled => failed_reply(id, handle, error, phase, limit, failed_requests),
                     Some(Err(_)) | None if phase == Phase::Aborted => Ok(None),
-                    Some(Err(_)) | None => refusal(&id, &cancelled_reply(), limit),
+                    Some(Err(_)) | None => refusal(&id, &cancelled_reply(), limit).map(Some),
                 }
             }
             Completed::Released { id, handle, resource, result } => {
                 if let Some(id) = &id {
                     self.requests.remove(id);
                 }
-                let id = id.filter(|_| phase != Phase::Aborted);
                 match result {
                     Ok(()) => {
                         self.resources.remove(&handle);
-                        id.map(|id| wire::response(&id, Ok(&()), limit)).transpose()
+                        id.filter(|_| phase != Phase::Aborted).map(|id| wire::response(&id, &(), limit)).transpose()
                     }
                     Err(error) => {
                         self.resources.insert(handle, Allocation::Live { resource, expires: None });
-                        let refusal = driver_failure(handle, &error);
-                        id.map(|id| wire::response::<()>(&id, Err(&refusal), limit)).transpose()
+                        match id {
+                            Some(id) => failed_reply(id, handle, error, phase, limit, failed_requests),
+                            None => {
+                                tracing::warn!(%handle, error = %Report::new(&error), "fixture operation failed");
+                                Ok(None)
+                            }
+                        }
                     }
                 }
             }
@@ -472,16 +500,19 @@ impl<L> Allocation<L> {
     }
 }
 
-fn refusal(id: &Id<'_>, error: &ErrorObjectOwned, limit: NonZero<usize>) -> Result<Option<Bytes>, SessionError> { wire::response::<()>(id, Err(error), limit).map(Some) }
-
-fn encode_binding<V: Serialize>(id: &Id<'_>, handle: Handle, values: V, limit: NonZero<usize>) -> Result<Bytes, ErrorObjectOwned> {
-    wire::response(id, Ok(&Binding { handle, values }), limit).map_err(|error| wire::internal(Report::new(&error)))
-}
-
-fn driver_failure(handle: Handle, error: &dyn core::error::Error) -> ErrorObjectOwned {
-    let report = Report::new(error);
+fn failed_reply<E: core::error::Error>(
+    id: Id<'static>,
+    handle: Handle,
+    error: E,
+    phase: Phase,
+    limit: NonZero<usize>,
+    failed_requests: &mut Vec<(Id<'static>, E)>,
+) -> Result<Option<Bytes>, SessionError> {
+    let report = Report::new(&error);
     tracing::warn!(%handle, error = %report, "fixture operation failed");
-    wire::internal(report)
+    let frame = (phase != Phase::Aborted).then(|| refusal(&id, &wire::internal(report), limit)).transpose();
+    failed_requests.push((id, error));
+    frame
 }
 
 fn cancelled_reply() -> ErrorObjectOwned { ErrorObjectOwned::owned(-32800, "Request cancelled", None::<()>) }

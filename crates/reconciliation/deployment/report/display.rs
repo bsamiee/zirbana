@@ -1,10 +1,12 @@
 use core::fmt;
 use core::num::NonZero;
 
+use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use shlex::Quoter;
 use zirbana_document::application::Once;
 use zirbana_document::process::{Probe, Ready};
+use zirbana_plan::network::PathKind;
 
 use super::{Application, Destination, Limits, ObservedContainer, Owned, Plan, Policy, Process, ResolvedImage, Route, Scope, Service, SharePolicy, Unit};
 
@@ -42,15 +44,33 @@ impl fmt::Display for Plan {
                 write!(f, "Ingress on {}", gateway.machine)?;
                 if !gateway.addresses.is_empty() { write!(f, " at {}", gateway.addresses.iter().format(", "))?; }
                 if let Some(ttl) = gateway.ttl { write!(f, " with DNS TTL {ttl}s")?; }
+                if let Some(acme) = &gateway.certificates {
+                    write!(f, " with ACME for {}", acme.email)?;
+                    if let Some(directory) = &acme.directory { write!(f, " via {directory}")?; }
+                }
                 writeln!(f)?;
             }
             for (from, to, path) in private_paths.iter() {
-                writeln!(f, "Private route via {} from {from} ({}) to {to} ({})", path.network.as_ref().map_or("overlay", AsRef::as_ref), path.source, path.destination)?;
-            }
-            if let Some(bucket) = backup {
-                write!(f, "Backups to {}", bucket.name())?;
-                if let Some(policy) = backup_policy { write!(f, " every {}, retain {}", policy.every, policy.keep)?; }
+                write!(f, "Private route")?;
+                match (&path.network, &path.kind) {
+                    (Some(network), Some(PathKind::Peering { destination_network })) => write!(f, " via {network} peered with {destination_network}")?,
+                    (Some(network), Some(PathKind::Gateway { machine })) => write!(f, " via {network} through {machine}")?,
+                    (Some(network), Some(PathKind::Overlay)) => write!(f, " via overlay on {network}")?,
+                    (Some(network), None) => write!(f, " via {network}")?,
+                    (None, Some(PathKind::Peering { destination_network })) => write!(f, " peered with {destination_network}")?,
+                    (None, Some(PathKind::Gateway { machine })) => write!(f, " through {machine}")?,
+                    (None, Some(PathKind::Overlay)) => f.write_str(" via overlay")?,
+                    (None, None) => {}
+                }
+                write!(f, " from {from} ({}) to {to} ({})", path.source, path.destination)?;
+                if let Some(observed) = path.observed { write!(f, " at {observed}")?; }
                 writeln!(f)?;
+            }
+            match (backup, backup_policy) {
+                (Some(bucket), Some(policy)) => writeln!(f, "Backups to {} every {}, retain {}", bucket.name(), policy.every, policy.keep)?,
+                (Some(bucket), None) => writeln!(f, "Backups to {}", bucket.name())?,
+                (None, Some(policy)) => writeln!(f, "Backup policy every {}, retain {} (no bucket)", policy.every, policy.keep)?,
+                (None, None) => {}
             }
             for Route { name, to, visibility, timeout, edge } in routes {
                 write!(f, "{visibility} route {name} to {to}")?;
@@ -79,14 +99,17 @@ impl fmt::Display for Plan {
 
 impl fmt::Display for ObservedContainer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(status) = &self.status {
-            write!(f, " {status}")?;
+        let mut separator = " ";
+        if let Some(status) = self.status.filter(|status| *status != ContainerStateStatusEnum::EMPTY) {
+            write!(f, "{separator}{status}")?;
+            separator = ", ";
         }
-        if let Some(health) = &self.health {
-            write!(f, ", health {health}")?;
+        if let Some(health) = self.health.filter(|health| *health != HealthStatusEnum::EMPTY) {
+            write!(f, "{separator}health {health}")?;
+            separator = ", ";
         }
         if let Some(code) = self.exit_code {
-            write!(f, ", exit {code}")?;
+            write!(f, "{separator}exit {code}")?;
         }
         writeln!(f)?;
         for (port, bindings) in &self.ports {

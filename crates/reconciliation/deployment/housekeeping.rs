@@ -1,11 +1,10 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Report;
 use std::ffi::OsStr;
-use std::fs::FileType;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
@@ -19,7 +18,7 @@ use zirbana_docker::DockerError;
 use zirbana_docker::sweep::{cleared, observe_expiry, renewing, swept};
 use zirbana_document::host::{SYSTEM, Scope};
 use zirbana_image::ImageError;
-use zirbana_image::snapshot::{Entry, read_entries, read_snapshots, remove_snapshots};
+use zirbana_image::snapshot::{Entry, read_snapshots, remove_snapshots};
 use zirbana_document::host::paths::{EngineHome, Location, Directory};
 use zirbana_document::host::HOUSEKEEPING_MINUTES;
 use zirbana_supervisor::endpoint::Endpoint;
@@ -58,6 +57,7 @@ async fn sweep_home(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), D
     .map_err(io::Error::from)??;
     let Some(_holding) = guarding else { return Ok(()) };
     let now = Timestamp::now();
+    let retention = SignedDuration::from_mins(HOUSEKEEPING_MINUTES.into());
     let supervisor = async {
         let trim = plan_trim(SYSTEM, home, &observe(SYSTEM, home).await?);
         let Trim { copies, rotated, removed } = &trim;
@@ -66,7 +66,7 @@ async fn sweep_home(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), D
     };
     let snapshots = async {
         let cache = home.path(Location::Directory(Directory::Snapshots));
-        let deleted = expired(read_snapshots(&cache).await?, now);
+        let deleted = read_snapshots(&cache).await?.into_iter().filter_map(|(key, entry)| entry.ended(now, retention).then_some(key)).collect::<BTreeSet<_>>();
         tracing::info!(snapshots = deleted.len(), "clearing expired snapshots");
         remove_snapshots(&cache, deleted, bound).await
     };
@@ -79,7 +79,7 @@ async fn sweep_home(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), D
             }
         }
     };
-    let (supervisor, snapshots, roots, docker) = tokio::join!(supervisor, snapshots, sweep_roots(home, now, bound), objects);
+    let (supervisor, snapshots, roots, docker) = tokio::join!(supervisor, snapshots, sweep_roots(home, now, retention, bound), objects);
     let failures = supervisor
         .err()
         .into_iter()
@@ -92,29 +92,51 @@ async fn sweep_home(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), D
     NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))
 }
 
-fn expired(entries: BTreeMap<String, Entry>, now: Timestamp) -> BTreeSet<String> {
-    let retention = SignedDuration::from_mins(HOUSEKEEPING_MINUTES.into());
-    entries.into_iter().filter_map(|(key, entry)| entry.ended(now, retention).then_some(key)).collect()
-}
-
-async fn sweep_roots(home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), NEVec<ImageError>> {
+async fn sweep_roots(home: EngineHome<'_>, now: Timestamp, retention: SignedDuration, bound: NonZero<usize>) -> Result<(), NEVec<ImageError>> {
     let folder = home.path(Location::Directory(Directory::Roots));
-    let entries = read_entries(folder.clone(), FileType::is_file, |record| if record.file_name().is_some_and(|name| name.as_bytes().starts_with(b".")) { Ok(None) } else { Ok(Some(fs_err::exists(OsStr::from_bytes(&fs_err::read(record)?))?)) })
-    .await?;
-    let deleted = expired(entries, now);
+    let (deleted, read_failures) = task::spawn_blocking(move || -> Result<(Vec<PathBuf>, Vec<ImageError>), ImageError> {
+        let listed = match fs_err::read_dir(&folder) {
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+            listed => listed?,
+        };
+        let outcomes = listed.filter_map(|read| {
+            let judged: Result<Option<PathBuf>, ImageError> = (|| {
+                let item = read?;
+                item.file_type()?
+                    .is_file()
+                    .then(|| item.path())
+                    .map(|path| {
+                        let standing = (!item.file_name().as_bytes().starts_with(b"."))
+                            .then(|| -> io::Result<bool> { fs_err::exists(OsStr::from_bytes(&fs_err::read(&path)?)) })
+                            .transpose()?;
+                        Ok(Entry::read(&path, standing)?.ended(now, retention).then_some(path))
+                    })
+                    .transpose()
+                    .map(Option::flatten)
+            })();
+            match judged {
+                Err(ImageError::Io(absent)) if absent.kind() == io::ErrorKind::NotFound => None,
+                other => other.transpose(),
+            }
+        });
+        Ok(outcomes.partition_result())
+    })
+    .await
+    .map_err(|source| ImageError::Io(source.into()))??;
     tracing::info!(roots = deleted.len(), "clearing expired root records");
-    let failures = stream::iter(deleted)
-        .map(async |root| fs_err::tokio::remove_file(folder.join(root)).await)
+    let removals = stream::iter(deleted)
+        .map(async |path| fs_err::tokio::remove_file(path).await)
         .buffered(bound.get())
         .filter_map(async |removed| removed.err().filter(|error| error.kind() != io::ErrorKind::NotFound).map(ImageError::from))
-        .collect()
+        .collect::<Vec<_>>()
         .await;
-    NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+    NEVec::try_from_vec(read_failures.into_iter().chain(removals).collect()).map_or(Ok(()), Err)
 }
 
 async fn sweep_docker(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
     let (mut seen, unread) = observe_expiry(docker, home, bound).await?;
-    let (records, unrenewed): (Vec<_>, Vec<_>) = stream::iter(renewing(&seen.containers))
+    let eligible = renewing(&seen.containers).filter(|&(_, id)| !seen.unread_deadlines.contains(id));
+    let (records, unrenewed): (Vec<_>, Vec<_>) = stream::iter(eligible)
         .map(async |(container, id)| {
             renewed(docker, &home.path(Location::Deadline { id }), container, now).await.map(|record| record.map(|record| (id.to_owned(), record))).map_err(|failure| (id, failure))
         })

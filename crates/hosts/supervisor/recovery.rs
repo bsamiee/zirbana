@@ -109,22 +109,28 @@ impl Intent {
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
-                .collect::<Validated<Vec<_>, _>>()
+                .collect::<Validated<(), _>>()
                 .ok()
-                .map(drop)
         };
         match self.phase {
             Phase::Applying => {
                 stream::iter(&running)
                     .then(async |(scope, unit, active): &(Scope, &Unit, bool)| match (*active, os(on)) {
-                        (true, Os::Linux) => invocation(*scope, &["stop", "--", &target(unit)], &[0, 5]).await,
+                        (true, Os::Linux) => {
+                            let service = format!("{}.service", self.name);
+                            let timer = unit.timer.then(|| format!("{}.timer", self.name));
+                            let mut arguments = vec!["stop", "--"];
+                            arguments.extend(timer.as_deref());
+                            arguments.push(&service);
+                            invocation(*scope, &arguments, &[0, 5]).await
+                        }
                         (true, Os::Macos) => launchd::stop(*scope, &self.name).await,
                         (false, _) => Ok(()),
                     })
                     .collect::<Vec<_>>()
                     .await
                     .into_iter()
-                    .collect::<Validated<Vec<_>, _>>()
+                    .collect::<Validated<(), _>>()
                     .ok()?;
                 apply(operation).await?;
                 stream::iter(&running)
@@ -134,7 +140,7 @@ impl Intent {
                             if unit.active {
                                 let unit = target(unit);
                                 reset(on, *scope, &unit, true).await?;
-                                invocation(*scope, &["start", "--", &unit], &[0]).await
+                                invocation(*scope, &["start", "--", &unit], &[0, 5]).await
                             } else {
                                 Ok(())
                             }
@@ -142,15 +148,17 @@ impl Intent {
                         (true, Os::Macos) if unit.active => {
                             let files = unit.paths.iter().filter(|path| Kind::of(path) == Some(Kind::List)).map(PathBuf::as_path);
                             let held = contents(on, *scope, files).await?;
-                            let path = held.first_key_value().ok_or_else(|| SupervisorError::ForeignReceipt { path: file.clone() })?.0;
-                            launchd::resume(*scope, path).await
+                            match held.first_key_value() {
+                                Some((path, _)) => launchd::resume(*scope, path).await,
+                                None => Ok(()),
+                            }
                         }
                         _ => Ok(()),
                     })
                     .collect::<Vec<_>>()
                     .await
                     .into_iter()
-                    .collect::<Validated<Vec<_>, _>>()
+                    .collect::<Validated<(), _>>()
                     .ok()?;
             }
             Phase::Preparing | Phase::Staging | Phase::Applied => apply(operation).await?,
@@ -227,9 +235,10 @@ pub(crate) async fn pending(on: Endpoint<'_>, home: &Path, prefix: &str) -> Resu
 
 pub(crate) async fn recover(on: Endpoint<'_>, home: &Path, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<SupervisorError>> {
     let published = published(on, home, prefix).await?;
+    let parallel = match os(on) { Os::Linux => 1, Os::Macos => bound.get() };
     let failed = stream::iter(published)
         .map(async |(file, bytes, owner)| intent(on, home, &file, &bytes, owner)?.settle(on, file, owner).await)
-        .buffer_unordered(bound.get())
+        .buffered(parallel)
         .filter_map(async |result| result.err())
         .flat_map(stream::iter)
         .collect::<Vec<_>>()
@@ -254,11 +263,11 @@ pub(crate) async fn reconcile(on: Endpoint<'_>, home: &Path, name: &str, changes
                 },
             });
             let timer = stated.iter().any(|path| Kind::of(path) == Some(Kind::Timer));
-            let links = match (os(on), timer) {
-                (Os::Linux, true) => timer_paths(&folder(Os::Linux, scoped), name).last(),
-                (platform, _) => link(platform, scoped, name),
+            let extras = match (os(on), timer) {
+                (Os::Linux, true) => timer_paths(&folder(Os::Linux, scoped), name).chain([scoped.path(Location::Environment { name })]).collect(),
+                (platform, _) => link(platform, scoped, name).into_iter().collect::<Vec<_>>(),
             };
-            let paths = stated.into_iter().chain(links).chain([uploads]).collect();
+            let paths = stated.into_iter().chain(extras).chain([uploads]).collect();
             (scope, Unit { active, timer, paths })
         })
         .collect::<BTreeMap<_, _>>();
@@ -296,12 +305,26 @@ pub(crate) async fn reconcile(on: Endpoint<'_>, home: &Path, name: &str, changes
                 _ => false,
             };
             let recovery = match (on, outcome.as_ref()) {
-                (_, Ok(())) => pending.settle(on, journal.clone(), owner).await.map(|()| true),
                 (Endpoint::Machine(connection), Err(errors)) if errors.iter().any(transport) => match connection.reconnect().await {
                     Ok(fresh) => settle(Endpoint::Machine(&fresh)).await,
                     Err(error) => Err(NEVec::new(SupervisorError::from(error))),
                 },
-                (_, Err(_)) => settle(on).await,
+                (_, result) => {
+                    let settled = match result {
+                        Ok(()) => pending.settle(on, journal.clone(), owner).await.map(|()| true),
+                        Err(_) => settle(on).await,
+                    };
+                    match (on, settled) {
+                        (Endpoint::Machine(connection), Err(mut errors)) if errors.iter().any(transport) => match connection.reconnect().await {
+                            Ok(fresh) => settle(Endpoint::Machine(&fresh)).await,
+                            Err(error) => {
+                                errors.extend([SupervisorError::from(error)]);
+                                Err(errors)
+                            }
+                        },
+                        (_, settled) => settled,
+                    }
+                }
             };
             match (outcome, recovery) {
                 (_, Ok(true)) => Ok(()),

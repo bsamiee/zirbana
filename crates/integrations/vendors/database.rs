@@ -132,6 +132,7 @@ impl ClusterSpec<'_> {
     }
 
     pub async fn create(&self, accounts: &Accounts, attempt: Uuid) -> Result<Cluster, VendorsError> {
+        self.storage()?;
         let api = accounts.digitalocean(self.name)?;
         match self.locate(&api, attempt).await? {
             Some(current) => Ok(current.cluster),
@@ -145,6 +146,7 @@ impl ClusterSpec<'_> {
     }
 
     pub async fn resize(&self, accounts: &Accounts, expected: &Cluster, attempt: Uuid) -> Result<(), VendorsError> {
+        self.storage()?;
         let api = accounts.digitalocean(self.name)?;
         let current = self.find(&api, expected.id, attempt).await?.ok_or_else(|| self.refuse("the recorded cluster is absent"))?;
         let current = current.cluster;
@@ -187,10 +189,11 @@ impl ClusterSpec<'_> {
 
         let api = accounts.digitalocean(self.name)?;
         let Response { database } = api.get::<Response<Connections>>(["databases", &expected.id.to_string()], &[]).await?;
-        self.owned(&database.native, attempt)?;
-        (database.native.cluster.id == expected.id).then_some(()).ok_or_else(|| self.refuse("the connection response identifies a different cluster"))?;
+        self.verify(&database.native, expected.id, attempt)?;
         let NativeConnection { endpoint, user, password, database } =
-            if private { database.private_connection } else { database.connection }.ok_or_else(|| self.refuse("the selected connection is not available"))?;
+            if private { database.private_connection } else { database.connection }
+                .filter(|native| usable(&native.endpoint))
+                .ok_or_else(|| self.refuse("the selected connection is not available"))?;
         Ok(Connection { endpoint, user, password, database })
     }
 
@@ -219,12 +222,18 @@ impl ClusterSpec<'_> {
         }
 
         #[derive(Serialize)]
-        struct Request<'input> {
-            name: &'input str,
+        struct Settings<'input> {
             mode: &'static str,
             db: &'input str,
             user: &'input str,
             size: NonZero<u32>,
+        }
+
+        #[derive(Serialize)]
+        struct CreatePool<'input> {
+            name: &'input str,
+            #[serde(flatten)]
+            settings: Settings<'input>,
         }
 
         (self.engine == Engine::Postgres).then_some(()).ok_or_else(|| self.refuse("connection pools require a PostgreSQL cluster"))?;
@@ -233,8 +242,9 @@ impl ClusterSpec<'_> {
         let id = expected.id.to_string();
         let key = Uuid::new_v5(&attempt, format!("{}\0{}", desired.database, desired.user).as_bytes());
         let name = format!("pool-{}", key.simple());
-        let settings = Request { name: &name, mode: "transaction", db: desired.database, user: desired.user, size: desired.size };
-        let matches = |pool: &Pool| pool.name == name && pool.mode == settings.mode && pool.db == settings.db && pool.user.as_deref() == Some(settings.user);
+        let mode = "transaction";
+        let settings = Settings { mode, db: desired.database, user: desired.user, size: desired.size };
+        let matches = |pool: &Pool| pool.name == name && pool.mode == mode && pool.db == desired.database && pool.user.as_deref() == Some(desired.user);
         let pool = match api.find::<Answer>(["databases", &id, "pools", &name]).await? {
             Some(Answer { pool }) if matches(&pool) => {
                 if pool.size != desired.size {
@@ -244,15 +254,26 @@ impl ClusterSpec<'_> {
             }
             Some(_) => return Err(self.refuse("the pool points to another database, role, or mode")),
             None => {
-                let Answer { pool } = api.write(Method::POST, ["databases", &id, "pools"], &settings).await?;
-                matches(&pool).then_some(pool).ok_or_else(|| self.refuse("the provider returned a different pool").unconfirmed())?
+                let Answer { pool } = api.write(Method::POST, ["databases", &id, "pools"], &CreatePool { name: &name, settings }).await?;
+                (matches(&pool) && pool.size == desired.size).then_some(pool).ok_or_else(|| self.refuse("the provider returned a different pool").unconfirmed())?
             }
         };
-        let address = if desired.private { pool.private_connection } else { pool.connection }.ok_or_else(|| self.refuse("the pool has no connection on the selected network"))?;
-        Ok((address.endpoint, address.database.unwrap_or(pool.name)))
+        let address = if desired.private { pool.private_connection } else { pool.connection }
+            .filter(|address| usable(&address.endpoint))
+            .ok_or_else(|| self.refuse("the pool has no connection on the selected network"))?;
+        Ok((address.endpoint, address.database.filter(|database| !database.is_empty()).unwrap_or(pool.name)))
     }
 
     const fn capacity(&self) -> Capacity<'_> { Capacity { size: self.size, num_nodes: self.nodes, storage_size_mib: self.storage_mib } }
+
+    fn storage(&self) -> Result<(), VendorsError> {
+        (self.engine == Engine::Postgres || self.storage_mib.is_none()).then_some(()).ok_or_else(|| self.refuse("custom storage size requires a PostgreSQL cluster"))
+    }
+
+    fn verify(&self, native: &Native, id: Uuid, attempt: Uuid) -> Result<(), VendorsError> {
+        (native.cluster.id == id).then_some(()).ok_or_else(|| self.refuse("the cluster ID changed"))?;
+        self.owned(native, attempt)
+    }
 
     fn matches(&self, native: &Native) -> bool {
         native.cluster.name == self.name
@@ -279,14 +300,13 @@ impl ClusterSpec<'_> {
     async fn find(&self, api: &Api, id: Uuid, attempt: Uuid) -> Result<Option<Native>, VendorsError> {
         api.find::<Response<Native>>(["databases", &id.to_string()])
             .await?
-            .map(|Response { database }| {
-                (database.cluster.id == id).then_some(()).ok_or_else(|| self.refuse("the cluster ID changed"))?;
-                self.owned(&database, attempt).map(|()| database)
-            })
+            .map(|Response { database }| self.verify(&database, id, attempt).map(|()| database))
             .transpose()
     }
 
     fn refuse(&self, reason: &'static str) -> VendorsError { VendorsError::Configuration { provider: Provider::Digitalocean, resource: self.name.to_owned(), reason } }
 }
+
+const fn usable(endpoint: &Endpoint) -> bool { !endpoint.host.is_empty() && endpoint.port != 0 }
 
 fn tag(attempt: Uuid) -> String { format!("database-{}", attempt.simple()) }

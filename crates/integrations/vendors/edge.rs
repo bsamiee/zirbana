@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hickory_resolver::proto::rr::rdata::CNAME;
@@ -78,7 +79,7 @@ struct TunnelCreation<'zone> {
     config_src: Source,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct Configuration {
     #[serde(default)]
     ingress: Vec<Ingress>,
@@ -98,7 +99,8 @@ struct Ingress {
 #[derive(Deserialize)]
 struct ConfigurationVersion {
     version: u64,
-    config: Configuration,
+    #[serde(default)]
+    config: Option<Configuration>,
 }
 
 // --- [CACHE_RULES] ---------------------------------------------------------------------
@@ -140,7 +142,7 @@ struct Rule {
 
 impl Rule {
     fn cached(host: &Name, owner: &str) -> Result<Self, VendorsError> {
-        let domain = host.to_ascii();
+        let domain = host.to_ascii().to_ascii_lowercase();
         let hostname = domain.trim_end_matches('.');
         let quoted = serde_json::to_string(hostname).map_err(|source| failed("quote a cache rule host", source))?;
         Ok(Self {
@@ -182,17 +184,17 @@ impl Client {
     pub const fn account(&self) -> Uuid { self.account }
 
     pub async fn tunnel(&self, name: &str, intent: TunnelIntent) -> Result<Tunnel, VendorsError> {
+        let account = self.account.simple().to_string();
         if let TunnelIntent::Use(id) = intent {
-            let account = self.account.simple().to_string();
             let found = answer::<RemoteTunnel>(self.request(Method::GET, &["accounts", &account, "cfd_tunnel", &id.to_string()])?).await?.0;
             return self.owned(&found, |tunnel| tunnel.id == id && tunnel.name == name);
         }
         match (self.find(name).await?, intent) {
             (Some(tunnel), TunnelIntent::Resume) => Ok(tunnel),
             (None, _) => {
-                let account = self.account.simple().to_string();
                 let request = self.request(Method::POST, &["accounts", &account, "cfd_tunnel"])?.json(&TunnelCreation { name, config_src: Source::Cloudflare });
-                self.owned(&answer::<RemoteTunnel>(request).await?.0, |tunnel| tunnel.name == name)
+                let (created, _) = answer::<RemoteTunnel>(request).await.map_err(VendorsError::mutation)?;
+                self.owned(&created, |tunnel| tunnel.name == name).map_err(VendorsError::unconfirmed)
             }
             _ => Err(failed("acquire a Cloudflare Tunnel", format!("a tunnel already uses the name {name} in account {}", self.account))),
         }
@@ -219,8 +221,8 @@ impl Client {
         match answer::<RemoteTunnel>(self.tunnel_request(Method::DELETE, tunnel, &[])?).await {
             Ok((found, _)) if found.id == tunnel.id && found.deleted_at.is_some() => Ok(()),
             Err(VendorsError::Answered { status: StatusCode::NOT_FOUND, .. }) => Ok(()),
-            Ok(_) => Err(VendorsError::AuthorityChanged),
-            Err(source) => Err(source),
+            Ok(_) => Err(VendorsError::AuthorityChanged.unconfirmed()),
+            Err(source) => Err(source.mutation()),
         }
     }
 
@@ -231,12 +233,23 @@ impl Client {
 
     pub async fn configure(&self, tunnel: &Tunnel, origins: &BTreeMap<Name, Url>) -> Result<u64, VendorsError> {
         let current = answer::<ConfigurationVersion>(self.tunnel_request(Method::GET, tunnel, &["configurations"])?).await?.0;
-        let mut wanted =
-            origins.iter().map(|(host, origin)| (host.to_ascii().trim_end_matches('.').to_ascii_lowercase(), origin.as_str().trim_end_matches('/').to_owned())).collect::<BTreeMap<_, _>>();
+        let current_config = current.config.unwrap_or_default();
+        let mut wanted = BTreeMap::<String, String>::new();
+        for (host, origin) in origins {
+            let key = host.to_ascii().trim_end_matches('.').to_ascii_lowercase();
+            let value = origin.as_str().trim_end_matches('/').to_owned();
+            match wanted.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
+                Entry::Occupied(existing) if *existing.get() == value => {}
+                Entry::Occupied(existing) => return Err(failed("change the Cloudflare Tunnel ingress", format!("several origins target {}", existing.key()))),
+            }
+        }
         let mut replaced = BTreeSet::new();
-        let mut ingress = current.config.ingress.clone();
+        let mut ingress = current_config.ingress.clone();
         for route in &mut ingress {
-            let Some(hostname) = route.hostname.as_deref().map(str::to_ascii_lowercase).filter(|_| route.options.get("path").is_none_or(Value::is_null)) else {
+            let Some(hostname) = route.hostname.as_deref().map(|name| name.trim_end_matches('.').to_ascii_lowercase()).filter(|_| route.options.get("path").is_none_or(Value::is_null)) else {
                 continue;
             };
             match (wanted.remove(&hostname), replaced.contains(&hostname)) {
@@ -249,12 +262,14 @@ impl Client {
             }
         }
         let insertion = ingress.iter().position(|route| route.hostname.as_deref().is_none_or(|name| name.starts_with("*."))).unwrap_or(ingress.len());
-        ingress.splice(insertion..insertion, wanted.into_iter().map(|(hostname, service)| Ingress { hostname: Some(hostname), service, options: Map::new() }));
+        let mut added = wanted.into_iter().collect::<Vec<_>>();
+        added.sort_by(|(left, _), (right, _)| (left.starts_with("*."), core::cmp::Reverse(left.len()), left).cmp(&(right.starts_with("*."), core::cmp::Reverse(right.len()), right)));
+        ingress.splice(insertion..insertion, added.into_iter().map(|(hostname, service)| Ingress { hostname: Some(hostname), service, options: Map::new() }));
         if ingress.last().is_none_or(|route| route.hostname.is_some() || route.options.get("path").is_some_and(|path| !path.is_null())) {
             ingress.push(Ingress { hostname: None, service: "http_status:404".to_owned(), options: Map::new() });
         }
-        let desired = Configuration { ingress, settings: current.config.settings.clone() };
-        if current.config == desired {
+        let desired = Configuration { ingress, settings: current_config.settings.clone() };
+        if current_config == desired {
             Ok(current.version)
         } else {
             #[derive(Serialize)]
@@ -265,7 +280,7 @@ impl Client {
             let update = Update { config: desired };
             let request = self.tunnel_request(Method::PUT, tunnel, &["configurations"])?.json(&update);
             let (reply, _) = answer::<ConfigurationVersion>(request).await.map_err(VendorsError::mutation)?;
-            (reply.config == update.config)
+            (reply.config.as_ref() == Some(&update.config))
                 .then_some(reply.version)
                 .ok_or_else(|| failed("observe the Cloudflare Tunnel ingress", format!("{} did not report the applied ingress settings", tunnel.id)).unconfirmed())
         }
@@ -278,7 +293,10 @@ impl Client {
             (None, Cache::Retire) => return Ok(None),
             (None, Cache::RespectOrigin) => self.create_ruleset().await?,
         };
-        let matching = |rule: &&Rule| rule.reference == desired.reference || rule.expression == desired.expression;
+        let matching = |rule: &Rule| {
+            rule.reference.as_deref().zip(desired.reference.as_deref()).is_some_and(|(found, expected)| found.eq_ignore_ascii_case(expected))
+                || rule.expression.eq_ignore_ascii_case(&desired.expression)
+        };
         let matching_rules = state.rules.iter().filter(|rule| matching(rule)).collect::<Vec<_>>();
         let request = match (matching_rules.as_slice(), wanted) {
             ([rule], Cache::Retire) if rule.reference == desired.reference && rule.description == desired.description => {
@@ -297,12 +315,20 @@ impl Client {
             ([], Cache::RespectOrigin) => self.request(Method::POST, &["zones", &self.zone, "rulesets", &state.id, "rules"])?.json(&desired),
             _ => return Err(failed("change a Cloudflare cache rule", format!("unrelated cache rules already match {host}"))),
         };
-        let (applied, _) = answer::<Ruleset>(request).await?;
-        let id = applied.rules.iter().find(|rule| rule.reference == desired.reference && rule.description == desired.description).and_then(|rule| rule.id.clone());
-        match (wanted, id) {
+        let applied = match answer::<Ruleset>(request).await {
+            Ok((applied, _)) => applied,
+            Err(VendorsError::Answered { status: StatusCode::NOT_FOUND, .. }) if wanted == Cache::Retire => return Ok(None),
+            Err(source) => return Err(source.mutation()),
+        };
+        let matched = applied.rules.iter().find(|rule| rule.reference == desired.reference && rule.description == desired.description);
+        match (wanted, matched) {
             (Cache::Retire, None) => Ok(None),
-            (Cache::RespectOrigin, Some(rule)) => Ok(Some(CacheReceipt { ruleset: applied.id, rule, version: applied.version })),
-            _ => Err(failed("observe the Cloudflare cache rule mutation", format!("the cache policy for {host} differs from its request"))),
+            (Cache::RespectOrigin, Some(rule)) if rule.enabled == desired.enabled && rule.action == desired.action && rule.expression == desired.expression => rule
+                .id
+                .clone()
+                .map(|id| Some(CacheReceipt { ruleset: applied.id, rule: id, version: applied.version }))
+                .ok_or_else(|| failed("observe the Cloudflare cache rule mutation", format!("the cache rule for {host} returned no ID")).unconfirmed()),
+            _ => Err(failed("observe the Cloudflare cache rule mutation", format!("the cache policy for {host} differs from its request")).unconfirmed()),
         }
     }
 
@@ -333,9 +359,9 @@ impl Client {
         let request = self.request(Method::POST, &["zones", &self.zone, "rulesets"])?.json(&serde_json::json!({
             "name": "Cache rules", "kind": "zone", "phase": "http_request_cache_settings", "rules": [],
         }));
-        match answer::<Ruleset>(request).await {
+        match answer::<Ruleset>(request).await.map_err(VendorsError::mutation) {
             Ok((ruleset, _)) => Ok(ruleset),
-            Err(source) if source.status() == Some(StatusCode::CONFLICT) => self.ruleset().await?.ok_or(source),
+            Err(source) if matches!(source.status(), Some(StatusCode::CONFLICT | StatusCode::BAD_REQUEST)) => self.ruleset().await?.ok_or(source),
             Err(source) => Err(source),
         }
     }

@@ -99,7 +99,7 @@ pub async fn sample<'probe>(history: &History, sample: Sample<'probe>) -> Result
 }
 
 pub async fn objective<'probe>(history: &History, probe: Probe<'probe>, objective: &Objective, through: Timestamp, evaluated_at: Timestamp) -> Result<Report<'probe>, Failure> {
-    (through <= evaluated_at).then_some(()).ok_or(zirbana_metrics::error::HistoryFailure::Times { since: evaluated_at, until: through })?;
+    (through <= evaluated_at).then_some(()).ok_or(zirbana_metrics::error::HistoryFailure::Times { since: through, until: evaluated_at })?;
     let readings = history.probes(evaluated_at, objective.evidence(through), probe).await?;
     Ok(Report { probe, evaluated_at, through, evidence: objective.report(readings, through) })
 }
@@ -111,6 +111,7 @@ pub async fn notify(history: &History, endpoint: Url, timeout: Duration, rule: A
         window: Duration,
         cadence: u128,
     }
+    matches!(endpoint.scheme(), "http" | "https").then_some(()).ok_or(zirbana_metrics::availability::DeclarationError::Endpoint)?;
     let evidence = &report.evidence;
     let declared = Declared { target: evidence.target, window: evidence.window, cadence: evidence.every.as_nanos() };
     let identity = serde_json::to_string(&(&report.probe, endpoint.as_str(), declared, rule))?;
@@ -118,8 +119,10 @@ pub async fn notify(history: &History, endpoint: Url, timeout: Duration, rule: A
     if let Some(firing) = firing {
         history.advance_alert(&identity, report.through, firing, &serde_json::to_string(report)?).await?;
     }
+    let Some(first) = history.pending_alert(&identity).await? else { return Ok(()) };
     let client = direct(Client::builder()).build()?;
-    while let Some(notification) = history.pending_alert(&identity).await? {
+    let mut pending = Some(first);
+    while let Some(notification) = pending {
         let status = client
             .post(endpoint.clone())
             .timeout(timeout)
@@ -132,6 +135,7 @@ pub async fn notify(history: &History, endpoint: Url, timeout: Duration, rule: A
             .status();
         status.is_success().then_some(()).ok_or(Failure::Webhook(status))?;
         history.acknowledge_alert(notification.sequence).await?;
+        pending = history.pending_alert(&identity).await?;
     }
     Ok(())
 }

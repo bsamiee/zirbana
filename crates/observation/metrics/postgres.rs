@@ -133,19 +133,32 @@ struct Archives {
 }
 
 impl Postgres {
+    const MODERN: u32 = 190_000;
     pub const QUERY: &str = concat!(include_str!("postgres/modern.sql"), include_str!("postgres.sql"));
     const LEGACY: &str = concat!(include_str!("postgres/legacy.sql"), include_str!("postgres.sql"));
+
+    #[must_use]
+    pub const fn query(server_version_num: u32) -> &'static str {
+        match server_version_num {
+            Self::MODERN.. => Self::QUERY,
+            _ => Self::LEGACY,
+        }
+    }
+
+    #[must_use]
+    pub fn psql() -> String {
+        format!("SELECT :SERVER_VERSION_NUM >= {} AS modern \\gset\n\\if :modern\n{};\n\\else\n{};\n\\endif\n", Self::MODERN, Self::QUERY, Self::LEGACY)
+    }
 
     pub async fn observe(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
         let current = match connection.server_version_num() {
             Some(version) => version,
-            None => sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::integer").fetch_one(&mut *connection).await?.unsigned_abs(),
+            None => {
+                let version = sqlx::query_scalar::<_, i32>("SELECT current_setting('server_version_num')::integer").fetch_one(&mut *connection).await?;
+                u32::try_from(version).map_err(|error| sqlx::Error::ColumnDecode { index: "server_version_num".to_owned(), source: Box::new(error) })?
+            }
         };
-        let query = match current {
-            190_000.. => Self::QUERY,
-            _ => Self::LEGACY,
-        };
-        sqlx::query_scalar::<_, Json<Self>>(query).fetch_one(connection).await.map(|Json(sample)| sample)
+        sqlx::query_scalar::<_, Json<Self>>(Self::query(current)).fetch_one(connection).await.map(|Json(sample)| sample)
     }
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> { crate::records::decode_json(bytes) }
@@ -189,6 +202,8 @@ impl fmt::Display for Postgres {
             .try_for_each(|(name, bytes)| bytes.map_or(Ok(()), |bytes| writeln!(f, "  WAL {name} {bytes} B")))?;
         self.senders.iter().try_for_each(|sender| {
             write!(f, "  WAL sender {} ({})", sender.application, sender.pid)?;
+            sender.state.as_deref().map(|state| write!(f, " · {state}")).transpose()?;
+            sender.sync_state.as_deref().map(|sync| write!(f, " · {sync}")).transpose()?;
             sender.replay_lag_bytes.map(|bytes| write!(f, " · {bytes} B behind")).transpose()?;
             sender.replay_lag_ms.map(|elapsed| write!(f, " · {elapsed} ms replay lag")).transpose()?;
             writeln!(f)
@@ -196,7 +211,20 @@ impl fmt::Display for Postgres {
         self.roles.iter().try_for_each(|account| {
             writeln!(f, "  {}/{} · {} connections, {} active, {} idle in transaction", account.database, account.username, account.clients, account.active, account.idle_in_transaction)
         })?;
-        self.archives.as_ref().and_then(|archive| archive.last_archive).map(|at| writeln!(f, "  Last WAL archive {at}")).transpose()?;
+        self.archives
+            .as_ref()
+            .map(|archive| -> fmt::Result {
+                archive.last_archive.map(|at| writeln!(f, "  Last WAL archive {at}")).transpose()?;
+                (archive.failed > 0 || archive.last_failure.is_some())
+                    .then(|| -> fmt::Result {
+                        write!(f, "  WAL archive failures · {}", archive.failed)?;
+                        archive.last_failure.map(|at| write!(f, " · last {at}")).transpose()?;
+                        writeln!(f)
+                    })
+                    .transpose()?;
+                Ok(())
+            })
+            .transpose()?;
         writeln!(f, "  Maintenance · {} vacuums, {} repacks, {} index builds, {} base backups", self.vacuums, self.repacks, self.index_builds, self.backups)
     }
 }
@@ -269,30 +297,36 @@ impl Postgres {
             });
             let states: [(_, fn(&RoleActivity) -> u64); 3] = [("all", |role| role.clients), ("active", |role| role.active), ("idle_in_transaction", |role| role.idle_in_transaction)];
             let roles = series("postgresql.role.connections", "{connection}");
-            let roles = roles.metric(
-                self.roles
-                    .iter()
-                    .flat_map(|role| {
-                        states.into_iter().map(move |(state, read)| {
-                            roles.point(
-                                number(read(role)),
-                                [KeyValue::new(DB_NAMESPACE, role.database.clone()), KeyValue::new("postgresql.role", role.username.clone()), KeyValue::new("postgresql.connection.state", state)],
-                            )
-                        })
-                    })
-                    .collect(),
-                None,
-            );
+            let roles = self
+                .complete_activity
+                .then(|| {
+                    roles.metric(
+                        self.roles
+                            .iter()
+                            .flat_map(|role| {
+                                states.into_iter().map(move |(state, read)| {
+                                    roles.point(
+                                        number(read(role)),
+                                        [KeyValue::new(DB_NAMESPACE, role.database.clone()), KeyValue::new("postgresql.role", role.username.clone()), KeyValue::new("postgresql.connection.state", state)],
+                                    )
+                                })
+                            })
+                            .collect(),
+                        None,
+                    )
+                })
+                .flatten();
             let replicas: [(_, _, fn(&Sender) -> Option<u64>); 4] = [
                 ("postgresql.replication.write_lag", "ms", |sender| sender.write_lag_ms),
                 ("postgresql.replication.flush_lag", "ms", |sender| sender.flush_lag_ms),
                 ("postgresql.replication.replay_lag", "ms", |sender| sender.replay_lag_ms),
                 ("postgresql.replication.replay_backlog", "By", |sender| sender.replay_lag_bytes),
             ];
+            let senders = if self.complete_activity { self.senders.as_slice() } else { &[] };
             let replicas = replicas.into_iter().filter_map(move |(name, unit, read)| {
                 let metric = series(name, unit);
                 metric.metric(
-                    self.senders
+                    senders
                         .iter()
                         .filter_map(|sender| {
                             Some(metric.point(
@@ -314,11 +348,14 @@ impl Postgres {
                 .into_iter()
                 .filter_map(move |(name, unit, value)| series(name, unit).since(wal.reset).reading(number(value), Some(true)))
             });
+            let observed = self.time;
+            let archive_age = move |at: Option<Timestamp>| at.filter(|stamp| *stamp <= observed).map(|stamp| observed.duration_since(stamp).unsigned_abs().as_secs());
             let archives = self.archives.iter().flat_map(move |archive| {
                 [
                     ("postgresql.archiver.archived", "{segment}", Some(archive.archived), Some(true)),
                     ("postgresql.archiver.failed", "{segment}", Some(archive.failed), Some(true)),
-                    ("postgresql.archiver.last_archive_age", "s", archive.last_archive.filter(|at| *at <= self.time).map(|at| self.time.duration_since(at).unsigned_abs().as_secs()), None),
+                    ("postgresql.archiver.last_archive_age", "s", archive_age(archive.last_archive), None),
+                    ("postgresql.archiver.last_failure_age", "s", archive_age(archive.last_failure), None),
                 ]
                 .into_iter()
                 .filter_map(move |(name, unit, value, kind)| series(name, unit).since(kind.and(archive.reset)).reading(number(value?), kind))

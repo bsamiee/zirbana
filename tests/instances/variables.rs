@@ -1,4 +1,5 @@
 use core::assert_matches;
+use core::net::Ipv6Addr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
@@ -136,7 +137,7 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
     let bucket = Name::try_new("object-storage-app-shop-assets")?;
     let ports = loopback(&[(5432, 40_001), (6432, 40_002)]);
     let billing_ports = loopback(&[(5432, 41_001), (6432, 41_002)]);
-    let private_hosts = BTreeMap::from([(instance.clone(), "fd00:30::8".parse().unwrap())]);
+    let private_hosts = BTreeMap::from([(instance.clone(), Ipv6Addr::new(0xfd00, 0x30, 0, 0, 0, 0, 0, 8).into())]);
     let hosted = HostedEndpoint {
         host: url::Host::Domain("write.postgres.example".to_owned()),
         port: const { NonZero::new(15432).unwrap() },
@@ -193,8 +194,8 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
             "true",
         ),
     ];
-    for (endpoint, access, host, port, direct, pooled, reader, sslmode, tls) in cases {
-        records.get_mut(&instance).expect("shop database record").endpoint = endpoint;
+    for (endpoint, access, host, port, direct, pooled, reader_address, sslmode, tls) in cases {
+        records.get_mut(&instance).ok_or(Failure::Missing("shop database record"))?.endpoint = endpoint;
         let values = bindings.connect(&document, shop, &records, access, &BTreeMap::new()).map_err(Failure::Bindings)?;
         let want = [
             ("ZIRBANA_ASSETS_ENDPOINT", "https://account.r2.example".to_owned()),
@@ -212,7 +213,7 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
             ("ZIRBANA_DB_DATABASE", "shop_db".to_owned()),
             ("ZIRBANA_DB_TLS", tls.to_owned()),
             ("ZIRBANA_DB_POOL_URL", format!("postgresql://shop_db:writer%2Fkey@{pooled}?sslmode={sslmode}")),
-            ("ZIRBANA_DB_READ_URL", format!("postgresql://shop_db_read:reader%40key@{reader}/shop_db?sslmode={sslmode}")),
+            ("ZIRBANA_DB_READ_URL", format!("postgresql://shop_db_read:reader%40key@{reader_address}/shop_db?sslmode={sslmode}")),
             ("ZIRBANA_DB_URL", format!("postgresql://shop_db:writer%2Fkey@{direct}/shop_db?sslmode={sslmode}")),
         ];
         let got = values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())).counts();
@@ -221,7 +222,7 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
     let billing = bindings.connect(&document, billing, &records, Access::Loopback, &BTreeMap::new());
     assert_matches!(billing, Err(refusals) if matches!(
         refusals.as_ref().as_slice(),
-        [PlanError::Unlogged { instance, spelling }] if instance == &sibling && spelling == "billing_db_read"
+        [PlanError::Unlogged { instance: target, spelling }] if target == &sibling && spelling == "billing_db_read"
     ));
     Ok(())
 }
@@ -239,16 +240,17 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
     let resources = resolved(&document, Os::Linux).map_err(Failure::Declaration)?;
     let bindings = Bindings::new(&resources.instances);
     let access = Access::Bridge { proxy: None };
+    let observed_host = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7);
     for (processes, host, port, url) in [
         (BTreeMap::new(), "catalog.api", "8080", "http://catalog.api:8080/"),
-        (BTreeMap::from([(target.clone(), "[2001:db8::7]:37001".parse().unwrap())]), "2001:db8::7", "37001", "http://[2001:db8::7]:37001/"),
+        (BTreeMap::from([(target.clone(), (observed_host, 37_001).into())]), "2001:db8::7", "37001", "http://[2001:db8::7]:37001/"),
     ] {
         let values = bindings.connect(&document, app, &BTreeMap::new(), access, &processes).map_err(Failure::Bindings)?;
         let got = values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())).counts();
         let want = [("ZIRBANA_CATALOG_HOST", host), ("ZIRBANA_CATALOG_PORT", port), ("ZIRBANA_CATALOG_URL", url)].into_iter().counts();
         assert_eq!(got, want, "{processes:?}");
     }
-    let missing_port = BTreeMap::from([(target.clone(), "[2001:db8::7]:0".parse().unwrap())]);
+    let missing_port = BTreeMap::from([(target.clone(), (observed_host, 0).into())]);
     assert_matches!(
         bindings.connect(&document, app, &BTreeMap::new(), access, &missing_port),
         Err(faults) if matches!(faults.as_ref().as_slice(), [PlanError::ProcessPort(reference)] if reference == &target)
@@ -319,14 +321,14 @@ fn telemetry_preserves_runtime_configuration_and_release_identity(#[case] source
     let revision = "a6497525-b98e-4637-9ef6-b6b5c6882ddd";
     let deployment = Instrumentation {
         environment: "review, blue=25%",
-        revision: Some(Uuid::parse_str(revision).unwrap()),
+        revision: Some(Uuid::parse_str(revision)?),
         process: Some("portfolio.web"),
         settings: document.telemetry.as_ref(),
         ..instrumentation
     };
     let given = deployment.variables(&app.source);
     let (attributes, variables): (Vec<_>, Vec<_>) = given.iter().partition(|(name, _)| *name == "OTEL_RESOURCE_ATTRIBUTES");
-    let expected = [
+    let expected_variables = [
         ("OTEL_SERVICE_NAME", "portfolio"),
         ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example.net/otlp"),
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
@@ -337,7 +339,7 @@ fn telemetry_preserves_runtime_configuration_and_release_identity(#[case] source
     .into_iter()
     .chain(runtime)
     .counts();
-    assert_eq!(variables.into_iter().map(|(name, value)| (*name, value.as_str())).counts(), expected);
+    assert_eq!(variables.into_iter().map(|(name, value)| (*name, value.as_str())).counts(), expected_variables);
     assert_eq!(
         attributes.into_iter().flat_map(|(_, value)| value.split(',')).counts(),
         [

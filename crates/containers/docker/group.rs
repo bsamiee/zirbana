@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerUpdateBody, Network, Volume};
-use bollard::query_parameters::RemoveContainerOptions;
-use futures::future;
+use bollard::query_parameters::{RemoveContainerOptions, WaitContainerOptions};
+use futures::{TryStreamExt, future};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
@@ -235,9 +236,13 @@ impl ReplacementGroup {
                 }
             }
             for (_, wanted, candidate, _, _, warmed, policy) in &prepared {
-                match warmed {
-                    true => docker.update_container(candidate, ContainerUpdateBody { restart_policy: policy.clone(), ..ContainerUpdateBody::default() }).await.map_err(DockerError::from)?,
-                    false => begun(docker, wanted, candidate).await?,
+                if *warmed {
+                    ready_at(docker, wanted, candidate).await?;
+                    if let Some(restart_policy) = policy {
+                        docker.update_container(candidate, ContainerUpdateBody { restart_policy: Some(restart_policy.clone()), ..ContainerUpdateBody::default() }).await.map_err(DockerError::from)?;
+                    }
+                } else {
+                    begun(docker, wanted, candidate).await?;
                 }
             }
             for (_, wanted, candidate, ..) in &prepared {
@@ -342,12 +347,18 @@ async fn settle(docker: &Docker, project: &Project, prefix: &str, listed: &BTree
     } else if commits.is_empty() {
         let initial = held.iter().all(|(receipt, _)| !receipt.previous());
         let started = held.iter().any(|(receipt, _)| receipt.active());
-        let complete = held.iter().filter(|(receipt, _)| receipt.active()).all(|(receipt, _)| receipt.batch.is_some_and(|(total, _)| total == held.len()));
-        if initial && started && complete {
-            for (receipt, id) in held.iter().filter(|(receipt, _)| receipt.slot == Slot::Incoming).sorted_by_key(|(receipt, _)| receipt.position) {
-                renamed(docker, id, receipt.unit).await?;
+        if initial && started {
+            let distinct = held.iter().map(|(receipt, _)| receipt.position).all_unique() && held.iter().map(|(receipt, _)| receipt.unit).all_unique();
+            if !distinct {
+                return Err(DockerError::Unanswered { subject: prefix.to_owned() }.into());
             }
-            return Ok(());
+            let complete = held.iter().filter(|(receipt, _)| receipt.active()).all(|(receipt, _)| receipt.batch.is_some_and(|(total, _)| total == held.len()));
+            if complete {
+                for (receipt, id) in held.iter().filter(|(receipt, _)| receipt.slot == Slot::Incoming).sorted_by_key(|(receipt, _)| receipt.position) {
+                    renamed(docker, id, receipt.unit).await?;
+                }
+                return Ok(());
+            }
         }
         let ordered = held.iter().sorted_by_key(|(receipt, _)| receipt.position).collect::<Vec<_>>();
         for (_, id) in ordered.iter().rev().copied().filter(|(receipt, _)| matches!(receipt.slot, Slot::Active | Slot::Incoming)) {
@@ -370,7 +381,20 @@ async fn settle(docker: &Docker, project: &Project, prefix: &str, listed: &BTree
 }
 
 async fn remove_predecessors<'id>(docker: &Docker, marker: &str, previous: impl IntoIterator<Item = &'id str>) -> Result<(), NEVec<DockerError>> {
-    let remove = async |id: &str| gone(docker.remove_container(id, Some(RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() })).await).map(drop);
+    let remove = async |id: &str| {
+        let options = RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() };
+        match docker.remove_container(id, Some(options.clone())).await {
+            Err(Error::DockerResponseServerError { status_code: 409, message }) if message.ends_with(" is already in progress") => {
+                let ended = docker.wait_container(id, Some(WaitContainerOptions { condition: "removed".to_owned() })).try_for_each(async |_| Ok(())).await;
+                gone(ended.or_else(|refusal| match refusal {
+                    Error::DockerContainerWaitError { error: _, code: _ } => Ok(()),
+                    other => Err(other),
+                }))?;
+                gone(docker.remove_container(id, Some(options)).await).map(drop)
+            }
+            removal => gone(removal).map(drop),
+        }
+    };
     let removals = future::join_all(previous.into_iter().map(&remove)).await;
     NEVec::try_from_vec(removals.into_iter().filter_map(Result::err).collect()).map_or(Ok(()), Err)?;
     Ok(remove(marker).await?)

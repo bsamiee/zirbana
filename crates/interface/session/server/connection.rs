@@ -1,7 +1,5 @@
 use std::collections::BTreeSet;
-use std::error::Report;
 
-use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use jsonrpsee_types::{ErrorCode, ErrorObjectOwned, Id};
@@ -13,7 +11,7 @@ use tokio::time::{Instant, sleep_until};
 use super::Policy;
 use super::ledger::{Call, Command, Reply};
 use crate::SessionError;
-use crate::wire::{self, Channel, Incoming, Method};
+use crate::wire::{self, Channel, Incoming, Method, Step};
 
 pub(super) async fn serve(id: u64, stream: impl AsyncRead + AsyncWrite + Unpin, dispatch: &mpsc::UnboundedSender<Call>, policy: Policy) -> (u64, Result<(), SessionError>) {
     (id, run(id, Channel::new(stream, policy.frame_limit, 0), dispatch, policy).await)
@@ -30,7 +28,7 @@ async fn run(connection: u64, mut channel: Channel<impl AsyncRead + AsyncWrite +
         let deadline = unheld.into_iter().chain(writing).min();
         let frame = tokio::select! {
             frame = channel.step(reading) => match frame? {
-                Some(Ok(line)) => match wire::incoming(&line) {
+                Step::Received(Ok(line)) => match wire::incoming(&line) {
                     Ok(Incoming::Request(request)) => {
                         let id = request.id.into_owned();
                         let id = if ids.contains(&id) { Id::Null } else { id };
@@ -53,15 +51,15 @@ async fn run(connection: u64, mut channel: Channel<impl AsyncRead + AsyncWrite +
                                 pending.push(async move { (id, receive.await) });
                                 None
                             }
-                            Err(error) => Some(reply(&id, Err(&error), policy)?),
+                            Err(error) => Some(wire::refusal(&id, &error, policy.frame_limit)?),
                         }
                     }
                     Ok(Incoming::Notification(_)) => None,
-                    Err((id, error)) => Some(reply(&id, Err(&error), policy)?),
+                    Err((id, error)) => Some(wire::refusal(&id, &error, policy.frame_limit)?),
                 },
-                Some(Err(error)) => Some(reply(&Id::Null, Err(&wire::parse_refusal(&error)), policy)?),
-                None if reading => break Ok(()),
-                None => None,
+                Step::Received(Err(error)) => Some(wire::refusal(&Id::Null, &wire::parse_refusal(&error), policy.frame_limit)?),
+                Step::Closed => break Ok(()),
+                Step::Flushed => None,
             },
             Some((id, result)) = pending.next() => {
                 ids.remove(&id);
@@ -69,7 +67,10 @@ async fn run(connection: u64, mut channel: Channel<impl AsyncRead + AsyncWrite +
                 if matches!(result, Ok(Reply::Label(_))) {
                     unheld = None;
                 }
-                Some(reply(&id, result.as_ref(), policy)?)
+                Some(match result {
+                    Ok(reply) => wire::response(&id, &reply, policy.frame_limit)?,
+                    Err(error) => wire::refusal(&id, &error, policy.frame_limit)?,
+                })
             },
             () = async {
                 match deadline {
@@ -90,11 +91,3 @@ async fn run(connection: u64, mut channel: Channel<impl AsyncRead + AsyncWrite +
 }
 
 fn params<R: DeserializeOwned>(raw: Option<&serde_json::value::RawValue>) -> Result<R, ErrorObjectOwned> { wire::params(raw, |bytes| wire::decode(bytes).map_err(wire::field_path)) }
-
-fn reply(id: &Id<'_>, result: Result<&Reply, &ErrorObjectOwned>, policy: Policy) -> Result<Bytes, SessionError> {
-    wire::response(id, result, policy.frame_limit).or_else(|error| match error {
-        SessionError::Encode(_) => wire::response::<()>(id, Err(&wire::internal(Report::new(&error))), policy.frame_limit),
-        SessionError::Oversized { .. } => wire::response::<()>(id, Err(&ErrorCode::OversizedRequest.into()), policy.frame_limit),
-        other => Err(other),
-    })
-}

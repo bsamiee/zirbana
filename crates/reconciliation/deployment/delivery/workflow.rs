@@ -19,7 +19,10 @@ impl Workflow<'_> {
     #[must_use]
     pub fn document(&self) -> Value {
         let Self { runner, environment, branch, preview, schedule } = self;
-        let pattern = branch.replace('+', "\\+").replace('!', "\\!");
+        let pattern = branch
+            .chars()
+            .flat_map(|character| matches!(character, '\\' | '*' | '?' | '+' | '[' | ']' | '!').then_some('\\').into_iter().chain(core::iter::once(character)))
+            .collect::<String>();
         let schedule = schedule.or(preview.is_some().then_some("*/5 * * * *"));
         let triggers = [
             Some(("push", json!({ "branches": [pattern] }))),

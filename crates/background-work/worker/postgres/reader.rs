@@ -21,11 +21,18 @@ struct Entry {
 }
 
 #[derive(Debug)]
+struct Checkpoint {
+    position: i64,
+    id: String,
+    delivery: String,
+}
+
+#[derive(Debug)]
 struct Claim {
     token: uuid::Uuid,
     until: Instant,
     handed: Option<(String, i64)>,
-    checkpoint: Option<(i64, String)>,
+    checkpoint: Option<Checkpoint>,
     window: VecDeque<Envelope>,
 }
 
@@ -68,8 +75,8 @@ impl Group {
                     .bind(&self.name)
                     .bind(&self.identity)
                     .bind(claim.token)
-                    .bind(claim.checkpoint.as_ref().map(|(position, _)| position))
-                    .bind(claim.checkpoint.as_ref().map(|(_, delivery)| delivery.as_str()))
+                    .bind(claim.checkpoint.as_ref().map(|checkpoint| checkpoint.position))
+                    .bind(claim.checkpoint.as_ref().map(|checkpoint| checkpoint.delivery.as_str()))
                     .bind(duration)
                     .bind(NonZero::<i32>::from(count));
             let until = Instant::now() + duration;
@@ -143,8 +150,10 @@ impl Group {
             });
             let answer = match handed {
                 None => Status::Lost,
-                Some((claim, position)) if self.commit == StreamCommit::Windowed && settlement.next == Next::Done && !claim.window.is_empty() => {
-                    claim.checkpoint = Some((position + 1, delivery.clone()));
+                Some((claim, position))
+                    if self.commit == StreamCommit::Windowed && settlement.next == Next::Done && !claim.window.is_empty() && claim.until > Instant::now() && position < i64::MAX =>
+                {
+                    claim.checkpoint = Some(Checkpoint { position: position + 1, id: settlement.lease.id.clone(), delivery: delivery.clone() });
                     claim.handed = None;
                     Status::Applied
                 }
@@ -170,12 +179,16 @@ impl Group {
 
     pub(super) async fn release(&self, pool: &PgPool) -> Result<(), Fault> {
         let mut state = self.held.lock().await;
-        if let Some(claim) = state.as_ref() {
-            let releasing = self.renewing(claim, Duration::ZERO);
-            self.bounds.run(pool, async |connection| releasing.fetch_one(connection).await).await?;
-            *state = None;
+        let Some(claim) = state.as_ref() else { return Ok(()) };
+        let releasing = self.renewing(claim, Duration::ZERO);
+        match self.bounds.run(pool, async |connection| releasing.fetch_one(connection).await).await? {
+            Status::Applied => {
+                *state = None;
+                Ok(())
+            }
+            Status::Lost => state.take().and_then(|held| held.checkpoint).map_or(Ok(()), |checkpoint| Err(Fault::Unheld { id: checkpoint.id, delivery: checkpoint.delivery })),
+            Status::Busy => Err(Fault::UnexpectedReply),
         }
-        Ok(())
     }
 
     fn finishing<'query>(&'query self, claim: &'query Claim, position: i64, delivery: &'query str, next: Next) -> QueryScalar<'query, Postgres, Status, PgArguments> {
@@ -184,8 +197,8 @@ impl Group {
             .bind(&self.name)
             .bind(&self.identity)
             .bind(claim.token)
-            .bind(claim.checkpoint.as_ref().map(|(offset, _)| offset))
-            .bind(claim.checkpoint.as_ref().map(|(_, token)| token.as_str()))
+            .bind(claim.checkpoint.as_ref().map(|checkpoint| checkpoint.position))
+            .bind(claim.checkpoint.as_ref().map(|checkpoint| checkpoint.delivery.as_str()))
             .bind(position)
             .bind(delivery)
             .bind(disposition)
@@ -198,8 +211,8 @@ impl Group {
             .bind(&self.identity)
             .bind(claim.token)
             .bind(lease)
-            .bind(claim.checkpoint.as_ref().map(|(position, _)| position))
-            .bind(claim.checkpoint.as_ref().map(|(_, delivery)| delivery.as_str()))
+            .bind(claim.checkpoint.as_ref().map(|checkpoint| checkpoint.position))
+            .bind(claim.checkpoint.as_ref().map(|checkpoint| checkpoint.delivery.as_str()))
     }
 }
 
@@ -215,7 +228,9 @@ impl super::Postgres {
     pub async fn seek(&self, stream: &str, group: &str, target: InitialPosition) -> Result<bool, Fault> {
         let (start, from) = position(target)?;
         let seek = sqlx::query_scalar("SELECT zirbana.seek($1, $2, $3, $4)").bind(stream).bind(group).bind(start).bind(from);
-        Bounds::default().run(self.pool(), async |connection| seek.fetch_one(connection).await).await
+        let moved: bool = Bounds::default().run(self.pool(), async |connection| seek.fetch_one(connection).await).await?;
+        moved.then(|| self.0.changed.send_replace(()));
+        Ok(moved)
     }
 
     pub async fn delete_group(&self, stream: &str, group: &str) -> Result<bool, Fault> {

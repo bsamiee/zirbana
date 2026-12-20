@@ -60,19 +60,15 @@ fn settings(app: &App) -> impl Iterator<Item = SettingBinding<'_>> {
     app.exposed_settings().map(|(key, setting)| SettingBinding { key, variable: VariableName::from(key), hidden: matches!(setting, Setting::Secret) })
 }
 
-#[expect(clippy::expect_used, reason = "A request holds text, numbers, words, and UTF-8 folders alone, each of which JSON writes")]
-pub(crate) fn fixture(app: &App, need: &Connection<'_>) -> Option<String> {
-    let request = match (&app.source, need.request) {
-        (zirbana_document::application::source::Source::Files(_), _) | (_, Request::Process(_)) => return None,
+pub(crate) fn fixture(app: &App, need: &Connection<'_>) -> Option<serde_json::Value> {
+    match (&app.source, need.request) {
+        (zirbana_document::application::source::Source::Files(_), _) | (_, Request::Process(_)) => None,
         (_, Request::Postgres(postgres)) if postgres.structure.is_some() => {
-            return Some(
-                serde_json::to_string(&Request::Postgres(zirbana_document::catalog::postgres::Postgres { structure: app.structure(postgres), ..postgres.clone() }))
-                    .expect("a fixture request in its definition-root form"),
-            );
+            let request = Request::Postgres(zirbana_document::catalog::postgres::Postgres { structure: app.structure(postgres), ..postgres.clone() });
+            Some(serde_json::json!(request))
         }
-        (_, request) => request,
-    };
-    Some(serde_json::to_string(request).expect("a request in its document form"))
+        (_, request) => Some(serde_json::json!(request)),
+    }
 }
 
 pub(crate) fn record(need: &Connection<'_>) -> String {

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use zirbana_docker::endpoint::{Docker, dialed};
 use zirbana_docker::{DockerError, Held, Holder};
 use zirbana_docker::project::{Project, project};
-use zirbana_docker::rollout::inspect_container;
+use zirbana_docker::rollout::{gone, inspect_container};
 use zirbana_document::definition::Document;
 use zirbana_document::identity::{Id, Kind, ProcessReference};
 use zirbana_document::names::Name;
@@ -123,7 +123,7 @@ pub async fn plan(run: &mut Run, document: &Document, environment: &Name, host: 
     run.bounded(async || prepare(document, environment, host, requested, None).await.map(|(plan, _)| plan)).await
 }
 
-async fn prepare(document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>, revision: Option<Revision>) -> Result<(Rollback, Option<Prepared>), DeploymentError> {
+async fn prepare(document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>, proposed: Option<Revision>) -> Result<(Rollback, Option<Prepared>), DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let (held, native) = access_inputs(document, named, host).await;
     let storage = environment_store(document, host, &held).await?;
@@ -136,16 +136,16 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     if let Some((from, to)) = history(&state, current).filter(|(_, to)| state.pending().is_none() && requested.is_none_or(|wanted| wanted == to.id || wanted == current.id)) {
         return Ok((Rollback { backend, environment: environment.clone(), current: from, active: from, ingress: from, target: to, revision: current, basis, changes: Vec::new(), completed: true }, None));
     }
-    let fresh = || revision.unwrap_or_else(|| Revision::new(host.started));
-    let choose = || observed.revisions.iter().copied().skip_while(|revision| *revision != current).skip(1)
-        .find(|revision| requested.is_none_or(|wanted| wanted == revision.id)).ok_or_else(|| requested.map_or(RestoreError::NoHistory, RestoreError::UnknownRevision));
+    let fresh = || proposed.unwrap_or_else(|| Revision::new(host.started));
+    let choose = || observed.revisions.iter().copied().skip_while(|candidate| *candidate != current).skip(1)
+        .find(|candidate| requested.is_none_or(|wanted| wanted == candidate.id)).ok_or_else(|| requested.map_or(RestoreError::NoHistory, RestoreError::UnknownRevision));
     let (active, target, revision) = match state.pending() {
         Some(pending) => match history(&state, pending.revision) {
             Some((from, to)) => requested.is_none_or(|wanted| wanted == to.id).then_some((from, to, pending.revision)).ok_or(RestoreError::InProgress(to))?,
             None => {
                 let stable = evidence(&state, current)?;
-                let proposed = guard(&state, pending.revision).ok_or(RestoreError::Pending(pending.revision))?;
-                (stable == proposed).ok_or(RestoreError::Infrastructure(pending.revision))?;
+                let pending_guard = guard(&state, pending.revision, false).ok_or(RestoreError::Pending(pending.revision))?;
+                (stable == pending_guard).ok_or(RestoreError::Infrastructure(pending.revision))?;
                 let target = match requested {
                     Some(wanted) if wanted != current.id => choose()?,
                     _ => current,
@@ -158,10 +158,10 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     let prior = store.revision(environment, target).await?.ok_or(RestoreError::UnknownRevision(target.id))?;
     let identity =
         prior.applied().filter(|identity| identity.revision == target).map(|identity| DeploymentIdentity { revision, ..identity.clone() }).ok_or(RestoreError::UnknownRevision(target.id))?;
-    let crossed = observed.revisions.into_iter().skip_while(|revision| *revision != current).take_while(|revision| *revision != target).collect::<Vec<_>>();
+    let crossed = observed.revisions.into_iter().skip_while(|intervening| *intervening != current).take_while(|intervening| *intervening != target).collect::<Vec<_>>();
     let guard = evidence(&state, current)?;
-    for &revision in crossed.iter().filter(|&&revision| revision != current) {
-        (guard == evidence(&state, revision)?).then_some(()).ok_or(RestoreError::Infrastructure(revision))?;
+    for &intervening in crossed.iter().filter(|&&intervening| intervening != current) {
+        (guard == evidence(&state, intervening)?).then_some(()).ok_or(RestoreError::Infrastructure(intervening))?;
     }
     (guard == evidence(&prior, target)?).then_some(()).ok_or(RestoreError::Infrastructure(target))?;
     if let Some((id, _)) = state.journal().iter().find(|(id, entry)| {
@@ -170,6 +170,22 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     })
     {
         return Err(RestoreError::Work(Box::new(id.clone())).into());
+    }
+    if let Some((id, _)) = state.journal().iter().find(|(id, entry)| match (&id.target, id.action, entry.outcome()) {
+        (OperationTarget::Ingress(_) | OperationTarget::Route(_) | OperationTarget::Tunnel { .. }, _, None) => id.revision != revision,
+        (OperationTarget::Ingress(_), OperationAction::Publish | OperationAction::Drain, Some(OperationOutcome::Rejected { .. })) => id.revision == revision,
+        _ => false,
+    }) {
+        let machine = match &id.target {
+            OperationTarget::Ingress(owner) => owner.name(),
+            _ => environment,
+        };
+        let reason = if id.revision == revision {
+            format!("{} was rejected and cannot complete rollback", id.target)
+        } else {
+            format!("{} requires repair before rollback", id.target)
+        };
+        return Err(DeploymentError::Unsupported { target: machine.clone(), reason });
     }
     let ingress = crate::ingress::rollback_source(environment, &state, current, active)?;
     let ingress_hosts = crate::ingress::rollback_machines(&state, ingress, target)?;
@@ -197,8 +213,8 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     .collect();
     let changes = gathered(slots.iter().map(|slot| (slot.machine.name(), slot)), bound, async |machine, slot| {
         let mut change = Change { slot: slot.clone(), current: running.get(slot).cloned(), retained: retained.get(slot).cloned(), stop_first: false };
-        let (_, current, retained) = change.observed(engine(&engines, machine)?, &project).await?;
-        change.stop_first = interrupts(current.as_ref(), retained.as_ref());
+        let (_, live, previous) = change.observed(engine(&engines, machine)?, &project).await?;
+        change.stop_first = interrupts(live.as_ref(), previous.as_ref());
         Ok(change)
     })
     .await?;
@@ -217,23 +233,45 @@ fn history(state: &Snapshot, revision: Revision) -> Option<(Revision, Revision)>
 const fn transition(revision: Revision) -> OperationId { OperationId { revision, target: OperationTarget::Release, action: OperationAction::Rollback } }
 
 fn evidence(state: &Snapshot, revision: Revision) -> Result<&Digest, RestoreError> {
+    guard(state, revision, true).ok_or(RestoreError::Infrastructure(revision))
+}
+
+fn guard(state: &Snapshot, revision: Revision, applied_only: bool) -> Option<&Digest> {
     state
         .journal()
         .for_revision(revision)
-        .filter(|(id, operation)| id.target == OperationTarget::Release && operation.outcome() == Some(&OperationOutcome::Applied))
+        .filter(|(id, operation)| id.target == OperationTarget::Release && (!applied_only || operation.outcome() == Some(&OperationOutcome::Applied)))
         .flat_map(|(_, operation)| operation.receipts())
         .find_map(|receipt| match receipt {
             NativeReceipt::ReleaseGuard { digest } => Some(digest),
             _ => None,
         })
-        .ok_or(RestoreError::Infrastructure(revision))
 }
 
-fn guard(state: &Snapshot, revision: Revision) -> Option<&Digest> {
-    state.journal().for_revision(revision).filter(|(id, _)| id.target == OperationTarget::Release).flat_map(|(_, operation)| operation.receipts()).find_map(|receipt| match receipt {
-        NativeReceipt::ReleaseGuard { digest } => Some(digest),
-        _ => None,
+fn running(container: &bollard::models::ContainerInspectResponse) -> bool {
+    container.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true))
+}
+
+fn ingress_dispatched(state: &Snapshot, revision: Revision) -> bool {
+    state.journal().for_revision(revision).any(|(id, entry)| {
+        matches!(id.target, OperationTarget::Ingress(_)) && (!entry.receipts().is_empty() || entry.outcome().is_some())
     })
+}
+
+async fn undo_restaged(restaged: &[(&Name, &Docker, &str, Option<&str>)], bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    gathered(
+        restaged.iter().map(|&(machine, docker, prior, stopped)| (machine, (docker, prior, stopped))),
+        bound,
+        async |_, (docker, prior, stopped)| {
+            gone(docker.stop_container(prior, None).await).map_err(DeploymentError::from)?;
+            if let Some(id) = stopped {
+                docker.start_container(id, None).await.map_err(DockerError::from)?;
+            }
+            Ok(())
+        },
+    )
+    .await
+    .map(drop)
 }
 
 fn slot(id: &OperationId) -> Option<Slot> {
@@ -307,7 +345,7 @@ impl Rollback {
     pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
         let write = |source| RestoreError::Save { path: path.to_owned(), source };
         let contents = serde_json::to_vec_pretty(self).map_err(|error| write(io::Error::from(error)))?;
-        Ok(crate::artifact::write(path, &contents).map_err(write)?)
+        Ok(zirbana_files::replace(path, 0o600, contents.as_slice()).map_err(write)?)
     }
 
     #[must_use]
@@ -317,8 +355,18 @@ impl Rollback {
     pub const fn changes(&self) -> &[Change] { self.changes.as_slice() }
 
     pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Revision, DeploymentError> {
-        let (observed, prepared) = run.bounded(async || prepare(document, &self.environment, host, Some(self.target.id), Some(self.revision)).await).await?;
-        (observed == *self).ok_or_else(|| RestoreError::Changed(self.environment.clone()))?;
+        let (fresh, prepared) = run.bounded(async || prepare(document, &self.environment, host, Some(self.target.id), Some(self.revision)).await).await?;
+        if prepared.is_none()
+            && fresh.completed
+            && fresh.backend == self.backend
+            && fresh.environment == self.environment
+            && fresh.active == self.active
+            && fresh.target == self.target
+            && fresh.revision == self.revision
+        {
+            return Ok(self.revision);
+        }
+        (fresh == *self).ok_or_else(|| RestoreError::Changed(self.environment.clone()))?;
         let Some(prepared) = prepared else { return Ok(self.revision) };
         let store = &prepared.storage;
         let holder = host.claimant(format_args!("rollback {}", self.environment))?;
@@ -348,14 +396,34 @@ impl Rollback {
                     })?;
                     Ok::<_, zirbana_state::error::StateFailure>(release)
                 }).await?;
-                gathered(observed.iter().map(|row| (row.0.slot.machine.name(), row)), prepared.bound, async |_, (_, docker, name, current, retained)| {
-                    if let Some(retained) = retained {
-                        restage(docker, current.as_ref(), retained, name).await?;
-                    }
-                    Ok(())
-                })
-                .await?;
-                crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &mut claim, prepared.within).await?;
+                let restaged = stream::iter(&observed)
+                    .map(async |(change, docker, name, current, retained)| {
+                        let machine = change.slot.machine.name();
+                        match retained.as_ref() {
+                            None => Ok(None),
+                            Some(prior) => {
+                                let stopped = current.as_ref().filter(|_| interrupts(current.as_ref(), Some(prior))).and_then(|held| held.id.as_deref());
+                                let started = !running(prior);
+                                restage(docker, current.as_ref(), prior, name)
+                                    .await
+                                    .map(|()| (started || stopped.is_some()).then(|| prior.id.as_deref().map(|prior_id| (machine, *docker, prior_id, stopped))).flatten())
+                                    .map_err(|error| (machine.clone(), DeploymentError::from(error)))
+                            }
+                        }
+                    })
+                    .buffered(prepared.bound.get())
+                    .collect::<Vec<_>>()
+                    .await;
+                let (succeeded, failed): (Vec<_>, Vec<_>) = restaged.into_iter().partition_result();
+                let rollback_undo = succeeded.into_iter().flatten().collect::<Vec<_>>();
+                if let Some(failed) = NEVec::try_from_vec(failed) {
+                    let undone = undo_restaged(&rollback_undo, prepared.bound).await;
+                    return DeploymentError::cleaned(Err(DeploymentError::Machines(failed)), undone);
+                }
+                if let Err(error) = crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &mut claim, prepared.within).await {
+                    let undone = if ingress_dispatched(claim.state(), self.revision) { Ok(()) } else { undo_restaged(&rollback_undo, prepared.bound).await };
+                    return DeploymentError::cleaned(Err(error), undone);
+                }
                 for (change, docker, name, _, _) in observed {
                     let previous = change.current.as_ref().filter(|id| Some(*id) != change.retained.as_ref());
                     if let Some(previous) = previous {

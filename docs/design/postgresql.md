@@ -49,13 +49,25 @@ Compare the pooler's included limits file with `SHOW CONFIG` and `SHOW USERS`. P
 
 ## Declarative structure
 
-The SQL directory describes the end state. Apply the declaration under its intended owner in an isolated shadow database with matching extension and configuration context. Compare native namespaces, dependencies and supported objects. Use the schema planner's operations against the live database. Keep a digest of completed work. An unchanged digest cannot establish that nobody altered a live object.
+Give `structure` the path of a directory relative to the app. Put the complete definitions in top-level files with a lowercase `.sql` extension. The engine reads them in byte order by filename. A nested SQL file, a broken SQL link or a single file in place of the directory is an error. An empty directory declares an empty structure, so inspect the proposed removals before approving them.
 
-Order changes across schemas by dependencies, including indirect view dependencies. Refuse a removal that would silently cascade into a retained object. Exclude extension-owned members from ordinary application DDL. Treat unmodeled objects, data-changing statements and server-wide commands as outside the declarative contract. An error in a later group can follow committed SQL. Re-observe before retrying.
+The engine evaluates the files under the database owner in an isolated PostgreSQL server with the target's extensions and settings. It asks `pgschema` to compare each namespace with the live catalog on every plan, including when the source files still match the previous receipt. Extension members stay under extension management.
+
+To allow a specific kind of change, give `structure` both a folder and a list of risks.
+
+```ts
+const db = postgres({
+    structure: { folder: './sql', allow: ['drop-column'] },
+});
+```
+
+The accepted names are `drop-schema`, `drop-table`, `drop-column`, `drop-sequence`, `drop-type`, `alter-column-type` and `restart-sequence`. Each approval covers that kind of change throughout the database while it remains in the declaration. Omitted approvals default to an empty set. The planner reports all unapproved hazards together, even when the native plan has no executable steps. Changing the approvals changes the planning input. Reordering or repeating them has no effect.
+
+A new view needs its source first. Removing a referenced column requires releasing the view first. The planner orders schemas accordingly and reports retained dependencies and conflicting orders before applying any group. An approval alone cannot authorize an implicit cascade into a retained object. Each executable plan keeps its native SQL, transaction boundaries and source fingerprint. If a later schema fails, the error names the failed schema and the schemas already applied. A group inside the failed schema may also have committed. Reconcile against the live catalog again before retrying. Data changes, server-wide commands and objects the planner cannot model sit outside this contract.
 
 ## Further work
 
-1. Surface locks, rewrites, data checks, disk demand, expected worker load and blocked dependents for each native plan. Cover global statements, role dependencies and multi-schema changes whose creation and removal orders conflict. Preserve statement outcomes through partial failure.
+1. Surface locks, rewrites, data checks, disk demand, expected worker load and blocked dependents for each native plan. Cover global statements and role dependencies. Distinguish committed groups within a failed schema and plan changes that need several passes across schemas.
 2. Support controlled maintenance using native concurrent index operations, `REPACK`, vacuum progress and statistics. Show the duration and owner of blocking work. Avoid choosing an action solely from a table's size.
 3. Replicate with explicit lag, slot and timeline ownership. Carry a write position to a read that needs it. During a logical move, fence the old writer, synchronize sequences and prove that the destination reached the chosen position before switching traffic.
 4. Restore a physical base backup and archived WAL to a chosen instant on an isolated volume. Compare cluster identity, extension availability, roles, data and application behavior before promotion. Keep the source until the recovery window closes.

@@ -1,11 +1,11 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use validated::Validated;
-use zirbana_document::error::{By, Field, Refusal, Subject};
+use zirbana_document::error::{By, Field, Refusal, Subject, grouped};
 use zirbana_document::host::Supervisor::{Docker, Launchd, Systemd};
 use zirbana_document::host::{Os, Scope, Supervisor};
 use zirbana_document::identity::Thing;
@@ -38,9 +38,9 @@ pub(crate) fn supervised(supervisor: Supervisor, keep: Keep<Start, Restart>, por
         Launchd => ([matches!(keep.attempts, Attempts::Count(_)).then_some(Field::Attempts), None], signalled.then_some(Field::Signal)),
         Systemd => ([None, None], None),
     };
-    let restrictions = before.into_iter().flatten().map(|field| Err(refuse(field))).collect::<Validated<Vec<()>, _>>();
+    let restrictions = before.into_iter().flatten().map(|field| Err(refuse(field))).collect::<Validated<(), _>>();
     let after = after.map_or(Validated::Good(()), |field| Validated::fail(refuse(field)));
-    restrictions.map3(Validated::from(ready), after, |_, ready, ()| Keep { ready, ..keep })
+    restrictions.map3(Validated::from(ready), after, |(), ready, ()| Keep { ready, ..keep })
 }
 
 pub(crate) fn kept<On>(
@@ -59,8 +59,8 @@ pub(crate) fn kept<On>(
         landing: Result<At, Refusal>,
     ) -> Validated<(Keep<Start, Restart, NonZero<u16>>, At), Refusal> {
         let refuse = |(field, by)| Refusal::Unhonored { subject: subject.clone().into(), field, by, within: within.clone().into() };
-        let faulted = faults.map(|fault| Err(refuse(fault))).collect::<Validated<Vec<()>, _>>();
-        keep.map_err(|issues| issues.into_nonempty_iter().map(refuse).collect()).map3(faulted, Validated::from(landing), |keep, _, on| (keep, on))
+        let faulted = faults.map(|fault| Err(refuse(fault))).collect::<Validated<(), _>>();
+        keep.map_err(|issues| issues.into_nonempty_iter().map(refuse).collect()).map3(faulted, Validated::from(landing), |keep, (), on| (keep, on))
     }
     let filled = |stated: Keep, start: Start, restart: Restart| Keep { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
     let containers = containers.iter().cloned().map(|stated| {
@@ -72,6 +72,7 @@ pub(crate) fn kept<On>(
         let keep = supervised(Docker, filled(stated.keep, start, restart), stated.port);
         unhonored(&subject, within, iter::empty(), keep, land(&Thing::Container(stated.id.clone()), &subject)).map(|(keep, on)| Container { keep, on, ..stated }).ok()
     });
+    let scopes = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| (&daemon.id, [daemon.scope.unwrap_or(scope)])));
     let daemons = daemons.iter().cloned().map(|stated| {
         let scope = stated.scope.unwrap_or(scope);
         let (start, user) = match scope {
@@ -90,7 +91,15 @@ pub(crate) fn kept<On>(
                     (!stated.after.is_empty()).then_some(Field::After),
                 ],
             ),
-            Os::Linux => (Systemd, [stated.logs.is_some().then_some(Field::Logs), None, None, None]),
+            Os::Linux => (
+                Systemd,
+                [
+                    stated.logs.is_some().then_some(Field::Logs),
+                    stated.after.iter().any(|prior| scopes.get(prior).is_some_and(|predecessors| !predecessors.contains(&scope))).then_some(Field::After),
+                    None,
+                    None,
+                ],
+            ),
         };
         let misstarted = match (scope, defaulted.start) {
             (Scope::User, Start::Boot) | (Scope::System, Start::Login) => true,
@@ -104,13 +113,5 @@ pub(crate) fn kept<On>(
     });
     let (containers, held): (Vec<_>, Vec<_>) = containers.partition_result();
     let (daemons, refused): (Vec<_>, Vec<_>) = daemons.partition_result();
-    let scopes = daemons.iter().map(|daemon| (&daemon.id, daemon.scope)).collect::<BTreeMap<_, _>>();
-    let ordering = daemons.iter().flat_map(|daemon| {
-        daemon.after.iter().filter_map(|prior| {
-            let predecessor = scopes.get(prior)?;
-            (*predecessor != daemon.scope).then(|| Refusal::Unhonored { subject: Subject::from(&daemon.id).into(), field: Field::After, by: By::Supervisor(Systemd), within: within.clone().into() })
-        })
-    });
-    let faults = iter::chain(held, refused).flatten().chain(ordering).collect();
-    (containers, daemons, faults)
+    (containers, daemons, iter::chain(held, refused).flatten().collect())
 }

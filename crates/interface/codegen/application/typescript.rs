@@ -5,6 +5,7 @@ use genco::quote;
 use genco::tokens::quoted;
 use heck::AsLowerCamelCase;
 use itertools::Itertools;
+use serde_json::Value;
 use zirbana_document::application::App;
 use zirbana_document::application::connection::{Connection, Encoding};
 use zirbana_document::application::source::Source;
@@ -24,7 +25,7 @@ struct Resource<'app> {
     name: &'app str,
     interface: String,
     fields: Vec<Field>,
-    request: Option<String>,
+    request: Option<Value>,
 }
 
 const fn reader(encoding: Encoding) -> (&'static str, &'static str) {
@@ -64,6 +65,17 @@ fn object<'name>(fields: impl IntoIterator<Item = (&'name str, js::Tokens, bool)
     match &secrets {
         [] => properties,
         secrets => quote!(sealed($properties, [$(for secret in secrets join (, ) => $(quoted(*secret)))])),
+    }
+}
+
+fn json_type(value: &Value) -> js::Tokens {
+    match value {
+        Value::Null => quote!(null),
+        Value::Bool(flag) => quote!($(flag.to_string())),
+        Value::Number(number) => quote!($(number.to_string())),
+        Value::String(text) => quote!($(quoted(text.as_str()))),
+        Value::Array(items) => quote!(readonly [$(for item in items join (, ) => $(json_type(item)))]),
+        Value::Object(entries) => quote!({ $(for (key, item) in entries join (; ) => readonly $(quoted(key.as_str())): $(json_type(item))) }),
     }
 }
 
@@ -108,7 +120,7 @@ fn render(app: &App, access: &Access<'_>, typed: bool) -> String {
     let fault = unread(app.id.name(), "{}");
     let (prefix, suffix) = fault.split_once("{}").unwrap_or((fault.as_str(), ""));
     let fixture_records = needs.iter().filter(|resource| resource.request.is_some()).map(|resource| (resource.interface.as_str(), &resource.fields)).collect::<BTreeMap<_, _>>();
-    let fixtures = needs.iter().filter_map(|resource| Some((resource.name, resource.interface.as_str(), resource.request.as_ref()?)));
+    let fixtures = needs.iter().filter_map(|resource| Some((resource.name, resource.interface.as_str(), resource.request.as_ref()?))).collect::<Vec<_>>();
     let has_values = !public_fields.is_empty();
     let has_fixture = !fixture_records.is_empty();
     let lookup = !methods.is_empty();
@@ -194,7 +206,18 @@ fn render(app: &App, access: &Access<'_>, typed: bool) -> String {
             };
         )
         $['\n']
-        export const fixtures = { $(for (name, interface, request) in fixtures join (, ) => $name: { request: $request, read: $(format!("read{interface}")) }) }$(if typed { $[' ']as const });
+        export const fixtures$(if typed {
+            : { $(for (name, interface, request) in &fixtures =>
+                readonly $(*name): { readonly request: $(json_type(request)); readonly read: (values: $(&environment)) => $(*interface); };
+            ) }
+        }) = {
+            $(for (name, interface, request) in &fixtures join (, ) =>
+                $(*name): {
+                    request: $(request.to_string()),
+                    read: $(format!("read{interface}"))
+                }
+            )
+        };
     };
     crate::formatted(&tokens)
 }

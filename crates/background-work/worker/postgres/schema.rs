@@ -188,12 +188,17 @@ async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Par
     let wanted = catalog(&mut definition, &namespace).await?;
     definition.rollback().await?;
 
-    let existing = previous.keys().map(|key| (key.kind, key.parent.as_str())).collect::<BTreeSet<_>>();
-    let missing = models().filter(|model| !model.as_ref().is_ok_and(|model| existing.contains(&(model.kind, model.name))));
-    for model in missing {
-        sqlx::raw_sql(AssertSqlSafe(model?.statement)).execute(&mut *connection).await?;
+    let missing = {
+        let existing = previous.keys().map(|key| (key.kind, key.parent.as_str())).collect::<BTreeSet<_>>();
+        models().filter(|model| !model.as_ref().is_ok_and(|model| existing.contains(&(model.kind, model.name)))).collect::<Result<Vec<_>, _>>()?
+    };
+    for model in &missing {
+        sqlx::raw_sql(AssertSqlSafe(model.statement)).execute(&mut *connection).await?;
     }
-    let found = catalog(connection, "zirbana").await?;
+    let found = match missing.as_slice() {
+        [] => previous,
+        _ => catalog(connection, "zirbana").await?,
+    };
     let drift = |object: &Object| Fault::Structure { object: object.to_string() };
     let mut removed = found
         .iter()
@@ -219,13 +224,19 @@ async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Par
         sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await?;
     }
     sqlx::raw_sql(
-        "UPDATE zirbana.job j SET dead_cause = CASE j.headers->>'dead'
+        "WITH matched AS (
+            SELECT j.id, coalesce(q.stream, false) AS stream
+            FROM zirbana.job j
+            LEFT JOIN zirbana.queue q ON q.name = j.queue
+            WHERE j.state = 'dead' AND j.dead_cause IS NULL
+         )
+         UPDATE zirbana.job j SET dead_cause = CASE j.headers->>'dead'
             WHEN 'attempts' THEN 'attempts' WHEN 'diverged' THEN 'diverged' ELSE 'failed' END::zirbana.cause,
-            stream_group = coalesce(j.stream_group, CASE WHEN q.stream THEN j.headers->>'group' END),
-            stream_position = coalesce(j.stream_position, CASE WHEN q.stream AND pg_input_is_valid(j.headers->>'position', 'bigint')
+            stream_group = coalesce(j.stream_group, CASE WHEN s.stream THEN j.headers->>'group' END),
+            stream_position = coalesce(j.stream_position, CASE WHEN s.stream AND pg_input_is_valid(j.headers->>'position', 'bigint')
                 THEN (j.headers->>'position')::bigint END),
-            headers = CASE WHEN q.stream THEN j.headers::jsonb - ARRAY['dead', 'group', 'position'] ELSE j.headers::jsonb - 'dead' END
-         FROM zirbana.queue q WHERE q.name = j.queue AND j.state = 'dead' AND j.dead_cause IS NULL",
+            headers = CASE WHEN s.stream THEN j.headers::jsonb - ARRAY['dead', 'group', 'position'] ELSE j.headers::jsonb - 'dead' END
+         FROM matched s WHERE j.id = s.id",
     )
     .execute(&mut *connection)
     .await?;
@@ -308,7 +319,12 @@ pub async fn reconcile_route(connection: &mut PgConnection, route: &Route) -> Re
     let stream = *channel == Channel::Stream;
     match destination {
         Destination::Here { retention, senders } => {
-            sqlx::query("SELECT zirbana.home($1, $2, $3, $4)").bind(name).bind(stream).bind(retention.unsigned_abs()).bind(senders).execute(connection).await?;
+            let interval = retention
+                .is_positive()
+                .then(|| PositiveDuration::new(retention.unsigned_abs()))
+                .flatten()
+                .ok_or_else(|| sqlx::Error::Encode(format!("retention for {name} must be positive whole microseconds within PostgreSQL interval range").into()))?;
+            sqlx::query("SELECT zirbana.home($1, $2, $3, $4)").bind(name).bind(stream).bind(interval.get()).bind(senders).execute(connection).await?;
         }
         Destination::Remote { receiver } => {
             sqlx::query(

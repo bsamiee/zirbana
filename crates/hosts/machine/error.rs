@@ -1,11 +1,14 @@
-use core::num::{NonZero, ParseIntError};
+use core::fmt;
+use core::num::NonZero;
 use std::error::Report;
-use std::path::PathBuf;
 use std::sync::Arc;
 
+use bollard::errors::Error;
 use serde::{Serialize, Serializer};
 use sysexits::ExitCode;
 use zirbana_ssh::connection::Connection;
+
+use crate::access::DockerChange;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -18,17 +21,7 @@ pub enum MachineError {
         #[source]
         source: Option<Box<dyn core::error::Error + Send + Sync>>,
     },
-    #[error("`{host}` reported an invalid number for {field}")]
-    Number { host: String, field: &'static str, source: ParseIntError },
-    #[error("`{host}` reported {field} outside the supported range")]
-    Range { host: String, field: &'static str },
-    #[error("`{host}` reported a malformed Linux boot identity")]
-    BootIdentity { host: String, source: uuid::Error },
-    #[error("`{host}` reported malformed filesystem capacity for `{}`", path.display())]
-    Filesystem { host: String, path: PathBuf },
-    #[error("`{host}` did not report Docker CDI discovery")]
-    MissingCdiInventory { host: String },
-    #[error("`{host}` has no usable Docker inventory of UUID-addressed GPUs")]
+    #[error("`{host}` has no usable Docker inventory of individual GPUs")]
     GpuInventory { host: String },
     #[error("the GPU assignments for container `{container}` are unknown")]
     GpuAssignments { container: String },
@@ -43,12 +36,12 @@ pub enum MachineError {
     },
     #[error("`{host}` timed out during {operation}")]
     Timeout { host: String, operation: &'static str },
-    #[error("machine preparation failed while applying {change:?}")]
-    Preparation { change: crate::access::DockerChange, completed: Vec<crate::access::DockerChange>, source: Box<Self> },
+    #[error("machine preparation failed while applying {change}{}", completed_summary(completed))]
+    Preparation { change: DockerChange, completed: Vec<DockerChange>, source: Box<Self> },
     #[error(transparent)]
     Ssh(#[from] zirbana_ssh::SshError),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Docker(#[from] Error),
 }
 
 impl MachineError {
@@ -64,18 +57,39 @@ impl MachineError {
 impl From<&MachineError> for ExitCode {
     fn from(value: &MachineError) -> Self {
         match value {
-            MachineError::Number { .. } | MachineError::Range { .. } | MachineError::Reading { .. } | MachineError::BootIdentity { .. } | MachineError::Filesystem { .. } => Self::Protocol,
-            MachineError::MissingCdiInventory { .. }
-            | MachineError::GpuInventory { .. }
+            MachineError::Reading { .. } => Self::Protocol,
+            MachineError::GpuInventory { .. }
             | MachineError::GpuAssignments { .. }
             | MachineError::GpuCapacity { .. }
-            | MachineError::Unavailable { .. }
-            | MachineError::Docker(_) => Self::Unavailable,
+            | MachineError::Unavailable { .. } => Self::Unavailable,
             MachineError::Timeout { .. } => Self::TempFail,
             MachineError::Preparation { source, .. } => source.as_ref().into(),
             MachineError::Ssh(source) => source.into(),
+            MachineError::Docker(source) => match source {
+                Error::RequestTimeoutError => Self::TempFail,
+                Error::DockerContextNotFoundError { .. } => Self::Config,
+                Error::JsonDataError { .. }
+                | Error::APIVersionParseError {}
+                | Error::StrParseError { .. }
+                | Error::HttpHeaderNotFoundError(_)
+                | Error::HttpHeaderToStrError { .. }
+                | Error::Base64DecodeError { .. } => Self::Protocol,
+                Error::IOError { err } => err.kind().into(),
+                _ => Self::Unavailable,
+            },
         }
     }
+}
+
+fn completed_summary(completed: &[DockerChange]) -> impl fmt::Display {
+    fmt::from_fn(move |out| match completed {
+        [] => Ok(()),
+        [first, more @ ..] => {
+            write!(out, " (completed {first}")?;
+            more.iter().try_for_each(|step| write!(out, ", {step}"))?;
+            out.write_str(")")
+        }
+    })
 }
 
 #[derive(Debug, Clone)]

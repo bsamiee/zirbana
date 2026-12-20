@@ -7,11 +7,11 @@ use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::Project;
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::names::Name;
-use zirbana_state::unit::Revision;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 
-use super::{Gateway, Publication, Release, publication, refused};
+use super::{Gateway, Publication, Release, backend_locations, publication, refused};
 use crate::DeploymentError;
 
 // --- [HISTORY] -------------------------------------------------------------------------
@@ -19,9 +19,9 @@ use crate::DeploymentError;
 fn release(state: &Snapshot, revision: Revision) -> Result<Option<(&Id<{ Kind::Machine }>, Publication)>, DeploymentError> {
     state
         .journal()
-        .iter()
+        .for_revision(revision)
         .find_map(|(id, operation)| match &id.target {
-            OperationTarget::Ingress(owner) if id.revision == revision && id.action == OperationAction::Publish && operation.outcome() == Some(&OperationOutcome::Applied) =>
+            OperationTarget::Ingress(owner) if id.action == OperationAction::Publish && operation.outcome() == Some(&OperationOutcome::Applied) =>
                 Some(publication(operation).and_then(|receipt| receipt.map(|held| (owner, held)).ok_or_else(|| refused(owner.name(), "the release has no native ingress receipt")))),
             _ => None,
         })
@@ -44,16 +44,24 @@ pub(crate) fn rollback_machines(state: &Snapshot, current: Revision, prior: Revi
 }
 
 pub(crate) fn rollback_source(environment: &Name, state: &Snapshot, stable: Revision, active: Revision) -> Result<Revision, DeploymentError> {
+    let pending = |revision| {
+        state
+            .journal()
+            .for_revision(revision)
+            .find(|(id, operation)| {
+                operation.outcome().is_none() && matches!(id.target, OperationTarget::Ingress(_) | OperationTarget::Route(_) | OperationTarget::Tunnel { .. })
+            })
+            .map_or(Ok(()), |(id, _)| {
+                let machine = match &id.target { OperationTarget::Ingress(owner) => owner.name(), _ => environment };
+                Err(refused(machine, format!("{} requires repair before rollback", id.target)))
+            })
+    };
+    pending(active)?;
     if active == stable || release(state, active)?.is_some() {
-        return Ok(active);
+        Ok(active)
+    } else {
+        pending(stable).map(|()| stable)
     }
-    if let Some((id, _)) = state.journal().for_revision(active).find(|(id, operation)| {
-        matches!(id.target, OperationTarget::Ingress(_) | OperationTarget::Route(_)) && operation.outcome().is_none() && !operation.receipts().is_empty()
-    }) {
-        let machine = match &id.target { OperationTarget::Ingress(owner) => owner.name(), _ => environment };
-        return Err(refused(machine, format!("{} requires repair before rollback", id.target)));
-    }
-    Ok(stable)
 }
 
 // --- [RESTORE] --------------------------------------------------------------------------
@@ -71,13 +79,22 @@ pub(crate) async fn rollback(
     let gateway = Gateway::new(docker(owner.name())?, project, &owner);
     let proxy = gateway.identity().await?.filter(|id| *id == current.proxy).ok_or_else(|| refused(owner.name(), "the native ingress proxy differs from the release receipt"))?;
     let bound = crate::host::processors()?;
-    let backends = stream::iter(&prior.release.backends).map(async |(archived, held)| {
-        let (address, backend) = gateway.endpoint((docker(&held.machine)?, held.origin), &held.machine, &held.container, held.port).await?;
-        (backend.container == held.container).then_some((*archived, (address, backend))).ok_or_else(|| refused(&held.machine, "a different native container occupies the retained backend address"))
-    }).buffered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().ok().map_err(DeploymentError::observations)?;
-    let addresses = backends.iter().map(|(prior, (live, _))| (*prior, *live)).collect();
+    let resolved = stream::iter(&prior.release.backends)
+        .map(async |(archived, held)| {
+            let (address, backend) = gateway.endpoint((docker(&held.machine)?, held.origin), &held.machine, &held.container, held.port).await?;
+            (backend.container == held.container).then_some((*archived, (address, backend))).ok_or_else(|| refused(&held.machine, "a different native container occupies the retained backend address"))
+        })
+        .buffered(bound.get())
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Validated<Vec<_>, _>>()
+        .ok()
+        .map_err(DeploymentError::observations)?;
+    let backends = backend_locations(owner.name(), resolved.iter().map(|(_, live)| live))?;
+    let addresses = resolved.into_iter().map(|(archived, (live, _))| (archived, live)).collect();
     let routes = prior.release.configuration()?.rebound(&addresses)?;
-    let release = Release { configuration: routes.configuration()?, backends: backends.into_iter().map(|(_, backend)| backend).collect(), names: prior.release.names };
+    let release = Release { configuration: routes.configuration()?, backends, names: prior.release.names };
     let id = OperationId { revision: transition, target: OperationTarget::Ingress(owner.clone()), action: OperationAction::Publish };
-    gateway.switch(proxy, release, Some(&current.release.configuration()?), (claim, id), (within, bound), async |_| Ok(())).await
+    gateway.switch(proxy, release, Some(&current.release.configuration()?), (claim, id), (within, bound), async |_, _| Ok(())).await
 }

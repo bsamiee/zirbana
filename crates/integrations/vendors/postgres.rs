@@ -89,10 +89,17 @@ impl fmt::Display for Catalog {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn release(name: &str) -> Option<NonZero<u16>> { name.split('.').next()?.parse().ok() }
+fn release(name: &str) -> Option<NonZero<u16>> { name.split(['.', '_', '-']).next()?.parse().ok() }
+
+fn scoped(form: &Form, accounts: &Accounts) -> Option<Accounts> {
+    match form {
+        Form::AwsRds(_) | Form::AzurePostgres(_) | Form::GoogleCloudSql(_) | Form::DigitaloceanPostgres(_) => Some(accounts.scope(form.credential_scope())),
+        Form::AwsObjectStorage(_) | Form::DigitaloceanSpaces(_) | Form::CloudflareR2 | Form::DopplerProject => None,
+    }
+}
 
 pub async fn observe(form: &Form, major: Option<NonZero<u16>>, accounts: &Accounts, at: jiff::Timestamp) -> Result<Option<Catalog>, VendorsError> {
-    let accounts = accounts.scope(form.credential_scope());
+    let Some(accounts) = scoped(form, accounts) else { return Ok(None) };
     let mut catalog = match form {
         Form::AwsRds(target) => aws::read(&target.region, &target.class, major, &accounts.aws(&target.region, form).await?).await?,
         Form::AzurePostgres(target) => azure::read(&target.subscription, &target.region, &target.tier, &target.size, accounts.azure(form).await?).await?,
@@ -109,13 +116,13 @@ pub async fn observe(form: &Form, major: Option<NonZero<u16>>, accounts: &Accoun
 }
 
 pub async fn instance(form: &Form, resource: &str, accounts: &Accounts) -> Result<Option<Instance>, VendorsError> {
-    let accounts = accounts.scope(form.credential_scope());
+    let Some(accounts) = scoped(form, accounts) else { return Ok(None) };
     match form {
         Form::AwsRds(target) => aws::instance(&target.region, resource, &accounts.aws(&target.region, form).await?).await,
         Form::AzurePostgres(target) => azure::instance(target, resource, accounts.azure(form).await?).await,
         Form::GoogleCloudSql(target) => google::instance(target, resource, accounts.google(form).await?.as_ref()).await,
         Form::DigitaloceanPostgres(target) => digitalocean::instance(target, resource, &accounts.digitalocean(form)?).await,
-        _ => Ok(None),
+        Form::AwsObjectStorage(_) | Form::DigitaloceanSpaces(_) | Form::CloudflareR2 | Form::DopplerProject => Ok(None),
     }
 }
 

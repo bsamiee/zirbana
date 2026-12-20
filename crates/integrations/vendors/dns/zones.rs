@@ -67,7 +67,15 @@ impl ZonePlan {
     pub async fn apply(&self, accounts: &Accounts) -> Result<ZoneReceipt, VendorsError> {
         let found = self.request.locate(accounts).await?;
         match (&self.intent, self.basis.as_ref(), found) {
-            (ZoneIntent::Create { operation }, None, None) => self.request.create(accounts, *operation).await,
+            (ZoneIntent::Create { operation }, None, None) => match self.request.create(accounts, *operation).await {
+                Err(error) if self.request.tracks_operation() && (!error.rejected() || matches!(error, VendorsError::OccupiedZone(_))) => match self.request.locate(accounts).await {
+                    Ok(Some(Located { zone, observation, operation: recorded })) if recorded == Some(*operation) => {
+                        Ok(ZoneReceipt { zone, action: ZoneAction::Recover, change: None, observation: Ok(observation) })
+                    }
+                    _ => Err(error),
+                },
+                result => result,
+            },
             (ZoneIntent::Create { operation }, prior, Some(found))
                 if found.operation == Some(*operation) && prior.is_none_or(|prior| prior.zone == found.zone && prior.observation.same_authority(&found.observation)) =>
             {
@@ -99,6 +107,8 @@ impl PublicZone {
         }?;
         Ok(ZonePlan { request: self.clone(), intent, action, basis })
     }
+
+    const fn tracks_operation(&self) -> bool { matches!(self, Self::Route53 { .. } | Self::CloudDns(_) | Self::Azure(_)) }
 
     const fn id(&self) -> &ZoneId {
         match self {

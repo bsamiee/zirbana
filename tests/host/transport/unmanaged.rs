@@ -2,7 +2,7 @@
 
 use core::mem::DropGuard;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Permissions;
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -40,7 +40,7 @@ async fn program_discovery_uses_the_first_runnable_file_for_each_scope() -> Resu
         fs_err::set_permissions(&file, Permissions::from_mode(mode))
     })?;
     let path = std::env::join_paths(folders.map(at))?;
-    let path = path.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    let path = path.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
     let rows = json!([
         { "id": "daemon:sync", "command": ["syncd"] },
         { "id": "daemon:root", "command": ["syncd"], "scope": "system" },
@@ -122,9 +122,9 @@ async fn systemd_without_a_manager_replaces_and_removes_only_the_requested_files
     prior_reader.read_to_string(&mut prior_contents)?;
     assert_eq!(prior_contents, "old values\n");
     for (name, files) in changes {
-        let paths = files.into_iter().map(|(file, _, _, _)| file).collect::<Vec<_>>();
-        change(name, Act::Remove(paths.clone())).apply(endpoint, path).await?;
+        let paths = files.into_iter().map(|(file, _, _, _)| file).collect::<BTreeSet<_>>();
         written.retain(|file, _| !paths.contains(file));
+        change(name, Act::Remove(paths)).apply(endpoint, path).await?;
         assert_eq!(observed()?, written);
     }
     Ok(())

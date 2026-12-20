@@ -1,4 +1,3 @@
-use core::iter;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -7,9 +6,7 @@ use sqlx::postgres::{PgArguments, PgBindIterExt};
 use sqlx::query::QueryScalar;
 use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool};
-use tokio::sync::mpsc::error::SendError;
-use tokio::sync::oneshot::error::RecvError;
-use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
@@ -63,23 +60,25 @@ impl Postgres {
         let Self(database) = self;
         let gathering = database.gathering.get_or_try_init(|| Gathering::start(&database.pool, database.changed.clone())).await?;
         let permits = u32::try_from(cost(name, &send)).unwrap_or(u32::MAX).min(gathering.budget);
-        let permit = gathering.admission.clone().acquire_many_owned(permits).await.map_err(|AcquireError { .. }| Fault::Ended { source: None })?;
+        let permit = gathering.admission.clone().acquire_many_owned(permits).await.map_err(|_| stopped(&database.pool))?;
         let (reply, answer) = oneshot::channel();
-        gathering.asks.send(Request::Send(Gathered { name: name.to_owned(), send, reply, _permit: permit })).await.map_err(|SendError(_)| Fault::Ended { source: None })?;
-        answer.await.map_err(|RecvError { .. }| Fault::Ended { source: None })?
+        gathering.asks.send(Request::Send(Gathered { name: name.to_owned(), send, reply, _permit: permit })).await.map_err(|_| stopped(&database.pool))?;
+        answer.await.map_err(|_| stopped(&database.pool))?
     }
 
     pub async fn flush(&self) -> Result<(), Fault> {
         match self.0.gathering.get() {
             Some(gathering) => {
                 let (reply, answer) = oneshot::channel();
-                gathering.asks.send(Request::Flush(reply)).await.map_err(|_| Fault::Ended { source: None })?;
-                answer.await.map_err(|_| Fault::Ended { source: None })
+                gathering.asks.send(Request::Flush(reply)).await.map_err(|_| stopped(&self.0.pool))?;
+                answer.await.map_err(|_| stopped(&self.0.pool))
             }
             None => Ok(()),
         }
     }
 }
+
+fn stopped(pool: &PgPool) -> Fault { if pool.is_closed() { sqlx::Error::PoolClosed.into() } else { Fault::Ended { source: None } } }
 
 fn cost(name: &str, send: &protocol::Send) -> usize {
     let payload = send.payload.get().len();
@@ -138,18 +137,22 @@ async fn gathered(pool: PgPool, changed: tokio::sync::watch::Sender<()>, mut ask
 async fn deliver(pool: &PgPool, changed: &tokio::sync::watch::Sender<()>, parallel: usize, batch: &mut Vec<Gathered>) {
     let reading = carried(batch.iter().map(|row| (row.name.as_str(), &row.send)));
     match commit_rows(pool, reading).await {
-        Ok((ids, committed)) => {
-            committed.is_ok().then(|| changed.send_replace(()));
-            iter::zip(batch.drain(..), ids).for_each(|(row, id)| drop(row.reply.send(sent(id, committed.clone()))));
-        }
-        Err(Fault::Store { code: Code::Refused | Code::Unknown | Code::Misdirected | Code::Unfit | Code::Diverged, source }) if batch.len() > 1 && matches!(&*source, sqlx::Error::Database(_)) => {
-            let mut channels = BTreeMap::<String, Vec<Gathered>>::new();
-            for row in batch.drain(..) {
-                channels.entry(row.name.clone()).or_default().push(row);
+        Ok((ids, committed)) => reply_batch(changed, batch.drain(..), ids, &committed),
+        Err(error) if batch.len() > 1 && isolatable(&error) => {
+            let single = batch.split_first().is_some_and(|(first, rest)| rest.iter().all(|row| row.name == first.name));
+            if single && channel_wide(&error) {
+                reply_error(batch.drain(..), &error);
+            } else if single {
+                send_each(pool, changed, batch.drain(..)).await;
+            } else {
+                let mut channels = BTreeMap::<String, Vec<Gathered>>::new();
+                for row in batch.drain(..) {
+                    channels.entry(row.name.clone()).or_default().push(row);
+                }
+                stream::iter(channels.into_values()).map(|rows| send_channel(pool, changed, rows)).buffer_unordered(parallel).for_each(|()| core::future::ready(())).await;
             }
-            stream::iter(channels.into_values()).map(|rows| send_channel(pool, changed, rows)).buffer_unordered(parallel).for_each(|()| core::future::ready(())).await;
         }
-        Err(error) => batch.drain(..).for_each(|row| drop(row.reply.send(Err(error.clone())))),
+        Err(error) => reply_error(batch.drain(..), &error),
     }
 }
 
@@ -157,18 +160,15 @@ async fn send_channel(pool: &PgPool, changed: &tokio::sync::watch::Sender<()>, r
     if rows.len() > 1 {
         let query = carried(rows.iter().map(|row| (row.name.as_str(), &row.send)));
         match commit_rows(pool, query).await {
-            Ok((ids, committed)) => {
-                committed.is_ok().then(|| changed.send_replace(()));
-                iter::zip(rows, ids).for_each(|(row, id)| drop(row.reply.send(sent(id, committed.clone()))));
-                return;
-            }
-            Err(Fault::Store { code: Code::Refused | Code::Unknown | Code::Misdirected | Code::Unfit | Code::Diverged, source }) if matches!(&*source, sqlx::Error::Database(_)) => {}
-            Err(error) => {
-                rows.into_iter().for_each(|row| drop(row.reply.send(Err(error.clone()))));
-                return;
-            }
+            Ok((ids, committed)) => return reply_batch(changed, rows, ids, &committed),
+            Err(error) if isolatable(&error) && !channel_wide(&error) => {}
+            Err(error) => return reply_error(rows, &error),
         }
     }
+    send_each(pool, changed, rows).await;
+}
+
+async fn send_each(pool: &PgPool, changed: &tokio::sync::watch::Sender<()>, rows: impl IntoIterator<Item = Gathered>) {
     for row in rows {
         let result = commit_rows(pool, sending(&row.name, &row.send)).await.and_then(|(ids, committed)| {
             let id = ids.into_iter().next().ok_or(sqlx::Error::RowNotFound)?;
@@ -176,6 +176,29 @@ async fn send_channel(pool: &PgPool, changed: &tokio::sync::watch::Sender<()>, r
         });
         result.is_ok().then(|| changed.send_replace(()));
         drop(row.reply.send(result));
+    }
+}
+
+fn reply_batch(changed: &tokio::sync::watch::Sender<()>, rows: impl IntoIterator<Item = Gathered>, ids: Vec<Uuid>, committed: &Result<(), Fault>) {
+    (!ids.is_empty() && committed.is_ok()).then(|| changed.send_replace(()));
+    let mut ids = ids.into_iter();
+    rows.into_iter().for_each(|row| {
+        let result = ids.next().ok_or_else(|| Fault::from(sqlx::Error::RowNotFound)).and_then(|id| sent(id, committed.clone()));
+        drop(row.reply.send(result));
+    });
+}
+
+fn reply_error(rows: impl IntoIterator<Item = Gathered>, error: &Fault) { rows.into_iter().for_each(|row| drop(row.reply.send(Err(error.clone())))); }
+
+fn isolatable(error: &Fault) -> bool {
+    matches!(error, Fault::Store { code: Code::Refused | Code::Unknown | Code::Misdirected | Code::Unfit | Code::Diverged, source } if source.as_database_error().is_some())
+}
+
+fn channel_wide(error: &Fault) -> bool {
+    match error {
+        Fault::Store { code: Code::Unknown | Code::Misdirected, .. } => true,
+        Fault::Store { source, .. } => source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("42501"),
+        _ => false,
     }
 }
 

@@ -120,7 +120,7 @@ impl Consumer {
                 statuses: leases
                     .into_iter()
                     .map(|lease| {
-                        let status = match log.active(&self.group, self.owner, &lease, now) {
+                        let status = match log.readers.get_mut(&self.group).filter(|reader| reader.holds(self.owner, &lease, now)).and_then(|reader| reader.held.as_mut()) {
                             Some(held) => {
                                 held.until = now + duration;
                                 Status::Applied
@@ -135,31 +135,27 @@ impl Consumer {
                 settlements
                     .into_iter()
                     .map(|settlement| {
-                        let status = match log.active(&self.group, self.owner, &settlement.lease, now) {
-                            Some(held) => {
-                                let entry = Arc::clone(&held.entry);
-                                match log.readers.get_mut(&self.group) {
-                                    Some(reader) => {
-                                        let terminal = match settlement.next {
-                                            Next::Retry(delay) => {
-                                                reader.retry_at = Some(now + delay);
-                                                false
-                                            }
-                                            Next::Release => {
-                                                reader.attempt = reader.attempt.saturating_sub(1);
-                                                false
-                                            }
-                                            Next::Dead(cause) => {
-                                                log.dead.push_back((now, entry.failed(settlement.lease.clone(), wall, cause, &self.group, reader.position)));
-                                                true
-                                            }
-                                            Next::Done => true,
-                                        };
-                                        reader.advance(u32::from(terminal));
-                                        Status::Applied
+                        let status = match log.readers.get_mut(&self.group).filter(|reader| reader.holds(self.owner, &settlement.lease, now)) {
+                            Some(reader) => {
+                                let terminal = match settlement.next {
+                                    Next::Retry(delay) => {
+                                        reader.retry_at = Some(now + delay);
+                                        false
                                     }
-                                    None => Status::Lost,
-                                }
+                                    Next::Release => {
+                                        reader.attempt = reader.attempt.saturating_sub(1);
+                                        false
+                                    }
+                                    Next::Dead(cause) => {
+                                        if let Some(held) = reader.held.take() {
+                                            log.dead.push_back((now, held.entry.failed(settlement.lease.clone(), wall, cause, &self.group, reader.position)));
+                                        }
+                                        true
+                                    }
+                                    Next::Done => true,
+                                };
+                                reader.advance(u32::from(terminal));
+                                Status::Applied
                             }
                             None => Status::Lost,
                         };
@@ -183,12 +179,17 @@ impl Consumer {
             None => log.position(self.from)?,
         };
         let reader = log.readers.entry(self.group.clone()).or_insert_with(|| Reader { position: from, ..Reader::default() });
-        let next = reader.held.as_ref().map(|held| held.until).into_iter().chain(reader.retry_at).max();
         let empty = |again| Answered::Leased { envelopes: Vec::new(), again, deadline: None };
-        if let Some(again) = next.filter(|&at| at > now) {
-            return Ok(empty(Some(again)));
+        if let Some(until) = reader.held.as_ref().map(|held| held.until).filter(|&at| at > now) {
+            return Ok(empty(Some(until)));
         }
         reader.held = None;
+        let next = log.entries.range(reader.position..).next().map_or(reader.position.max(log.head), |(&position, _)| position);
+        reader.skip_to(next);
+        if let Some(again) = reader.retry_at.filter(|&at| at > now) {
+            return Ok(empty(Some(again)));
+        }
+        reader.retry_at = None;
         let entries = log.entries.range(reader.position..);
         for (&position, entry) in entries {
             reader.skip_to(position);
@@ -226,10 +227,6 @@ impl Log {
             InitialPosition::End => Ok(self.head),
             InitialPosition::At(position) => i64::try_from(position).map_err(|_| Fault::Position { position }),
         }
-    }
-
-    fn active(&mut self, group: &str, owner: Uuid, lease: &Lease, now: Instant) -> Option<&mut Claim> {
-        self.readers.get_mut(group)?.held.as_mut().filter(|held| held.owner == owner && held.lease == *lease && held.until > now)
     }
 }
 
@@ -276,11 +273,14 @@ struct Reader {
 impl Reader {
     fn available(&self, now: Instant) -> bool { self.held.as_ref().is_none_or(|held| held.until <= now) }
 
+    fn holds(&self, owner: Uuid, lease: &Lease, now: Instant) -> bool { self.held.as_ref().is_some_and(|held| held.owner == owner && held.lease == *lease && held.until > now) }
+
     fn skip_to(&mut self, position: i64) {
         let skipped = position.saturating_sub(self.position).max(0).cast_unsigned();
         self.dropped = self.dropped.saturating_add(skipped);
         self.position = position;
         self.attempt *= u32::from(skipped == 0);
+        self.retry_at = self.retry_at.filter(|_| skipped == 0);
     }
 
     fn advance(&mut self, count: u32) {

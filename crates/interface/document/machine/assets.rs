@@ -6,7 +6,7 @@ use crate::definition::{Lookup, Occurrences, cycles, duplicates, unhonored};
 use crate::environment::Environment;
 use crate::error::{By, Field, Refusal, Subject, grouped};
 use crate::identity::{Id, Kind};
-use crate::machine::{Capacity, ProviderScope};
+use crate::machine::{Capacity, ProviderLocation, ProviderScope};
 use crate::measure::Size;
 use crate::names::{Name, VariableName};
 
@@ -45,6 +45,21 @@ pub enum Asset {
 }
 
 impl Asset {
+    #[must_use]
+    pub fn compatible_with(&self, source: ProviderLocation<'_>, target: ProviderLocation<'_>) -> bool {
+        match (source, target) {
+            (ProviderLocation::Aws { region, zone }, ProviderLocation::Aws { region: owner, zone: other }) =>
+                region == owner && (!matches!(self, Self::Disk(_)) || zone.zip(other).is_none_or(|(left, right)| left == right || left.starts_with(region) != right.starts_with(region))),
+            (ProviderLocation::Azure { subscription, region, zone }, ProviderLocation::Azure { subscription: account, region: owner, zone: other }) =>
+                subscription.eq_ignore_ascii_case(account) && region.eq_ignore_ascii_case(owner) && (!matches!(self, Self::Disk(_)) || zone == other),
+            (ProviderLocation::Digitalocean { region }, ProviderLocation::Digitalocean { region: owner }) => region.zip(owner).is_none_or(|(left, right)| left == right),
+            (ProviderLocation::Google { project, zone }, ProviderLocation::Google { project: account, zone: other }) =>
+                project == account && (matches!(self, Self::Snapshot(_) | Self::Image(_)) || zone == other),
+            (ProviderLocation::Incus { endpoint, project }, ProviderLocation::Incus { endpoint: owner, project: account }) => endpoint == owner && project == account,
+            _ => false,
+        }
+    }
+
     #[must_use]
     pub const fn credential_scope(&self) -> Option<&VariableName> {
         match self {
@@ -103,51 +118,86 @@ impl Inventory {
         let assets = grouped::<_, _, Vec<_>>(self.assets().map(|asset| (asset.key(), [asset])));
         let machines = Occurrences::new(environment.machines.iter().map(|machine| (&machine.id, machine)));
         let unresolved = |key: &AssetKey, names: Subject| Refusal::Unresolved { subject: Subject::MachineAsset(key.clone()), names, within: Box::new(within.clone()) };
+        let unique_asset = |target: AssetKey| match assets.get(&target).map(Vec::as_slice) {
+            Some(&[single]) => Some(single),
+            _ => None,
+        };
+        let reject = |key: &AssetKey, field: Field, by: By| unhonored(Subject::MachineAsset(key.clone()), field, by, &within);
+        let resolved_scope = |declared: &Asset| {
+            let machine = machines.get(declared.scope()?).unique()?;
+            supports(declared, &machine.capacity).then_some(())?;
+            let ProviderScope { credential, location } = machine.capacity.provider_scope()?;
+            Some((&machine.capacity, declared.credential_scope().or(credential).cloned(), location))
+        };
         let receipts = duplicates(self.assets().map(|asset| Subject::MachineAsset(asset.key())), within.clone());
         let scopes = assets.iter().flat_map(|(key, rows)| rows.iter().map(move |&asset| (key, asset))).flat_map(|(key, asset)| {
             let owner = asset.scope().and_then(|scope| match machines.get(scope) {
-                Lookup::Found(machine) if matches!(machine.capacity, Capacity::Ssh(_) | Capacity::Hostinger(_)) || matches!((asset, &machine.capacity), (Asset::Address(_), Capacity::Incus(_))) =>
-                    Some(unhonored(Subject::MachineAsset(key.clone()), if matches!(asset, Asset::Image(_)) { Field::Machine } else { Field::Scope }, By::AssetProvider, &within)),
+                Lookup::Found(machine) if !supports(asset, &machine.capacity) =>
+                    Some(reject(key, if matches!(asset, Asset::Image(_)) { Field::Machine } else { Field::Scope }, By::AssetProvider)),
                 Lookup::Found(_) | Lookup::Ambiguous => None,
                 Lookup::Missing => Some(unresolved(key, Subject::from(scope))),
             });
-            let scope = |declared: &Asset| {
-                let machine = machines.get(declared.scope()?).unique()?;
-                let ProviderScope { credential, location } = machine.capacity.provider_scope()?;
-                Some((declared.credential_scope().or(credential).cloned(), location))
-            };
-            let attachment = asset.attachment().and_then(|id| match (machines.get(id), scope(asset)) {
+            let origin = resolved_scope(asset);
+            let attachment = asset.attachment().and_then(|id| match (machines.get(id), origin.as_ref()) {
                 (Lookup::Missing, _) => Some(unresolved(key, Subject::from(id))),
-                (Lookup::Found(machine), Some((credential, location)))
-                    if machine.capacity.provider_scope().is_none_or(|target| credential.as_ref() != target.credential || !location.compatible_with(target.location)) =>
-                    Some(unhonored(Subject::MachineAsset(key.clone()), Field::Attachment, By::AssetLocality, &within)),
+                (Lookup::Found(machine), Some((_, credential, location)))
+                    if machine.capacity.provider_scope().is_none_or(|target| {
+                        credential.as_ref() != target.credential || !asset.compatible_with(*location, target.location)
+                    }) =>
+                    Some(reject(key, Field::Attachment, By::AssetLocality)),
                 _ => None,
             });
-            let placement = asset.scope().and_then(|id| {
-                let source = machines.get(id).unique()?;
-                let field = match (asset, &source.capacity) {
+            let source_locality = asset.dependency().and_then(unique_asset).and_then(|source| {
+                let Asset::Snapshot(_) = source else { return None };
+                let (_, credential, location) = origin.as_ref()?;
+                let scope = source.dependency().map_or(Some(source), unique_asset)?;
+                let (_, previous, from) = resolved_scope(scope)?;
+                (credential != &previous || !source.compatible_with(from, *location)).then(|| reject(key, Field::Source, By::AssetLocality))
+            });
+            let unsupported = origin.as_ref().map_or([None, None, None], |(capacity, _, _)| {
+                let placement = match (asset, *capacity) {
                     (Asset::Disk(Disk { placement: Some(DiskPlacement::ResourceGroup(_)), .. }) | Asset::Address(ReservedAddress { resource_group: Some(_), .. }), Capacity::Azure(_))
                     | (Asset::Disk(Disk { placement: Some(DiskPlacement::StoragePool(_)), .. }), Capacity::Incus(_)) => None,
                     (Asset::Disk(Disk { placement: Some(_), .. }) | Asset::Address(ReservedAddress { resource_group: Some(_), .. }), _) => Some(Field::Place),
                     _ => None,
-                }?;
-                Some(unhonored(Subject::MachineAsset(key.clone()), field, By::AssetProvider, &within))
+                };
+                let attachment_option = match (asset, *capacity) {
+                    (Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Lun(_)), .. }), .. }), Capacity::Aws(_) | Capacity::Google(_) | Capacity::Incus(_))
+                    | (Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Device(_)), .. }), .. }), Capacity::Azure(_))
+                    | (Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(_), .. }), .. })
+                    | Asset::Address(ReservedAddress { attachment: Some(AddressAttachment { interface: Some(_), .. }), .. }), Capacity::Digitalocean(_)) => Some(Field::Attachment),
+                    _ => None,
+                };
+                let address_family = match (asset, *capacity) {
+                    (Asset::Address(ReservedAddress { source: AddressSource::Allocate { family: AddressFamily::Ipv6 }, .. }), Capacity::Aws(_) | Capacity::Google(_)) => Some(Field::Source),
+                    _ => None,
+                };
+                [placement, attachment_option, address_family].map(|maybe_field| maybe_field.map(|field| reject(key, field, By::AssetProvider)))
             });
-            owner.into_iter().chain(attachment).chain(placement)
+            [owner, attachment, source_locality].into_iter().chain(unsupported).flatten()
         });
-        let dependencies = |rows: &[&Asset]| rows.iter().filter_map(|asset| asset.dependency()).collect::<Vec<_>>();
-        let missing = assets.iter().flat_map(|(key, rows)| {
-            dependencies(rows).into_iter().filter(|dependency| !assets.contains_key(dependency)).map(|dependency| unresolved(key, Subject::MachineAsset(dependency))).collect::<Vec<_>>()
+        let table = &assets;
+        let report_missing = &unresolved;
+        let missing = table.iter().flat_map(move |(key, rows)| {
+            rows.iter().filter_map(move |asset| {
+                let dependency = asset.dependency()?;
+                (!table.contains_key(&dependency)).then(|| report_missing(key, Subject::MachineAsset(dependency)))
+            })
         });
         let edges = assets.iter().filter_map(|(key, rows)| {
             let [asset] = rows.as_slice() else { return None };
             let target = asset.dependency()?;
             assets.get_key_value(&target).filter(|(_, candidates)| candidates.len() == 1).map(|(target, _)| (key, target))
         });
-        let looped = cycles(edges).into_iter().map(|key| unhonored(Subject::MachineAsset(key.clone()), Field::Source, By::AssetCycle, &within));
+        let looped = cycles(edges).into_iter().map(|key| reject(key, Field::Source, By::AssetCycle));
         receipts.chain(scopes).chain(missing).chain(looped).collect()
     }
 }
+
+const fn supports(asset: &Asset, capacity: &Capacity) -> bool {
+    !matches!(capacity, Capacity::Ssh(_) | Capacity::Hostinger(_)) && !matches!((asset, capacity), (Asset::Address(_), Capacity::Incus(_)))
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

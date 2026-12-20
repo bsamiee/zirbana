@@ -4,6 +4,7 @@ use std::path::Path;
 use gix::ObjectId;
 use gix::bstr::ByteSlice;
 use gix::remote::Direction;
+use gix::url::Scheme;
 use hmac_sha256::Hash;
 use jiff::Timestamp;
 use octocrab::Octocrab;
@@ -12,6 +13,7 @@ use octocrab::models::{IssueState, Repository, RepositoryId};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
+use zirbana_document::delivery::valid_branch;
 use zirbana_document::error::Refusal;
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::measure::Duration;
@@ -19,15 +21,19 @@ use zirbana_document::names::Name;
 use zirbana_state::journal::ReleaseSource;
 
 pub fn github_origin(root: &Path) -> Result<String, GitHubError> {
-    let repository = gix::discover(root)?;
-    let origin = repository.find_remote("origin")?;
+    let checkout = gix::discover(root)?;
+    let origin = checkout.find_remote("origin")?;
     let url = origin.url(Direction::Fetch)
-        .filter(|url| url.host().is_some_and(|host| host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com")))
+        .filter(|url| match url.host() {
+            Some(host) if host.eq_ignore_ascii_case("github.com") => matches!(url.scheme, Scheme::Https | Scheme::Ssh | Scheme::Git),
+            Some(host) if host.eq_ignore_ascii_case("ssh.github.com") => url.scheme == Scheme::Ssh,
+            _ => false,
+        })
         .ok_or(GitHubError::Origin)?;
     let path = url.path_query_fragment().path.to_str().map_err(|_| GitHubError::Origin)?.trim_matches('/');
     let name = path.strip_suffix(".git").unwrap_or(path);
     match name.split_once('/') {
-        Some((owner, repository)) if !owner.is_empty() && !repository.is_empty() && !repository.contains('/') => Ok(name.to_owned()),
+        Some((owner, repository)) if valid_repository_segment(owner) && valid_repository_segment(repository) => Ok(name.to_owned()),
         _ => Err(GitHubError::Origin),
     }
 }
@@ -66,8 +72,8 @@ pub struct GitHub<'client> {
 }
 
 impl<'client> GitHub<'client> {
-    pub async fn open(client: &'client Octocrab, owner: &str, name: &str) -> Result<Self, GitHubError> {
-        let repository = client.repos(owner, name).get().await?;
+    pub async fn open(client: &'client Octocrab, account: &str, name: &str) -> Result<Self, GitHubError> {
+        let repository = client.repos(account, name).get().await?;
         let origin = NonZero::new(repository.id.0).ok_or(GitHubError::MissingRepository)?;
         let owner = repository.owner.as_ref().ok_or(GitHubError::MissingRepository)?.login.clone();
         Ok(Self { client, repository, origin, owner })
@@ -77,13 +83,16 @@ impl<'client> GitHub<'client> {
     pub const fn id(&self) -> NonZero<u64> { self.origin }
 
     pub fn branch<'branch>(&'branch self, stated: Option<&'branch str>) -> Result<&'branch str, GitHubError> {
-        stated.or(self.repository.default_branch.as_deref()).ok_or(GitHubError::MissingBranch(self.repository.id))
+        let branch = stated.or(self.repository.default_branch.as_deref()).ok_or(GitHubError::MissingBranch(self.repository.id))?;
+        valid_branch(branch).ok_or_else(|| GitHubError::InvalidBranch(branch.to_owned()))?;
+        Ok(branch)
     }
 
     pub async fn head(&self, branch: &str) -> Result<ReleaseSource, GitHubError> {
+        valid_branch(branch).ok_or_else(|| GitHubError::InvalidBranch(branch.to_owned()))?;
         let mut path = self.repository.url.clone();
         path.path_segments_mut().map_err(|()| GitHubError::MissingRepository)?.pop_if_empty().extend(["git", "ref", "heads"]).extend(branch.split('/'));
-        let reference: Ref = self.client.get(path.as_str(), None::<&()>).await?;
+        let reference: Ref = self.client.get(path.path(), None::<&()>).await?;
         match reference.object {
             Object::Commit { sha, .. } => self.source(&sha),
             _ => Err(GitHubError::NotCommit(reference.ref_field)),
@@ -95,12 +104,12 @@ impl<'client> GitHub<'client> {
         match pull.state {
             Some(IssueState::Closed) => {
                 let promotion = async {
-                    match (pull.merged_at, pull.merge_commit_sha, pull.base.ref_field == branch) {
-                        (Some(_), Some(merge), true) => {
+                    match (pull.merged_at.is_some() || pull.merged == Some(true), pull.merge_commit_sha, pull.base.ref_field == branch) {
+                        (true, Some(merge), true) => {
                             let merged = self.source(&merge)?;
                             Ok((self.head(branch).await? == merged).then_some(merged))
                         }
-                        (Some(_), None, true) => Err(GitHubError::MissingMerge(number)),
+                        (true, None, true) => Err(GitHubError::MissingMerge(number)),
                         _ => Ok(None),
                     }
                 }
@@ -146,6 +155,8 @@ pub enum GitHubError {
     MissingRepository,
     #[error("GitHub did not provide the default branch for repository {0}")]
     MissingBranch(RepositoryId),
+    #[error("GitHub branch name {0} is invalid")]
+    InvalidBranch(String),
     #[error("GitHub did not provide a clone URL for repository {0}")]
     MissingClone(RepositoryId),
     #[error("GitHub returned a non-commit object for {0}")]
@@ -173,6 +184,11 @@ pub enum GitHubError {
 mod checkout;
 mod preview;
 pub mod workflow;
+
+fn valid_repository_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..") && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
 
 fn preview_namespace(repository: NonZero<u64>, production: &Name) -> String {
     let mut scope = Hash::new();

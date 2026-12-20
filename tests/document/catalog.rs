@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana_document::catalog::postgres::{Extension, Setting, Structure};
+use zirbana_document::catalog::postgres::{Extension, SchemaRisk, Setting, Structure};
 use zirbana_document::catalog::{Member, MemberOverride};
 use zirbana_document::category::Category;
 use zirbana_document::definition::Document;
@@ -90,7 +90,7 @@ fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<(bool, Work), Ref
 fn sent(name: Result<Owner, Refusal>, stream: bool, receiver: &str) -> Result<(bool, Work), Refusal> { Ok((stream, Work { name: name?, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) })) }
 
 fn portfolio_db() -> Result<Share, Refusal> {
-    let structure = Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: vec!["<hazard>".to_owned()] };
+    let structure = Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: BTreeSet::from([SchemaRisk::DropColumn]) };
     share("portfolio", "db", ShareKind::Database { extensions: BTreeSet::from([Extension::from("vector")]), structure: Some(structure), .. })
 }
 
@@ -157,8 +157,9 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
         instance("reverse-proxy", Category::ReverseProxy, Member::Traefik, vec![])?,
     ]);
     let fixture = include_str!("../fixtures/definitions/portfolio/document.json");
-    let mut declaration = serde_json::from_str::<serde_json::Value>(fixture)?;
-    declaration["apps"][0]["processes"]["publish"] = serde_json::json!({"entry":["node","dist/publish.js"],"once":true});
+    let mut declaration = zirbana_document::wire::read::<serde_json::Value>(fixture.as_bytes())?;
+    let processes = declaration.pointer_mut("/apps/0/processes").and_then(serde_json::Value::as_object_mut).ok_or("portfolio processes")?;
+    assert_eq!(processes.insert("publish".to_owned(), serde_json::json!({"entry":["node","dist/publish.js"],"once":true})), None, "portfolio fixture already declares publish");
     let document = crate::document::decode(&declaration.to_string())?;
     let document = Document { local: Local { members: members.to_vec(), ..document.local }, ..document };
     let planned = resolved(&document, Os::Linux).map(|resources| Resources { instances: sorted(resources.instances), ..resources });
@@ -240,8 +241,8 @@ fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] need
             .instances
             .into_iter()
             .flat_map(|instance| {
-                let member = instance.placed;
-                instance.shares.into_iter().map(move |share| (member, share))
+                let placed = instance.placed;
+                instance.shares.into_iter().map(move |share| (placed, share))
             })
             .collect::<Vec<_>>()
     });
@@ -257,10 +258,10 @@ fn declaration_keeps_extension_pins_and_native_values_on_the_database_share() ->
     }},"audit":{"postgres":{"settings":{"statement_timeout":"11s"}}}}"#;
     let extensions = BTreeSet::from([Extension::from("timescaledb"), Extension::Version { name: "vector".to_owned(), version: "0.8.7".to_owned() }]);
     let settings = BTreeMap::from([("jit".to_owned(), Setting::Boolean(false)), ("statement_timeout".to_owned(), Setting::Text("3s".to_owned())), ("work_mem".to_owned(), Setting::Integer(2048))]);
-    let structure = Some(Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: Vec::new() });
+    let structure = Some(Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: BTreeSet::new() });
     let db = share("portfolio", "db", ShareKind::Database { extensions, settings, structure, .. })?;
-    let settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("11s".to_owned()))]);
-    let audit = share("portfolio", "audit", ShareKind::Database { settings, extensions: BTreeSet::new(), structure: None, .. })?;
+    let audit_settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("11s".to_owned()))]);
+    let audit = share("portfolio", "audit", ShareKind::Database { settings: audit_settings, extensions: BTreeSet::new(), structure: None, .. })?;
     let want = alone(vec![postgres("main-app-portfolio-audit", audit)?, postgres("main-app-portfolio-db", db)?]);
     assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want));
     Ok(())

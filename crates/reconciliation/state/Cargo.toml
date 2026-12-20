@@ -16,7 +16,6 @@ bench   = false # No benchmark exists, so no harness builds
 
 [dependencies]
 age.workspace = true
-atomic-write-file.workspace = true
 aws-sdk-s3 = { workspace = true, features = ["http-1x"] }
 derive_more = { workspace = true, features = ["display"] }
 fs-err = { workspace = true, features = ["tokio"] }
@@ -43,6 +42,7 @@ thiserror.workspace = true
 uuid = { workspace = true, features = ["v4", "v8", "serde"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana-document.workspace = true
+zirbana-files.workspace = true
 
 [lints]
 workspace = true

@@ -17,6 +17,7 @@ One Rust engine interprets the definition. A declaration package runs ordinary l
 | `zirbana-docker` | Local, guest and remote Engine endpoints, object identity, convergence, readiness, expiry and cleanup |
 | `zirbana-image` | Source identity, build inputs, registry resolution, image acquisition, BuildKit and transfer |
 | `zirbana-machine` | Linux prerequisites and the changes needed to make an SSH account usable |
+| `zirbana-files` | Durable directory creation, staged writes and atomic file replacement on the local host |
 | `zirbana-ssh` | Connections, commands, files, channel forwarding and cancellation |
 | `zirbana-supervisor` | launchd and systemd services, timers, files, observed state and process control |
 | `zirbana-terminal` | Terminal modes and cancellable interactive input and output |

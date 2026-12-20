@@ -5,7 +5,7 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::catalog::Member;
-use zirbana_document::catalog::postgres::{Extension, Setting, Structure};
+use zirbana_document::catalog::postgres::{Extension, SchemaRisk, Setting, Structure};
 use zirbana_document::category::Category;
 use zirbana_document::error::{By, Field, Refusal, Subject};
 use zirbana_document::host::Os;
@@ -196,7 +196,7 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
     r#","structure":{"folder":"./db/schema","allow":["alter-column-type"]}"#,
     vec![],
     Some("services/billing/db/schema"),
-    &["alter-column-type"]
+    &[SchemaRisk::AlterColumnType]
 )]
 #[case::rust_crate(r#"{"rust":{"folder":"./crates/api"}}"#, r#","structure":"./schema""#, vec![], Some("crates/api/schema"), &[])]
 #[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#, r#","structure":"./sql""#, vec![], Some("apps/api/sql"), &[])]
@@ -219,10 +219,10 @@ fn database_structure_resolves_from_its_app_or_definition_and_keeps_settings(
     #[case] postgres: &str,
     #[case] extensions: Vec<Extension>,
     #[case] folder: Option<&str>,
-    #[case] allow: &[&str],
+    #[case] allow: &[SchemaRisk],
 ) -> Result<(), Failure> {
     let text = document([format!(r#"{{"id":"app:portfolio","source":{source},"needs":{{"db":{{"postgres":{{"settings":{{"statement_timeout":"3s","jit":false}}{postgres}}}}}}}}}"#)]);
-    let structure = folder.map(|folder| Folder::try_from(PathBuf::from(folder))).transpose()?.map(|folder| Structure { folder, allow: allow.iter().map(|&hazard| hazard.to_owned()).collect() });
+    let structure = folder.map(|folder| Folder::try_from(PathBuf::from(folder))).transpose()?.map(|folder| Structure { folder, allow: allow.iter().copied().collect() });
     let settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("3s".to_owned())), ("jit".to_owned(), Setting::Boolean(false))]);
     let kind = ShareKind::Database { extensions: extensions.into_iter().collect(), settings, structure, .. };
     let want = Share { owner: of("portfolio", "db")?, kind, spelling: "portfolio_db".to_owned(), replicas: 1 };

@@ -6,7 +6,7 @@
             "id": "app:photo-desk",
             "source": { "node": { "folder": "./apps/photo-desk" } },
             "needs": {
-                "mainDb": { "postgres": { "extensions": ["vector", "pg_textsearch", "uuid-ossp"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } },
+                "mainDb": { "postgres": { "extensions": ["vector", "pg_textsearch", "uuid-ossp"], "structure": { "folder": "./sql", "allow": ["drop-column"] } } },
                 "Files": { "bucket": {} },
                 "sessionCache": "cache",
                 "loginState": "kv",

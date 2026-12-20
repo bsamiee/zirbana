@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nonempty_collections::nev;
 use rstest::rstest;
@@ -49,14 +49,21 @@ fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Vec<u8> {
 #[test]
 fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     #[derive(Deserialize, Debug, PartialEq, Eq)]
-    #[serde(rename_all = "camelCase")]
     struct Forward {
-        guest_socket: String,
-        host_socket: String,
+        #[serde(rename = "guestSocket")]
+        guest: String,
+        #[serde(rename = "hostSocket")]
+        host: String,
+    }
+    #[derive(Deserialize)]
+    struct Image {
+        arch: String,
+        location: String,
+        digest: String,
     }
     #[derive(Deserialize)]
     struct Configuration {
-        base: String,
+        images: Vec<Image>,
         param: BTreeMap<String, String>,
         provision: Vec<Value>,
         #[serde(rename = "hostResolver")]
@@ -65,18 +72,23 @@ fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), 
         port_forwards: Vec<Forward>,
     }
     let installer = "#!/bin/sh\necho \"install $1 $2\"\n";
-    let Configuration { base, param, provision, host_resolver, port_forwards } = zirbana_document::wire::read(file(&Docker::default(), installer).as_bytes())?;
+    let Configuration { images, param, provision, host_resolver, port_forwards } = zirbana_document::wire::read(file(&Docker::default(), installer).as_bytes())?;
+    assert_eq!(images.iter().map(|image| image.arch.as_str()).collect::<Vec<_>>(), ["x86_64", "aarch64"]);
+    images.iter().zip(["amd64", "arm64"]).for_each(|(image, architecture)| {
+        assert!(image.location.starts_with("https://cloud.debian.org/images/cloud/trixie/") && image.location.contains(&format!("/debian-13-genericcloud-{architecture}-")) && image.location.strip_suffix(".qcow2").is_some(), "{}", image.location);
+        assert!(image.digest.strip_prefix("sha512:").is_some_and(|digest| digest.len() == 128 && digest.bytes().all(|digit| digit.is_ascii_hexdigit())), "{}", image.digest);
+    });
     assert_eq!(
-        (base.as_str(), param, port_forwards.as_slice()),
+        (param, port_forwards.as_slice()),
         (
-            "template:_images/debian-13",
             BTreeMap::from([("release".into(), RELEASE.to_string())]),
-            &[Forward { guest_socket: "/var/run/docker.sock".into(), host_socket: "{{.Dir}}/sock/docker.sock".into() }][..],
+            &[Forward { guest: "/var/run/docker.sock".into(), host: "{{.Dir}}/sock/docker.sock".into() }][..],
         )
     );
-    let [forward] = &*port_forwards else { panic!("one forward for Docker") };
-    let rendered = forward.host_socket.replace("{{.Dir}}", "/Users/dev/.zirbana/lima/zirbana");
-    assert_eq!(Path::new(&rendered), endpoint(Os::Macos, EngineHome::User(Path::new(HOME))));
+    assert_eq!(
+        port_forwards.iter().map(|forward| PathBuf::from(forward.host.replace("{{.Dir}}", "/Users/dev/.zirbana/lima/zirbana"))).collect::<Vec<_>>(),
+        [endpoint(Os::Macos, EngineHome::User(Path::new(HOME)))]
+    );
     assert_eq!(host_resolver, json!({"hosts":{"host.docker.internal":"host.lima.internal"}}));
     assert_matches!(provision.as_slice(), [install, setup, socket]
         if install == &json!({"content":installer,"mode":"data","path":"/usr/local/lib/zirbana/install.sh","permissions":"755"})
@@ -172,12 +184,18 @@ fn guest_is_made_started_or_edited_for_what_its_listing_lacks(#[case] stated: Do
 }
 
 #[rstest]
-#[case::installing(r#"{"status":"Installing","cpus":2,"memory":2147483648,"param":{"release":"29.10.2"}}"#, "status")]
+#[case::unknown_status(r#"{"status":"Mystery","cpus":2,"memory":2147483648,"param":{"release":"29.10.2"}}"#, "status")]
 #[case::memory_as_text(r#"{"status":"Running","cpus":2,"memory":"2GiB","param":{"release":"29.10.2"}}"#, "memory")]
 #[case::no_release(r#"{"status":"Running","cpus":2,"memory":2147483648,"param":{}}"#, "param")]
 fn listing_the_planner_cannot_read_is_refused_at_its_path(#[case] printed: &str, #[case] path: &str) {
     let refused = guest(&Docker::default(), Path::new(HOME), Some(printed.as_bytes()), true);
     assert_matches!(refused, Err(DockerError::Listed(error)) if error.path().to_string() == path, "listing {printed}");
+}
+
+#[test]
+fn a_guest_still_installing_cannot_be_reconfigured_or_started() {
+    let printed = listed("Installing", 2, 2_147_483_648, &RELEASE.to_string());
+    assert_matches!(guest(&Docker::default(), Path::new(HOME), Some(&printed), true), Err(DockerError::GuestInstalling { instance: "zirbana" }));
 }
 
 #[test]

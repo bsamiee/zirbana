@@ -23,7 +23,7 @@ fn unchanged(plan: &Plan, target: &str) {
 }
 
 fn recreates(plan: &Plan, target: &str, predecessor: &str) {
-    assert!(matches!(plan.changes().collect::<Vec<_>>().as_slice(), [Change::Recreate { wanted, id }] if id == predecessor && wanted.name == target), "{plan:?}");
+    assert!(matches!(plan.changes().collect::<Vec<_>>().as_slice(), [Change::Recreate { wanted, id, .. }] if id == predecessor && wanted.name == target), "{plan:?}");
 }
 
 async fn recreated(case: &Trial, change: impl FnOnce(&mut ContainerCreateBody)) -> Result<ContainerInspectResponse, Box<dyn Error>> {
@@ -69,7 +69,7 @@ async fn an_operator_restart_policy_change_is_repaired_in_place() -> Result<(), 
         let before = case.inspect("search").await?;
         native(&["update", "--restart", "no", &target]).await?;
         let observed = case.inspect("search").await?;
-        let policy = |held: bollard::models::ContainerInspectResponse| held.host_config.and_then(|host| host.restart_policy).and_then(|policy| policy.name);
+        let policy = |held: ContainerInspectResponse| held.host_config.and_then(|host| host.restart_policy).and_then(|policy| policy.name);
         assert_eq!(policy(observed), Some(RestartPolicyNameEnum::NO));
 
         let plan = case.plan(desired.clone()).await?;
@@ -99,7 +99,7 @@ async fn a_manually_added_memory_limit_is_removed_by_replacement() -> Result<(),
         unchanged(&case.plan(desired.clone()).await?, &target);
         let before = case.inspect("search").await?;
         native(&["update", "--memory", "64m", "--memory-swap", "64m", &target]).await?;
-        let memory = |held: bollard::models::ContainerInspectResponse| held.host_config.and_then(|host| host.memory).unwrap_or_default();
+        let memory = |held: ContainerInspectResponse| held.host_config.and_then(|host| host.memory).unwrap_or_default();
         assert_eq!(memory(case.inspect("search").await?), 64 * 1024 * 1024);
 
         let plan = case.plan(desired.clone()).await?;

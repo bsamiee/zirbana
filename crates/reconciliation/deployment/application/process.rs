@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::Path;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, DeviceRequest, EndpointSettings, HostConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, DeviceRequest, EndpointSettings, HostConfig, PortBinding};
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::image::Digest;
@@ -148,13 +148,12 @@ pub(super) fn wanted<'configuration>(
     let nano_cpus = stated.cpus.map(|cores| i64::from(cores.get()) * 1_000_000_000);
     let device_requests = match (stated.gpus, mode) {
         (None, _) => None,
-        (Some(devices), Mode::Session(_)) =>
-            Some(vec![DeviceRequest { count: Some(NonZero::<i64>::from(devices).get()), capabilities: Some(vec![vec!["gpu".to_owned()]]), ..DeviceRequest::default() }]),
+        (Some(devices), Mode::Session(_)) => Some(vec![gpu_request(devices)]),
         (Some(_), Mode::Release { runtime, .. }) =>
             Some(vec![runtime.devices.get(&(reference.clone(), replica.unwrap_or(NonZero::<usize>::MIN))).cloned().ok_or_else(|| invalid("has no native GPU assignment"))?]),
         (Some(_), Mode::Task(device)) => Some(vec![device.cloned().ok_or_else(|| invalid("has no native GPU assignment"))?]),
     };
-    let durable = !matches!(mode, Mode::Session(_));
+    let durable = matches!(mode, Mode::Release { .. });
     let address = reference.hostname().to_string();
     let container_name = process_name(project, app_name, process, replica);
     let (volumes, mounts) =
@@ -329,11 +328,12 @@ pub(super) async fn run(
                     docker.start_container(&present, None).await.map_err(DockerError::from)?;
                 }
                 let Exit { status, message } = docker.wait_exit(&present, None).await?;
-                if status != 0 || message.as_ref().is_some_and(|reason| !reason.is_empty()) {
+                let message = exit_message(docker, &present, status, message).await;
+                if status != 0 || message.is_some() {
                     return Err(exited(docker, &reference, &name, &present, status, message.unwrap_or_default()).await.into());
                 }
                 if let Some((file, key)) = receipt {
-                    tokio::task::spawn_blocking(move || crate::artifact::write(&file, key.as_bytes())).await.map_err(std::io::Error::from)??;
+                    tokio::task::spawn_blocking(move || zirbana_files::replace(&file, 0o600, key.as_bytes())).await.map_err(std::io::Error::from)??;
                 }
                 Ok((Outcome::Completed, present))
             } else {
@@ -381,22 +381,23 @@ pub(super) async fn run(
     Ok(Launch { reference, replica, name, id, port, image, predecessor, outcome })
 }
 
-pub(crate) async fn task(
+pub(crate) async fn task<I: core::borrow::Borrow<Runnable>>(
     (docker, daemon, project): (&Docker, &Daemon, &Project),
     app: &App,
     (name, process): (&Name, &Process),
-    image: &Runnable,
-    variables: &[String],
-    device: Option<&DeviceRequest>,
-    machine: Option<&Id<{ zirbana_document::identity::Kind::Machine }>>,
+    prepare: impl Future<Output = Result<(I, Vec<String>), DeploymentError>>,
+    (device, machine): (Option<&DeviceRequest>, Option<&Id<{ zirbana_document::identity::Kind::Machine }>>),
     operation: &OperationId,
     claim: &mut Claim<'_>,
 ) -> Result<(), DeploymentError> {
     let failed = |reason| DeploymentError::AppOption { app: app.id.name().clone(), reason };
     let held = claim.state().journal().get(operation);
-    match held.and_then(|operation| operation.outcome()) {
+    if let Some(entry) = held && entry.machine() != machine {
+        return Err(failed(format!("{operation} was recorded on a different machine")));
+    }
+    match held.and_then(|entry| entry.outcome()) {
         Some(OperationOutcome::Applied) => {
-            if let Some(NativeReceipt::Task { container, exit: Some(0) }) = held.and_then(|operation| operation.receipts().last()) {
+            if let Some(NativeReceipt::Task { container, exit: Some(0) }) = held.and_then(|entry| entry.receipts().last()) {
                 zirbana_docker::rollout::retired(docker, container).await?;
             }
             return Ok(());
@@ -404,56 +405,56 @@ pub(crate) async fn task(
         Some(OperationOutcome::Rejected { reason }) => return Err(failed(reason.clone())),
         None => (),
     }
-    let prior = held.and_then(|operation| {
-        operation.receipts().iter().rev().find_map(|receipt| match receipt {
+    let prior = held.and_then(|entry| {
+        entry.receipts().iter().rev().find_map(|receipt| match receipt {
             NativeReceipt::Task { container, exit } => Some((container.clone(), *exit)),
             _ => None,
         })
     });
     let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
     if let Some((id, Some(exit))) = &prior {
-        let message = inspect_container(docker, id).await?.and_then(|container| container.state?.error);
-        return settle_task((docker, &reference, id, id, Exit { status: *exit, message }), (claim, operation)).await;
+        let observed = inspect_container(docker, id).await?;
+        let label = observed.as_ref().and_then(|container| container.name.as_deref()).map_or(id.as_str(), |raw| raw.trim_start_matches('/'));
+        let message = observed.as_ref().and_then(|container| exit_reason(container.state.as_ref()?));
+        return settle_task((docker, &reference, label, id, Exit { status: *exit, message }), (claim, operation)).await;
     }
+    let (prepared, variables) = prepare.await?;
+    let image = prepared.borrow();
     let request = match held {
-        Some(held) if held.machine() == machine => held.request(),
-        _ => claim.intend(operation, Timestamp::now(), machine.cloned()).await?,
+        Some(entry) => entry.request(),
+        None => claim.intend(operation, Timestamp::now(), machine.cloned()).await?,
     };
     let exact = settings(app, (name, process))?;
     let local = stated_local_device(process, machine);
-    let ProcessRun { volumes, mut wanted, .. } = wanted(project, daemon, app, (name, process, exact), (Mode::Task(device.or(local.as_ref())), None), image, (variables, None))?;
+    let ProcessRun { mut wanted, .. } = wanted(project, daemon, app, (name, process, exact), (Mode::Task(device.or(local.as_ref())), None), image, (&variables, None))?;
     let unique = format!("{}.{}", wanted.name, request.simple());
     wanted.name.clone_from(&unique);
     wanted.body.labels.get_or_insert_default().insert(Label::Name.to_string(), unique.clone());
     let seal = labelled(wanted.body.labels.as_ref(), Label::ConfigHash);
     let observed = inspect_container(docker, prior.as_ref().map_or(unique.as_str(), |(id, _)| id.as_str())).await?;
     let lost = || failed(format!("{reference} creation was recorded, but its native container is missing"));
-    let (id, status, exit, message) = match (prior.as_ref(), observed) {
-        (_, Some(held))
+    let (id, status, code, message) = match (prior.as_ref(), observed) {
+        (_, Some(found))
             if {
-                let actual = held.config.as_ref().and_then(|config| config.labels.as_ref());
+                let actual = found.config.as_ref().and_then(|config| config.labels.as_ref());
                 [Label::Project, Label::Name, Label::Application].into_iter().all(|field| labelled(actual, field) == labelled(wanted.body.labels.as_ref(), field))
                     && labelled(actual, Label::ConfigHash) == seal
-                    && held.image.as_deref() == Some(image.selector.digest.as_ref())
+                    && found.image.as_deref() == Some(image.selector.digest.as_ref())
             } =>
         {
-            let id = held.id.ok_or_else(|| DockerError::Unanswered { subject: unique.clone() })?;
-            let state = held.state.ok_or_else(|| DockerError::Unanswered { subject: unique.clone() })?;
-            (id, state.status, state.exit_code, state.error)
+            let id = found.id.ok_or_else(|| DockerError::Unanswered { subject: unique.clone() })?;
+            let state = found.state.ok_or_else(|| DockerError::Unanswered { subject: unique.clone() })?;
+            let message = exit_reason(&state);
+            (id, state.status, state.exit_code, message)
         }
         (Some(_), None) => return Err(lost()),
-        (_, Some(held)) => return Err(DockerError::Held(nev![zirbana_docker::Held { name: unique.clone(), holder: zirbana_docker::Holder::Container(held.id) }]).into()),
-        (None, None) => {
-            for volume in volumes {
-                volume.kept(docker).await?;
-            }
-            (create(docker, &unique, wanted.body.clone()).await?, Some(ContainerStateStatusEnum::CREATED), None, None)
-        }
+        (_, Some(found)) => return Err(DockerError::Held(nev![zirbana_docker::Held { name: unique.clone(), holder: zirbana_docker::Holder::Container(found.id) }]).into()),
+        (None, None) => (create(docker, &unique, wanted.body.clone()).await?, Some(ContainerStateStatusEnum::CREATED), None, None),
     };
     let record = |exit| NativeReceipt::Task { container: id.clone(), exit };
     claim.receive(operation, record(None)).await?;
     let exit = match status {
-        Some(ContainerStateStatusEnum::EXITED) => Exit { status: exit.ok_or_else(|| DockerError::Unanswered { subject: unique.clone() })?, message },
+        Some(ContainerStateStatusEnum::EXITED) => Exit { status: code.ok_or_else(|| DockerError::Unanswered { subject: unique.clone() })?, message },
         Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::RUNNING) => {
             if status == Some(ContainerStateStatusEnum::CREATED) {
                 docker.start_container(&id, None).await.map_err(DockerError::from)?;
@@ -469,8 +470,9 @@ async fn settle_task(
     (docker, reference, name, id, Exit { status, message }): (&Docker, &ProcessReference, &str, &str, Exit),
     (claim, operation): (&mut Claim<'_>, &OperationId),
 ) -> Result<(), DeploymentError> {
+    let message = exit_message(docker, id, status, message).await;
     let evidence = NativeReceipt::Task { container: id.to_owned(), exit: Some(status) };
-    match (status, message.filter(|message| !message.is_empty())) {
+    match (status, message) {
         (0, None) => {
             claim.complete(operation, evidence, Timestamp::now()).await?;
             Ok(zirbana_docker::rollout::retired(docker, id).await?)
@@ -486,12 +488,23 @@ async fn settle_task(
     }
 }
 
+fn gpu_request(devices: NonZero<u16>) -> DeviceRequest {
+    DeviceRequest { count: Some(NonZero::<i64>::from(devices).get()), capabilities: Some(vec![vec!["gpu".to_owned()]]), ..DeviceRequest::default() }
+}
+
 fn stated_local_device(process: &Process, machine: Option<&Id<{ zirbana_document::identity::Kind::Machine }>>) -> Option<DeviceRequest> {
-    process.gpus.filter(|_| machine.is_none()).map(|devices| DeviceRequest {
-        count: Some(NonZero::<i64>::from(devices).get()),
-        capabilities: Some(vec![vec!["gpu".to_owned()]]),
-        ..DeviceRequest::default()
-    })
+    process.gpus.filter(|_| machine.is_none()).map(gpu_request)
+}
+
+fn exit_reason(state: &ContainerState) -> Option<String> {
+    (state.oom_killed == Some(true)).then(|| "Docker killed the process after it ran out of memory".to_owned()).or_else(|| state.error.clone().filter(|error| !error.is_empty()))
+}
+
+async fn exit_message(docker: &Docker, id: &str, status: i64, message: Option<String>) -> Option<String> {
+    match (status, message.filter(|message| !message.is_empty())) {
+        (0, message) | (_, message @ Some(_)) => message,
+        (_, None) => inspect_container(docker, id).await.ok().flatten().and_then(|container| exit_reason(container.state.as_ref()?)),
+    }
 }
 
 async fn available(docker: &Docker, reference: &ProcessReference, name: &str, id: &str, failure: Option<NEVec<DockerError>>) -> Result<ContainerInspectResponse, DeploymentError> {
@@ -500,10 +513,15 @@ async fn available(docker: &Docker, reference: &ProcessReference, name: &str, id
         Some(actual) if running(&actual) => failure.map_or(Ok(actual), |failure| Err(failure.into())),
         Some(actual) => {
             let state = actual.state.unwrap_or_default();
-            let reason = if state.oom_killed == Some(true) { "Docker killed the process after it ran out of memory".to_owned() } else { state.error.unwrap_or_default() };
+            if state.paused == Some(true)
+                && let Some(failure) = failure
+            {
+                return Err(failure.into());
+            }
+            let reason = exit_reason(&state).unwrap_or_default();
             match state.exit_code {
                 Some(status) => Err(exited(docker, reference, name, id, status, reason).await.into()),
-                None => Err(DockerError::Unanswered { subject: name.to_owned() }.into()),
+                None => Err(failure.map_or_else(|| DockerError::Unanswered { subject: name.to_owned() }.into(), DeploymentError::from)),
             }
         }
         None => Err(failure.map_or_else(|| DockerError::Unanswered { subject: name.to_owned() }.into(), DeploymentError::from)),

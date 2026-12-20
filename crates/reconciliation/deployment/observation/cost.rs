@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::fmt;
 use core::num::NonZero;
 use core::ops::Range;
@@ -9,10 +10,10 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::civil::Date;
-use serde::Serialize;
-use serde_with::{DisplayFromStr, serde_as};
+use serde::{Serialize, Serializer};
+use serde_with::{SerializeAs, serde_as};
 use zirbana_document::definition::Document;
-use zirbana_document::machine::Server;
+use zirbana_document::machine::{ExistingPolicy, Server};
 use zirbana_document::names::Name;
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::billing::{Bill, Scope};
@@ -35,11 +36,17 @@ pub struct Report<'document> {
     pub billing: Option<Billing<'document>>,
 }
 
+struct ErrorReport;
+
+impl<E: Error> SerializeAs<E> for ErrorReport {
+    fn serialize_as<S: Serializer>(error: &E, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&std::error::Report::new(error)) }
+}
+
 #[serde_as]
 #[derive(Debug, Serialize)]
 pub struct Quote<'document> {
     pub machines: Vec<&'document Name>,
-    #[serde_as(serialize_as = "Result<_, DisplayFromStr>")]
+    #[serde_as(serialize_as = "Result<_, ErrorReport>")]
     pub evidence: Result<Option<Offering>, VendorsError>,
 }
 
@@ -55,7 +62,7 @@ pub struct Billing<'document> {
 pub struct Account<'document> {
     pub scope: Scope<'document>,
     pub environment_machines: Vec<&'document Name>,
-    #[serde_as(serialize_as = "Result<_, DisplayFromStr>")]
+    #[serde_as(serialize_as = "Result<_, ErrorReport>")]
     pub evidence: Result<Bill, VendorsError>,
 }
 
@@ -65,7 +72,11 @@ impl fmt::Display for Report<'_> {
         self.quotes.iter().try_for_each(|quote| {
             write!(out, "  {} · ", quote.machines.iter().format(", "))?;
             match &quote.evidence {
-                Ok(Some(offering)) => writeln!(out, "{} · {offering}", offering.provider),
+                Ok(Some(offering)) => {
+                    write!(out, "{}", offering.provider)?;
+                    offering.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
+                    writeln!(out, " · {offering}")
+                }
                 Ok(None) => writeln!(out, "no catalog quote"),
                 Err(error) => writeln!(out, "quote failed · {}", std::error::Report::new(error)),
             }
@@ -95,16 +106,29 @@ fn write_bill(out: &mut fmt::Formatter<'_>, bill: &Bill) -> fmt::Result {
             writeln!(out, "Azure subscription {subscription}")?;
             usage
         }
-        Bill::Digitalocean { team, usage, .. } => {
+        Bill::Digitalocean { team, balance, usage } => {
             write!(out, "DigitalOcean")?;
             team.iter().try_for_each(|team| write!(out, " team {team}"))?;
             writeln!(out)?;
+            balance
+                .iter()
+                .filter(|balance| balance.account.is_some() || balance.month_to_date.is_some() || balance.month_to_date_usage.is_some() || balance.generated_at.is_some())
+                .try_for_each(|balance| {
+                    write!(out, "    balance")?;
+                    balance.account.iter().try_for_each(|account| write!(out, " · account {account}"))?;
+                    balance.month_to_date.iter().try_for_each(|amount| write!(out, " · month-to-date {amount}"))?;
+                    balance.month_to_date_usage.iter().try_for_each(|amount| write!(out, " · usage {amount}"))?;
+                    balance.generated_at.iter().try_for_each(|at| write!(out, " · {at}"))?;
+                    writeln!(out)
+                })?;
             usage
         }
-        Bill::Google { project, enabled, usage, .. } => {
+        Bill::Google { project, account, enabled, usage } => {
+            write!(out, "Google Cloud project {project}")?;
+            account.iter().try_for_each(|account| write!(out, " · {account}"))?;
             writeln!(
                 out,
-                "Google Cloud project {project} · {}",
+                " · {}",
                 match enabled {
                     true => "billing enabled",
                     false => "billing disabled",
@@ -114,7 +138,27 @@ fn write_bill(out: &mut fmt::Formatter<'_>, bill: &Bill) -> fmt::Result {
         }
         Bill::Hostinger { subscriptions, .. } => {
             writeln!(out, "Hostinger · {} subscriptions", subscriptions.len())?;
-            return subscriptions.iter().try_for_each(|subscription| writeln!(out, "    {} · {}", subscription.id, subscription.name.as_deref().unwrap_or_default()));
+            return subscriptions.iter().try_for_each(|subscription| {
+                write!(out, "    {}", subscription.id)?;
+                [subscription.name.as_deref(), subscription.status.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| !part.is_empty())
+                    .try_for_each(|part| write!(out, " · {part}"))?;
+                subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next billing {at}"))?;
+                subscription.expires_at.iter().try_for_each(|at| write!(out, " · expires {at}"))?;
+                subscription.is_auto_renewed.iter().try_for_each(|renew| {
+                    write!(
+                        out,
+                        " · {}",
+                        match renew {
+                            true => "auto-renew",
+                            false => "no auto-renew",
+                        }
+                    )
+                })?;
+                writeln!(out)
+            });
         }
     };
     usage.charges.iter().try_for_each(|charge| {
@@ -135,8 +179,12 @@ pub async fn read<'document>(document: &'document Document, target: &Target, hos
     let accounts = Accounts::new(&held.names, native);
     let mut existing_machines = Vec::new();
     let mut catalog = BTreeMap::<_, Vec<_>>::new();
-    environment.machines.iter().for_each(|machine| match machine.server {
-        Some(Server::Existing { .. }) => existing_machines.push(machine.id.name()),
+    environment.machines.iter().for_each(|machine| match &machine.server {
+        Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. }) => existing_machines.push(machine.id.name()),
+        Some(Server::Existing { policy: ExistingPolicy::Resize, .. }) => {
+            existing_machines.push(machine.id.name());
+            catalog.entry(&machine.capacity).or_default().push(machine.id.name());
+        }
         _ => catalog.entry(&machine.capacity).or_default().push(machine.id.name()),
     });
     let at = Timestamp::now();
@@ -162,5 +210,5 @@ pub async fn read<'document>(document: &'document Document, target: &Target, hos
         Billing { dates, accounts, unsupported }
     }));
     let (quotes, billing) = tokio::join!(quotes, billing);
-    Ok(Report { at: Timestamp::now(), backend: &document.backend, environment: environment.id.name(), quotes, existing_machines, billing })
+    Ok(Report { at, backend: &document.backend, environment: environment.id.name(), quotes, existing_machines, billing })
 }

@@ -64,10 +64,12 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
             keyed.fold(stepped.or(projected), |printed, keyed| Some(quote!($(kernel(site.module, "keyed"))($(printed.unwrap_or_else(|| value.clone())), $(given(keyed.by)), $(runs(&keyed.paths))))));
         let held = match built.attached.iter().find(|attach| attach.field == field) {
             Some(attach) => {
-                let own = declaration::naming(&built.made).map(|naming| named_call(site, built, naming.word, naming.part));
-                let reference = quote!({ $(key(attach.identity)): $own, $(key(attach.name)): key });
+                let own_naming = declaration::naming(&built.made);
+                let item = if own_naming.is_some_and(|naming| naming.part == "key") { "_key" } else { "key" };
+                let own = own_naming.map(|naming| named_call(site, built, naming.word, naming.part));
+                let reference = quote!({ $(key(attach.identity)): $own, $(key(attach.name)): $item });
                 let attached = through.unwrap_or_else(|| value.clone());
-                Some(quote!($(kernel(site.module, "attach"))($attached, (key): $(named(site, attach.shape)) => ($reference), $(caller(site, built)), $(quoted(field)))))
+                Some(quote!($(kernel(site.module, "attach"))($attached, ($item): $(named(site, attach.shape)) => ($reference), $(caller(site, built)), $(quoted(field)))))
             }
             None => through,
         };
@@ -145,22 +147,25 @@ fn options_shape(site: Site<'_, '_>, built: &Builder<'_>, options: &[&RecordFiel
         Some(if overrides.is_empty() { base } else { quote!($base & $(record(overrides))) })
     });
     let ty = built_shape.unwrap_or_else(|| record(options.iter().map(|entry| field_entry(site, entry, narrowed))));
-    let constraints = match built.owner.and_then(|owner| site.read.shapes.get(owner)) {
-        Some((_, shape)) => {
-            let names = options.iter().map(|entry| entry.key).collect::<BTreeSet<_>>();
-            let forbidden = shape.exclusive.iter().filter(|fields| fields.is_subset(&names)).map(|fields| {
-                let alternatives = fields.iter().map(|field| quote!({ readonly $(key(field))?: never }));
-                quote!($[' ']& ($(for alternative in alternatives join ($[' ']|$[' ']) => $alternative)))
-            });
-            let dependencies = shape.dependencies.iter().filter(|(field, others)| names.contains(*field) && others.iter().all(|name| names.contains(name)));
-            let required = dependencies.map(|(field, dependencies)| {
-                let dependencies = dependencies.iter().map(|dependency| quote!(readonly $(key(dependency)): NonNullable<($(&ty))[$(quoted(*dependency))]>;));
-                quote!($[' ']& ({ readonly $(key(field))?: never } | { $(for declaration in dependencies => $declaration) }))
-            });
-            forbidden.chain(required).collect::<Vec<_>>()
+    let names = options.iter().map(|entry| entry.key).collect::<BTreeSet<_>>();
+    let mut exclusive = BTreeSet::new();
+    let mut dependencies = BTreeMap::<_, BTreeSet<_>>::new();
+    for node in declaration::constraint_nodes(site.read, built) {
+        exclusive.extend(node.exclusive.iter().filter(|fields| fields.is_subset(&names)));
+        for (&field, others) in &node.dependencies {
+            if names.contains(field) && !others.is_empty() && others.iter().all(|&name| names.contains(name)) {
+                dependencies.entry(field).or_default().extend(others.iter().copied());
+            }
         }
-        None => Vec::new(),
-    };
+    }
+    let forbidden = exclusive.into_iter().map(|fields| {
+        let alternatives = fields.iter().map(|&field| quote!({ readonly $(key(field))?: never }));
+        quote!($[' ']& ($(for alternative in alternatives join ($[' ']|$[' ']) => $alternative)))
+    });
+    let required = dependencies.into_iter().map(|(field, required)| {
+        quote!($[' ']& ({ readonly $(key(field))?: never } | Required<Pick<$(&ty), $(for dependency in required join ($[' ']|$[' ']) => $(quoted(dependency)))>>))
+    });
+    let constraints = forbidden.chain(required).collect::<Vec<_>>();
     Some((quote!($ty$(for constraint in constraints => $constraint)), all_optional))
 }
 
@@ -197,19 +202,7 @@ pub(super) fn function(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&s
         });
         let widened = options_only.as_ref().map(|options_ty| quote!($(exported)function $name(options: $options_ty): $(&tagged) | $(&returns);));
         let rebound = options_only.map(|_| quote!(if (typeof $argument === "object"$(if placed.nullable => $[' ']&& $argument !== null)) [$argument, options] = [undefined, $argument];));
-        let inner = built.form.iter().find_map(|node| match &node.shape {
-            Shape::Record(entries) => entries.get(tag),
-            Shape::Null
-            | Shape::String
-            | Shape::Integer
-            | Shape::Number
-            | Shape::Boolean
-            | Shape::Word(_)
-            | Shape::List { item: _, non_empty: _ }
-            | Shape::Map(_)
-            | Shape::Union(_)
-            | Shape::Named { name: _, required: _ } => None,
-        });
+        let inner = built.form.as_ref().and_then(|node| node.shape.record()).and_then(|entries| entries.get(tag));
         let narrow = inner.filter(|_| !placed.required).map(|field| typed(site, &field.node, false, &BTreeSet::new()));
         let filled = narrow.map_or_else(|| returns.clone(), |held| quote!({ readonly $(key(tag)): $(picked(&held, [argument])) }));
         quote! {

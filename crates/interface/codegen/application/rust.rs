@@ -121,7 +121,7 @@ pub(crate) fn written(app: &App, access: Access<'_>) -> String {
                 let constant = AsShoutySnakeCase(key.as_ref()).to_string();
                 quote! {
                     $(&doc)
-                    pub const $constant: super::Fixture<super::$(&typed)> = super::Fixture { request: $(quoted(request)), read: super::$(&typed)::read };
+                    pub const $constant: super::Fixture<super::$(&typed)> = super::Fixture { request: $(quoted(request.to_string())), read: super::$(&typed)::read };
                 }
             });
             let held = Field { doc, name: field.clone(), typed: quote!($typed), built: quote!($(&field)?), hidden: false };
@@ -212,7 +212,7 @@ pub(crate) fn written(app: &App, access: Access<'_>) -> String {
                 let fault = match (self.lookup)(name) {
                     Ok(text) => return Some(text),
                     Err(env::VarError::NotPresent) => format!($(quoted(unset("{name}")))),
-                    Err(env::VarError::NotUnicode(held)) => format!($(quoted(malformed("{name}", "\"{}\"", "UTF-8 text"))), held.display()),
+                    Err(env::VarError::NotUnicode(held)) => format!($(quoted(malformed("{name}", "{held:?}", "UTF-8 text")))),
                 };
                 self.faults.push(fault);
                 None

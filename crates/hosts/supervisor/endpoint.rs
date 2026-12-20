@@ -2,15 +2,14 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{Metadata, Permissions};
-use std::io::{self, BufRead, BufReader, IsTerminal, Read};
+use std::fs::Metadata;
+use std::io::{self, BufRead, BufReader, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::{env, path};
 
-use atomic_write_file::{AtomicWriteFile, unix};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures::future::OptionFuture;
@@ -217,11 +216,26 @@ async fn read_batch(on: Endpoint<'_>, scope: Scope, selection: &str, arguments: 
         case "$1" in
             files) shift; for path do test ! -e "$path" || emit "$path"; done;;
             directory)
-                directory=$2 prefix=$3
+                directory=$2 prefix=$3 systemd=$4
                 test -d "$directory" || exit 0
                 test -r "$directory" && test -x "$directory" || exit 77
+                masked=$(printf '/dev/null\nx')
                 for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
-                    case ${path##*/} in "$prefix"*) test ! -f "$path" || test -L "$path" || emit "$path";; esac
+                    case ${path##*/} in
+                        "$prefix"*)
+                            if test -L "$path"; then
+                                if test "$systemd" = 1; then
+                                    case ${path##*/} in
+                                        *.service|*.timer)
+                                            if target=$(readlink -- "$path" 2>/dev/null && printf x) && test "$target" = "$masked"; then
+                                                printf '%s\0\0' "$path"
+                                            fi;;
+                                    esac
+                                fi
+                            elif test -f "$path"; then
+                                emit "$path"
+                            fi;;
+                    esac
                 done;;
         esac"#;
     let arguments = arguments.into_iter().collect::<Vec<_>>();
@@ -281,17 +295,55 @@ async fn hashed(path: &Path) -> Result<Option<[u8; 32]>, SupervisorError> {
 }
 
 pub(crate) async fn named(on: Endpoint<'_>, scope: Scope, place: &Path, prefix: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, SupervisorError> {
-    match on {
-        Endpoint::Here(_) => match entries(place).await {
-            Ok(entries) => {
-                let paths = entries.iter().filter(|(path, metadata)| metadata.is_file() && path.file_name().is_some_and(|file| file.as_bytes().starts_with(prefix.as_bytes())));
-                contents(on, scope, paths.map(|(path, _)| path.as_path())).await
-            }
-            Err(SupervisorError::Io(failed)) if scope == Scope::System && failed.kind() == io::ErrorKind::PermissionDenied =>
-                read_batch(on, scope, "directory", [place.as_os_str(), OsStr::new(prefix)]).await,
+    fn existing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(failed) => Err(failed),
-        },
-        Endpoint::Machine(_) => read_batch(on, scope, "directory", [place.as_os_str(), OsStr::new(prefix)]).await,
+        }
+    }
+    let platform = os(on);
+    let remote = || read_batch(on, scope, "directory", [place.as_os_str(), OsStr::new(prefix), OsStr::new(if platform == Os::Linux { "1" } else { "0" })]);
+    match on {
+        Endpoint::Here(_) => {
+            let folder = place.to_owned();
+            let head = prefix.as_bytes().to_vec();
+            let listed = task::spawn_blocking(move || match fs_err::read_dir(&folder) {
+                Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                listing => listing?
+                    .filter_map(|item| {
+                        item.and_then(|entry| {
+                            let path = entry.path();
+                            let matched = entry.file_name().as_bytes().starts_with(&head);
+                            matched
+                                .then(|| match existing(entry.file_type())? {
+                                    Some(kind) if kind.is_file() => Ok(Some((path, true))),
+                                    Some(kind) if kind.is_symlink() && platform == Os::Linux && matches!(Kind::of(&path), Some(Kind::Service | Kind::Timer)) => {
+                                        Ok(existing(fs_err::read_link(&path))?.filter(|target| target.as_path() == Path::new("/dev/null")).map(|_| (path, false)))
+                                    }
+                                    Some(_) | None => Ok(None),
+                                })
+                                .transpose()
+                                .map(Option::flatten)
+                        })
+                        .transpose()
+                    })
+                    .collect::<io::Result<Vec<_>>>(),
+            })
+            .await
+            .map_err(io::Error::from)?;
+            match listed {
+                Ok(found) => {
+                    let (files, masked): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, readable)| *readable);
+                    let mut read = contents(on, scope, files.iter().map(|(path, _)| path.as_path())).await?;
+                    read.extend(masked.into_iter().map(|(path, _)| (path, Vec::new())));
+                    Ok(read)
+                }
+                Err(failed) if scope == Scope::System && failed.kind() == io::ErrorKind::PermissionDenied => remote().await,
+                Err(failed) => Err(failed.into()),
+            }
+        }
+        Endpoint::Machine(_) => remote().await,
     }
 }
 
@@ -344,7 +396,7 @@ pub(crate) async fn write(on: Endpoint<'_>, path: &Path, options: WriteOptions, 
         }
         Endpoint::Here(_) => {
             let path = path.to_owned();
-            Ok(task::spawn_blocking(move || staged(&path, options.mode, bytes.as_slice())).await.map_err(io::Error::from)??)
+            Ok(task::spawn_blocking(move || zirbana_files::replace(&path, options.mode, bytes.as_slice())).await.map_err(io::Error::from)??)
         }
     }
 }
@@ -422,17 +474,4 @@ pub(crate) fn failed(on: Endpoint<'_>, (command, CommandOutput { stdout: _, stde
         Endpoint::Here(_) => SupervisorError::Exited { command, status: status.cast_signed(), said: String::from_utf8_lossy_owned(stderr) },
         Endpoint::Machine(machine) => zirbana_ssh::SshError::Exited { host: machine.host().to_owned(), command, status, said: String::from_utf8_lossy_owned(stderr) }.into(),
     }
-}
-
-pub(crate) fn staged<R>(file: &Path, mode: u32, mut source: R) -> io::Result<()>
-where R: Read {
-    let file = path::absolute(file)?;
-    let folder = file.parent().unwrap_or(&file);
-    let missing = folder.ancestors().map(fs_err::exists).take_while(|held| !matches!(held, Ok(true))).try_fold(0, |count, held| held.map(|_| count + 1))?;
-    fs_err::create_dir_all(folder)?;
-    folder.ancestors().skip(1).take(missing).try_for_each(|parent| fs_err::File::open(parent)?.sync_all())?;
-    let mut staged = unix::OpenOptionsExt::preserve_mode(&mut AtomicWriteFile::options(), false).mode(mode).open(&file)?;
-    io::copy(&mut source, &mut staged)?;
-    staged.set_permissions(Permissions::from_mode(mode))?;
-    staged.commit()
 }

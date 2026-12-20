@@ -80,7 +80,15 @@ pub async fn fixed<'fixture>(address: Address<'fixture>, asked: Fixture<'fixture
                 .bind(engine_role(database, EngineRole::Reader))
                 .bind(reader.expose_secret());
             issued(&mut transaction, logins).await.map_err(&rejected)?;
-            transaction.commit().await.map_err(&rejected)?;
+            match transaction.commit().await {
+                Ok(()) => (),
+                Err(error @ sqlx::Error::Database(_)) => return Err(NEVec::new(rejected(error))),
+                Err(error) => {
+                    drop(connection);
+                    let cleared = address.session(SUPERUSER, async |session| drop_roles(session, database).await).await;
+                    return Validated::<(), ShareFailure>::Fail(NEVec::new(rejected(error))).map2(Validated::from(cleared), |(), ()| ()).ok();
+                }
+            }
             let create = format("SELECT pg_catalog.format('CREATE DATABASE %1$I OWNER %1$I TEMPLATE %2$I STRATEGY WAL_LOG', $1::text, $2::text)").bind(database).bind(template);
             let created = issued(&mut connection, create).await.map_err(&rejected);
             let closed = connection.close().await.map_err(rejected);
@@ -140,8 +148,8 @@ async fn initialize(address: Address<'_>, database: &str, template: &str, settin
     address
         .session(database, async |connection| {
             let mut transaction = connection.begin().await.map_err(&rejected)?;
-            let template_owner = engine_role(template, EngineRole::Migrator);
-            reconcile_grants(&mut transaction, database, &[template, template_owner.as_str()]).await.map_err(&rejected)?;
+            let [owner, reader] = [EngineRole::Migrator, EngineRole::Reader].map(|role| engine_role(template, role));
+            reconcile_grants(&mut transaction, database, &[template, &owner, &reader]).await.map_err(&rejected)?;
             transaction.commit().await.map_err(&rejected)?;
             if !settings.is_empty() && configuration::configured(connection, database, settings).await? { configuration::pending(connection, database, false).await.map_err(rejected) } else { Ok(()) }
         })

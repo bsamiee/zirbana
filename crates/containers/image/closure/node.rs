@@ -70,21 +70,33 @@ struct Project {
 #[serde(untagged)]
 enum Dependency {
     Text(String),
-    Fields { version: Option<String>, specifier: Option<String> },
+    Fields {
+        version: Option<String>,
+        specifier: Option<String>,
+        #[serde(default)]
+        injected: bool,
+    },
 }
 
 impl Dependency {
     fn version(&self) -> Option<&str> {
         match self {
             Self::Text(version) => Some(version),
-            Self::Fields { version, specifier: _ } => version.as_deref(),
+            Self::Fields { version, specifier: _, injected: _ } => version.as_deref(),
         }
     }
 
     fn specifier(&self) -> Option<&str> {
         match self {
             Self::Text(specifier) => Some(specifier),
-            Self::Fields { version: _, specifier } => specifier.as_deref(),
+            Self::Fields { version: _, specifier, injected: _ } => specifier.as_deref(),
+        }
+    }
+
+    const fn injected(&self) -> bool {
+        match self {
+            Self::Text(_) => false,
+            Self::Fields { version: _, specifier: _, injected } => *injected,
         }
     }
 }
@@ -197,15 +209,19 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             None => Ok(Node::Key(format!("{name}@{version}"))),
         }
     }
-    fn package_name(stated: &str) -> Option<&str> { stated.rsplit_once('@').and_then(|(name, _)| (!name.is_empty()).then_some(name)) }
+    fn package_name(stated: &str) -> Option<&str> {
+        let (head, tail) = stated.strip_prefix('@').unwrap_or(stated).split_once('@')?;
+        (!head.is_empty()).then(|| stated.strip_suffix(tail)?.strip_suffix('@')).flatten()
+    }
     let (root, folder, encoded) = find_root(folder, LOCK, snapshot)?;
     let invalid = |source| ImageError::Yaml { path: Path::new(&root).join(LOCK), source: Box::new(source) };
     let documents = serde_saphyr::from_slice_multiple::<Lock>(encoded).map_err(invalid)?;
     let recorded = documents.first().and_then(|first| first.projects.get(".")).and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(Dependency::version).and_then(exact);
     let empty = Lock::default();
     let lock = documents.last().unwrap_or(&empty);
+    let locked_package = |key: &str| lock.packages.get_key_value(key).or_else(|| lock.packages.get_key_value(key.split_once('(')?.0));
     let resolution = |key: &str| {
-        let (key, held) = lock.packages.get_key_value(key).or_else(|| lock.packages.get_key_value(key.split_once('(')?.0))?;
+        let (key, held) = locked_package(key)?;
         match &held.resolution {
             Some(Resolution::Directory { directory }) => Some(Resolution::Directory { directory: directory.as_str() }),
             Some(Resolution::Tarball { tarball }) => Some(Resolution::Tarball { tarball: tarball.as_str() }),
@@ -215,22 +231,23 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     };
     let named = lock.projects.iter().filter_map(|(path, project)| Some((project.name.as_deref()?, path.as_str()))).into_group_map();
     let file_packages = lock.packages.keys().filter_map(|key| Some((key.split_once("@file:")?.0, key.as_str()))).into_group_map();
-    let project_target = |name: &str, value: &str, base: &str| {
+    let project_target = |name: &str, value: &str, injected: bool, base: &str| {
         let catalog = value.strip_prefix("catalog:").and_then(|catalog| lock.settings.catalogs.get(if catalog.is_empty() { "default" } else { catalog })?.get(name));
         let alias = catalog.and_then(Dependency::specifier).and_then(|specifier| specifier.strip_prefix("npm:")).and_then(package_name);
         let name = alias.unwrap_or(name);
         let value = catalog.and_then(Dependency::version).unwrap_or(value);
+        let origin = if catalog.is_some() { root.as_str() } else { base };
         match value.strip_prefix("workspace:") {
-            Some(target) if matches!(Path::new(target).components().next(), Some(Component::CurDir | Component::ParentDir)) => Ok(Node::Folder(join_within(base, target)?)),
+            Some(target) if matches!(Path::new(target).components().next(), Some(Component::CurDir | Component::ParentDir)) => Ok(Node::Folder(join_within(origin, target)?)),
             Some(target) => {
                 let package = package_name(target).unwrap_or(name);
-                match (named.get(package).map(Vec::as_slice), file_packages.get(package).map(Vec::as_slice)) {
-                    (Some([path]), None | Some([_, _, ..])) => Ok(Node::Folder(join_within(&root, path)?)),
-                    (None | Some([_, _, ..]), Some([key])) => Ok(Node::Key((*key).to_owned())),
+                match (injected, named.get(package).map(Vec::as_slice), file_packages.get(package).map(Vec::as_slice)) {
+                    (false, Some([path]), _) | (_, Some([path]), None | Some([_, _, ..])) => Ok(Node::Folder(join_within(&root, path)?)),
+                    (true, _, Some([key])) | (_, None | Some([_, _, ..]), Some([key])) => Ok(Node::Key((*key).to_owned())),
                     _ => Err(invalid(serde::de::Error::custom(format_args!("cannot derive the workspace dependency {name} from {value}")))),
                 }
             }
-            None => keyed(name, value.strip_prefix("npm:").unwrap_or(value), base),
+            None => keyed(name, value.strip_prefix("npm:").unwrap_or(value), origin),
         }
     };
     let projects = lock.projects.iter().map(|(path, project)| Ok((join_within(&root, path)?, project))).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
@@ -241,10 +258,10 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             .into_iter()
             .flat_map(|project| [&project.dependencies, &project.dev_dependencies, &project.optional_dependencies])
             .flatten()
-            .filter_map(|(name, dep)| Some(project_target(name, dep.version().or_else(|| dep.specifier())?, at)))
+            .filter_map(|(name, dep)| Some(project_target(name, dep.version().or_else(|| dep.specifier())?, dep.injected(), at)))
             .collect::<Result<Vec<_>, _>>(),
         Node::Key(key) => {
-            let entry = lock.snapshots.get(key).map(|held| (held, [].as_slice())).or_else(|| lock.packages.get(key).map(|held| (&held.shared, held.snapshots.as_slice())));
+            let entry = lock.snapshots.get(key).map(|held| (held, [].as_slice())).or_else(|| locked_package(key).map(|(_, held)| (&held.shared, held.snapshots.as_slice())));
             entry
                 .into_iter()
                 .flat_map(|(shared, variants)| iter::chain([shared], variants))

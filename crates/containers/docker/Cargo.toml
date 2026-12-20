@@ -15,7 +15,6 @@ doctest = false
 bench = false
 
 [dependencies]
-atomic-write-file.workspace = true
 backon.workspace = true
 bollard.workspace = true
 derive_more = { workspace = true, features = ["deref", "display", "error", "from_str"] }
@@ -55,6 +54,7 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
 zirbana-document.workspace = true
+zirbana-files.workspace = true
 zirbana-session.workspace = true
 zirbana-ssh.workspace = true
 

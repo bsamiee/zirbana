@@ -29,7 +29,8 @@ pub enum DockerMembership {
     Missing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+#[strum(serialize_all = "lowercase")]
 pub enum DockerChange {
     Install,
     Start,
@@ -58,7 +59,10 @@ impl DockerState {
             case "$membership: $configured " in missing:*" $1 "*) membership=pending;; esac
             [ "$uid" = 0 ] && membership=root
             if [ -d /run/systemd/system ]; then
-                systemctl is-active --quiet docker.service docker.socket && active=1
+                case "$(systemctl is-active docker.service 2>/dev/null)" in
+                    active) active=1;;
+                    inactive) systemctl is-active --quiet docker.socket && active=1;;
+                esac
             elif command -v rc-service >/dev/null 2>&1; then
                 rc-service docker status >/dev/null 2>&1 && active=1
             fi
@@ -95,7 +99,10 @@ impl DockerState {
             raw => Some(
                 Version::parse(raw)
                     .or_else(|original| match raw.split_once('~') {
-                        Some(_) => Version::parse(&raw.replace('~', ".")),
+                        Some((head, tail)) => {
+                            let separator = if head.contains(['-', '+']) { '.' } else { '-' };
+                            Version::parse(&format!("{head}{separator}{}", tail.replace('~', ".")))
+                        }
                         None => Err(original),
                     })
                     .map_err(|source| MachineError::decoding(connection, format!("Docker daemon release `{raw}`"), source))?,
@@ -180,9 +187,9 @@ pub async fn ensure_program(connection: &Connection, program: &str, package: &st
         command -v -- "$1" >/dev/null && exit 0
         manager=$(command -v apt-get || command -v dnf || command -v yum || command -v apk || command -v zypper || command -v pacman)
         case "${manager##*/}" in
-            apt-get) apt-get update -qq && DEBIAN_FRONTEND=noninteractive exec apt-get install -y -qq -- "$2";;
+            apt-get) apt-get -o DPkg::Lock::Timeout=60 update -qq && DEBIAN_FRONTEND=noninteractive exec apt-get -o DPkg::Lock::Timeout=60 install -y -qq -- "$2";;
             dnf|yum) exec "$manager" install -y -q -- "$2";;
-            apk) exec apk add -- "$2";;
+            apk) exec apk add --no-cache -- "$2";;
             zypper) exec zypper --non-interactive install -- "$2";;
             pacman) exec pacman --noconfirm --needed -S -- "$2";;
             *) printf 'no supported package manager for %s\n' "$2" >&2; exit 127;;
@@ -211,11 +218,12 @@ pub enum CloudInit {
 
 pub async fn wait_cloud_init(connection: &mut Connection, within: Duration) -> Result<CloudInit, MachineError> {
     let host = connection.host().to_owned();
+    let max_delay = Duration::from_secs(30).min(within / 4);
     let waiting = async {
         match cloud_init(connection).await {
             Ok(status) => Ok(status),
             Err(source) if source.is_boot_transient() =>
-                wait_after_reconnect.retry(ExponentialBuilder::default().with_jitter().without_max_times()).when(SshError::is_boot_transient).context(connection).await.1,
+                wait_after_reconnect.retry(ExponentialBuilder::default().with_jitter().with_max_delay(max_delay).without_max_times()).when(SshError::is_boot_transient).context(connection).await.1,
             Err(source) => Err(source),
         }
     };
@@ -242,13 +250,21 @@ async fn cloud_init(connection: &Connection) -> Result<CloudInit, SshError> {
     let response = connection.run(["sh", "-c", WAIT], &[], Privilege::Login).await?;
     match response.status {
         0 => Ok(CloudInit::Complete),
-        2 => Ok(CloudInit::Degraded { detail: String::from_utf8_lossy_owned([response.stdout, response.stderr].concat()) }),
+        2 => Ok(CloudInit::Degraded { detail: combined(response.stdout, &response.stderr) }),
         127 if response.stderr.is_empty() && response.stdout.is_empty() => Ok(CloudInit::Absent),
         status => Err(SshError::Exited {
             host: connection.host().to_owned(),
             command: "cloud-init status --wait --long".to_owned(),
             status,
-            said: String::from_utf8_lossy_owned([response.stdout, response.stderr].concat()),
+            said: combined(response.stdout, &response.stderr),
         }),
     }
+}
+
+fn combined(mut stdout: Vec<u8>, stderr: &[u8]) -> String {
+    if !stdout.is_empty() && !stdout.ends_with(b"\n") && !stderr.is_empty() {
+        stdout.push(b'\n');
+    }
+    stdout.extend_from_slice(stderr);
+    String::from_utf8_lossy_owned(stdout)
 }

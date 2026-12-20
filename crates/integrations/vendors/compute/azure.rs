@@ -40,6 +40,7 @@ impl AzureReceipt {
 pub(super) async fn allocate(spec: &VirtualMachine, launch: &Launch, launch_context: super::LaunchContext<'_>, manager: &ResourceManager) -> Result<AzureReceipt, VendorsError> {
     let super::LaunchContext { name, identity, public_key, attachment, forwarding } = launch_context;
     let provider = Provider::Azure;
+    let vm_name = allocation_name(identity);
     let url = allocation_url(spec, launch, identity)?;
     let nic = arm(&spec.subscription, &launch.network_interface, "Microsoft.Network", "networkInterfaces", NETWORK_API)?;
     let nic = manager.get::<Resource<NetworkInterface>>(nic).await?;
@@ -69,9 +70,8 @@ pub(super) async fn allocate(spec: &VirtualMachine, launch: &Launch, launch_cont
         Image::Id(id) => json!({ "id": id }),
         Image::Marketplace { publisher, offer, sku, version } => json!({ "publisher": publisher, "offer": offer, "sku": sku, "version": version }),
     };
-    let settings = json!({
+    let mut settings = json!({
         "location": spec.region,
-        "zones": spec.zone.iter().collect::<Vec<_>>(),
         "tags": { (ALLOCATION_LABEL): identity, "Name": name },
         "properties": {
             "hardwareProfile": { "vmSize": spec.size },
@@ -80,6 +80,7 @@ pub(super) async fn allocate(spec: &VirtualMachine, launch: &Launch, launch_cont
             },
             "storageProfile": { "imageReference": image, "osDisk": { "name": format!("boot-{}", identity.simple()), "createOption": "FromImage", "deleteOption": "Detach" } },
             "osProfile": {
+                "computerName": vm_name,
                 "adminUsername": launch.user,
                 "linuxConfiguration": {
                     "disablePasswordAuthentication": true,
@@ -88,8 +89,16 @@ pub(super) async fn allocate(spec: &VirtualMachine, launch: &Launch, launch_cont
             }
         }
     });
+    if let (Some(zone), Some(properties)) = (&spec.zone, settings.as_object_mut()) {
+        properties.insert("zones".to_owned(), json!([zone]));
+    }
     let response = manager.mutate("create the Azure virtual machine", Method::Put, &url, Some(Revision::New), Some(identity), Some(&settings)).await?;
-    receipt(&url, &url, &response, None, true).map_err(VendorsError::unconfirmed)
+    let instance = zirbana_document::wire::read::<Resource<compute::VirtualMachine>>(response.body().as_ref())
+        .ok()
+        .filter(|vm| storage::owns(&url, identity, vm))
+        .and_then(|vm| vm.properties?.vm_id)
+        .filter(|vm_id| !vm_id.is_empty());
+    receipt(&url, &url, &response, instance, true).map_err(VendorsError::unconfirmed)
 }
 
 pub(super) async fn recover(spec: &VirtualMachine, launch: &Launch, _name: &str, identity: Uuid, manager: &ResourceManager) -> Result<Option<AzureReceipt>, VendorsError> {
@@ -114,7 +123,7 @@ pub(super) async fn ready(spec: &VirtualMachine, receipt: &AzureReceipt, manager
             Some(vm) => {
                 let allocation = receipt.id().rsplit('/').next().and_then(|name| name.strip_prefix("vm-")).and_then(|name| name.parse::<Uuid>().ok());
                 let () = (allocation.is_some_and(|identity| storage::owns(&url, identity, &vm))
-                    && receipt.instance.as_ref().is_none_or(|instance| vm.properties.as_ref().and_then(|properties| properties.vm_id.as_ref()) == Some(instance)))
+                    && receipt.instance.as_deref().is_none_or(|instance| storage::same_id(vm.properties.as_ref().and_then(|properties| properties.vm_id.as_deref()), Some(instance))))
                 .then_some(())
                 .ok_or_else(|| sdk(Provider::Azure, "observe the requested virtual machine's provisioning")(receipt.id().to_owned()))?;
                 match vm.properties.and_then(|properties| properties.provisioning_state) {
@@ -136,15 +145,19 @@ pub(super) async fn action_ready(receipt: &AzureReceipt, manager: &ResourceManag
 }
 
 pub(super) fn receipt(url: &Url, resource: &Url, response: &azure_core::http::RawResponse, instance: Option<String>, body_poll: bool) -> Result<AzureReceipt, VendorsError> {
-    let operation = AzureOperation::from_response(url, response)?.or_else(|| body_poll.then(|| AzureOperation::Resource(resource.to_string())));
+    let operation = AzureOperation::from_response(url, response)?
+        .filter(|operation| body_poll || url == resource || !matches!(operation, AzureOperation::Resource(_)))
+        .or_else(|| body_poll.then(|| AzureOperation::Resource(resource.to_string())));
     let () = (response.status() != StatusCode::Accepted || operation.is_some())
         .then_some(())
         .ok_or_else(|| sdk(Provider::Azure, "read the Azure operation receipt")(format!("{url} accepted an operation without a polling URL")))?;
     Ok(AzureReceipt { resource: resource.path().to_owned(), operation, instance, request: response.headers().get_optional_str(&HeaderName::from_static("x-ms-request-id")).map(str::to_owned) })
 }
 
+fn allocation_name(identity: Uuid) -> String { format!("vm-{}", identity.simple()) }
+
 fn allocation_url(spec: &VirtualMachine, launch: &Launch, identity: Uuid) -> Result<Url, VendorsError> {
-    resource(&spec.subscription, &["resourceGroups", &launch.resource_group, "providers", "Microsoft.Compute", "virtualMachines", &format!("vm-{}", identity.simple())], COMPUTE_API)
+    resource(&spec.subscription, &["resourceGroups", &launch.resource_group, "providers", "Microsoft.Compute", "virtualMachines", &allocation_name(identity)], COMPUTE_API)
 }
 
 pub(super) fn vm_url(spec: &VirtualMachine, id: &str) -> Result<Url, VendorsError> { arm(&spec.subscription, id, "Microsoft.Compute", "virtualMachines", COMPUTE_API) }
@@ -241,7 +254,12 @@ pub(super) async fn prepare_retirement(
     manager: &ResourceManager,
 ) -> Result<Option<AzureReceipt>, VendorsError> {
     let url = vm_url(spec, id)?;
-    let Some(vm) = describe(&url, manager).await? else { return Ok(None) };
+    let response = match manager.send(Request::new(url.clone(), Method::Get)).await {
+        Err(error) if error.http_status() == Some(StatusCode::NotFound) => return Ok(None),
+        response => response.map_err(sdk(Provider::Azure, "load disk settings for the virtual machine"))?,
+    };
+    let mut body: Value = zirbana_document::wire::read(response.body().as_ref()).map_err(sdk(Provider::Azure, "read disk settings for the virtual machine"))?;
+    let vm = Resource::<compute::VirtualMachine>::deserialize(&body).map_err(sdk(Provider::Azure, "decode the virtual machine's disk settings"))?;
     require_identity(spec, id, instance, &vm)?;
     require_owner(&url, ownership, &vm)?;
     let properties = vm.properties.as_ref().ok_or_else(|| sdk(Provider::Azure, "observe the virtual machine before retirement")(id.to_owned()))?;
@@ -252,16 +270,8 @@ pub(super) async fn prepare_retirement(
     if boot.delete_option.as_deref() == Some(wanted) && disks.data_disks.iter().all(|disk| disk.delete_option.as_deref() == Some(wanted)) {
         return Ok(None);
     }
-    let response = manager.send(Request::new(url.clone(), Method::Get)).await.map_err(sdk(Provider::Azure, "load disk settings for the virtual machine"))?;
-    let body: Value = zirbana_document::wire::read(response.body().as_ref()).map_err(sdk(Provider::Azure, "read disk settings for the virtual machine"))?;
-    let current = Resource::<compute::VirtualMachine>::deserialize(&body).map_err(sdk(Provider::Azure, "decode the virtual machine's disk settings"))?;
-    require_identity(spec, id, instance, &current)?;
-    require_owner(&url, ownership, &current)?;
-    let revision = current.etag.as_deref().or_else(|| response.headers().get_optional_str(&ETAG));
-    let () = (revision.is_some() && vm.etag.as_deref().is_none_or(|previous| Some(previous) == revision))
-        .then_some(())
-        .ok_or_else(|| sdk(Provider::Azure, "compare the virtual machine's disk settings")(id.to_owned()))?;
-    let mut disk_settings = body.pointer("/properties/storageProfile").cloned().ok_or_else(|| sdk(Provider::Azure, "read the virtual machine's storage profile")(id.to_owned()))?;
+    let revision = vm.etag.as_deref().or_else(|| response.headers().get_optional_str(&ETAG));
+    let mut disk_settings = body.pointer_mut("/properties/storageProfile").map(Value::take).ok_or_else(|| sdk(Provider::Azure, "read the virtual machine's storage profile")(id.to_owned()))?;
     let malformed = || sdk(Provider::Azure, "read disk retirement settings")(id.to_owned());
     let edit = |disk: &mut Value| disk.as_object_mut().ok_or_else(malformed).map(|settings| drop(settings.insert("deleteOption".to_owned(), json!(wanted))));
     edit(disk_settings.get_mut("osDisk").ok_or_else(malformed)?)?;
@@ -298,7 +308,7 @@ async fn retirement_storage(
             let url = arm(&spec.subscription, id, "Microsoft.Compute", "disks", DISK_API)?;
             let found: Resource<compute::Volume> = manager.get(url).await?;
             let created_boot = id.eq_ignore_ascii_case(boot)
-                && id.rsplit('/').next() == Some(generated_boot.as_str())
+                && id.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(&generated_boot))
                 && vm.rsplit('/').next().is_some_and(|name| name.strip_prefix("vm-").and_then(|allocation| allocation.parse::<Uuid>().ok()) == Some(owner));
             let tagged = found.tag(ALLOCATION_LABEL) == Some(owner.to_string().as_str());
             (storage::same_id(found.id.as_deref(), Some(id))
@@ -431,7 +441,7 @@ pub(super) async fn observe(spec: &VirtualMachine, id: &str, manager: &ResourceM
         .collect::<Result<Vec<_>, _>>()?;
     let interfaces = related(
         "read attached virtual machine network interfaces",
-        interfaces.into_iter().unique().map(async |identifier| manager.get::<Resource<NetworkInterface>>(arm(&identifier, "Microsoft.Network", "networkInterfaces", NETWORK_API)?).await),
+        interfaces.into_iter().unique_by(|identifier| identifier.to_ascii_lowercase()).map(async |identifier| manager.get::<Resource<NetworkInterface>>(arm(&identifier, "Microsoft.Network", "networkInterfaces", NETWORK_API)?).await),
     );
     let region = vm.location.ok_or_else(|| missing("its region"))?;
     let zone = vm.zones.into_iter().next();
@@ -456,7 +466,7 @@ pub(super) async fn observe(spec: &VirtualMachine, id: &str, manager: &ResourceM
         .collect::<Result<Vec<_>, _>>()?;
     let public = related(
         "read virtual machine public IP resources",
-        public.into_iter().unique().map(async |identifier| {
+        public.into_iter().unique_by(|identifier| identifier.to_ascii_lowercase()).map(async |identifier| {
             let address: Resource<PublicIp> = manager.get(arm(&identifier, "Microsoft.Network", "publicIPAddresses", NETWORK_API)?).await?;
             address.properties.and_then(|properties| properties.ip_address).as_deref().map(parse).transpose()
         }),

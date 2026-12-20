@@ -114,19 +114,19 @@ async fn lease_state(
     observer: &mut Client<UnixStream>, label: &Label, expected: impl Fn(Option<&LeaseState>) -> bool,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let mut interval = time::interval(Duration::from_millis(20));
-    let mut observed = None;
+    let mut last = None;
     time::timeout(WAIT, async {
         loop {
             interval.tick().await;
-            observed = observer.status().await?.leases.remove(label);
-            match expected(observed.as_ref()) {
+            last = observer.status().await?.leases.remove(label);
+            match expected(last.as_ref()) {
                 true => break Ok::<_, zirbana_session::SessionError>(()),
                 false => (),
             }
         }
     })
     .await
-    .map_err(|error| io::Error::other(format!("lease {label} did not reach the expected state, last state {observed:?}: {error}")))??;
+    .map_err(|error| io::Error::other(format!("lease {label} did not reach the expected state, last state {last:?}: {error}")))??;
     Ok(())
 }
 
@@ -187,7 +187,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
         lease_state(&mut observer, &label, |state| state.is_none()).await?;
         drop(observer);
         assert!(time::timeout(WAIT, server.wait()).await??.success(), "the idle session server exits after its final cleanup");
-        assert_matches!(tokio::net::UnixStream::connect(&socket).await, Err(error) if error.kind() == io::ErrorKind::NotFound);
+        assert_matches!(UnixStream::connect(&socket).await, Err(error) if error.kind() == io::ErrorKind::NotFound);
         assert_eq!(present(&docker, &version, &third).await?, [true; 4], "cleanup preserves objects of a different engine version");
         assert_eq!(present(&docker, &foreign, &fourth).await?, [true; 4], "cleanup preserves the same label in a different home");
         Ok::<_, Box<dyn core::error::Error>>(())

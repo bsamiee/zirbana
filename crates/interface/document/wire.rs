@@ -305,6 +305,8 @@ where T: Deserialize<'de> {
 pub(crate) fn decode<'de, T>(bytes: &'de [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'de> {
     let (mut json, mut track) = (serde_json::Deserializer::from_slice(bytes), Track::new());
-    let decoded = T::deserialize(serde_path_to_error::Deserializer::new(Strict(&mut json), &mut track)).and_then(|value| json.end().map(|()| value));
-    decoded.map_err(|source| serde_path_to_error::Error::new(track.path(), source))
+    let value = T::deserialize(serde_path_to_error::Deserializer::new(Strict(&mut json), &mut track))
+        .map_err(|source| serde_path_to_error::Error::new(track.path(), source))?;
+    json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
+    Ok(value)
 }

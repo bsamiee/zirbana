@@ -31,8 +31,7 @@ fn rows() -> [Row; 3] {
 }
 
 fn database_work(wanted: [Row; 3]) -> Vec<Change> {
-    [Change::Install { database: DATABASE.to_owned(), mover: MOVER.to_owned() }]
-        .into_iter()
+    core::iter::once(Change::Install { database: DATABASE.to_owned(), mover: MOVER.to_owned() })
         .chain(wanted.map(|row| Change::Queue { database: DATABASE.to_owned(), row }))
         .chain([Change::Use { database: DATABASE.to_owned(), role: DATABASE.to_owned() }, Change::Send { database: DATABASE.to_owned(), role: SENDER.to_owned() }])
         .collect()
@@ -56,10 +55,10 @@ fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use
     let owner = owner("api")?;
     let (work, sender_replicas) = declaration()?;
     assert_eq!(sender_replicas, [(SENDER.to_owned(), 2)].into(), "the sender's process demand travels with its database role");
-    let wanted = Desired { work: &work, sender_replicas: &sender_replicas, ..requested(&owner, DATABASE) };
+    let wanted = Desired { work: &work, transfers: 2, sender_replicas: &sender_replicas, ..requested(&owner, DATABASE) };
     let observed = server(Capacity { max_connections: 18, ..CAPACITY });
     let got = plan(&[wanted], &observed, None, NonZero::<usize>::MIN, &Subject::Local).map_err(ShareFailure::Refused)?;
-    let roles = [(DATABASE, 4), (MOVER, 4), ("api_db_read", 3), (SENDER, 2)]
+    let roles = [(DATABASE, 3), (MOVER, 5), ("api_db_read", 3), (SENDER, 2)]
         .into_iter()
         .flat_map(|(role, connections)| [Change::CreateRole { role: role.to_owned() }, Change::Limit { role: role.to_owned(), connections }]);
     let database = [
@@ -77,13 +76,13 @@ fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use
 #[case::row_removed(|work: Work| Some(Work { rows: work.rows.into_iter().filter(|row| row.name != "uploads").collect(), ..work }), vec![
     Change::Queue { database: DATABASE.to_owned(), row: rows()[1].clone() }
 ])]
-#[case::retention_changed(|work: Work| Some(replace_home(work, "transcoded", home(48, [SENDER]))), vec![
+#[case::retention_changed(|work: Work| Some(replace_home(work, "transcoded", &home(48, [SENDER]))), vec![
     Change::Queue { database: DATABASE.to_owned(), row: rows()[0].clone() }
 ])]
-#[case::sender_omitted_from_row(|work: Work| Some(replace_home(work, "transcoded", home(24, []))), vec![
+#[case::sender_omitted_from_row(|work: Work| Some(replace_home(work, "transcoded", &home(24, []))), vec![
     Change::Queue { database: DATABASE.to_owned(), row: rows()[0].clone() }
 ])]
-#[case::receiver_changed(|work: Work| Some(replace_home(work, "uploads", Home::There { receiver: "old".to_owned() })), vec![
+#[case::receiver_changed(|work: Work| Some(replace_home(work, "uploads", &Home::There { receiver: "old".to_owned() })), vec![
     Change::Queue { database: DATABASE.to_owned(), row: rows()[1].clone() }
 ])]
 #[case::schema_behind_the_workers_version(|work: Work| Some(Work { current: false, ..work }), vec![Change::Install { database: DATABASE.to_owned(), mover: MOVER.to_owned() }])]
@@ -100,7 +99,7 @@ fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use
 fn work_schema_drift_is_repaired_at_the_affected_row_or_grant(#[case] edit: fn(Work) -> Option<Work>, #[case] expected: Vec<Change>) -> Result<(), Box<dyn Error>> {
     let owner = owner("api")?;
     let (work, sender_replicas) = (rows(), BTreeMap::from([(SENDER.to_owned(), 2)]));
-    let wanted = Desired { work: &work, sender_replicas: &sender_replicas, ..requested(&owner, DATABASE) };
+    let wanted = Desired { work: &work, transfers: 2, sender_replicas: &sender_replicas, ..requested(&owner, DATABASE) };
     let held = Work { current: true, rows: work.iter().cloned().collect(), used: true, senders: BTreeSet::from([SENDER.to_owned()]), sender_grants: BTreeSet::from([SENDER.to_owned()]) };
     let passed = |connections| Role { login: Login::Passed, connections: Some(connections) };
     let observed = Server {
@@ -108,7 +107,7 @@ fn work_schema_drift_is_repaired_at_the_affected_row_or_grant(#[case] edit: fn(W
             (
                 DATABASE.to_owned(),
                 Observed {
-                    roles: [(DATABASE.to_owned(), passed(4)), (MOVER.to_owned(), passed(4)), ("api_db_read".to_owned(), passed(3))].into(),
+                    roles: [(DATABASE.to_owned(), passed(3)), (MOVER.to_owned(), passed(5)), ("api_db_read".to_owned(), passed(3))].into(),
                     database: Some(Database {
                         owner: DATABASE.to_owned(),
                         claimed: true,
@@ -130,11 +129,7 @@ fn work_schema_drift_is_repaired_at_the_affected_row_or_grant(#[case] edit: fn(W
     Ok(())
 }
 
-fn replace_home(work: Work, name: &str, replacement: Home) -> Work {
-    let rows = work
-        .rows
-        .into_iter()
-        .map(|row| if row.name == name { Row { home: replacement.clone(), ..row } } else { row })
-        .collect();
+fn replace_home(work: Work, name: &str, replacement: &Home) -> Work {
+    let rows = work.rows.into_iter().map(|row| if row.name == name { Row { home: replacement.clone(), ..row } } else { row }).collect();
     Work { rows, ..work }
 }

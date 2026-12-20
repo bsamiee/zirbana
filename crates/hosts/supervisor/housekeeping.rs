@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use futures::future;
@@ -54,7 +55,9 @@ impl Install {
 
     pub async fn observe(on: Endpoint<'_>, home: EngineHome<'_>, differs: bool) -> Result<Self, SupervisorError> {
         let files = timer(os(on), home)?;
-        let (held, timer) = evidence(on, &JobKey::new(housekeeping(home), home.scope()), files.keys().map(PathBuf::as_path)).await?;
+        let job = JobKey::new(housekeeping(home), home.scope());
+        let env = (os(on) == Os::Linux).then(|| home.path(Location::Environment { name: &job.name }));
+        let (held, timer) = evidence(on, &job, files.keys().map(PathBuf::as_path).chain(env.as_deref())).await?;
         Ok(Self::plan(home, differs, files, &held, timer.map(State::from)))
     }
 }
@@ -90,9 +93,13 @@ pub fn timer(os: Os, home: EngineHome<'_>) -> Result<BTreeMap<PathBuf, File>, Su
 }
 
 pub async fn install(home: &Path, executable: &Path, scopes: impl IntoIterator<Item = Scope>) -> Result<Vec<Install>, NEVec<SupervisorError>> {
+    let scopes = scopes.into_iter().collect::<BTreeSet<_>>();
+    if scopes.is_empty() {
+        return Ok(Vec::new());
+    }
     let here = Endpoint::Here(SYSTEM);
     let running = digested(here, Scope::User, executable).await?.ok_or_else(|| SupervisorError::Io(io::Error::new(io::ErrorKind::NotFound, executable.display().to_string())))?;
-    let planned = scopes.into_iter().collect::<BTreeSet<_>>().into_iter().map(async |scope| {
+    let planned = scopes.into_iter().map(async |scope| {
         let home = EngineHome::new(scope, home);
         let held = digested(here, scope, &home.path(Location::Engine { version: env!("CARGO_PKG_VERSION") })).await?;
         Install::observe(here, home, held != Some(running)).await
@@ -126,9 +133,17 @@ pub fn plan_trim(os: Os, home: EngineHome<'_>, Held { copies, jobs, logs }: &Hel
     let words = filed.iter().filter_map(|(_, job)| job.as_ref()).flat_map(|job| &job.words).map(String::as_str).collect::<BTreeSet<_>>();
     let limits = filed.iter().filter_map(|(path, job)| {
         let name = path.file_stem()?.to_str()?;
-        [Start::Login, Start::Manual].into_iter().any(|start| **path == job_path(os, home, name, start)).then(|| (name, job.as_ref().and_then(|job| job.logs)))
+        [Start::Login, Start::Manual].into_iter().any(|start| **path == job_path(os, home, name, start)).then(|| (name, [job.as_ref().and_then(|job| job.logs)]))
     });
-    let limits = limits.chain([(SESSION_NAME, Some(Logs::default()))]).collect::<BTreeMap<_, _>>();
+    let limits = grouped::<_, _, Vec<_>>(limits.chain([(SESSION_NAME, [Some(Logs::default())])]))
+        .into_iter()
+        .map(|(name, policies)| {
+            let policy = policies.into_iter().reduce(|kept, next| {
+                kept.zip(next).map(|(left, right)| Logs { max_size: left.max_size.max(right.max_size), max_files: left.max_files.max(right.max_files) })
+            });
+            (name, policy.flatten())
+        })
+        .collect::<BTreeMap<_, _>>();
     let generations = logs.iter().filter_map(|(file, &length)| {
         let (name, suffix) = file.rsplit_once(".log").filter(|(name, _)| name.starts_with(RESOURCE_PREFIX) || *name == SESSION_NAME)?;
         let number = match suffix.strip_prefix('.') {
@@ -167,10 +182,10 @@ pub async fn apply_trim(home: EngineHome<'_>, Trim { copies, rotated, removed }:
 }
 
 fn rotate(log: &Path, generations: BTreeSet<NonZero<u32>>) -> io::Result<()> {
-    let live = fs_err::OpenOptions::new().write(true).open(log)?;
+    let mut live = fs_err::OpenOptions::new().read(generations.contains(&NonZero::<u32>::MIN)).write(true).open(log)?;
     let archive = |number: u32| log.with_added_extension(number.to_string());
     generations.into_iter().rev().map(NonZero::get).try_for_each(|number| match number {
-        1 => gone(fs_err::remove_file(archive(1))).and_then(|()| fs_err::copy(log, archive(1)).map(drop)),
+        1 => zirbana_files::replace(&archive(1), live.metadata()?.permissions().mode() & 0o777, &mut live),
         number => gone(fs_err::rename(archive(number - 1), archive(number))),
     })?;
     live.set_len(0)

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{Account, missing, refuse};
+use crate::account::Provider;
 use crate::error::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -53,7 +54,7 @@ pub struct NatGateway {
     pub attachments: BTreeSet<NatAttachment>,
     #[serde(flatten)]
     pub timeouts: NatTimeouts,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "serde_with::As::<serde_with::DefaultOnNull>::deserialize")]
     egresses: Egresses,
 }
 
@@ -88,7 +89,9 @@ impl NatGateway {
     pub fn attached(&self, desired: NatPlacement) -> bool { self.attachments.iter().map(|attachment| attachment.placement).eq([desired]) }
 
     #[must_use]
-    pub fn public_ip(&self) -> Option<Ipv4Addr> { self.egresses.public_gateways.iter().filter_map(|gateway| gateway.ipv4.or(gateway.ip)).at_most_one().ok().flatten() }
+    pub fn public_ip(&self) -> Option<Ipv4Addr> {
+        self.egresses.public_gateways.iter().flat_map(|gateway| gateway.ipv4.into_iter().chain(gateway.ip)).dedup().exactly_one().ok()
+    }
 
     #[must_use]
     pub fn ready(&self, desired: &NatRequest<'_>) -> bool {
@@ -130,14 +133,20 @@ impl Account {
     }
 
     pub async fn resize_nat(&self, known: &NatGateway, size: NonZero<u64>, timeouts: NatTimeouts) -> Result<NatGateway, VendorsError> {
-        let known = self.fresh_nat(known).await?;
-        let timeouts = NatTimeouts { tcp: timeouts.tcp.or(known.timeouts.tcp), udp: timeouts.udp.or(known.timeouts.udp), icmp: timeouts.icmp.or(known.timeouts.icmp) };
-        match (known.size, known.timeouts) {
-            (capacity, current_timeouts) if capacity == size && current_timeouts == timeouts => Ok(known),
-            _ => {
-                let vpcs = known.attachments.iter().map(|attachment| attachment.placement).collect::<Vec<_>>();
-                let body = Resize { name: &known.name, size, vpcs: &vpcs, timeouts };
-                self.write(Method::PUT, [NAT_PATH, &known.id.to_string()], &body).await
+        let current = match self.nat(known.id).await? {
+            None => return Err(VendorsError::MissingInstance { provider: Provider::Digitalocean, id: known.id.to_string() }),
+            Some(current) if current == *known => current,
+            Some(_) => return Err(refuse(&known.name, "the NAT gateway changed after it was observed")),
+        };
+        let timeouts = NatTimeouts { tcp: timeouts.tcp.or(current.timeouts.tcp), udp: timeouts.udp.or(current.timeouts.udp), icmp: timeouts.icmp.or(current.timeouts.icmp) };
+        match (current.size, current.timeouts, current.active()) {
+            (capacity, current_timeouts, _) if capacity == size && current_timeouts == timeouts => Ok(current),
+            (_, _, false) => Err(refuse(&current.name, "the NAT gateway is not active")),
+            (_, _, true) => {
+                let vpcs = current.attachments.iter().map(|attachment| attachment.placement).collect::<Vec<_>>();
+                let body = Resize { name: &current.name, size, vpcs: &vpcs, timeouts };
+                let updated = self.write::<NatGateway>(Method::PUT, [NAT_PATH, &current.id.to_string()], &body).await?;
+                (updated.id == current.id).then_some(updated).ok_or_else(|| missing(current.id).unconfirmed())
             }
         }
     }
@@ -151,10 +160,6 @@ impl Account {
             Some(_) => Err(refuse(&known.name, "the NAT gateway changed after it was observed")),
         }
     }
-
-    async fn fresh_nat(&self, known: &NatGateway) -> Result<NatGateway, VendorsError> {
-        self.nat(known.id).await?.filter(|current| current == known).ok_or_else(|| refuse(&known.name, "the NAT gateway changed after it was observed"))
-    }
 }
 
 // --- [WIRE_MODELS] ---------------------------------------------------------------------
@@ -163,7 +168,7 @@ const NAT_PATH: &str = "vpc_nat_gateways";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Egresses {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "serde_with::As::<serde_with::DefaultOnNull>::deserialize")]
     public_gateways: Vec<GatewayAddress>,
 }
 

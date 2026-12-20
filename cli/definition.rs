@@ -95,7 +95,7 @@ impl Declaration {
                 }
                 Err(error) => error.into(),
             },
-            CliError::Multiple(errors) => CliError::Multiple(Box::new((*errors).into_nonempty_iter().map(|error| self.attach(error)).collect())),
+            CliError::Multiple(errors) => CliError::Multiple(Box::new((*errors).into_nonempty_iter().map(|failure| self.attach(failure)).collect())),
             other => other,
         }
     }

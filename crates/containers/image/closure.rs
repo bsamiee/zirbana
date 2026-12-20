@@ -23,7 +23,6 @@ use zirbana_document::application::source::{Base, Crate, Dotnet, Package};
 
 use crate::acquisition::{Image, spell_platform};
 use crate::error::{Call, ImageError};
-use crate::file;
 use crate::recipe::{REPO, quote};
 
 static_toml::static_toml! {
@@ -268,7 +267,7 @@ impl Evaluator {
                 let printed = Validated::from(result).map2(Validated::from(closed), |stdout, ()| stdout).ok()?;
                 let published = task::spawn_blocking(move || {
                     let _evaluating = evaluating;
-                    file::replace(&stored, 0o644, &printed)?;
+                    zirbana_files::replace(&stored, 0o644, printed.as_slice())?;
                     Ok::<_, io::Error>(printed)
                 })
                 .await

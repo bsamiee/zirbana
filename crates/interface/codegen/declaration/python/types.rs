@@ -77,7 +77,11 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
             let callable = python::import("collections.abc", "Callable");
             quote!($(for uncalled in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(read, module, uncalled.builder))]))
         }
-        _ if role && let Some(builder) = declaration::keyed_builder(read, node) => {
+        (shape, _)
+            if !matches!(shape, Shape::Map(_))
+                && role
+                && let Some(builder) = declaration::keyed_builder(read, node) =>
+        {
             let narrowed = returned(read, module, builder);
             if referred { narrowed } else { quote!($(annotation(read, module, owner, node, false, name, false)) | $narrowed) }
         }
@@ -87,36 +91,19 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
                 && let Some(Role::Attach(reference)) = node.role =>
             quote!($(python::import("collections.abc", "Mapping"))[str, $(row(reference))]),
         (Shape::Map(item), passed) => {
-            let values = declaration::alternatives(item, passed, referred).map(|value| inner(value, false, "Value"));
+            let extra = role
+                .then(|| declaration::keyed_builder(read, node))
+                .flatten()
+                .map(|builder| returned(read, module, builder))
+                .or_else(|| passed.map(|value| inner(value, false, "Value")));
+            let values = iter::chain((extra.is_none() || !referred).then(|| inner(item, false, "Value")), extra);
             let projected = referred.then(|| declaration::projected_map(read, node)).into_iter().flatten().map(row);
             quote!($(python::import("collections.abc", "Mapping"))[str, $(for value in values join ($[' ']|$[' ']) => $value)$(for arm in projected => $[' ']| $arm)])
         }
-        (
-            Shape::Null
-            | Shape::String
-            | Shape::Integer
-            | Shape::Number
-            | Shape::Boolean
-            | Shape::Word(_)
-            | Shape::List { item: _, non_empty: _ }
-            | Shape::Record(_)
-            | Shape::Union(_)
-            | Shape::Named { name: _, required: _ },
-            Some(passed),
-        ) if referred => inner(passed, false, ""),
-        (
-            Shape::Null
-            | Shape::String
-            | Shape::Integer
-            | Shape::Number
-            | Shape::Boolean
-            | Shape::Word(_)
-            | Shape::List { item: _, non_empty: _ }
-            | Shape::Record(_)
-            | Shape::Union(_)
-            | Shape::Named { name: _, required: _ },
-            Some(passed),
-        ) => quote!($(annotation(read, module, owner, node, false, name, false)) | $(inner(passed, false, ""))),
+        (_, Some(passed)) => {
+            let narrowed = inner(passed, false, "");
+            if referred { narrowed } else { quote!($(annotation(read, module, owner, node, false, name, false)) | $narrowed) }
+        }
         (Shape::Null, None) => quote!(None),
         (Shape::String, None) => quote!(str),
         (Shape::Integer, None) => quote!(int),
@@ -129,7 +116,11 @@ fn annotation(read: &Bindings<'_>, module: &Module<'_>, owner: Option<&Module<'_
             let said = members
                 .iter()
                 .map(|member| match &member.shape {
-                    Shape::Word(word) if !referred || declaration::uncalled(read, member).is_none() => Some(*word),
+                    Shape::Word(word)
+                        if (!referred || declaration::uncalled(read, member).is_none())
+                            && declaration::valued(read, member).is_none()
+                            && declaration::keyed_builder(read, member).is_none() =>
+                        Some(*word),
                     Shape::Null
                     | Shape::String
                     | Shape::Integer

@@ -49,7 +49,7 @@ pub(super) fn property_list(rendered: &BTreeMap<PathBuf, File>) -> Result<Value,
 )]
 fn launchd_reads_a_job_with_its_scope_arguments_limits_and_lifecycle(#[case] row: &str, #[case] path: &str, #[case] log: &str, #[case] settings: Value) -> Result<(), Box<dyn core::error::Error>> {
     let files = rendered(Os::Macos, &sole(&local(row)?, Os::Macos)?)?;
-    assert_eq!(files.iter().map(|(path, file)| (path.as_path(), file.kind)).collect::<Vec<_>>(), [(Path::new(path), Kind::List)], "{row}");
+    assert_eq!(files.iter().map(|(target, file)| (target.as_path(), file.kind)).collect::<Vec<_>>(), [(Path::new(path), Kind::List)], "{row}");
     let mut want = json!({
         "Label":"zirbana.tools.local.sync", "RunAtLoad":true, "LimitLoadToSessionType":["Aqua","Background"],
         "StandardOutPath":log, "StandardErrorPath":log,
@@ -100,9 +100,11 @@ fn launchd_timer_runs_the_installed_engine_each_quarter_hour(
         cleanup.into_iter().chain([json!(binary), json!("tend")]).chain(arguments.iter().map(|argument| json!(argument))).collect::<Vec<_>>(),
         "{scope:?} timer arguments and owned cleanup paths",
     );
+    let minutes = list.get("StartCalendarInterval").and_then(Value::as_array).ok_or("quarter-hour calendar")?;
+    let phase = minutes.first().and_then(|slot| slot.get("Minute")?.as_u64()).filter(|&minute| minute < 15).ok_or("first run is in the first quarter-hour")?;
     assert_eq!(
-        ["LimitLoadToSessionType", "RunAtLoad", "StartCalendarInterval", "StartInterval", "KeepAlive", "StandardOutPath", "StandardErrorPath"].map(|key| &list[key]),
-        [&session, &json!(true), &json!([{"Minute":0},{"Minute":15},{"Minute":30},{"Minute":45}]), &Value::Null, &Value::Null, &json!(format!("{data}/logs/{label}.log")), &json!(format!("{data}/logs/{label}.log"))],
+        ["LimitLoadToSessionType", "RunAtLoad", "StartCalendarInterval", "StartInterval", "KeepAlive", "StandardOutPath", "StandardErrorPath"].map(|key| list.get(key).unwrap_or(&Value::Null)),
+        [&session, &json!(true), &json!([phase, phase+15, phase+30, phase+45].map(|minute| json!({"Minute":minute}))), &Value::Null, &Value::Null, &json!(format!("{data}/logs/{label}.log")), &json!(format!("{data}/logs/{label}.log"))],
         "timer for {scope:?}"
     );
     Ok(())

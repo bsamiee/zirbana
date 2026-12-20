@@ -162,10 +162,18 @@ pub enum DockerError {
     GuestPlatform,
     #[error("Lima is still installing guest `{instance}`")]
     GuestInstalling { instance: &'static str },
-    #[error("Lima edit failed: {failure}; restarting the guest failed: {restore}")]
-    GuestRecovery { failure: Box<Self>, restore: Box<Self> },
-    #[error("{failure}; cleanup also failed: {cleanup}")]
-    Cleanup { failure: Box<Self>, cleanup: Box<Self> },
+    #[error("Lima edit failed; restarting the guest failed: {}", reported(restore.as_ref()))]
+    GuestRecovery {
+        #[source]
+        failure: Box<Self>,
+        restore: Box<Self>,
+    },
+    #[error("cleanup also failed: {}", reported(cleanup.as_ref()))]
+    Cleanup {
+        #[source]
+        failure: Box<Self>,
+        cleanup: Box<Self>,
+    },
     #[error(fmt = holders)]
     Held(NEVec<Held>),
     #[error("Docker's `/version` answered no `Os` and `Arch`, the platform each pull and build names")]
@@ -235,6 +243,7 @@ impl From<&DockerError> for ExitCode {
     fn from(value: &DockerError) -> Self {
         match value {
             DockerError::Sent { source, .. } if source.is_builder() => Self::Software,
+            DockerError::Sent { source, .. } if source.is_timeout() => Self::TempFail,
             DockerError::Docker(Error::DockerContextNotFoundError { .. })
             | DockerError::GuestPlatform
             | DockerError::UnsupportedEndpoint { .. }
@@ -254,6 +263,11 @@ impl From<&DockerError> for ExitCode {
             | DockerError::NonUtf8Path { path: _ }
             | DockerError::Refused(_)
             | DockerError::Unported { ports: _ } => Self::DataErr,
+            DockerError::Allocated { port: _, source: _ }
+            | DockerError::Docker(Error::RequestTimeoutError)
+            | DockerError::GuestInstalling { .. }
+            | DockerError::DeadlineMoved { subject: _, deadline: _ }
+            | DockerError::TimedOut { .. } => Self::TempFail,
             DockerError::Docker(_)
             | DockerError::WaitFailed { .. }
             | DockerError::Present { subject: _ }
@@ -266,10 +280,7 @@ impl From<&DockerError> for ExitCode {
             | DockerError::Answered { .. }
             | DockerError::Mismatch { url: _, pinned: _, found: _ }
             | DockerError::Unpacked { url: _, member: _ }
-            | DockerError::GuestRunner { instance: _, runner: _ }
-            | DockerError::GuestRecovery { failure: _, restore: _ } => Self::Unavailable,
-            DockerError::Allocated { port: _, source: _ } | DockerError::GuestInstalling { .. } | DockerError::DeadlineMoved { subject: _, deadline: _ } | DockerError::TimedOut { .. } =>
-                Self::TempFail,
+            | DockerError::GuestRunner { instance: _, runner: _ } => Self::Unavailable,
             DockerError::Unanswered { subject: _ }
             | DockerError::SocketObservation { .. }
             | DockerError::ReadinessRecord { .. }
@@ -287,7 +298,7 @@ impl From<&DockerError> for ExitCode {
             DockerError::Denied { socket: _, source: GroupRefusal::Unlisted { user: _ } | GroupRefusal::Grouped } => Self::NoPerm,
             DockerError::Denied { socket: _, source: GroupRefusal::Group(_) } => Self::OsFile,
             DockerError::Held(_) => Self::CantCreat,
-            DockerError::Cleanup { failure, .. } => Self::from(failure.as_ref()),
+            DockerError::Cleanup { failure, .. } | DockerError::GuestRecovery { failure, .. } => Self::from(failure.as_ref()),
             DockerError::Unreached { socket: _, source } | DockerError::Unrun { command: _, source } | DockerError::Io(source) => source.kind().into(),
             DockerError::Ssh(source) => source.into(),
         }
@@ -295,6 +306,13 @@ impl From<&DockerError> for ExitCode {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn reported(error: &DockerError) -> impl fmt::Display {
+    fmt::from_fn(move |formatter| {
+        write!(formatter, "{error}")?;
+        core::iter::successors(core::error::Error::source(error), |cause| cause.source()).try_for_each(|cause| write!(formatter, ": {cause}"))
+    })
+}
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
 fn answered(url: &str, status: &StatusCode, body: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

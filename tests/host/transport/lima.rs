@@ -83,16 +83,16 @@ async fn observing_an_existing_instance_without_its_runner_reports_both_paths() 
 #[case::whitespace_is_no_listing(0, " \t")]
 #[case::listing_cannot_complete(23, r#"{"name":"zirbana","status":"Running","arch":"aarch64"}"#)]
 #[tokio::test]
-async fn guest_observation_reads_the_named_lima_listing_or_its_exit(#[case] status: i64, #[case] listing: &str) -> Result<(), Box<dyn core::error::Error>> {
+async fn guest_observation_reads_the_named_lima_listing_or_its_exit(#[case] status: i64, #[case] body: &str) -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
-    let runner = lima_runner(home.path(), &format!("printf '%s\\n' '{listing}'\nprintf '%s\\n' 'guest metadata unreadable' >&2\nexit {status}"))?;
+    let runner = lima_runner(home.path(), &format!("printf '%s\\n' '{body}'\nprintf '%s\\n' 'guest metadata unreadable' >&2\nexit {status}"))?;
     let observation = time::timeout(Duration::from_secs(3), listing(home.path(), OsStr::new(PATH))).await?;
     assert_eq!(calls(home.path()).await?, ["list\0--format\0json\0zirbana"]);
     match status {
-        0 => assert_eq!(observation?, (!listing.trim().is_empty()).then(|| format!("{listing}\n").into_bytes())),
+        0 => assert_eq!(observation?, (!body.trim().is_empty()).then(|| format!("{body}\n").into_bytes())),
         _ => {
             assert_matches!(observation, Err(DockerError::Exited { at: At::Here, command, status: received, said })
-                if received == status && said == "guest metadata unreadable\n" && command.contains(runner.to_str().ok_or(io::ErrorKind::InvalidData)?));
+                if received == status && said == "guest metadata unreadable\n" && command.contains(runner.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?));
         }
     }
     Ok(())
@@ -108,7 +108,7 @@ async fn lima_step_failure_keeps_its_exit_and_stops_the_sequence(#[case] guest: 
     let configuration = body.repeat(1 << 20);
     let outcome = time::timeout(Duration::from_secs(3), carried(&guest, &configuration, home.path(), OsStr::new(PATH))).await?;
     assert_matches!(outcome, Err(DockerError::Exited { at: At::Here, command, status: 37, said })
-        if said == "guest disk unavailable\n" && command.contains(runner.to_str().ok_or(io::ErrorKind::InvalidData)?));
+        if said == "guest disk unavailable\n" && command.contains(runner.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?));
     assert_eq!(calls(home.path()).await?, [words.join("\0")], "{guest:?}");
     Ok(())
 }
@@ -141,7 +141,7 @@ async fn a_stopped_lima_guest_starts_only_after_its_edit_succeeds(#[case] edit_s
         }
         _ => {
             assert_matches!(outcome, Err(DockerError::Exited { at: At::Here, command, status, said })
-                if status == edit_status && said == "edit outcome\n" && command.contains(runner.to_str().ok_or(io::ErrorKind::InvalidData)?));
+                if status == edit_status && said == "edit outcome\n" && command.contains(runner.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?));
             assert_eq!(recorded, [edit]);
         }
     }

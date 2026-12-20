@@ -34,7 +34,7 @@ use crate::{DeploymentError, Exchange};
 
 pub struct Session {
     work: Maintenance,
-    session: Option<Client<UnixStream>>,
+    lease: Option<Client<UnixStream>>,
     apps: Vec<Launch>,
     ports: BTreeMap<Name, BTreeMap<NonZero<u16>, PortAssignment>>,
     pub(crate) record: Record,
@@ -62,7 +62,7 @@ impl Session {
 
     pub async fn wait(&mut self) -> Result<(), DeploymentError> {
         let closed = async {
-            match &mut self.session {
+            match &mut self.lease {
                 Some(session) => DeploymentError::Session { exchange: Exchange::Hold, source: session.closed().await },
                 None => pending().await,
             }
@@ -109,8 +109,8 @@ pub(crate) async fn started(
     let project = project(&document.backend, &literal!(Name, LOCAL));
     let work = routes(instances, &document.backend)?;
     let services = Services::resolve(&host.root, &project, instances, &document.local.postgres, bound).await?;
-    let apps = daemons.filter(|_| !document.apps.is_empty()).map(|_| document);
-    let needs = apps.is_some() || !containers.is_empty() || !instances.is_empty();
+    let applications = daemons.filter(|_| !document.apps.is_empty()).map(|_| document);
+    let needs = applications.is_some() || !containers.is_empty() || !instances.is_empty();
     let home = EngineHome::User(&host.home);
     let (guest, guarding) = prepare_guest(document, host, needs, bound).await?;
     start_guest(document, host, guest.as_ref(), bound).await?;
@@ -123,24 +123,15 @@ pub(crate) async fn started(
         let label = Label::try_new(project.to_string()).expect("a project's text");
         let session = held(&host.home, &host.engine, &label).await?;
         let holding = holding_project(host, &project).await?;
-        let (record, replaced) = applied_services((&docker, &daemon), (document, host), (containers, instances), &services, LocalApply::Session, bound).await?;
+        let (record, replaced) = Box::pin(applied_services((&docker, &daemon), (document, host), (containers, instances), &services, LocalApply::Session, bound)).await?;
         Ok::<_, DeploymentError>(((docker, daemon, holding), session, record, replaced))
     }))
     .await
     .transpose()?;
-    OptionFuture::from(daemons.map(|planned| planned.apply(Endpoint::Here(SYSTEM), &host.home, bound))).await.transpose()?;
     let (runtime, session, record, replaced) = match runtime {
         Some((target, session, record, replaced)) => (Some(target), Some(session), record, replaced),
         None => (None, None, Record::default(), BTreeMap::new()),
     };
-    let work = work.start(&record)?;
-    let apps = OptionFuture::from(
-        runtime.as_ref().zip(apps).map(|((docker, daemon, _holding), document)| Box::pin(crate::application::launched((docker, daemon, &project), document, host, instances, &record, bound))),
-    )
-    .await
-    .transpose()?
-    .unwrap_or_default();
-    drop(runtime);
     let ports = services
         .names()
         .map(|instance| {
@@ -150,5 +141,17 @@ pub(crate) async fn started(
         })
         .filter_ok(|(_, ports)| !ports.is_empty())
         .collect::<Result<_, zirbana_plan::PlanError>>()?;
-    Ok(Session { work, session, apps, ports, record })
+    OptionFuture::from(daemons.map(|planned| planned.apply(Endpoint::Here(SYSTEM), &host.home, bound))).await.transpose()?;
+    let work = work.start(&record)?;
+    let launched = OptionFuture::from(
+        runtime.as_ref().zip(applications).map(|((docker, daemon, _holding), definition)| Box::pin(crate::application::launched((docker, daemon, &project), definition, host, instances, &record, bound))),
+    )
+    .await
+    .transpose();
+    let apps = match launched {
+        Ok(apps) => apps.unwrap_or_default(),
+        Err(error) => return work.finish(Err(error)).await,
+    };
+    drop(runtime);
+    Ok(Session { work, lease: session, apps, ports, record })
 }

@@ -1,9 +1,9 @@
 mod fixture;
 
+use core::assert_matches;
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
-use core::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
+use zirbana_document::wire::read;
 use zirbana_session::server::{Outcome, Policy, Readiness, Stop, serve, wait_ready};
 use zirbana_session::{Client, Label, LeaseState, Process, SessionError};
 
@@ -33,7 +34,7 @@ enum Failure {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
-    Json(#[from] serde_json::Error),
+    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Deadline(#[from] tokio::time::error::Elapsed),
 }
@@ -68,10 +69,13 @@ async fn with_server(
             Err(_) => pending().await,
         }
     });
-    let outcome = timeout(DEADLINE, async {
-        tokio::try_join!(async { Ok(server.await) }, caller(&connect, &mut cleaning, stop)).map(|(outcome, ())| outcome)
-    }).await??;
-    assert_matches!(cleaning.try_recv(), Err(mpsc::error::TryRecvError::Disconnected), "every cleanup belongs to an observed label");
+    let exercise = async {
+        caller(&connect, &mut cleaning, stop).await?;
+        Ok::<_, Failure>(cleaning)
+    };
+    let (outcome, completed) = timeout(DEADLINE, async { tokio::join!(server, exercise) }).await?;
+    let mut observed = completed?;
+    assert_matches!(observed.try_recv(), Err(mpsc::error::TryRecvError::Disconnected), "every cleanup belongs to an observed label");
     Ok(outcome)
 }
 
@@ -85,16 +89,18 @@ async fn response(peer: &mut BufReader<DuplexStream>) -> Result<Value, Failure> 
     let mut line = String::new();
     let length = peer.read_line(&mut line).await?;
     (length > 0 && line.ends_with('\n')).then_some(()).ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "expected a newline-terminated response"))?;
-    Ok(serde_json::from_str(&line)?)
+    Ok(read(line.as_bytes())?)
 }
 
 async fn send(peer: &mut BufReader<DuplexStream>, request: &Value) -> io::Result<()> {
     peer.get_mut().write_all(format!("{request}\n").as_bytes()).await
 }
 
-async fn holding(listener: &mpsc::Sender<DuplexStream>, id: &str, label: &Label) -> io::Result<BufReader<DuplexStream>> {
+async fn waiting_for_hold(listener: &mpsc::Sender<DuplexStream>, id: &str, label: &Label) -> Result<BufReader<DuplexStream>, Failure> {
     let mut peer = BufReader::new(connect(listener).await?);
     send(&mut peer, &json!({"jsonrpc":"2.0", "id":id, "method":"hold", "params":{"label":label}})).await?;
+    send(&mut peer, &json!({"jsonrpc":"2.0", "id":"ping", "method":"ping"})).await?;
+    assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":"ping", "result":null}), "the hold waits for cleanup while requests on the same connection continue");
     Ok(peer)
 }
 
@@ -136,13 +142,15 @@ async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(
         peer.get_mut().write_all(trailing).await?;
         Ok::<_, Failure>(())
     };
-    let requests = async {
+    let requests = async move {
         client.hold(&requested).await?;
         client.release(&requested).await?;
         ended(client.closed().await);
         Ok::<_, Failure>(())
     };
-    timeout(DEADLINE, async { tokio::try_join!(requests, exchange) }).await??;
+    let (asked, answered) = timeout(DEADLINE, async { tokio::join!(requests, exchange) }).await?;
+    asked?;
+    answered?;
     Ok(())
 }
 
@@ -220,11 +228,8 @@ async fn startup_reports_readiness_and_preserves_the_childs_refusal() -> Result<
     let mut failure = Vec::new();
     Readiness::new(&mut success).listening()?;
     Readiness::new(&mut failure).failed(&io::Error::new(ErrorKind::AddrInUse, "address already in use"))?;
-    let frame = |bytes: Vec<u8>| -> Result<_, Failure> {
-        assert!(bytes.ends_with(b"\n"));
-        Ok(serde_json::from_slice::<Value>(&bytes)?)
-    };
-    assert_eq!((frame(success)?, frame(failure)?), (serde_json::from_slice(listening)?, serde_json::from_slice(refusal)?));
+    assert!(success.ends_with(b"\n") && failure.ends_with(b"\n"));
+    assert_eq!([read::<Value>(&success)?, read(&failure)?], [read::<Value>(listening)?, read(refusal)?]);
     Ok(())
 }
 
@@ -246,13 +251,14 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
         first.release_now(&shared).await?;
         drop(first);
 
-        let cleanup = next_cleanup(cleaning).await?;
-        assert_eq!(cleanup.label, separate);
-        cleanup.settle(Ok(()))?;
+        let separate_cleanup = next_cleanup(cleaning).await?;
+        assert_eq!(separate_cleanup.label, separate);
+        separate_cleanup.settle(Ok(()))?;
 
         last.release(&shared).await?;
         assert_matches!(last.status().await?.leases.get(&shared), Some(LeaseState::Grace { .. }));
-        assert_matches!(timeout(GRACE - TICK, cleaning.recv()).await, Err(_), "the shared label is still in grace");
+        let within_grace = GRACE.saturating_sub(TICK);
+        assert_matches!(timeout(within_grace, cleaning.recv()).await, Err(_), "the shared label is still in grace");
         let mut returned = Client::new(connect(listener).await?);
         returned.hold(&shared).await?;
         drop(last);
@@ -260,7 +266,7 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
 
         returned.release(&shared).await?;
         drop(returned);
-        assert_matches!(timeout(GRACE - TICK, cleaning.recv()).await, Err(_), "the new holder receives a full grace period");
+        assert_matches!(timeout(within_grace, cleaning.recv()).await, Err(_), "the new holder receives a full grace period");
         let cleanup = next_cleanup(cleaning).await?;
         assert_eq!(cleanup.label, shared);
         assert_matches!(timeout(IDLE + TICK, cleaning.recv()).await, Err(_), "idle waits for the last cleanup to complete");
@@ -281,16 +287,14 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
         let mut independent = Client::new(connect(listener).await?);
         independent.hold(&unrelated).await?;
 
-        let caller = async {
+        let release = async {
             assert_matches!(owner.release_now(&fixture).await,
-                Err(SessionError::Refused(error)) if error.code == -32603 && error.message == format!("could not clean session `fixture`: {cause}"));
-            Ok::<_, Failure>(())
+                Err(SessionError::Refused(error)) if error.code == -32603 && error.message == format!("could not clean session `fixture`: {cause}") && error.data.is_none());
         };
-        let cleanup = async {
+        let fail_cleanup = async {
             let cleanup = next_cleanup(cleaning).await?;
             assert_eq!(cleanup.label, fixture);
-            let mut waiting = holding(listener, "waiting", &fixture).await?;
-            assert_matches!(timeout(TICK, waiting.fill_buf()).await, Err(_), "admission waits on cleanup of the same label");
+            let mut waiting = waiting_for_hold(listener, "waiting", &fixture).await?;
             assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Cleaning { waiters: 1 }));
             cleanup.settle(Err(io::Error::new(ErrorKind::ResourceBusy, cause)))?;
             assert_eq!(response(&mut waiting).await?, json!({
@@ -298,30 +302,31 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
             }));
             Ok::<_, Failure>(())
         };
-        tokio::try_join!(caller, cleanup)?;
+        let ((), failed) = tokio::join!(release, fail_cleanup);
+        failed?;
         assert_eq!(independent.status().await?.leases.get(&fixture),
             Some(&LeaseState::Failed { attempts: 1, retry_in_ms: None, reason: cause.to_owned() }));
 
-        let mut retry = holding(listener, "retry", &fixture).await?;
-        let cleanup = next_cleanup(cleaning).await?;
-        assert_eq!(cleanup.label, fixture);
-        let mut cancelled = holding(listener, "cancelled", &fixture).await?;
-        assert_matches!(timeout(TICK, cancelled.fill_buf()).await, Err(_), "the second waiter remains blocked while retry runs");
+        let mut retry = waiting_for_hold(listener, "retry", &fixture).await?;
+        let retry_cleanup = next_cleanup(cleaning).await?;
+        assert_eq!(retry_cleanup.label, fixture);
+        let mut cancelled = waiting_for_hold(listener, "cancelled", &fixture).await?;
+        assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Cleaning { waiters: 2 }));
         assert_eq!(disconnect(&mut cancelled).await?, 0, "a disconnected waiter receives no admission");
         assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Cleaning { waiters: 1 }));
 
-        cleanup.settle(Ok(()))?;
+        retry_cleanup.settle(Ok(()))?;
         assert_eq!(response(&mut retry).await?, json!({"jsonrpc":"2.0", "id":"retry", "result":"fixture"}));
         assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Held { holders: 1, expires_in_ms: None }));
         assert_eq!(disconnect(&mut retry).await?, 0);
-        let cleanup = next_cleanup(cleaning).await?;
-        assert_eq!(cleanup.label, fixture);
-        cleanup.settle(Ok(()))?;
+        let released = next_cleanup(cleaning).await?;
+        assert_eq!(released.label, fixture);
+        released.settle(Ok(()))?;
         drop((owner, independent));
 
-        let cleanup = next_cleanup(cleaning).await?;
-        assert_eq!(cleanup.label, unrelated);
-        cleanup.settle(Ok(()))?;
+        let independent_cleanup = next_cleanup(cleaning).await?;
+        assert_eq!(independent_cleanup.label, unrelated);
+        independent_cleanup.settle(Ok(()))?;
         Ok(())
     }).await?;
     let failures = outcome.failed_cleanups.into_iter().map(|(label, error)| (label, error.kind(), error.to_string())).collect::<Vec<_>>();
@@ -345,10 +350,10 @@ async fn timed_holds_outlive_their_connection_and_renew_without_shortening() -> 
         assert_eq!(observer.status().await?.leases.get(&timed), Some(&LeaseState::Held { holders: 0, expires_in_ms: Some(20) }));
         observer.renew(&timed, lifetime).await?;
         observer.renew(&timed, TICK).await?;
-        assert_matches!(timeout(lifetime - TICK, cleaning.recv()).await, Err(_), "the old expiry and a shorter renewal leave the extended hold in place");
-        let cleanup = next_cleanup(cleaning).await?;
-        assert_eq!((&cleanup.label, Instant::now().duration_since(opened)), (&timed, phase + lifetime));
-        cleanup.settle(Ok(()))?;
+        assert_matches!(timeout(lifetime.saturating_sub(TICK), cleaning.recv()).await, Err(_), "the old expiry and a shorter renewal leave the extended hold in place");
+        let expired = next_cleanup(cleaning).await?;
+        assert_eq!((&expired.label, Instant::now().duration_since(opened)), (&timed, phase + lifetime));
+        expired.settle(Ok(()))?;
 
         observer.hold_for(&timed, lifetime).await?;
         let stopped = Instant::now();
@@ -359,7 +364,9 @@ async fn timed_holds_outlive_their_connection_and_renew_without_shortening() -> 
             cleanup.settle(Ok(()))?;
             Ok::<_, Failure>(())
         };
-        tokio::try_join!(async { Ok(stopping.await?) }, finishing)?;
+        let (request, finished) = tokio::join!(stopping, finishing);
+        request?;
+        finished?;
         assert!(observer.status().await?.leases.is_empty());
         Ok(())
     }).await?;
@@ -432,7 +439,6 @@ async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -
         let close = async {
             assert_matches!(stalled.closed().await, SessionError::Closed);
             assert_eq!(Instant::now().duration_since(connected), wait);
-            Ok::<_, Failure>(())
         };
         let admission = async {
             admitted.hold(&label).await?;
@@ -440,7 +446,8 @@ async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -
             assert_eq!(admitted.status().await?.connections, 1);
             Ok::<_, Failure>(())
         };
-        tokio::try_join!(close, admission)?;
+        let ((), admitted_result) = tokio::join!(close, admission);
+        admitted_result?;
         sleep(wait + TICK).await;
         admitted.ping().await?;
 

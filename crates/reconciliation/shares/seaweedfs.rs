@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
-use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider, SharedHttpClient};
+use aws_sdk_s3::config::{Credentials, IdentityCache, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider, SharedHttpClient};
 use aws_sdk_s3::types::{BucketLifecycleConfiguration, TransitionDefaultMinimumObjectSize};
 use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
@@ -184,7 +184,14 @@ impl Server {
                     let undecoded = |source| ShareFailure::Undecoded { call: Call::Seaweedfs { action: "GetUserPolicy", share: share.to_owned() }, source };
                     let policy = found("GetUserPolicy", share, policed.map_err(aws_sdk_iam::Error::from))
                         .transpose()
-                        .map(|output| zirbana_document::wire::read(output?.policy_document.as_bytes()).map_err(undecoded))
+                        .map(|output| {
+                            let document = output?.policy_document;
+                            let trimmed = document.trim_start();
+                            let decoded = (!trimmed.starts_with('{') && !trimmed.contains(['&', '=']))
+                                .then(|| form_urlencoded::parse(trimmed.as_bytes()).next().map(|(body, _)| body.into_owned()))
+                                .flatten();
+                            zirbana_document::wire::read(decoded.as_deref().unwrap_or(&document).as_bytes()).map_err(undecoded)
+                        })
                         .transpose();
                     Validated::from(keys).map2(Validated::from(policy), |statuses, policy| Some(Identity { keys: statuses, policy }))
                 }
@@ -271,7 +278,12 @@ impl Server {
                                     .and_then(|answer| {
                                         answer
                                             .access_key()
-                                            .filter(|issued| issued.user_name() == user && issued.access_key_id() == id.expose_secret() && issued.status() == &StatusType::Active)
+                                            .filter(|issued| {
+                                                issued.user_name() == user
+                                                    && issued.access_key_id() == id.expose_secret()
+                                                    && issued.secret_access_key() == secret.expose_secret()
+                                                    && issued.status() == &StatusType::Active
+                                            })
                                             .map(|_| answer.request_id().map(str::to_owned))
                                             .ok_or_else(|| ShareFailure::Incomplete { call: Call::Seaweedfs { action, share: user.clone() }, field: "caller-specified active access key" })
                                     })
@@ -290,7 +302,7 @@ impl Server {
                             Action::ConfirmAccess { user } => {
                                 let (id, secret) = key(user)?;
                                 let credentials = Credentials::new(id.expose_secret(), secret.expose_secret(), None, None, env!("CARGO_PKG_NAME"));
-                                let config = self.s3.config().to_builder().credentials_provider(credentials).build();
+                                let config = self.s3.config().to_builder().credentials_provider(credentials).identity_cache(IdentityCache::no_cache()).build();
                                 aws_sdk_s3::Client::from_conf(config).list_objects_v2().bucket(user).max_keys(1).send().await.map(|output| acknowledged(&output)).map_err(Into::into).map_err(s3)
                             }
                             Action::PutUserPolicy { user, policy } => self

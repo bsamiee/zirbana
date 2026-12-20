@@ -53,7 +53,9 @@ async fn recovery_stops_both_scopes_before_restoring_and_resumes_only_the_previo
             "system": {"active": false, "paths": [SYSTEM_UNIT]}
         }
     });
-    scoped_staging.into_iter().for_each(|scoped| owned["scoped_staging"] = json!(scoped));
+    if let Some(scoped) = scoped_staging {
+        owned.as_object_mut().ok_or("missing receipt")?.insert("scoped_staging".into(), json!(scoped));
+    }
     let owned = published(RECEIPT, owned);
     let (events, mut observed) = mpsc::unbounded_channel();
     let reply = move |command: &str| match command {
@@ -61,7 +63,7 @@ async fn recovery_stops_both_scopes_before_restoring_and_resumes_only_the_previo
         command if command.contains(" directory ") && command.contains(SYSTEM_DIRECTORY) => (0, owned.clone()),
         command if command.contains("test -e") && command.contains("/systemd/private") => (0, Vec::new()),
         "sh -c 'test -e /run/systemd/system'" => (0, Vec::new()),
-        command if command.ends_with(" list-units --all --output=json zirbana.tools.local.sync.service") => (0, br#"[{"unit":"zirbana.tools.local.sync.service","active":"inactive"}]"#.to_vec()),
+        command if command.ends_with(" list-units --all '--output=json' zirbana.tools.local.sync.service") => (0, br#"[{"unit":"zirbana.tools.local.sync.service","active":"inactive"}]"#.to_vec()),
         command => {
             let scope = if command.contains("systemctl --user") { Scope::User } else { Scope::System };
             let effect = match command {

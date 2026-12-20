@@ -26,7 +26,7 @@ use zirbana_document::process::{Keep, Restart, Start, Stop};
 
 use crate::endpoint::{Endpoint, command, contents, laid, ran, removed, succeeded};
 use crate::error::SupervisorError;
-use crate::jobs::{Act, Change, Control, File, Filed, JobKey, Kind, Shown, Status, folder, job_path, text};
+use crate::jobs::{Act, Change, Control, File, Filed, JobKey, Kind, Shown, Status, job_path, text};
 use crate::schedule::{Recurrence, Schedule, ScheduledJob};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -171,11 +171,13 @@ pub(crate) fn job(name: &str, program: &str, daemon: &Daemon<Keep<Start, Restart
 pub(crate) fn scheduled(job: &ScheduledJob<'_>, home: EngineHome<'_>, background: bool) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
     let ScheduledJob { job: JobKey { name, scope }, schedule, command: CommandLine { program, arguments }, env, cwd } = job;
     let platform = Os::Macos;
-    let (start_calendar_interval, start_interval) = match (schedule, job.timing(platform, rows)?) {
-        (Schedule::Calendar { patterns: _, zone: Some(zone) }, _) => Err(SupervisorError::ScheduleTimeZone { platform, zone: format!("{zone:?}") }),
-        (_, Either::Left(rows)) => Ok((Some(rows), None)),
-        (_, Either::Right(every)) if every.subsec_nanos() == 0 => Ok((None, Some(every.as_secs()))),
-        (_, Either::Right(every)) => Err(SupervisorError::Interval { platform, every }),
+    let (start_calendar_interval, start_interval) = match schedule {
+        Schedule::Calendar { patterns: _, zone: Some(zone) } => Err(SupervisorError::ScheduleTimeZone { platform, zone: format!("{zone:?}") }),
+        Schedule::Calendar { patterns: _, zone: None } | Schedule::Interval(_) => match job.timing(platform, rows)? {
+            Either::Left(rows) => Ok((Some(rows), None)),
+            Either::Right(every) if every.subsec_nanos() == 0 => Ok((None, Some(every.as_secs()))),
+            Either::Right(every) => Err(SupervisorError::Interval { platform, every }),
+        },
     }?;
     let (log, cwd) = (text(home.path(Location::Log { name }))?, cwd.map(|path| text(path.to_owned())).transpose()?);
     let program = iter::chain([program.as_ref()], arguments.iter().map(String::as_str));
@@ -226,13 +228,26 @@ pub(crate) fn parsed(bytes: &[u8]) -> Option<Filed> {
 }
 
 pub(crate) async fn observed(prefix: &str, bound: NonZero<usize>) -> Result<BTreeMap<JobKey, Shown>, NEVec<SupervisorError>> {
-    let listed = async |scope: Scope| -> Result<Vec<(String, Scope)>, SupervisorError> {
-        let printed = succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").arg("print").arg(domain(scope).await?), &[]).await?)?;
-        Ok(labels(&String::from_utf8_lossy(&printed.stdout), prefix).into_iter().map(|label| (label, scope)).collect())
+    let listed = async |scope: Scope| -> Result<Vec<(String, Scope, bool)>, SupervisorError> {
+        let resolved = match scope {
+            Scope::User => user_domain().await?,
+            Scope::System => ("system".to_owned(), None),
+        };
+        let printed = match resolved {
+            (_, Some(output)) => output,
+            (name, None) => String::from_utf8_lossy_owned(succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print", &name]), &[]).await?)?.stdout),
+        };
+        Ok(labels(&printed, prefix)
+            .into_iter()
+            .map(|label| {
+                let off = disabled(&printed, &label);
+                (label, scope, off)
+            })
+            .collect())
     };
     let (user, system) = future::join(listed(Scope::User), listed(Scope::System)).await;
     let jobs = Validated::from(user).map2(Validated::from(system), iter::chain).ok()?;
-    let read = stream::iter(jobs).map(async |(label, scope)| read_status(scope, &label).await.map(|answer| (JobKey::new(label, scope), answer)));
+    let read = stream::iter(jobs).map(async |(label, scope, off)| read_status(scope, &label).await.map(|answer| (JobKey::new(label, scope), Shown { enabled: off.then_some(false), ..answer })));
     read.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()
 }
 
@@ -252,13 +267,13 @@ async fn booted_out(scope: Scope, target: &str) -> Result<(), SupervisorError> {
     });
     let within = grace.unwrap_or(default).saturating_add(default);
     time::timeout(within, async {
-        let (invocation, answer) = match ran(HERE, command(HERE, scope, "launchctl").args(["bootout", "--wait", target]), &[]).await? {
-            (_, answer) if answer.status == 64 => ran(HERE, command(HERE, scope, "launchctl").args(["bootout", target]), &[]).await?,
-            answer => answer,
+        let (waited, (invocation, answer)) = match ran(HERE, command(HERE, scope, "launchctl").args(["bootout", "--wait", target]), &[]).await? {
+            (_, answer) if answer.status == 64 => (false, ran(HERE, command(HERE, scope, "launchctl").args(["bootout", target]), &[]).await?),
+            answer => (true, answer),
         };
-        match answer.status {
-            0 | 3 | 112 | 113 => Ok(()),
-            36 => {
+        match (answer.status, waited) {
+            (0, true) | (3 | 112 | 113, _) => Ok(()),
+            (0, false) | (36, _) => {
                 let delays = ExponentialBuilder::default().with_min_delay(core::time::Duration::from_millis(50)).with_max_delay(within / 20).without_max_times().build();
                 for delay in delays {
                     let (inspection, printed) = ran(HERE, command(HERE, scope, "launchctl").args(["print", target]), &[]).await?;
@@ -298,15 +313,28 @@ pub(crate) async fn apply(home: &Path, change: &Change) -> Result<(), Supervisor
             let domain = domain(*scope).await?;
             let target = format!("{domain}/{name}");
             install(files).await?;
-            OptionFuture::from(matches!(act, Act::Reload(_)).then(|| booted_out(*scope, &target))).await.transpose()?;
+            let reloading = matches!(act, Act::Reload(_));
+            OptionFuture::from(reloading.then(|| booted_out(*scope, &target))).await.transpose()?;
             if let Some((job, _)) = files.iter().find(|(_, file)| matches!(file.kind, Kind::List)) {
-                let enabling = job.starts_with(folder(Os::Macos, scoped))
-                    && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
+                let enabling = disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
                 if enabling {
                     succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["enable", &target]), &[]).await?)?;
                 }
-                let bootstrap = [OsStr::new("bootstrap"), OsStr::new(&domain), job.as_os_str()];
-                succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(bootstrap), &[]).await?).map(drop)
+                let bootstrap_now = reloading
+                    || match read_status(*scope, name).await?.status {
+                        Status::Running { .. } => false,
+                        Status::Exited { .. } | Status::Signalled { .. } => {
+                            booted_out(*scope, &target).await?;
+                            true
+                        }
+                        Status::Unloaded => true,
+                    };
+                if bootstrap_now {
+                    let bootstrap = [OsStr::new("bootstrap"), OsStr::new(&domain), job.as_os_str()];
+                    succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(bootstrap), &[]).await?).map(drop)
+                } else {
+                    Ok(())
+                }
             } else {
                 Ok(())
             }
@@ -338,8 +366,14 @@ pub(crate) async fn control(home: &Path, JobKey { name, scope }: &JobKey, action
                     let scoped = EngineHome::new(*scope, home);
                     let [installed, manual] = [Start::Login, Start::Manual].map(|start| job_path(Os::Macos, scoped, name, start));
                     let held = contents(HERE, *scope, [installed.as_path(), manual.as_path()]).await?;
-                    let file = [&installed, &manual].into_iter().find(|file| held.contains_key(*file)).ok_or_else(|| crate::endpoint::failed(HERE, started))?;
-                    resume(*scope, file).await
+                    let (file, bytes) = [&installed, &manual].into_iter().find_map(|file| held.get(file).map(|bytes| (file, bytes))).ok_or_else(|| crate::endpoint::failed(HERE, started))?;
+                    resume(*scope, file).await?;
+                    let runs_on_load = plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|dict| dict.get("RunAtLoad").and_then(Value::as_boolean) == Some(true));
+                    if runs_on_load {
+                        Ok(())
+                    } else {
+                        succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["kickstart", &target]), &[]).await?).map(drop)
+                    }
                 }
                 _ => succeeded(HERE, started).map(drop),
             }
@@ -356,19 +390,21 @@ pub(crate) async fn control(home: &Path, JobKey { name, scope }: &JobKey, action
     }
 }
 
+async fn user_domain() -> Result<(String, Option<String>), SupervisorError> {
+    let uid = rustix::process::getuid().as_raw();
+    let gui = format!("gui/{uid}");
+    let answered = ran(HERE, command(HERE, Scope::User, "launchctl").args(["print", &gui]), &[]).await?;
+    match answered.1.status {
+        0 => Ok((gui, Some(String::from_utf8_lossy_owned(answered.1.stdout)))),
+        112 | 113 => Ok((format!("user/{uid}"), None)),
+        _ => succeeded(HERE, answered).map(|output| (gui, Some(String::from_utf8_lossy_owned(output.stdout)))),
+    }
+}
+
 async fn domain(scope: Scope) -> Result<String, SupervisorError> {
     match scope {
         Scope::System => Ok("system".to_owned()),
-        Scope::User => {
-            let uid = rustix::process::getuid().as_raw();
-            let gui = format!("gui/{uid}");
-            let answered = ran(HERE, command(HERE, scope, "launchctl").args(["print", &gui]), &[]).await?;
-            match answered.1.status {
-                0 => Ok(gui),
-                112 | 113 => Ok(format!("user/{uid}")),
-                _ => succeeded(HERE, answered).map(|_| gui),
-            }
-        }
+        Scope::User => user_domain().await.map(|(name, _)| name),
     }
 }
 
@@ -405,14 +441,17 @@ pub fn decode_status(name: &str, exit: u32, output: &str) -> Result<Shown, Super
     })
 }
 
+fn section<'text>(printed: &'text str, header: &'static str) -> impl Iterator<Item = &'text str> {
+    printed.lines().map(str::trim).skip_while(move |line| line.strip_suffix(" = {") != Some(header)).skip(1).take_while(|line| line.strip_prefix('}').is_none())
+}
+
 #[must_use]
 pub fn disabled(printed: &str, label: &str) -> bool {
-    printed.lines().any(|line| line.trim().strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
+    section(printed, "disabled services").any(|line| line.strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
 }
 
 #[must_use]
 pub fn labels(printed: &str, prefix: &str) -> BTreeSet<String> {
-    let section = printed.lines().map(str::trim).skip_while(|line| line.strip_suffix(" = {") != Some("services")).skip(1);
-    let listed = section.take_while(|line| line.strip_prefix('}').is_none()).filter_map(|line| line.rsplit_once(char::is_whitespace));
+    let listed = section(printed, "services").filter_map(|line| line.rsplit_once(char::is_whitespace));
     listed.map(|(_, label)| label).filter(|label| label.starts_with(prefix)).map(str::to_owned).collect()
 }

@@ -100,7 +100,11 @@ impl Client {
     }
 
     pub async fn image(&self, fingerprint: &str) -> Result<Option<Image>, VendorsError> {
-        self.named(&["images", fingerprint], fingerprint, |image: &Image| &image.fingerprint).await.map(|entry| entry.map(|(image, _)| image))
+        match self.read::<Image>(&["images", fingerprint]).await? {
+            Some((image, _)) if matches_fingerprint(&image.fingerprint, fingerprint) => Ok(Some(image)),
+            Some((image, _)) => Err(sdk(Provider::Incus, "match the native resource")(format!("requested {fingerprint}, received {}", image.fingerprint))),
+            None => Ok(None),
+        }
     }
 
     pub async fn image_alias(&self, alias: &str) -> Result<Option<Image>, VendorsError> {
@@ -118,14 +122,12 @@ impl Client {
     }
 
     pub async fn recover_image(&self, alias: &str, owner: Uuid) -> Result<Option<Image>, VendorsError> {
-        let name = owner.to_string();
-        let owns = |image: &Image| image.properties.get(OWNERSHIP) == Some(&name);
         match self.image_alias(alias).await? {
-            Some(image) if owns(&image) => Ok(Some(image)),
+            Some(image) if owns(&image, owner) => Ok(Some(image)),
             Some(_) => Err(sdk(Provider::Incus, "recover an image")(format!("alias {alias} targets an image outside allocation {owner}"))),
             None => {
                 let request = self.request(Method::GET, &["images"])?.query(&[("recursion", 1)]);
-                let mut held = requested::<Envelope<Vec<Image>>>(Provider::Incus, request).await?.metadata.into_iter().filter(owns);
+                let mut held = requested::<Envelope<Vec<Image>>>(Provider::Incus, request).await?.metadata.into_iter().filter(|image| owns(image, owner));
                 match (held.next(), held.next()) {
                     (left, None) => Ok(left),
                     (_, Some(_)) => Err(sdk(Provider::Incus, "recover an image")(format!("multiple images belong to allocation {owner}"))),
@@ -137,11 +139,15 @@ impl Client {
     pub async fn remove_image(&self, fingerprint: &str, owner: Uuid) -> Result<Option<OperationId>, VendorsError> {
         match self.image(fingerprint).await? {
             None => Ok(None),
-            Some(held) if held.properties.get(OWNERSHIP).and_then(|value| value.parse().ok()) == Some(owner) => self.modify(self.request(Method::DELETE, &["images", fingerprint])?).await.map(Some),
-            Some(_) => Err(sdk(Provider::Incus, "remove an image")(format!("image {fingerprint} does not belong to allocation {owner}"))),
+            Some(held) if owns(&held, owner) => self.submit(self.request(Method::DELETE, &["images", &held.fingerprint])?).await,
+            Some(held) => Err(sdk(Provider::Incus, "remove an image")(format!("image {} does not belong to allocation {owner}", held.fingerprint))),
         }
     }
 }
+
+fn matches_fingerprint(actual: &str, requested: &str) -> bool { actual.get(..requested.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(requested)) }
+
+fn owns(image: &Image, owner: Uuid) -> bool { image.properties.get(OWNERSHIP).and_then(|value| value.parse().ok()) == Some(owner) }
 
 // --- [WIRE] ----------------------------------------------------------------------------
 

@@ -16,7 +16,7 @@ use zirbana_vendors::account::Accounts;
 use zirbana_vendors::network::digitalocean::NatGateway;
 use zirbana_vendors::network::{Attachment, Instance, Route, RouteTarget, SubnetRoutes};
 
-use super::{Network, latest, receive, refuse, retained};
+use super::{Network, latest, refuse, retained};
 use crate::DeploymentError;
 
 // --- [RECONCILIATION] ------------------------------------------------------------------
@@ -29,7 +29,7 @@ pub(super) fn tracked(state: &Snapshot) -> impl Iterator<Item = (&Name, IpNet, I
             OperationTarget::SubnetRoute { network, subnet, destination } => Some(((network, *subnet, *destination), id, operation)),
             _ => None,
         })
-        .sorted_unstable_by_key(|(path, id, operation)| (*path, Reverse((id.revision.at, operation.at(), id.revision.id))))
+        .sorted_unstable_by_key(|(path, id, operation)| (*path, Reverse((operation.at(), id.revision))))
         .dedup_by(|(left, _, _), (right, _, _)| left == right)
         .filter_map(|(path, id, operation)| (id.action != OperationAction::Retire || operation.outcome() != Some(&OperationOutcome::Applied)).then_some(path))
 }
@@ -46,54 +46,70 @@ pub(crate) async fn reconcile_routes(
     for network in &environment.networks {
         let Some(NetworkProvider::Digitalocean { credential, .. }) = network.provider.as_ref() else { continue };
         let account = accounts.scope(credential.as_ref());
-        let report = planned.get(&network.name).ok_or_else(|| refuse(&network.name, "the plan has no observations for this network"))?;
-        let vpc = retained::<Instance>(claim.state(), &OperationTarget::VirtualNetwork(network.name.clone()))?;
-        for subnet in &network.subnets {
-            let removed = report.retirements.get(&subnet.cidr);
-            if subnet.routes.is_empty() && removed.is_none() {
-                continue;
-            }
-            let result = async {
-                let native = retained::<Instance>(claim.state(), &OperationTarget::Subnet { network: network.name.clone(), subnet: subnet.cidr })?;
-                let (vpc, native) = vpc.as_ref().zip(native.as_ref()).ok_or_else(|| refuse(&network.name, format!("{} has no native subnet identity", subnet.cidr)))?;
-                let api = SubnetRoutes::digitalocean(&account, &vpc.id, &native.id)?;
-                let observed = api.observe().await?;
-                let proposed = report.routes.get(&subnet.cidr);
-                for declared in &subnet.routes {
-                    let IpNet::V4(destination) = declared.to else {
-                        return Err(refuse(&network.name, format!("DigitalOcean's subnet routes cannot carry {}", declared.to)));
-                    };
-                    let previous = proposed.map(|routes| own(routes, destination, &network.name)).transpose()?.flatten();
-                    let found = own(&observed, destination, &network.name)?;
-                    match (report.subnets.get(&subnet.cidr), previous, found) {
-                        (Some(None), _, _) | (_, None, None) => (),
-                        (_, left, right) if left == right => (),
-                        _ => return Err(refuse(&network.name, format!("route {destination} changed after planning"))),
+        let network_result = async {
+            let report = planned.get(&network.name).ok_or_else(|| refuse(&network.name, "the plan has no observations for this network"))?;
+            let vpc = retained::<Instance>(claim.state(), &OperationTarget::VirtualNetwork(network.name.clone()))?
+                .filter(|instance| instance.ready)
+                .ok_or_else(|| refuse(&network.name, "no ready VPC receipt was recorded"))?;
+            for subnet in &network.subnets {
+                let removed = report.retirements.get(&subnet.cidr).filter(|destinations| !destinations.is_empty());
+                if subnet.routes.is_empty() && removed.is_none() {
+                    continue;
+                }
+                let result = async {
+                    let native = retained::<Instance>(claim.state(), &OperationTarget::Subnet { network: network.name.clone(), subnet: subnet.cidr })?
+                        .filter(|instance| instance.ready)
+                        .ok_or_else(|| refuse(&network.name, format!("{} has no ready native subnet identity", subnet.cidr)))?;
+                    let planned_subnet = report.subnets.get(&subnet.cidr);
+                    (!matches!(planned_subnet, Some(Some(prior)) if prior.id != native.id))
+                        .ok_or_else(|| refuse(&network.name, format!("subnet {} changed after planning", subnet.cidr)))?;
+                    let api = SubnetRoutes::digitalocean(&account, &vpc.id, &native.id)?;
+                    let observed = api.observe().await?;
+                    let proposed = report.routes.get(&subnet.cidr);
+                    for declared in &subnet.routes {
+                        let route_result = async {
+                            let IpNet::V4(destination) = declared.to else {
+                                return Err(refuse(&network.name, format!("DigitalOcean's subnet routes cannot carry {}", declared.to)));
+                            };
+                            let found = own(&observed, destination, &network.name)?;
+                            let unchanged = match (planned_subnet, proposed) {
+                                (Some(None), None) => true,
+                                (Some(Some(_)), Some(routes)) => own(routes, destination, &network.name)? == found,
+                                (Some(Some(prior)), None) => !prior.ready && found.is_none(),
+                                _ => false,
+                            };
+                            unchanged.ok_or_else(|| refuse(&network.name, format!("route {destination} changed after planning")))?;
+                            let next = declared.via.name();
+                            attachments
+                                .get(next)
+                                .filter(|bound| bound.vpc == vpc.id && bound.subnet == native.id)
+                                .ok_or_else(|| refuse(next, format!("the next hop is outside {} subnet {}", network.name, subnet.cidr)))?;
+                            let next_hop = droplet(claim.state(), next).ok_or_else(|| refuse(next, "the next hop has no native Droplet identity"))?;
+                            let targets = BTreeSet::from([RouteTarget::Droplet(next_hop)]);
+                            let target = OperationTarget::SubnetRoute { network: network.name.clone(), subnet: subnet.cidr, destination: declared.to };
+                            reconcile(&api, (revision, target), destination, found, &targets, &network.name, claim).await
+                        }
+                        .await;
+                        push_failure(&mut failures, &network.name, route_result)?;
                     }
-                    let next = declared.via.name();
-                    attachments
-                        .get(next)
-                        .filter(|bound| bound.vpc == vpc.id && bound.subnet == native.id)
-                        .ok_or_else(|| refuse(next, format!("the next hop is outside {} subnet {}", network.name, subnet.cidr)))?;
-                    let next_hop = droplet(claim.state(), next).ok_or_else(|| refuse(next, "the next hop has no native Droplet identity"))?;
-                    let targets = BTreeSet::from([RouteTarget::Droplet(next_hop)]);
-                    let target = OperationTarget::SubnetRoute { network: network.name.clone(), subnet: subnet.cidr, destination: declared.to };
-                    reconcile(&api, (revision, target), destination, found, &targets, &network.name, claim).await?;
+                    for &destination in removed.into_iter().flatten() {
+                        let route_result = async {
+                            let target = OperationTarget::SubnetRoute { network: network.name.clone(), subnet: subnet.cidr, destination };
+                            let proposed = proposed.ok_or_else(|| refuse(&network.name, format!("{target} has no planned route observations")))?;
+                            retire(&api, (revision, target), destination, proposed, &observed, &network.name, claim).await
+                        }
+                        .await;
+                        push_failure(&mut failures, &network.name, route_result)?;
+                    }
+                    Ok::<_, DeploymentError>(())
                 }
-                for &destination in removed.into_iter().flatten() {
-                    let target = OperationTarget::SubnetRoute { network: network.name.clone(), subnet: subnet.cidr, destination };
-                    let proposed = proposed.ok_or_else(|| refuse(&network.name, format!("{target} has no planned route observations")))?;
-                    retire(&api, (revision, target), proposed, &observed, &network.name, claim).await?;
-                }
-                Ok::<_, DeploymentError>(())
+                .await;
+                push_failure(&mut failures, &network.name, result)?;
             }
-            .await;
-            match result {
-                Ok(()) => (),
-                Err(error @ DeploymentError::Store(_)) => return Err(error),
-                Err(error) => failures.push((network.name.clone(), error)),
-            }
+            Ok::<_, DeploymentError>(())
         }
+        .await;
+        push_failure(&mut failures, &network.name, network_result)?;
     }
     NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Networks(failures)))
 }
@@ -119,7 +135,11 @@ pub(super) async fn reconcile(
             let interrupted = held.receipts().is_empty()
                 && match id.action {
                     OperationAction::Create => found.target_urns == *desired,
-                    OperationAction::Replace => claim.state().journal().iter().any(|(id, operation)| id.target == target && operation.outcome() == Some(&OperationOutcome::Applied) && owns(operation)),
+                    OperationAction::Replace => claim
+                        .state()
+                        .journal()
+                        .latest_where(&target, |_, operation| operation.outcome() == Some(&OperationOutcome::Applied))
+                        .is_some_and(|(entry, operation)| entry.action != OperationAction::Retire && owns(operation)),
                     _ => false,
                 };
             (owns(held) || interrupted).ok_or_else(|| refuse("could not be tied to the prior intent"))?;
@@ -135,19 +155,20 @@ pub(super) async fn reconcile(
         (Some(_), None) => return Err(refuse("went missing after a recorded attempt")),
         (Some(_), Some(_)) => return Err(refuse("no longer matches the recorded route identity")),
     };
-    claim.intend(&repair, Timestamp::now(), None).await?;
     let applied = match found {
         Some(found) if found.target_urns == *desired => found.clone(),
         Some(found) => {
-            receive(claim, &repair, found.id.to_string(), found).await?;
+            claim.dispatch(&repair, Timestamp::now(), None, allocation(found)?).await?;
             api.replace(found, desired).await?
         }
-        None => api.create(destination, desired).await?,
+        None => {
+            claim.intend(&repair, Timestamp::now(), None).await?;
+            api.create(destination, desired).await?
+        }
     };
     (found.is_none_or(|found| found.id == applied.id) && applied.destination_cidr == destination && applied.target_urns == *desired)
         .ok_or_else(|| refuse("returned an unexpected identity, destination or next hop"))?;
-    receive(claim, &repair, applied.id.to_string(), &applied).await?;
-    claim.finish(&repair, OperationOutcome::Applied, Timestamp::now()).await?;
+    claim.complete(&repair, allocation(&applied)?, Timestamp::now()).await?;
     Ok(())
 }
 
@@ -162,6 +183,7 @@ pub(super) fn own<'route>(observed: &'route BTreeSet<Route>, destination: Ipv4Ne
 async fn retire(
     api: &SubnetRoutes<'_>,
     (revision, target): (Revision, OperationTarget),
+    destination: IpNet,
     planned: &BTreeSet<Route>,
     observed: &BTreeSet<Route>,
     network: &Name,
@@ -174,30 +196,34 @@ async fn retire(
         (_, Some(OperationOutcome::Applied)) => OperationId { revision, target, action: OperationAction::Retire },
         _ => return Err(refuse(network, format!("{target} has an earlier unsettled or rejected operation"))),
     };
-    let basis = match owned_route(held, network)? {
-        Some(route) => route,
-        None if prior.action == OperationAction::Retire => claim.state()
-            .journal()
-            .iter()
-            .filter(|(earlier, attempt)| earlier.target == id.target && earlier.action != OperationAction::Retire && attempt.outcome() == Some(&OperationOutcome::Applied))
-            .max_by_key(|(id, op)| (id.revision.at, op.at(), id.revision.id))
-            .map(|(_, attempt)| owned_route(attempt, network))
-            .transpose()?
-            .flatten()
-            .ok_or_else(|| refuse(network, format!("{} has no recorded native route", id.target)))?,
-        None => return Err(refuse(network, format!("{} has no recorded native route", id.target))),
-    };
+    let basis = basis_route(claim.state(), &id.target, prior.action, held, network)?
+        .ok_or_else(|| refuse(network, format!("{} has no recorded native route", id.target)))?;
+    (IpNet::V4(basis.destination_cidr) == destination)
+        .ok_or_else(|| refuse(network, format!("{} recorded a receipt for {}", id.target, basis.destination_cidr)))?;
     let found = observed.iter().find(|route| route.id == basis.id);
     let before = planned.iter().find(|route| route.id == basis.id);
     (found == before && found.is_none_or(|route| route.modifiable == Some(true) && route.destination_cidr == basis.destination_cidr && route.target_urns == basis.target_urns))
         .ok_or_else(|| refuse(network, format!("{} changed since the plan or its recorded native receipt", id.target)))?;
-    claim.intend(&id, Timestamp::now(), None).await?;
-    receive(claim, &id, basis.id.to_string(), &basis).await?;
+    claim.dispatch(&id, Timestamp::now(), None, allocation(&basis)?).await?;
     if let Some(found) = found {
         api.retire(found).await?;
         api.observe().await?.iter().all(|route| route.id != basis.id).ok_or_else(|| refuse(network, format!("{} remains visible after removal", id.target)))?;
     }
-    finish_retirement(claim, &id).await
+    claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
+    Ok(())
+}
+
+fn basis_route(state: &Snapshot, target: &OperationTarget, action: OperationAction, held: &Operation, network: &Name) -> Result<Option<Route>, DeploymentError> {
+    match owned_route(held, network)? {
+        Some(route) => Ok(Some(route)),
+        None if held.outcome().is_none() && matches!(action, OperationAction::Retire | OperationAction::Replace) => state
+            .journal()
+            .latest_where(target, |earlier, attempt| earlier.action != OperationAction::Retire && attempt.outcome() == Some(&OperationOutcome::Applied))
+            .map(|(_, attempt)| owned_route(attempt, network))
+            .transpose()
+            .map(Option::flatten),
+        None => Ok(None),
+    }
 }
 
 fn owned_route(held: &Operation, network: &Name) -> Result<Option<Route>, DeploymentError> {
@@ -211,9 +237,19 @@ fn owned_route(held: &Operation, network: &Name) -> Result<Option<Route>, Deploy
     (route.id.to_string() == *identity).then_some(Some(route)).ok_or_else(|| refuse(network, "the route receipt does not name the recorded native identity"))
 }
 
-async fn finish_retirement(claim: &mut Claim<'_>, id: &OperationId) -> Result<(), DeploymentError> {
-    claim.complete(id, NativeReceipt::Removed, Timestamp::now()).await?;
-    Ok(())
+fn allocation(route: &Route) -> Result<NativeReceipt, DeploymentError> {
+    Ok(NativeReceipt::ProviderAllocation { identity: route.id.to_string(), receipt: serde_json::to_value(route)? })
+}
+
+fn push_failure(failures: &mut Vec<(Name, DeploymentError)>, network: &Name, result: Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error @ DeploymentError::Store(_)) => Err(error),
+        Err(error) => {
+            failures.push((network.clone(), error));
+            Ok(())
+        }
+    }
 }
 
 pub(super) async fn repair(
@@ -229,9 +265,10 @@ pub(super) async fn repair(
     let Some(network) = environment.networks.iter().find(|network| network.name == *name) else { return Ok(false) };
     let Some(NetworkProvider::Digitalocean { credential, .. }) = network.provider.as_ref() else { return Ok(false) };
     let Some(prior) = claim.state().journal().get(operation).filter(|held| held.outcome().is_none()) else { return Ok(false) };
-    let Some(saved) = owned_route(prior, name)? else { return Ok(false) };
-    let Some(vpc) = retained::<Instance>(claim.state(), &OperationTarget::VirtualNetwork(name.clone()))? else { return Ok(false) };
-    let Some(subnet) = retained::<Instance>(claim.state(), &OperationTarget::Subnet { network: name.clone(), subnet: prefix })? else { return Ok(false) };
+    let Some(saved) = basis_route(claim.state(), &operation.target, operation.action, prior, name)? else { return Ok(false) };
+    (saved.destination_cidr == destination).ok_or_else(|| refuse(name, format!("{} recorded a receipt for {}", operation.target, saved.destination_cidr)))?;
+    let Some(vpc) = retained::<Instance>(claim.state(), &OperationTarget::VirtualNetwork(name.clone()))?.filter(|instance| instance.ready) else { return Ok(false) };
+    let Some(subnet) = retained::<Instance>(claim.state(), &OperationTarget::Subnet { network: name.clone(), subnet: prefix })?.filter(|instance| instance.ready) else { return Ok(false) };
     let account = accounts.scope(credential.as_ref());
     let api = SubnetRoutes::digitalocean(&account, &vpc.id, &subnet.id)?;
     let routes = api.observe().await?;
@@ -239,23 +276,22 @@ pub(super) async fn repair(
         if routes.iter().any(|route| route.id == saved.id) {
             return Ok(false);
         }
-        finish_retirement(claim, operation).await?;
+        claim.complete(operation, NativeReceipt::Removed, Timestamp::now()).await?;
         return Ok(true);
     }
-    let Some(declared) = network.subnets.iter().find(|subnet| subnet.cidr == prefix) else { return Ok(false) };
+    let Some(declared) = network.subnets.iter().find(|candidate| candidate.cidr == prefix) else { return Ok(false) };
     let target = match declared.routes.iter().find(|route| route.to == IpNet::V4(destination)) {
         Some(route) => droplet(claim.state(), route.via.name()).map(RouteTarget::Droplet),
         None if destination == Ipv4Net::default() && declared.nat.is_some() =>
-            retained::<NatGateway>(claim.state(), &OperationTarget::Nat { network: name.clone(), subnet: prefix })?.map(|gateway| RouteTarget::NatGateway(gateway.id)),
+            retained::<NatGateway>(claim.state(), &OperationTarget::Nat { network: name.clone(), subnet: prefix })?.filter(NatGateway::active).map(|gateway| RouteTarget::NatGateway(gateway.id)),
         None => None,
     };
     let Some(target) = target else { return Ok(false) };
     let Some(route) = own(&routes, destination, name)? else { return Ok(false) };
-    if !(saved.id == route.id && route.target_urns == BTreeSet::from([target])) { Ok(false) } else {
-        receive(claim, operation, route.id.to_string(), route).await?;
-        claim.finish(operation, OperationOutcome::Applied, Timestamp::now()).await?;
+    if saved.id == route.id && route.target_urns == BTreeSet::from([target]) {
+        claim.complete(operation, allocation(route)?, Timestamp::now()).await?;
         Ok(true)
-    }
+    } else { Ok(false) }
 }
 
 fn droplet(state: &Snapshot, machine: &Name) -> Option<NonZero<u64>> { state.servers.get(machine)?.id.as_deref()?.parse().ok() }

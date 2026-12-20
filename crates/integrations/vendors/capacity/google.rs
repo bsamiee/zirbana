@@ -4,10 +4,9 @@ use std::sync::Arc;
 use bytesize::{GIB, MIB};
 use futures::{TryStreamExt, future};
 use google_cloud_compute_v1::model::deprecation_status::State;
-use google_cloud_compute_v1::model::machine_type::Architecture;
 use google_cloud_compute_v1::model::quota::Metric;
 use google_cloud_compute_v1::model::zone::Status;
-use google_cloud_compute_v1::model::{MachineType, reservation};
+use google_cloud_compute_v1::model::{MachineType, machine_type, reservation};
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_monitoring_v3::model::TimeInterval;
 use google_cloud_monitoring_v3::model::list_time_series_request::TimeSeriesView;
@@ -20,7 +19,7 @@ use rust_decimal::prelude::ToPrimitive;
 use zirbana_document::provider::google::Compute;
 
 use crate::account::Provider;
-use crate::capacity::{Availability, Hardware, Location, Offering, Place, Quota, QuotaScope, ReservedStock, Storage};
+use crate::capacity::{Availability, Hardware, Location, Offering, Place, Quota, QuotaScope, ReservedStock, Storage, architecture};
 use crate::error::{VendorsError, sdk};
 use crate::google::Session;
 
@@ -123,20 +122,23 @@ async fn family_quota(credential: Arc<Session>, project: &str, region: &str, fam
             .into_iter()
             .filter_map(|mut row| {
                 let limit_name = row.metric.as_mut()?.labels.remove("limit_name")?;
-                let newest = row
+                let (time, value) = row
                     .points
                     .into_iter()
                     .filter_map(|point| {
                         let time = point.interval?.end_time?;
-                        let value = u64::try_from(*point.value?.int64_value()?).ok()?;
-                        Some(((time.seconds(), time.nanos()), value))
+                        Some(((time.seconds(), time.nanos()), point.value))
                     })
                     .max_by_key(|(time, _)| *time)?;
-                Some((limit_name, newest))
+                Some((limit_name, (time, value)))
             })
             .into_group_map()
             .into_iter()
-            .filter_map(|(limit_name, values)| values.into_iter().max_by_key(|(time, _)| *time).map(|(_, value)| (limit_name, value)))
+            .filter_map(|(limit_name, values)| {
+                let (_, value) = values.into_iter().max_by_key(|(time, _)| *time)?;
+                let parsed = u64::try_from(*value?.int64_value()?).ok()?;
+                Some((limit_name, parsed))
+            })
             .collect::<BTreeMap<_, _>>();
         Ok::<_, VendorsError>(samples)
     };
@@ -160,18 +162,19 @@ async fn family_quota(credential: Arc<Session>, project: &str, region: &str, fam
 pub(crate) async fn specification(credential: Arc<Session>, project: &str, zone: &str, name: &str) -> Result<Option<MachineType>, VendorsError> {
     let provider = Provider::Google;
     let types = credential.machine_types().await?;
-    match types.get().set_project(project).set_zone(zone).set_machine_type(name).send().await {
-        Err(error) if error.http_status_code() == Some(StatusCode::NOT_FOUND.as_u16()) => Ok(None),
-        response => response.map(Some).map_err(sdk(provider, "read the Compute Engine machine type")),
+    match types.get().set_project(project).set_zone(zone).set_machine_type(name).send().await.map_err(sdk(provider, "read the Compute Engine machine type")) {
+        Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
+        response => response.map(Some),
     }
 }
 
 pub(crate) fn custom_shape(name: &str) -> Option<MachineType> {
     let (family, shape) = name.split_once("custom-")?;
-    (family.is_empty() || family.strip_suffix('-').is_some_and(|family| !family.is_empty())).then_some(())?;
+    (family.is_empty() || family.strip_suffix('-').is_some_and(|prefix| !prefix.is_empty() && prefix.bytes().all(|byte| byte.is_ascii_alphanumeric()))).then_some(())?;
     let shape = shape.strip_suffix("-ext").unwrap_or(shape);
     let (cpus, memory) = shape.split_once('-')?;
-    let (cpus, memory) = (cpus.parse::<i32>().ok()?, memory.parse::<i32>().ok()?);
+    let parse = |digits: &str| (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then(|| digits.parse::<i32>().ok()).flatten();
+    let (cpus, memory) = (parse(cpus)?, parse(memory)?);
     (cpus > 0 && memory > 0).then(|| MachineType::new().set_name(name).set_guest_cpus(cpus).set_memory_mb(memory))
 }
 
@@ -184,17 +187,39 @@ pub(crate) fn hardware(found: &MachineType) -> Hardware {
             .architecture
             .iter()
             .filter_map(|arch| match arch {
-                Architecture::Arm64 => Some(Arch::ARM64),
-                Architecture::X8664 => Some(Arch::Amd64),
-                Architecture::Unspecified => None,
-                other => other.name().map(|name| Arch::from(name.to_ascii_lowercase().as_str())),
+                machine_type::Architecture::Arm64 => Some(Arch::ARM64),
+                machine_type::Architecture::X8664 => Some(Arch::Amd64),
+                machine_type::Architecture::Unspecified => None,
+                other => other.name().map(architecture),
             })
             .collect(),
         ..Hardware::default()
     }
 }
 
-async fn reserved(credential: Arc<Session>, project: &str, zone: &str, sku: &str, observed: jiff::Timestamp) -> Result<Vec<ReservedStock>, VendorsError> {
+fn accelerator_counts<'spec>(items: impl IntoIterator<Item = (Option<&'spec str>, Option<i32>)>) -> Option<BTreeMap<&'spec str, u32>> {
+    items.into_iter().try_fold(BTreeMap::<_, u32>::new(), |mut counts, (kind, count)| {
+        let name = kind?.rsplit('/').next().filter(|name| !name.is_empty())?;
+        let units = u32::try_from(count?).ok()?;
+        if units > 0 {
+            let total = counts.entry(name).or_default();
+            *total = total.checked_add(units)?;
+        }
+        Some(counts)
+    })
+}
+
+async fn reserved(
+    credential: Arc<Session>,
+    project: &str,
+    zone: &str,
+    sku: &str,
+    expected_accelerators: &[machine_type::Accelerators],
+    observed: jiff::Timestamp,
+) -> Result<Vec<ReservedStock>, VendorsError> {
+    let Some(expected) = accelerator_counts(expected_accelerators.iter().map(|unit| (unit.guest_accelerator_type.as_deref(), unit.guest_accelerator_count))) else {
+        return Ok(Vec::new());
+    };
     let provider = Provider::Google;
     let client = credential.reservations().await?;
     let rows = client.list().set_project(project).set_zone(zone).by_item().into_stream().try_collect::<Vec<_>>().await.map_err(sdk(provider, "observe available Compute Engine reservation slots"))?;
@@ -208,11 +233,11 @@ async fn reserved(credential: Arc<Session>, project: &str, zone: &str, sku: &str
                 && matched_zone
                 && !row.specific_reservation_required.unwrap_or_default()
                 && configuration.machine_type.as_deref() == Some(sku)
-                && configuration.guest_accelerators.is_empty()
+                && accelerator_counts(configuration.guest_accelerators.iter().map(|unit| (unit.accelerator_type.as_deref(), unit.accelerator_count))).as_ref() == Some(&expected)
                 && configuration.local_ssds.is_empty()
                 && configuration.min_cpu_platform.is_none()
                 && row.resource_policies.is_empty()
-                && row.confidential_compute_type.is_none();
+                && matches!(row.confidential_compute_type, None | Some(reservation::ConfidentialComputeType::Unspecified));
             applicable
                 .then(|| {
                     Some(ReservedStock {
@@ -244,9 +269,15 @@ pub(super) async fn observe(machine: &Compute, credential: Arc<Session>, at: jif
     let region = region.filter(|name| !name.is_empty());
     let location = Location::Zone { region: region.map(str::to_owned) };
     let id = zone.as_ref().ok().and_then(|zone| zone.name.clone()).unwrap_or_else(|| machine.zone.clone());
-    let Some(found) = machine_type? else {
-        zone?;
-        return Ok(Offering { places: [Place { location, id, availability: Availability::Unavailable }].into(), ..Offering::new(provider, machine.machine_type.clone()) });
+    let (found, custom) = match machine_type? {
+        Some(found) => (found, false),
+        None => match custom_shape(&machine.machine_type) {
+            Some(shape) => (shape, true),
+            None => {
+                zone?;
+                return Ok(Offering { places: [Place { location, id, availability: Availability::Unavailable }].into(), ..Offering::new(provider, machine.machine_type.clone()) });
+            }
+        },
     };
     let sku = found.name.as_deref().unwrap_or(&machine.machine_type);
     let series = sku.split_once('-').map_or(sku, |(series, _)| series);
@@ -268,9 +299,9 @@ pub(super) async fn observe(machine: &Compute, credential: Arc<Session>, at: jif
         _ => Some(true),
     };
     let state = found.deprecated.as_ref().and_then(|deprecation| deprecation.state.as_ref());
-    let availability = match (zone.as_ref().ok().and_then(|zone| zone.status.as_ref()), state, on_demand) {
-        (_, _, Some(false)) | (Some(Status::Down), _, _) | (_, Some(State::Obsolete | State::Deleted), _) => Availability::Unavailable,
-        (Some(Status::Up), None | Some(State::Active | State::Deprecated), Some(true)) => Availability::Offered,
+    let availability = match (zone.as_ref().ok().and_then(|zone| zone.status.as_ref()), state, on_demand, custom) {
+        (_, _, Some(false), _) | (Some(Status::Down), _, _, _) | (_, Some(State::Obsolete | State::Deleted), _, _) => Availability::Unavailable,
+        (Some(Status::Up), None | Some(State::Active | State::Deprecated), Some(true), false) => Availability::Offered,
         _ => Availability::Unconfirmed,
     };
     let project_name = project.as_ref().ok().and_then(|project| project.name.as_deref()).filter(|name| !name.is_empty());
@@ -312,7 +343,7 @@ pub(super) async fn observe(machine: &Compute, credential: Arc<Session>, at: jif
     };
     let (regional, stock) = match (availability, project_name) {
         (Availability::Unavailable, _) => (Ok(Vec::new()), Ok(Vec::new())),
-        (_, Some(billing_project)) => future::join(regional, reserved(credential.clone(), billing_project, &machine.zone, sku, at)).await,
+        (_, Some(billing_project)) => future::join(regional, reserved(credential.clone(), billing_project, &machine.zone, sku, &found.accelerators, at)).await,
         (_, None) => (regional.await, Ok(Vec::new())),
     };
     let (quotas, failures): (Vec<_>, Vec<_>) = global.chain(regional.unwrap_or_else(|error| vec![Err(error)])).partition_result();
@@ -333,6 +364,7 @@ pub(super) async fn observe(machine: &Compute, credential: Arc<Session>, at: jif
                 .map(|count| format!("Compute Engine reports {count} local SSD partitions with no capacity per partition")),
         )
         .chain((found.is_shared_cpu == Some(true)).then(|| "Compute Engine reports shared vCPUs without a sustained capacity guarantee".to_owned()))
+        .chain(custom.then(|| format!("Compute Engine does not list custom machine type {sku} in machineTypes.get; zone support and shape validity are unconfirmed")))
         .chain(match on_demand {
             Some(false) => Some(format!("{sku} does not support standard on-demand provisioning")),
             None => Some(format!("The published machine family and observed GPU count did not establish {sku}'s on-demand eligibility")),
