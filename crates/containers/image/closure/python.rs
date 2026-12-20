@@ -1,14 +1,26 @@
 use core::iter;
+use core::ops::{Bound, ControlFlow};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf, StripPrefixError};
+use std::path::{Path, PathBuf};
 
+use futures::future;
 use serde::Deserialize;
 use serde_with::serde_as;
 use zirbana_document::Text;
 
 use crate::ImageError;
-use crate::closure::{Closure, DEBIAN, Evaluation, Images, Input, find_present, find_root, join, join_within};
-use crate::recipe::in_repo;
+use crate::closure::{Closure, DEBIAN, Evaluation, Images, Input, join_within, spell_path};
+use crate::recipe::{REPO, in_repo};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const MANIFEST: &str = "pyproject.toml";
+const LOCK: &str = "uv.lock";
+const VERSION: &str = ".python-version";
+
+pub(super) const FILES: [&str; 4] = [MANIFEST, LOCK, VERSION, "uv.toml"];
+pub(super) const VERSIONS: [&str; 2] = [VERSION, ".python-versions"];
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -25,56 +37,138 @@ struct Project {
 }
 
 #[derive(Deserialize)]
-struct Pylock {
-    #[serde(default)]
-    packages: Vec<Locked>,
+struct Pylock<'text> {
+    #[serde(default, borrow)]
+    packages: Vec<Locked<'text>>,
 }
 
 #[derive(Deserialize)]
-struct Locked {
-    #[serde(rename = "directory", alias = "archive")]
-    local: Located,
+struct Locked<'text> {
+    #[serde(rename = "directory", alias = "archive", borrow)]
+    local: Located<'text>,
 }
 
 #[derive(Deserialize)]
-struct Located {
-    path: String,
+struct Located<'text> {
+    #[serde(borrow)]
+    path: Cow<'text, str>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) const FILES: [&str; 4] = ["pyproject.toml", "uv.lock", ".python-version", "uv.toml"];
-pub(super) const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
-
 pub(crate) async fn read<E>(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
 where E: From<ImageError> {
     const PIN: Images = Images { build: "ghcr.io/astral-sh/uv:0.14.0-trixie-slim@sha256:0b87012c8205662b20c0bd21ac93d06455e7b1d44a2c9a07ff41c02c397ce7c8", run: DEBIAN, manager: None };
-    let (root, folder) = find_root(folder, "uv.lock", snapshot)?;
-    let unlisted = || ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) };
-    let ancestors = Path::new(&folder).ancestors().take_while(|above| above.starts_with(&root)).map(|above| above.display().to_string());
-    let version = ancestors.flat_map(|above| VERSIONS.map(|name| join(&above, name))).find(|path| snapshot.contains_key(path));
-    let files = iter::chain(find_present(&root, &FILES, snapshot), version).collect::<BTreeSet<_>>();
-    let manifest = |path: &Path| path.starts_with(&root) && path.file_name().is_some_and(|name| name == "pyproject.toml");
-    let read = snapshot.iter().filter(|(path, _)| files.contains(*path) || manifest(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
-    let evaluate = |inputs, command: &[&str]| Evaluation { image: PIN.build, files: inputs, workdir: in_repo(&root), command: command.iter().copied().map(str::to_owned).collect() };
-    let listed = run(evaluate(read.clone(), &["uv", "workspace", "list", "--paths"])).await?;
-    let listing = str::from_utf8(&listed).map_err(|source| ImageError::Text { input: Input::Members(PathBuf::from(&root)), source })?;
-    let base = in_repo("");
-    let held = |line: &str| match Path::new(line).strip_prefix(&base) {
-        Ok(relative) => Ok(relative.display().to_string()),
-        Err(StripPrefixError { .. }) => Err(ImageError::Escapes { path: PathBuf::from(line) }),
+    const LIST: [&str; 4] = ["uv", "workspace", "list", "--paths"];
+    fn joined(dir: &str, name: &str) -> String { if dir.is_empty() { name.to_owned() } else { [dir, "/", name].concat() } }
+    fn resolve_within(root: &str, relative: &str) -> Result<String, ImageError> {
+        match relative {
+            "" | "." | "./" => Ok(root.to_owned()),
+            clean if !clean.starts_with('/') && !clean.ends_with('/') && !clean.contains("//") && !clean.split('/').any(|part| matches!(part, "." | "..")) => Ok(joined(root, clean)),
+            other => join_within(root, other),
+        }
+    }
+    let lookup = |candidate: &mut String, above: &str, name: &str| {
+        let key = match above {
+            "" => name,
+            dir => {
+                candidate.clear();
+                candidate.extend([dir, "/", name]);
+                candidate.as_str()
+            }
+        };
+        snapshot.get_key_value(key).map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
     };
-    let members = listing.lines().map(held).collect::<Result<BTreeSet<_>, _>>()?;
-    let pyproject = join(&folder, "pyproject.toml");
-    let stated = snapshot.get(&pyproject).filter(|_| members.contains(&folder)).ok_or_else(unlisted)?;
-    let decoded = toml::from_slice(stated).map_err(|source| ImageError::Toml { input: Input::File(pyproject.into()), source: Box::new(source) });
-    let Pyproject { project: Project { name } } = decoded?;
+    let folder = match folder.to_str().map(|text| text.strip_prefix("./").unwrap_or(text)) {
+        Some("" | ".") => Cow::Borrowed(""),
+        Some(text) if !text.starts_with('/') && !text.ends_with('/') && !text.contains("//") && !text.split('/').any(|part| part == ".") => Cow::Borrowed(text),
+        _ => Cow::Owned(spell_path(folder)),
+    };
+    let (root, files, manifest_name, read) = {
+        let longest = FILES.into_iter().chain(VERSIONS).map(str::len).max().unwrap_or(0);
+        let capacity = match folder.len() {
+            0 => 0,
+            len => len + 1 + longest,
+        };
+        let (root, lock, version, mut candidate) = iter::successors(Some(folder.as_ref()), |above| (!above.is_empty()).then(|| above.rsplit_once('/').map_or("", |(parent, _)| parent)))
+            .try_fold((None, String::with_capacity(capacity)), |(version, mut candidate), above| {
+                let version = version.or_else(|| VERSIONS.into_iter().find_map(|name| lookup(&mut candidate, above, name)));
+                match lookup(&mut candidate, above, LOCK) {
+                    Some(lock) => ControlFlow::Break((above, lock, version, candidate)),
+                    None => ControlFlow::Continue((version, candidate)),
+                }
+            })
+            .break_value()
+            .ok_or_else(|| ImageError::Unlocked { folder: PathBuf::from(folder.as_ref()), lockfile: LOCK })?;
+        let root_files = FILES.map(|name| match name {
+            LOCK => Some(lock),
+            other => lookup(&mut candidate, root, other),
+        });
+        let [root_manifest, other_files @ ..] = root_files;
+        let version = version.filter(|&(path, _)| root_files.iter().flatten().all(|&(held, _)| held != path));
+        let files = iter::chain(root_files, [version]).flatten().map(|(path, _)| path.to_owned()).collect::<BTreeSet<_>>();
+        let manifest_entry = if folder.as_ref() == root { root_manifest } else { lookup(&mut candidate, &folder, MANIFEST) };
+        let manifest_name = match manifest_entry.map(|(path, stated)| (path, toml::from_slice::<Pyproject>(stated))) {
+            Some((_, Ok(Pyproject { project: Project { name } }))) => Ok(name),
+            Some((path, Err(source))) => Err(Some((path, source))),
+            None => Err(None),
+        };
+        let upper = (!root.is_empty()).then(|| {
+            candidate.clear();
+            candidate.extend([root, "/"]);
+            [root, "0"].concat()
+        });
+        let scoped = match upper.as_deref() {
+            Some(upper) => snapshot.range::<str, _>((Bound::Included(candidate.as_str()), Bound::Excluded(upper))),
+            None => snapshot.range::<str, _>(..),
+        };
+        let read = scoped
+            .filter(|(path, _)| path.strip_suffix(MANIFEST).is_some_and(|head| head.ends_with('/') || head.is_empty()))
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .chain(iter::chain(other_files, [version]).flatten())
+            .collect::<BTreeMap<_, _>>();
+        (root, files, manifest_name, read)
+    };
+    let workdir = in_repo(root);
+    let evaluate = |inputs, directory, command: &[&str]| Evaluation { image: PIN.build, files: inputs, workdir: directory, command: command.iter().copied().map(str::to_owned).collect() };
+    let (listed, exported) = match manifest_name {
+        Ok(name) => {
+            let listing = run(evaluate(read.clone(), workdir.clone(), &LIST));
+            let exporting = run(evaluate(read, workdir, &["uv", "export", "--package", &name, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"]));
+            let (listed, pylock) = future::join(listing, exporting).await;
+            (listed?, Ok((name, pylock)))
+        }
+        Err(failed) => (run(evaluate(read, workdir, &LIST)).await?, Err(failed)),
+    };
+    let (listed_folder, manifests) = {
+        let listing = str::from_utf8(&listed).map_err(|source| ImageError::Text { input: Input::Members(PathBuf::from(root)), source })?;
+        listing.lines().try_fold((false, BTreeSet::new()), |(found, mut manifests), line| {
+            let relative = match line.strip_prefix('/').map(|rest| rest.trim_start_matches('/')).and_then(|rest| rest.strip_prefix(REPO)) {
+                Some("") => Ok(""),
+                Some(rest) if let Some(tail) = rest.strip_prefix('/') => Ok(match tail.trim_matches('/') {
+                    "." => "",
+                    other => other,
+                }),
+                Some(_) | None => Err(ImageError::Escapes { path: PathBuf::from(line) }),
+            }?;
+            manifests.extend((relative != root).then(|| joined(relative, MANIFEST)));
+            Ok::<_, ImageError>((found || relative == folder.as_ref(), manifests))
+        })?
+    };
     drop(listed);
-    let pylock = run(evaluate(read, &["uv", "export", "--package", &name, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"])).await?;
-    let export = Input::Export { package: name, root: PathBuf::from(&root) };
-    let Pylock { packages } = toml::from_slice(&pylock).map_err(|source| ImageError::Toml { input: export, source: Box::new(source) })?;
-    let mut sources = packages.into_iter().map(|Locked { local: Located { path } }| join_within(&root, &path)).collect::<Result<BTreeSet<_>, _>>()?;
-    let installed = !sources.insert(folder);
-    let manifests = members.iter().filter(|&member| member != &root).map(|member| join(member, "pyproject.toml")).collect();
+    let (name, pylock) = match (listed_folder, exported) {
+        (false, _) | (true, Err(None)) => Err(ImageError::Unlisted { folder: PathBuf::from(folder.as_ref()), root: PathBuf::from(root) }.into()),
+        (true, Err(Some((path, source)))) => Err(ImageError::Toml { input: Input::File(PathBuf::from(path)), source: Box::new(source) }.into()),
+        (true, Ok((name, pylock))) => pylock.map(|bytes| (name, bytes)),
+    }?;
+    let Pylock { packages } = toml::from_slice(&pylock).map_err(|source| ImageError::Toml { input: Input::Export { package: name, root: PathBuf::from(root) }, source: Box::new(source) })?;
+    let (installed, mut sources) = packages.into_iter().try_fold((false, BTreeSet::new()), |(installed, mut sources), Locked { local: Located { path } }| {
+        let resolved = resolve_within(root, &path)?;
+        let matched = installed || resolved == folder.as_ref();
+        sources.insert(resolved);
+        Ok::<_, ImageError>((matched, sources))
+    })?;
+    let root = root.to_owned();
+    sources.extend((!installed).then(|| folder.into_owned()));
     Ok(Closure { root, files, manifests, sources, stubs: BTreeSet::new(), installed, images: PIN })
 }

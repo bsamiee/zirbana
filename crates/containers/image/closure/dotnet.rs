@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use futures::future::OptionFuture;
 use jsonc_parser::ParseOptions;
-use oci_spec::distribution::Reference;
 use semver::Version;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -60,15 +60,15 @@ struct Graph<'graph> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn is_host(path: &str) -> bool { matches!(path.rsplit_once('/').map_or(path, |(_, file)| file), "global.json" | "NuGet.Config" | "NuGet.config" | "nuget.config" | "Directory.Build.rsp") }
+const GLOBAL: &str = "global.json";
+
+fn file_name(path: &str) -> &str { path.rsplit_once('/').map_or(path, |(_, file)| file) }
+
+fn is_host(file: &str) -> bool { matches!(file, GLOBAL | "NuGet.Config" | "NuGet.config" | "nuget.config" | "Directory.Build.rsp") }
 
 pub(super) fn msbuild(path: &str) -> bool {
-    match path.rsplit_once('.') {
-        Some((before, "props" | "targets" | "projitems")) => !before.is_empty() && !before.ends_with('/'),
-        Some((before, ext)) if ext.ends_with("proj") => !ext.contains('/') && !before.is_empty() && !before.ends_with('/'),
-        Some((_, "json" | "Config" | "config" | "rsp")) => is_host(path),
-        Some(_) | None => false,
-    }
+    let file = file_name(path);
+    is_host(file) || file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (matches!(ext, "props" | "targets" | "projitems") || ext.ends_with("proj")))
 }
 
 pub(crate) async fn read<E>(project: &Path, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
@@ -97,20 +97,39 @@ where E: From<ImageError> {
         allow_non_finite_numbers: false,
         allow_extended_string_escapes: false,
     };
-    const RESTORE: &str = "dotnet msbuild \"$1\" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath=/tmp/graph.json -nologo -verbosity:quiet >&2 && cat /tmp/graph.json";
-    const PREPROCESS: &str = "for project; do dotnet msbuild \"$project\" -preprocess -nologo || exit; done";
-    #[expect(clippy::expect_used, reason = "Each pinned SDK image is a reference whose tag opens with its release's `major.minor.patch`")]
+    const ENV: [&str; 6] = ["env", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1", "DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1", "MSBUILDDISABLENODEREUSE=1"];
+    const RESTORE: &str = concat!(
+        "dotnet msbuild \"$1\" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath=/tmp/graph.json ",
+        "-property:RestoreEnablePackagePruning=false -property:RestorePackagePruningDefault=false ",
+        "-property:DisableCheckingDuplicateNuGetItems=true -property:RestoreDotnetCliToolReferences=false ",
+        "-m -nr:false -nologo -verbosity:quiet >&2 && cat /tmp/graph.json",
+    );
+    const PREPROCESS: &str = concat!(
+        "repo=$1; shift; tmp=$(mktemp -d) || exit; trap 'rm -rf \"$tmp\"' EXIT; ",
+        "jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1); ",
+        "printf '%s\\0' \"$@\" | xargs -0 -n 1 -P \"$jobs\" sh -c ",
+        "'dotnet msbuild \"$3\" -preprocess:\"$2/$$.xml\" -nologo -nr:false >&2 || exit; ",
+        "grep -F \"$1/\" \"$2/$$.xml\" >> \"$2/$$.out\"; rc=$?; rm -f \"$2/$$.xml\"; [ \"$rc\" -le 1 ]' ",
+        "sh \"$repo\" \"$tmp\" && LC_ALL=C sort -u \"$tmp\"/*.out",
+    );
+    #[expect(clippy::expect_used, reason = "Each pinned SDK image is a tagged reference whose tag opens with its release's `major.minor.patch`")]
     static RELEASES: LazyLock<[(u64, u64, u64); SDKS.len()]> = LazyLock::new(|| {
         SDKS.map(|images| {
-            let image = images.build.parse::<Reference>().expect("a pinned SDK image reference");
-            let Version { major, minor, patch, pre: _, build: _ } = Version::parse(image.tag().expect("a pinned image's tag")).expect("a pinned image's release");
+            let tag = file_name(images.build).split_once(':').map(|(_, rest)| rest.split_once('@').map_or(rest, |(tag, _)| tag)).expect("a pinned image's tag");
+            let Version { major, minor, patch, pre: _, build: _ } = Version::parse(tag).expect("a pinned image's release");
             (major, minor, patch)
         })
     });
     fn folder(path: &str) -> &str { path.trim_end_matches('/').rsplit_once('/').map_or("", |(above, _)| above) }
-    fn held<'text>(repo: &str, text: &'text str) -> Option<&'text str> { text.starts_with(repo).then(|| Path::new(text).strip_prefix(repo).ok().and_then(Path::to_str)).flatten() }
-    fn evaluation<'snap>(image: &'static str, files: BTreeMap<&'snap str, &'snap [u8]>, root: &str, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'snap> {
-        Evaluation { image, files, workdir: in_repo(root), command: iter::chain(["sh", "-c", script, "sh"].map(str::to_owned), arguments).collect() }
+    fn held<'text>(repo: &str, text: &'text str) -> Option<&'text str> {
+        match text.strip_prefix(repo) {
+            Some("") => Some(""),
+            Some(rest) => rest.strip_prefix('/').map(|path| path.trim_start_matches('/')),
+            None => None,
+        }
+    }
+    fn evaluation<'snap>(image: &'static str, files: BTreeMap<&'snap str, &'snap [u8]>, workdir: String, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'snap> {
+        Evaluation { image, files, workdir, command: iter::chain(ENV, ["sh", "-c", script, "sh"]).map(str::to_owned).chain(arguments).collect() }
     }
     let project = match project.to_str().map(|text| text.strip_prefix("./").unwrap_or(text)) {
         Some(text) if !text.starts_with('/') && !text.ends_with('/') && !text.contains("//") && !text.split('/').any(|part| part == ".") => Cow::Borrowed(text),
@@ -120,13 +139,14 @@ where E: From<ImageError> {
     let located = iter::successors((!base.is_empty()).then_some(base), |above| above.rsplit_once('/').map(|(parent, _)| parent))
         .try_fold(String::new(), |mut candidate, above| {
             candidate.clear();
-            candidate.reserve(above.len() + "/global.json".len());
+            candidate.reserve(above.len() + 1 + GLOBAL.len());
             candidate.push_str(above);
-            candidate.push_str("/global.json");
+            candidate.push('/');
+            candidate.push_str(GLOBAL);
             snapshot.get_key_value(candidate.as_str()).map_or(ControlFlow::Continue(candidate), ControlFlow::Break)
         })
         .break_value()
-        .or_else(|| snapshot.get_key_value("global.json"));
+        .or_else(|| snapshot.get_key_value(GLOBAL));
     let (root, global) = match located {
         Some((path, bytes)) => {
             let text = str::from_utf8(bytes).map_err(|source| ImageError::Text { input: Input::File(PathBuf::from(path)), source })?;
@@ -141,6 +161,17 @@ where E: From<ImageError> {
     let [newest, ..] = SDKS;
     let images = match global {
         None => Ok(newest),
+        Some((path, Sdk { version: None, roll_forward })) => match roll_forward.unwrap_or(RollForward::LatestMajor) {
+            RollForward::LatestMajor => Ok(newest),
+            roll @ (RollForward::Disable
+            | RollForward::Patch
+            | RollForward::LatestPatch
+            | RollForward::Feature
+            | RollForward::LatestFeature
+            | RollForward::Minor
+            | RollForward::LatestMinor
+            | RollForward::Major) => Err(ImageError::Unversioned { path: PathBuf::from(path), roll }),
+        },
         Some((path, Sdk { version: Some(wanted), roll_forward })) => {
             let roll = roll_forward.unwrap_or(RollForward::Patch);
             let target = (wanted.major, wanted.minor, wanted.patch);
@@ -164,45 +195,41 @@ where E: From<ImageError> {
                 .map(|(images, _)| images)
                 .ok_or_else(|| ImageError::Unrolled { path: PathBuf::from(path), version: wanted, roll })
         }
-        Some((path, Sdk { version: None, roll_forward })) => match roll_forward.unwrap_or(RollForward::LatestMajor) {
-            RollForward::LatestMajor => Ok(newest),
-            roll @ (RollForward::Disable
-            | RollForward::Patch
-            | RollForward::LatestPatch
-            | RollForward::Feature
-            | RollForward::LatestFeature
-            | RollForward::Minor
-            | RollForward::LatestMinor
-            | RollForward::Major) => Err(ImageError::Unversioned { path: PathBuf::from(path), roll }),
-        },
     }?;
     let evaluated = snapshot.iter().filter(|(path, _)| msbuild(path)).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
-    let repo = in_repo("");
+    let (repo, workdir) = (in_repo(""), in_repo(root));
     let projects = {
-        let printed = run(evaluation(images.build, evaluated.clone(), root, RESTORE, [in_repo(&project)])).await?;
+        let printed = run(evaluation(images.build, evaluated.clone(), workdir.clone(), RESTORE, [in_repo(&project)])).await?;
         let Graph { restore } = zirbana_document::read(&printed).map_err(|source| ImageError::Json { input: Input::Graph(PathBuf::from(project.as_ref())), source })?;
         restore
             .into_iter()
             .map(|(key, IgnoredAny)| held(&repo, &key).map(str::to_owned).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(key.into_owned()), root: PathBuf::from(root) }))
             .collect::<Result<BTreeSet<_>, _>>()?
     };
-    let covers =
-        |dir: &str| (dir.is_empty() && !projects.is_empty()) || projects.iter().map(|member| folder(member)).any(|at| at == dir || at.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')));
-    let hosted = evaluated.keys().copied().filter(|&path| is_host(path) && covers(folder(path))).map(str::to_owned).collect::<BTreeSet<_>>();
-    let files = {
-        let preprocessed = run(evaluation(images.build, evaluated, root, PREPROCESS, projects.iter().map(|member| in_repo(member)))).await?;
-        let preprocessed = str::from_utf8(&preprocessed).map_err(|source| ImageError::Text { input: Input::Preprocessed(PathBuf::from(root)), source })?;
-        preprocessed.match_indices(repo.as_str()).fold(hosted, |mut files, (at, _)| {
-            let added: Option<&str> = try {
-                let (before, rest) = preprocessed.split_at_checked(at)?;
-                before.chars().rev().take_while(|&ch| ch != '\n').all(char::is_whitespace).then_some(())?;
-                let path = held(&repo, rest.split_once('\n').map_or(rest, |(line, _)| line).trim_end())?;
-                (msbuild(path) && !files.contains(path) && !projects.contains(path) && snapshot.contains_key(path)).then_some(path)?
-            };
-            added.into_iter().for_each(|path| _ = files.insert(path.to_owned()));
-            files
-        })
+    let sources = projects.iter().map(|member| folder(member).to_owned()).collect::<BTreeSet<_>>();
+    let ancestors = sources.iter().flat_map(|at| iter::successors(Some(at.as_str()), |dir| (!dir.is_empty()).then(|| folder(dir)))).collect::<BTreeSet<_>>();
+    let (hosted, candidates) = evaluated.keys().copied().filter(|&path| !projects.contains(path)).partition::<Vec<_>, _>(|&path| is_host(file_name(path)) && ancestors.contains(folder(path)));
+    let files = match OptionFuture::from(
+        (!projects.is_empty() && !candidates.is_empty())
+            .then(|| run(evaluation(images.build, evaluated, workdir, PREPROCESS, iter::chain([repo.clone()], projects.iter().map(|member| in_repo(member)))))),
+    )
+    .await
+    .transpose()?
+    {
+        Some(preprocessed) => {
+            let text = str::from_utf8(&preprocessed).map_err(|source| ImageError::Text { input: Input::Preprocessed(PathBuf::from(root)), source })?;
+            let imported = text
+                .match_indices(repo.as_str())
+                .filter_map(|(at, _)| {
+                    let (before, rest) = text.split_at_checked(at)?;
+                    before.rsplit_once('\n').map_or(before, |(_, prefix)| prefix).trim_start().is_empty().then_some(())?;
+                    let path = held(&repo, rest.split_once('\n').map_or(rest, |(line, _)| line).trim_end())?;
+                    candidates.binary_search(&path).is_ok().then_some(path)
+                })
+                .collect::<BTreeSet<_>>();
+            itertools::merge(hosted, imported).map(str::to_owned).collect()
+        }
+        None => hosted.into_iter().map(str::to_owned).collect(),
     };
-    let sources = projects.iter().map(|member| folder(member).to_owned()).collect();
     Ok(Closure { root: root.to_owned(), files, manifests: projects, sources, stubs: BTreeSet::new(), installed: true, images })
 }

@@ -1,6 +1,7 @@
 use core::str::{self, Utf8Error};
 
-use futures::{TryStreamExt, stream};
+use futures::future::Either;
+use futures::{FutureExt, TryFutureExt, TryStreamExt, stream};
 use nonempty_collections::NEVec;
 use semver::Version;
 use zirbana_docker::{GROUP, Provision, RELEASE, provisioned};
@@ -40,61 +41,84 @@ pub struct Held {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn read(machine: &Connection) -> Result<Held, NEVec<MachineError>> {
-    const PROBE: &str = concat!(
-        r#"u=$(id -u) || exit $?; g=; [ "$u" = 0 ] || g=$(id -nG) || exit $?; "#,
-        r#"v=; command -v docker >/dev/null 2>&1 && v=$(docker version --format "{{if .Server}}{{.Server.Version}}{{else}}{{.Client.Version}}{{end}}" 2>/dev/null); "#,
-        r#"[ -n "$v" ] && systemctl is-active --quiet docker.service docker.socket 2>/dev/null && r=1 || r=0; "#,
-        r#"command -v git >/dev/null 2>&1 && k=1 || k=0; printf "%s\0%s\0%s\0%s%s" "$u" "$g" "$v" "$r" "$k""#,
-    );
-    fn field(bytes: &[u8]) -> (&[u8], &[u8]) { bytes.split_once(|&byte| byte == 0).unwrap_or((bytes, &[])) }
-    let output = zirbana_ssh::succeeded(machine, ["sh", "-c", PROBE].as_slice(), b"").await.map_err(|source| NEVec::new(source.into()))?;
-    let (user, rest) = field(&output);
-    let (groups, rest) = field(rest);
-    let (release, flags) = field(rest);
-    let printed = String::from_utf8_lossy(user);
-    let uid = printed.trim_ascii().parse::<u32>().map_err(|source| NEVec::new(MachineError::Uid { host: machine.host().to_owned(), printed: printed.into_owned(), source }))?;
-    Ok(Held {
-        docker: match str::from_utf8(release.trim_ascii()).map(Version::parse) {
-            Ok(Ok(release)) => Some(Installed { release, running: matches!(flags, [b'1', _]) }),
-            Ok(Err(semver::Error { .. })) | Err(Utf8Error { .. }) => None,
-        },
-        login: match uid {
-            0 => Login::Root,
-            _ if groups.split(u8::is_ascii_whitespace).any(|group| group == GROUP.as_bytes()) => Login::Grouped,
-            _ => Login::Ungrouped,
-        },
-        git: matches!(flags, [_, b'1']),
+pub fn read(machine: &Connection) -> impl Future<Output = Result<Held, NEVec<MachineError>>> {
+    const PROBE: &[&str] = &[
+        "sh",
+        "-c",
+        concat!(
+            r#"u=$(id -u) || exit $?; g=; [ "$u" = 0 ] || g=$(id -nG) || exit $?; "#,
+            "v=; r=0; command -v docker >/dev/null 2>&1 && { systemctl is-active --quiet docker.service docker.socket >/dev/null 2>&1 & p=$!; ",
+            r#"v=$(docker version --format "{{if .Server}}{{.Server.Version}}{{else}}{{.Client.Version}}{{end}}" 2>/dev/null); wait "$p" && r=1; }; "#,
+            r#"command -v git >/dev/null 2>&1 && k=1 || k=0; printf "%s\0%s\0%s%s%s" "$u" "$v" "$r" "$k" "$g""#,
+        ),
+    ];
+    fn split(bytes: &[u8]) -> (&[u8], &[u8]) { bytes.split_once(|&byte| byte == 0).unwrap_or((bytes, &[])) }
+    zirbana_ssh::succeeded(machine, PROBE, b"").map(move |output| {
+        output
+            .map_err(MachineError::from)
+            .and_then(|bytes| {
+                let (user, rest) = split(&bytes);
+                let uid =
+                    u32::from_ascii_bytes(user.trim_ascii()).map_err(|source| MachineError::Uid { host: machine.host().to_owned(), printed: String::from_utf8_lossy(user).into_owned(), source })?;
+                let (release, tail) = split(rest);
+                let release = release.trim_ascii();
+                let (running, git, groups) = match tail {
+                    [running, git, groups @ ..] => (*running == b'1', *git == b'1', groups),
+                    _ => (false, false, [].as_slice()),
+                };
+                Ok(Held {
+                    docker: match (!release.is_empty()).then(|| str::from_utf8(release).map(Version::parse)) {
+                        Some(Ok(Ok(release))) => Some(Installed { release, running }),
+                        None | Some(Ok(Err(semver::Error { .. })) | Err(Utf8Error { .. })) => None,
+                    },
+                    login: match uid {
+                        0 => Login::Root,
+                        _ if groups.split(u8::is_ascii_whitespace).any(|group| group == GROUP.as_bytes()) => Login::Grouped,
+                        _ => Login::Ungrouped,
+                    },
+                    git,
+                })
+            })
+            .map_err(NEVec::new)
     })
 }
 
 #[must_use]
 pub fn plan(held: &Held) -> Vec<Step> {
-    let docker = match &held.docker {
-        Some(Installed { release, running }) if release.cmp_precedence(&RELEASE).is_ge() => (!running).then_some(Step::Docker(Provision::Start)),
-        None | Some(Installed { release: _, running: _ }) => Some(Step::Docker(Provision::Install)),
-    };
-    let join = match held.login {
-        Login::Ungrouped => Some(Step::Docker(Provision::Join)),
-        Login::Root | Login::Grouped => None,
-    };
-    [docker, join, (!held.git).then_some(Step::Git)].into_iter().flatten().collect()
+    const INSTALL: Step = Step::Docker(Provision::Install);
+    const START: Step = Step::Docker(Provision::Start);
+    const JOIN: Step = Step::Docker(Provision::Join);
+    let current = held.docker.as_ref().and_then(|Installed { release, running }| release.cmp_precedence(&RELEASE).is_ge().then_some(*running));
+    match (current, held.login, held.git) {
+        (Some(true), Login::Root | Login::Grouped, true) => [].as_slice(),
+        (Some(true), Login::Root | Login::Grouped, false) => &[Step::Git],
+        (Some(true), Login::Ungrouped, true) => &[JOIN],
+        (Some(true), Login::Ungrouped, false) => &[JOIN, Step::Git],
+        (Some(false), Login::Root | Login::Grouped, true) => &[START],
+        (Some(false), Login::Root | Login::Grouped, false) => &[START, Step::Git],
+        (Some(false), Login::Ungrouped, true) => &[START, JOIN],
+        (Some(false), Login::Ungrouped, false) => &[START, JOIN, Step::Git],
+        (None, Login::Root | Login::Grouped, true) => &[INSTALL],
+        (None, Login::Root | Login::Grouped, false) => &[INSTALL, Step::Git],
+        (None, Login::Ungrouped, true) => &[INSTALL, JOIN],
+        (None, Login::Ungrouped, false) => &[INSTALL, JOIN, Step::Git],
+    }
+    .to_vec()
 }
 
-pub async fn install_git(machine: &Connection) -> Result<(), SshError> {
+pub fn install_git(machine: &Connection) -> impl Future<Output = Result<(), SshError>> {
     const GIT: &[&str] = &{
         let [bin, flag, body, arg] = zirbana_ssh::RAISED;
-        let install = "if command -v apt-get >/dev/null; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git; else exec dnf install -y -q git; fi";
+        let install = "command -v apt-get >/dev/null && { apt-get update -qq && export DEBIAN_FRONTEND=noninteractive && exec apt-get install -y -qq git; exit $?; }; exec dnf install -y -q git";
         ["sh", "-c", r#"command -v git >/dev/null 2>&1 || exec "$@""#, "sh", bin, flag, body, arg, "sh", "-c", install]
     };
-    zirbana_ssh::succeeded(machine, GIT, b"").await.map(drop)
+    zirbana_ssh::succeeded(machine, GIT, b"").map_ok(drop)
 }
 
-pub async fn converge(machine: Connection, steps: &[Step]) -> Result<Connection, MachineError> {
-    stream::iter(steps.iter().copied().map(Ok))
-        .try_fold(machine, async |reached, step| match step {
-            Step::Docker(provision) => provisioned(reached, provision).await.map_err(MachineError::from),
-            Step::Git => install_git(&reached).await.map(|()| reached).map_err(MachineError::from),
-        })
-        .await
+pub fn converge(machine: Connection, steps: &[Step]) -> impl Future<Output = Result<Connection, MachineError>> {
+    async fn git(reached: Connection) -> Result<Connection, MachineError> { install_git(&reached).await.map(|()| reached).map_err(MachineError::from) }
+    stream::iter(steps.iter().copied().map(Ok)).try_fold(machine, |reached, step| match step {
+        Step::Docker(provision) => Either::Left(provisioned(reached, provision).err_into()),
+        Step::Git => Either::Right(git(reached)),
+    })
 }
