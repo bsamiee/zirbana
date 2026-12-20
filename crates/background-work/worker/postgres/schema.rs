@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use md5::{Digest, Md5};
 use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
 
-use crate::error::WorkerError;
+use crate::error::Fault;
 use crate::protocol::{Channel, PositiveDuration};
 
 const MODELS: &str = include_str!("schema/models.sql");
@@ -80,9 +80,9 @@ struct Model {
     statement: &'static str,
 }
 
-fn models() -> impl Iterator<Item = Result<Model, WorkerError>> {
+fn models() -> impl Iterator<Item = Result<Model, Fault>> {
     MODELS.split(';').map(str::trim).filter(|statement| !statement.is_empty()).map(|statement| {
-        let unsupported = || WorkerError::Structure { object: statement.to_owned() };
+        let unsupported = || Fault::Structure { object: statement.to_owned() };
         let (head, tail) = statement.split_once(" zirbana.").ok_or_else(unsupported)?;
         let name = tail.split_whitespace().next().ok_or_else(unsupported)?;
         let kind = match head {
@@ -94,7 +94,7 @@ fn models() -> impl Iterator<Item = Result<Model, WorkerError>> {
     })
 }
 
-async fn catalog(connection: &mut PgConnection, namespace: &str) -> Result<BTreeMap<Object, Part>, WorkerError> {
+async fn catalog(connection: &mut PgConnection, namespace: &str) -> Result<BTreeMap<Object, Part>, Fault> {
     let names = models().map(|model| model.map(|model| model.name)).collect::<Result<Vec<_>, _>>()?;
     let rows = sqlx::query_as::<_, Found>(include_str!("schema/catalog.sql")).bind(namespace).bind(names).fetch_all(connection).await?;
     Ok(rows
@@ -125,19 +125,22 @@ async fn comment(connection: &mut PgConnection) -> Result<Option<Option<String>>
     sqlx::query_scalar("select obj_description(oid, 'pg_namespace') from pg_namespace where nspname = 'zirbana'").fetch_optional(connection).await
 }
 
-pub async fn schema_current(connection: &mut PgConnection) -> Result<Option<bool>, WorkerError> {
-    let mut transaction = connection.begin().await?;
-    sqlx::raw_sql("set transaction isolation level repeatable read, read only; set local search_path = pg_catalog, pg_temp").execute(&mut *transaction).await?;
-    let current = match comment(&mut transaction).await? {
-        Some(Some(seen)) => Some(signature(&catalog(&mut transaction, "zirbana").await?) == seen),
-        Some(None) => Some(false),
-        None => None,
-    };
+pub async fn current(connection: &mut PgConnection) -> Result<Option<bool>, Fault> {
+    let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await?;
+    let observed = observed_current(&mut transaction).await?;
     transaction.commit().await?;
-    Ok(current)
+    Ok(observed)
 }
 
-pub async fn install(connection: &mut PgConnection, homes: impl IntoIterator<Item = Home<'_>>) -> Result<(), WorkerError> {
+async fn observed_current(connection: &mut PgConnection) -> Result<Option<bool>, Fault> {
+    match comment(connection).await? {
+        Some(Some(seen)) => Ok(Some(signature(&catalog(connection, "zirbana").await?) == seen)),
+        Some(None) => Ok(Some(false)),
+        None => Ok(None),
+    }
+}
+
+pub async fn install(connection: &mut PgConnection, homes: impl IntoIterator<Item = Home<'_>>) -> Result<(), Fault> {
     let mut transaction = connection.begin().await?;
     sqlx::raw_sql("set local search_path = pg_catalog, pg_temp; select pg_advisory_xact_lock(hashtextextended('zirbana.schema', 0));").execute(&mut *transaction).await?;
     match comment(&mut transaction).await? {
@@ -156,7 +159,13 @@ pub async fn install(connection: &mut PgConnection, homes: impl IntoIterator<Ite
             }
         }
     }
-    sqlx::raw_sql("insert into zirbana.self default values on conflict (one) do nothing; insert into zirbana.high default values on conflict (one) do nothing;").execute(&mut *transaction).await?;
+    sqlx::raw_sql(
+        "insert into zirbana.self default values on conflict (one) do nothing; insert into zirbana.high default values on conflict (one) do nothing;
+                  update zirbana.partition p set high = zirbana.partition_high(p.relation) where p.high is null and
+                    exists (select from pg_inherits i where i.inhrelid = p.relation and i.inhparent = 'zirbana.log'::regclass)",
+    )
+    .execute(&mut *transaction)
+    .await?;
     for Home { name, channel, retention, senders } in homes {
         sqlx::query("select zirbana.home($1, $2, $3, $4)").bind(name).bind(channel == Channel::Stream).bind(retention.get()).bind(senders).execute(&mut *transaction).await?;
     }
@@ -169,9 +178,9 @@ async fn record(connection: &mut PgConnection, digest: &str) -> Result<(), sqlx:
     sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await.map(drop)
 }
 
-async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Part>) -> Result<(), WorkerError> {
-    let xid = sqlx::query_scalar::<_, String>("select pg_current_xact_id()::text").fetch_one(&mut *connection).await?;
-    let namespace = format!("zirbana_definition_{xid}");
+async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Part>) -> Result<(), Fault> {
+    let pid = sqlx::query_scalar::<_, i32>("select pg_backend_pid()").fetch_one(&mut *connection).await?;
+    let namespace = format!("zirbana_definition_{pid}");
     let mut definition = connection.begin().await?;
     sqlx::raw_sql(AssertSqlSafe(format!("create schema {namespace}"))).execute(&mut *definition).await?;
     let declared = [MODELS, INDEXES, ROUTINES].join("\n").replace("zirbana.", &format!("{namespace}.")).replace("schema zirbana", &format!("schema {namespace}"));
@@ -185,7 +194,7 @@ async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Par
         sqlx::raw_sql(AssertSqlSafe(model?.statement)).execute(&mut *connection).await?;
     }
     let found = catalog(connection, "zirbana").await?;
-    let drift = |object: &Object| WorkerError::Structure { object: object.to_string() };
+    let drift = |object: &Object| Fault::Structure { object: object.to_string() };
     let mut removed = found
         .iter()
         .filter(|(object, _)| object.kind == ObjectKind::ForeignKey && !wanted.contains_key(*object))
@@ -197,15 +206,38 @@ async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Par
             Some(current) if current.definition == desired.definition => {}
             Some(Part { removed: None, .. }) if !matches!(object.kind, ObjectKind::Default | ObjectKind::Nullability) => return Err(drift(object)),
             current => {
-                added.push(desired.added.as_deref().ok_or_else(|| drift(object))?);
+                added.push((object.kind, desired.added.as_deref().ok_or_else(|| drift(object))?));
                 removed.extend(current.and_then(|part| part.removed.as_deref()).map(|statement| (object, statement)));
             }
         }
     }
-    for statement in removed.into_values().rev().chain(added) {
+    for statement in removed.into_values().rev() {
         sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await?;
     }
-    sqlx::raw_sql("drop function if exists zirbana.version(); drop table if exists zirbana.migrations;").execute(&mut *connection).await?;
+    let (columns, structure) = added.into_iter().partition::<Vec<_>, _>(|(kind, _)| *kind == ObjectKind::Column);
+    for (_, statement) in columns {
+        sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await?;
+    }
+    sqlx::raw_sql(
+        "UPDATE zirbana.job j SET dead_cause = CASE j.headers->>'dead'
+            WHEN 'attempts' THEN 'attempts' WHEN 'diverged' THEN 'diverged' ELSE 'failed' END::zirbana.cause,
+            stream_group = coalesce(j.stream_group, CASE WHEN q.stream THEN j.headers->>'group' END),
+            stream_position = coalesce(j.stream_position, CASE WHEN q.stream AND pg_input_is_valid(j.headers->>'position', 'bigint')
+                THEN (j.headers->>'position')::bigint END),
+            headers = CASE WHEN q.stream THEN j.headers::jsonb - ARRAY['dead', 'group', 'position'] ELSE j.headers::jsonb - 'dead' END
+         FROM zirbana.queue q WHERE q.name = j.queue AND j.state = 'dead' AND j.dead_cause IS NULL",
+    )
+    .execute(&mut *connection)
+    .await?;
+    for (_, statement) in structure {
+        sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await?;
+    }
+    for statement in
+        found.iter().filter(|(object, live)| object.kind == ObjectKind::Routine && wanted.get(*object).is_none_or(|target| target.added != live.added)).filter_map(|(_, live)| live.removed.as_deref())
+    {
+        sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await?;
+    }
+    sqlx::raw_sql("drop table if exists zirbana.migrations").execute(&mut *connection).await?;
     sqlx::raw_sql(ROUTINES).execute(&mut *connection).await?;
     let repaired = catalog(connection, "zirbana").await?;
     match wanted
@@ -217,4 +249,111 @@ async fn reconcile(connection: &mut PgConnection, previous: BTreeMap<Object, Par
         Some(object) => Err(drift(object)),
         None => Ok(record(connection, &signature(&wanted)).await?),
     }
+}
+
+#[derive(Debug)]
+pub struct Topology {
+    pub current: bool,
+    pub routes: Vec<Route>,
+    pub used: bool,
+    pub senders: Vec<String>,
+    pub sender_grants: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub name: String,
+    pub channel: Channel,
+    pub destination: Destination,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    Here { retention: jiff::SignedDuration, senders: Vec<String> },
+    Remote { receiver: String },
+}
+
+pub async fn inspect_topology(connection: &mut PgConnection, owner: &str, excluded_roles: &[String], claim: &str) -> Result<Option<Topology>, Fault> {
+    let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await?;
+    let topology = match observed_current(&mut transaction).await? {
+        None => None,
+        Some(false) => Some(Topology { current: false, routes: Vec::new(), used: false, senders: Vec::new(), sender_grants: Vec::new() }),
+        Some(true) => {
+            let (used, senders, sender_grants) =
+                sqlx::query_as::<_, (bool, Vec<String>, Vec<String>)>(include_str!("schema/privileges.sql")).bind(excluded_roles).bind(claim).bind(owner).fetch_one(&mut *transaction).await?;
+            let routes = sqlx::query_as::<_, (String, bool, Option<String>, i64, Vec<String>)>(
+                "SELECT name, stream, receiver, (extract(epoch FROM retention) * 1000000)::bigint, senders FROM zirbana.queue ORDER BY name",
+            )
+            .fetch_all(&mut *transaction)
+            .await?
+            .into_iter()
+            .map(|(name, stream, receiver, micros, producers)| Route {
+                name,
+                channel: if stream { Channel::Stream } else { Channel::Queue },
+                destination: match receiver {
+                    Some(receiver) => Destination::Remote { receiver },
+                    None => Destination::Here { retention: jiff::SignedDuration::from_micros(micros), senders: producers },
+                },
+            })
+            .collect();
+            Some(Topology { current: true, routes, used, senders, sender_grants })
+        }
+    };
+    transaction.commit().await?;
+    Ok(topology)
+}
+
+pub async fn reconcile_route(connection: &mut PgConnection, route: &Route) -> Result<(), Fault> {
+    let Route { name, channel, destination } = route;
+    let stream = *channel == Channel::Stream;
+    match destination {
+        Destination::Here { retention, senders } => {
+            sqlx::query("SELECT zirbana.home($1, $2, $3, $4)").bind(name).bind(stream).bind(retention.unsigned_abs()).bind(senders).execute(connection).await?;
+        }
+        Destination::Remote { receiver } => {
+            sqlx::query(
+                "INSERT INTO zirbana.queue (name, stream, receiver) VALUES ($1, $2, $3)
+                         ON CONFLICT (name) DO UPDATE SET stream = excluded.stream, receiver = excluded.receiver, senders = '{}'",
+            )
+            .bind(name)
+            .bind(stream)
+            .bind(receiver)
+            .execute(connection)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn grant_worker(connection: &mut PgConnection, role: &str) -> Result<(), Fault> {
+    let query = sqlx::query_scalar(
+        "SELECT format('GRANT USAGE ON SCHEMA zirbana TO %1$I;
+                        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA zirbana TO %1$I;
+                        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA zirbana TO %1$I;
+                        GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA zirbana TO %1$I', $1::text)",
+    )
+    .bind(role);
+    let statement: String = query.fetch_one(&mut *connection).await?;
+    sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await?;
+    Ok(())
+}
+
+pub async fn grant_sender(connection: &mut PgConnection, database: &str, role: &str) -> Result<(), Fault> { sender_grant(connection, database, role, true).await }
+
+pub async fn revoke_sender(connection: &mut PgConnection, database: &str, role: &str) -> Result<(), Fault> { sender_grant(connection, database, role, false).await }
+
+async fn sender_grant(connection: &mut PgConnection, database: &str, role: &str, grant: bool) -> Result<(), Fault> {
+    let (verb, relation) = if grant { ("GRANT", "TO") } else { ("REVOKE", "FROM") };
+    let statement = sqlx::query_scalar::<_, String>(
+        "SELECT format('%3$s CONNECT ON DATABASE %1$I %4$s %2$I; %3$s USAGE ON SCHEMA zirbana %4$s %2$I;
+                       %3$s EXECUTE ON FUNCTION zirbana.send, zirbana.emit %4$s %2$I', $1::text, $2::text, $3::text, $4::text)",
+    )
+    .bind(database)
+    .bind(role)
+    .bind(verb)
+    .bind(relation)
+    .fetch_one(&mut *connection)
+    .await?;
+    sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await?;
+    Ok(())
 }

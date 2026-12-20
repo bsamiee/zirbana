@@ -4,38 +4,39 @@ use core::time::Duration;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use bollard::models::VolumeCreateRequest;
 use tempfile::TempDir;
 use tiny_http::{Method, Response, Server};
 use tokio::net::TcpStream;
 use tokio::time;
-use zirbana_docker::access::RELEASE;
-use zirbana_docker::endpoint::{endpoint, reached};
-use zirbana_docker::guest::{Guest, carried, file, guest, observe_guest, prepared};
+use zirbana_docker::endpoint::{self, Reach};
+use zirbana_docker::guest::{carried, file, guest, listing, prepared};
 use zirbana_document::host::Os;
+use zirbana_document::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use zirbana_document::local::Docker;
 use zirbana_document::measure::Size;
-use zirbana_plan::folder::{EngineHome, GUEST, Own, Subfolder, kept};
 
-use crate::support::unique;
+use crate::support::{home, unique};
 
 // --- [FIXTURE] ---------------------------------------------------------------------------
 
 const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+const DOCKER_SOCKET: &str = "unix:///var/run/docker.sock";
 
 struct GuestHome(TempDir);
 
 impl GuestHome {
     fn path(&self) -> &Path { self.0.path() }
 
-    fn runner(&self) -> PathBuf { kept(EngineHome::User(self.path()), Own::Limactl) }
+    fn runner(&self) -> PathBuf { EngineHome::User(self.path()).path(Location::Limactl) }
 
     fn command(&self) -> Command {
         let mut command = Command::new(self.runner());
-        command.env("LIMA_HOME", kept(EngineHome::User(self.path()), Own::In(Subfolder::Lima)))
+        command.env("LIMA_HOME", EngineHome::User(self.path()).path(Location::Directory(Directory::Lima)))
             .env("PATH", Os::Macos.default_path())
             .stdin(Stdio::null());
         command
@@ -52,38 +53,33 @@ impl GuestHome {
     }
 
     async fn shell(&self, args: &[&str]) -> io::Result<String> {
-        self.text(iter::chain(["shell", "--workdir", "/", GUEST], args.iter().copied())).await
+        self.text(iter::chain(["shell", "--workdir", "/", LIMA_INSTANCE], args.iter().copied())).await
     }
 
     async fn run(&self, options: &[&str], args: &[&str]) -> io::Result<Output> {
-        self.output(iter::chain(["shell", "--workdir", "/", GUEST, "docker", "run", "--rm"], options.iter().copied())
+        self.output(iter::chain(["shell", "--workdir", "/", LIMA_INSTANCE, "docker", "--host", DOCKER_SOCKET, "run", "--rm"], options.iter().copied())
             .chain([IMAGE]).chain(args.iter().copied())).await
     }
 
-    async fn plan(&self, wanted: &Docker) -> io::Result<Guest> {
-        let listed = observe_guest(self.path(), OsStr::new(Os::Macos.default_path())).await.map_err(io::Error::other)?;
-        guest(wanted, &fs_err::canonicalize(self.path())?, listed.as_deref(), true)
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("a requested guest has no action"))
-    }
-
     async fn apply(&self, wanted: &Docker, script: &str) -> io::Result<()> {
-        let plan = self.plan(wanted).await?;
-        time::timeout(Duration::from_secs(120), carried(&plan, &file(wanted, script), self.path(), OsStr::new(Os::Macos.default_path())))
-            .await?
-            .map_err(io::Error::other)
+        let path = OsStr::new(Os::Macos.default_path());
+        let observed = time::timeout(Duration::from_secs(30), listing(self.path(), path)).await?.map_err(io::Error::other)?;
+        let plan = guest(wanted, &fs_err::canonicalize(self.path())?, observed.as_deref(), true)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("a requested guest has no action"))?;
+        time::timeout(Duration::from_secs(120), carried(&plan, &file(wanted, script), self.path(), path)).await?.map_err(io::Error::other)
     }
 
     async fn size(&self) -> io::Result<String> {
-        self.text(["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", GUEST]).await
+        self.text(["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", LIMA_INSTANCE]).await
     }
 }
 
 impl Drop for GuestHome {
     fn drop(&mut self) {
-        let instance = kept(EngineHome::User(self.path()), Own::Guest);
+        let instance = EngineHome::User(self.path()).path(Location::Guest);
         let deleted = fs_err::exists(&instance).and_then(|present| match present {
-            true => self.command().args(["delete", "--force", GUEST]).output().and_then(text).map(drop),
+            true => self.command().args(["delete", "--force", LIMA_INSTANCE]).output().and_then(text).map(drop),
             false => Ok(()),
         });
         assert!(deleted.is_ok() || std::thread::panicking(), "deleting {}: {deleted:?}", instance.display());
@@ -103,52 +99,62 @@ fn text(output: Output) -> io::Result<String> {
 }
 
 async fn prepare(home: &GuestHome) -> io::Result<String> {
-    prepared(home.path()).await.map_err(|errors| io::Error::other(format!("{errors:?}")))
+    time::timeout(Duration::from_secs(120), prepared(home.path())).await?.map_err(|errors| io::Error::other(format!("{errors:?}")))
 }
 
 // --- [CASES] -----------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_missing_lima_runner_or_stale_receipt_reinstalls_the_release() -> io::Result<()> {
-    let home = GuestHome(TempDir::new_in("/tmp")?);
+    let home = GuestHome(home()?);
     let runner = home.runner();
     let receipt = runner.with_added_extension("sha256");
-    let release = "limactl version 2.3.0";
-    prepare(&home).await?;
+    let release = "limactl version 2.3.1";
+    let script = prepare(&home).await?;
     assert_eq!(home.text(["--version"]).await?, release);
-    let first = fs_err::metadata(&runner)?.ino();
+    let original = fs_err::File::open(&runner)?;
+    let stamp = fs_err::read(&receipt)?;
 
     prepare(&home).await?;
-    assert_eq!(fs_err::metadata(&runner)?.ino(), first, "a current installation remains in place");
+    assert_eq!(fs_err::metadata(&runner)?.ino(), original.metadata()?.ino(), "a current installation remains in place");
 
-    fs_err::write(&receipt, b"obsolete release receipt")?;
+    let stale = stamp.iter().map(|byte| !byte).collect::<Vec<_>>();
+    fs_err::write(&receipt, stale)?;
     prepare(&home).await?;
     assert_eq!(home.text(["--version"]).await?, release);
-    assert_ne!(fs_err::metadata(&runner)?.ino(), first, "a stale receipt is repaired even with a runnable binary present");
+    assert_ne!(fs_err::metadata(&runner)?.ino(), original.metadata()?.ino(), "a stale receipt causes replacement of the runnable binary");
+    assert_eq!(fs_err::read(&receipt)?, stamp);
 
     fs_err::remove_file(&runner)?;
     prepare(&home).await?;
     assert_eq!(home.text(["--version"]).await?, release);
+
+    let installer = EngineHome::User(home.path()).path(Location::Install);
+    let current = fs_err::File::open(&runner)?;
+    fs_err::remove_file(&installer)?;
+    assert_eq!(prepare(&home).await?, script, "the missing installer is restored beside a current runner");
+    assert_eq!(fs_err::metadata(&installer)?.permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs_err::metadata(&runner)?.ino(), current.metadata()?.ino());
     Ok(())
 }
 
 #[tokio::test]
 async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_and_restart() -> Result<(), Box<dyn std::error::Error>> {
     const BOOT: &[&str] = &["cat", "/proc/sys/kernel/random/boot_id"];
-    let home = GuestHome(TempDir::new_in("/tmp")?);
+    let home = GuestHome(home()?);
     let sized = |cpus: u16, memory: u64| Docker { cpus: NonZero::new(cpus), memory: NonZero::new(memory).map(Size), start: None };
     let initial = sized(2, 2 << 30);
     let resized = sized(1, 3 << 29);
 
-    assert_eq!(home.plan(&initial).await?, Guest::Make);
     let script = prepare(&home).await?;
     home.apply(&initial, &script).await?;
-    let socket = endpoint(Os::Macos, EngineHome::User(home.path()));
-    let docker = reached(&socket)?;
-    assert_eq!(docker.version().await?.version.as_deref(), Some(RELEASE.to_string().as_str()));
+    let socket = endpoint::endpoint(Os::Macos, EngineHome::User(home.path()));
+    let docker = endpoint::Docker::connect(Reach::Lima(socket.into()))?.with_request_timeout(Duration::from_secs(20));
+    assert_eq!(docker.version().await?.version.as_deref(), Some("29.10.2"));
     assert_eq!(home.size().await?, "Running 2 2147483648");
+    assert_eq!(home.shell(&["getconf", "_NPROCESSORS_ONLN"]).await?, "2");
     assert_eq!(home.shell(&["sh", "-c", ". /etc/os-release && printf '%s %s' \"$ID\" \"$VERSION_ID\""]).await?, "debian 13");
-    assert_eq!(home.text(["list", "--format", "{{len .Config.Mounts}}", GUEST]).await?, "0");
+    assert_eq!(home.text(["list", "--format", "{{len .Config.Mounts}}", LIMA_INSTANCE]).await?, "0");
 
     let boot = home.shell(BOOT).await?;
     home.apply(&initial, &script).await?;
@@ -169,21 +175,30 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     let volume = unique("trial-data");
     let marker = unique("restored");
     let mount = format!("type=volume,source={volume},target=/proof");
-    home.shell(&["docker", "volume", "create", &volume]).await?;
-    completed(home.run(&["--mount", &mount], &["sh", "-c", "printf '%s' \"$1\" > /proof/marker", "write", &marker]).await?)?;
+    let created = docker.create_volume(VolumeCreateRequest { name: Some(volume.clone()), ..VolumeCreateRequest::default() }).await?;
+    assert_eq!(created.name, volume);
+    let first = docker.inspect_volume(&volume).await?.created_at.ok_or_else(|| io::Error::other("Docker returned no creation time for the named volume"))?;
+    let append = async |value: &str| completed(home.run(&["--mount", &mount], &["sh", "-c", "printf '%s\\n' \"$1\" >> /proof/marker", "write", value]).await?).map(drop);
+    let read = async || completed(home.run(&["--mount", &mount], &["cat", "/proof/marker"]).await?);
+    append(&marker).await?;
 
     home.apply(&resized, &script).await?;
     assert_eq!(home.size().await?, "Running 1 1610612736");
+    assert_eq!(home.shell(&["getconf", "_NPROCESSORS_ONLN"]).await?, "1");
     let next_boot = home.shell(BOOT).await?;
     assert_ne!(next_boot, boot, "changing the VM allocation boots a new kernel");
-    assert_eq!(completed(home.run(&["--mount", &mount], &["cat", "/proof/marker"]).await?)?, marker.as_bytes());
+    assert_eq!(docker.inspect_volume(&volume).await?.created_at.as_ref(), Some(&first));
+    assert_eq!(read().await?, format!("{marker}\n").as_bytes());
+    let later = unique("after-resize");
+    append(&later).await?;
 
-    home.text(["stop", GUEST]).await?;
+    home.text(["stop", LIMA_INSTANCE]).await?;
     assert_eq!(home.size().await?, "Stopped 1 1610612736");
     home.apply(&resized, &script).await?;
     assert_eq!(home.size().await?, "Running 1 1610612736");
     assert_ne!(home.shell(BOOT).await?, next_boot);
-    assert_eq!(completed(home.run(&["--mount", &mount], &["cat", "/proof/marker"]).await?)?, marker.as_bytes());
+    assert_eq!(docker.inspect_volume(&volume).await?.created_at.as_ref(), Some(&first));
+    assert_eq!(read().await?, format!("{marker}\n{later}\n").as_bytes());
     Ok(())
 }
 
@@ -213,7 +228,7 @@ async fn host_to_guest(home: &GuestHome) -> Result<(), Box<dyn std::error::Error
     let marker = unique("guest-response");
     let started = home.run(&["--detach", "--publish", "80"], &["sh", "-c", "mkdir /www && printf '%s' \"$1\" > /www/index.html && exec httpd -f -p 80 -h /www", "serve", &marker]).await?;
     let container = text(started)?;
-    let mapping = home.shell(&["docker", "port", &container, "80/tcp"]).await?;
+    let mapping = home.shell(&["docker", "--host", DOCKER_SOCKET, "port", &container, "80/tcp"]).await?;
     let port = mapping.lines().find_map(|binding| binding.parse::<SocketAddrV4>().ok()).ok_or_else(|| io::Error::other(format!("missing IPv4 mapping for the guest's HTTP port: {mapping}")))?.port();
 
     let client = reqwest::Client::builder().no_proxy().build()?;
@@ -235,6 +250,7 @@ async fn host_to_guest(home: &GuestHome) -> Result<(), Box<dyn std::error::Error
     assert!(!address.is_loopback(), "the negative control needs a non-loopback interface");
     let published = time::timeout(Duration::from_secs(3), TcpStream::connect((address, port))).await?;
     assert!(matches!(&published, Err(error) if error.kind() == ErrorKind::ConnectionRefused), "{address}:{port}: {published:?}");
-    home.shell(&["docker", "stop", &container]).await?;
+    assert_eq!(time::timeout(Duration::from_secs(3), async { client.get(&url).send().await?.error_for_status()?.text().await }).await??, marker);
+    home.shell(&["docker", "--host", DOCKER_SOCKET, "stop", &container]).await?;
     Ok(())
 }

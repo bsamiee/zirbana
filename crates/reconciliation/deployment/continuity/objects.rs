@@ -2,32 +2,43 @@ use core::num::NonZero;
 use std::collections::HashMap;
 use std::io;
 
+use aws_s3_transfer::config::RuntimeConfig;
 use aws_s3_transfer::io::InputStream;
 use aws_s3_transfer::types::{ChecksumMode, ChecksumStrategy};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use aws_sdk_s3::primitives::DateTime;
+use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use tempfile::NamedTempFile;
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_document::names::Name;
+use zirbana_vendors::objects::{Capabilities, Store, Support};
 
 use super::postgres::Metadata;
 use super::{Archive, BackupError, Database};
-use crate::error::DeploymentError;
+use crate::DeploymentError;
 
 const CONTENT: &str = "application/x-tar";
 const SNAPSHOT: &str = "zirbana-postgresql-snapshot";
 
 pub(super) struct Storage<'destination> {
-    pub(super) client: Client,
-    pub(super) bucket: &'destination str,
-    pub(super) backend: &'destination Name,
-    pub(super) environment: &'destination Name,
-    pub(super) conditional: bool,
+    client: Client,
+    transfer: OnceCell<aws_s3_transfer::Client>,
+    bucket: &'destination str,
+    backend: &'destination Name,
+    environment: &'destination Name,
+    capabilities: Capabilities,
 }
 
-impl Storage<'_> {
+impl<'destination> Storage<'destination> {
+    pub(super) fn new(store: &Store, bucket: &'destination str, backend: &'destination Name, environment: &'destination Name) -> Self {
+        Self { client: store.connect(), transfer: OnceCell::new(), bucket, backend, environment, capabilities: store.capabilities() }
+    }
+
     fn prefix(&self, database: Option<&Database>) -> String {
         let root = format!("{}/{}/backups/", self.backend, self.environment);
         database.map_or_else(|| root.clone(), |database| format!("{root}{}/{}/", database.instance, hex::encode(&database.name)))
@@ -53,7 +64,7 @@ impl Storage<'_> {
     async fn observed(&self, key: &str) -> Result<Option<HeadObjectOutput>, BackupError> {
         match self.client.head_object().bucket(self.bucket).key(key).send().await {
             Ok(result) => Ok(Some(result)),
-            Err(error) if error.as_service_error().is_some_and(|answer| answer.is_not_found()) => Ok(None),
+            Err(error) if error.as_service_error().is_some_and(aws_sdk_s3::operation::head_object::HeadObjectError::is_not_found) => Ok(None),
             Err(error) => Err(self.failed(key, "find the archive")(error)),
         }
     }
@@ -62,7 +73,7 @@ impl Storage<'_> {
         let result = self.observed(&self.key(database, id)).await?;
         result
             .map(|result| {
-                snapshot(result.content_type(), result.metadata()).ok_or_else(|| missing(database, id))?;
+                snapshot(result.content_type(), result.metadata())?.ok_or_else(|| missing(database, id))?;
                 archive(database, id, result.last_modified(), result.content_length())
             })
             .transpose()
@@ -73,15 +84,15 @@ impl Storage<'_> {
         let key = self.key(database, id);
         let failed = self.failed(&key, "upload the archive");
         let size = file.as_file().metadata()?.len();
-        let transfer = self.transfer(&key)?;
+        let transfer = self.transfer(&key).await?;
         let write = transfer
             .upload()
             .bucket(self.bucket)
             .key(&key)
             .content_type(CONTENT)
             .metadata(SNAPSHOT, serde_json::to_string(metadata)?)
-            .set_if_none_match(self.conditional.then(|| "*".to_owned()))
-            .set_checksum_strategy(self.conditional.then(ChecksumStrategy::default))
+            .set_if_none_match(Some("*".to_owned()))
+            .set_checksum_strategy((self.capabilities.additional_checksums == Support::Supported).then(ChecksumStrategy::default))
             .body(InputStream::from_path(file.path()).map_err(&failed)?)
             .initiate()
             .map_err(&failed)?
@@ -91,7 +102,7 @@ impl Storage<'_> {
         let observed = async {
             let result = self.observed(&key).await?.ok_or_else(|| missing(database, id))?;
             let saved = archive(database, id, result.last_modified(), result.content_length())?;
-            (saved.bytes == size && snapshot(result.content_type(), result.metadata()).as_ref() == Some(metadata)).then_some(saved).ok_or_else(|| missing(database, id).into())
+            (saved.bytes == size && snapshot(result.content_type(), result.metadata())?.as_ref() == Some(metadata)).then_some(saved).ok_or_else(|| missing(database, id).into())
         }
         .await;
         observed.or_else(|source| Err(write.err().map_or(source, DeploymentError::from)))
@@ -124,37 +135,78 @@ impl Storage<'_> {
     pub(super) async fn get(&self, database: &Database, id: Uuid, file: &NamedTempFile) -> Result<Metadata, DeploymentError> {
         let key = self.key(database, id);
         let failed = self.failed(&key, "download the archive");
-        let download =
-            self.transfer(&key)?.download().bucket(self.bucket).key(&key).set_checksum_mode(self.conditional.then_some(ChecksumMode::Enabled)).write_to_file(file.reopen()?).map_err(&failed)?;
-        let result = download.join().await.map_err(|error| match error.is_not_found() {
-            true => missing(database, id),
-            false => failed(error),
-        })?;
-        let metadata = snapshot(result.object_meta.content_type(), result.object_meta.metadata()).ok_or_else(|| missing(database, id))?;
+        let download = self.transfer(&key).await?
+            .download()
+            .bucket(self.bucket)
+            .key(&key)
+            .set_checksum_mode((self.capabilities.additional_checksums == Support::Supported).then_some(ChecksumMode::Enabled))
+            .write_to_file(file.reopen()?)
+            .map_err(&failed)?;
+        let result = download.join().await.map_err(|error| if error.is_not_found() { missing(database, id) } else { failed(error) })?;
+        let metadata = snapshot(result.object_meta.content_type(), result.object_meta.metadata())?.ok_or_else(|| missing(database, id))?;
         metadata.portable()?;
         Ok(metadata)
     }
 
-    pub(super) async fn retain(&self, current: &Archive, keep: NonZero<usize>) -> Result<(), DeploymentError> {
-        let mut remaining = keep.get() - 1;
-        for archive in self.list(Some(&current.database)).await?.into_iter().filter(|archive| archive.id != current.id) {
-            let key = self.key(&archive.database, archive.id);
-            match self.observed(&key).await? {
-                Some(result) if snapshot(result.content_type(), result.metadata()).is_some() => match remaining.checked_sub(1) {
-                    Some(count) => remaining = count,
-                    None => {
-                        self.client.delete_object().bucket(self.bucket).key(&key).set_version_id(result.version_id).send().await.map_err(self.failed(&key, "remove the expired archive"))?;
-                    }
-                },
-                _ => (),
-            }
+    pub(super) async fn retain(&self, current: &Archive, keep: NonZero<usize>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+        let candidates = self.list(Some(&current.database)).await?.into_iter().filter(|archive| archive.id != current.id);
+        let observed = stream::iter(candidates)
+            .map(async |archive| {
+                let key = self.key(&archive.database, archive.id);
+                let Some(held) = self.observed(&key).await? else { return Ok::<_, DeploymentError>(None) };
+                Ok(snapshot(held.content_type(), held.metadata())?.map(|_| (key, held.version_id)))
+            })
+            .buffered(bound.get())
+            .try_collect::<Vec<_>>()
+            .await?;
+        let expired = observed.into_iter().flatten().skip(keep.get() - 1).collect::<Vec<_>>();
+        let failures = if self.capabilities.batch_delete == Support::Supported { stream::iter(expired.chunks(1_000))
+        .map(async |chunk| self.remove(chunk).await)
+        .buffered(bound.get())
+        .filter_map(async |result| result.err())
+        .collect::<Vec<_>>()
+        .await } else { stream::iter(expired)
+        .map(async |(key, version)| {
+            self.client.delete_object().bucket(self.bucket).key(&key).set_version_id(version).send().await.map_err(self.failed(&key, "remove the expired archive"))
+        })
+        .buffered(bound.get())
+        .filter_map(async |result| result.err())
+        .collect()
+        .await };
+        match failures.as_slice() {
+            [] => Ok(()),
+            _ => Err(BackupError::Retention(failures).into()),
         }
-        Ok(())
     }
 
-    fn transfer(&self, key: &str) -> Result<aws_s3_transfer::Client, BackupError> {
-        let configuration = aws_s3_transfer::Config::builder().s3_config(self.client.config().to_builder()).build().map_err(self.failed(key, "configure the transfer"))?;
-        Ok(aws_s3_transfer::Client::new(configuration))
+    async fn remove(&self, chunk: &[(String, Option<String>)]) -> Result<(), BackupError> {
+        let objects = chunk
+            .iter()
+            .map(|(key, version)| ObjectIdentifier::builder().key(key).set_version_id(version.clone()).build().map_err(self.failed(key, "address the expired archive")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let remove = self.failed("", "remove expired archives");
+        let delete = Delete::builder().set_objects(Some(objects)).quiet(true).build().map_err(&remove)?;
+        let result = self.client.delete_objects().bucket(self.bucket).delete(delete).send().await.map_err(self.failed("", "remove expired archives"))?;
+        match result.errors() {
+            [] => Ok(()),
+            errors => Err(BackupError::Retention(errors.iter().map(|error| BackupError::Deletion {
+                bucket: self.bucket.to_owned(),
+                key: error.key().map(str::to_owned),
+                code: error.code().map(str::to_owned),
+                message: error.message().map(str::to_owned),
+            }).collect())),
+        }
+    }
+
+    async fn transfer(&self, key: &str) -> Result<&aws_s3_transfer::Client, BackupError> {
+        self.transfer.get_or_try_init(async || {
+            let runtime = match Handle::current().runtime_flavor() {
+                RuntimeFlavor::MultiThread => RuntimeConfig::multi_thread_tokio(),
+                _ => RuntimeConfig::default(),
+            };
+            let configuration = aws_s3_transfer::Config::builder().s3_config(self.client.config().to_builder()).runtime_config(runtime).build().map_err(self.failed(key, "configure the transfer"))?;
+            Ok(aws_s3_transfer::Client::new(configuration))
+        }).await
     }
 
     fn failed<'scope, E>(&'scope self, key: &'scope str, operation: &'static str) -> impl Fn(E) -> BackupError + 'scope
@@ -163,9 +215,9 @@ impl Storage<'_> {
     }
 }
 
-fn snapshot(content: Option<&str>, metadata: Option<&HashMap<String, String>>) -> Option<Metadata> {
-    (content == Some(CONTENT)).then_some(())?;
-    serde_json::from_str(metadata?.get(SNAPSHOT)?).ok()
+fn snapshot(content: Option<&str>, metadata: Option<&HashMap<String, String>>) -> Result<Option<Metadata>, DeploymentError> {
+    metadata.filter(|_| content == Some(CONTENT)).and_then(|fields| fields.get(SNAPSHOT))
+        .map(|value| zirbana_document::wire::read(value.as_bytes()).map_err(DeploymentError::from)).transpose()
 }
 
 fn identity(key: &str) -> Option<(Database, Uuid)> {

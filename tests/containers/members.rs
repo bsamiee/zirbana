@@ -10,7 +10,7 @@ use zirbana_document::catalog::{Member, Service, ServiceMode, form, ports};
 use zirbana_document::category::Category;
 use zirbana_document::error::Refusal;
 use zirbana_document::names::Name;
-use zirbana_document::process::{Keep, Probe, Ready};
+use zirbana_document::process::{Probe, Ready, Signal};
 use zirbana_document::secret::Generated;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -37,7 +37,7 @@ enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
-    Keep(#[from] serde_path_to_error::Error<serde_json::Error>),
+    Probe(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Text(#[from] Utf8Error),
     #[error("the catalog states no `machine` form of this member in this category")]
@@ -52,8 +52,6 @@ enum Failure {
 
 fn kept(secrets: [(Generated, &str); 4]) -> BTreeMap<Generated, SecretString> { secrets.into_iter().map(|(secret, text)| (secret, text.into())).collect() }
 
-fn decoded(keep: &str) -> Result<Keep, Failure> { Ok(zirbana_document::wire::read::<Keep>(keep.as_bytes())?) }
-
 fn files(unit: &Service) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error> {
     unit.uploads.iter().map(|upload| Ok((upload.path, (upload.uid, upload.gid), core::str::from_utf8(upload.bytes.expose_secret())?))).collect()
 }
@@ -63,7 +61,7 @@ fn files(unit: &Service) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error
 #[rstest]
 #[case::postgres(
     (Category::RelationalDatabase, Member::Postgres),
-    &[(None, 5432, r#"{"within":"60s"}"#), (Some("pgbouncer"), 6432, r#"{"signal":"INT","within":"90s"}"#)],
+    &[(None, 5432, None, 60), (Some("pgbouncer"), 6432, Some(Signal::Int), 90)],
     (
         "/var/lib/postgresql",
         None
@@ -73,11 +71,11 @@ fn files(unit: &Service) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error
     "listen_addresses=*",
     &[]
 )]
-#[case::cache((Category::Cache, Member::Valkey), &[(None, 6379, "{}")], ("/data", Some(PING)), VALKEY, &[], "allkeys-lru", ACL)]
-#[case::key_value((Category::KeyValue, Member::Valkey), &[(None, 6379, "{}")], ("/data", Some(PING)), VALKEY, &[], "noeviction", ACL)]
+#[case::cache((Category::Cache, Member::Valkey), &[(None, 6379, None, 10)], ("/data", Some(PING)), VALKEY, &[], "allkeys-lru", ACL)]
+#[case::key_value((Category::KeyValue, Member::Valkey), &[(None, 6379, None, 10)], ("/data", Some(PING)), VALKEY, &[], "noeviction", ACL)]
 #[case::seaweedfs(
     (Category::ObjectStorage, Member::Seaweedfs),
-    &[(None, 8333, "{}")],
+    &[(None, 8333, None, 10)],
     ("/data", Some(r#"{"http":":8333/healthz"}"#)),
     &[("AWS_ACCESS_KEY_ID", Generated::AccessKeyId), ("AWS_SECRET_ACCESS_KEY", Generated::SecretAccessKey), ("WEED_S3_SSE_KEK", Generated::KeyEncryptionKey)],
     &[("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1")],
@@ -86,7 +84,7 @@ fn files(unit: &Service) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error
 )]
 fn each_form_starts_its_units_in_order_its_server_over_the_secrets_it_draws_and_prints_none(
     #[case] (category, member): (Category, Member),
-    #[case] units: &[(Option<&str>, u16, &str)],
+    #[case] units: &[(Option<&str>, u16, Option<Signal>, i64)],
     #[case] (volume, ready): (&str, Option<&str>),
     #[case] read: &[(&str, Generated)],
     #[case] plain: &[(&str, &str)],
@@ -101,11 +99,10 @@ fn each_form_starts_its_units_in_order_its_server_over_the_secrets_it_draws_and_
     ];
     let (name, held, stated) = (Name::try_new(INSTANCE)?, kept(HELD), form(category, member).ok_or(Failure::Unformed)?);
     let formed = stated.services(&name, ServiceMode::Deployed, &held).map_err(Failure::Unkept)?;
-    let started = formed.iter().map(|unit| (unit.name, unit.port.get(), unit.stop)).collect::<Vec<_>>();
-    let stops = units.iter().map(|(unit, port, stop)| Ok((*unit, *port, decoded(&format!(r#"{{"stop":{stop}}}"#))?.stop))).collect::<Result<Vec<_>, Failure>>()?;
-    assert_eq!(started, stops, "{category} of {member}: each unit in start order, with its port and its member's stop");
+    let started = formed.iter().map(|unit| (unit.name, unit.port.get(), unit.stop.signal, unit.stop.within.seconds())).collect::<Vec<_>>();
+    assert_eq!(started, units, "{category} of {member}: startup order, service port, stop signal and grace");
     let published = ports(member).iter().map(|port| port.get()).collect::<Vec<_>>();
-    assert_eq!(published, units.iter().map(|(_, port, _)| *port).collect::<Vec<_>>(), "{category} of {member}: one published port per unit, in unit order");
+    assert_eq!(published, units.iter().map(|(_, port, _, _)| *port).collect::<Vec<_>>(), "{category} of {member}: one published port per unit, in unit order");
     let server = formed.first();
     let variables = server.env.iter().map(|(&secret, (variable, value))| (secret, *variable, value.expose_secret())).collect::<BTreeSet<_>>();
     let want = read.iter().map(|(variable, secret)| Some((*secret, *variable, held.get(secret)?.expose_secret()))).collect::<Option<BTreeSet<_>>>();
@@ -135,12 +132,12 @@ fn pgbouncer_runs_as_postgres_at_its_hard_file_limit_routing_each_database_to_it
     const LIMITS: &str = "/etc/pgbouncer/limits.ini";
     const POSTGRES: (u32, u32) = (999, 999);
     const ROWS: [&str; 8] = [
-        "* = host=main port=5432",
         "listen_addr = *",
         "auth_type = scram-sha-256",
         "auth_file = /etc/pgbouncer/userlist.txt",
         "auth_user = postgres",
         "auth_dbname = postgres",
+        "admin_users = postgres",
         "pool_mode = transaction",
         "ignore_startup_parameters = extra_float_digits",
     ];
@@ -149,17 +146,21 @@ fn pgbouncer_runs_as_postgres_at_its_hard_file_limit_routing_each_database_to_it
     let pgbouncer = units.get(1).ok_or(Failure::Unpooled)?;
     let command = pgbouncer.command.iter().map(String::as_str).collect::<Vec<_>>();
     assert_matches!(&pgbouncer.ready, Ready::Probe { probe: Probe::Exec(args), .. }
-        if args.first() == "psql" && args.iter().any(|arg| arg == "--host=127.0.0.1") && args.iter().any(|arg| arg == "--port=6432"));
+        if args.first() == "psql" && ["--host=127.0.0.1", "--port=6432", "--username=postgres", "--set=ON_ERROR_STOP=1"]
+            .into_iter().all(|option| args.iter().any(|argument| argument == option)));
     let raised = vec!["sh", "-c", "ulimit -n \"$(ulimit -Hn)\" && exec pgbouncer /etc/pgbouncer/pgbouncer.ini"];
     assert_eq!((pgbouncer.user, pgbouncer.volume, command), (Some("postgres"), None, raised), "the pooler raises its soft file limit to its hard one");
     let files = files(pgbouncer)?;
     assert!(files.contains(&("/etc/pgbouncer/userlist.txt", POSTGRES, "\"postgres\" \"k3Rq\"\"8Zt\"\"\"\"V1\"\n")), "the auth file doubles each quote: {files:?}");
     assert!(files.contains(&(LIMITS, POSTGRES, "")), "an empty limits file is there at the first start, which a missing include fails: {files:?}");
     let ini = files.iter().find_map(|&(path, owner, text)| (path == INI && owner == POSTGRES).then_some(text)).ok_or(Failure::Unpooled)?;
-    let (body, last) = ini.trim_end().rsplit_once('\n').ok_or(Failure::Unpooled)?;
+    let (databases, pooler) = ini.trim_end().split_once("\n[pgbouncer]\n").ok_or(Failure::Unpooled)?;
+    assert_eq!(databases.trim_end(), "[databases]\n* = host=main port=5432");
+    let (body, last) = pooler.rsplit_once('\n').ok_or(Failure::Unpooled)?;
     let settings = body.lines().filter_map(|line| line.split_once(" = ")).collect::<BTreeMap<_, _>>();
-    let expected = ROWS.into_iter().filter_map(|line| line.split_once(" = ")).collect::<BTreeMap<_, _>>();
-    assert_eq!(expected.keys().map(|key| (*key, settings.get(key).copied())).collect::<BTreeMap<_, _>>(), expected.into_iter().map(|(key, value)| (key, Some(value))).collect());
+    for (name, expected) in ROWS.into_iter().filter_map(|line| line.split_once(" = ")) {
+        assert_eq!(settings.get(name).copied(), Some(expected), "PgBouncer setting {name}");
+    }
     assert_eq!(last, "%include /etc/pgbouncer/limits.ini");
     Ok(())
 }

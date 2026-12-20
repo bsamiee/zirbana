@@ -1,13 +1,13 @@
 use core::fmt;
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana_document::provider::Form;
 
-use crate::account::Accounts;
-use crate::error::VendorsError;
+use crate::account::{Accounts, Provider};
+use crate::error::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -21,7 +21,54 @@ pub struct Catalog {
     pub replicas: Option<bool>,
     pub memory_bytes: Option<u64>,
     pub vcpus: Option<u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, Parameter>,
     pub unresolved: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Parameter {
+    pub kind: Option<String>,
+    pub versions: BTreeSet<String>,
+    pub allowed_strings: BTreeSet<String>,
+    pub allowed_integers: BTreeSet<i64>,
+    pub minimum: Option<i64>,
+    pub maximum: Option<i64>,
+    pub restart_required: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Instance {
+    pub provider: Provider,
+    pub resource: String,
+    pub immutable: Option<String>,
+    pub version: Option<String>,
+    pub size: Option<String>,
+    pub region: String,
+    pub zone: Option<String>,
+    pub state: Option<String>,
+    pub role: Role,
+    pub high_availability: Option<bool>,
+    pub endpoints: Vec<Endpoint>,
+    pub connector: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Role {
+    Primary,
+    Replica,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    pub private: Option<bool>,
 }
 
 impl fmt::Display for Catalog {
@@ -44,13 +91,13 @@ impl fmt::Display for Catalog {
 
 fn release(name: &str) -> Option<NonZero<u16>> { name.split('.').next()?.parse().ok() }
 
-pub async fn observe(form: &Form, major: Option<NonZero<u16>>, accounts: &Accounts<'_>) -> Result<Option<Catalog>, VendorsError> {
+pub async fn observe(form: &Form, major: Option<NonZero<u16>>, accounts: &Accounts, at: jiff::Timestamp) -> Result<Option<Catalog>, VendorsError> {
     let accounts = accounts.scope(form.credential_scope());
     let mut catalog = match form {
         Form::AwsRds(target) => aws::read(&target.region, &target.class, major, &accounts.aws(&target.region, form).await?).await?,
         Form::AzurePostgres(target) => azure::read(&target.subscription, &target.region, &target.tier, &target.size, accounts.azure(form).await?).await?,
-        Form::GoogleCloudSql(target) => google::read(&target.project, &target.region, &target.tier, accounts.google(form).await?).await?,
-        Form::DigitaloceanPostgres(target) => digitalocean::read(&target.region, &target.size, &accounts.digitalocean(form)?).await?,
+        Form::GoogleCloudSql(target) => google::read(&target.project, &target.region, &target.tier, major, accounts.google(form).await?).await?,
+        Form::DigitaloceanPostgres(target) => digitalocean::read(&target.region, &target.size, &accounts.digitalocean(form)?, at).await?,
         Form::AwsObjectStorage(_) | Form::DigitaloceanSpaces(_) | Form::CloudflareR2 | Form::DopplerProject => return Ok(None),
     };
     match major {
@@ -61,9 +108,22 @@ pub async fn observe(form: &Form, major: Option<NonZero<u16>>, accounts: &Accoun
     Ok(Some(catalog))
 }
 
+pub async fn instance(form: &Form, resource: &str, accounts: &Accounts) -> Result<Option<Instance>, VendorsError> {
+    let accounts = accounts.scope(form.credential_scope());
+    match form {
+        Form::AwsRds(target) => aws::instance(&target.region, resource, &accounts.aws(&target.region, form).await?).await,
+        Form::AzurePostgres(target) => azure::instance(target, resource, accounts.azure(form).await?).await,
+        Form::GoogleCloudSql(target) => google::instance(target, resource, accounts.google(form).await?.as_ref()).await,
+        Form::DigitaloceanPostgres(target) => digitalocean::instance(target, resource, &accounts.digitalocean(form)?).await,
+        _ => Ok(None),
+    }
+}
+
+fn mismatch(provider: Provider, resource: &str, expected: &str) -> VendorsError { sdk(provider, "match the PostgreSQL service")(format!("{resource} does not identify PostgreSQL in {expected}")) }
+
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub mod aws;
-pub mod azure;
-pub mod digitalocean;
-pub mod google;
+mod aws;
+mod azure;
+mod digitalocean;
+mod google;

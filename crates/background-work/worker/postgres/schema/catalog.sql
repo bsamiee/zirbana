@@ -57,7 +57,8 @@ with managed as (
     select 'routine', p.proname, oidvectortypes(p.proargtypes),
            concat(pg_get_functiondef(p.oid), (select bool_or(a.grantee = 0 and a.privilege_type = 'EXECUTE')
                 from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a)),
-           null, null
+           concat(p.prorettype::regtype, ':', pg_get_function_result(p.oid)),
+           format('drop function %I.%I(%s)', $1, p.proname, pg_get_function_identity_arguments(p.oid))
     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     where n.nspname = $1 and p.prokind = 'f'
     union all

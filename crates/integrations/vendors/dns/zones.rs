@@ -5,7 +5,8 @@ use zirbana_document::identity::ZoneId;
 use zirbana_document::names::VariableName;
 
 use crate::account::Accounts;
-use crate::dns::{ChangeId, LookupError, Observation, RecordError, aws, azure, cloudflare, digitalocean, google, observe};
+use crate::dns::{ChangeId, Observation, aws, azure, cloudflare, digitalocean, google, observe};
+use crate::error::VendorsError;
 
 // --- [REQUESTS] ------------------------------------------------------------------------
 
@@ -36,7 +37,7 @@ pub struct ZoneReceipt {
     pub zone: Zone,
     pub action: ZoneAction,
     pub change: Option<ChangeId>,
-    pub observation: Result<Observation, LookupError>,
+    pub observation: Result<Observation, VendorsError>,
 }
 
 #[derive(Debug)]
@@ -57,11 +58,13 @@ pub(super) struct Located {
 // --- [LIFECYCLE] -----------------------------------------------------------------------
 
 impl ZonePlan {
-    pub fn action(&self) -> ZoneAction { self.action }
+    #[must_use]
+    pub const fn action(&self) -> ZoneAction { self.action }
 
+    #[must_use]
     pub fn observation(&self) -> Option<&Observation> { self.basis.as_ref().map(|located| &located.observation) }
 
-    pub async fn apply(&self, accounts: &Accounts<'_>) -> Result<ZoneReceipt, RecordError> {
+    pub async fn apply(&self, accounts: &Accounts) -> Result<ZoneReceipt, VendorsError> {
         let found = self.request.locate(accounts).await?;
         match (&self.intent, self.basis.as_ref(), found) {
             (ZoneIntent::Create { operation }, None, None) => self.request.create(accounts, *operation).await,
@@ -75,29 +78,29 @@ impl ZonePlan {
                 let Located { zone, observation, .. } = found;
                 Ok(ZoneReceipt { zone, action: ZoneAction::Adopt, change: None, observation: Ok(observation) })
             }
-            _ => Err(RecordError::AuthorityChanged),
+            _ => Err(VendorsError::AuthorityChanged),
         }
     }
 }
 
 impl PublicZone {
-    pub async fn plan(&self, accounts: &Accounts<'_>, intent: ZoneIntent) -> Result<ZonePlan, RecordError> {
+    pub async fn plan(&self, accounts: &Accounts, intent: ZoneIntent) -> Result<ZonePlan, VendorsError> {
         match (self, &intent) {
-            (Self::Cloudflare(zone), ZoneIntent::Create { .. }) if zone.account.is_none() => Err(RecordError::MissingZoneAccount(zone.id.clone())),
+            (Self::Cloudflare(zone), ZoneIntent::Create { .. }) if zone.account.is_none() => Err(VendorsError::MissingZoneAccount(zone.id.clone())),
             _ => Ok(()),
         }?;
         let basis = self.locate(accounts).await?;
         let action = match (&intent, &basis) {
             (ZoneIntent::Adopt, Some(_)) => Ok(ZoneAction::Adopt),
-            (ZoneIntent::Adopt, None) => Err(RecordError::MissingZone(self.id().clone())),
+            (ZoneIntent::Adopt, None) => Err(VendorsError::MissingZone(self.id().clone())),
             (ZoneIntent::Create { operation }, Some(found)) if found.operation == Some(*operation) => Ok(ZoneAction::Recover),
-            (ZoneIntent::Create { .. }, Some(_)) => Err(RecordError::OccupiedZone(self.id().clone())),
+            (ZoneIntent::Create { .. }, Some(_)) => Err(VendorsError::OccupiedZone(self.id().clone())),
             (ZoneIntent::Create { .. }, None) => Ok(ZoneAction::Create),
         }?;
         Ok(ZonePlan { request: self.clone(), intent, action, basis })
     }
 
-    fn id(&self) -> &ZoneId {
+    const fn id(&self) -> &ZoneId {
         match self {
             Self::Cloudflare(zone) => &zone.id,
             Self::Digitalocean(zone) => &zone.id,
@@ -107,10 +110,10 @@ impl PublicZone {
         }
     }
 
-    async fn locate(&self, accounts: &Accounts<'_>) -> Result<Option<Located>, RecordError> {
+    async fn locate(&self, accounts: &Accounts) -> Result<Option<Located>, VendorsError> {
         match self {
             Self::Cloudflare(zone) => cloudflare::locate(zone, accounts.scope(zone.credential.as_ref()).token(zirbana_document::provider::cloudflare::CREDENTIAL, &zone.id)?).await,
-            Self::Digitalocean(zone) => digitalocean::locate(zone, accounts.scope(zone.credential.as_ref()).token(zirbana_document::provider::digitalocean::CREDENTIAL, &zone.id)?).await,
+            Self::Digitalocean(zone) => digitalocean::locate(zone, accounts.scope(zone.credential.as_ref()).digitalocean(&zone.id)?).await,
             Self::Route53 { id, region, credential } => {
                 let config = accounts.scope(credential.as_ref()).aws(region.as_deref().unwrap_or("us-east-1"), id).await?;
                 aws::locate_aws(config, id, region.as_ref(), credential.as_ref()).await
@@ -120,14 +123,14 @@ impl PublicZone {
         }
     }
 
-    async fn create(&self, accounts: &Accounts<'_>, operation: Uuid) -> Result<ZoneReceipt, RecordError> {
+    async fn create(&self, accounts: &Accounts, operation: Uuid) -> Result<ZoneReceipt, VendorsError> {
         let (zone, change, observation) = match self {
             Self::Cloudflare(zone) => {
                 let (zone, observation) = cloudflare::create(zone, accounts.scope(zone.credential.as_ref()).token(zirbana_document::provider::cloudflare::CREDENTIAL, &zone.id)?).await?;
                 (zone, None, Ok(observation))
             }
             Self::Digitalocean(zone) => {
-                let zone = digitalocean::create(zone, accounts.scope(zone.credential.as_ref()).token(zirbana_document::provider::digitalocean::CREDENTIAL, &zone.id)?).await?;
+                let zone = digitalocean::create(zone, accounts.scope(zone.credential.as_ref()).digitalocean(&zone.id)?).await?;
                 let observation = observe(&zone, accounts).await;
                 (zone, None, observation)
             }

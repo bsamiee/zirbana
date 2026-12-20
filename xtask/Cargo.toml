@@ -16,21 +16,22 @@ atomic-write-file.workspace = true
 cargo_metadata.workspace = true
 clap.workspace = true
 fs-err.workspace = true
-ignore.workspace = true
+gix.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
+jsonc-parser.workspace = true
 nonempty-collections.workspace = true
 oci-spec.workspace = true
-schemars.workspace = true
+secrecy.workspace = true
 semver.workspace = true
 serde_json.workspace = true
+sysexits.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
-toml = { workspace = true, features = ["display"] }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
 toml_edit.workspace = true
 validated.workspace = true
-zirbana-codegen.workspace = true
+zirbana-codegen = { workspace = true, features = ["declaration"] }
 zirbana-document.workspace = true
 zirbana-image.workspace = true
-secrecy.workspace = true
 
 [lints]
 workspace = true

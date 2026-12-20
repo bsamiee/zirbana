@@ -13,10 +13,11 @@ use super::{Process, Project, engine};
 #[case::invalid_machine_name("machine/Web", "`Web` is not a name")]
 fn unlock_refuses_invalid_units_before_loading_a_definition(#[case] unit: &str, #[case] cause: &str) -> io::Result<()> {
     let empty = TempDir::new_in("/tmp")?;
+    fs_err::write(empty.path().join("backend.ts"), "throw new Error('unlock evaluated the declaration');")?;
     let output = Process::captured(engine(empty.path()).args(["unlock", unit]))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Usage), b"".as_slice()), "{unit}: {stderr}");
-    assert!(stderr.contains(cause), "{unit}: {stderr}");
+    assert!(stderr.contains(cause) && !stderr.contains("unlock evaluated the declaration"), "{unit}: {stderr}");
     Ok(())
 }
 

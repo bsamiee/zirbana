@@ -1,25 +1,25 @@
 use core::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
 use rstest::rstest;
 use zirbana_document::catalog::Member;
 use zirbana_document::category::{Category, Served};
 use zirbana_document::error::{By, Field, Refusal, Subject};
 use zirbana_document::host::Supervisor;
-use zirbana_document::identity::{Id, Kind, Owner, ProcessReference};
+use zirbana_document::identity::{Id, Kind, Owner};
 use zirbana_document::names::{Key, Name};
 use zirbana_document::provider::{Form, digitalocean, google};
-use zirbana_plan::error::{PlacementConflict, ScheduleError};
-use zirbana_plan::instances::Hosting;
+use zirbana_plan::error::PlacementConflict;
+use zirbana_plan::PlanError;
 use zirbana_plan::placement::placed;
 use zirbana_plan::scheduling::Workload;
+use zirbana_plan::services::Hosting;
 
-use super::{Failure, observed, planned, realized, solved};
+use super::{Failure, ONE, app, observed, planned, process, realized, solved};
 use crate::document::{assert_refusals, decode, thing};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
-
-const ONE: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#;
 
 const TWO: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}},{"id":"machine:box","capacity":{"ssh":{"host":"203.0.113.8"}}}]"#;
 
@@ -36,10 +36,6 @@ fn document(apps: &str, fields: &str) -> String {
     )
 }
 
-fn portfolio(fields: &str) -> String { format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}}{fields}}}"#) }
-
-fn process(app: &str, name: &str) -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: Id::try_from(Name::try_new(app)?)?, process: Name::try_new(name)? }) }
-
 fn production() -> Result<Subject, Refusal> { thing(Kind::Environment, "production") }
 
 fn unhonored(subject: Subject, field: Field, by: By, within: Subject) -> Refusal { Refusal::Unhonored { subject: Box::new(subject), field, by, within: Box::new(within) } }
@@ -49,7 +45,7 @@ fn unhonored(subject: Subject, field: Field, by: By, within: Subject) -> Refusal
 #[test]
 fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() -> Result<(), Failure> {
     let apps = [
-        portfolio(r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}},"sessions":"cache"},"processes":{"web":{"port":3000},"work":{}}"#),
+        app("portfolio", r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}},"sessions":"cache"},"processes":{"web":{"port":3000},"work":{}}"#),
         r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"needs":{"db":{"postgres":{}}},"processes":{"work":{}}}"#.to_owned(),
         r#"{"id":"app:docs","source":{"node":{"folder":"./apps/docs"}},"needs":{"sessions":"kv"},"processes":{"web":{}}}"#.to_owned(),
     ];
@@ -72,7 +68,7 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
     let mut evidence = observed(environment);
     evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from(["10.30.1.7".parse().unwrap()])), (storage.name().clone(), BTreeSet::from(["10.30.1.8".parse().unwrap()]))]);
     let placement = solved(&definition, environment, evidence)?;
-    let got = placement.allocations().map(|allocation| (allocation.workload, allocation.machine.clone(), allocation.copies)).collect::<Vec<_>>();
+    let got = placement.allocations().map(|allocation| (allocation.workload, allocation.machine.clone(), allocation.copies)).sorted_unstable().collect::<Vec<_>>();
     let want = [
         (Workload::Container("container:search".parse()?), storage.clone(), 1),
         (Workload::Daemon("daemon:sync".parse()?), storage.clone(), 1),
@@ -84,8 +80,7 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
         (Workload::Process(process("portfolio", "work")?), storage.clone(), 1),
         (Workload::Process(process("resize", "work")?), web.clone(), 2),
     ];
-    assert_eq!(got.len(), want.len());
-    assert_eq!(got.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from(want));
+    assert_eq!(got, want.into_iter().sorted_unstable().collect::<Vec<_>>());
     let hosted = placement
         .resources
         .instances
@@ -96,14 +91,17 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
         })
         .collect::<Vec<_>>();
     assert_eq!(hosted, [(Category::ObjectStorage, &Form::CloudflareR2)]);
-    assert_eq!(placement.path(&web, &storage).and_then(|path| path.observed), Some("10.30.1.8".parse().unwrap()));
-    assert_eq!(placement.path(&storage, &web).and_then(|path| path.observed), Some("10.30.1.7".parse().unwrap()));
+    for (source, destination, address) in [(&web, &storage, "10.30.1.8"), (&storage, &web, "10.30.1.7")] {
+        let paths = placement.paths_between(source, destination).map(|path| (path.network.as_ref().map(Name::as_ref), path.source, path.destination, path.kind.as_ref(), path.observed));
+        let subnet = "10.30.1.0/24".parse().unwrap();
+        assert_eq!(paths.collect::<Vec<_>>(), [(Some("office"), subnet, subnet, None, Some(address.parse().unwrap()))], "{source} -> {destination}");
+    }
     Ok(())
 }
 
 #[rstest]
-#[case::implied_process_of_no_machine(&portfolio(""), "", || Ok(vec![unhonored(Subject::Process(process("portfolio", "web")?), Field::Machines, By::NoMachine, production()?)]))]
-#[case::derived_database_of_no_machine_beside_a_bucket_at_its_vendor(&portfolio(r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}}}"#), "", || {
+#[case::implied_process_of_no_machine(&app("portfolio", ""), "", || Ok(vec![unhonored(Subject::Process(process("portfolio", "web")?), Field::Machines, By::NoMachine, production()?)]))]
+#[case::derived_database_of_no_machine_beside_a_bucket_at_its_vendor(&app("portfolio", r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}}}"#), "", || {
     let db = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "db".parse()? });
     Ok(vec![unhonored(db, Field::Machines, By::NoMachine, production()?), unhonored(Subject::Process(process("portfolio", "web")?), Field::Machines, By::NoMachine, production()?)])
 })]
@@ -123,11 +121,6 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
     &format!(r#"{ONE},"instances":[{{"part":"cache","id":"instance:sessions"}}],"place":[{{"thing":"instance:sessions","on":"machine:web","replicas":2}}]"#),
     || Ok(vec![unhonored(thing(Kind::Instance, "sessions")?, Field::Replicas, By::Copies, production()?)])
 )]
-#[case::member_of_no_machine_form(
-    &portfolio(r#","needs":{"files":{"bucket":{}}}"#),
-    &format!(r#"{ONE},"members":["rustfs"],"place":[{{"thing":"bucket","on":"machine:web"}}]"#),
-    || Ok(vec![unhonored(Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "files".parse()? }), Field::Forms, By::Unformed("rustfs"), production()?)])
-)]
 fn invalid_declarations_keep_each_workload_and_cause(#[case] apps: &str, #[case] fields: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Failure> {
     assert_refusals(&document(apps, fields), planned, &want()?, fields);
     Ok(())
@@ -142,15 +135,21 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     let (box_name, web) = (Name::try_new("box")?, Name::try_new("web")?);
     let mut evidence = observed(environment);
     evidence.machines.get_mut(&box_name).expect("box evidence").available = false;
-    let placement = solved(&definition, environment, evidence.clone())?;
+    let intent = placed(&definition, environment).map_err(Failure::Declaration)?;
+    let initial = intent.schedule(&definition, environment, evidence.clone())?;
+    let unavailable = PlacementConflict::Unavailable { workload: workload.clone(), machine: box_name };
+    let eligible = initial.eligibility(&workload).map(|(host, bounds)| (host.name().as_ref(), bounds)).collect::<BTreeMap<_, _>>();
+    assert_eq!(eligible, BTreeMap::from([("box", Err(unavailable.clone())), ("web", Ok(0..=1))]));
+    let placement = initial.solve(Default::default())?;
     assert_eq!(placement.allocations().map(|entry| (entry.workload, entry.machine.name(), entry.copies)).collect::<Vec<_>>(), [(workload.clone(), &web, 1)]);
 
     evidence.machines.remove(&web);
-    let intent = placed(&definition, environment).map_err(Failure::Declaration)?;
-    let outcome = intent.schedule(&definition, environment, evidence)?.solve(None);
-    assert_matches!(outcome, Err(ScheduleError::Conflicts(conflicts)) if conflicts == [
-        PlacementConflict::Unavailable { workload: workload.clone(), machine: box_name },
-        PlacementConflict::Unobserved { workload: workload.clone(), machine: web },
+    let unobserved = PlacementConflict::Unobserved { workload: workload.clone(), machine: web };
+    assert_matches!(placement.admit(&definition, environment, &evidence).1, Err(PlanError::Conflicts(conflicts)) if conflicts.as_ref().as_slice() == [unobserved.clone()]);
+    let outcome = intent.schedule(&definition, environment, evidence)?.solve(Default::default());
+    assert_matches!(outcome, Err(PlanError::Conflicts(conflicts)) if conflicts.as_ref().as_slice() == [
+        unavailable,
+        unobserved,
         PlacementConflict::Count { workload, copies: 1, assigned: 0 },
     ]);
     Ok(())
@@ -172,12 +171,6 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     Category::RelationalDatabase,
     || Ok(Hosting::Vendor(Form::GoogleCloudSql(google::CloudSql { project: "storage-team".to_owned(), region: "us-central1".to_owned(), tier: "db-custom-2-7680".to_owned(), credential: None })))
 )]
-#[case::stream_uses_the_row_for_its_database(
-    r#""events":{"stream":{}}"#,
-    r#","place":[{"thing":"stream","on":{"digitalocean.postgres":{"region":"fra1","size":"db-s-2vcpu-4gb"}}}]"#,
-    Category::RelationalDatabase,
-    || Ok(Hosting::Vendor(Form::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".to_owned(), size: "db-s-2vcpu-4gb".to_owned(), credential: None })))
-)]
 #[case::cache(r#""sessions":"cache""#, "", Category::Cache, || Ok(Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? }))]
 #[case::kept_data(r#""sessions":"kv""#, "", Category::KeyValue, || Ok(Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? }))]
 #[case::redis_cache(r#""sessions":"cache""#, r#","members":["redis"]"#, Category::Cache, || Ok(Hosting::Machine { member: Member::Redis, on: "machine:web".parse()? }))]
@@ -188,10 +181,37 @@ fn request_derives_the_form_and_member_its_environment_gives(
     #[case] category: Category,
     #[case] want: fn() -> Result<Hosting, Refusal>,
 ) -> Result<(), Failure> {
-    let text = document(&portfolio(&format!(r#","needs":{{{needs}}}"#)), &format!("{ONE}{fields}"));
+    let text = document(&app("portfolio", &format!(r#","needs":{{{needs}}}"#)), &format!("{ONE}{fields}"));
     let placement = realized(&text)?;
-    let got = placement.resources.instances.iter().filter(|instance| instance.category == category).map(|instance| &instance.placed.form).collect::<Vec<_>>();
-    assert_eq!(got, [&want()?], "needs {needs} with {fields}");
+    let got = placement.resources.instances.iter().filter(|instance| !instance.shares.is_empty()).map(|instance| (instance.category, &instance.placed.form)).collect::<Vec<_>>();
+    assert_eq!(got, [(category, &want()?)], "needs {needs} with {fields}");
+    Ok(())
+}
+
+#[test]
+fn a_stream_uses_its_own_placement_when_its_outbox_uses_postgres() -> Result<(), Failure> {
+    let source = app("portfolio", r#","needs":{"db":{"postgres":{}},"events":{"stream":{"from":"db"}}}"#);
+    let text =
+        document(&source, &format!(r#"{ONE},"place":[{{"thing":"postgres","on":"machine:web"}},{{"thing":"stream","on":{{"digitalocean.postgres":{{"region":"fra1","size":"db-s-2vcpu-4gb"}}}}}}]"#));
+    let placement = realized(&text)?;
+    let got = placement
+        .resources
+        .instances
+        .iter()
+        .flat_map(|instance| instance.shares.iter().map(move |share| (share.spelling.as_str(), instance.category, &instance.placed.form)))
+        .sorted_unstable_by_key(|(share, ..)| *share)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        got,
+        [
+            ("portfolio_db", Category::RelationalDatabase, &Hosting::Machine { member: Member::Postgres, on: "machine:web".parse()? }),
+            (
+                "portfolio_events",
+                Category::RelationalDatabase,
+                &Hosting::Vendor(Form::DigitaloceanPostgres(digitalocean::Postgres { region: "fra1".to_owned(), size: "db-s-2vcpu-4gb".to_owned(), credential: None }))
+            ),
+        ]
+    );
     Ok(())
 }
 
@@ -205,7 +225,7 @@ fn request_derives_the_form_and_member_its_environment_gives(
     || Ok(vec![unhonored(Subject::Backend, Field::Forms, By::Twice(Served::Category(Category::ObjectStorage)), Subject::Backend)])
 )]
 #[case::members_of_one_category(
-    &document(&portfolio(r#","needs":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"members":["rustfs","rustfs"],"place":[{{"thing":"bucket","on":"machine:web"}}]"#)),
+    &document(&app("portfolio", r#","needs":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"members":["rustfs","rustfs"],"place":[{{"thing":"bucket","on":"machine:web"}}]"#)),
     || {
         let files = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: Key::try_new("files")? });
         Ok(vec![
@@ -238,7 +258,7 @@ fn environment_daemon_is_a_system_unit_of_systemd(#[case] keep: &str, #[case] fi
 )]
 #[case::beside_a_database_name_past_its_limit_and_a_daemon_refused_under_any_scheduling(
     &document(
-        &portfolio(&format!(r#","needs":{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48))),
+        &app("portfolio", &format!(r#","needs":{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48))),
         &format!(r#"{ONE},"scheduling":"cluster","daemons":[{{"id":"daemon:sync","command":["sync"],"keep":{{"start":"login"}}}}]"#)
     ),
     || {

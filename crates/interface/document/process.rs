@@ -13,11 +13,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, SerializeDisplay};
 
-use crate::wire::ExternallyTagged;
 use crate::contract::Role;
 use crate::error::{Refusal, Rule};
 use crate::measure::Duration;
-use crate::wire::{Tagged, Text, read};
+use crate::wire::{ExternallyTagged, Tagged, Text, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -80,7 +79,7 @@ pub enum Signal {
     Winch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[schemars(description = "What renews an expiring container's time.")]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
@@ -91,14 +90,14 @@ pub enum Renew {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema, strum::EnumString, strum::AsRefStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, strum::EnumString, strum::AsRefStr)]
 #[schemars(description = "How many starts a supervisor tries: a count, or no limit.")]
-#[schemars(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Attempts {
     #[schemars(description = "No limit.")]
     Unlimited,
-    #[schemars(untagged)]
+    #[serde(untagged)]
     #[strum(disabled)]
     Count(NonZero<u32>),
 }
@@ -135,10 +134,20 @@ impl<'de> Deserialize<'de> for Attempts {
 pub struct HttpPath(PathAndQuery);
 
 impl HttpPath {
+    pub(crate) fn has_query(&self) -> bool { self.0.query().is_some() }
+
     #[must_use]
     pub const fn from_static(path: &'static str) -> Self {
         assert!(matches!(path.as_bytes(), [b'/', ..]), "a path from `/`");
         Self(PathAndQuery::from_static(path))
+    }
+}
+
+pub(crate) fn optional_route_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<HttpPath>, D::Error> {
+    let path = Option::<HttpPath>::deserialize(deserializer)?;
+    match path {
+        Some(path) if path.has_query() => Err(D::Error::custom(Refusal::Value { rule: Rule::RoutePath, found: path.to_string() })),
+        path => Ok(path),
     }
 }
 
@@ -301,7 +310,7 @@ where P: Port
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "How a kept thing is stopped.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Stop {
@@ -316,11 +325,11 @@ impl Stop {
     pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(10).unwrap() }) }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts \
     as ready, and how it stops.")]
 #[serde(default, deny_unknown_fields)]
-#[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Keep<S, R, P>: Default, Ready<P>: Deserialize<'de>"))]
+#[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Keep<S, R, P>: Default, Ready<P>: Deserialize<'de>", serialize = "S: Serialize, R: Serialize, Ready<P>: Serialize"))]
 #[schemars(rename = "Keep", bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Keep<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
@@ -338,7 +347,7 @@ pub struct Keep<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>
     pub stop: Stop = Stop { .. },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema, strum::EnumDiscriminants)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, strum::EnumDiscriminants)]
 #[schemars(description = "When a container stops existing.")]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 #[strum_discriminants(derive(Deserialize, derive_more::Display), serde(rename_all = "lowercase"), display(rename_all = "lowercase"))]

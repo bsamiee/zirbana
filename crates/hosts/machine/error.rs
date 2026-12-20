@@ -1,24 +1,29 @@
 use core::num::{NonZero, ParseIntError};
+use std::error::Report;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use serde::{Serialize, Serializer};
 use sysexits::ExitCode;
+use zirbana_ssh::connection::Connection;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub enum MachineError {
-    #[error("`id -u` on `{host}` printed `{printed}`, which holds no user id")]
-    Uid { host: String, printed: String, source: ParseIntError },
     #[error("`{host}` reported a missing or malformed {field}")]
-    Reading { host: String, field: &'static str },
+    Reading {
+        host: String,
+        field: String,
+        #[source]
+        source: Option<Box<dyn core::error::Error + Send + Sync>>,
+    },
     #[error("`{host}` reported an invalid number for {field}")]
     Number { host: String, field: &'static str, source: ParseIntError },
     #[error("`{host}` reported {field} outside the supported range")]
     Range { host: String, field: &'static str },
     #[error("`{host}` reported a malformed Linux boot identity")]
     BootIdentity { host: String, source: uuid::Error },
-    #[error("`{host}` reported an invalid Docker release `{printed}`")]
-    DockerRelease { host: String, printed: String, source: semver::Error },
     #[error("`{host}` reported malformed filesystem capacity for `{}`", path.display())]
     Filesystem { host: String, path: PathBuf },
     #[error("`{host}` did not report Docker CDI discovery")]
@@ -27,36 +32,68 @@ pub enum MachineError {
     GpuInventory { host: String },
     #[error("the GPU assignments for container `{container}` are unknown")]
     GpuAssignments { container: String },
-    #[error("requested {requested} GPUs, with {available} available for this container")]
-    GpuCapacity { requested: NonZero<u16>, available: usize },
-    #[error("`{host}` reported malformed network interfaces")]
-    InterfaceReport { host: String, source: serde_json::Error },
-    #[error("`{host}` reported an invalid address prefix on interface `{interface}`")]
-    InterfacePrefix { host: String, interface: String, source: ipnet::PrefixLenError },
+    #[error("workload `{workload}` requests {requested} GPUs, with {available} available")]
+    GpuCapacity { workload: String, requested: NonZero<u16>, available: usize },
+    #[error("`{host}` cannot {operation}")]
+    Unavailable {
+        host: String,
+        operation: String,
+        #[source]
+        source: Option<Box<dyn core::error::Error + Send + Sync>>,
+    },
+    #[error("`{host}` timed out during {operation}")]
+    Timeout { host: String, operation: &'static str },
     #[error("machine preparation failed while applying {change:?}")]
-    Preparation { change: crate::baseline::Change, completed: Vec<crate::baseline::Change>, source: Box<MachineError> },
+    Preparation { change: crate::access::DockerChange, completed: Vec<crate::access::DockerChange>, source: Box<Self> },
     #[error(transparent)]
-    Ssh(#[from] zirbana_ssh::error::SshError),
+    Ssh(#[from] zirbana_ssh::SshError),
     #[error(transparent)]
-    Docker(#[from] zirbana_docker::error::DockerError),
+    Docker(#[from] bollard::errors::Error),
+}
+
+impl MachineError {
+    pub(crate) fn reading(connection: &Connection, field: impl Into<String>) -> Self { Self::Reading { host: connection.host().to_owned(), field: field.into(), source: None } }
+
+    pub(crate) fn decoding(connection: &Connection, field: impl Into<String>, source: impl core::error::Error + Send + Sync + 'static) -> Self {
+        Self::Reading { host: connection.host().to_owned(), field: field.into(), source: Some(Box::new(source)) }
+    }
+
+    pub(crate) fn unavailable(connection: &Connection, operation: impl Into<String>) -> Self { Self::Unavailable { host: connection.host().to_owned(), operation: operation.into(), source: None } }
 }
 
 impl From<&MachineError> for ExitCode {
     fn from(value: &MachineError) -> Self {
         match value {
-            MachineError::Uid { .. }
-            | MachineError::Number { .. }
-            | MachineError::Range { .. }
-            | MachineError::Reading { .. }
-            | MachineError::BootIdentity { .. }
-            | MachineError::DockerRelease { .. }
-            | MachineError::Filesystem { .. }
-            | MachineError::InterfaceReport { .. }
-            | MachineError::InterfacePrefix { .. } => Self::Protocol,
-            MachineError::MissingCdiInventory { .. } | MachineError::GpuInventory { .. } | MachineError::GpuAssignments { .. } | MachineError::GpuCapacity { .. } => Self::Unavailable,
+            MachineError::Number { .. } | MachineError::Range { .. } | MachineError::Reading { .. } | MachineError::BootIdentity { .. } | MachineError::Filesystem { .. } => Self::Protocol,
+            MachineError::MissingCdiInventory { .. }
+            | MachineError::GpuInventory { .. }
+            | MachineError::GpuAssignments { .. }
+            | MachineError::GpuCapacity { .. }
+            | MachineError::Unavailable { .. }
+            | MachineError::Docker(_) => Self::Unavailable,
+            MachineError::Timeout { .. } => Self::TempFail,
             MachineError::Preparation { source, .. } => source.as_ref().into(),
             MachineError::Ssh(source) => source.into(),
-            MachineError::Docker(source) => source.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Evidence<T>(pub Result<T, Arc<MachineError>>);
+
+impl<T> From<Result<T, MachineError>> for Evidence<T> {
+    fn from(result: Result<T, MachineError>) -> Self { Self(result.map_err(Arc::new)) }
+}
+
+impl<T: Serialize> Serialize for Evidence<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Unavailable {
+            error: String,
+        }
+        match &self.0 {
+            Ok(value) => value.serialize(serializer),
+            Err(error) => Unavailable { error: Report::new(error.as_ref()).to_string() }.serialize(serializer),
         }
     }
 }

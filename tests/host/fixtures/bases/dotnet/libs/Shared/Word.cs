@@ -1,3 +1,6 @@
 namespace Shared;
 
-public static class Word { public const string Value = "shared"; }
+public static class Word
+{
+    public static string Value => "shared";
+}

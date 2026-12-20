@@ -7,7 +7,7 @@ use validated::Validated;
 use zirbana_document::measure::Days;
 
 use super::{Action, BucketPolicy};
-use crate::error::{Call, SharesError};
+use crate::error::{Call, ShareFailure};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -20,7 +20,7 @@ pub struct Configuration {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Configuration {
-    pub(super) async fn read(client: &Client, bucket: &str) -> Validated<Option<Self>, SharesError> {
+    pub(super) async fn read(client: &Client, bucket: &str) -> Validated<Option<Self>, ShareFailure> {
         match client.head_bucket().bucket(bucket).send().await.map_err(aws_sdk_s3::Error::from) {
             Ok(_) => (),
             Err(aws_sdk_s3::Error::NotFound(_)) => return Validated::Good(None),
@@ -37,8 +37,8 @@ impl Configuration {
                 let call = || call(bucket, "GetBucketPolicy");
                 output
                     .policy
-                    .ok_or_else(|| SharesError::Incomplete { call: call(), field: "Policy" })
-                    .and_then(|text| zirbana_document::wire::read(text.as_bytes()).map(Some).map_err(|source| SharesError::Undecoded { call: call(), source }))
+                    .ok_or_else(|| ShareFailure::Incomplete { call: call(), field: "Policy" })
+                    .and_then(|text| zirbana_document::wire::read(text.as_bytes()).map(Some).map_err(|source| ShareFailure::Undecoded { call: call(), source }))
             }
             Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("NoSuchBucketPolicy") => Ok(None),
             Err(source) => Err(failed(bucket, "GetBucketPolicy")(source.into())),
@@ -46,15 +46,15 @@ impl Configuration {
         Validated::from(policy).map2(Validated::from(lifecycle), |policy, lifecycle| Some(Self { policy, lifecycle }))
     }
 
-    pub(super) fn changes(&self, bucket: &str, policy: Option<BucketPolicy>) -> Validated<Vec<Action>, SharesError> {
+    pub(super) fn changes(&self, bucket: &str, policy: Option<BucketPolicy>) -> Validated<Vec<Action>, ShareFailure> {
         Validated::from(self.public(bucket, policy.map(|wanted| wanted.public)))
             .map2(Validated::from(self.expiry(bucket, policy.and_then(|wanted| wanted.expire))), |public, lifecycle| public.into_iter().chain(lifecycle).collect())
     }
 
-    fn public(&self, bucket: &str, public: Option<bool>) -> Result<Option<Action>, SharesError> {
+    fn public(&self, bucket: &str, public: Option<bool>) -> Result<Option<Action>, ShareFailure> {
         const SID: &str = "ZirbanaPublicRead";
         let mut document = self.policy.clone().unwrap_or_else(|| json!({ "Version": "2012-10-17", "Statement": [] }));
-        let unreported = || SharesError::Incomplete { call: call(bucket, "GetBucketPolicy"), field: "Statement" };
+        let unreported = || ShareFailure::Incomplete { call: call(bucket, "GetBucketPolicy"), field: "Statement" };
         let field = document.get_mut("Statement").ok_or_else(unreported)?;
         let statements = match field.take() {
             Value::Array(statements) => Ok(statements),
@@ -69,7 +69,7 @@ impl Configuration {
         };
         match public {
             Some(public) if statements.iter().any(|statement| !owned(statement) && anonymous(statement) && (public || statement.get("Effect").and_then(Value::as_str) != Some("Deny"))) =>
-                return Err(SharesError::PublicPolicy { bucket: bucket.to_owned() }),
+                return Err(ShareFailure::PublicPolicy { bucket: bucket.to_owned() }),
             _ => (),
         }
         let wanted = (public == Some(true)).then(|| {
@@ -92,42 +92,43 @@ impl Configuration {
         }))
     }
 
-    fn expiry(&self, bucket: &str, days: Option<Days>) -> Result<Option<Action>, SharesError> {
+    fn expiry(&self, bucket: &str, days: Option<Days>) -> Result<Option<Action>, ShareFailure> {
         const ID: &str = "zirbana-expire";
-        let build = || SharesError::Incomplete { call: call(bucket, "PutBucketLifecycleConfiguration"), field: "LifecycleConfiguration" };
+        let build = |source| ShareFailure::S3Input { call: call(bucket, "PutBucketLifecycleConfiguration"), source };
         let wanted = days
             .map(|days| {
-                let count = i32::try_from(days.0.get()).map_err(|_| SharesError::Expiry { bucket: bucket.to_owned(), days })?;
+                let count = i32::try_from(days.0.get()).map_err(|_| ShareFailure::Expiry { bucket: bucket.to_owned(), days })?;
                 LifecycleRule::builder()
                     .id(ID)
                     .status(ExpirationStatus::Enabled)
                     .filter(LifecycleRuleFilter::builder().prefix("").build())
                     .expiration(LifecycleExpiration::builder().days(count).build())
                     .build()
-                    .map_err(|_| build())
+                    .map_err(build)
             })
             .transpose()?;
         let owned = |rule: &&LifecycleRule| rule.id() == Some(ID);
         let observed = self.lifecycle.as_ref().map_or(&[][..], GetBucketLifecycleConfigurationOutput::rules);
         let held = observed.iter().filter(owned);
-        if held.eq(wanted.iter()) {
-            return Ok(None);
-        }
-        let rules = observed.iter().filter(|rule| !owned(rule)).cloned().chain(wanted).collect::<Vec<_>>();
-        Ok(Some(match rules.as_slice() {
-            [] => Action::DeleteBucketLifecycle { bucket: bucket.to_owned() },
-            _ => {
-                let lifecycle = BucketLifecycleConfiguration::builder().set_rules(Some(rules)).build().map_err(|_| build())?;
-                let minimum = self.lifecycle.as_ref().and_then(|configuration| configuration.transition_default_minimum_object_size.clone());
-                Action::PutBucketLifecycleConfiguration { bucket: bucket.to_owned(), lifecycle, minimum }
-            }
-        }))
+        (!held.eq(wanted.iter()))
+            .then(|| {
+                let rules = observed.iter().filter(|rule| !owned(rule)).cloned().chain(wanted).collect::<Vec<_>>();
+                match rules.as_slice() {
+                    [] => Ok(Action::DeleteBucketLifecycle { bucket: bucket.to_owned() }),
+                    _ => {
+                        let lifecycle = BucketLifecycleConfiguration::builder().set_rules(Some(rules)).build().map_err(build)?;
+                        let minimum = self.lifecycle.as_ref().and_then(|configuration| configuration.transition_default_minimum_object_size.clone());
+                        Ok(Action::PutBucketLifecycleConfiguration { bucket: bucket.to_owned(), lifecycle, minimum })
+                    }
+                }
+            })
+            .transpose()
     }
 }
 
 fn call(bucket: &str, action: &'static str) -> Call { Call::Seaweedfs { action, share: bucket.to_owned() } }
 
-pub(super) fn failed(bucket: &str, action: &'static str) -> impl FnOnce(aws_sdk_s3::Error) -> SharesError {
+pub(super) fn failed(bucket: &str, action: &'static str) -> impl FnOnce(aws_sdk_s3::Error) -> ShareFailure {
     let call = call(bucket, action);
-    move |source| SharesError::S3 { call, source: Box::new(source) }
+    move |source| ShareFailure::S3 { call, source: Box::new(source) }
 }

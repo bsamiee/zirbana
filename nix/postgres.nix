@@ -7,12 +7,8 @@
     lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       packages =
         let
-          pin = lib.pipe ../crates/interface/document/members/postgres.rs [
-            builtins.readFile
-            (lib.splitString "\n")
-            (map (builtins.match ''.*const PIN: &str = "([^"]+):([0-9]+)@sha256:[0-9a-f]+";''))
-            (lib.findFirst lib.isList (throw "members/postgres.rs states no PIN"))
-          ];
+          inventory = builtins.fromTOML (builtins.readFile ../crates/interface/document/images.toml);
+          pin = builtins.match "(.+):([0-9]+)@.+" inventory.postgres;
           major = builtins.elemAt pin 1;
           postgresql = pkgs."postgresql_${major}";
           entrypoint = pkgs.fetchurl {

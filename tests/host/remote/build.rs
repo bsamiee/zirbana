@@ -1,3 +1,5 @@
+use std::io;
+
 use zirbana_docker::endpoint::dialed;
 use zirbana_document::application::source::Base;
 use zirbana_image::recipe::{Build, Dockerfile};
@@ -18,20 +20,26 @@ async fn the_remote_daemon_builds_and_runs_the_app_from_the_controllers_git_snap
         let base = Base::Node(package("./apps/portfolio"));
         let closure = read(&docker, &base, snapshot).await?;
         let recipe = Build::Base { base: &base, closure: &closure, file: Some(("apps/portfolio/zirbana/resources.js", &module)), served: None };
-        Ok((Dockerfile::from(&recipe), recipe.inputs()))
+        Ok((Dockerfile::try_from(&recipe)?, recipe.inputs()))
     }))
     .await?;
     let inspected = async {
-        let held = stated(&docker, &tag).await?;
-        let native = machine.exec(["docker", "image", "inspect", "--format", "{{.Id}}", &tag], b"", Privilege::Login).await?;
+        let (observed, info, native) = tokio::join!(
+            stated(&docker, &tag),
+            docker.info(),
+            machine.exec(["sh", "-c", r#"docker info --format '{{.ID}}' && docker image inspect --format '{{.Id}}' "$1""#, "sh", &tag], b"", Privilege::Login),
+        );
+        let daemon = info?.id.filter(|id| !id.is_empty()).ok_or_else(|| io::Error::other("Docker omitted its daemon ID"))?;
+        let native = String::from_utf8(native?)?;
         let ran = run_image(&docker, &tag, &["dist/server.js"]).await?;
-        Ok::<_, Box<dyn core::error::Error>>((held, native, ran))
+        Ok::<_, Box<dyn core::error::Error>>((observed?, daemon, native, ran))
     }
     .await;
     let untagged = image.closed().await;
-    let (held, native, (used, status, stdout, stderr)) = inspected?;
+    let ((image_id, held), daemon, native, (used, status, stdout, stderr)) = inspected?;
     untagged?;
-    assert_eq!(used.as_bytes(), native.trim_ascii(), "Docker ran the image ID observed on the SSH host");
+    assert_eq!(native.lines().collect::<Vec<_>>(), [daemon.as_str(), image_id.as_ref()], "the SSH user's Docker CLI reports the daemon and exact image reached through dial-stdio");
+    assert_eq!(used, image_id.as_ref(), "the remote container used the inspected image");
     assert_eq!(held, wanted, "the remote image records the scoped Git tree and reproducible creation time");
     assert_eq!((status, stdout.as_slice(), stderr.as_slice()), (0, format!("ui {proof}\n").as_bytes(), b"".as_slice()), "the app ran with its workspace dependency and this build's generated module");
     Ok(())

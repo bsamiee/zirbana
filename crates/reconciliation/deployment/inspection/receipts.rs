@@ -4,20 +4,20 @@ use std::error::Report;
 use bollard::models::ContainerStateStatusEnum;
 use jiff::Timestamp;
 use zirbana_docker::endpoint::Docker;
-use zirbana_docker::error::DockerError;
+use zirbana_docker::DockerError;
 use zirbana_docker::project::{Label, Project, belongs, labelled};
 use zirbana_docker::rollout::{gone, inspect_container};
 use zirbana_document::identity::{Id, Kind, ProcessReference};
 use zirbana_document::names::Name;
-use zirbana_state::environment::{EnvironmentLock, EnvironmentState};
+use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
-use crate::error::DeploymentError;
+use crate::DeploymentError;
 use crate::application::process::process_name;
 
 enum Evidence {
     Removed,
-    Exited { container: String, code: i64 },
+    Exited { container: String, code: i64, message: Option<String> },
     Pending(&'static str),
 }
 
@@ -25,24 +25,25 @@ enum Evidence {
 
 pub(super) async fn settle(
     project: &Project,
-    state: &mut EnvironmentState,
-    claim: &mut EnvironmentLock<'_>,
+    claim: &mut Claim<'_>,
     docker: Option<&Docker>,
     id: &OperationId,
     entry: &Operation,
 ) -> Result<Result<OperationOutcome, String>, DeploymentError> {
-    let (receipt, outcome) = match evidence(project, state, docker, id, entry).await {
+    let (receipt, outcome) = match evidence(project, claim.state(), docker, id, entry).await {
         Err(error) => return Ok(Err(Report::new(error).to_string())),
         Ok(Evidence::Pending(reason)) => return Ok(Err(reason.to_owned())),
         Ok(Evidence::Removed) => (NativeReceipt::Removed, OperationOutcome::Applied),
-        Ok(Evidence::Exited { container, code }) => (NativeReceipt::Task { container, exit: Some(code) }, exit_outcome(code)),
+        Ok(Evidence::Exited { container, code, message }) => (NativeReceipt::Task { container, exit: Some(code) }, exit_outcome(code, message.as_deref())),
     };
-    claim.receive(state, id, receipt).await?;
-    claim.finish(state, id, outcome.clone(), Timestamp::now()).await?;
+    claim.update(|state| {
+        state.journal_mut().receive(id, receipt)?;
+        state.journal_mut().finish(id, outcome.clone(), Timestamp::now())
+    }).await?;
     Ok(Ok(outcome))
 }
 
-pub(super) fn recorded(state: &EnvironmentState, id: &OperationId, entry: &Operation) -> Option<OperationOutcome> {
+pub(super) fn recorded(state: &Snapshot, id: &OperationId, entry: &Operation) -> Option<OperationOutcome> {
     match (&id.target, id.action, entry.receipts().last()) {
         (_, OperationAction::Retire, Some(NativeReceipt::Removed))
         | (OperationTarget::Artifact { .. }, OperationAction::Build, Some(NativeReceipt::Artifact { .. }))
@@ -51,7 +52,7 @@ pub(super) fn recorded(state: &EnvironmentState, id: &OperationId, entry: &Opera
         | (OperationTarget::Backup { .. }, OperationAction::Backup, Some(NativeReceipt::Backup { .. }))
         | (OperationTarget::Machine(_), OperationAction::Apply | OperationAction::PowerOff | OperationAction::PowerOn | OperationAction::Resize, Some(NativeReceipt::Machine { action: None, .. })) =>
             Some(OperationOutcome::Applied),
-        (OperationTarget::Task { .. } | OperationTarget::Seed { .. }, OperationAction::Run, Some(NativeReceipt::Task { exit: Some(code), .. })) => Some(exit_outcome(*code)),
+        (OperationTarget::Task { .. } | OperationTarget::Seed { .. }, OperationAction::Run, Some(NativeReceipt::Task { exit: Some(code), .. })) if *code != 0 => Some(exit_outcome(*code, None)),
         (OperationTarget::Machine(machine), OperationAction::Adopt, Some(NativeReceipt::Machine { identity, action: None })) => {
             let name = machine.name();
             let provider = state.servers.get(name).filter(|allocation| allocation.operation.as_ref() == Some(id));
@@ -65,14 +66,15 @@ pub(super) fn recorded(state: &EnvironmentState, id: &OperationId, entry: &Opera
     }
 }
 
-fn exit_outcome(code: i64) -> OperationOutcome {
-    match code {
-        0 => OperationOutcome::Applied,
-        _ => OperationOutcome::Rejected { reason: format!("the native task exited with status {code}") },
+fn exit_outcome(code: i64, message: Option<&str>) -> OperationOutcome {
+    match (code, message.filter(|message| !message.is_empty())) {
+        (0, None) => OperationOutcome::Applied,
+        (code, None) => OperationOutcome::Rejected { reason: format!("the native task exited with status {code}") },
+        (code, Some(message)) => OperationOutcome::Rejected { reason: format!("the native task exited with status {code} ({message})") },
     }
 }
 
-async fn evidence(project: &Project, state: &EnvironmentState, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Evidence, DockerError> {
+async fn evidence(project: &Project, state: &Snapshot, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Evidence, DockerError> {
     match (&id.target, id.action) {
         (OperationTarget::Artifact { .. }, OperationAction::Build) => Ok(Evidence::Pending("resume the release build to acquire the immutable image")),
         (OperationTarget::ArtifactReplica { .. }, OperationAction::Adopt) => Ok(Evidence::Pending("resume artifact acquisition on its recorded host to establish the native image identity")),
@@ -93,7 +95,7 @@ async fn evidence(project: &Project, state: &EnvironmentState, docker: Option<&D
 
 async fn task(
     project: &Project,
-    state: &EnvironmentState,
+    state: &Snapshot,
     docker: Option<&Docker>,
     id: &OperationId,
     entry: &Operation,
@@ -122,7 +124,7 @@ async fn task(
     };
     match (owned, expected, container.id, artifact, container.state) {
         (true, expected, Some(container), artifact, Some(state)) if expected.map_or(artifact, |expected| expected == container) => match (state.status, state.exit_code) {
-            (Some(ContainerStateStatusEnum::EXITED), Some(code)) => Ok(Evidence::Exited { container, code }),
+            (Some(ContainerStateStatusEnum::EXITED), Some(code)) => Ok(Evidence::Exited { container, code, message: state.error }),
             _ => Ok(Evidence::Pending("the native task has no final exit status")),
         },
         _ => Ok(Evidence::Pending("the native container does not match the recorded task and artifact")),
@@ -138,10 +140,7 @@ async fn retirement(docker: Option<&Docker>, engine: &str, identity: &str, targe
                 OperationTarget::Network { .. } => gone(docker.inspect_network(identity, None).await)?.is_none(),
                 _ => return Ok(Evidence::Pending("the recorded retirement target is unavailable")),
             };
-            Ok(match missing {
-                true => Evidence::Removed,
-                false => Evidence::Pending("the native resource remains present. Resume its retirement to remove it"),
-            })
+            Ok(if missing { Evidence::Removed } else { Evidence::Pending("the native resource remains present. Resume its retirement to remove it") })
         }
         _ => Ok(Evidence::Pending("the Docker daemon differs from the recorded retirement target")),
     }

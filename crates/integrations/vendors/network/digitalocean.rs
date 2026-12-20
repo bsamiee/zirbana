@@ -2,19 +2,18 @@ use core::num::NonZero;
 use core::str::FromStr;
 use std::collections::BTreeSet;
 
-use futures::{TryStreamExt, stream};
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
-use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use uuid::Uuid;
 
-use super::{Error, Instance};
+use super::Instance;
 use crate::account::{Accounts, Provider};
-use crate::error::{Call, VendorsError, sdk};
-use crate::http::{client, exchange, pages, requested};
+use crate::digitalocean::Api;
+use crate::error::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -30,30 +29,14 @@ struct Network {
 
 #[derive(Deserialize)]
 struct Observed<T> {
-    #[serde(alias = "vpc", alias = "vpc_subnet", alias = "vpc_nat_gateway", alias = "route", alias = "firewall")]
+    #[serde(alias = "vpc", alias = "vpc_subnet", alias = "vpc_nat_gateway", alias = "route", alias = "firewall", alias = "vpc_peering")]
     resource: T,
 }
 
 #[derive(Deserialize)]
 struct Page<T> {
-    #[serde(alias = "vpcs", alias = "vpc_subnets", alias = "vpc_nat_gateways", alias = "routes")]
+    #[serde(alias = "vpcs", alias = "vpc_subnets", alias = "vpc_nat_gateways", alias = "routes", alias = "firewalls", alias = "vpc_peerings")]
     items: Vec<T>,
-    #[serde(default)]
-    links: Links,
-}
-
-#[derive(Default, Deserialize)]
-struct Links {
-    pages: Option<NextPage>,
-}
-
-#[derive(Deserialize)]
-struct NextPage {
-    next: Option<String>,
-}
-
-impl Links {
-    fn next(&mut self) -> Option<String> { self.pages.as_mut()?.next.take() }
 }
 
 #[derive(Serialize)]
@@ -62,14 +45,11 @@ struct CreateSubnet<'name> {
     ip_range: Ipv4Net,
 }
 
-pub struct Account<'token> {
-    client: Client,
-    token: &'token str,
-}
+pub struct Account(Api);
 
 // --- [NETWORKS] ------------------------------------------------------------------------
 
-pub(super) async fn observe(accounts: &Accounts<'_>, region: &str, owner: &str, existing: Option<&str>) -> Result<Option<Instance>, Error> {
+pub(super) async fn observe(accounts: &Accounts, region: &str, owner: &str, existing: Option<&str>) -> Result<Option<Instance>, VendorsError> {
     let api = Account::connect(accounts, owner)?;
     let vpc = match existing {
         Some(id) => selected(id, api.read::<Network>(["vpcs", id]).await?, |vpc| vpc.id)?,
@@ -77,25 +57,24 @@ pub(super) async fn observe(accounts: &Accounts<'_>, region: &str, owner: &str, 
             let networks = api.list::<Network>(["vpcs"]).await?;
             let found = unique(owner, networks.into_iter().filter(|vpc| vpc.name == owner))?;
             match found {
-                Some(vpc) if vpc.description.as_deref() != Some(owner) => return Err(refuse(owner, "the matching name belongs to a different owner")),
+                Some(vpc) if vpc.description.as_deref().and_then(|value| value.lines().next()) != Some(owner) => return Err(refuse(owner, "the matching name belongs to a different owner")),
                 found => found,
             }
         }
     };
-    vpc.map(|vpc| instance(region, vpc.region, vpc.id, vpc.ip_range)).transpose()
+    vpc.map(|vpc| instance(region, &vpc.region, vpc.id, vpc.ip_range)).transpose()
 }
 
-pub(super) async fn create(accounts: &Accounts<'_>, region: &str, owner: &str, block: Ipv4Net) -> Result<Instance, Error> {
+pub(super) async fn create(accounts: &Accounts, region: &str, owner: &str, block: Ipv4Net, attempt: Uuid) -> Result<Instance, VendorsError> {
     let api = Account::connect(accounts, owner)?;
-    let parse = || sdk(Provider::Digitalocean, "encode the VPC name and description");
-    let body = rsdo::types::VpcsCreateBody { name: owner.parse().map_err(parse())?, description: Some(owner.parse().map_err(parse())?), region: region.to_owned(), ip_range: Some(block.to_string()) };
+    let body = serde_json::json!({ "name": owner, "description": format!("{owner}\n{attempt}"), "region": region, "ip_range": block });
     let created: Network = api.write(Method::POST, ["vpcs"], &body).await?;
-    instance(region, created.region, created.id, created.ip_range)
+    instance(region, &created.region, created.id, created.ip_range)
 }
 
 // --- [SUBNETS] -------------------------------------------------------------------------
 
-pub(super) async fn subnet(accounts: &Accounts<'_>, region: &str, parent: &str, owner: &str, existing: Option<&str>, inherited: Option<IpNet>) -> Result<Option<Instance>, Error> {
+pub(super) async fn subnet(accounts: &Accounts, region: &str, parent: &str, owner: &str, existing: Option<&str>, inherited: Option<IpNet>) -> Result<Option<Instance>, VendorsError> {
     let api = Account::connect(accounts, owner)?;
     let path = ["vpcs", parent, "subnets"];
     let subnet = match existing {
@@ -106,19 +85,31 @@ pub(super) async fn subnet(accounts: &Accounts<'_>, region: &str, parent: &str, 
                 owner,
                 subnets.into_iter().filter(|subnet| match inherited {
                     Some(prefix) => subnet.ip_range == prefix && subnet.default != Some(false),
-                    None => subnet.name == owner,
+                    None =>
+                        subnet.name == owner
+                            || subnet.name.strip_prefix(owner).and_then(|name| name.strip_prefix('-')).is_some_and(|suffix| suffix.len() == 20 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())),
                 }),
             )?
         }
     };
-    subnet.map(|subnet| instance(region, subnet.region, subnet.id, subnet.ip_range)).transpose()
+    subnet.map(|subnet| instance(region, &subnet.region, subnet.id, subnet.ip_range)).transpose()
 }
 
-pub(super) async fn create_subnet(accounts: &Accounts<'_>, region: &str, parent: &str, owner: &str, range: Ipv4Net) -> Result<Instance, Error> {
+pub(super) async fn create_subnet(accounts: &Accounts, region: &str, parent: &str, owner: &str, range: Ipv4Net, attempt: Uuid) -> Result<Instance, VendorsError> {
     let api = Account::connect(accounts, owner)?;
-    let body = CreateSubnet { name: owner, ip_range: range };
+    let suffix = attempt.simple().to_string();
+    let name = format!("{owner}-{suffix:.20}");
+    let body = CreateSubnet { name: &name, ip_range: range };
     let created: Network = api.write(Method::POST, ["vpcs", parent, "subnets"], &body).await?;
-    instance(region, created.region, created.id, created.ip_range)
+    instance(region, &created.region, created.id, created.ip_range)
+}
+
+pub(super) async fn retire(accounts: &Accounts, parent: Option<&str>, id: &str) -> Result<(), VendorsError> {
+    let api = Account::connect(accounts, id)?;
+    match parent {
+        Some(parent) => api.remove(["vpcs", parent, "subnets", id]).await,
+        None => api.remove(["vpcs", id]).await,
+    }
 }
 
 // --- [ROUTES] --------------------------------------------------------------------------
@@ -134,7 +125,7 @@ pub enum RouteTarget {
 }
 
 impl FromStr for RouteTarget {
-    type Err = core::convert::Infallible;
+    type Err = !;
 
     fn from_str(urn: &str) -> Result<Self, Self::Err> {
         Ok(match urn.strip_prefix("do:").and_then(|target| target.split_once(':')) {
@@ -165,7 +156,7 @@ struct RouteSpec<'targets> {
 }
 
 pub struct SubnetRoutes<'account> {
-    api: Account<'account>,
+    api: Account,
     vpc: &'account str,
     subnet: &'account str,
 }
@@ -175,91 +166,60 @@ impl core::fmt::Debug for SubnetRoutes<'_> {
 }
 
 impl<'account> SubnetRoutes<'account> {
-    pub fn digitalocean(accounts: &Accounts<'account>, vpc: &'account str, subnet: &'account str) -> Result<Self, Error> { Ok(Self { api: Account::connect(accounts, subnet)?, vpc, subnet }) }
+    pub fn digitalocean(accounts: &Accounts, vpc: &'account str, subnet: &'account str) -> Result<Self, VendorsError> { Ok(Self { api: Account::connect(accounts, subnet)?, vpc, subnet }) }
 
-    pub async fn observe(&self) -> Result<BTreeSet<Route>, Error> { Ok(self.api.list(self.path()).await?.into_iter().collect()) }
+    pub async fn observe(&self) -> Result<BTreeSet<Route>, VendorsError> { Ok(self.api.list(self.path()).await?.into_iter().collect()) }
 
-    pub async fn create(&self, destination: Ipv4Net, targets: &BTreeSet<RouteTarget>) -> Result<Route, Error> {
-        self.api.write(Method::POST, self.path(), &RouteSpec { destination_cidr: Some(destination), target_urns: targets }).await.map_err(Error::from)
+    pub async fn create(&self, destination: Ipv4Net, targets: &BTreeSet<RouteTarget>) -> Result<Route, VendorsError> {
+        self.api.write(Method::POST, self.path(), &RouteSpec { destination_cidr: Some(destination), target_urns: targets }).await
     }
 
-    pub async fn replace(&self, route: &Route, targets: &BTreeSet<RouteTarget>) -> Result<Route, Error> {
+    pub async fn replace(&self, route: &Route, targets: &BTreeSet<RouteTarget>) -> Result<Route, VendorsError> {
         let route_id = writable(route)?;
-        self.api.write(Method::PATCH, self.path().into_iter().chain([route_id.as_str()]), &RouteSpec { destination_cidr: None, target_urns: targets }).await.map_err(Error::from)
+        self.api.write(Method::PATCH, self.path().into_iter().chain([route_id.as_str()]), &RouteSpec { destination_cidr: None, target_urns: targets }).await
     }
 
-    pub async fn retire(&self, route: &Route) -> Result<(), Error> {
+    pub async fn retire(&self, route: &Route) -> Result<(), VendorsError> {
         let route_id = writable(route)?;
         self.api.remove(self.path().into_iter().chain([route_id.as_str()])).await
     }
 
-    fn path(&self) -> [&str; 5] { ["vpcs", self.vpc, "subnets", self.subnet, "routes"] }
+    const fn path(&self) -> [&str; 5] { ["vpcs", self.vpc, "subnets", self.subnet, "routes"] }
 }
 
-fn writable(route: &Route) -> Result<String, Error> {
+fn writable(route: &Route) -> Result<String, VendorsError> {
     (route.modifiable == Some(true)).then(|| route.id.to_string()).ok_or_else(|| refuse(&route.id.to_string(), "the provider has not marked the route writable"))
 }
 
 // --- [TRANSPORT] -----------------------------------------------------------------------
 
-impl core::fmt::Debug for Account<'_> {
+impl core::fmt::Debug for Account {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.debug_struct(stringify!(Account)).finish_non_exhaustive() }
 }
 
-impl<'token> Account<'token> {
-    pub fn connect(accounts: &Accounts<'token>, target: &str) -> Result<Self, VendorsError> {
-        Ok(Self { client: client()?, token: accounts.token(zirbana_document::provider::digitalocean::CREDENTIAL, target)? })
-    }
-
-    pub fn native(&self) -> Result<rsdo::Client, VendorsError> { crate::digitalocean::account(self.token) }
-
-    fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, VendorsError> {
-        Ok(self.client.request(method, endpoint(path)?).bearer_auth(self.token))
-    }
+impl Account {
+    pub fn connect(accounts: &Accounts, target: &str) -> Result<Self, VendorsError> { accounts.digitalocean(target).map(Self) }
 
     async fn read<'path, T: DeserializeOwned>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, VendorsError> {
-        match requested::<Observed<T>>(Provider::Digitalocean, self.request(Method::GET, path)?).await {
-            Ok(observed) => Ok(Some(observed.resource)),
-            Err(VendorsError::Answered { status: StatusCode::NOT_FOUND, .. }) => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(self.0.find::<Observed<T>>(path).await?.map(|found| found.resource))
     }
 
     async fn write<'path, T: DeserializeOwned>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, VendorsError> {
-        Ok(requested::<Observed<T>>(Provider::Digitalocean, self.request(method, path)?.json(body)).await?.resource)
+        Ok(self.0.write::<Observed<T>>(method, path, body).await?.resource)
     }
 
-    async fn list<'path, T: DeserializeOwned>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Vec<T>, VendorsError> {
-        pages::<Page<T>>(Provider::Digitalocean, &self.client, Some(self.token), endpoint(path)?, |page| page.links.next())
-            .map_ok(|page| stream::iter(page.items.into_iter().map(Ok)))
-            .try_flatten()
-            .try_collect()
-            .await
-    }
+    async fn list<'path, T: DeserializeOwned>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Vec<T>, VendorsError> { self.0.list(path, [], |page: Page<T>| page.items).await }
 
-    async fn remove<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), Error> {
-        let url = endpoint(path)?;
-        let call = Call::request(Provider::Digitalocean, &url);
-        match exchange(&call, self.client.delete(url).bearer_auth(self.token)).await? {
-            (StatusCode::ACCEPTED | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND, _) => Ok(()),
-            (status, body) => Err(VendorsError::Answered { call, status, body: String::from_utf8_lossy(&body).into_owned() }.into()),
-        }
-    }
+    async fn remove<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), VendorsError> { self.0.remove(path).await }
 }
 
-fn endpoint<'path>(path: impl IntoIterator<Item = &'path str>) -> Result<Url, VendorsError> {
-    let mut url = Url::parse("https://api.digitalocean.com/v2/").map_err(sdk(Provider::Digitalocean, "address the network API"))?;
-    url.path_segments_mut().map_err(|()| sdk(Provider::Digitalocean, "address the network API")("expected a hierarchical URL"))?.pop_if_empty().extend(path);
-    Ok(url)
-}
-
-fn instance(expected: &str, region: String, id: Uuid, range: IpNet) -> Result<Instance, Error> {
+fn instance(expected: &str, region: &str, id: Uuid, range: IpNet) -> Result<Instance, VendorsError> {
     (region == expected).ok_or_else(|| refuse(&id.to_string(), "the resource belongs to another region"))?;
-    let id = id.to_string();
-    Ok(Instance { identity: id.clone(), id, prefixes: std::iter::once(range).collect(), ready: true })
+    let identity = id.to_string();
+    Ok(Instance { id: identity.clone(), identity, revision: None, prefixes: core::iter::once(range).collect(), ready: true })
 }
 
-fn refuse(resource: &str, reason: &'static str) -> Error { Error::Configuration { provider: Provider::Digitalocean, resource: resource.to_owned(), reason } }
+fn refuse(resource: &str, reason: &'static str) -> VendorsError { VendorsError::Configuration { provider: Provider::Digitalocean, resource: resource.to_owned(), reason } }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
@@ -267,13 +227,13 @@ mod firewall;
 mod nat;
 mod peering;
 
-pub use firewall::FirewallPolicy;
-pub use nat::{NatAttachment, NatGateway, NatPlacement, NatRequest, NatTimeouts};
+pub use firewall::{Firewall, FirewallPeers, FirewallPolicy, FirewallRule, FirewallStatus};
+pub use nat::{NatAttachment, NatGateway, NatPlacement, NatRequest, NatState, NatTimeouts};
 pub use peering::{Peering, PeeringState};
 
-fn missing(resource: impl core::fmt::Display) -> Error { Error::Incomplete { provider: Provider::Digitalocean, resource: resource.to_string() } }
+fn missing(resource: impl core::fmt::Display) -> VendorsError { VendorsError::Incomplete { provider: Provider::Digitalocean, resource: resource.to_string() } }
 
-fn selected<T>(id: &str, observed: Option<T>, identity: impl FnOnce(&T) -> Uuid) -> Result<Option<T>, Error> {
+fn selected<T>(id: &str, observed: Option<T>, identity: impl FnOnce(&T) -> Uuid) -> Result<Option<T>, VendorsError> {
     let expected = id.parse::<Uuid>().map_err(sdk(Provider::Digitalocean, "decode network identity"))?;
     match observed {
         Some(observed) if identity(&observed) != expected => Err(missing(id)),
@@ -281,6 +241,6 @@ fn selected<T>(id: &str, observed: Option<T>, identity: impl FnOnce(&T) -> Uuid)
     }
 }
 
-fn unique<T>(resource: impl core::fmt::Display, items: impl Iterator<Item = T>) -> Result<Option<T>, Error> {
-    items.at_most_one().map_err(|_| Error::Ambiguous { provider: Provider::Digitalocean, resource: resource.to_string() })
+fn unique<T>(resource: impl core::fmt::Display, items: impl Iterator<Item = T>) -> Result<Option<T>, VendorsError> {
+    items.at_most_one().map_err(|_| VendorsError::Ambiguous { provider: Provider::Digitalocean, resource: resource.to_string() })
 }

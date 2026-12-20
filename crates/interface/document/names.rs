@@ -32,6 +32,13 @@ pub const PYTHON_KEYWORDS: &[&str] = &[
 pub struct Name(String);
 
 impl Name {
+    pub fn derived(prefix: &Self, claim: &str, suffix: Option<&str>) -> Result<Self, Refusal> {
+        let spelling = format!("{prefix}-{claim}");
+        let fits = suffix.map_or_else(|| Self::holds(&spelling), |suffix| Self::holds(&format!("{spelling}-{suffix}")));
+        let spelling = if fits { spelling } else { format!("{prefix}-{}", hex::encode(&hmac_sha256::Hash::hash(claim.as_bytes())[..16])) };
+        Self::try_new(spelling)
+    }
+
     #[must_use]
     pub const fn holds(text: &str) -> bool {
         const fn valid(bytes: &[u8]) -> bool {

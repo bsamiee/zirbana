@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Provider operations, capacity evidence and service catalogs by account"
+keywords = ["cloud", "dns", "compute", "storage"]
+categories = ["api-bindings", "asynchronous"]
 
 [lib]
 path    = "lib.rs"
@@ -13,6 +15,8 @@ doctest = false
 bench   = false
 
 [dependencies]
+httpdate.workspace = true
+backon.workspace = true
 aws-config.workspace = true
 aws-sdk-cloudwatch.workspace = true
 aws-sdk-costexplorer.workspace = true
@@ -27,11 +31,8 @@ aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
 azure_core.workspace = true
 azure_identity.workspace = true
-azure_mgmt_compute.workspace = true
-azure_mgmt_dns.workspace = true
-azure_mgmt_network.workspace = true
-azure_mgmt_postgresql.workspace = true
 google-cloud-auth.workspace = true
+google-cloud-billing-v1.workspace = true
 google-cloud-compute-v1 = { workspace = true, features = [
     "addresses",
     "disks",
@@ -56,19 +57,17 @@ google-cloud-monitoring-v3.workspace = true
 google-cloud-sql-v1.workspace = true
 google-cloud-wkt.workspace = true
 hickory-resolver = { workspace = true, features = ["serde"] }
-rsdo.workspace = true
 
 base64.workspace = true
 bytes.workspace = true
 bytesize.workspace = true
-chrono.workspace = true
 derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["async-await", "std"] }
 ipnet.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 oci-spec.workspace = true
-reqwest = { workspace = true, features = ["form", "json", "query", "rustls"] }
+reqwest = { workspace = true, features = ["form", "gzip", "http2", "json", "query", "rustls"] }
 rust_decimal.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
@@ -78,12 +77,9 @@ serde_path_to_error.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
-uuid = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v5"] }
 
 zirbana-document.workspace = true
-
-[target.'cfg(target_env = "musl")'.dependencies]
-openssl.workspace = true
 
 [lints]
 workspace = true

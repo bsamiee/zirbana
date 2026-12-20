@@ -13,7 +13,7 @@ pub const SPACES_CREDENTIAL: &[&[&str]] = &[&[SPACES_KEY, SPACES_SECRET]];
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DigitaloceanServer", description = "A Droplet size and its optional region, resolved from DigitalOcean's current offerings.")]
 pub struct Server {

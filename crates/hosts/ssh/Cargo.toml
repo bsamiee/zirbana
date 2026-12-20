@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Run remote commands, write files and forward streams over SSH"
+keywords = ["ssh", "forwarding", "terminal"]
+categories = ["network-programming", "asynchronous"]
 
 [lib]
 path = "lib.rs"
@@ -12,19 +14,23 @@ test = false
 doctest = false
 bench = false
 
+[features]
+default = ["terminal"]
+terminal = ["dep:zirbana-terminal", "rustix/termios", "rustix/process"]
+
 [dependencies]
+bytes.workspace = true
 derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["alloc"] }
 russh.workspace = true
-rustix = { workspace = true, features = ["net", "termios"] }
+rustix = { workspace = true, features = ["net"] }
 secrecy.workspace = true
 shlex.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
-tokio-util = { workspace = true, features = ["io", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
-zirbana-terminal.workspace = true
+zirbana-terminal = { workspace = true, optional = true }
 
 [lints]
 workspace = true

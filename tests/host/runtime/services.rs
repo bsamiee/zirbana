@@ -1,7 +1,8 @@
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use core::{assert_matches, iter};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
@@ -11,42 +12,45 @@ use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
 use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_types::SdkConfig;
 use bollard::models::ExecConfig;
-use futures::{StreamExt, TryStreamExt, stream};
-use hyper::{Request, StatusCode};
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use futures::{StreamExt, stream};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use redis::aio::MultiplexedConnection;
-use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError};
+use redis::{AsyncConnectionConfig, ConnectionAddr, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError};
 use rstest::rstest;
-use secrecy::ExposeSecret;
-use zirbana_deployment::error::DriverError;
-use zirbana_deployment::execution::apply_containers;
-use zirbana_deployment::shares::{SharePlan, ShareRequests, apply_shares, plan_shares};
-use zirbana_docker::container::{Formed, PartLifetime, fronts, parts, published};
+use secrecy::{ExposeSecret, SecretString};
+use tokio::time::timeout;
+use zirbana_deployment::DriverError;
+use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
+use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
+use zirbana_docker::container::published;
 use zirbana_docker::endpoint::{Docker, observe_daemon};
-use zirbana_docker::error::DockerError;
+use zirbana_docker::DockerError;
 use zirbana_docker::project::{Label, Project, name, project};
 use zirbana_docker::readiness::ready;
 use zirbana_docker::rollout::{changed, observe_project};
+use zirbana_document::catalog::redis::client_auth;
 use zirbana_document::catalog::seaweedfs::REGION;
-use zirbana_document::catalog::{Member, Routing, ServiceMode, form, interface, ports};
+use zirbana_document::catalog::traefik::{FRONTS, USER};
+use zirbana_document::catalog::{Member, Routing, ServiceMode, Upload, form, instance, interface, ports};
 use zirbana_document::category::Category;
+use zirbana_document::measure::Days;
 use zirbana_document::names::Name;
+use zirbana_document::process::Ready;
 use zirbana_document::secret::Generated;
 use zirbana_image::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_shares::error::{Call, SharesError};
-use zirbana_shares::redis::{Access, Change};
-use zirbana_shares::seaweedfs::{Action, BucketPolicy};
+use zirbana_shares::error::{Call, ShareFailure};
+use zirbana_shares::redis::Server;
+use zirbana_shares::seaweedfs::BucketPolicy;
 use zirbana_shares::traefik::fronted;
-use zirbana_state::error::StateError;
+use zirbana_state::error::StateFailure;
 use zirbana_state::file::update;
-use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
+use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, assign_ports, draw_credentials, draw_secrets};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
@@ -82,7 +86,7 @@ impl Case<'_> {
         let (record, ()) = update(folder, backend, |record| {
             let requests =
                 forms.iter().map(|(instance, _, _, settings, volume)| CredentialRequest { instance: instance.clone(), volume: volume.as_deref(), secrets: settings.secrets() }).collect::<Vec<_>>();
-            let drawn = draw_secrets(record, &requests, &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
+            let drawn = draw_secrets(record, &requests, &names, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
             let ports = forms.iter().flat_map(|(instance, _, member, _, _)| ports(*member).iter().map(move |&port| (instance, port)));
             let (bound, _) = assign_ports(drawn, ports, &publishing, &BTreeSet::new())?;
             Ok((draw_credentials(bound, instance, asks.iter().copied(), UnwrapErr(SysRng)), ()))
@@ -99,41 +103,39 @@ impl Case<'_> {
                 Ok::<_, io::Error>(Formed { instance, image: pin.selector(), category, member, services, ports: &kept.ports })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (flags, upload) = fronted(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+        let (flags, bytes) = fronted(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+        let (uid, gid) = USER;
+        let upload = Upload { path: FRONTS, uid, gid, bytes: bytes.into() };
         let machines = parts(project, formed, &[], &daemon, &flags, &upload, PartLifetime::Durable).map_err(super::diagnostics)?;
         let gated = machines.iter().flatten().find(|wanted| wanted.name == self.container()).cloned().ok_or_else(|| io::Error::other("the parts hold no container of the instance"))?;
         let steps = zirbana_docker::rollout::planned(project, &[], &machines, &seen)?;
-        let applying = apply_containers::<_, _, DriverError>(
+        let acquisitions = select_acquisitions(&steps, &pinned);
+        let applying = steps.apply::<_, _, _, DriverError>(
             async |pulled| acquire(docker, &pulled).await,
             async |change| Box::pin(changed(docker, change)).await,
             BOUND,
-            select_acquisitions(&steps, &pinned),
-            steps,
+            acquisitions,
+            Image::selector,
         );
         Box::pin(applying).await.map_err(super::diagnostics)?;
         Ok((record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?, gated))
     }
 
-    async fn plan(&self, held: &Instance, wanted: &[&str]) -> Result<SharePlan, Box<dyn Error>> {
-        let requested = match self.member {
-            Member::Valkey | Member::Redis => ShareRequests::KeyValue(wanted.to_vec()),
-            Member::Seaweedfs => ShareRequests::Seaweedfs(wanted.iter().map(|&name| (name, BucketPolicy::default())).collect()),
-            member => return Err(SharesError::Unshared { member }.into()),
-        };
-        Ok(plan_shares(requested, self.docker, &self.project, &self.instance, held, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?)
+    async fn plan_users(&self, held: &Instance, wanted: &[&str]) -> Result<SharePlan, Box<dyn Error>> {
+        Ok(shares::plan(ShareRequests::KeyValue(wanted.to_vec()), self.docker, &self.project, &self.instance, held, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?)
     }
 
-    async fn made(&self, held: &Instance, wanted: &[&str]) -> Result<SharePlan, Box<dyn Error>> {
-        let steps = self.plan(held, wanted).await?;
-        apply_shares(self.docker, &self.project, &self.instance, held, &steps).await.map_err(super::diagnostics)?;
+    async fn grant_users(&self, held: &Instance, wanted: &[&str]) -> Result<SharePlan, Box<dyn Error>> {
+        let steps = self.plan_users(held, wanted).await?;
+        shares::apply(self.docker, &self.project, &self.instance, held, &steps).await.map_err(super::diagnostics)?;
         Ok(steps)
     }
 
     fn container(&self) -> String { name(&self.project, &self.instance) }
 
-    fn port(&self, held: &Instance) -> io::Result<u16> {
+    fn port(&self, held: &Instance) -> io::Result<NonZero<u16>> {
         let [port] = ports(self.member) else { return Err(io::Error::other(format!("{} must have one service listener", self.member))) };
-        held.ports.get(port).map(|loopback| loopback.get()).ok_or_else(|| io::Error::other(format!("no port kept for {port}")))
+        held.ports.get(port).copied().ok_or_else(|| io::Error::other(format!("no port kept for {port}")))
     }
 
     async fn command(&self, words: &[&str], env: Option<Vec<String>>) -> Result<Vec<u8>, DockerError> {
@@ -141,23 +143,21 @@ impl Case<'_> {
     }
 }
 
-fn kept(held: &Instance, share: &str, word: Generated) -> io::Result<String> {
-    let text = match (held.shares.get(share), word) {
-        (Some(ShareCredentials::Login { password } | ShareCredentials::Migrated { password, .. }), Generated::Password) => Some(password),
-        (Some(ShareCredentials::Key { id, .. }), Generated::AccessKeyId) => Some(id),
-        (Some(ShareCredentials::Key { secret, .. }), Generated::SecretAccessKey) => Some(secret),
-        _ => None,
-    };
-    text.map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other(format!("no secret {word} of {share}")))
+fn kept<'record>(held: &'record Instance, share: &str, word: Generated) -> io::Result<&'record SecretString> {
+    held.share_secret(share, word).ok_or_else(|| io::Error::other(format!("no secret {word} of {share}")))
 }
 
-async fn login(port: u16, user: &str, password: &str) -> Result<MultiplexedConnection, RedisError> {
-    let info = ConnectionAddr::Tcp("127.0.0.1".to_owned(), port).into_connection_info()?;
-    let client = redis::Client::open(info.set_redis_settings(RedisConnectionInfo::default().set_username(user).set_password(password)))?;
-    client.get_multiplexed_async_connection().await
+fn client(port: NonZero<u16>, user: &str, password: &SecretString) -> Result<redis::Client, RedisError> {
+    let info = ConnectionAddr::Tcp("127.0.0.1".to_owned(), port.get()).into_connection_info()?;
+    redis::Client::open(info.set_redis_settings(RedisConnectionInfo::default().set_username(user).set_password(password.expose_secret())))
 }
 
-async fn logged(port: u16, user: &str, password: &str) -> Result<bool, RedisError> {
+async fn login(port: NonZero<u16>, user: &str, password: &SecretString) -> Result<MultiplexedConnection, RedisError> {
+    let timeout = Some(Ready::within().into());
+    client(port, user, password)?.get_multiplexed_async_connection_with_config(&AsyncConnectionConfig::new().set_connection_timeout(timeout).set_response_timeout(timeout)).await
+}
+
+async fn logged(port: NonZero<u16>, user: &str, password: &SecretString) -> Result<bool, RedisError> {
     match login(port, user, password).await {
         Ok(_) => Ok(true),
         Err(refused) if refused.kind() == ErrorKind::AuthenticationFailed => Ok(false),
@@ -165,36 +165,27 @@ async fn logged(port: u16, user: &str, password: &str) -> Result<bool, RedisErro
     }
 }
 
-fn users(set: &[&str], off: &[&str]) -> SharePlan {
-    let changes = set.iter().map(|&user| Change { user: user.to_owned(), access: Access::Set }).chain(off.iter().map(|&user| Change { user: user.to_owned(), access: Access::Delete }));
-    SharePlan::Users(changes.collect())
-}
-
 #[rstest]
-#[case::redis(Member::Redis, "redis-cli", "REDISCLI_AUTH")]
-#[case::valkey(Member::Valkey, "valkey-cli", "VALKEYCLI_AUTH")]
 #[tokio::test]
-async fn cache_grants_survive_a_failed_acl_save_and_retry(#[case] member: Member, #[case] program: &str, #[case] auth: &str) -> Result<(), Box<dyn Error>> {
+async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Member::Redis, Member::Valkey)] member: Member) -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (local_docker().await?, tempfile::tempdir()?);
     let backend = Name::try_new(unique("host-cache"))?;
     let project = project(&backend, &Name::try_new("local")?);
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
     let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("cache")?, category: Category::Cache, member };
     let outcome = async {
-        let [owner, peer] = ["portfolio_cache", "shop_cache"];
+        let [owner, peer] = ["portfolio_cache", "portfolio_cache_archive"];
         let both = [owner, peer];
         let (held, gated) = case.started(&[(owner, CredentialKind::Login), (peer, CredentialKind::Login)]).await?;
         let port = case.port(&held)?;
         let password = kept(&held, owner, Generated::Password)?;
         let peer_password = kept(&held, peer, Generated::Password)?;
-        let first = case.made(&held, &both).await?;
-        assert_eq!(first, users(&both, &[]));
-        assert_eq!(case.plan(&held, &both).await?, SharePlan::Users(Vec::new()));
+        case.grant_users(&held, &both).await?;
 
         let own_key = format!("{owner}:a");
         let peer_key = format!("{peer}:a");
-        let mut user = login(port, owner, &password).await?;
-        let mut other = login(port, peer, &peer_password).await?;
+        let mut user = login(port, owner, password).await?;
+        let mut other = login(port, peer, peer_password).await?;
         let make = |key: &str, value: &str| {
             let mut command = redis::cmd("SET");
             command.arg(key).arg(value);
@@ -202,67 +193,137 @@ async fn cache_grants_survive_a_failed_acl_save_and_retry(#[case] member: Member
         };
         assert_eq!(make(&own_key, "kept").query_async::<String>(&mut user).await?, "OK");
         assert_eq!(make(&peer_key, "peer").query_async::<String>(&mut other).await?, "OK");
-        assert_eq!(redis::cmd("PUBLISH").arg(format!("{owner}:events")).arg("notice").query_async::<u64>(&mut user).await?, 0);
+        let channel = format!("{owner}:events");
+        let peer_channel = format!("{peer}:events");
+        let subscribing = async {
+            let mut listener = client(port, owner, password)?.get_async_pubsub().await?;
+            listener.subscribe(&channel).await?;
+            let rejected = listener.subscribe(&peer_channel).await;
+            assert_matches!(rejected, Err(error) if error.code() == Some("NOPERM"), "{member} refused the peer's subscription");
+            let delivered = redis::cmd("PUBLISH").arg((&channel, "owner notice")).query_async::<u64>(&mut user).await?;
+            assert_eq!(delivered, 1);
+            let message = listener.on_message().next().await.ok_or_else(|| io::Error::other("the owner subscription closed without delivering its notice"))?;
+            assert_eq!((message.get_channel_name(), message.get_payload_bytes()), (channel.as_str(), &b"owner notice"[..]));
+            Ok::<_, Box<dyn Error>>(())
+        };
+        timeout(Ready::within().into(), subscribing).await??;
         let replication = redis::cmd("INFO").arg("replication").query_async::<String>(&mut user).await?;
         assert!(replication.lines().any(|line| line == "role:master"), "the share may read replication information");
-        let denied = [vec!["GET", &peer_key], vec!["SET", &peer_key, "changed"], vec!["PUBLISH", "shop_cache:events", "notice"], vec!["CONFIG", "GET", "appendonly"], vec!["FLUSHALL"]];
-        let refused = stream::iter(denied)
-            .then(async |words| {
-                let (command, arguments) = words.split_first().ok_or_else(|| io::Error::other("empty command"))?;
+        let denied: [(&str, &[&str]); 6] = [
+            ("GET", &[&peer_key]),
+            ("SET", &[&peer_key, "changed"]),
+            ("PUBLISH", &[&peer_channel, "notice"]),
+            ("CONFIG", &["GET", "appendonly"]),
+            ("FLUSHALL", &[]),
+            ("SCRIPT", &["DEBUG", "SYNC"]),
+        ];
+        stream::iter(denied)
+            .for_each(async |(command, arguments)| {
                 let mut connection = user.clone();
                 let response = redis::cmd(command).arg(arguments).query_async::<redis::Value>(&mut connection).await;
-                Ok::<_, io::Error>(response.err().and_then(|error| error.code().map(str::to_owned)))
+                assert_matches!(response, Err(error) if error.code() == Some("NOPERM"), "{member} refused {command} {arguments:?}");
             })
-            .try_collect::<Vec<_>>()
-            .await?;
-        assert_eq!(refused, vec![Some("NOPERM".to_owned()); 5], "{member} refused cross-share and administrative operations");
+            .await;
         assert_eq!(redis::cmd("GET").arg(&peer_key).query_async::<String>(&mut other).await?, "peer", "a denied write or flush preserves the peer's data");
 
-        let probe = [program, "-e", "ping"];
-        assert_matches!(case.command(&probe, Some(vec![format!("{auth}=wrong")])).await, Err(DockerError::Exited { status: 1, .. }));
+        let program = format!("{member}-cli");
+        let auth = client_auth(member).ok_or_else(|| io::Error::other(format!("{member} has no client auth variable")))?;
+        let probe = [program.as_str(), "-e", "ping"];
+        assert_matches!(case.command(&probe, Some(vec![format!("{auth}=wrong")])).await, Err(DockerError::Exited { status: 1, said, .. }) if said.contains("WRONGPASS"));
         assert_eq!(str::from_utf8(&case.command(&probe, None).await?)?.trim(), "PONG");
-        let admin = held.secrets.get(&Generated::Password).ok_or_else(|| io::Error::other("the cache has no administrator credential"))?.expose_secret();
+        let admin = held.secrets.get(&Generated::Password).ok_or_else(|| io::Error::other("the cache has no administrator credential"))?;
+        if member == Member::Redis {
+            let mut administrator = login(port, "default", admin).await?;
+            for (command, arguments) in [
+                ("TS.QUERYINDEX", &["room=study"][..]),
+                ("TS.QUERYLABELS", &["LABELS"][..]),
+                ("TS.MGET", &["FILTER", "room=study"][..]),
+                ("TS.MRANGE", &["-", "+", "FILTER", "room=study"][..]),
+                ("TS.MREVRANGE", &["-", "+", "FILTER", "room=study"][..]),
+            ] {
+                let detail = redis::cmd("ACL").arg(("DRYRUN", owner, command)).arg(arguments).query_async::<String>(&mut administrator).await?;
+                assert_eq!(detail, format!("User {owner} has no permissions to run the '{}' command", command.to_ascii_lowercase()));
+            }
+            let series = format!("{owner}:temperature");
+            assert_eq!(redis::cmd("TS.ADD").arg((&series, 123, 21)).query_async::<u64>(&mut user).await?, 123);
+            assert_eq!(redis::cmd("TS.GET").arg(&series).query_async::<(u64, f64)>(&mut user).await?, (123, 21.0));
+            let document = format!("{owner}:document");
+            assert_eq!(redis::cmd("JSON.SET").arg((&document, "$", "42")).query_async::<String>(&mut user).await?, "OK");
+            assert_eq!(redis::cmd("JSON.GET").arg(&document).query_async::<String>(&mut user).await?, "42");
+            let bloom = format!("{owner}:seen");
+            assert!(redis::cmd("BF.ADD").arg((&bloom, "item")).query_async::<bool>(&mut user).await?);
+            assert!(redis::cmd("BF.EXISTS").arg((&bloom, "item")).query_async::<bool>(&mut user).await?);
+        }
         let restart = async || {
             docker.restart_container(&case.container(), None).await?;
             ready(&docker, &gated).await.map_err(super::diagnostics)?;
             Ok::<_, Box<dyn Error>>(())
         };
         restart().await?;
-        assert_eq!(case.plan(&held, &both).await?, SharePlan::Users(Vec::new()), "the native ACL file restores both grants after restart");
-        assert!(logged(port, owner, &password).await?);
+        assert_eq!(case.plan_users(&held, &both).await?, SharePlan::Users(Vec::new()), "the native ACL file restores both grants after restart");
+        assert!(logged(port, owner, password).await?);
         let mut default = login(port, "default", admin).await?;
+        let config = redis::cmd("CONFIG").arg("GET").arg(&["maxmemory-policy", "appendonly", "aclfile"][..]).query_async::<BTreeMap<String, String>>(&mut default).await?;
+        assert_eq!(config.get("maxmemory-policy").map(String::as_str), Some("allkeys-lru"));
+        assert_eq!(config.get("appendonly").map(String::as_str), Some("no"));
+        assert_eq!(
+            redis::cmd("MGET").arg(&[own_key.as_str(), peer_key.as_str()][..]).query_async::<Vec<Option<String>>>(&mut default).await?,
+            [None, None],
+            "cache restart keeps the grants and discards their cached values"
+        );
         assert_eq!(make(&own_key, "kept").query_async::<String>(&mut default).await?, "OK");
-        let edited = "temporary-acl-password";
-        assert_eq!(redis::cmd("ACL").arg("SETUSER").arg(owner).arg(format!(">{edited}")).query_async::<String>(&mut default).await?, "OK");
-        assert!(logged(port, owner, edited).await?, "the handwritten password worked before repair");
-        assert_eq!(case.made(&held, &both).await?, users(&[owner], &[]));
-        assert_eq!((logged(port, owner, edited).await?, logged(port, owner, &password).await?), (false, true));
+        let edited = SecretString::from("temporary-acl-password");
+        assert_eq!(redis::cmd("ACL").arg("SETUSER").arg(owner).arg(format!(">{}", edited.expose_secret())).query_async::<String>(&mut default).await?, "OK");
+        assert!(logged(port, owner, &edited).await?, "the handwritten password worked before repair");
+        case.grant_users(&held, &both).await?;
+        assert_eq!((logged(port, owner, &edited).await?, logged(port, owner, password).await?), (false, true));
 
-        assert_eq!(case.made(&held, &[peer]).await?, users(&[], &[owner]));
-        assert!(!logged(port, owner, &password).await?);
-        assert_eq!(case.made(&held, &both).await?, users(&[owner], &[]));
-        let mut returned = login(port, owner, &password).await?;
+        let service = Server::connect(port, admin, Ready::within().into()).await?;
+        let SharePlan::Users(retiring) = case.plan_users(&held, &[peer]).await? else { return Err(io::Error::other("retiring a user returned another service's plan").into()) };
+        let invalid = "refused name";
+        let operations = service.observe().await?.plan(invalid, Some(admin)).into_iter().chain(retiring).collect::<Vec<_>>();
+        let acl = config.get("aclfile").ok_or_else(|| io::Error::other("the server returned no ACL file"))?;
+        let acl_file = async || case.command(&["cat", acl], None).await;
+        let logins_on_disk = |contents: Vec<u8>| {
+            let contents = String::from_utf8(contents)?;
+            Ok::<_, Box<dyn Error>>(contents.lines().filter_map(|line| Some(line.strip_prefix("user ")?.split_once(' ')?.0.to_owned())).collect::<BTreeSet<_>>())
+        };
+        let users = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(logins_on_disk(acl_file().await?)?, users(&["default", owner, peer]));
+        let outcome = service.apply(&operations).await?;
+        assert_matches!(
+            outcome.users.as_slice(),
+            [(name, Err(ShareFailure::Redis { call: Call::Redis { user, command: "ACL SETUSER" }, source })), (completed, Ok(()))]
+                if *name == invalid && user == invalid && *completed == owner
+                    && source.code() == Some("ERR") && source.detail() == Some("Usernames can't contain spaces or null characters")
+        );
+        outcome.saved?;
+        assert_eq!(logins_on_disk(acl_file().await?)?, users(&["default", peer]), "a refused sibling operation leaves the successful retirement on disk");
+        assert!(!logged(port, owner, password).await?);
+        case.grant_users(&held, &both).await?;
+        let mut returned = login(port, owner, password).await?;
         assert_eq!(redis::cmd("GET").arg(&own_key).query_async::<String>(&mut returned).await?, "kept", "retiring a user preserves its keyspace");
 
-        let retiring = case.plan(&held, &[owner]).await?;
-        assert_eq!(retiring, users(&[], &[peer]));
-        case.command(&["chmod", "a-w", "/data"], None).await?;
-        let unsaved = apply_shares(&docker, &case.project, &case.instance, &held, &retiring).await;
-        case.command(&["chmod", "u+w", "/data"], None).await?;
-        let failed = unsaved.as_ref().err().map(|failures| failures.split_first());
+        let persisted = acl_file().await?;
+        let retiring = case.plan_users(&held, &[owner]).await?;
+        let directory = Path::new(acl).parent().and_then(Path::to_str).ok_or_else(|| io::Error::other("the ACL file has no parent directory"))?;
+        let mode = case.command(&["stat", "-c", "%a", directory], None).await?;
+        case.command(&["chmod", "a-w", directory], None).await?;
+        let unsaved = shares::apply(&docker, &case.project, &case.instance, &held, &retiring).await;
+        case.command(&["chmod", str::from_utf8(&mode)?.trim(), directory], None).await?;
         assert_matches!(
-            failed,
-            Some((DriverError::Shares(SharesError::Redis { call: Call::Redis { user, command: "ACL SAVE" }, source }), []))
+            unsaved.as_ref().err().map(|failures| failures.split_first()),
+            Some((DriverError::Shares(ShareFailure::Redis { call: Call::Redis { user, command: "ACL SAVE" }, source }), []))
                 if user == "default" && source.code() == Some("ERR"),
-            "a retirement reports the native ACL SAVE failure",
+            "deployment attributes only the failed native ACL SAVE after the retirement",
         );
-        assert!(!logged(port, peer, &peer_password).await?, "the in-memory retirement already took effect");
-        let acl = case.command(&["cat", "/data/users.acl"], None).await?;
-        let saved_peer = format!("user {peer} ");
-        assert!(str::from_utf8(&acl)?.lines().any(|line| line.starts_with(&saved_peer)), "the failed save leaves the former peer access on disk");
-        assert_eq!(case.made(&held, &[owner]).await?, SharePlan::Users(Vec::new()), "a retry saves the current ACL even when no further changes are needed");
+        assert!(!logged(port, peer, peer_password).await?, "the in-memory retirement already took effect");
+        assert_eq!(acl_file().await?, persisted, "the failed save leaves the former ACL intact on disk");
+        assert_eq!(case.grant_users(&held, &[owner]).await?, SharePlan::Users(Vec::new()), "a retry saves the current ACL even when no further changes are needed");
+        assert_eq!(logins_on_disk(acl_file().await?)?, users(&["default", owner]));
         restart().await?;
-        assert_eq!((logged(port, peer, &peer_password).await?, logged(port, owner, &password).await?), (false, true));
+        assert_eq!((logged(port, peer, peer_password).await?, logged(port, owner, password).await?), (false, true));
+        assert!(logged(port, "default", admin).await?, "a refused retirement preserves administrator access through restart");
         Ok::<_, Box<dyn Error>>(())
     }
     .await;
@@ -288,7 +349,7 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
         let port = case.port(&held)?;
         let password = kept(&held, user, Generated::Password)?;
         let container = case.container();
-        assert_eq!(case.made(&held, &[user]).await?, users(&[user], &[]));
+        case.grant_users(&held, &[user]).await?;
         let inspect = async || {
             let observed = docker.inspect_container(&container, None).await?;
             let id = observed.id.ok_or_else(|| io::Error::other("Docker omitted the instance ID"))?;
@@ -304,23 +365,30 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
             Ok::<_, Box<dyn Error>>((id, volume))
         };
         let previous = inspect().await?;
-        let mut writer = login(port, user, &password).await?;
-        assert_eq!(redis::cmd("SET").arg(&key).arg("held").query_async::<String>(&mut writer).await?, "OK");
-        assert_eq!(redis::cmd("WAITAOF").arg((1, 0, 5000)).query_async::<(u64, u64)>(&mut writer).await?, (1, 0), "{member} acknowledges the write on its local append-only file");
+        let mut writer = login(port, user, password).await?;
+        let wait = u64::try_from((Duration::from(Ready::within()) / 2).as_millis())?;
+        let acknowledge = async |connection: &mut MultiplexedConnection, value: &str| {
+            assert_eq!(redis::cmd("SET").arg((&key, value)).query_async::<String>(connection).await?, "OK");
+            assert_eq!(redis::cmd("WAITAOF").arg((1, 0, wait)).query_async::<(u64, u64)>(connection).await?, (1, 0), "{member} acknowledges {value} on its local append-only file");
+            Ok::<_, RedisError>(())
+        };
+        acknowledge(&mut writer, "held").await?;
         drop(writer);
         docker.restart_container(&container, None).await?;
         ready(&docker, &gated).await.map_err(super::diagnostics)?;
         assert_eq!(inspect().await?, previous);
-        let mut after = login(port, user, &password).await?;
+        let mut after = login(port, user, password).await?;
         assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut after).await?, "held");
+        acknowledge(&mut after, "renewed").await?;
+        drop(after);
         zirbana_docker::rollout::discarded(&docker, &container).await?;
         let (again, _) = case.started(&requests).await?;
         let replacement = inspect().await?;
         assert_ne!(replacement.0, previous.0);
         assert_eq!((case.port(&again)?, replacement.1), (port, previous.1), "recreating the instance retains its port and data volume");
-        let mut restored = login(port, user, &password).await?;
-        assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut restored).await?, "held");
-        assert_eq!(case.plan(&again, &[user]).await?, SharePlan::Users(Vec::new()), "the replacement restored the saved user without reconciliation");
+        let mut restored = login(port, user, password).await?;
+        assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut restored).await?, "renewed", "a replacement recovers the subsequent acknowledged write from the same volume");
+        assert_eq!(case.plan_users(&again, &[user]).await?, SharePlan::Users(Vec::new()), "the replacement restored the saved user without reconciliation");
         Ok::<_, Box<dyn Error>>(())
     }
     .await;
@@ -332,15 +400,16 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
 
 #[tokio::test]
 async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_losing_data() -> Result<(), Box<dyn Error>> {
-    fn clients(endpoint: &str, id: &str, secret: &str) -> (aws_sdk_s3::Client, aws_sdk_iam::Client) {
+    fn clients(endpoint: &str, id: &SecretString, secret: &SecretString) -> (aws_sdk_s3::Client, aws_sdk_iam::Client) {
         let shared = SdkConfig::builder()
             .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https())
             .region(Region::from_static(REGION))
             .endpoint_url(endpoint)
-            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(id, secret, None, None, env!("CARGO_PKG_NAME"))))
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(id.expose_secret(), secret.expose_secret(), None, None, env!("CARGO_PKG_NAME"))))
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
             .retry_config(RetryConfig::disabled())
+            .timeout_config(aws_sdk_s3::config::timeout::TimeoutConfig::builder().operation_timeout(Duration::from_secs(15)).build())
             .build();
         (aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).build()), aws_sdk_iam::Client::new(&shared))
     }
@@ -359,59 +428,112 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.to_string(), None);
     let case = Case { docker: &docker, folder: folder.path(), backend, project, instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
     let outcome = async {
-        let [owner, peer] = ["portfolio-files", "shop-files"];
-        let declared = [owner, peer];
-        let (held, _) = case.started(&declared.map(|bucket| (bucket, CredentialKind::Key))).await?;
+        let [owner, peer] = ["portfolio-files", "portfolio-files-archive"];
+        let peers = [owner, peer];
+        let (held, _) = case.started(&peers.map(|bucket| (bucket, CredentialKind::Key))).await?;
         let endpoint = format!("http://127.0.0.1:{}", case.port(&held)?);
         let key = kept(&held, owner, Generated::AccessKeyId)?;
         let peer_key = kept(&held, peer, Generated::AccessKeyId)?;
-        let (share, iam) = clients(&endpoint, &key, &kept(&held, owner, Generated::SecretAccessKey)?);
-        let (other, _) = clients(&endpoint, &peer_key, &kept(&held, peer, Generated::SecretAccessKey)?);
-        let word = |generated| held.secrets.get(&generated).map(ExposeSecret::expose_secret).ok_or_else(|| io::Error::other(format!("no {generated} kept")));
+        let (share, iam) = clients(&endpoint, key, kept(&held, owner, Generated::SecretAccessKey)?);
+        let (other, _) = clients(&endpoint, peer_key, kept(&held, peer, Generated::SecretAccessKey)?);
+        let word = |generated| held.secrets.get(&generated).ok_or_else(|| io::Error::other(format!("no {generated} kept")));
         let (admin, directory) = clients(&endpoint, word(Generated::AccessKeyId)?, word(Generated::SecretAccessKey)?);
-        let unsigned = Client::builder(TokioExecutor::new()).build_http::<String>().request(Request::get(&endpoint).body(String::new())?).await?;
-        assert_eq!(unsigned.status(), StatusCode::FORBIDDEN, "the gateway refuses an unsigned bucket listing");
-
-        case.made(&held, &declared).await?;
-        assert_eq!(case.plan(&held, &declared).await?, SharePlan::Buckets(Vec::new()), "each bucket and its user converge together");
+        let anonymous = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+        assert_eq!(anonymous.get(&endpoint).send().await?.status(), reqwest::StatusCode::FORBIDDEN, "the gateway refuses an unsigned bucket listing");
+        let plan = async |wanted: &[(&str, BucketPolicy)]| {
+            shares::plan(ShareRequests::Seaweedfs(wanted.to_vec()), &docker, &case.project, &case.instance, &held, NonZero::<usize>::MIN).await.map_err(super::diagnostics)
+        };
+        let apply = async |wanted: &[(&str, BucketPolicy)]| shares::apply(&docker, &case.project, &case.instance, &held, &plan(wanted).await?).await.map_err(super::diagnostics);
+        let proxy = instance(Category::ReverseProxy);
+        let routes = async |wanted: &[(Name, String)]| shares::plan(ShareRequests::Traefik(wanted), &docker, &case.project, &proxy, &held, NonZero::<usize>::MIN).await;
+        let locked = BucketPolicy { lock: true, ..BucketPolicy::default() };
+        let private = [(owner, BucketPolicy::default()), (peer, locked)];
+        apply(&private).await?;
+        assert_eq!(plan(&private).await?, SharePlan::Buckets(Vec::new()), "the live bucket and IAM observations converge");
         let keys = async |user: &str| {
             let listing = directory.list_access_keys().user_name(user).send().await?;
             Ok::<_, Box<dyn Error>>(listing.access_key_metadata().iter().map(|metadata| (metadata.access_key_id().map(str::to_owned), metadata.status().cloned())).collect::<Vec<_>>())
         };
         let before = keys(owner).await?;
-        assert_eq!(before, [(Some(key.clone()), Some(StatusType::Active))]);
+        assert_eq!(before, [(Some(key.expose_secret().to_owned()), Some(StatusType::Active))]);
 
-        let object = "a.txt";
+        let object = "same-name.txt";
+        let shop = b"independent shop contents";
         let expected = b"original portfolio contents";
-        share.put_object().bucket(owner).key(object).body(ByteStream::from_static(expected)).send().await?;
-        other.put_object().bucket(peer).key(object).body(ByteStream::from_static(b"independent shop contents")).send().await?;
-        let own = share.get_object().bucket(owner).key(object).send().await?;
-        assert_eq!(own.body.collect().await?.into_bytes().as_ref(), expected);
-        let forbidden = (StatusCode::FORBIDDEN.as_u16(), Some("AccessDenied".to_owned()));
+        let put = async |client: &aws_sdk_s3::Client, bucket: &str, value: &'static [u8]| client.put_object().bucket(bucket).key(object).body(ByteStream::from_static(value)).send().await;
+        let get = async |client: &aws_sdk_s3::Client, bucket: &str| Ok::<_, Box<dyn Error>>(client.get_object().bucket(bucket).key(object).send().await?.body.collect().await?.into_bytes());
+        put(&share, owner, expected).await?;
+        put(&other, peer, shop).await?;
+        assert_eq!(get(&share, owner).await?.as_ref(), expected);
+        let forbidden = (403, Some("AccessDenied".to_owned()));
         assert_eq!(refusal(share.get_object().bucket(peer).key(object).send().await), forbidden, "a peer object's contents are outside this identity's grants");
-        assert_eq!(refusal(share.put_object().bucket(peer).key(object).body(ByteStream::from_static(b"foreign write")).send().await), forbidden);
+        assert_eq!(refusal(put(&share, peer, b"foreign write").await), forbidden);
         assert_eq!(refusal(share.delete_bucket().bucket(owner).send().await), forbidden, "object access cannot delete the bucket");
         let forbidden_identity = refusal(iam.create_user().user_name("intruder").send().await);
         assert_matches!(forbidden_identity, (403, Some(code)) if matches!(code.as_str(), "AccessDenied" | "AccessDeniedException"));
-        let peer_read = other.get_object().bucket(peer).key(object).send().await?;
-        assert_eq!(peer_read.body.collect().await?.into_bytes().as_ref(), b"independent shop contents");
+        assert_eq!(get(&other, peer).await?.as_ref(), shop);
 
-        let modify = |status| SharePlan::Buckets(vec![Action::UpdateAccessKey { user: owner.to_owned(), key: key.clone(), status }]);
-        assert_eq!(case.made(&held, &[peer]).await?, modify(StatusType::Inactive));
-        assert_eq!(keys(owner).await?, [(Some(key.clone()), Some(StatusType::Inactive))], "the same IAM key remains present and inactive");
-        assert_eq!(keys(peer).await?, [(Some(peer_key), Some(StatusType::Active))]);
-        assert_eq!(
-            refusal(share.put_object().bucket(owner).key(object).body(ByteStream::from_static(b"retired key write")).send().await),
-            (403, Some("InvalidAccessKeyId".to_owned())),
-            "SeaweedFS rejects the inactive access key before authorizing the write"
-        );
-        let preserved = admin.get_object().bucket(owner).key(object).send().await?;
-        assert_eq!(preserved.body.collect().await?.into_bytes().as_ref(), expected);
-        assert_eq!(case.made(&held, &declared).await?, modify(StatusType::Active));
+        let conditional = (412, Some("PreconditionFailed".to_owned()));
+        assert_eq!(refusal(put(&share, owner, b"protected before routing").await), conditional);
+        let unlocked = [(case.instance.clone(), owner.to_owned())];
+        shares::apply(&docker, &case.project, &proxy, &held, &routes(&unlocked).await.map_err(super::diagnostics)?).await.map_err(super::diagnostics)?;
+        let revised = b"portfolio contents after the route change";
+        put(&share, owner, revised).await?;
+        assert_eq!(get(&share, owner).await?.as_ref(), revised, "the live route permits an overwrite for the selected bucket");
+        assert_eq!(refusal(put(&other, peer, b"locked despite the shared prefix").await), conditional);
+        assert_eq!(get(&other, peer).await?.as_ref(), shop);
+        assert_eq!(routes(&unlocked).await.map_err(super::diagnostics)?, SharePlan::Routers(None), "the file and the live Traefik router agree");
+        shares::apply(&docker, &case.project, &proxy, &held, &routes(&[]).await.map_err(super::diagnostics)?).await.map_err(super::diagnostics)?;
+        assert_eq!(refusal(put(&share, owner, b"protected again").await), conditional);
+
+        let independent = LifecycleRule::builder()
+            .id("owner-archive")
+            .status(ExpirationStatus::Enabled)
+            .filter(LifecycleRuleFilter::builder().prefix("archive/").build())
+            .expiration(LifecycleExpiration::builder().days(91).build())
+            .build()?;
+        admin.put_bucket_lifecycle_configuration().bucket(owner).lifecycle_configuration(BucketLifecycleConfiguration::builder().rules(independent).build()?).send().await?;
+        let expiration = async || {
+            let answer = admin.get_bucket_lifecycle_configuration().bucket(owner).send().await?;
+            Ok::<_, Box<dyn Error>>(
+                answer
+                    .rules()
+                    .iter()
+                    .map(|rule| (rule.filter().and_then(LifecycleRuleFilter::prefix).unwrap_or_default().to_owned(), rule.expiration().and_then(LifecycleExpiration::days), rule.status().clone()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let archived = ("archive/".to_owned(), Some(91), ExpirationStatus::Enabled);
+        assert_eq!(expiration().await?, [archived.clone()]);
+        let declared = [(owner, BucketPolicy { expire: Some(Days(NonZero::new(11).unwrap())), ..BucketPolicy::default() }), (peer, locked)];
+        apply(&declared).await?;
+        let mut effective = expiration().await?;
+        effective.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(effective, [(String::new(), Some(11), ExpirationStatus::Enabled), archived.clone()]);
+
+        apply(&[(peer, locked)]).await?;
+        assert_eq!(keys(owner).await?, [(Some(key.expose_secret().to_owned()), Some(StatusType::Inactive))], "the same IAM key remains present and inactive");
+        assert_eq!(keys(peer).await?, [(Some(peer_key.expose_secret().to_owned()), Some(StatusType::Active))]);
+        assert_eq!(refusal(put(&share, owner, b"retired key write").await), (403, Some("InvalidAccessKeyId".to_owned())));
+        assert_eq!(expiration().await?, [archived], "retirement leaves the independently configured lifecycle rule");
+        assert_eq!(get(&admin, owner).await?.as_ref(), revised);
+        assert_eq!(get(&other, peer).await?.as_ref(), shop);
+        apply(&private).await?;
         assert_eq!(keys(owner).await?, before, "the original key is reactivated");
-        let restored = share.get_object().bucket(owner).key(object).send().await?;
-        assert_eq!(restored.body.collect().await?.into_bytes().as_ref(), expected);
-        share.put_object().bucket(owner).key("restored.txt").body(ByteStream::from_static(b"original credential")).send().await?;
+        assert_eq!(get(&share, owner).await?.as_ref(), revised);
+        let restored = "restored.txt";
+        let body = b"original credential";
+        share.put_object().bucket(owner).key(restored).body(ByteStream::from_static(body)).send().await?;
+        let written = admin.get_object().bucket(owner).key(restored).send().await?.body.collect().await?.into_bytes();
+        assert_eq!(written.as_ref(), body);
+        assert_eq!(routes(&[]).await.map_err(super::diagnostics)?, SharePlan::Routers(None));
+        docker.stop_container(&name(&case.project, &proxy), None).await?;
+        let unseen = routes(&[]).await;
+        assert_matches!(
+            unseen.as_ref().err().map(|failures| failures.split_first()),
+            Some((DriverError::Docker(DockerError::Docker(bollard::errors::Error::DockerResponseServerError { status_code: 409, .. })), [])),
+            "the unchanged file cannot establish live route convergence when Traefik is stopped"
+        );
         Ok::<_, Box<dyn Error>>(())
     }
     .await;

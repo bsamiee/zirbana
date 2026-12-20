@@ -5,24 +5,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use futures::{Stream, StreamExt, future, stream};
+use hyper::body::Bytes;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use futures::{StreamExt, future, stream};
+use petgraph::Direction;
+use petgraph::algo::{tarjan_scc, toposort};
+use petgraph::graphmap::DiGraphMap;
+use serde::Deserialize;
 use validated::Validated;
-use zirbana_document::host::SYSTEM;
-use zirbana_ssh::connection::Connection;
-
-use crate::endpoint::{digested, named, os};
-use crate::probe::wait;
 use zirbana_document::error::{By, Field, Refusal, Rule, Subject, grouped};
-use zirbana_document::host::{Os, Scope, Supervisor};
+use zirbana_document::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
+use zirbana_document::host::{Os, SYSTEM, Scope, Supervisor};
 use zirbana_document::local::{Binary, CommandLine, Daemon, Logs, Program};
 use zirbana_document::names::Name;
-use zirbana_document::process::{Keep, Ready, Restart, Start};
-use zirbana_plan::folder::{EngineHome, OWN, Own, Subfolder, kept};
+use zirbana_document::process::{Keep, Ready, Restart, Signal, Start};
 
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, command, digested, named, os, output};
 use crate::error::SupervisorError;
+use crate::probe::wait;
 use crate::{launchd, systemd};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -73,7 +74,18 @@ pub struct JobKey {
 }
 
 impl JobKey {
+    #[must_use]
     pub const fn new(name: String, scope: Scope) -> Self { Self { name, scope } }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Start,
+    Restart,
+    Stop,
+    Enable,
+    Disable,
+    Signal(Signal),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -84,9 +96,97 @@ pub struct Change {
     pub ready: Option<Box<Ready<NonZero<u16>>>>,
 }
 
+#[derive(Debug, Default)]
+pub struct Plan {
+    stages: Vec<Vec<Transition>>,
+    pending: BTreeSet<PathBuf>,
+}
+
+#[derive(Debug)]
+struct Transition {
+    name: String,
+    changes: Vec<Change>,
+    after: BTreeSet<String>,
+    before: BTreeMap<JobKey, Shown>,
+    persistent_user: bool,
+}
+
+impl Plan {
+    pub fn stages(&self) -> impl Iterator<Item = impl Iterator<Item = &Change>> { self.stages.iter().map(|stage| stage.iter().flat_map(|transition| &transition.changes)) }
+
+    #[must_use]
+    pub fn then(mut self, other: Self) -> Self {
+        self.stages.extend(other.stages);
+        self.pending.extend(other.pending);
+        self
+    }
+
+    pub fn pending(&self) -> impl Iterator<Item = &Path> { self.pending.iter().map(PathBuf::as_path) }
+
+    pub async fn apply(&self, on: Endpoint<'_>, home: &Path, bound: NonZero<usize>) -> Result<(), NEVec<SupervisorError>> {
+        let pending = self.pending.iter().map(|path| SupervisorError::Pending { path: path.clone() }).collect();
+        NEVec::try_from_vec(pending).map_or(Ok(()), Err)?;
+        let persist = self.stages.iter().flatten().any(|transition| transition.persistent_user);
+        let persistence = future::OptionFuture::from(persist.then(|| systemd::ensure_linger(on))).await.transpose();
+        let unavailable = persistence.is_err();
+        let mut failed = BTreeSet::new();
+        let mut failures = persistence.err().into_iter().collect::<Vec<_>>();
+        for stage in &self.stages {
+            let outcomes = stream::iter(stage)
+                .map(async |Transition { name, changes, after, before, persistent_user }| {
+                    let affected = after.iter().filter(|dependency| failed.contains(*dependency)).cloned().collect();
+                    let result = match NEVec::try_from_vec(affected) {
+                        Some(dependencies) => Err(NEVec::new(SupervisorError::BlockedBy { name: name.clone(), dependencies })),
+                        None if unavailable && *persistent_user => Err(NEVec::new(SupervisorError::UserManager { name: name.clone() })),
+                        None => crate::recovery::reconcile(on, home, name, changes, before).await,
+                    };
+                    result.map_err(|errors| (name.clone(), errors))
+                })
+                .buffered(bound.get())
+                .collect::<Vec<_>>()
+                .await;
+            outcomes.into_iter().filter_map(Result::err).for_each(|(name, errors)| {
+                failed.insert(name);
+                failures.extend(errors);
+            });
+        }
+        NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+    }
+}
+
 impl Change {
     pub async fn apply(&self, on: Endpoint<'_>, home: &Path) -> Result<(), SupervisorError> {
         self.obstruction().map_or(Ok(()), Err)?;
+        let JobKey { name, scope } = &self.job;
+        match (on, &self.act) {
+            (_, Act::Unchanged) => Ok(()),
+            (Endpoint::Here(platform), _) if platform != SYSTEM => self.enact(on, home).await,
+            _ => {
+                let timer = self.paths().any(|path| Kind::of(path) == Some(Kind::Timer));
+                let before = match (os(on), timer) {
+                    (Os::Macos, _) => Some(launchd::read_status(*scope, name).await?),
+                    (Os::Linux, true) => {
+                        future::OptionFuture::from((matches!(self.act, Act::Load(_) | Act::Reload(_) | Act::Write(_)) && *scope == Scope::User).then(|| systemd::ensure_linger(on)))
+                            .await
+                            .transpose()?;
+                        systemd::timed(on, *scope, name).await?.map(|schedule| Shown {
+                            status: schedule.last_run,
+                            activity: Some(if schedule.active { Activity::Active } else { Activity::Inactive }),
+                            ..Shown::default()
+                        })
+                    }
+                    (Os::Linux, false) => future::OptionFuture::from(systemd::managed(on, *scope).await?.then(|| status(on, *scope, name))).await.transpose()?,
+                };
+                let before = before.map(|prior| (self.job.clone(), prior)).into_iter().collect();
+                crate::recovery::reconcile(on, home, name, core::slice::from_ref(self), &before).await.map_err(|failures| match <[SupervisorError; 1]>::try_from(Vec::from(failures)) {
+                    Ok([only]) => only,
+                    Err(errors) => SupervisorError::Settlement { failures: errors },
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn enact(&self, on: Endpoint<'_>, home: &Path) -> Result<(), SupervisorError> {
         match on {
             Endpoint::Here(Os::Macos) => launchd::apply(home, self).await?,
             Endpoint::Here(Os::Linux) | Endpoint::Machine(_) => systemd::apply(on, home, self).await?,
@@ -95,6 +195,16 @@ impl Change {
             Some(ready) => wait(on, self.job.scope, &self.job.name, ready).await,
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        match &self.act {
+            Act::Load(files) | Act::Reload(files) | Act::Write(files) => Some(itertools::Either::Left(files.keys())),
+            Act::Remove(paths) => Some(itertools::Either::Right(paths.iter())),
+            Act::Unchanged | Act::Blocked(_) => None,
+        }
+        .into_iter()
+        .flatten()
     }
 
     pub(crate) fn obstruction(&self) -> Option<SupervisorError> {
@@ -121,19 +231,44 @@ pub enum Act {
     Blocked(NEVec<PathBuf>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Status {
+    #[default]
     Unloaded,
-    Running { pid: NonZero<u32> },
-    Exited { code: u8 },
-    Signalled { signal: NonZero<u8> },
+    Running {
+        pid: NonZero<u32>,
+    },
+    Exited {
+        code: u8,
+    },
+    Signalled {
+        signal: NonZero<u8>,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Activity {
+    Active,
+    Activating,
+    Reloading,
+    Deactivating,
+    Inactive,
+    Failed,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shown {
     pub status: Status,
     pub reload: bool,
     pub drop_ins: Vec<PathBuf>,
+    pub activity: Option<Activity>,
+    pub enabled: Option<bool>,
+    pub fragment: Option<PathBuf>,
+    pub masked: bool,
+    pub restarts: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -143,6 +278,8 @@ pub struct Observed {
     pub digests: BTreeMap<PathBuf, [u8; 32]>,
     pub nofile: Option<u64>,
     pub offline: BTreeSet<Scope>,
+    pub pending: BTreeSet<PathBuf>,
+    pub remote: bool,
 }
 
 #[derive(Debug, Default)]
@@ -154,10 +291,10 @@ pub(crate) struct Filed {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn own(word: &str) -> String { format!("{OWN}{word}") }
+pub fn own(word: &str) -> String { format!("{RESOURCE_PREFIX}{word}") }
 
 #[must_use]
-pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("{OWN}{backend}.{environment}.") }
+pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("{RESOURCE_PREFIX}{backend}.{environment}.") }
 
 #[must_use]
 pub(crate) fn folder(os: Os, home: EngineHome<'_>) -> PathBuf {
@@ -173,7 +310,7 @@ pub(crate) fn folder(os: Os, home: EngineHome<'_>) -> PathBuf {
 pub fn job_path(os: Os, home: EngineHome<'_>, name: &str, start: Start) -> PathBuf {
     let named = |kind: Kind| folder(os, home).join(format!("{name}.{}", <&str>::from(kind)));
     match (os, start) {
-        (Os::Macos, Start::Manual) => kept(home, Own::Job { name }),
+        (Os::Macos, Start::Manual) => home.path(Location::Job { name }),
         (Os::Macos, Start::Boot | Start::Login) => named(Kind::List),
         (Os::Linux, Start::Boot | Start::Login | Start::Manual) => named(Kind::Service),
     }
@@ -183,7 +320,7 @@ pub fn job_path(os: Os, home: EngineHome<'_>, name: &str, start: Start) -> PathB
 pub(crate) fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Option<(PathBuf, PathBuf)> {
     match (daemon.command.program.bare(), &daemon.binary) {
         (Some(file), Binary::File(source)) => {
-            let copy = kept(EngineHome::new(daemon.scope, home), Own::Upload { name: &format!("{prefix}{}", daemon.id.name()), file });
+            let copy = EngineHome::new(daemon.scope, home).path(Location::Upload { name: &format!("{prefix}{}", daemon.id.name()), file });
             Some((copy, PathBuf::from(source)))
         }
         (_, _) => None,
@@ -194,7 +331,7 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep<Start, Restart, NonZero<
     let (name, scoped) = (format!("{prefix}{}", daemon.id.name()), EngineHome::new(daemon.scope, home));
     let cwd = match &daemon.cwd {
         Some(cwd) => cwd.as_ref().to_owned(),
-        None => text(kept(scoped, Own::Folder))?,
+        None => text(scoped.path(Location::Data))?,
     };
     let program = match uploaded(prefix, daemon, home) {
         Some((copy, _)) => text(copy)?.parse::<Program>().map_err(|refusal| SupervisorError::Refused(NEVec::new(refusal)))?,
@@ -202,7 +339,7 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep<Start, Restart, NonZero<
     };
     Ok(match os {
         Os::Macos => {
-            let (job, log) = (job_path(os, scoped, &name, daemon.keep.start), text(kept(scoped, Own::Log { name: &name }))?);
+            let (job, log) = (job_path(os, scoped, &name, daemon.keep.start), text(scoped.path(Location::Log { name: &name }))?);
             BTreeMap::from([(job, File { kind: Kind::List, bytes: launchd::job(&name, program.as_ref(), daemon, &log, &cwd)? })])
         }
         Os::Linux => systemd::files(prefix, &name, &program, daemon, scoped, &cwd)?,
@@ -222,7 +359,7 @@ pub fn resolve_programs(
                 Some((_, Some(Ok(answer)))) => Err(Refusal::Value { rule: Rule::Program, found: answer.as_ref().to_owned() }),
                 Some((_, Some(Err(refused)))) => Err(refused),
                 Some((answered, None)) => Err(Refusal::Value { rule: Rule::Program, found: answered.display().to_string() }),
-                None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.to_string()), within: Box::new(within.clone()) }),
+                None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.to_owned()), within: Box::new(within.clone()) }),
             },
             (_, _) => Ok(daemon),
         })
@@ -230,15 +367,8 @@ pub fn resolve_programs(
     NEVec::try_from_vec(refused).map_or(Ok(located), Err)
 }
 
-pub fn plan(
-    os: Os,
-    prefix: &str,
-    home: &Path,
-    wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>],
-    observed: &Observed,
-    within: &Subject,
-) -> Result<Vec<Vec<Change>>, NEVec<SupervisorError>> {
-    let Observed { held, loaded, digests, nofile, offline } = observed;
+pub fn plan(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>], observed: &Observed, within: &Subject) -> Result<Plan, NEVec<SupervisorError>> {
+    let Observed { held, loaded, digests, nofile, offline, pending, remote } = observed;
     let guarded = ["Desktop", "Documents", "Downloads"].map(|folder| home.join(folder));
     let refused = wanted.iter().filter_map(|daemon| {
         let cwd = daemon.cwd.as_ref().map(AsRef::<str>::as_ref);
@@ -251,64 +381,122 @@ pub fn plan(
         }
     });
     let refused = NEVec::try_from_vec(refused.collect()).map(SupervisorError::Refused);
+    let duplicates = wanted.iter().map(|daemon| daemon.id.name()).duplicates().unique().map(|name| SupervisorError::DuplicateJob { name: name.to_string() });
     let rendered = wanted.iter().map(|daemon| files(os, prefix, daemon, home).map(|files| (format!("{prefix}{}", daemon.id.name()), (daemon, files))));
     let (waiting, failed): (BTreeMap<_, _>, Vec<_>) = rendered.partition_result();
-    NEVec::try_from_vec(iter::chain(refused, failed).collect()).map_or(Ok(()), Err)?;
+    NEVec::try_from_vec(iter::chain(refused, failed).chain(duplicates).collect()).map_or(Ok(()), Err)?;
     let named = |word: &str| Name::holds(word).then(|| format!("{prefix}{word}"));
     let scoped = |path: &Path| {
         let parent = path.parent()?;
-        [Scope::User, Scope::System].into_iter().find(|&scope| parent == folder(os, EngineHome::new(scope, home)) || parent == kept(EngineHome::new(scope, home), Own::In(Subfolder::Daemons)))
+        [Scope::User, Scope::System]
+            .into_iter()
+            .find(|&scope| parent == folder(os, EngineHome::new(scope, home)) || parent == EngineHome::new(scope, home).path(Location::Directory(Directory::Daemons)))
     };
-    let carrying = held.keys().filter_map(|path| Some(((named(path.file_name()?.to_str()?.strip_prefix(prefix)?.split_once('.')?.0)?, scoped(path)?), Some(path.clone()))));
+    let artifact = |path: &Path| Some((named(path.file_stem()?.to_str()?.strip_prefix(prefix)?)?, scoped(path)?, Kind::of(path)?));
+    let timers = held
+        .iter()
+        .filter_map(|(path, bytes)| {
+            let (name, scope, kind) = artifact(path)?;
+            match (kind, os) {
+                (Kind::Timer, Os::Linux) => Some(((name, scope), path)),
+                (Kind::List, Os::Macos) if launchd::is_scheduled(bytes) => Some(((name, scope), path)),
+                _ => None,
+            }
+        })
+        .collect::<BTreeMap<_, _>>();
+    let carrying = held.keys().filter_map(|path| {
+        let (name, scope, kind) = artifact(path)?;
+        matches!((os, kind), (Os::Linux, Kind::Service | Kind::Environment) | (Os::Macos, Kind::List)).then_some(((name, scope), Some(path.clone())))
+    });
     let listed = loaded.keys().filter_map(|JobKey { name, scope }| Some(((named(name.strip_prefix(prefix)?)?, *scope), None)));
     let present = grouped::<_, _, BTreeSet<PathBuf>>(carrying.chain(listed));
     let mut overrides = waiting
         .iter()
-        .filter(|_| os == Os::Linux)
-        .filter_map(|(name, (daemon, _))| {
-            let shown = loaded.get(&JobKey::new(name.clone(), daemon.scope))?;
-            let folder = systemd::drop_ins(EngineHome::new(daemon.scope, home), name);
-            let paths = shown.drop_ins.iter().filter(|path| path.parent().and_then(Path::file_name) == folder.file_name()).cloned().collect();
+        .filter_map(|(name, (daemon, files))| {
+            let timer = timers.get(&(name.clone(), daemon.scope)).map(|path| (*path).clone());
+            let manager = loaded.get(&JobKey::new(name.clone(), daemon.scope)).filter(|_| os == Os::Linux).into_iter();
+            let extras = manager.flat_map(|shown| {
+                let scope = EngineHome::new(daemon.scope, home);
+                let folder = systemd::drop_ins(scope, name);
+                let foreign = shown.fragment.as_ref().filter(|path| !files.contains_key(*path));
+                let masked = shown.masked.then(|| job_path(os, scope, name, daemon.keep.start));
+                shown.drop_ins.iter().filter(move |path| path.parent().and_then(Path::file_name) == folder.file_name()).cloned().chain(foreign.cloned()).chain(masked)
+            });
+            let paths = extras.chain(timer).unique().collect();
             NEVec::try_from_vec(paths).map(|paths| (name.clone(), paths))
         })
         .collect::<BTreeMap<_, _>>();
-    let removals = present
-        .into_iter()
-        .filter(|((name, _), _)| !overrides.contains_key(name))
-        .filter_map(|((name, scope), paths)| {
-            let own = waiting.get(&name).filter(move |(daemon, _)| daemon.scope == scope);
-            let stray = paths.into_iter().filter(move |path| own.is_none_or(move |(_, written)| !written.contains_key(path))).collect::<BTreeSet<_>>();
-            let removing = own.is_none() || !stray.is_empty();
-            let gone = iter::chain(stray, systemd::link(os, EngineHome::new(scope, home), &name)).collect();
-            removing.then(move || Change { job: JobKey::new(name, scope), act: Act::Remove(gone), upload: None, ready: None })
+    let removals = present.into_iter().filter(|(key @ (name, _), _)| !overrides.contains_key(name) && !timers.contains_key(key)).filter_map(|((name, scope), paths)| {
+        let own = waiting.get(&name).filter(move |(daemon, _)| daemon.scope == scope);
+        let stray = paths.into_iter().filter(move |path| own.is_none_or(move |(_, written)| !written.contains_key(path))).collect::<BTreeSet<_>>();
+        let removing = own.is_none() || !stray.is_empty();
+        let gone = iter::chain(stray, systemd::link(os, EngineHome::new(scope, home), &name)).collect();
+        removing.then(move || (name.clone(), [Change { job: JobKey::new(name, scope), act: Act::Remove(gone), upload: None, ready: None }]))
+    });
+    let mut removals = grouped::<_, _, Vec<_>>(removals);
+    let known = waiting.values().map(|(daemon, _)| daemon.id.name()).collect::<BTreeSet<_>>();
+    let mut graph = DiGraphMap::<&Name, ()>::new();
+    known.iter().copied().for_each(|name| {
+        graph.add_node(name);
+    });
+    waiting.values().for_each(|(daemon, _)| {
+        daemon.after.iter().filter_map(|before| known.get(before.name())).for_each(|&before| {
+            graph.add_edge(before, daemon.id.name(), ());
         })
-        .collect::<Vec<_>>();
-    let cleared = removals.iter().filter(|change| waiting.get(&change.job.name).is_some_and(move |(daemon, _)| daemon.scope == change.job.scope)).map(|change| change.job.name.as_str()).collect::<BTreeSet<_>>();
-    let start = waiting.values().map(|(daemon, _)| (daemon.id.name(), *daemon)).collect::<BTreeMap<_, _>>();
-    let layers = iter::successors(Some(start), |left| {
-        let holding = left.iter().filter(move |(_, daemon)| daemon.after.iter().any(move |before| left.contains_key(before.name())));
-        let next = holding.map(|(&name, &daemon)| (name, daemon)).collect::<BTreeMap<_, _>>();
-        (!next.is_empty() && next.len() < left.len()).then_some(next)
-    })
-    .collect::<Vec<_>>();
-    let blocked = layers
-        .last()
-        .into_iter()
-        .flat_map(|left| left.values().filter(move |daemon| daemon.after.iter().any(|before| left.contains_key(before.name()))).map(|daemon| daemon.id.name().clone()))
-        .collect();
-    NEVec::try_from_vec(blocked).map_or(Ok(()), |jobs| Err(NEVec::new(SupervisorError::Dependencies { jobs })))?;
-    let ranks = layers.into_iter().enumerate().flat_map(|(rank, layer)| layer.into_keys().map(move |name| (name, rank))).collect::<BTreeMap<_, _>>();
+    });
+    let sorted = toposort(&graph, None).map_err(|cycle| {
+        let jobs = tarjan_scc(&graph)
+            .into_iter()
+            .filter(|component| match component.as_slice() {
+                [] => false,
+                [name] => graph.contains_edge(*name, *name),
+                _ => true,
+            })
+            .flatten()
+            .cloned()
+            .sorted()
+            .collect();
+        SupervisorError::Dependencies { jobs: NEVec::try_from_vec(jobs).unwrap_or_else(|| NEVec::new(cycle.node_id().clone())) }
+    })?;
+    let mut ranks = BTreeMap::<_, usize>::new();
+    sorted.into_iter().for_each(|name| {
+        let rank = graph.neighbors_directed(name, Direction::Incoming).filter_map(|parent| ranks.get(&parent)).map(|rank| rank + 1).max().unwrap_or(0);
+        ranks.insert(name, rank);
+    });
     let outdated = |daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>| {
         uploaded(prefix, daemon, home).is_some_and(|(copy, source)| match (digests.get(&source), digests.get(&copy)) {
             (Some(stated), Some(found)) => stated != found,
             (Some(_) | None, None) | (None, Some(_)) => true,
         })
     };
+    let transition = |name, changes: Vec<Change>, after, persistent_user| {
+        let before = changes.iter().filter_map(|change| loaded.get(&change.job).cloned().map(|shown| (change.job.clone(), shown))).collect();
+        Transition { name, changes, after, before, persistent_user }
+    };
     let ranked = waiting.into_iter().map(|(name, (daemon, files))| {
-        let shown = loaded.get(&JobKey::new(name.clone(), daemon.scope)).filter(|_| !cleared.contains(name.as_str()));
+        let mut changes = removals.remove(&name).unwrap_or_default();
+        let job = JobKey::new(name.clone(), daemon.scope);
+        let shown = loaded.get(&job).filter(|_| !changes.iter().any(|change| change.job == job));
         let drifted = shown.is_some_and(|shown| shown.reload);
-        let state = (!offline.contains(&daemon.scope)).then(|| shown.map_or(State::Unloaded, |shown| shown.status.into()));
-        let act = overrides.remove(&name).map_or_else(|| decided(daemon.keep.start, state, drifted || outdated(daemon), files, held), Act::Blocked);
+        let persistent_user = *remote && daemon.scope == Scope::User && daemon.keep.start != Start::Manual && !offline.contains(&Scope::System);
+        let state = (persistent_user || !offline.contains(&daemon.scope)).then(|| {
+            shown.map_or(State::Unloaded, |shown| match (daemon.keep.start, daemon.keep.restart, shown.activity, shown.status) {
+                (Start::Boot | Start::Login, Restart::Never, Some(Activity::Inactive), Status::Exited { .. }) | (_, _, Some(Activity::Active | Activity::Activating | Activity::Reloading), _) =>
+                    State::Loaded,
+                (Start::Boot | Start::Login, _, Some(Activity::Inactive | Activity::Failed | Activity::Deactivating), _) => State::Unloaded,
+                _ => shown.status.into(),
+            })
+        });
+        let start = daemon.keep.start;
+        let outdated = drifted || outdated(daemon);
+        let act = overrides.remove(&name).map_or_else(
+            || match (start, shown.and_then(|shown| shown.enabled), state) {
+                (Start::Manual, Some(true), _) if !outdated && files.iter().all(|(path, file)| held.get(path) == Some(&file.bytes)) => Act::Write(files),
+                (Start::Boot | Start::Login, Some(false), Some(State::Loaded)) if !outdated && files.iter().all(|(path, file)| held.get(path) == Some(&file.bytes)) => Act::Load(files),
+                _ => decided(start, state, outdated, files, held),
+            },
+            Act::Blocked,
+        );
         let gated = match os {
             Os::Macos => daemon.keep.ready.clone().map(Box::new),
             Os::Linux => None,
@@ -318,10 +506,13 @@ pub fn plan(
             Act::Write(_) => (uploaded(prefix, daemon, home), None),
             Act::Unchanged | Act::Remove(_) | Act::Blocked(_) => (None, None),
         };
-        (ranks.get(daemon.id.name()).copied(), [Change { job: JobKey::new(name, daemon.scope), act, upload, ready }])
+        changes.push(Change { job, act, upload, ready });
+        let after = graph.neighbors_directed(daemon.id.name(), Direction::Incoming).map(|parent| format!("{prefix}{parent}")).collect();
+        (ranks.get(daemon.id.name()).copied().unwrap_or_default(), [transition(name, changes, after, persistent_user)])
     });
     let stages = grouped::<_, _, Vec<_>>(ranked).into_values();
-    Ok(iter::once(removals).chain(stages).filter(|stage| !stage.is_empty()).collect())
+    let retirement = removals.into_iter().map(|(name, changes)| transition(name, changes, BTreeSet::new(), false)).collect::<Vec<_>>();
+    Ok(Plan { stages: iter::once(retirement).chain(stages).filter(|stage| !stage.is_empty()).collect(), pending: pending.clone() })
 }
 
 pub(crate) fn decided(start: Start, state: Option<State>, outdated: bool, files: BTreeMap<PathBuf, File>, held: &BTreeMap<PathBuf, Vec<u8>>) -> Act {
@@ -345,31 +536,39 @@ pub(crate) fn parsed(kind: Kind, bytes: &[u8]) -> Option<Filed> {
 
 pub(crate) fn text(path: PathBuf) -> Result<String, SupervisorError> { path.into_os_string().into_string().map_err(|path| SupervisorError::NonUtf8Path { path: PathBuf::from(path) }) }
 
-pub async fn observe<K>(on: Endpoint<'_>, home: &Path, backend: &Name, environment: &Name, wanted: &[Daemon<K, Scope>], bound: NonZero<usize>) -> Result<Observed, NEVec<SupervisorError>> {
-    let prefix = prefixed(backend, environment);
-    let places = [Scope::User, Scope::System].into_iter().flat_map(|scope| [folder(os(on), EngineHome::new(scope, home)), kept(EngineHome::new(scope, home), Own::In(Subfolder::Daemons))]);
-    let filing = stream::iter(places).map(async |place| named(on, &place, &prefix).await).buffer_unordered(bound.get()).collect::<Vec<_>>();
-    let uploads = wanted.iter().filter_map(|daemon| uploaded(&prefix, daemon, home));
-    let digesting = stream::iter(uploads).map(async |(copy, source)| {
-        let (copied, sourced) = future::join(digested(on, &copy), digested(Endpoint::Here(SYSTEM), &source)).await;
+pub async fn observe<K>(on: Endpoint<'_>, home: &Path, prefix: &str, wanted: &[Daemon<K, Scope>], bound: NonZero<usize>) -> Result<Observed, NEVec<SupervisorError>> {
+    let places = [Scope::User, Scope::System].into_iter().flat_map(|scope| {
+        let scoped = EngineHome::new(scope, home);
+        [folder(os(on), scoped), scoped.path(Location::Directory(Directory::Daemons))].map(|path| (scope, path))
+    });
+    let filing = stream::iter(places).map(async |(scope, place)| named(on, scope, &place, prefix).await).buffer_unordered(bound.get()).collect::<Vec<_>>();
+    let uploads = wanted.iter().filter_map(|daemon| uploaded(prefix, daemon, home).map(|upload| (daemon.scope, upload)));
+    let digesting = stream::iter(uploads).map(async |(scope, (copy, source))| {
+        let (copied, sourced) = future::join(digested(on, scope, &copy), digested(Endpoint::Here(SYSTEM), Scope::User, &source)).await;
         Validated::from(copied).map2(Validated::from(sourced), |held, stated| [(copy, held), (source, stated)])
     });
-    let (filed, digests) = future::join(filing, digesting.buffer_unordered(bound.get()).collect::<Vec<_>>()).await;
+    let pending = crate::recovery::pending(on, home, prefix);
+    let (filed, digests, pending) = future::join3(filing, digesting.buffer_unordered(bound.get()).collect::<Vec<_>>(), pending).await;
     let digests = digests.into_iter().collect::<Validated<Vec<_>, _>>();
     let digests = digests.map(|pairs| pairs.into_iter().flatten().filter_map(|(path, digest)| Some((path, digest?))).collect::<BTreeMap<_, _>>());
     let listing = async {
         let held = filed.into_iter().collect::<Validated<Vec<_>, _>>().ok()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
         let (loaded, nofile, offline) = match on {
-            Endpoint::Here(Os::Macos) => (launchd::observed(&prefix, bound).await?, None, BTreeSet::new()),
-            Endpoint::Here(Os::Linux) | Endpoint::Machine(_) => systemd::observed(on, home, &prefix, &held, bound).await?,
+            Endpoint::Here(Os::Macos) => (launchd::observed(prefix, bound).await?, None, BTreeSet::new()),
+            Endpoint::Here(Os::Linux) | Endpoint::Machine(_) =>
+                systemd::observed(on, home, prefix, &held, wanted.iter().any(|daemon| daemon.scope == Scope::User && daemon.limits.files.is_some())).await?,
         };
         Ok::<_, NEVec<SupervisorError>>((held, loaded, nofile, offline))
     };
-    let read = match listing.await {
+    let read = match Box::pin(listing).await {
         Ok(read) => Validated::Good(read),
         Err(errors) => Validated::Fail(errors),
     };
-    read.map2(digests, |(held, loaded, nofile, offline), digests| Observed { held, loaded, digests, nofile, offline }).ok()
+    let pending = match pending {
+        Ok(pending) => Validated::Good(pending),
+        Err(errors) => Validated::Fail(errors),
+    };
+    read.map3(digests, pending, |(held, loaded, nofile, offline), digests, pending| Observed { held, loaded, digests, nofile, offline, pending, remote: matches!(on, Endpoint::Machine(_)) }).ok()
 }
 
 pub async fn status(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<Shown, SupervisorError> {
@@ -379,11 +578,33 @@ pub async fn status(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<Shown,
     }
 }
 
-pub async fn observe_remote<K>(connection: &Connection, home: &Path, backend: &Name, environment: &Name, wanted: &[Daemon<K, Scope>], bound: NonZero<usize>) -> Result<Observed, NEVec<SupervisorError>> {
-    systemd::recovery::recover(connection, home, &prefixed(backend, environment), bound).await?;
-    observe(Endpoint::Machine(connection), home, backend, environment, wanted, bound).await
+pub async fn control(on: Endpoint<'_>, home: &Path, job: &JobKey, action: Control) -> Result<(), SupervisorError> {
+    match on {
+        Endpoint::Here(Os::Macos) => launchd::control(home, job, action).await,
+        Endpoint::Here(Os::Linux) | Endpoint::Machine(_) => systemd::control(on, job, action).await,
+    }
 }
 
-pub async fn apply_remote(connection: &Connection, home: &Path, name: &str, changes: &[Change], observed: &Observed) -> Result<(), NEVec<SupervisorError>> {
-    systemd::recovery::reconcile(connection, home, name, changes, &observed.loaded).await
+pub async fn logs(on: Endpoint<'_>, home: &Path, JobKey { name, scope }: &JobKey, tail: usize, follow: bool) -> Result<impl Stream<Item = Result<Bytes, SupervisorError>> + use<>, SupervisorError> {
+    let lines = tail.to_string();
+    let invocation = match os(on) {
+        Os::Macos => {
+            let mut called = command(on, *scope, "tail");
+            called.args(["-n", &lines]).args(follow.then_some("-F")).arg(EngineHome::new(*scope, home).path(Location::Log { name }));
+            called
+        }
+        Os::Linux => {
+            let unit = format!("{name}.service");
+            let selector = match scope {
+                Scope::User => "--user-unit",
+                Scope::System => "--unit",
+            };
+            let mut called = command(on, *scope, "journalctl");
+            called.args(["--no-pager", "--output=json", "--lines", &lines, selector, &unit]).args(follow.then_some("--follow"));
+            called
+        }
+    };
+    output(on, invocation).await
 }
+
+pub async fn recover(on: Endpoint<'_>, home: &Path, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<SupervisorError>> { crate::recovery::recover(on, home, prefix, bound).await }

@@ -1,21 +1,17 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytesize::{GB, GIB, MIB};
-use futures::{TryStreamExt, future};
+use futures::future;
 use oci_spec::image::Arch;
-use rsdo::ClientInfo;
-use rsdo::types::{AccountGetResponseAccountStatus, DropletsListType, SizesListResponseSizesItem, SizesListResponseSizesItemDiskInfoItemType};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
 use serde::Deserialize;
 use zirbana_document::provider::digitalocean::Server;
 
-use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, Storage};
-use crate::digitalocean::{account, catalog, team_id};
 use crate::account::Provider;
-use crate::error::{VendorsError, sdk};
-use crate::http::{client, collect_pages, pages, requested};
+use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, Storage};
+use crate::digitalocean::{Api, Region, endpoint};
+use crate::error::VendorsError;
+use crate::http::{client, collect_pages, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -23,7 +19,6 @@ use crate::http::{client, collect_pages, pages, requested};
 struct Limits {
     #[serde(rename = "resource_limits")]
     resources: Vec<Limit>,
-    links: Option<Links>,
 }
 
 #[derive(Deserialize)]
@@ -34,13 +29,57 @@ struct Limit {
 }
 
 #[derive(Deserialize)]
-struct Links {
-    pages: Option<Next>,
+struct Sizes {
+    sizes: Vec<Size>,
 }
 
 #[derive(Deserialize)]
-struct Next {
-    next: Option<String>,
+struct Regions {
+    regions: Vec<Region>,
+}
+
+#[derive(Deserialize)]
+struct Size {
+    slug: String,
+    available: bool,
+    regions: Vec<String>,
+    vcpus: u32,
+    memory: u64,
+    disk: u64,
+    architecture: Option<String>,
+    gpu_info: Option<Gpus>,
+    #[serde(default)]
+    disk_info: Vec<Disk>,
+    price_hourly: Option<Decimal>,
+    price_monthly: Option<Decimal>,
+}
+
+#[derive(Deserialize)]
+struct Gpus {
+    count: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Disk {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    size: Option<DiskSize>,
+}
+
+#[derive(Deserialize)]
+struct DiskSize {
+    unit: Option<String>,
+    amount: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Count {
+    meta: Total,
+}
+
+#[derive(Deserialize)]
+struct Total {
+    total: u64,
 }
 
 #[derive(Deserialize)]
@@ -71,21 +110,21 @@ struct CatalogPrice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn prices(size: &SizesListResponseSizesItem, v5: Option<&str>) -> Result<(Vec<Price>, Vec<String>), VendorsError> {
+async fn prices(size: &Size, v5: Option<&str>) -> Result<(Vec<Price>, Vec<String>), VendorsError> {
     let client = client()?;
     let (url, filters) = match v5 {
         Some(cpu) => (
-            "https://api.digitalocean.com/v2/catalog/product-groups/droplet-v5/skus",
+            endpoint(["catalog", "product-groups", "droplet-v5", "skus"])?,
             vec![format!("cpu_type={cpu}"), format!("vcpu={}", size.vcpus), format!("memory_gb={}", Decimal::from(size.memory) / Decimal::from(GIB / MIB)), format!("disk_gb={}", size.disk)],
         ),
-        None => ("https://api.digitalocean.com/v2/catalog/skus", vec![format!("size_slug={}", size.slug)]),
+        None => (endpoint(["catalog", "skus"])?, vec![format!("size_slug={}", size.slug)]),
     };
     let filters = filters.iter().map(|filter| ("filter", filter.as_str())).collect::<Vec<_>>();
     let provider = Provider::Digitalocean;
     Ok(collect_pages(provider, None, async |token: Option<String>| {
         let cursor = token.as_deref().map(|token| ("page_token", token));
         let query = filters.iter().copied().chain(cursor).collect::<Vec<_>>();
-        let page = requested::<CatalogPage>(provider, client.get(url).query(&query)).await?;
+        let page = requested::<CatalogPage>(provider, client.get(url.clone()).query(&query)).await?;
         let quotes = page
             .skus
             .into_iter()
@@ -110,51 +149,36 @@ async fn prices(size: &SizesListResponseSizesItem, v5: Option<&str>) -> Result<(
     .await)
 }
 
-pub async fn observe(server: &Server, token: &str) -> Result<Offering, VendorsError> {
+pub(super) async fn observe(server: &Server, api: &Api) -> Result<Offering, VendorsError> {
     let provider = Provider::Digitalocean;
-    let client = account(token)?;
-    let sizes = catalog(async |page, limit| {
-        let result = client.sizes_list(Some(page), Some(limit)).await.map_err(sdk(provider, "list Droplet sizes"))?.into_inner();
-        let next = result.links.and_then(|links| links.pages?.subtype_0?.next);
-        Ok((result.sizes, next))
-    });
-    let regions = catalog(async |page, limit| {
-        let result = client.regions_list(Some(page), Some(limit)).await.map_err(sdk(provider, "list Droplet regions"))?.into_inner();
-        let next = result.links.and_then(|links| links.pages?.subtype_0?.next);
-        Ok((result.regions, next))
-    });
-    let (sizes, regions, identity) = future::join3(sizes, regions, client.account_get()).await;
+    let sizes = api.list(["sizes"], [], |page: Sizes| page.sizes);
+    let regions = api.list(["regions"], [], |page: Regions| page.regions);
+    let (sizes, regions, identity) = future::join3(sizes, regions, api.account()).await;
     let size = sizes?.into_iter().find(|size| size.slug == server.size).ok_or_else(|| VendorsError::MissingOffering {
         provider,
         sku: server.size.clone(),
         location: "the Droplet size catalog".to_owned(),
     })?;
     let (kind, resource) = match &size.gpu_info {
-        None => (DropletsListType::Droplets, "droplet_count"),
-        Some(_) => (DropletsListType::Gpus, "droplet_gpu_count"),
+        None => ("droplets", "droplet_count"),
+        Some(_) => ("gpus", "droplet_gpu_count"),
     };
     let v5 = match size.slug.split_once('-').map(|(class, _)| class) {
         Some("s5") => Some("Shared"),
         Some("g5") => Some("Dedicated"),
         _ => None,
     };
-    let limits = async {
-        let mut url = reqwest::Url::parse(client.baseurl()).and_then(|base| base.join("v2/account/resource_limits")).map_err(sdk(provider, "address team resource limits"))?;
-        url.query_pairs_mut().append_pair("resources", resource);
-        let http = crate::http::client()?;
-        pages(provider, &http, Some(token), url, |page: &mut Limits| page.links.take()?.pages?.next).try_collect::<Vec<_>>().await
-    };
-    let droplets = client.droplets_list(None, None, Some(NonZero::<u64>::MIN), None, Some(kind));
+    let limits = api.list(["account", "resource_limits"], [("resources", resource)], |page: Limits| page.resources);
+    let query = [("type", kind), ("per_page", "1")];
+    let droplets = api.get::<Count>(["droplets"], &query);
     let (limits, droplets, prices) = future::join3(limits, droplets, prices(&size, v5)).await;
-    let team = identity.map(|result| result.into_inner().account).map_err(sdk(provider, "read team identity"));
-    let droplets = droplets.map_err(sdk(provider, "read the Droplet count"));
-    let errors = [regions.as_ref().err(), team.as_ref().err(), limits.as_ref().err(), droplets.as_ref().err()];
+    let errors = [regions.as_ref().err(), identity.as_ref().err(), limits.as_ref().err(), droplets.as_ref().err()];
     let errors = errors.into_iter().flatten().map(ToString::to_string);
-    let account = team.as_ref().ok().and_then(Option::as_ref);
-    let locked = account.is_some_and(|owner| matches!(owner.status, AccountGetResponseAccountStatus::Locked));
-    let scope = account.and_then(team_id).map(|id| QuotaScope { account: id.to_owned(), region: None });
-    let limit = limits.as_ref().ok().into_iter().flatten().flat_map(|page| &page.resources).find(|row| row.resource == resource).map(|row| row.maximum);
-    let used = droplets.as_ref().ok().and_then(|list| list.meta.total.try_into().ok());
+    let account = identity.as_ref().ok();
+    let locked = account.is_some_and(|owner| owner.status == "locked");
+    let scope = account.and_then(crate::digitalocean::Account::team).map(|id| QuotaScope { account: id.to_owned(), region: None });
+    let limit = limits.as_ref().ok().into_iter().flatten().find(|row| row.resource == resource).map(|row| row.maximum);
+    let used = droplets.as_ref().ok().map(|list| list.meta.total);
     let quota = scope.as_ref().zip(limit).zip(used).map(|((scope, limit), used)| Quota { scope: scope.clone(), name: resource.to_owned(), used, limit, required: 1 });
     let partial_quota = match (limit, used) {
         (Some(limit), None) => Some(format!("The {resource} limit is {limit}, usage unreported")),
@@ -167,7 +191,7 @@ pub async fn observe(server: &Server, token: &str) -> Result<Offering, VendorsEr
     if prices.is_empty() && v5.is_none() {
         let bundled = size.gpu_info.is_none();
         prices.extend([(size.price_hourly, Charge::Usage, Period::Hour), (size.price_monthly, Charge::Cap, Period::Month)].into_iter().filter_map(|(amount, charge, period)| {
-            let amount = Decimal::from_f32(amount)?;
+            let amount = amount?;
             (amount > Decimal::ZERO && (bundled || charge == Charge::Usage)).then(|| Price::public(size.slug.clone(), "USD".to_owned(), amount, charge, period))
         }));
     }
@@ -194,14 +218,14 @@ pub async fn observe(server: &Server, token: &str) -> Result<Offering, VendorsEr
             Place { location: Location::Region, id: id.clone(), availability: status }
         })
         .collect();
-    let gpus = size.gpu_info.map_or(Some(0), |gpu| gpu.count.and_then(|count| count.try_into().ok()));
-    let memory_bytes = u64::try_from(size.memory).ok().and_then(|mib| mib.checked_mul(MIB));
+    let gpus = size.gpu_info.map_or(Some(0), |gpu| gpu.count);
+    let memory_bytes = size.memory.checked_mul(MIB);
     let storage = size
         .disk_info
         .iter()
-        .find(|disk| matches!(disk.type_, Some(SizesListResponseSizesItemDiskInfoItemType::Boot | SizesListResponseSizesItemDiskInfoItemType::Local)))
+        .find(|disk| matches!(disk.kind.as_deref(), Some("boot" | "local")))
         .map_or_else(
-            || u64::try_from(size.disk).ok()?.checked_mul(GIB),
+            || size.disk.checked_mul(GIB),
             |disk| {
                 let capacity = disk.size.as_ref()?;
                 let unit = match capacity.unit.as_deref()? {
@@ -209,13 +233,13 @@ pub async fn observe(server: &Server, token: &str) -> Result<Offering, VendorsEr
                     unit if unit.eq_ignore_ascii_case("gb") => GB,
                     _ => return None,
                 };
-                u64::try_from(capacity.amount?).ok()?.checked_mul(unit)
+                capacity.amount?.checked_mul(unit)
             },
         )
         .map(Storage::Included);
-    let architectures = v5.map(|_| Arch::Amd64).into_iter().collect();
+    let architectures = vec![size.architecture.as_deref().map_or(Arch::Amd64, crate::capacity::architecture)];
     Ok(Offering {
-        hardware: Hardware { vcpus: size.vcpus.try_into().ok(), memory_bytes, gpus, architectures, ..Hardware::default() },
+        hardware: Hardware { vcpus: (size.vcpus > 0).then_some(size.vcpus), memory_bytes, gpus, architectures, ..Hardware::default() },
         quotas,
         unresolved,
         storage,

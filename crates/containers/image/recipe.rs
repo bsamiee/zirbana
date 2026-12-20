@@ -8,22 +8,24 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use serde::Serialize;
 use serde_json::Value;
-use zirbana_document::application::source::{Base, Crate, Dotnet, Package, SOURCE};
+use zirbana_document::application::source::{Base, Crate, Dotnet, Package};
 
-use crate::closure::{Closure, spell_path};
+use crate::closure::{Closure, join_within, spell_path};
+use crate::error::ImageError;
 use crate::snapshot::Snapshot;
 use crate::solve::hash;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const REPO: &str = "repo";
+pub(crate) const BUILD_INPUT: &str = "build-input";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub enum Build<'build> {
     Base { base: &'build Base, closure: &'build Closure, file: Option<(&'build str, &'build str)>, served: Option<&'build Path> },
-    Files { folder: &'build Path },
+    Files { folder: &'build Path, file: Option<(&'build str, &'build str)> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +87,7 @@ impl Build<'_> {
     #[must_use]
     pub fn inputs(&self) -> BTreeSet<PathBuf> {
         match self {
-            Self::Files { folder } => BTreeSet::from([PathBuf::from(spell_path(folder))]),
+            Self::Files { folder, file: _ } => BTreeSet::from([PathBuf::from(spell_path(folder))]),
             Self::Base { base, closure, .. } => {
                 let custom = match base {
                     Base::Node(Package { build, .. }) | Base::Python(Package { build, .. }) | Base::Rust(Crate { build, .. }) | Base::Dotnet(Dotnet { build, .. }) => build,
@@ -99,24 +101,40 @@ impl Build<'_> {
     }
 }
 
-impl From<&Build<'_>> for Dockerfile {
-    fn from(value: &Build<'_>) -> Self {
+impl TryFrom<&Build<'_>> for Dockerfile {
+    type Error = ImageError;
+
+    fn try_from(value: &Build<'_>) -> Result<Self, Self::Error> {
         const FILE_SERVER: &str = crate::closure::IMAGES.static_web_server;
         const OUT: &str = "/out";
-        #[expect(clippy::expect_used, reason = "Every shipped recipe supplies cataloged OCI references")]
-        let pinned = |reference: &str| reference.parse::<Reference>().expect("cataloged image");
+        let pinned = |reference: &str| reference.parse::<Reference>().map_err(|source| ImageError::Reference { image: reference.to_owned(), source });
         let cached = |mounts: &[&str], command: String| iter::once("RUN".to_owned()).chain(mounts.iter().map(|mount| format!("--mount=type=cache,target={mount}"))).chain([command]).join(" ");
         let packaged = |from: &str| format!("WORKDIR /app\n{}", copy("build", from, "."));
-        let written = |path: &str, text: &str| {
-            let longest = text.lines().filter_map(|line| line.strip_prefix("ZIRBANA")).filter(|rest| rest.bytes().all(|byte| byte == b'_')).map(|rest| rest.len() + 1).max();
-            let delimiter = format!("ZIRBANA{}", "_".repeat(longest.unwrap_or(0)));
-            let ending = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-            format!("RUN install -D -m 0644 /dev/stdin {} <<'{delimiter}'\n{text}{ending}{delimiter}", quote(path))
-        };
+        let write_source = |path: &str, text: &str| literal_file(text, |delimiter| format!("RUN install -D -m 0644 /dev/stdin {} <<'{delimiter}'", quote(path)));
         match *value {
-            Build::Files { folder } => {
-                let text = assembled([], FILE_SERVER, copy("src", &spell_path(folder), "/public"));
-                Self { text, builder_images: Vec::new(), target_images: vec![pinned(FILE_SERVER)] }
+            Build::Files { folder, file } => {
+                const PUBLIC: &str = "/public";
+                const RESOURCE: &str = "/resource";
+                let folder = join_within("", &spell_path(folder))?;
+                let generated = file
+                    .map(|(path, text)| {
+                        let path = PathBuf::from(join_within("", path)?);
+                        let relative = path.strip_prefix(&folder).ok().filter(|path| !path.as_os_str().is_empty()).ok_or_else(|| ImageError::Escapes { path: path.clone() })?;
+                        let destination = Path::new(PUBLIC).join(relative);
+                        let written = literal_file(text, |delimiter| format!("COPY --chmod=0644 <<'{delimiter}' {RESOURCE}"));
+                        Ok::<_, ImageError>((
+                            format!("FROM scratch AS generated\n{written}"),
+                            copy("generated", RESOURCE, destination.to_str().ok_or_else(|| ImageError::NonUtf8Path { path: destination.clone() })?),
+                        ))
+                    })
+                    .transpose()?;
+                let output = copy("src", &folder, PUBLIC);
+                let (stage, output) = match generated {
+                    Some((stage, written)) => (Some(stage), format!("{output}\n{written}")),
+                    None => (None, output),
+                };
+                let text = assembled(stage, FILE_SERVER, output);
+                Ok(Self { text, builder_images: Vec::new(), target_images: vec![pinned(FILE_SERVER)?] })
             }
             Build::Base { base, closure, file, served } => {
                 let (path, own, cache, env) = match base {
@@ -127,21 +145,16 @@ impl From<&Build<'_>> for Dockerfile {
                 let held = base.folder();
                 let (images, workdir) = (&closure.images, in_repo(&closure.root));
                 let normal = PathBuf::from(spell_path(path));
-                #[expect(clippy::expect_used, reason = "A closure roots at its app's folder or a folder above it")]
-                let app = normal.strip_prefix(&closure.root).expect("an app within its closure's root").display().to_string();
+                let app = normal.strip_prefix(&closure.root).map_err(|_| ImageError::Unlisted { folder: normal.clone(), root: PathBuf::from(&closure.root) })?.display().to_string();
                 let (folder, app, workdir) = (spell_path(&held), app.as_str(), workdir.as_str());
                 let recipe = match base {
                     Base::Node(_) => {
                         const STORE: &str = "/store";
-                        const PNPM: &str = "/usr/local/lib/pnpm";
                         let filter = if app.is_empty() { ".".to_owned() } else { quote(&format!("./{app}")).into_owned() };
                         let standalone = app.is_empty() && !closure.files.contains(&Path::new(&closure.root).join("pnpm-workspace.yaml").display().to_string());
                         let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
                         Recipe {
-                            prelude: closure.images.manager.as_ref().map(|manager| {
-                                let release = format!("https://github.com/pnpm/pnpm/releases/download/v{manager}/pnpm-linux-${{TARGETARCH/amd64/x64}}.tar.gz");
-                                format!("ARG TARGETARCH\nENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nADD --unpack=true {release} {PNPM}/\nRUN ln -s {PNPM}/pnpm /usr/local/bin/pnpm")
-                            }),
+                            prelude: closure.images.manager.as_ref().map(|manager| format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN npm install --global pnpm@{manager}")),
                             install: Some(cached(&[STORE], format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}"))),
                             build: Some(format!("pnpm --filter {filter} run --if-present build")),
                             package: Some(cached(&[STORE], format!("{package} --prefer-offline --store-dir {STORE}"))),
@@ -175,7 +188,13 @@ impl From<&Build<'_>> for Dockerfile {
                         Recipe {
                             native: true,
                             prelude: Some("ARG TARGETARCH".to_owned()),
-                            install: build.is_some().then(|| cached(PACKAGES, format!("dotnet restore {app} -a $TARGETARCH"))),
+                            install: Some(cached(
+                                PACKAGES,
+                                match build {
+                                    Some(_) => format!("dotnet restore {app} -a $TARGETARCH"),
+                                    None => format!("dotnet restore {app} -a $TARGETARCH -p:SelfContained=true"),
+                                },
+                            )),
                             mounts: PACKAGES,
                             build: Some(format!("dotnet publish {app} -a $TARGETARCH --self-contained -o {OUT}")),
                             output,
@@ -204,7 +223,7 @@ impl From<&Build<'_>> for Dockerfile {
                 };
                 let mounts = recipe.mounts.iter().copied().map(str::to_owned).chain(cache.iter().map(|cache| in_repo(&spell_path(cache))));
                 let mounts = mounts.map(|mount| format!("--mount=type=cache,target={}", quote(&mount)));
-                let stubs = closure.stubs.iter().map(|stub| written(&in_repo(stub), ""));
+                let stubs = closure.stubs.iter().map(|stub| write_source(&in_repo(stub), ""));
                 let refreshed = format!("find /{REPO} -type f -exec touch -- {{}} +");
                 let command = match (base, own.as_ref()) {
                     (Base::Rust(_), Some(args)) => {
@@ -219,10 +238,7 @@ impl From<&Build<'_>> for Dockerfile {
                     Some(served) => (FILE_SERVER, copy("build", &spell_path(&Path::new(&recipe.output).join(served)), "/public")),
                     None => (images.run, recipe.run),
                 };
-                let from = match recipe.native {
-                    true => format!("FROM --platform=$BUILDPLATFORM {} AS build", images.build),
-                    false => format!("FROM {} AS build", images.build),
-                };
+                let from = if recipe.native { format!("FROM --platform=$BUILDPLATFORM {} AS build", images.build) } else { format!("FROM {} AS build", images.build) };
                 let stage = iter::once(from)
                     .chain(recipe.prelude)
                     .chain([format!("WORKDIR {workdir}")])
@@ -230,21 +246,28 @@ impl From<&Build<'_>> for Dockerfile {
                     .chain(stubs)
                     .chain(recipe.install)
                     .chain(sources)
-                    .chain(file.map(|(generated, text)| written(&in_repo(&spell_path(Path::new(generated))), text)))
+                    .chain(file.map(|(generated, text)| write_source(&in_repo(&spell_path(Path::new(generated))), text)))
                     .chain(env.keys().map(|name| format!("ARG {name}")))
                     .chain(command.map(|command| iter::once("RUN".to_owned()).chain(mounts).chain([command]).join(" ")))
                     .chain(recipe.package.filter(|_| served.is_none()));
-                let builder_images = recipe.native.then(|| pinned(images.build)).into_iter().collect();
-                let target_images = iter::chain((!recipe.native).then(|| pinned(images.build)), [pinned(run)]).unique().collect();
-                Self { text: assembled(stage, run, last), builder_images, target_images }
+                let builder_images = recipe.native.then(|| pinned(images.build)).transpose()?.into_iter().collect();
+                let target_images = iter::chain((!recipe.native).then_some(images.build), [run]).unique().map(pinned).collect::<Result<_, _>>()?;
+                Ok(Self { text: assembled(stage, run, last), builder_images, target_images })
             }
         }
     }
 }
 
 fn assembled(stage: impl IntoIterator<Item = String>, run: &str, last: String) -> String {
-    let lines = iter::once(format!("FROM scratch AS src\nARG {SOURCE}\nADD ${{{SOURCE}}} /")).chain(stage).chain([format!("FROM {run}"), last]);
+    let lines = iter::once(format!("FROM scratch AS src\nCOPY --from={BUILD_INPUT} . /")).chain(stage).chain([format!("FROM {run}"), last]);
     format!("{}\n", lines.format("\n"))
+}
+
+fn literal_file(text: &str, instruction: impl FnOnce(&str) -> String) -> String {
+    let longest = text.lines().filter_map(|line| line.strip_prefix("ZIRBANA")).filter(|rest| rest.bytes().all(|byte| byte == b'_')).map(|rest| rest.len() + 1).max();
+    let delimiter = format!("ZIRBANA{}", "_".repeat(longest.unwrap_or(0)));
+    let ending = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    format!("{}\n{text}{ending}{delimiter}", instruction(&delimiter))
 }
 
 pub(crate) fn in_repo(path: &str) -> String { if path.is_empty() { format!("/{REPO}") } else { format!("/{REPO}/{path}") } }

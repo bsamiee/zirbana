@@ -26,6 +26,7 @@ create table zirbana.queue (
     senders     text[] not null default '{}',
     mark        bigint not null default 0,
     fired       timestamptz,
+    paused      boolean not null default false,
     check (receiver is null or senders = '{}')
 );
 
@@ -46,9 +47,14 @@ create table zirbana.job (
     visible_at    timestamptz not null,
     enqueued_at   timestamptz not null,
     finished_at   timestamptz,
+    dead_cause    zirbana.cause,
+    cancelled     boolean not null default false,
+    stream_group  text,
+    stream_position bigint,
     check ((delivery is null) = (lease_until is null)),
     check (state = 'waiting' or delivery is null),
-    check ((state = 'waiting') = (finished_at is null))
+    check ((state = 'waiting') = (finished_at is null)),
+    check ((state = 'dead') = (dead_cause is not null))
 );
 
 create table zirbana.settlement (
@@ -154,6 +160,7 @@ create table zirbana.log (
 create table zirbana.partition (
     stream   text not null,
     low      bigint not null,
+    high     bigint,
     relation regclass not null,
     primary key (stream, low)
 );

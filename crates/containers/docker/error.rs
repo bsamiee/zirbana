@@ -8,15 +8,14 @@ use std::process::ExitStatus;
 
 use bollard::errors::Error;
 use http::StatusCode;
-use http::header::HeaderName;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use shlex::QuoteError;
 use sysexits::ExitCode;
 use zirbana_document::error::Refusal;
 
-use crate::access::{GROUP, RELEASE, SCRIPT, SCRIPT_SHA256};
-use crate::endpoint::{allocated, outdated};
+use crate::access::GROUP;
+use crate::endpoint::{allocated, outdated, transport_error};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,6 +23,8 @@ use crate::endpoint::{allocated, outdated};
 pub enum Unready {
     #[display("it exited before its probe passed")]
     Exited,
+    #[display("Docker reports that it ran out of memory")]
+    OutOfMemory,
     #[display("Docker reports it is paused")]
     Paused,
     #[display("no readiness probe completed before the deadline")]
@@ -34,13 +35,6 @@ pub enum Unready {
     Unforwarded,
 }
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const STARTS: &str = cfg_select! {
-    target_os = "macos" => "`zirbana up` starts the engine's Linux guest, which runs Docker",
-    _ => "`sudo systemctl enable --now docker.socket` starts Docker",
-};
-
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -49,16 +43,6 @@ pub enum At {
     Here,
     #[display("in a container of `{_0}`")]
     Container(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub enum Call {
-    #[display("`{url}`")]
-    Fetch { url: &'static str },
-    #[display("port {port}")]
-    Probe { port: NonZero<u16> },
-    #[display("`{command}`")]
-    Command { command: String },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,8 +57,9 @@ pub enum Holder {
     Network(Option<String>),
     Endpoint(String),
     ForeignAttachment(String),
-    Bridge(Vec<&'static str>),
+    Bridge(NEVec<crate::network::Drift>),
     Volume,
+    VolumeAttachment(String),
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -85,7 +70,7 @@ pub enum GroupRefusal {
     Unlisted { user: String },
     #[error("this process already holds group `{GROUP}`, so running it again under `sg {GROUP}` reaches Docker no further")]
     Grouped,
-    #[error("`/etc/group` names group `{GROUP}` by an id that is no number")]
+    #[error("system group record for `{GROUP}` has an invalid ID")]
     Group(#[from] ParseIntError),
     #[error("a word of the command run again under `sg {GROUP}` holds a NUL byte, which no word of a shell holds")]
     Nul(#[from] QuoteError),
@@ -95,17 +80,32 @@ pub enum GroupRefusal {
 pub enum DockerError {
     #[error(transparent)]
     Docker(Error),
-    #[error(
-        "Docker answers an older API than this engine speaks, and `curl -fsSL {SCRIPT} -o install.sh && \
-         echo '{}  install.sh' | sha256sum -c && sudo sh install.sh --version {RELEASE}` installs Docker {RELEASE}, \
-         the release the engine pins",
-        hex::encode(SCRIPT_SHA256)
-    )]
+    #[error("Docker does not support Engine API {}", bollard::API_DEFAULT_VERSION)]
     Outdated { source: Error },
-    #[error("Docker holds loopback port {port} for another container, so it published none of this container's ports")]
+    #[error("Docker could not publish host port {port} because it is already allocated")]
     Allocated { port: NonZero<u16>, source: Error },
-    #[error("Docker answered of `{subject}` with no value its API requires")]
+    #[error("Docker returned no required value for `{subject}`")]
     Unanswered { subject: String },
+    #[error("Docker endpoint `{host}` does not select a local Unix socket")]
+    UnsupportedEndpoint { host: String },
+    #[error("Docker operation on `{subject}` timed out")]
+    TimedOut { subject: String, source: tokio::time::error::Elapsed },
+    #[error("Docker could not wait for container `{container}`")]
+    WaitFailed { container: String, source: Error },
+    #[error("Docker output from `{container}` exceeded {limit} bytes")]
+    OutputLimit { container: String, limit: usize },
+    #[error("Docker container `{name}` has no notify readiness transport")]
+    UnsupportedReadiness { name: String },
+    #[error("Docker changes have a dependency cycle among {resources:?}")]
+    DependencyCycle { resources: Vec<crate::rollout::Resource> },
+    #[error("Docker readiness receipt for `{name}` cannot be decoded")]
+    ReadinessRecord { name: String, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("Docker archive path `{path}` does not name a regular-file destination")]
+    InvalidContainerPath { path: String },
+    #[error("network namespace of `{container}` is shared and cannot attribute inbound activity")]
+    ActivityScope { container: String },
+    #[error("network namespace of `{container}` did not report a TCP socket table this engine can read")]
+    SocketObservation { container: String },
     #[error("Docker still reports `{subject}` after removal")]
     Present { subject: String },
     #[error("`{project}` has no fixture session owner")]
@@ -116,21 +116,19 @@ pub enum DockerError {
     SharedUpload { name: String, path: &'static str },
     #[error("Docker's archive of `{path}` in `{container}` holds no file")]
     Unarchived { container: String, path: String },
-    #[error("Docker's start time of `{container}` is no timestamp")]
-    Started { container: String, source: jiff::Error },
     #[error("Docker published a port of `{container}` that is no number")]
     Ported { container: String, source: ParseIntError },
     #[error("Docker published a port of `{container}` at an invalid address")]
     ForwardAddress { container: String, source: AddrParseError },
-    #[error("user id {uid} of this process names no user of `/etc/passwd`")]
+    #[error("user id {uid} of this process names no user in the system account database")]
     Nameless { uid: u32 },
     #[error("could not reach `{}`", socket.display())]
     Unreached { socket: PathBuf, source: io::Error },
-    #[error("no daemon answers `{}`: {STARTS}", socket.display())]
+    #[error("no Docker daemon answers `{}`", socket.display())]
     Stopped { socket: PathBuf },
     #[error("`{}` refuses this process", socket.display())]
     Denied { socket: PathBuf, source: GroupRefusal },
-    #[error("`{name}` is not ready by its `keep.ready`: {reason}")]
+    #[error("Docker container `{name}` is not ready: {reason}")]
     Unready { name: String, reason: Unready },
     #[error("`{command}` could not run")]
     Unrun { command: String, source: io::Error },
@@ -144,28 +142,30 @@ pub enum DockerError {
     Mismatch { url: &'static str, pinned: [u8; 32], found: [u8; 32] },
     #[error("`{url}` holds no `{member}`")]
     Unpacked { url: &'static str, member: &'static str },
-    #[error("{call} answered with no `{header}` this engine reads")]
-    Headerless { call: Call, header: HeaderName },
-    #[error("{call} got no whole answer")]
-    Sent { call: Call, source: reqwest::Error },
+    #[error("`{url}` got no whole answer")]
+    Sent { url: &'static str, source: reqwest::Error },
     #[error("the HTTPS client could not start")]
     Client(#[source] reqwest::Error),
     #[error(fmt = answered)]
-    Answered { call: Call, status: StatusCode, body: String },
-    #[error("{call} broke off before its answer ended")]
-    Exchange { call: Call, source: hyper::Error },
+    Answered { url: &'static str, status: StatusCode, body: String },
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
-    Ssh(#[from] zirbana_ssh::error::SshError),
+    Ssh(#[from] zirbana_ssh::SshError),
     #[error("home `{}` is {bytes} bytes, past the {longest} bytes Lima's guest sockets under `~/.zirbana/lima` allow", home.display())]
     Home { home: PathBuf, bytes: usize, longest: usize },
     #[error("Lima listed the engine's guest in a form the engine cannot read")]
     Listed(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("Lima instance `{}` has no runner at `{}`", instance.display(), runner.display())]
     GuestRunner { instance: PathBuf, runner: PathBuf },
+    #[error("the managed Lima guest is available on macOS only")]
+    GuestPlatform,
+    #[error("Lima is still installing guest `{instance}`")]
+    GuestInstalling { instance: &'static str },
     #[error("Lima edit failed: {failure}; restarting the guest failed: {restore}")]
     GuestRecovery { failure: Box<Self>, restore: Box<Self> },
+    #[error("{failure}; cleanup also failed: {cleanup}")]
+    Cleanup { failure: Box<Self>, cleanup: Box<Self> },
     #[error(fmt = holders)]
     Held(NEVec<Held>),
     #[error("Docker's `/version` answered no `Os` and `Arch`, the platform each pull and build names")]
@@ -191,10 +191,17 @@ pub enum DockerError {
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
     #[error("the store keeps no loopback port for {}", ports.iter().format(", "))]
-    Unported { ports: NEVec<zirbana_plan::connection::InstancePort> },
+    Unported { ports: NEVec<zirbana_document::catalog::InstancePort> },
 }
 
 impl DockerError {
+    pub(crate) fn cleaned<T>(result: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
+        match (result, cleanup) {
+            (Err(failure), Err(cleanup)) => Err(Self::Cleanup { failure: Box::new(failure), cleanup: Box::new(cleanup) }),
+            (result, cleanup) => result.and_then(|value| cleanup.map(|()| value)),
+        }
+    }
+
     pub(crate) fn ended(command: String, status: ExitStatus, said: &[u8]) -> Self {
         match (status.code(), status.signal()) {
             (Some(code), _) => Self::Exited { at: At::Here, command, status: i64::from(code), said: String::from_utf8_lossy(said).into_owned() },
@@ -204,7 +211,20 @@ impl DockerError {
 }
 
 impl From<Error> for DockerError {
-    fn from(value: Error) -> Self { classified(value, Self::Docker) }
+    fn from(value: Error) -> Self {
+        match value {
+            Error::DockerResponseServerError { status_code, message } if outdated(status_code, &message) => Self::Outdated { source: Error::DockerResponseServerError { status_code, message } },
+            Error::DockerResponseServerError { status_code, message } if let Some(port) = allocated(status_code, &message) =>
+                Self::Allocated { port, source: Error::DockerResponseServerError { status_code, message } },
+            Error::IOError { err } => match err.downcast::<Self>().map_err(io::Error::downcast::<zirbana_ssh::SshError>) {
+                Ok(carried) => carried,
+                Err(Ok(carried)) => Self::Ssh(carried),
+                Err(Err(other)) => transport_error(&other).unwrap_or(Self::Docker(Error::IOError { err: other })),
+            },
+            Error::HyperResponseError { err } => transport_error(&err).unwrap_or(Self::Docker(Error::HyperResponseError { err })),
+            unread => Self::Docker(unread),
+        }
+    }
 }
 
 impl From<DockerError> for NEVec<DockerError> {
@@ -214,7 +234,18 @@ impl From<DockerError> for NEVec<DockerError> {
 impl From<&DockerError> for ExitCode {
     fn from(value: &DockerError) -> Self {
         match value {
-            DockerError::Sent { call: _, source } if source.is_builder() => Self::Software,
+            DockerError::Sent { source, .. } if source.is_builder() => Self::Software,
+            DockerError::Docker(Error::DockerContextNotFoundError { .. })
+            | DockerError::GuestPlatform
+            | DockerError::UnsupportedEndpoint { .. }
+            | DockerError::UnsupportedReadiness { .. }
+            | DockerError::DependencyCycle { .. }
+            | DockerError::ActivityScope { .. }
+            | DockerError::Home { home: _, bytes: _, longest: _ }
+            | DockerError::InvalidSearchPath { path: _, source: _ }
+            | DockerError::Unretainable { name: _ }
+            | DockerError::SharedUpload { name: _, path: _ }
+            | DockerError::UnscopedFixture { project: _ } => Self::Config,
             DockerError::Client(_) | DockerError::Hash(_) | DockerError::Denied { socket: _, source: GroupRefusal::Nul(_) } => Self::Software,
             DockerError::Exited { at: At::Container(_), command: _, status: _, said: _ }
             | DockerError::Unread { file: _, source: _ }
@@ -224,41 +255,39 @@ impl From<&DockerError> for ExitCode {
             | DockerError::Refused(_)
             | DockerError::Unported { ports: _ } => Self::DataErr,
             DockerError::Docker(_)
+            | DockerError::WaitFailed { .. }
             | DockerError::Present { subject: _ }
             | DockerError::Outdated { source: _ }
             | DockerError::Stopped { socket: _ }
             | DockerError::Unready { name: _, reason: _ }
             | DockerError::Exited { at: At::Here, command: _, status: _, said: _ }
             | DockerError::Signalled { at: _, command: _, signal: _ }
-            | DockerError::Sent { call: _, source: _ }
-            | DockerError::Exchange { call: _, source: _ }
-            | DockerError::Answered { call: _, status: _, body: _ }
+            | DockerError::Sent { .. }
+            | DockerError::Answered { .. }
             | DockerError::Mismatch { url: _, pinned: _, found: _ }
             | DockerError::Unpacked { url: _, member: _ }
             | DockerError::GuestRunner { instance: _, runner: _ }
             | DockerError::GuestRecovery { failure: _, restore: _ } => Self::Unavailable,
-            DockerError::Allocated { port: _, source: _ } => Self::TempFail,
-            DockerError::DeadlineMoved { subject: _, deadline: _ } => Self::TempFail,
+            DockerError::Allocated { port: _, source: _ } | DockerError::GuestInstalling { .. } | DockerError::DeadlineMoved { subject: _, deadline: _ } | DockerError::TimedOut { .. } =>
+                Self::TempFail,
             DockerError::Unanswered { subject: _ }
+            | DockerError::SocketObservation { .. }
+            | DockerError::ReadinessRecord { .. }
+            | DockerError::OutputLimit { .. }
+            | DockerError::InvalidContainerPath { .. }
             | DockerError::Unarchived { container: _, path: _ }
-            | DockerError::Started { container: _, source: _ }
             | DockerError::Ported { container: _, source: _ }
             | DockerError::ForwardAddress { container: _, source: _ }
-            | DockerError::Headerless { call: _, header: _ }
             | DockerError::Listed(_)
             | DockerError::Platformless
             | DockerError::Addressed { container: _, address: _, source: _ }
             | DockerError::Counted { container: _, said: _, source: _ }
             | DockerError::Gateway(_) => Self::Protocol,
-            DockerError::Home { home: _, bytes: _, longest: _ }
-            | DockerError::InvalidSearchPath { path: _, source: _ }
-            | DockerError::Unretainable { name: _ }
-            | DockerError::SharedUpload { name: _, path: _ }
-            | DockerError::UnscopedFixture { project: _ } => Self::Config,
             DockerError::Nameless { uid: _ } => Self::NoUser,
             DockerError::Denied { socket: _, source: GroupRefusal::Unlisted { user: _ } | GroupRefusal::Grouped } => Self::NoPerm,
             DockerError::Denied { socket: _, source: GroupRefusal::Group(_) } => Self::OsFile,
             DockerError::Held(_) => Self::CantCreat,
+            DockerError::Cleanup { failure, .. } => Self::from(failure.as_ref()),
             DockerError::Unreached { socket: _, source } | DockerError::Unrun { command: _, source } | DockerError::Io(source) => source.kind().into(),
             DockerError::Ssh(source) => source.into(),
         }
@@ -267,23 +296,13 @@ impl From<&DockerError> for ExitCode {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn classified(source: Error, unclassified: impl FnOnce(Error) -> DockerError) -> DockerError {
-    match source {
-        Error::DockerResponseServerError { status_code, message } if outdated(status_code, &message) => DockerError::Outdated { source: Error::DockerResponseServerError { status_code, message } },
-        Error::DockerResponseServerError { status_code, message } if let Some(port) = allocated(status_code, &message) =>
-            DockerError::Allocated { port, source: Error::DockerResponseServerError { status_code, message } },
-        Error::IOError { err } => match err.downcast::<DockerError>().map_err(io::Error::downcast::<zirbana_ssh::error::SshError>) {
-            Ok(carried) => carried,
-            Err(Ok(carried)) => DockerError::Ssh(carried),
-            Err(Err(other)) => unclassified(Error::IOError { err: other }),
-        },
-        unread => unclassified(unread),
-    }
-}
-
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
-fn answered(call: &Call, status: &StatusCode, body: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if body.is_empty() { write!(formatter, "{call} answered {status}") } else { write!(formatter, "{call} answered {status}: {body}") }
+fn answered(url: &str, status: &StatusCode, body: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(formatter, "`{url}` answered {status}")?;
+    match body {
+        "" => Ok(()),
+        _ => write!(formatter, ": {body}"),
+    }
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
@@ -299,6 +318,7 @@ fn holders(names: &NEVec<Held>, formatter: &mut fmt::Formatter<'_>) -> fmt::Resu
             Holder::Endpoint(id) => return line(&format_args!("the network `{name}` has an endpoint held by container `{id}` outside this change")),
             Holder::ForeignAttachment(container) => return line(&format_args!("`{container}` is attached to network `{name}`, which this project does not own")),
             Holder::Bridge(fields) => return line(&format_args!("the project bridge `{name}` has incompatible settings for {}", fields.iter().format(", "))),
+            Holder::VolumeAttachment(id) => return line(&format_args!("volume `{name}` is attached to container `{id}`")),
             Holder::Volume => return line(&format_args!("the name `{name}` is held by a volume, which the engine did not make: remove it, and run again")),
         };
         let by = fmt::from_fn(|by| match id {

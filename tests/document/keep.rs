@@ -2,13 +2,15 @@ use core::num::NonZero;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
+use serde_json::{Value, json};
 use zirbana_document::definition::Document;
-use zirbana_document::error::{By, DocumentError, Field, Refusal, Subject};
+use zirbana_document::definition::DocumentError;
+use zirbana_document::error::{By, Field, Refusal, Subject};
 use zirbana_document::host::{Os, Scope, Supervisor};
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::measure::Duration;
 use zirbana_document::names::Name;
-use zirbana_document::process::{Attempts, Http, HttpPath, Keep, Probe, Ready, Restart, Start, Stop};
+use zirbana_document::process::{Attempts, Keep, Ready, Restart, Start, Stop};
 use zirbana_plan::placement::{Candidates, Placement, placed};
 use zirbana_plan::resources::{Resources, resolved};
 
@@ -60,7 +62,7 @@ fn placed_alone(document: &Document) -> Result<Result<Placement<Candidates, Cand
 
 fn refusals<T>(outcome: Result<T, NEVec<Refusal>>) -> Result<(), NEVec<Refusal>> {
     outcome.map(|_| ()).map_err(|mut refused| {
-        refused.sort_by_key(ToString::to_string);
+        refused.sort_by_key(|refusal| format!("{refusal:?}"));
         refused
     })
 }
@@ -71,7 +73,7 @@ fn unhonored(kind: Kind, name: &str, fields: &[Field], supervisor: Supervisor, w
     let subject = Box::new(thing(kind, name)?);
     let mut want =
         fields.iter().map(|field| Refusal::Unhonored { subject: subject.clone(), field: field.clone(), by: By::Supervisor(supervisor), within: Box::new(within.clone()) }).collect::<Vec<_>>();
-    want.sort_by_key(ToString::to_string);
+    want.sort_by_cached_key(|refusal| format!("{refusal:?}"));
     Ok(want)
 }
 
@@ -85,13 +87,9 @@ const fn kept(start: Start, restart: Restart) -> Keep<Start, Restart, NonZero<u1
 #[case::login(r#","keep":{"start":"login"}"#, &[Field::Start])]
 #[case::never_beside_the_default_boot(r#","keep":{"restart":"never"}"#, &[Field::Start])]
 #[case::count_beside_the_default_always(r#","keep":{"attempts":3}"#, &[Field::Attempts])]
-#[case::count_beside_on_failure_and_a_manual_start(r#","keep":{"start":"manual","restart":"on-failure","attempts":3}"#, &[])]
 #[case::notify(r#","keep":{"ready":"notify"}"#, &[Field::Ready])]
 #[case::request_naming_no_port_of_a_container_stating_none(r#","keep":{"ready":{"http":"/health"}}"#, &[Field::Ready])]
-#[case::command_probe_within_a_second(r#","keep":{"ready":{"exec":["true"],"within":"1s"}}"#, &[])]
-#[case::port_probe_within_part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, &[])]
-#[case::command_probe_within_105_days(r#","keep":{"ready":{"exec":["true"],"within":"105d"}}"#, &[])]
-#[case::signal_other_than_term(r#","keep":{"stop":{"signal":"INT"}}"#, &[])]
+#[case::independent_fields(r#","keep":{"start":"login","attempts":3,"ready":"notify"}"#, &[Field::Start, Field::Attempts, Field::Ready])]
 fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[Field], #[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let want = unhonored(Kind::Container, "search", faults, Supervisor::Docker, &Subject::Local)?;
     assert_eq!(refusals(resolved(&search(fields)?, system)), failing(want), "container fields {fields} on {system:?}");
@@ -99,26 +97,32 @@ fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fie
 }
 
 #[rstest]
-#[case::stable_by_default("", Start::Boot, Restart::Always)]
-#[case::expiring(r#","lifetime":{"expiring":{"time":"2d"}}"#, Start::Boot, Restart::Always)]
-#[case::ephemeral(r#","lifetime":"ephemeral""#, Start::Manual, Restart::Never)]
+#[case::stable_by_default("", "boot", "always", None, Value::Null, None)]
+#[case::expiring(r#","lifetime":{"expiring":{"time":"2d"}}"#, "boot", "always", None, Value::Null, None)]
+#[case::ephemeral(r#","lifetime":"ephemeral""#, "manual", "never", None, Value::Null, None)]
+#[case::counted_restart_and_stop_signal(r#","keep":{"start":"manual","restart":"on-failure","attempts":3,"stop":{"signal":"INT"}}"#, "manual", "on-failure", Some(3), Value::Null, Some("INT"))]
+#[case::short_tcp(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, "boot", "always", None, json!({"tcp":7700,"within":"500ms"}), None)]
+#[case::long_exec(r#","keep":{"ready":{"exec":["test","-e","/run/a b"],"within":"105d"}}"#, "boot", "always", None, json!({"exec":["test","-e","/run/a b"],"within":"2520h"}), None)]
 #[case::stable_with_a_stated_start_and_implicit_probe_port(
     r#","port":8743,"keep":{"start":"manual","ready":{"http":"/health?full=1","within":"PT3S"}}"#,
-    Start::Manual,
-    Restart::Always,
-    Some(Ready::Probe {
-        probe: Probe::Http(Http { port: const { NonZero::new(8743).unwrap() }, path: const { HttpPath::from_static("/health?full=1") } }),
-        within: Duration::from_secs(const { NonZero::new(3).unwrap() }),
-    })
+    "manual", "always", None, json!({"http":":8743/health?full=1","within":"3s"}), None
+)]
+#[case::explicit_probe_port_wins(
+    r#","port":8743,"keep":{"start":"manual","ready":{"http":":8744/health?full=0","within":"PT3S"}}"#,
+    "manual", "always", None, json!({"http":":8744/health?full=0","within":"3s"}), None
 )]
 fn container_policy_keeps_start_restart_and_the_resolved_probe(
     #[case] fields: &str,
-    #[case] start: Start,
-    #[case] restart: Restart,
-    #[case(default(None))] ready: Option<Ready<NonZero<u16>>>,
+    #[case] start: &str,
+    #[case] restart: &str,
+    #[case] attempts: Option<u32>,
+    #[case] ready: Value,
+    #[case] signal: Option<&str>,
 ) -> Result<(), Failure> {
     let Resources { containers, daemons: _, instances: _ } = resolved(&search(fields)?, Os::Linux).map_err(Failure::Resolved)?;
-    assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), vec![Keep { ready, ..kept(start, restart) }], "container fields {fields}");
+    let expected = json!({"start":start,"restart":restart,"attempts":attempts.map_or_else(|| json!("unlimited"), |n| json!(n)),"ready":ready,"stop":{"signal":signal,"within":"10s"}});
+    let got = containers.iter().map(|container| serde_json::to_value(&container.keep)).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(got, [expected], "container fields {fields}");
     Ok(())
 }
 
@@ -142,7 +146,11 @@ fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#
 fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_users(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Result<(), Failure> {
     let document = machine(&format!(r#","daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]"#))?;
     let Placement { resources: Resources { daemons, .. }, .. } = placed_alone(&document)?.map_err(Failure::Resolved)?;
-    assert_eq!(daemons.into_iter().map(|daemon| (daemon.scope, daemon.keep)).collect::<Vec<_>>(), vec![(scope, kept(start, Restart::OnFailure))], "daemon fields {fields}");
+    let got = daemons
+        .iter()
+        .map(|daemon| (daemon.id.name().as_ref(), daemon.scope, &daemon.keep, daemon.on.machines.iter().map(|machine| machine.name().as_ref()).collect::<Vec<_>>(), daemon.on.count()))
+        .collect::<Vec<_>>();
+    assert_eq!(got, [("sync", scope, &kept(start, Restart::OnFailure), vec!["web"], 1)], "daemon fields {fields}");
     Ok(())
 }
 
@@ -163,6 +171,7 @@ fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_us
 #[case::open_files_under_system_scope(r#","scope":"system","limits":{"files":4096}"#, &[Field::Files], &[])]
 #[case::open_files_under_user_scope(r#","limits":{"files":4096}"#, &[], &[])]
 #[case::after(r#","after":["daemon:net"]"#, &[Field::After], &[])]
+#[case::dependency_from_a_different_scope(r#","scope":"system","after":["daemon:net"]"#, &[Field::After], &[Field::After])]
 #[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &[Field::Logs])]
 #[case::every_field_launchd_refuses_at_once(
     r#","scope":"system","limits":{"memory":"1GiB","cpus":2,"files":4096},"keep":{"attempts":3,"ready":"notify","stop":{"signal":"HUP"}}"#,
@@ -185,7 +194,7 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(),
     let production = thing(Kind::Environment, "production")?;
     let mut want =
         [unhonored(Kind::Container, "search", &[Field::Start], Supervisor::Docker, &production)?, unhonored(Kind::Daemon, "sync", &[Field::Start], Supervisor::Systemd, &production)?].concat();
-    want.sort_by_key(ToString::to_string);
+    want.sort_by_cached_key(|refusal| format!("{refusal:?}"));
     assert_eq!(refusals(placed_alone(&machine(things)?)?), failing(want), "a container starting at login and a system daemon at login, its memory limit honored");
     Ok(())
 }

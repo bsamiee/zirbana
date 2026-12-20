@@ -1,17 +1,22 @@
+use core::assert_matches;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use serde_json::{Value, json};
+use zirbana_document::host::paths::EngineHome;
 use zirbana_document::host::{Os, Scope};
-use zirbana_plan::folder::EngineHome;
 use zirbana_supervisor::housekeeping::timer;
 use zirbana_supervisor::jobs::{File, Kind};
 
-use super::{home, local, rendered, sole};
+use super::{local, rendered, sole};
 
-pub(super) fn property_list(rendered: BTreeMap<PathBuf, File>) -> Result<Value, Box<dyn core::error::Error>> {
-    let [file] = rendered.into_values().collect::<Vec<_>>().try_into().map_err(|files: Vec<File>| format!("expected one property list, got {}", files.len()))?;
+pub(super) fn property_list(rendered: &BTreeMap<PathBuf, File>) -> Result<Value, Box<dyn core::error::Error>> {
+    let mut files = rendered.values();
+    let file = match (files.next(), files.next()) {
+        (Some(file), None) if file.kind == Kind::List => Ok(file),
+        _ => Err(format!("expected one property list, got {:?}", rendered.keys())),
+    }?;
     Ok(serde_json::to_value(plist::from_bytes::<plist::Dictionary>(&file.bytes)?)?)
 }
 
@@ -52,35 +57,52 @@ fn launchd_reads_a_job_with_its_scope_arguments_limits_and_lifecycle(#[case] row
         "ZirbanaLogsMaxSize":50_000_000, "ZirbanaLogsMaxFiles":1,
     });
     want.as_object_mut().ok_or("expected property list dictionary")?.extend(settings.as_object().ok_or("expected launchd overrides")?.clone());
-    assert_eq!(property_list(files)?, want, "{row}");
+    assert_eq!(property_list(&files)?, want, "{row}");
     Ok(())
 }
 
 // --- [TIMER] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::user(Scope::User, "/Users/dev/Library/LaunchAgents", "/Users/dev/.zirbana", &["--home", "/Users/dev"], json!(["Aqua","Background"]))]
-#[case::system(Scope::System, "/Library/LaunchDaemons", "/usr/local/sbin/zirbana", &["--system"], json!(["System"]))]
+#[case::user(
+    Scope::User, "/Users/d $v%1", "/Users/d $v%1/Library/LaunchAgents", "/Users/d $v%1/.zirbana", "/Users/d $v%1/.zirbana",
+    &["--home", "/Users/d $v%1"], json!(["Aqua","Background"])
+)]
+#[case::system(
+    Scope::System, "/Users/dev", "/Library/LaunchDaemons", "/usr/local/sbin/zirbana", "/var/lib/zirbana", &["--system"], json!(["System"])
+)]
 fn launchd_timer_runs_the_installed_engine_each_quarter_hour(
     #[case] scope: Scope,
+    #[case] home: &str,
     #[case] folder: &str,
     #[case] installed: &str,
+    #[case] data: &str,
     #[case] arguments: &[&str],
     #[case] session: Value,
 ) -> Result<(), Box<dyn core::error::Error>> {
-    let files = timer(Os::Macos, EngineHome::new(scope, home(Os::Macos)))?;
-    let path = files.keys().next().ok_or("timer path")?.clone();
-    let list = property_list(files)?;
+    let files = timer(Os::Macos, EngineHome::new(scope, Path::new(home)))?;
+    let (path, file) = files.first_key_value().ok_or("timer path")?;
+    assert_eq!(file.kind, Kind::List, "launchd timer for {scope:?}: {path:?}");
+    let list = property_list(&files)?;
     let label = list.get("Label").and_then(Value::as_str).ok_or("timer label")?;
-    assert_eq!(path, Path::new(folder).join(format!("{label}.plist")));
+    assert_eq!(path, &Path::new(folder).join(format!("{label}.plist")));
     let command = list.get("ProgramArguments").and_then(Value::as_array).ok_or("timer command")?;
     let binary = format!("{installed}/engine/{}/zirbana", env!("CARGO_PKG_VERSION"));
-    let ending = [binary.as_str(), "tend"].into_iter().chain(arguments.iter().copied()).map(|argument| json!(argument)).collect::<Vec<_>>();
-    assert!(command.ends_with(&ending), "timer command {command:?}");
-    assert_eq!((&command[0], &command[1], &command[3], &command[4]), (&json!("/bin/sh"), &json!("-c"), &json!(label), &json!(path)));
+    let (shell, mode, script, rest) = match command.as_slice() {
+        [shell, mode, script, rest @ ..] => Ok((shell, mode, script, rest)),
+        _ => Err(format!("timer command must pass arguments to its shell wrapper, got {command:?}")),
+    }?;
+    assert_eq!([shell, mode], [&json!("/bin/sh"), &json!("-c")], "{command:?}");
+    assert_matches!(script.as_str(), Some(body) if !body.is_empty(), "{command:?}");
+    let cleanup = [json!(label), json!(path), json!(format!("{data}/logs/{label}.log")), json!(format!("{data}/logs")), json!(data)];
     assert_eq!(
-        (list.get("LimitLoadToSessionType"), list.get("RunAtLoad").and_then(Value::as_bool), list.get("StartCalendarInterval")),
-        (Some(&session), Some(true), Some(&json!([{"Minute":0},{"Minute":15},{"Minute":30},{"Minute":45}]))),
+        rest,
+        cleanup.into_iter().chain([json!(binary), json!("tend")]).chain(arguments.iter().map(|argument| json!(argument))).collect::<Vec<_>>(),
+        "{scope:?} timer arguments and owned cleanup paths",
+    );
+    assert_eq!(
+        ["LimitLoadToSessionType", "RunAtLoad", "StartCalendarInterval", "StartInterval", "KeepAlive", "StandardOutPath", "StandardErrorPath"].map(|key| &list[key]),
+        [&session, &json!(true), &json!([{"Minute":0},{"Minute":15},{"Minute":30},{"Minute":45}]), &Value::Null, &Value::Null, &json!(format!("{data}/logs/{label}.log")), &json!(format!("{data}/logs/{label}.log"))],
         "timer for {scope:?}"
     );
     Ok(())

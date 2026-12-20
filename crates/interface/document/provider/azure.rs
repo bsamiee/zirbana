@@ -14,7 +14,7 @@ pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN], &[TENANT, CLIENT, SECRET]];
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AzureVirtualMachine", description = "An Azure virtual machine size in a subscription and location.")]
 pub struct VirtualMachine {
@@ -30,7 +30,7 @@ pub struct VirtualMachine {
     pub credential: Option<VariableName>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AzureLaunch", description = "Provision a virtual machine with a caller-selected image and network interface.")]
 pub struct Launch {
@@ -44,7 +44,7 @@ pub struct Launch {
     pub private: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AzureVmImage", description = "An Azure image resource ID or a version of a platform image.")]
 pub enum Image {

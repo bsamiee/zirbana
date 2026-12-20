@@ -1,73 +1,213 @@
-use redis::acl::Rule;
+use core::assert_matches;
+use core::net::Ipv4Addr;
+use core::num::NonZero;
+use core::time::Duration;
+use std::collections::BTreeMap;
+use core::error::Error;
+
+use futures::StreamExt;
+use redis::{ErrorKind, ToRedisArgs, ValueCodec, from_redis_value};
 use rstest::rstest;
 use secrecy::SecretString;
-use zirbana_shares::redis::{Access, Change, User, plan, rules};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_util::codec::Framed;
+use zirbana_shares::error::{Call, ShareFailure};
+use zirbana_shares::redis::{Change, Server, Users};
 
 const USER: &str = "portfolio_cache";
 const PASSWORD: &str = "Hq3Zt8Wm1Rk6Vx0Bn5Lp2Dy7Cf4Gs9Ja";
+const HASH: &str = "#1cef5cdbe426a9ae9e3afdc7e6f7e6d46af8f62a7ba2e51e93879992a81bb1b4";
+const COMMANDS: &str = "-@all +@read +@write +@hash +@connection +@transaction +@scripting +@pubsub -@dangerous \
+    -scan -randomkey -dbsize -pubsub -client|tracking -function -script +script|load +script|exists +info +time";
 
-fn acl_readback(prefix: &str) -> User {
-    User {
-        flags: vec![Rule::On],
-        passwords: vec![Rule::AddHashedPass("1cef5cdbe426a9ae9e3afdc7e6f7e6d46af8f62a7ba2e51e93879992a81bb1b4".to_owned())],
-        commands: vec![
-            Rule::AddCategory("all".to_owned()),
-            Rule::RemoveCategory("admin".to_owned()),
-            Rule::RemoveCategory("dangerous".to_owned()),
-            Rule::RemoveCommand("scan".to_owned()),
-            Rule::RemoveCommand("randomkey".to_owned()),
-            Rule::RemoveCommand("dbsize".to_owned()),
-            Rule::RemoveCommand("pubsub".to_owned()),
-            Rule::RemoveCommand("client|tracking".to_owned()),
-            Rule::RemoveCommand("function".to_owned()),
-            Rule::RemoveCommand("script|flush".to_owned()),
-            Rule::RemoveCommand("script|kill".to_owned()),
-            Rule::AddCommand("info".to_owned()),
-        ],
-        keys: vec![Rule::Pattern(prefix.to_owned())],
-        channels: vec![Rule::Channel(prefix.to_owned())],
-        databases: Some("db=0".to_owned()),
-        ..User::default()
-    }
-}
+fn granted(flags: &str, pattern: &str) -> String { format!("{flags} {HASH} ~{pattern} resetchannels &{pattern} {COMMANDS}") }
 
 #[rstest]
-#[case::prefix(USER, "portfolio_cache:*")]
-#[case::literal_glob_characters(r"worker[*]?\cache", r"worker\[\*\]\?\\cache:*")]
-fn access_rules_limit_keys_and_channels_to_the_literal_share_prefix(#[case] user: &str, #[case] pattern: &str) {
-    assert_eq!(rules(user, &SecretString::from(PASSWORD)), acl_readback(pattern), "ACL GETUSER rules for {user}");
-}
-
-#[rstest]
-#[case::matching(true, Some, None)]
-#[case::without_database_grants(true, |rules: User| Some(User { databases: None, ..rules }), None)]
-#[case::absent(true, |_| None, Some(Access::Set))]
-#[case::deleted(false, Some, Some(Access::Delete))]
-#[case::already_deleted(false, |_| None, None)]
-#[case::disabled_but_still_present(false, |rules: User| Some(User { flags: vec![Rule::Off], ..rules }), Some(Access::Delete))]
-#[case::disabled(true, |rules: User| Some(User { flags: vec![Rule::Off], ..rules }), Some(Access::Set))]
-#[case::password_added(true, |rules: User| Some(User {
-    passwords: rules.passwords.into_iter().chain([Rule::AddHashedPass("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned())]).collect(),
-    ..rules
-}), Some(Access::Set))]
-#[case::global_command_restored(true, |rules: User| Some(User {
-    commands: rules.commands.into_iter().filter(|rule| rule != &Rule::RemoveCommand("scan".to_owned())).collect(),
-    ..rules
-}), Some(Access::Set))]
-#[case::foreign_key_prefix(true, |rules: User| Some(User { keys: vec![Rule::Pattern("shop_cache:*".to_owned())], ..rules }), Some(Access::Set))]
-#[case::foreign_channel_prefix(true, |rules: User| Some(User { channels: vec![Rule::Channel("shop_cache:*".to_owned())], ..rules }), Some(Access::Set))]
-#[case::more_databases(true, |rules: User| Some(User { databases: Some("alldbs".to_owned()), ..rules }), Some(Access::Set))]
-#[case::role_added(true, |rules: User| Some(User { roles: vec!["operator".to_owned()], ..rules }), Some(Access::Set))]
-#[case::administrator_requested(true, |_| None, None, "default")]
-#[case::administrator_outside_the_declaration(false, Some, None, "default")]
-fn reconciliation_repairs_drift_and_retires_unrequested_users(
-    #[case] requested: bool,
-    #[case] observed: fn(User) -> Option<User>,
-    #[case] expected: Option<Access>,
-    #[case(default(USER))] user: &str,
-) {
+#[case::valkey(USER, "on", "portfolio_cache:*")]
+#[case::redis(USER, "on sanitize-payload", "portfolio_cache:*")]
+#[case::literal_glob_characters(r"worker[*]?\cache", "on", r"worker\[\*\]\?\\cache:*")]
+fn a_matching_user_keeps_its_password_and_literal_prefix(#[case] user: &str, #[case] flags: &str, #[case] pattern: &str) {
     let password = SecretString::from(PASSWORD);
-    let held = observed(acl_readback("portfolio_cache:*"));
-    let wanted = requested.then_some(&password);
-    assert_eq!(plan(user, wanted, held.as_ref()), expected.map(|access| Change { user: user.to_owned(), access }), "{user} {held:?}");
+    let expected = granted("on", pattern);
+    let observed = Users::new([format!("user {user} {}", granted(flags, pattern)).into_bytes(), b"user another on ~\xff -@all".to_vec()], &[]);
+    assert_eq!(observed.plan(user, Some(&password)), None);
+
+    let empty = Users::new([], &[]);
+    let Some(Change::Set { user: requested, rules, .. }) = empty.plan(user, Some(&password)) else { panic!("a missing {user} needs an ACL entry") };
+    assert_eq!(requested, user);
+    assert_eq!(rules.to_redis_args().join(&b' '), expected.into_bytes());
+}
+
+#[rstest]
+#[case::disabled(|line: String| line.replace(" on ", " off "))]
+#[case::another_password(|line: String| line.replace(HASH, &format!("{HASH} #e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")))]
+#[case::without_password(|line: String| line.replace(HASH, "nopass"))]
+#[case::skipped_payload_sanitization(|line: String| line.replace(" on ", " on skip-sanitize-payload "))]
+#[case::global_command_restored(|line: String| format!("{line} +scan"))]
+#[case::foreign_key_prefix(|line: String| line.replace("~portfolio_cache", "~shop_cache"))]
+#[case::foreign_channel_prefix(|line: String| line.replace("&portfolio_cache", "&shop_cache"))]
+#[case::limited_database(|line: String| line.replace(" -@all", " db=1 -@all"))]
+#[case::selector_added(|line: String| format!("{line} (~shop_cache:* resetchannels -@all +get)"))]
+#[case::role_added(|line: String| format!("{line} role=operator"))]
+fn a_changed_user_is_restored_to_the_declaration(#[case] drift: fn(String) -> String) {
+    let expected = granted("on", "portfolio_cache:*");
+    let line = drift(format!("user {USER} {expected}"));
+    let users = Users::new([line.into_bytes()], &[]);
+    let Some(Change::Set { user, rules, .. }) = users.plan(USER, Some(&SecretString::from(PASSWORD))) else { panic!("drift needs a replacement ACL entry") };
+    assert_eq!(user, USER);
+    assert_eq!(rules.to_redis_args().join(&b' '), expected.into_bytes());
+}
+
+#[test]
+fn observed_time_series_discovery_commands_are_removed_in_acl_order() {
+    let base = granted("on", "portfolio_cache:*");
+    let entry = |rules: &str| format!("user {USER} {rules}").into_bytes();
+    let commands = ["ts.mrevrange", "TS.GET", "TS.QUERYLABELS", "ts.queryindex_preview", "ts.mrange", "TS.QUERYINDEX", "ts.mget"].map(str::to_owned);
+    let password = SecretString::from(PASSWORD);
+    let redis = Users::new([entry(&base)], &commands);
+    let Some(Change::Set { rules, .. }) = redis.plan(USER, Some(&password)) else { panic!("the ACL must account for installed time series discovery commands") };
+    let restricted = format!("{base} -ts.queryindex -ts.querylabels -ts.mget -ts.mrange -ts.mrevrange");
+    assert_eq!(rules.to_redis_args().join(&b' '), restricted.as_bytes());
+    assert_eq!(Users::new([entry(&restricted)], &commands).plan(USER, Some(&password)), None);
+    assert_eq!(Users::new([entry(&base)], &[]).plan(USER, Some(&password)), None);
+}
+
+#[test]
+fn retirement_keeps_the_administrator_roles_and_other_user_names() {
+    let lines = [b"user default on nopass ~* &* +@all".to_vec(), b"role portfolio_cache -@all".to_vec(), b"user portfolio_cache_archive on nopass ~* &* +@all".to_vec()];
+    let role_and_neighbor = Users::new(lines.clone(), &[]);
+    assert_eq!(role_and_neighbor.plan(USER, None), None);
+    assert_eq!(role_and_neighbor.plan("default", None), None);
+    assert_eq!(role_and_neighbor.plan("default", Some(&SecretString::from(PASSWORD))), None);
+
+    let users = Users::new(lines.into_iter().chain([b"user portfolio_cache off -@all".to_vec()]), &[]);
+    assert_matches!(users.plan(USER, None), Some(Change::Delete { user, .. }) if user == USER);
+}
+
+// --- [REDIS TRANSACTIONS] ----------------------------------------------------------------
+
+async fn request(peer: &mut Framed<TcpStream, ValueCodec>) -> Result<Vec<String>, Box<dyn Error>> { Ok(from_redis_value(peer.next().await.expect("Redis client closed before sending a command")?)?) }
+
+async fn login(listener: &TcpListener) -> Result<Framed<TcpStream, ValueCodec>, Box<dyn Error>> {
+    let mut peer = Framed::new(listener.accept().await?.0, ValueCodec::default());
+    assert_eq!(request(&mut peer).await?, ["AUTH", "default", PASSWORD]);
+    for property in ["LIB-NAME", "LIB-VER"] {
+        assert_matches!(request(&mut peer).await?.as_slice(), [client, setinfo, key, _] if client == "CLIENT" && setinfo == "SETINFO" && key == property);
+    }
+    Ok(peer)
+}
+
+async fn batch(peer: &mut Framed<TcpStream, ValueCodec>, changes: bool, reply: &[u8]) -> Result<(), Box<dyn Error>> {
+    assert_eq!(request(peer).await?, ["MULTI"]);
+    peer.get_mut().write_all(b"+OK\r\n").await?;
+    if changes {
+        let set = request(peer).await?;
+        assert_eq!(set[..4], ["ACL", "SETUSER", USER, "reset"]);
+        assert_eq!(set[4..].join(" "), granted("on", "portfolio_cache:*"));
+        peer.get_mut().write_all(b"+QUEUED\r\n").await?;
+        assert_eq!(request(peer).await?, ["ACL", "DELUSER", "old_cache"]);
+        peer.get_mut().write_all(b"+QUEUED\r\n").await?;
+    }
+    assert_eq!(request(peer).await?, ["ACL", "SAVE"]);
+    peer.get_mut().write_all(b"+QUEUED\r\n").await?;
+    assert_eq!(request(peer).await?, ["EXEC"]);
+    peer.get_mut().write_all(reply).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_acl_command_and_durability_have_independent_outcomes() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = NonZero::new(listener.local_addr()?.port()).expect("assigned Redis port");
+    let password = SecretString::from(PASSWORD);
+    let budget = Duration::from_secs(3);
+    let served = async {
+        let mut peer = login(&listener).await?;
+        peer.get_mut().write_all(b"+OK\r\n+OK\r\n+OK\r\n").await?;
+        let entries = b"*2\r\n$24\r\nuser old_cache off -@all\r\n$22\r\nuser foreign\xff on -@all\r\n";
+        let mut observation = BTreeMap::from([(["ACL", "LIST"].map(str::to_owned).to_vec(), entries.as_slice()), (["COMMAND", "LIST", "FILTERBY", "PATTERN", "ts.*"].map(str::to_owned).to_vec(), b"*0\r\n".as_slice())]);
+        for _ in 0..observation.len() {
+            let requested = request(&mut peer).await?;
+            let answer = observation.remove(&requested).unwrap_or_else(|| panic!("unexpected Redis observation request {requested:?}"));
+            peer.get_mut().write_all(answer).await?;
+        }
+        batch(&mut peer, true, b"*3\r\n-ERR Error in ACL SETUSER modifier\r\n:1\r\n+OK\r\n").await?;
+        batch(&mut peer, true, b"*3\r\n+OK\r\n:0\r\n-ERR There was an error trying to save the ACLs\r\n").await?;
+        batch(&mut peer, false, b"*1\r\n+OK\r\n").await?;
+        assert_eq!(request(&mut peer).await?, ["MULTI"]);
+        peer.get_mut().write_all(b"+OK\r\n").await?;
+        assert_eq!(request(&mut peer).await?, ["ACL", "SAVE"]);
+        peer.get_mut().write_all(b"-NOPERM this user has no permissions to run the 'acl|save' command\r\n").await?;
+        assert_eq!(request(&mut peer).await?, ["EXEC"]);
+        peer.get_mut().write_all(b"-EXECABORT Transaction discarded because of previous errors.\r\n").await?;
+        batch(&mut peer, false, b"*0\r\n").await
+    };
+    let applied = async {
+        let server = Server::connect(port, &password, budget).await?;
+        let observed = server.observe().await?;
+        let changes = [observed.plan(USER, Some(&password)).expect("missing grant"), observed.plan("old_cache", None).expect("held user")];
+        let first = server.apply(&changes).await?;
+        assert_matches!(first.users.as_slice(), [(user, Err(ShareFailure::Redis { call: Call::Redis { user: subject, command: "ACL SETUSER" }, source })), ("old_cache", Ok(()))]
+            if *user == USER && subject == USER && source.code() == Some("ERR") && source.detail() == Some("Error in ACL SETUSER modifier"));
+        first.saved?;
+
+        let second = server.apply(&changes).await?;
+        assert_matches!(second.users.as_slice(), [(USER, Ok(())), ("old_cache", Ok(()))]);
+        assert_matches!(second.saved, Err(ShareFailure::Redis { call: Call::Redis { user, command: "ACL SAVE" }, source })
+            if user == "default" && source.code() == Some("ERR") && source.detail() == Some("There was an error trying to save the ACLs"));
+
+        let retried = server.apply(&[]).await?;
+        assert!(retried.users.is_empty());
+        retried.saved?;
+
+        assert_matches!(server.apply(&[]).await, Err(ShareFailure::Redis { call: Call::Redis { user, command: "EXEC" }, source })
+            if user == "default" && source.code() == Some("EXECABORT") && source.clone().into_server_errors().is_some_and(|errors| matches!(errors.as_ref(), [(0, error)]
+                if error.code() == "NOPERM" && error.details() == Some("this user has no permissions to run the 'acl|save' command"))));
+        assert_matches!(server.apply(&[]).await, Err(ShareFailure::Redis { call: Call::Redis { user, command: "EXEC" }, source })
+            if user == "default" && source.kind() == ErrorKind::UnexpectedReturnType);
+        Ok::<(), Box<dyn Error>>(())
+    };
+    timeout(budget, async { tokio::try_join!(served, applied) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_supplied_deadline_bounds_authentication_and_later_replies() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = NonZero::new(listener.local_addr()?.port()).expect("assigned Redis port");
+    let password = SecretString::from(PASSWORD);
+    let budget = Duration::from_millis(80);
+    let watchdog = Duration::from_millis(400);
+    let (outcome, silent) = timeout(watchdog, async { tokio::join!(Server::connect(port, &password, budget), login(&listener)) }).await?;
+    let silent = silent?;
+    assert_matches!(outcome, Err(ShareFailure::Redis { call: Call::Probe { port: subject }, source }) if subject == port && source.is_timeout());
+    drop(silent);
+
+    let refused = async {
+        let mut peer = login(&listener).await?;
+        peer.get_mut().write_all(b"-WRONGPASS invalid username-password pair or user is disabled.\r\n+OK\r\n+OK\r\n").await?;
+        Ok::<_, Box<dyn Error>>(peer)
+    };
+    let (outcome, peer) = timeout(watchdog, async { tokio::join!(Server::connect(port, &password, budget), refused) }).await?;
+    drop(peer?);
+    assert_matches!(outcome, Err(ShareFailure::Redis { call: Call::Redis { user, command: "AUTH" }, source })
+        if user == "default" && source.kind() == ErrorKind::AuthenticationFailed && source.code() == Some("WRONGPASS"));
+
+    let withheld = async {
+        let mut peer = login(&listener).await?;
+        peer.get_mut().write_all(b"+OK\r\n+OK\r\n+OK\r\n").await?;
+        assert_eq!(request(&mut peer).await?, ["MULTI"]);
+        peer.get_mut().write_all(b"+OK\r\n").await?;
+        assert_eq!(request(&mut peer).await?, ["ACL", "SAVE"]);
+        peer.get_mut().write_all(b"+QUEUED\r\n").await?;
+        assert_eq!(request(&mut peer).await?, ["EXEC"]);
+        Ok::<_, Box<dyn Error>>(peer)
+    };
+    let applied = async { Server::connect(port, &password, budget).await?.apply(&[]).await };
+    let (outcome, peer) = timeout(watchdog, async { tokio::join!(applied, withheld) }).await?;
+    let _peer = peer?;
+    assert_matches!(outcome, Err(ShareFailure::Redis { call: Call::Redis { user, command: "EXEC" }, source }) if user == "default" && source.is_timeout());
+    Ok(())
 }

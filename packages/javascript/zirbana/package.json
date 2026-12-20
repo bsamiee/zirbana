@@ -18,7 +18,8 @@
     "zirbana": "dist/engine.js"
   },
   "files": [
-    "dist"
+    "dist/**/*.js",
+    "dist/**/*.d.ts"
   ],
   "exports": {
     ".": "./dist/generated/zirbana.js",

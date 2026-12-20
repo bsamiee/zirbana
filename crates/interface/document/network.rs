@@ -4,23 +4,26 @@ use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::{IpNet, Ipv4Net};
-use nonempty_collections::{NEBTreeSet, NEVec};
+use itertools::Itertools;
+use nonempty_collections::NEBTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::definition::{duplicates, unhonored};
-use crate::machine::{ProviderLocation, ProviderScope};
 use crate::contract::{Role, builder};
+use crate::definition::{duplicates, unhonored};
 use crate::environment::Environment;
 use crate::error::{By, Field, Refusal, Subject};
 use crate::identity::{Id, Kind};
-use crate::machine::Capacity;
-use crate::names::{Name, VariableName};
-use crate::provider::{aws, azure, digitalocean, google, tailscale};
+use crate::names::VariableName;
+use crate::provider::tailscale;
+
+pub mod vpc;
+
+use self::vpc::NetworkProvider;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(description = "Private access over an existing overlay. Independent of cloud and container networking.")]
 pub enum Network {
@@ -59,99 +62,6 @@ impl fmt::Display for Network {
             Self::Tailscale { tailnet, .. } => write!(f, "Tailscale {tailnet}"),
             Self::Netbird { endpoint, .. } => write!(f, "NetBird {}", endpoint.origin().ascii_serialization()),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = Role::Builder { name: "vpc", module: "zirbana", positional: vec!["name", "blocks"] })]
-pub struct VirtualNetwork {
-    pub name: Name,
-    #[schemars(with = "Vec<IpNet>", length(min = 1), description = "Disjoint IPv4 or IPv6 CIDR blocks in this routing domain.")]
-    pub blocks: NEVec<IpNet>,
-    #[serde(default)]
-    pub subnets: Vec<Subnet>,
-    #[schemars(description = "Other networks in this environment with an explicit peering relationship. One declaration owns each pair.")]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub peers: Vec<Name>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<NetworkProvider>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "The provider, account and location of a private network. Supply an existing network ID to adopt it.")]
-pub enum NetworkProvider {
-    #[serde(rename = "aws.vpc", rename_all = "camelCase")]
-    #[schemars(transform = builder(&["region"]))]
-    Aws {
-        region: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        existing: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        credential: Option<VariableName>,
-    },
-    #[serde(rename = "azure.virtualNetwork", rename_all = "camelCase")]
-    #[schemars(transform = builder(&["subscription", "resourceGroup", "region"]))]
-    Azure {
-        subscription: String,
-        resource_group: String,
-        region: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        existing: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        credential: Option<VariableName>,
-    },
-    #[serde(rename = "digitalocean.vpc", rename_all = "camelCase")]
-    #[schemars(transform = builder(&["region"]))]
-    Digitalocean {
-        region: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        existing: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        credential: Option<VariableName>,
-    },
-    #[serde(rename = "google.vpc", rename_all = "camelCase")]
-    #[schemars(transform = builder(&["project"]))]
-    Google {
-        project: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        existing: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        credential: Option<VariableName>,
-    },
-}
-
-impl NetworkProvider {
-    #[must_use]
-    pub const fn credential(&self) -> &'static [&'static [&'static str]] {
-        match self {
-            Self::Aws { .. } => aws::CREDENTIAL,
-            Self::Azure { .. } => azure::CREDENTIAL,
-            Self::Digitalocean { .. } => digitalocean::CREDENTIAL,
-            Self::Google { .. } => google::CREDENTIAL,
-        }
-    }
-
-    #[must_use]
-    pub const fn credential_scope(&self) -> Option<&VariableName> {
-        match self {
-            Self::Aws { credential, .. } | Self::Azure { credential, .. } | Self::Digitalocean { credential, .. } | Self::Google { credential, .. } => credential.as_ref(),
-        }
-    }
-
-    #[must_use]
-    pub fn hosts(&self, capacity: &Capacity) -> bool {
-        capacity.provider_scope().is_some_and(|ProviderScope { credential, location }| {
-            self.credential_scope() == credential
-                && match (self, location) {
-                    (Self::Aws { region, .. }, ProviderLocation::Aws { region: machine, .. }) => region == machine,
-                    (Self::Azure { subscription, region, .. }, ProviderLocation::Azure { subscription: owner, region: machine, .. }) => subscription == owner && region.eq_ignore_ascii_case(machine),
-                    (Self::Digitalocean { region, .. }, ProviderLocation::Digitalocean { region: machine }) => machine == Some(region.as_str()),
-                    (Self::Google { project, .. }, ProviderLocation::Google { project: owner, .. }) => project == owner,
-                    _ => false,
-                }
-        })
     }
 }
 
@@ -209,12 +119,12 @@ pub struct Nat {
 
 pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
     let within = Subject::from(&environment.id);
-    let machines = environment.machines.iter().map(|machine| &machine.id).collect::<BTreeSet<_>>();
+    let machines = crate::definition::Occurrences::new(environment.machines.iter().map(|machine| (&machine.id, machine)));
     let names = environment.networks.iter().map(|network| Subject::Network(network.name.clone()));
     let repeated = duplicates(names, within.clone());
     let topology = environment.networks.iter().map(|network| (&network.name, network)).collect::<BTreeMap<_, _>>();
     let links = environment.networks.iter().flat_map(|network| network.peers.iter().map(move |peer| (network, peer)));
-    let peer_faults = links.clone().flat_map(|(network, peer)| {
+    let peer_faults = links.clone().unique_by(|(network, peer)| (&network.name, *peer)).flat_map(|(network, peer)| {
         let subject = Subject::Network(network.name.clone());
         let refused = |by| unhonored(subject.clone(), Field::On, by, &within);
         let Some(remote) = topology.get(peer).filter(|_| network.name != *peer) else {
@@ -228,7 +138,7 @@ pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
             _ => false,
         };
         let overlap = network.blocks.iter().flat_map(|local| remote.blocks.iter().filter(move |remote| local.contains(*remote) || remote.contains(local)).map(|remote| refused(By::Overlap(*remote))));
-        (!compatible).then(|| refused(By::Provider)).into_iter().chain(overlap).collect::<Vec<_>>()
+        (!compatible).then(|| refused(By::PeeringProvider)).into_iter().chain(overlap).collect::<Vec<_>>()
     });
     let peers = crate::error::grouped::<_, _, Vec<_>>(links.map(|(network, peer)| {
         let name = &network.name;
@@ -251,35 +161,53 @@ pub(crate) fn broken(environment: &Environment) -> Vec<Refusal> {
         let private = network.subnets.iter().flat_map(|subnet| {
             let cidr = subnet.cidr;
             let members = subnet.machines.iter().collect::<BTreeSet<_>>();
-            let unknown = members.difference(&machines).map(|&id| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(id), within: Box::new(within.clone()) });
+            let unknown = members.iter().filter_map(|&id| match machines.get(id) {
+                crate::definition::Lookup::Missing => Some(Refusal::Unresolved { subject: subject.clone(), names: Subject::from(id), within: Box::new(within.clone()) }),
+                crate::definition::Lookup::Found(machine) if network.provider.as_ref().is_some_and(|provider| !provider.hosts(&machine.capacity)) =>
+                    Some(unhonored(Subject::from(id), Field::Prefix(cidr), By::NetworkMember, &within)),
+                _ => None,
+            });
             let covered = blocks.contains(&cidr.trunc()) || parents(cidr).any(|block| blocks.contains(&block));
             let outside = (!covered).then(|| refuse(cidr, By::Outside));
             let collisions = duplicates(subnet.machines.iter().map(Subject::from).chain(subnet.routes.iter().map(|route| Subject::Prefix(route.to))), Subject::Prefix(cidr));
             let routes = subnet.routes.iter().flat_map(|StaticRoute { to, via }| {
-                let missing = match network.provider {
-                    Some(NetworkProvider::Aws { .. } | NetworkProvider::Azure { .. } | NetworkProvider::Google { .. }) =>
-                        (!gateways.get(via).is_some_and(|subnets| subnets.len() == 1 && !subnets.contains(&cidr))).then(|| subject.clone()),
-                    Some(NetworkProvider::Digitalocean { .. }) | None => (!members.contains(via)).then_some(Subject::Prefix(cidr)),
+                let gateway = match (&network.provider, gateways.get(via)) {
+                    (Some(NetworkProvider::Aws { .. } | NetworkProvider::Azure { .. } | NetworkProvider::Google { .. }), Some(membership)) =>
+                        (membership.len() != 1 || membership.contains(&cidr)).then(|| unhonored(Subject::Prefix(to.trunc()), Field::Gateway, By::GatewaySubnet, &within)),
+                    (Some(NetworkProvider::Aws { .. } | NetworkProvider::Azure { .. } | NetworkProvider::Google { .. }), None) =>
+                        Some(Refusal::Unresolved { subject: Subject::Prefix(to.trunc()), names: Subject::from(via), within: Box::new(subject.clone()) }),
+                    (Some(NetworkProvider::Digitalocean { .. }) | None, _) =>
+                        (!members.contains(via)).then(|| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(via), within: Box::new(Subject::Prefix(cidr)) }),
                 };
-                [
-                    prefix(*to),
-                    (to.addr().is_ipv4() != cidr.addr().is_ipv4()).then(|| refuse(*to, By::AddressFamily(cidr))),
-                    cidr.contains(to).then(|| refuse(*to, By::Connected(cidr))),
-                    missing.map(|within| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(via), within: Box::new(within) }),
-                ]
-                .into_iter()
-                .flatten()
+                [prefix(*to), (to.addr().is_ipv4() != cidr.addr().is_ipv4()).then(|| refuse(*to, By::AddressFamily(cidr))), cidr.contains(to).then(|| refuse(*to, By::Connected(cidr))), gateway]
+                    .into_iter()
+                    .flatten()
             });
-            let nat = subnet.nat.as_ref().and_then(|nat| {
+            let nat = subnet.nat.as_ref().into_iter().flat_map(|nat| {
+                let target = Subject::Prefix(cidr.trunc());
+                let refuse_nat = |field, by| unhonored(target.clone(), field, by, &within);
                 let possible = match &network.provider {
                     Some(NetworkProvider::Aws { .. }) => nat.size.is_none() && (nat.existing.is_some() || nat.uplink.is_some()),
                     Some(NetworkProvider::Digitalocean { .. }) => nat.existing.is_some() || nat.size.is_some(),
                     Some(NetworkProvider::Azure { .. } | NetworkProvider::Google { .. }) => nat.size.is_none() && nat.uplink.is_none(),
                     None => false,
                 };
-                let valid_uplink = nat.uplink.is_none_or(|uplink| IpNet::V4(uplink) != cidr && subnets.contains(&IpNet::V4(uplink)));
-                let duplicate_default = subnet.routes.iter().any(|route| route.to.prefix_len() == 0);
-                (cidr.addr().is_ipv6() || !possible || !valid_uplink || duplicate_default).then(|| refuse(cidr, By::Provider))
+                let uplink = nat.uplink.and_then(|uplink| {
+                    let canonical = IpNet::V4(uplink.trunc());
+                    match IpNet::V4(uplink) {
+                        found if found != canonical => Some(By::HostBits(canonical)),
+                        _ if canonical == cidr.trunc() || !subnets.contains(&canonical) => Some(By::UplinkSubnet),
+                        _ => None,
+                    }
+                });
+                [
+                    cidr.addr().is_ipv6().then(|| refuse_nat(Field::Nat, By::Ipv6Nat)),
+                    (!possible).then(|| refuse_nat(Field::Nat, By::Provider)),
+                    uplink.map(|by| refuse_nat(Field::NatUplink, by)),
+                    subnet.routes.iter().any(|route| route.to.addr().is_ipv4() && route.to.prefix_len() == 0).then(|| refuse_nat(Field::Nat, By::DefaultRoute)),
+                ]
+                .into_iter()
+                .flatten()
             });
             prefix(cidr).into_iter().chain(outside).chain(unknown).chain(collisions).chain(routes).chain(nat).collect::<Vec<_>>()
         });

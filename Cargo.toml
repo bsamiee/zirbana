@@ -7,6 +7,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Plan and operate a backend from one declaration"
+keywords = ["deployment", "cloud", "containers"]
+categories = ["command-line-utilities", "development-tools"]
 include = ["cli/", "LICENSE", "README.md"]
 autotests = false
 
@@ -29,22 +31,20 @@ test = false
 zirbana-deployment.workspace = true
 zirbana-document.workspace = true
 zirbana-metrics = { workspace = true, features = ["receiver"] }
-zirbana-plan.workspace = true
 zirbana-state.workspace = true
+zirbana-terminal.workspace = true
 zirbana-supervisor.workspace = true
-bollard.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
+http.workspace = true
 derive_more.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-nonempty-collections.workspace = true
+nonempty-collections = { workspace = true, features = ["serde"] }
 octocrab.workspace = true
-reqwest = { workspace = true, features = ["json", "rustls"] }
 rmcp.workspace = true
-rustix.workspace = true
 schemars.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -54,11 +54,13 @@ strum.workspace = true
 sysexits.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-uuid = { workspace = true, features = ["std"] }
+url.workspace = true
+uuid = { workspace = true, features = ["serde", "std"] }
+zirbana-session.workspace = true
 
 [dev-dependencies]
 age.workspace = true
@@ -66,6 +68,8 @@ aws-sdk-iam.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
+base64.workspace = true
+bollard.workspace = true
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
 hex.workspace = true
@@ -75,27 +79,35 @@ jsonrpsee-types.workspace = true
 nodejs-semver.workspace = true
 oci-client.workspace = true
 oci-spec.workspace = true
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"] }
 plist.workspace = true
 proptest.workspace = true
+prost.workspace = true
 rand = { workspace = true, features = ["std_rng", "sys_rng"] }
 rcgen.workspace = true
 redis.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls"] }
 rstest.workspace = true
 russh.workspace = true
+rustix.workspace = true
 semver.workspace = true
 serde_with.workspace = true
+shlex.workspace = true
 sqlx.workspace = true
 sysinfo.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
 toml.workspace = true
-zirbana-codegen.workspace = true
+tonic-types.workspace = true
+zirbana-codegen = { workspace = true, features = ["application", "declaration"] }
 zirbana-docker.workspace = true
 zirbana-image.workspace = true
 zirbana-machine.workspace = true
-zirbana-session.workspace = true
+zirbana-metrics = { workspace = true, features = ["prometheus"] }
+zirbana-plan.workspace = true
 zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
+zirbana-vendors.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
 zirbana-worker-tests.workspace = true
 
@@ -123,7 +135,7 @@ image-platforms = ["linux/amd64", "linux/arm64"]
 [workspace.dependencies]
 # --- [MEMBERS]
 
-zirbana-codegen = { path = "crates/interface/codegen", version = "=0.0.0" }
+zirbana-codegen = { path = "crates/interface/codegen", default-features = false, version = "=0.0.0" }
 zirbana-deployment = { path = "crates/reconciliation/deployment", version = "=0.0.0" }
 zirbana-docker = { path = "crates/containers/docker", version = "=0.0.0" }
 zirbana-document = { path = "crates/interface/document", version = "=0.0.0" }
@@ -184,8 +196,6 @@ itertools = { version = "0.15.0", default-features = false }
 
 nonempty-collections = { version = "1.5.0", default-features = false }
 microlp = { version = "0.9.0", default-features = false }
-num-integer = { version = "=0.1.47", default-features = false }
-num-traits = { version = "0.2.19", default-features = false, features = ["std"] }
 petgraph = { version = "0.8.3", default-features = false }
 validated = { version = "1.0.0", default-features = false }
 
@@ -194,13 +204,12 @@ validated = { version = "1.0.0", default-features = false }
 bytes = { version = "1.12.2", default-features = false, features = ["std"] }
 axum = { version = "0.8.9", default-features = false }
 bytesize = { version = "2.7.0", default-features = false }
-croner = { version = "5.0.1", default-features = false, features = ["jiff"] }
+croner = { version = "5.1.0", default-features = false, features = ["jiff"] }
 jiff = { version = "1.0.3", default-features = false, features = ["alloc"] }
 
 # --- [FILES]
 
 atomic-write-file = { version = "0.3.1", default-features = false }
-camino = { version = "1.2.6", default-features = false }
 fs-err = { version = "3.3.2", default-features = false }
 ignore = { version = "0.4.35", default-features = false }
 
@@ -237,7 +246,7 @@ russh = "0.66.2"
 
 # --- [VALKEY]
 
-redis = { version = "2.0.0-rc.4", default-features = false, features = ["acl", "tokio-comp"] }
+redis = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "tokio-comp"] }
 
 # --- [POSTGRESQL]
 
@@ -247,6 +256,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["derive", "pos
 # --- [HTTP]
 
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+httpdate = { version = "1.0.4", default-features = false }
 http = { version = "1.5.0", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.0", default-features = false, features = ["client", "http1"] }
@@ -260,12 +270,9 @@ uuid = { version = "1.29.3", default-features = false }
 # --- [PROVIDERS]
 
 azure_core = { version = "1.2.0-beta.2", default-features = false }
-azure_mgmt_compute = { version = "=0.21.0", default-features = false, features = ["default_tag"] }
-azure_mgmt_dns = { version = "=0.21.0", default-features = false, features = ["package-2023-07-preview"] }
-azure_mgmt_network = { version = "=0.21.0", default-features = false, features = ["default_tag"] }
-azure_mgmt_postgresql = { version = "=0.21.0", default-features = false, features = ["package-flexibleserver-2024-08-01"] }
 azure_identity = { version = "1.1.0-beta.2", default-features = false, features = ["reqwest_rustls", "tokio"] }
 google-cloud-auth = { version = "1.20.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-billing-v1 = { version = "1.14.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-compute-v1 = { version = "4.3.0", default-features = false, features = ["instances", "machine-types", "projects", "regions", "zones", "default-rustls-provider"] }
 google-cloud-dns-v1 = { version = "2.3.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-gax = { version = "1.16.0", default-features = false, features = ["unstable-stream"] }
@@ -274,8 +281,6 @@ google-cloud-monitoring-v3 = { version = "1.15.0", default-features = false, fea
 google-cloud-sql-v1 = { version = "=2.14.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-wkt = { version = "1.12.0", default-features = false }
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
-openssl = { version = "=0.10.83", default-features = false, features = ["vendored"] }
-rsdo = { version = "=0.1.20261001", default-features = false }
 rust_decimal = { version = "1.43.0", default-features = false, features = ["serde", "serde-arbitrary-precision"] }
 
 # --- [AWS]
@@ -289,10 +294,9 @@ aws-sdk-pricing = { version = "=1.130.0", default-features = false, features = [
 aws-sdk-rds = { version = "=1.171.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-route53 = { version = "1.143.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-s3-transfer = { version = "1.0.0", default-features = false, features = ["sdk-v1"] }
-aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-s3 = { version = "1.166.0", default-features = false, features = ["behavior-version-latest", "http-1x", "rt-tokio"] }
 aws-sdk-servicequotas = { version = "1.128.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-chrono = { version = "0.4.46", default-features = false }
 aws-smithy-http-client = { version = "1.5.3", default-features = false }
 aws-types = { version = "1.7.0", default-features = false }
 
@@ -305,7 +309,6 @@ tar = { version = "0.4.46", default-features = false }
 # --- [HOST]
 
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }
-socket2 = { version = "0.6.7", default-features = false }
 sysctl = { version = "0.7.1", default-features = false }
 
 # --- [RANDOM]
@@ -327,6 +330,10 @@ toml_edit = { version = "0.25.22", default-features = false, features = ["displa
 
 # --- [HASH]
 
+tokio-stream = { version = "0.1.19", default-features = false }
+globset = { version = "0.4.22", default-features = false }
+const-hex = { version = "1.20.0", default-features = false, features = ["alloc"] }
+email_address = { version = "0.2.10", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal = { version = "1.1.0", default-features = false }
 hmac-sha256 = { version = "1.1.15", default-features = false }
@@ -346,11 +353,12 @@ tokio-util = { version = "0.7.20", default-features = false, features = ["codec"
 # --- [SESSION]
 
 jsonrpsee-types = { version = "0.26.2", default-features = false }
-rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "=3.16.0", default-features = false, features = ["local", "server", "transport-io"] }
 sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 
 # --- [EVENTS]
 
+prometheus-scraper = { version = "0.2.0", default-features = false }
 prometheus-client = { version = "0.26.0", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-proto = { version = "0.33.1", default-features = false }
@@ -566,6 +574,7 @@ missing_crate_level_docs = "allow"
 # --- [PROFILES] -------------------------------------------------------------------------
 
 [profile.dev]
+opt-level = "s"
 debug = "line-tables-only"
 split-debuginfo = "packed"
 incremental = false
@@ -573,9 +582,6 @@ incremental = false
 [profile.dev.package."*"]
 opt-level = 1
 debug = false
-
-[profile.dev.package.zirbana-deployment]
-opt-level = 1
 
 [profile.release]
 lto = "thin"

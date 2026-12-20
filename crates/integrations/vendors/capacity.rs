@@ -107,6 +107,15 @@ pub struct Hardware {
     pub read_error: Option<String>,
 }
 
+pub(crate) fn architecture(name: &str) -> Arch {
+    match name.to_ascii_lowercase().as_str() {
+        "x86_64" | "x86-64" | "x64" => Arch::Amd64,
+        "aarch64" => Arch::ARM64,
+        "ppc64le" | "powerpc64le" => Arch::PowerPC64le,
+        name => Arch::from(name),
+    }
+}
+
 impl Hardware {
     pub(super) fn unread(error: &VendorsError) -> Self { Self { read_error: Some(error.to_string()), ..Self::default() } }
 }
@@ -143,7 +152,7 @@ pub struct Price {
 }
 
 impl Price {
-    fn public(product: String, currency: String, amount: Decimal, charge: Charge, period: Period) -> Self {
+    const fn public(product: String, currency: String, amount: Decimal, charge: Charge, period: Period) -> Self {
         Self { product, scope: PriceScope::Public, currency, amount, charge, period, count: 1, first_amount: None }
     }
 
@@ -211,6 +220,7 @@ pub struct ReservedStock {
 pub struct HostResources {
     pub architecture: String,
     pub cpu_threads: u64,
+    pub gpus: Option<u32>,
     pub memory_bytes: u64,
     pub used_memory_bytes: u64,
     pub observed: jiff::Timestamp,
@@ -244,8 +254,8 @@ impl Offering {
     fn new(provider: Provider, sku: String) -> Self {
         Self {
             provider,
-            sku,
             account: None,
+            sku,
             hardware: Hardware::default(),
             catalog_free_tier_eligible: None,
             quotas: Vec::new(),
@@ -316,25 +326,25 @@ impl fmt::Display for Offering {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn observe(capacity: &Capacity, accounts: &Accounts<'_>) -> Result<Option<Offering>, VendorsError> {
+pub async fn observe(capacity: &Capacity, accounts: &Accounts, at: jiff::Timestamp) -> Result<Option<Offering>, VendorsError> {
     let accounts = accounts.scope(capacity.credential_scope());
     let offered = match capacity {
         Capacity::Ssh(_) => return Ok(None),
-        Capacity::Aws(machine) => aws::observe(machine, accounts.aws(&machine.region, capacity).await?).await,
-        Capacity::Google(machine) => google::observe(machine, accounts.google(capacity).await?).await,
-        Capacity::Azure(machine) => azure::observe(machine, accounts.azure(capacity).await?).await,
-        Capacity::Digitalocean(machine) => digitalocean::observe(machine, accounts.token(zirbana_document::provider::digitalocean::CREDENTIAL, capacity)?).await,
-        Capacity::Hostinger(machine) => hostinger::observe(machine, accounts.token(zirbana_document::provider::hostinger::CREDENTIAL, capacity)?).await,
-        Capacity::Incus(machine) => incus::observe(machine, &accounts.incus(machine)?).await,
+        Capacity::Aws(machine) => aws::observe(machine, accounts.aws(&machine.region, capacity).await?, at).await,
+        Capacity::Google(machine) => google::observe(machine, accounts.google(capacity).await?, at).await,
+        Capacity::Azure(machine) => azure::observe(machine, accounts.azure(capacity).await?, at).await,
+        Capacity::Digitalocean(machine) => digitalocean::observe(machine, &accounts.digitalocean(capacity)?).await,
+        Capacity::Hostinger(machine) => hostinger::observe(machine, &accounts.hostinger(capacity)?).await,
+        Capacity::Incus(machine) => incus::observe(machine, &accounts.incus(machine)?, at).await,
     };
     offered.map(|offering| Some(Offering { account: accounts.prefix().cloned(), ..offering }))
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub mod aws;
-pub mod azure;
-pub mod digitalocean;
-pub mod google;
-pub mod hostinger;
-pub mod incus;
+pub(crate) mod aws;
+pub(crate) mod azure;
+pub(crate) mod digitalocean;
+pub(crate) mod google;
+pub(crate) mod hostinger;
+pub(crate) mod incus;

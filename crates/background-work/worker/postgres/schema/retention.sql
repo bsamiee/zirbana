@@ -1,6 +1,6 @@
 create or replace function zirbana.doomed() returns table (stream text, low bigint, detach text) language sql as $$
     with parts as (
-        select p.stream, p.low, p.relation, h.width, h.next, h.allocation, q.retention,
+        select p.stream, p.low, p.high, p.relation, h.next, h.allocation, q.retention,
                i.inhrelid is null as detached, coalesce(i.inhdetachpending, false) as pending, pg_total_relation_size(p.relation) as bytes
         from zirbana.partition p join zirbana.head h on h.stream = p.stream join zirbana.queue q on q.name = p.stream
         left join pg_inherits i on i.inhrelid = p.relation and i.inhparent = 'zirbana.log'::regclass
@@ -13,8 +13,8 @@ create or replace function zirbana.doomed() returns table (stream text, low bigi
                 else format('alter table zirbana.log detach partition %s concurrently', r.relation) end
     from ranked r
     where r.detached or r.pending
-       or (r.low + r.width <= r.next
-           and ((select l.at from zirbana.log l where l.stream = r.stream and l.position >= r.low and l.position < r.low + r.width order by l.position desc limit 1)
+       or (r.high <= r.next
+           and (coalesce((select l.at from zirbana.log l where l.stream = r.stream and l.position >= r.low and l.position < r.high order by l.position desc limit 1), '-infinity')
                     < clock_timestamp() - r.retention
                 or r.newer_bytes > r.allocation))
     order by r.stream, r.low
@@ -29,7 +29,10 @@ begin
     if not found then
         raise exception 'stream % holds no log table from position %', dropped.stream, dropped.low using errcode = 'undefined_table';
     end if;
-    execute format('select count(*) from %s where position >= coalesce((select min(r.position) from zirbana.reader r where r.stream = %L), 0)',
+    if exists (select from pg_inherits i where i.inhrelid = held.relation and i.inhparent = 'zirbana.log'::regclass) then
+        raise exception 'partition % is still attached to the log', held.relation using errcode = 'object_not_in_prerequisite_state';
+    end if;
+    execute format('select count(*) from %s where position >= (select min(r.position) from zirbana.reader r where r.stream = %L)',
                    held.relation, dropped.stream) into unread;
     update zirbana.head h set dropped = h.dropped + unread where h.stream = dropped.stream;
     execute format('drop table %s', held.relation);
@@ -102,7 +105,7 @@ begin
     update zirbana.queue q set mark = greatest(q.mark, least(d.deleted, coalesce((select min(o.position) - 1 from zirbana.outbox o where o.queue = q.name), d.deleted)))
         from (select u.queue, max(u.position) as deleted from unnest(cleared, positions) u (queue, position) group by u.queue) d where q.name = d.queue;
     log := 0;
-    for logged in select h.stream, h.next, h.next / h.width * h.width as low, q.retention from zirbana.head h join zirbana.queue q on q.name = h.stream
+    for logged in select h.stream, h.next, coalesce((select max(p.low) from zirbana.partition p where p.stream = h.stream and p.low <= h.next and p.high > h.next), h.next) as low, q.retention from zirbana.head h join zirbana.queue q on q.name = h.stream
                   where q.receiver is null order by h.stream for update of h loop
         spent := 0;
         reach := null;
@@ -113,7 +116,7 @@ begin
             spent := spent + entry.size;
         end loop;
         with gone as (delete from zirbana.log l where l.stream = logged.stream and l.position >= logged.low and l.position <= reach returning l.position)
-        select count(*), count(*) filter (where g.position >= coalesce((select min(r.position) from zirbana.reader r where r.stream = logged.stream), 0))
+        select count(*), count(*) filter (where g.position >= (select min(r.position) from zirbana.reader r where r.stream = logged.stream))
             into removed, unread from gone g;
         update zirbana.head h set dropped = h.dropped + unread where h.stream = logged.stream and unread > 0;
         log := log + removed;

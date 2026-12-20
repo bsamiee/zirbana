@@ -1,27 +1,32 @@
-use core::mem::DropGuard;
+use core::time::Duration;
+use std::collections::BTreeMap;
 use std::error::Report;
-use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::os::unix::process::parent_id;
+use std::path::Path;
 use std::process::Stdio;
 
-use futures::StreamExt;
 use itertools::Itertools;
-use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use serde::{Deserialize, Serialize};
+use secrecy::ExposeSecret;
+use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
-use tokio::net::unix::pipe;
 use tokio::process::Command;
-use tokio::runtime::{Builder, Runtime};
-use tokio_util::codec::FramedRead;
-use zirbana_document::session::Label;
-use zirbana_plan::folder::{EngineHome, Own, SESSION, Subfolder, kept};
-use zirbana_session::protocol::{answered, codec};
-use zirbana_session::client::Lease;
-use zirbana_session::error::LeaseError;
+use tokio::sync::OnceCell;
+use zirbana_docker::endpoint::local;
+use zirbana_docker::project::SessionHome;
+use zirbana_docker::sweep::removed;
+use zirbana_document::host::SYSTEM;
+use zirbana_document::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
+use zirbana_document::service::Request;
+use zirbana_session::endpoint::Endpoint;
+use zirbana_session::server::{Policy, Readiness};
+use zirbana_session::{Client, Label, fixture};
 
-use crate::host::locked;
-use crate::error::{DeploymentError, Exchange, Operation};
+use crate::{DeploymentError, Exchange};
+use crate::fixture::{Lease, source_root};
+use crate::host::processors;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -29,138 +34,142 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn held(home: &Path, engine: &Path, label: &Label) -> Result<Lease<UnixStream>, DeploymentError> {
-    async fn connected(socket: &Path) -> Result<Option<UnixStream>, DeploymentError> {
-        match UnixStream::connect(socket).await {
-            Ok(connection) => Ok(Some(connection)),
-            Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
-            Err(source) => Err(DeploymentError::Io { operation: Operation::Connect(socket.to_owned()), source }),
-        }
+fn endpoint(home: EngineHome<'_>) -> Endpoint {
+    Endpoint {
+        socket: home.path(Location::Socket { version: VERSION }),
+        session_lock: home.path(Location::SessionLock { version: VERSION }),
+        socket_lock: home.path(Location::SocketLock { version: VERSION }),
     }
-    async fn started(home: &Path, engine: &Path, socket: &Path) -> Result<UnixStream, DeploymentError> {
-        let starting = |source| DeploymentError::Io { operation: Operation::Start, source };
-        let refusal = |source| DeploymentError::Session { exchange: Exchange::Start, source };
-        fs_err::tokio::create_dir_all(kept(EngineHome::User(home), Own::In(Subfolder::Logs))).await?;
-        let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(kept(EngineHome::User(home), Own::Log { name: SESSION })).await?.into_std().await.into_file();
-        let (writer, reader) = pipe::pipe().map_err(starting)?;
-        let child =
-            Command::new(engine).args(["session", "serve", "--home"]).arg(home).stdin(Stdio::null()).stdout(writer.into_blocking_fd().map_err(starting)?).stderr(log).spawn().map_err(starting)?;
-        let starting_child = DropGuard::new(child, |mut child| drop(child.start_kill()));
-        let line = FramedRead::new(reader, codec()).next().await.transpose().map_err(LeaseError::from).map_err(refusal)?.ok_or_else(|| refusal(LeaseError::Closed))?;
-        let Started::Listening = answered(&line, &Id::Null).map_err(refusal)?;
-        let failed = |source| DeploymentError::Io { operation: Operation::Connect(socket.to_owned()), source };
-        let connection = UnixStream::connect(socket).await.map_err(failed)?;
-        let actual = connection.peer_cred().map_err(failed)?.pid().and_then(|pid| pid.try_into().ok());
-        match starting_child.id() {
-            Some(started) if Some(started) == actual => Ok(()),
-            Some(started) => Err(refusal(LeaseError::Peer { started, actual })),
-            None => Err(refusal(LeaseError::Closed)),
-        }?;
-        drop(DropGuard::dismiss(starting_child));
-        Ok(connection)
-    }
-    let (socket, guard) = (kept(EngineHome::User(home), Own::Socket { version: VERSION }), kept(EngineHome::User(home), Own::SocketLock { version: VERSION }));
-    let shared = locked(guard.clone(), fs_err::File::lock_shared).await?;
-    let (connection, _holding) = if let Some(connection) = connected(&socket).await? {
-        (connection, shared)
-    } else {
-        drop(shared);
-        let exclusive = locked(guard, fs_err::File::lock).await?;
-        let found = connected(&socket).await?;
-        let connection = match found {
-            Some(connection) => connection,
-            None => started(home, engine, &socket).await?,
-        };
-        (connection, exclusive)
+}
+
+pub async fn held(home: &Path, engine: &Path, label: &Label) -> Result<Client<UnixStream>, DeploymentError> {
+    let user = EngineHome::User(home);
+    let start = async |report: std::os::fd::OwnedFd| {
+        fs_err::tokio::create_dir_all(user.path(Location::Directory(Directory::Logs))).await?;
+        let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(user.path(Location::Log { name: SESSION_NAME })).await?.into_std().await.into_file();
+        Command::new(engine).args(["session", "serve", "--home"]).arg(home).stdin(Stdio::null()).stdout(report).stderr(log).spawn()
     };
-    Lease::hold(connection, label).await.map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })
+    endpoint(user).hold_or_start(label, zirbana_document::process::Ready::within().into(), start).await
+        .map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })
 }
 
-// --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Started {
-    Listening,
+pub async fn attach(home: &Path, engine: &Path, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), Failure> {
+    let caller = Pid::from_u32(parent_id());
+    let unlisted = |pid: Pid, source| Failure::Process { pid: pid.as_u32(), source };
+    let mut system = System::new().map_err(|source| unlisted(caller, Some(source)))?;
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[caller]), false, ProcessRefreshKind::nothing());
+    let runner = system.process(caller).and_then(Process::parent).ok_or_else(|| unlisted(caller, None))?;
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[caller, runner]), true, ProcessRefreshKind::nothing());
+    (system.process(caller).and_then(Process::parent) == Some(runner)).ok_or_else(|| unlisted(caller, None))?;
+    let start = system.process(runner).map(Process::start_time).filter(|&start| start > 0).ok_or_else(|| unlisted(runner, None))?;
+    let namespace = cfg_select! {
+        target_os = "linux" => Some(
+            fs_err::metadata(format!("/proc/{runner}/ns/pid"))
+                .map(|held| std::os::unix::fs::MetadataExt::ino(&held))
+                .map_err(Failure::Namespace)?,
+        ),
+        _ => None,
+    };
+    let label = Label::from(zirbana_session::Process { pid: runner.as_u32(), started_at: start, group: rustix::process::getpgrp().as_raw_pid().cast_unsigned(), pid_namespace: namespace });
+    let mut session = held(home, engine, &label).await?;
+    let host = EngineHome::User(home);
+    let docker = local(SYSTEM, host).await.map_err(DeploymentError::from)?.ok_or_else(|| DeploymentError::from(zirbana_docker::endpoint::stopped(SYSTEM, host)))?;
+    let root = OnceCell::new();
+    let bound = processors()?;
+    let acquire = async |asked: fixture::Acquisition<Request>| {
+        let root = match &asked.request {
+            Request::Postgres(postgres) if postgres.structure.is_some() => root.get_or_try_init(|| source_root(home)).await?.as_path(),
+            _ => Path::new("."),
+        };
+        let (lease, values) = Box::pin(Lease::acquire(&docker, home, &label, root, asked, bound)).await?;
+        Ok::<_, DeploymentError>((lease, values.into_iter().map(|(key, value)| (key.to_string(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>()))
+    };
+    let decode = |bytes: &[u8]| zirbana_document::wire::read(bytes).map_err(|error| error.to_string());
+    let relay = fixture::Relay { concurrency: bound, .. };
+    let outcome = relay.run_with(stream, &label, session.closed(), decode, acquire, Lease::release).await;
+    let result = outcome.result.map_err(|source| {
+        let exchange = match source {
+            zirbana_session::SessionError::LeaseLost(_) => Exchange::Hold,
+            _ => Exchange::Fixture,
+        };
+        Failure::Deployment(DeploymentError::Session { exchange, source })
+    });
+    settled(result, outcome.unreleased.into_iter().map(|(_, _, failure)| failure))
 }
 
-#[derive(Debug, derive_more::Display)]
-pub enum SessionOperation {
-    #[display("start a runtime")]
-    Runtime,
-    #[display("start a session of its own")]
-    Detach,
-    #[display("read the engine executable path")]
-    Engine,
-    #[display("read its PID namespace")]
-    Namespace,
-    #[display("raise its limit of open files")]
-    Files,
-    #[display("listen on `{}`", _0.display())]
-    Listen(PathBuf),
-    #[display("accept a connection")]
-    Accept,
-    #[display("relay between the caller and the session process")]
-    Relay,
+pub async fn serve(home: &Path, due: Duration, idle: Duration, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), Failure> {
+    let home = EngineHome::User(home);
+    let report = Readiness::new(report);
+    let listening = async {
+        let claim = endpoint(home).claim()?;
+        let bound = processors()?;
+        let owner = SessionHome::new(home).map_err(DeploymentError::from)?;
+        let docker = local(SYSTEM, home).await.map_err(DeploymentError::from)?.ok_or_else(|| DeploymentError::from(zirbana_docker::endpoint::stopped(SYSTEM, home)))?;
+        removed(&docker, &owner, None, bound).await.map_err(DeploymentError::from)?;
+        Ok::<_, Failure>((claim.bind()?, docker, owner, bound))
+    };
+    let (listener, docker, owner, bound) = match listening.await {
+        Ok(ready) => ready,
+        Err(error) => {
+            report.failed(&error).unwrap_or_else(|source| tracing::warn!(error = %Report::new(source), "could not report the session startup failure"));
+            return Err(error);
+        }
+    };
+    report.listening()?;
+    let clean = async |label: &Label| removed(&docker, &owner, Some(label.as_ref()), bound).await.map_err(DeploymentError::from).inspect(|()| tracing::info!(%label, "removed its objects"));
+    let policy = Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, write_timeout: Some(idle), .. };
+    let (outcome, guard) = listener.serve(policy, clean, shutdown).await;
+    let stop = outcome.stop.map(drop).map_err(Failure::from);
+    let failures = outcome.failed_cleanups.into_iter().map(|(_, error)| error);
+    match guard {
+        Ok(_guard) => {
+            let reaped = removed(&docker, &owner, None, bound).await;
+            settled(stop, failures.chain(reaped.err().map(DeploymentError::from)))
+        }
+        Err(source) => settled(stop, failures.chain([DeploymentError::Session { exchange: Exchange::Hold, source }])),
+    }
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
-pub enum SessionError {
-    #[error("could not {operation}")]
-    Io { operation: SessionOperation, source: io::Error },
-    #[error("another session process holds `{}`", lock.display())]
-    Locked { lock: PathBuf },
+pub enum Failure {
+    #[error("could not read the caller's PID namespace")]
+    Namespace(#[source] io::Error),
     #[error("could not read the process table for process {pid}, its parent, and its start")]
     Process { pid: u32, source: Option<sysinfo::Error> },
     #[error("{}", cleanup_report(preceding.as_deref(), failures))]
     Cleanup { preceding: Option<Box<Self>>, failures: NEVec<DeploymentError> },
     #[error(transparent)]
     Deployment(#[from] DeploymentError),
+    #[error(transparent)]
+    Endpoint(#[from] zirbana_session::SessionError),
 }
 
-impl From<io::Error> for SessionError {
-    fn from(source: io::Error) -> Self { Self::Io { operation: SessionOperation::Accept, source } }
-}
-
-impl From<SessionError> for sysexits::ExitCode {
-    fn from(value: SessionError) -> Self {
+impl From<Failure> for sysexits::ExitCode {
+    fn from(value: Failure) -> Self {
         match value {
-            SessionError::Io { source, .. } => source.into(),
-            SessionError::Locked { .. } => Self::TempFail,
-            SessionError::Process { .. } => Self::OsErr,
-            SessionError::Cleanup { preceding: Some(error), .. } => (*error).into(),
-            SessionError::Cleanup { preceding: None, failures } => failures.into_nonempty_iter().next().0.into(),
-            SessionError::Deployment(error) => error.into(),
+            Failure::Namespace(source) => source.into(),
+            Failure::Endpoint(zirbana_session::SessionError::Locked { .. }) => Self::TempFail,
+            Failure::Endpoint(_) => Self::Protocol,
+            Failure::Process { .. } => Self::OsErr,
+            Failure::Cleanup { preceding: Some(error), .. } => (*error).into(),
+            Failure::Cleanup { preceding: None, failures } => failures.into_nonempty_iter().next().0.into(),
+            Failure::Deployment(error) => error.into(),
         }
     }
 }
 
-fn cleanup_report<'a>(prior: Option<&'a SessionError>, failures: &'a NEVec<DeploymentError>) -> impl core::fmt::Display + 'a {
+fn cleanup_report<'report>(prior: Option<&'report Failure>, failures: &'report NEVec<DeploymentError>) -> impl core::fmt::Display + 'report {
     core::fmt::from_fn(move |writer| {
         let errors = prior.into_iter().map(|error| Report::new(error).to_string()).chain(failures.iter().map(|error| Report::new(error).to_string()));
         write!(writer, "{}", errors.format("\n"))
     })
 }
 
-fn settled(outcome: Result<(), SessionError>, failures: impl IntoIterator<Item = DeploymentError>) -> Result<(), SessionError> {
+fn settled(outcome: Result<(), Failure>, failures: impl IntoIterator<Item = DeploymentError>) -> Result<(), Failure> {
     match NEVec::try_from_vec(failures.into_iter().collect()) {
-        Some(failures) => Err(SessionError::Cleanup { preceding: outcome.err().map(Box::new), failures }),
+        Some(failures) => Err(Failure::Cleanup { preceding: outcome.err().map(Box::new), failures }),
         None => outcome,
     }
 }
-
-// --- [PROCESS] -------------------------------------------------------------------------
-
-fn runtime() -> Result<Runtime, SessionError> { Builder::new_current_thread().enable_all().build().map_err(|source| SessionError::Io { operation: SessionOperation::Runtime, source }) }
-
-fn internal(error: &(impl core::error::Error + ?Sized)) -> ErrorObjectOwned { ErrorObject::owned(ErrorCode::InternalError.code(), Report::new(error).to_string(), None::<()>) }
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-mod attach;
-mod serve;
-
-pub use attach::attach;
-pub use serve::serve;

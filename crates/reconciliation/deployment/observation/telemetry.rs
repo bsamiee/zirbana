@@ -3,10 +3,10 @@ use percent_encoding::{CONTROLS, utf8_percent_encode};
 use uuid::Uuid;
 use zirbana_document::application::source::{Base, Source};
 use zirbana_document::telemetry::{Endpoint, OtlpProtocol, Telemetry};
-use zirbana_metrics::error::ExportError;
+use zirbana_metrics::error::ExportFailure;
 use zirbana_metrics::otlp::{Collector, Destination, Exporters, Protocol, Signal};
 
-pub fn collector(settings: Option<&Telemetry>) -> Result<Collector, ExportError> { Collector::from_env(exporters(settings)) }
+pub fn collector(settings: Option<&Telemetry>) -> Result<Collector, ExportFailure> { Collector::from_env(exporters(settings)) }
 
 fn exporters(settings: Option<&Telemetry>) -> Exporters {
     let destination = |url: &Endpoint, transport: Option<OtlpProtocol>| Destination {
@@ -31,14 +31,14 @@ pub const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
 // --- [INSTRUMENTATION] ------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct Instrumentation<'a> {
-    pub namespace: &'a str,
-    pub environment: &'a str,
-    pub service: &'a str,
-    pub instance: &'a str,
+pub struct Instrumentation<'service> {
+    pub namespace: &'service str,
+    pub environment: &'service str,
+    pub service: &'service str,
+    pub instance: &'service str,
     pub revision: Option<Uuid>,
-    pub process: Option<&'a str>,
-    pub settings: Option<&'a Telemetry>,
+    pub process: Option<&'service str>,
+    pub settings: Option<&'service Telemetry>,
 }
 
 impl Instrumentation<'_> {

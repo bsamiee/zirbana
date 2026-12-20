@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Typed backend declarations, service catalogs and definition decoding"
+keywords = ["configuration", "schema", "infrastructure"]
+categories = ["config", "data-structures"]
 
 [lib]
 path    = "lib.rs"
@@ -13,6 +15,9 @@ doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
 
 [dependencies]
+croner.workspace = true
+email_address.workspace = true
+toml.workspace = true
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "display", "from_str"] }
 heck.workspace = true
@@ -26,13 +31,12 @@ nonempty-collections = { workspace = true, features = ["serde"] }
 nutype.workspace = true
 oci-spec.workspace = true
 petgraph = { workspace = true, features = ["graphmap", "std"] }
-schemars = { workspace = true, features = ["derive"] }
+schemars = { workspace = true, features = ["derive", "url2"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
-static-toml.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }

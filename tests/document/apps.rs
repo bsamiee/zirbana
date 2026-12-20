@@ -1,10 +1,13 @@
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use nonempty_collections::nebts;
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Value, json};
+use zirbana_document::application::connection::Encoding;
 use zirbana_document::application::{Once, Process, Steady};
+use zirbana_document::catalog::ClientType;
+use zirbana_document::definition::Project;
 use zirbana_document::error::{By, Field, Refusal, Subject};
 use zirbana_document::identity::{Id, Kind, Owner, ProcessReference};
 use zirbana_document::measure::Duration;
@@ -12,7 +15,7 @@ use zirbana_document::names::{Key, Name};
 use zirbana_document::process::Stop;
 use zirbana_document::service::{Named, Objects, Queue, Receive, Request, Stream};
 
-use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
+use crate::document::{assert_refusals, assert_refused_at, checked, decode, project, thing};
 
 fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":{apps}}}"#) }
 
@@ -28,7 +31,7 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
     r#"{"receive":{"queue":{"queue":{"name":"uploads","from":{"postgres":{}}}}}}"#,
     || Ok(Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: seven_days() }, database: None }))
 )]
-#[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days() })))]
+#[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days(), from: None })))]
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Objects { name: None, public: false, expire: None, lock: false })))]
 fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"needs":{{"jobs":{request}}}}}]"#));
@@ -47,20 +50,28 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
         r#"[{"id":"app:portfolio","source":{"node":{"folder":"./web"}},"needs":{"ledger":{"postgres":{}}},
         "processes":{"work":{},"web":{"once":false,"port":8317},"publish":{"once":true},"initial":{"once":{"seed":{"database":"ledger"}}}}}]"#,
     );
-    let document = decode(&text)?;
-    let processes = document.apps.iter().flat_map(|app| app.processes()).collect::<Vec<_>>();
+    let project = project(&text)?;
+    let portfolio = Name::try_new("portfolio")?;
+    let app = project.app(&portfolio).ok_or("portfolio")?;
+    let document = project.document();
+    let mut written = Vec::new();
+    document.write_json(&mut written)?;
+    let json: Value = serde_json::from_slice(&written)?;
+    let processes = app.processes().collect::<Vec<_>>();
     let work = Process { once: Once::Continuous, keep: Steady { ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }, .. };
     let expected = [
-        ("initial", Once::Seed { database: Key::try_new("ledger")? }, None, json!({"seed":{"database":"ledger"}})),
-        ("publish", Once::Release, None, json!(true)),
-        ("web", Once::Continuous, Some(8317), json!(false)),
-        ("work", Once::Continuous, None, json!(false)),
+        ("initial", Once::Seed { database: Key::try_new("ledger")? }, None, Some(json!({"seed":{"database":"ledger"}}))),
+        ("publish", Once::Release, None, Some(json!(true))),
+        ("web", Once::Continuous, Some(8317), Some(json!(false))),
+        ("work", Once::Continuous, None, Some(json!(false))),
     ];
-    let wire = processes
+    let states = processes
         .iter()
-        .map(|(name, process)| Ok((name.as_ref(), process.once.clone(), process.serving_port().map(NonZero::get), serde_json::to_value(&process.once)?)))
-        .collect::<Result<Vec<_>, serde_json::Error>>()?;
-    assert_eq!(wire, expected, "{text}");
+        .map(|(name, process)| (name.as_ref(), process.once.clone(), app.serving_port(process).map(NonZero::get), json.pointer(&format!("/apps/0/processes/{name}/once")).cloned()))
+        .collect::<Vec<_>>();
+    assert_eq!(states, expected, "{text}");
+    let restored = Project::from_json(&written)?;
+    assert_eq!(restored.app(&portfolio), Some(app), "{text}");
     assert_eq!(processes.iter().find(|(name, _)| name.as_ref() == "work").map(|(_, process)| *process), Some(&work));
     Ok(())
 }
@@ -85,6 +96,12 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
 #[case::queue_name_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"name":null}}}"#, "apps[0].needs.jobs.queue.name", "invalid type: null")]
 #[case::queue_retention_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"retention":null}}}"#, "apps[0].needs.jobs.queue.retention", "invalid type: null")]
 #[case::queue_database_of_null(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{"retention":"1d","database":null}}}"#, "apps[0].needs.jobs.queue.database", "invalid type: null")]
+#[case::stream_explicit_null_publisher(r#""source":{"node":{"folder":"./web"}},"needs":{"events":{"stream":{"from":null}}}"#, "apps[0].needs.events.stream.from", "invalid type: null")]
+#[case::identity_callback_query(
+    r#""source":{"files":{"folder":"./web"}},"needs":{"login":{"identity":{"callback":"/auth?source=guide"}}}"#,
+    "apps[0].needs.login.identity.callback",
+    "`/auth?source=guide` is not a route path from `/` without a query string"
+)]
 #[case::named_queue_stating_a_database(
     r#""source":{"node":{"folder":"./web"}},"needs":{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#,
     "apps[0].needs.uploads.queue",
@@ -110,15 +127,32 @@ fn invalid_app_field_reports_what_it_rejected(#[case] fields: &str, #[case] path
 // --- [RULES]
 
 #[rstest]
-#[case::confidential_client_of_a_process("web", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS", "CLIENT_ID", "CLIENT_SECRET", "CALLBACK", "SCOPES"])]
-#[case::resource_server("api", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS"])]
-#[case::public_client_of_files("docs", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS", "CLIENT_ID", "CALLBACK"])]
-fn identity_request_gives_the_variables_of_its_roles(#[case] app: &str, #[case] properties: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
-    let document = decode(include_str!("../fixtures/definitions/identity/document.json"))?;
-    let stated = document.apps.iter().find(|stated| stated.id.name().as_ref() == app).ok_or("the app of the case")?;
-    let named = stated.given().flat_map(|(_, need)| need.variables.into_iter().map(|(_, variable)| variable.to_string())).collect::<BTreeSet<_>>();
-    let want = properties.iter().map(|property| format!("ZIRBANA_AUTH_{property}")).collect::<BTreeSet<_>>();
-    assert_eq!(named, want, "{app}");
+#[case::confidential_client("web", Some(ClientType::ConfidentialClient), &["CLIENT_ID", "CLIENT_SECRET", "CALLBACK", "SCOPES"])]
+#[case::resource_server("api", None, &[])]
+#[case::public_client("docs", Some(ClientType::PublicClient), &["CLIENT_ID", "CALLBACK"])]
+fn identity_connection_exposes_only_its_role_fields(#[case] app: &str, #[case] client: Option<ClientType>, #[case] properties: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
+    let project = project(include_str!("../fixtures/definitions/identity/document.json"))?;
+    let stated = project.app(&Name::try_new(app)?).ok_or(app)?;
+    assert_eq!(project.app(&Name::try_new("edge")?), None);
+    let got = stated
+        .connections()
+        .map(|(key, connection)| {
+            let fields = connection.fields.into_iter().map(|field| (field.variable.to_string(), (field.encoding, field.confidential))).collect::<BTreeMap<_, _>>();
+            (key.as_ref(), connection.client_type, fields)
+        })
+        .collect::<Vec<_>>();
+    let fields = ["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS"]
+        .into_iter()
+        .chain(properties.iter().copied())
+        .map(|property| {
+            let encoding = match property {
+                "TLS" => Encoding::Flag,
+                _ => Encoding::Text,
+            };
+            (format!("ZIRBANA_AUTH_{property}"), (encoding, property == "CLIENT_SECRET"))
+        })
+        .collect();
+    assert_eq!(got, [("auth", client, fields)], "{app}");
     Ok(())
 }
 
@@ -150,9 +184,10 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/manual"}}},
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey","SOURCE":"eventsApp"}}},
-         "needs":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{}},"cache":"cache","jobs":"queue",
+         "needs":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{"from":"cache"}},"cache":"cache","jobs":"queue",
                   "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d","from":"db"}}},
-         "settings":{"db":{"setting":"main"},"eventsApp":{"setting":"3d"},"Cache":{"setting":"on"},"stripeKey":"secret"}},
+         "settings":{"db":{"setting":"main"},"eventsApp":{"setting":"3d"},"Cache":{"setting":"on"},"stripeKey":"secret"},
+         "processes":{"seed":{"once":{"seed":{"database":"cache"}},"keep":{"ready":"notify"}}}},
         {"id":"app:resize","source":{"files":{"folder":"dist","from":{"node":{"folder":"./apps/resize","env":{"SOURCE_DATE_EPOCH":"epoch"}}}}},
          "needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}}},
          "settings":{"epoch":{"setting":"0"}}},
@@ -163,6 +198,7 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
     let owner = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? })) };
     let variable = |app: &str, name: &str| -> Result<Subject, Refusal> { Ok(Subject::Variable { app: Id::try_from(Name::try_new(app)?)?, name: name.to_owned() }) };
     let portfolio = thing(Kind::App, "portfolio")?;
+    let seed = Subject::Process(ProcessReference { app: "app:portfolio".parse()?, process: Name::try_new("seed")? });
     let want = [
         Refusal::Duplicate { subject: thing(Kind::App, "docs")?, by: nebts![Subject::Backend] },
         Refusal::Duplicate { subject: owner("portfolio", "db")?, by: nebts![portfolio.clone()] },
@@ -173,6 +209,9 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         Refusal::Duplicate { subject: variable("portfolio", "SOURCE")?, by: nebts![Subject::Backend, owner("portfolio", "eventsApp")?] },
         Refusal::Duplicate { subject: variable("resize", "SOURCE_DATE_EPOCH")?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
         Refusal::Unhonored { subject: Box::new(owner("portfolio", "jobs")?), field: Field::Database, by: By::Databases, within: Box::new(Subject::Backend) },
+        Refusal::Unresolved { subject: owner("portfolio", "events")?, names: owner("portfolio", "cache")?, within: Box::new(portfolio.clone()) },
+        Refusal::Unresolved { subject: seed.clone(), names: owner("portfolio", "cache")?, within: Box::new(portfolio.clone()) },
+        Refusal::Unhonored { subject: Box::new(seed), field: Field::Ready, by: By::Task, within: Box::new(Subject::Backend) },
         Refusal::Unresolved { subject: owner("portfolio", "imports")?, names: owner("portfolio", "warehouse")?, within: Box::new(portfolio) },
         Refusal::Duplicate { subject: queue("uploads")?, by: nebts![owner("portfolio", "uploads")?, owner("resize", "inbox")?] },
         Refusal::Duplicate { subject: queue("thumbs")?, by: nebts![owner("resize", "thumbs")?, owner("tiler", "thumbs")?] },
@@ -183,38 +222,47 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
 }
 
 #[test]
-fn app_queue_declarations_keep_each_senders_and_receivers_database() -> Result<(), Box<dyn core::error::Error>> {
+fn work_declarations_keep_each_publishing_and_receiving_database() -> Result<(), Box<dyn core::error::Error>> {
     let apps = r#"[
         {"id":"app:pg-admin","source":{"files":{"folder":"./apps/pg-admin"}}},
         {"id":"app:pooled","source":{"node":{"folder":"./apps/pooled","env":{"API_URL":"apiUrl","source":"apiUrl","SOURCE_DATE":"apiUrl"}}},
-         "needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"7d"}}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
+         "needs":{"db":{"postgres":{}},"events":{"stream":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"7d"}}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
          "settings":{"dbPool":{"setting":"8"},"uploadsUrl":{"setting":"<url>"},"apiUrl":{"setting":"<url>"}}},
         {"id":"app:resize","source":{"dotnet":{"project":"./apps/resize/Resize.csproj","env":{"API_URL":"apiUrl"}}},
          "needs":{"ledger":{"postgres":{}},"warehouse":{"postgres":{}},"uploads":{"queue":{"name":"uploads","from":"warehouse"}},
+                  "events":{"stream":{"from":"warehouse"}},"history":{"stream":{}},
                   "thumbs":{"receive":{"queue":{"queue":{"name":"thumbs","retention":"168h"}},"database":"ledger"}},"imports":{"queue":{"database":"warehouse"}}},
          "settings":{"dbUrl":{"setting":"<url>"},"db":{"setting":"main"},"apiUrl":{"setting":""}}},
         {"id":"app:docs","source":{"files":{"folder":"dist","from":{"python":{"folder":"./apps/docs","env":{"API_URL":"apiUrl"}}}}},
-         "needs":{"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":{"setting":"<url>"}}}
+         "needs":{"events":{"stream":{}},"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":{"setting":"<url>"}}}
     ]"#;
     let document = decode(&document(apps))?;
     let assigned = document
         .apps
         .iter()
         .flat_map(|app| {
-            app.needs
-                .iter()
-                .filter(|(_, need)| matches!(need, Request::Queue(_) | Request::Receive(_)))
-                .map(move |(key, _)| app.queue_database(key, &Subject::Backend).map(|home| (app.id.name().as_ref(), key.as_ref(), home.map(Key::as_ref))))
+            app.needs.iter().filter_map(move |(key, need)| {
+                let selected = match need {
+                    Request::Queue(_) | Request::Receive(_) => app.queue_database(key, &Subject::Backend),
+                    Request::Stream(_) => app.stream_database(key),
+                    _ => return None,
+                };
+                Some(selected.map(|home| (app.id.name().as_ref(), key.as_ref(), home.map(Key::as_ref))))
+            })
         })
         .collect::<Result<Vec<_>, Refusal>>()?;
     assert_eq!(
         assigned,
         [
+            ("pooled", "events", Some("db")),
             ("pooled", "inbox", Some("db")),
             ("pooled", "thumbs", Some("db")),
+            ("resize", "events", Some("warehouse")),
+            ("resize", "history", None),
             ("resize", "imports", Some("warehouse")),
             ("resize", "thumbs", Some("ledger")),
             ("resize", "uploads", Some("warehouse")),
+            ("docs", "events", None),
             ("docs", "outbox", None),
             ("docs", "thumbs", None),
         ]
@@ -229,8 +277,9 @@ fn process_requests_distinguish_nonserving_static_and_excluded_targets() -> Resu
         "apps":[
             {"id":"app:index","source":{"node":{"folder":"apps/index"}},"processes":{"api":{"port":8631},"task":{"once":true,"port":9631}}},
             {"id":"app:front","source":{"node":{"folder":"apps/front"}},"processes":{"api":{"port":8097}},
-             "needs":{"indexer":{"process":"api","app":"app:index"},"importer":{"app":"app:index","process":"task"}}},
-            {"id":"app:guide","source":{"files":{"folder":"apps/guide"}},
+             "needs":{"indexer":{"process":"api","app":"app:index"},"importer":{"app":"app:index","process":"task"},
+                      "unknownProcess":{"app":"app:index","process":"worker"},"unknownApp":{"app":"app:scanner","process":"api"}}},
+        {"id":"app:guide","source":{"files":{"folder":"apps/guide"}},
              "needs":{"backend":{"app":"app:index","process":"api"}}}
         ],
         "environments":[{"id":"environment:preview","apps":["app:front"]},{"id":"environment:live","apps":["app:index","app:front"]}]
@@ -240,6 +289,8 @@ fn process_requests_distinguish_nonserving_static_and_excluded_targets() -> Resu
     let want = [
         Refusal::Unhonored { subject: Box::new(Subject::Process(target("task")?)), field: Field::Port, by: By::Task, within: Box::new(Subject::Backend) },
         Refusal::Unresolved { subject: owner("app:front", "indexer")?, names: Subject::Process(target("api")?), within: Box::new(thing(Kind::Environment, "preview")?) },
+        Refusal::Unresolved { subject: owner("app:front", "unknownProcess")?, names: Subject::Process(target("worker")?), within: Box::new(thing(Kind::App, "index")?) },
+        Refusal::Unresolved { subject: owner("app:front", "unknownApp")?, names: thing(Kind::App, "scanner")?, within: Box::new(Subject::Backend) },
         Refusal::Unhonored { subject: Box::new(owner("app:front", "importer")?), field: Field::Target, by: By::NonServing(target("task")?), within: Box::new(Subject::Backend) },
         Refusal::Unhonored { subject: Box::new(owner("app:guide", "backend")?), field: Field::Target, by: By::PrivateEndpoint, within: Box::new(Subject::Backend) },
     ];

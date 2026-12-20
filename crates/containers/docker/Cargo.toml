@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Observe and converge containers on local and remote Docker Engines"
+keywords = ["docker", "containers", "orchestration"]
+categories = ["api-bindings", "asynchronous"]
 
 [lib]
 path = "lib.rs"
@@ -16,9 +18,7 @@ bench = false
 atomic-write-file.workspace = true
 backon.workspace = true
 bollard.workspace = true
-bytesize.workspace = true
-camino.workspace = true
-derive_more = { workspace = true, features = ["as_ref", "deref", "display", "error", "from_str"] }
+derive_more = { workspace = true, features = ["deref", "display", "error", "from_str"] }
 flate2.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
@@ -26,37 +26,36 @@ hex.workspace = true
 hex-literal.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 ipnet.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 oci-spec.workspace = true
 regex-syntax.workspace = true
-reqwest = { workspace = true, features = ["rustls", "stream"] }
+reqwest = { workspace = true, features = ["rustls"] }
 rustix.workspace = true
 semver.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
-serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 shlex.workspace = true
 smol-tar = { workspace = true, features = ["tokio"] }
 static-toml.workspace = true
+strum.workspace = true
 sysexits.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io-util", "rt"] }
+tower-service.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
 zirbana-document.workspace = true
-zirbana-plan.workspace = true
+zirbana-session.workspace = true
 zirbana-ssh.workspace = true
 
 [lints]

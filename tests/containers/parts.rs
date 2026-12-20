@@ -3,33 +3,33 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::slice;
 
-use bollard_stubs::models::{Network, NetworkCreateRequest, Volume, VolumeCreateRequest};
+use bollard::models::{ContainerInspectResponse, Network, NetworkCreateRequest, Volume, VolumeCreateRequest};
 use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_docker::container::{Formed, Gate, PartLifetime, Wanted, fronts, parts, published};
+use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
+use zirbana_docker::container::{Gate, Wanted, published};
 use zirbana_docker::endpoint::{Daemon, Gateway, Store};
-use zirbana_docker::error::{DockerError, Held, Holder};
+use zirbana_docker::{DockerError, Held, Holder};
 use zirbana_docker::project::{Project, SessionHome};
 use zirbana_docker::readiness;
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
-use zirbana_document::catalog::traefik::FRONTS;
-use zirbana_document::catalog::{Member, Service, Upload};
+use zirbana_document::catalog::traefik::{FRONTS, USER};
+use zirbana_document::catalog::{InstancePort, Member, Service, Upload};
 use zirbana_document::category::Category;
 use zirbana_document::error::{Refusal, Rule, Subject};
 use zirbana_document::host::Os;
+use zirbana_document::host::paths::EngineHome;
 use zirbana_document::identity::Kind;
 use zirbana_document::local::Container;
 use zirbana_document::measure::Duration;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Http, HttpPath, Keep, Probe, Ready, Restart, Signal, Start, Stop};
 use zirbana_document::secret::Generated;
-use zirbana_document::session::Label;
 use zirbana_document::wire::read;
 use zirbana_image::acquisition::{Image, select_acquisitions};
-use zirbana_plan::connection::InstancePort;
-use zirbana_plan::folder::EngineHome;
+use zirbana_session::Label;
 use zirbana_shares::traefik::fronted;
 
 use super::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, platform, row, search, tools};
@@ -93,12 +93,15 @@ fn assembled(
     formed: Vec<Formed<'_>>,
     containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
 ) -> Result<Result<Vec<NEVec<Wanted>>, NEVec<DockerError>>, Failure> {
-    let (flags, upload) = fronted(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+    let ports = fronts(&formed)?;
+    let (flags, bytes) = fronted(ports.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+    let (uid, gid) = USER;
+    let upload = Upload { path: FRONTS, uid, gid, bytes: bytes.into() };
     Ok(parts(
         project,
         formed,
         containers,
-        &Daemon { platform: platform("amd64")?, store: Store::Containerd, loopback: true, gateway: Gateway::Bridge(BRIDGE.into()) },
+        &Daemon { platform: platform("amd64")?, store: Store::Containerd, loopback: true, gateway: Gateway::Bridge(BRIDGE.into()), info: Default::default(), version: Default::default() },
         &flags,
         &upload,
         PartLifetime::Session(EngineHome::User(home.path())),
@@ -189,7 +192,8 @@ fn object_stores_share_the_proxy_with_independent_networks_listeners_and_upstrea
     assert_eq!(networks(proxy), upstreams.chain([format!("zirbana.{PROJECT}")]).collect());
     let command = proxy.body.cmd.as_deref().unwrap_or_default();
     let ports = proxy.body.host_config.as_ref().and_then(|host| host.port_bindings.as_ref()).ok_or(Failure::Unfronted)?;
-    let upload = proxy.uploads.iter().find(|upload| upload.path == FRONTS).ok_or(Failure::Unfronted)?;
+    let [upload] = proxy.uploads.as_slice() else { return Err(Failure::Unfronted) };
+    assert_eq!((upload.path, upload.uid, upload.gid), ("/etc/traefik/dynamic/fronts.toml", 0, 0));
     let config: Value = toml::from_slice(upload.bytes.expose_secret())?;
     assert_eq!(ports.len(), 2, "one published port for each backend");
     for (name, port, backend) in requested {
@@ -202,6 +206,9 @@ fn object_stores_share_the_proxy_with_independent_networks_listeners_and_upstrea
         let option = format!("--entryPoints.{name}.address=:");
         let listener = command.iter().filter_map(|arg| arg.strip_prefix(&option)).collect::<Vec<_>>();
         assert_eq!(listener, [port], "{name}'s listener");
+        for flag in [format!("--entryPoints.{name}.http.sanitizePath=false"), format!("--entryPoints.{name}.transport.respondingTimeouts.readTimeout=0s")] {
+            assert!(command.contains(&flag), "{name} must pass object paths through and accept streaming writes");
+        }
         let bindings = ports.get(&format!("{port}/tcp")).and_then(Option::as_deref);
         assert_matches!(bindings, Some([binding]) if binding.host_ip.as_deref() == Some("127.0.0.1") && binding.host_port.as_deref() == Some(port), "{name}'s published port");
         let writes = format!("{name}_writes");
@@ -209,8 +216,16 @@ fn object_stores_share_the_proxy_with_independent_networks_listeners_and_upstrea
         let router = config.pointer(&format!("/http/routers/{writes}")).ok_or(Failure::Unfronted)?;
         let wildcard = config.pointer(&format!("/http/middlewares/{writes}/headers/customRequestHeaders/If-None-Match")).and_then(Value::as_str);
         assert_eq!(
-            (upstreams, router.get("service").and_then(Value::as_str), router.get("entryPoints"), router.get("middlewares"), wildcard),
-            (Some(&json!([{"url":format!("http://{name}:8333")}])), Some(name), Some(&json!([name])), Some(&json!([writes])), Some("*")),
+            (upstreams, router.get("service").and_then(Value::as_str), router.get("entryPoints"), router.get("middlewares"), router.get("rule"), router.get("priority"), wildcard),
+            (
+                Some(&json!([{"url":format!("http://{name}:8333")}])),
+                Some(name),
+                Some(&json!([name])),
+                Some(&json!([writes])),
+                Some(&json!("Method(`PUT`) || Method(`POST`)")),
+                Some(&json!(2)),
+                Some("*")
+            ),
             "{name}'s write route"
         );
     }
@@ -307,15 +322,23 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
 fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_another_does() -> Result<(), Failure> {
     let home = TempDir::new()?;
     let cache = parted(&home, "cache", nev![server()], &[(SERVED, 49155)], &[])??;
+    let fingerprint = SessionHome::new(EngineHome::User(home.path()))?.to_string();
+    let network = Network { labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.session", PROJECT), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())])), ..owned() };
     let held = |pairs: HashMap<String, String>| Volume { name: "zirbana.tools.local.cache".to_owned(), labels: pairs, ..Volume::default() };
     let own = held(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:cache")]));
     let valkey = Image::resolve(Member::Valkey);
     let pulls = vec![valkey.clone(), Image::from_reference(PIN, readiness::DIGEST)];
-    let steps = planned(&tools()?, &[], slice::from_ref(&cache), &ProjectObservation { networks: vec![owned()], volumes: vec![own], ..ProjectObservation::default() })?;
+    let steps = planned(&tools()?, &[], slice::from_ref(&cache), &ProjectObservation { networks: vec![network.clone()], volumes: vec![own], ..ProjectObservation::default() })?;
     assert_eq!((select_acquisitions(&steps, [&valkey]), steps.prepared), (pulls, Vec::new()), "the volume its project holds takes no create");
     let want = nev![Held { name: "zirbana.tools.local.cache".to_owned(), holder: Holder::Volume }];
-    let unlabelled = ProjectObservation { networks: vec![owned()], volumes: vec![held(HashMap::new())], ..ProjectObservation::default() };
-    assert_matches!(planned(&tools()?, &[], slice::from_ref(&cache), &unlabelled), Err(DockerError::Held(refused)) if refused == want, "an unlabelled volume");
+    for other in [
+        held(HashMap::new()),
+        held(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:worker")])),
+        held(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:cache"), ("zirbana.home", "another-session-home")])),
+    ] {
+        let observed = ProjectObservation { networks: vec![network.clone()], volumes: vec![other], ..ProjectObservation::default() };
+        assert_matches!(planned(&tools()?, &[], slice::from_ref(&cache), &observed), Err(DockerError::Held(refused)) if refused == want);
+    }
     Ok(())
 }
 
@@ -353,7 +376,7 @@ fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_whi
     let want = BTreeMap::from([("zirbana.tools.local".to_owned(), Some(sessioned.clone())), ("zirbana.tools.local.object-storage".to_owned(), Some(sessioned))]);
     assert_eq!(created.collect::<BTreeMap<_, _>>(), want, "the project's network and object storage's own");
     let fronted =
-        Network { name: Some("zirbana.tools.local.object-storage".to_owned()), id: Some("storage-bridge".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..Network::default() };
+        Network { name: Some("zirbana.tools.local.object-storage".to_owned()), id: Some("storage-bridge".to_owned()), ..owned() };
     let storage = made.first().map(|machine| holding(machine.first())).ok_or(Failure::Containers(0))?;
     let held = planned(&tools()?, &[], &[], &ProjectObservation { containers: vec![storage], networks: vec![owned(), fronted.clone()], ..ProjectObservation::default() })?;
     assert_eq!(
@@ -369,10 +392,24 @@ fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_whi
 }
 
 #[test]
-fn ports_held_parts_publish_are_the_host_ports_their_records_keep() -> Result<(), Failure> {
-    let home = TempDir::new()?;
-    let cache = parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
-    let held = cache.iter().chain([&search("", Os::Linux)?]).map(holding).collect::<Vec<_>>();
-    assert_eq!(published(&held).into_iter().map(NonZero::get).collect::<BTreeSet<_>>(), BTreeSet::from([49155, 49156]), "the cache's two units beside `search`, which publishes none");
+fn port_discovery_includes_stopped_reservations_and_live_engine_assignments() -> Result<(), Failure> {
+    let held = serde_json::from_value::<Vec<ContainerInspectResponse>>(json!([
+        {
+            "Id": "stopped-db",
+            "State": {"Running": false},
+            "HostConfig": {"PortBindings": {"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"49155"}]}},
+            "NetworkSettings": {"Ports": {"5432/tcp":null}}
+        },
+        {
+            "Id":"running-app",
+            "State":{"Running":true},
+            "HostConfig":{"PortBindings":{"8080/tcp":[{"HostIp":"","HostPort":""}]}},
+            "NetworkSettings":{"Ports":{
+                "8080/tcp":[{"HostIp":"0.0.0.0","HostPort":"49156"},{"HostIp":"::","HostPort":"49156"}],
+                "8443/tcp":null
+            }}
+        }
+    ]))?;
+    assert_eq!(published(&held).into_iter().map(NonZero::get).collect::<Vec<_>>(), [49155, 49156]);
     Ok(())
 }

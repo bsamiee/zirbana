@@ -1,3 +1,4 @@
+use core::net::IpAddr;
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,6 +7,7 @@ use std::error::Report;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
+use jiff::Timestamp;
 use oci_spec::image::Arch;
 use secrecy::ExposeSecret;
 use serde::Serialize;
@@ -15,23 +17,21 @@ use zirbana_document::environment::Environment;
 use zirbana_document::error::Subject;
 use zirbana_document::machine::{ExistingPolicy, Server};
 use zirbana_document::names::Name;
-use zirbana_document::network::VirtualNetwork;
-use zirbana_document::provider::{Form, aws, azure, cloudflare, doppler, google, incus};
-use zirbana_document::secret::{Secret, credential_variable};
-use zirbana_plan::shares::{BucketPolicy, ShareKind};
-use zirbana_plan::placement::{Candidates, Placement};
-use zirbana_plan::instances::{Hosting, form};
-use zirbana_plan::processes::Run;
-use zirbana_plan::secrets::{secrets, unheld};
+use zirbana_document::network::vpc::VirtualNetwork;
+use zirbana_document::provider::{Form, doppler};
+use zirbana_document::secret::Secret;
+use zirbana_plan::placement::{Candidates, Placement, Replicas};
+use zirbana_plan::secrets::{Scope, input_variables, required, unheld};
+use zirbana_plan::services::{BucketPolicy, Hosting, ShareKind, form};
 use zirbana_ssh::connection::Connection;
 use zirbana_vendors::capacity::{Offering, observe};
 use zirbana_vendors::doppler::{Config, Secrets};
 use zirbana_vendors::{compute, dns, network, objects, postgres};
 use zirbana_vendors::account::Accounts;
-use zirbana_vendors::error::VendorsError;
+use zirbana_vendors::VendorsError;
 
 use crate::remote::server::Access;
-use crate::error::DeploymentError;
+use crate::DeploymentError;
 use crate::host::Host;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -54,6 +54,8 @@ pub struct Inventory {
     pub peers: Vec<network::Peer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unscheduled: Option<String>,
+    #[serde(rename = "quotaDiagnostics", skip_serializing_if = "Vec::is_empty")]
+    quota_diagnostics: Vec<String>,
     pub failures: Vec<String>,
 }
 
@@ -161,6 +163,7 @@ impl fmt::Display for Inventory {
             let connected = peer.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
             writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name, peer.id(), peer.addresses.iter().format(", "))
         })?;
+        self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
         self.unscheduled.iter().chain(&self.failures).try_for_each(|error| writeln!(f, "unresolved: {error}"))?;
         self.missing.iter().try_for_each(|item| writeln!(f, "missing: {item}"))
     }
@@ -169,11 +172,11 @@ impl fmt::Display for Inventory {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn inputs<Machines, Processes>(document: &Document, named: &Environment, placement: &Placement<Machines, Processes>, host: &Host) -> (Secrets, Vec<String>, bool) {
-    load_inputs(document, named, secrets(document, named, placement), host).await
+    load_inputs(document, named, required(document, named, Scope::deploy(placement)), host).await
 }
 
 pub(crate) async fn access_inputs(document: &Document, named: &Environment, host: &Host) -> (Secrets, bool) {
-    let (held, _, native) = load_inputs(document, named, zirbana_plan::secrets::access_secrets(document, named), host).await;
+    let (held, _, native) = load_inputs(document, named, required(document, named, Scope::Access), host).await;
     (held, native)
 }
 
@@ -193,18 +196,7 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
             empty()
         }
         (false, _) => {
-            let scopes = wanted
-                .iter()
-                .filter_map(|(secret, _)| match secret {
-                    Secret::Credential { scope, .. } => Some(scope.as_ref()),
-                    Secret::Named(_) => None,
-                })
-                .collect::<BTreeSet<_>>();
-            let ancillary = scopes
-                .into_iter()
-                .flat_map(|scope| [aws::SESSION_TOKEN, cloudflare::SESSION_TOKEN, incus::SERVER_CA, zirbana_document::storage::Bucket::S3_SESSION_TOKEN].map(|name| credential_variable(scope, name)));
-            let keys = wanted.iter().flat_map(|(secret, _)| secret.variables()).chain(ancillary).collect::<BTreeSet<_>>();
-            let values = keys.into_iter().filter_map(|name| {
+            let values = input_variables(&wanted).into_iter().filter_map(|name| {
                 let value = std::env::var(name.as_ref()).ok()?;
                 Some((name.into_owned(), value.into()))
             });
@@ -217,11 +209,7 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
     }
     let within = if managed { Subject::Config { project: project.clone(), config: config.clone() } } else { Subject::Backend };
     let present = |name: &str| held.names.get(name).is_some_and(|value| !value.expose_secret().is_empty());
-    let required = wanted.into_iter().filter(|(secret, _)| match secret {
-        Secret::Credential { scope: None, sets } if !managed => ![aws::CREDENTIAL, azure::CREDENTIAL, google::CREDENTIAL].contains(sets),
-        _ => true,
-    });
-    missing.extend(unheld(required, present, &within).err().iter().flatten().map(ToString::to_string));
+    missing.extend(unheld(wanted, present, !managed, &within).err().iter().flatten().map(ToString::to_string));
     (held, missing, !managed)
 }
 
@@ -229,7 +217,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     document: &Document,
     named: &Environment,
     placement: &Placement<Machines, Processes>,
-    accounts: &Accounts<'_>,
+    accounts: &Accounts,
     bound: NonZero<usize>,
     missing: Vec<String>,
 ) -> Inventory {
@@ -239,11 +227,12 @@ pub(crate) async fn inventory<Machines, Processes>(
         .filter(|machine| !matches!(machine.server, Some(Server::Existing { policy: ExistingPolicy::Observe | ExistingPolicy::Adopt, .. })))
         .map(|machine| &machine.capacity)
         .collect::<BTreeSet<_>>();
-    let capacities = stream::iter(requests).map(async |capacity| (capacity, observe(capacity, accounts).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
+    let at = Timestamp::now();
+    let capacities = stream::iter(requests).map(async |capacity| (capacity, observe(capacity, accounts, at).await)).buffered(bound.get()).collect::<BTreeMap<_, _>>();
     let authorities = iter::chain(named.zone.iter(), named.routes.iter().filter_map(|route| route.zone.as_ref())).collect::<BTreeSet<_>>();
     let dns = stream::iter(authorities)
         .map(async |zone| match dns::observe(zone, accounts).await {
-            Err(dns::LookupError::Vendor(VendorsError::MissingCredential { .. })) => None,
+            Err(VendorsError::MissingCredential { .. }) => None,
             answer => Some(answer.map_err(|error| format!("{}: {error}", zone.id()))),
         })
         .buffered(bound.get())
@@ -257,7 +246,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     });
     let relational = hosted.clone().filter(|(instance, _)| instance.category == Category::RelationalDatabase).map(|(instance, form)| ((form, instance.placed.major), [instance.name().clone()]));
     let catalogs = stream::iter(zirbana_document::error::grouped::<_, _, Vec<_>>(relational))
-        .map(async |((form, major), names)| (names, postgres::observe(form, major, accounts).await))
+        .map(async |((form, major), names)| (names, postgres::observe(form, major, accounts, at).await))
         .buffered(bound.get())
         .collect::<Vec<_>>();
     let bucket_requests = hosted.flat_map(|(instance, form)| {
@@ -372,7 +361,13 @@ impl Inventory {
                     let evidence = match &connection {
                         Ok(Some(connection)) => {
                             let useful = requested.processes.iter().filter(|run| run.on.machines.iter().any(|machine| machine.name() == &name));
-                            let workloads = gpu_names(project, useful.map(|run| (run, run.on.count())));
+                            let workloads = ssh::GpuWorkloads::from_runs(project, useful.map(|run| {
+                                let copies = match run.on.replicas {
+                                    Replicas::Every => NonZero::<usize>::MIN,
+                                    Replicas::Count(count) => NonZero::<usize>::from(count),
+                                };
+                                (run, copies)
+                            }));
                             Some(ssh::observe(connection, project, &workloads, bound).await)
                         }
                         Ok(None) | Err(_) => None,
@@ -389,6 +384,10 @@ impl Inventory {
                 (Some(machine), Ok((instance, connection, provision, evidence))) => {
                     machine.server = instance;
                     machine.provision = provision;
+                    machine.constraints.extend(
+                        (provision == Some(Provision::Allocate) && machine.observed.as_ref().is_some_and(Offering::unavailable))
+                            .then(|| "the provider reports no available location for this allocation".to_owned()),
+                    );
                     match evidence {
                         Some(Ok(host)) => machine.host = Some(host),
                         Some(Err(error)) => self.failures.push(format!("{name}: {}", Report::new(error))),
@@ -422,14 +421,13 @@ impl Inventory {
     }
 }
 
-pub(crate) fn gpu_names<'placement, Assignment: 'placement>(project: &zirbana_docker::project::Project, runs: impl IntoIterator<Item = (&'placement Run<Assignment>, usize)>) -> BTreeSet<String> {
-    runs.into_iter()
-        .filter(|(run, _)| run.gpus.is_some())
-        .flat_map(|(run, copies)| {
-            (1..=copies).map(move |replica| {
-                let slot = (!run.once.is_task()).then(|| NonZero::new(replica)).flatten();
-                crate::application::process::process_name(project, run.process.app.name(), &run.process.process, slot)
-            })
+pub(crate) fn overlay_addresses(addresses: &BTreeMap<Name, BTreeSet<IpAddr>>, peers: &[network::Peer]) -> BTreeMap<Name, BTreeSet<IpAddr>> {
+    let peers = peers.iter().into_group_map_by(|peer| peer.name.as_str());
+    addresses
+        .iter()
+        .filter_map(|(name, addresses)| {
+            let peer = peers.get(name.as_ref())?.iter().copied().exactly_one().ok()?;
+            (peer.connected != Some(false)).then(|| (name.clone(), addresses.intersection(&peer.addresses).copied().collect()))
         })
         .collect()
 }

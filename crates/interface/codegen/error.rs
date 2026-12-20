@@ -1,11 +1,11 @@
+#[cfg(feature = "application")]
 use std::path::PathBuf;
+#[cfg(feature = "application")]
 use std::process::ExitStatus;
-use std::string::FromUtf8Error;
-
-use nonempty_collections::NEVec;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[cfg(feature = "declaration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum FieldFault {
     #[display("is taken by position, and the shape holds no such field")]
@@ -36,6 +36,7 @@ pub enum FieldFault {
     Collides,
 }
 
+#[cfg(feature = "declaration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum BuilderFault {
     #[display("makes a shape that is neither a record nor a word")]
@@ -46,6 +47,7 @@ pub enum BuilderFault {
     Unspelled,
 }
 
+#[cfg(feature = "declaration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum KindFault {
     #[display("no builder makes a thing of that kind")]
@@ -56,6 +58,7 @@ pub enum KindFault {
     Split,
 }
 
+#[cfg(feature = "declaration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum NameFault {
     #[display("is referred to, and the description names no shape by it")]
@@ -76,39 +79,53 @@ pub enum NameFault {
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
+#[cfg(feature = "application")]
 #[derive(Debug, thiserror::Error)]
-pub enum CodegenError {
-    #[error("the description holds a shape no generator reads")]
-    Shape {
-        #[from]
-        source: serde_path_to_error::Error<serde_json::Error>,
-    },
-    #[error("field `{field}` of builder `{builder}` {fault}")]
-    Field { builder: String, field: String, fault: FieldFault },
-    #[error("builder `{builder}` {fault}")]
-    Builder { builder: String, fault: BuilderFault },
-    #[error("the description declares kind `{kind}`, and {fault}")]
-    Kind { kind: String, fault: KindFault },
-    #[error("name `{name}` {fault}")]
-    Name { name: String, fault: NameFault },
-    #[error("could not format the source generated for `{}`", file.display())]
-    Format { file: PathBuf },
-    #[error("`{}` is no project as its build backend reads one: TOML holding `[project].name`, with `[build-system]` and `[tool]` in the forms each backend states", config.display())]
-    Pyproject { config: PathBuf, source: Box<toml::de::Error> },
-    #[error("`{}` selects Python build backend `{backend}`, for which package placement is unavailable", config.display())]
-    PythonBackend { config: PathBuf, backend: String },
-    #[error("`{}` declares several Python packages where the resources could go: {packages:?}", config.display())]
-    PythonPackages { config: PathBuf, packages: Vec<String> },
-    #[error("MSBuild could not evaluate `{}` ({status}): {diagnostic}", project.display())]
-    Msbuild { project: PathBuf, status: ExitStatus, diagnostic: String },
-    #[error("MSBuild printed the namespace of `{}` with invalid UTF-8", project.display())]
-    Namespace { project: PathBuf, source: FromUtf8Error },
-    #[error("TypeScript could not evaluate `{}`: {diagnostic}", project.display())]
-    TypeScript { project: PathBuf, diagnostic: String },
-    #[error("could not read or evaluate project `{}`", project.display())]
-    Project { project: PathBuf, source: std::io::Error },
+pub enum ToolFailure {
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+    #[error("exited with {status}: {diagnostic}")]
+    Exited { status: ExitStatus, diagnostic: String },
+    #[error("{0}")]
+    Diagnostic(String),
+    #[error("printed malformed project data")]
+    Output(#[source] serde_path_to_error::Error<serde_json::Error>),
+    #[error("could not encode project input")]
+    Input(#[source] serde_json::Error),
+    #[error("printed an incomplete result: {0}")]
+    Incomplete(&'static str),
 }
 
-impl From<CodegenError> for NEVec<CodegenError> {
-    fn from(value: CodegenError) -> Self { Self::new(value) }
+#[cfg(feature = "application")]
+#[derive(Debug, derive_more::Display)]
+pub enum RustModuleHolder {
+    #[display("its library")]
+    Library,
+    #[display("its dependency `{_0}`")]
+    Dependency(String),
+    #[display("its own module `{}`", _0.display())]
+    Module(PathBuf),
+}
+
+#[cfg(feature = "declaration")]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SchemaFault {
+    #[error("expected a root schema title")]
+    Title,
+    #[error("a union must contain a schema")]
+    Empty,
+    #[error("the annotated kind or property has an unsupported spelling")]
+    Spelling,
+    #[error("required properties need a record or a record reference, and definitions belong to the root")]
+    Placement,
+    #[error("a forbidden combination must name at least two required properties")]
+    Exclusive,
+    #[error("the intersection must wrap one schema without a competing shape or annotation")]
+    Intersection,
+    #[error("the reference must name a local definition")]
+    Reference,
+    #[error("the object must describe a record or a map with one value shape")]
+    Object,
+    #[error("the generator cannot represent this combination of schema shapes")]
+    Shape,
 }

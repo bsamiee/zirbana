@@ -7,39 +7,35 @@ use std::collections::BTreeMap;
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use tokio::net::UnixStream;
-use tokio::task::JoinSet;
 use zirbana_docker::project::project;
 use zirbana_document::literal;
 use zirbana_document::definition::Document;
-use zirbana_document::host::{Os, SYSTEM};
+use zirbana_document::host::SYSTEM;
 use zirbana_document::identity::LOCAL;
 use zirbana_document::local::Container;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Restart, Start};
-use zirbana_document::session::Label;
-use zirbana_plan::folder::{EngineHome, Own, kept};
-use zirbana_plan::instances::Instance;
-use zirbana_session::client::Lease;
-use zirbana_shares::error::SharesError;
+use zirbana_document::host::paths::EngineHome;
+use zirbana_plan::services::Instance;
+use zirbana_session::{Client, Label};
 use zirbana_state::record::Record;
-use zirbana_supervisor::jobs::Change;
+use zirbana_supervisor::endpoint::Endpoint;
 
-use crate::application::process::ProcessOutcome;
-use crate::rollout::{LocalApply, apply_jobs, applied_services, start_guest, holding_project, install_engine};
-use crate::host::{Host, locked};
-use crate::housekeeping::tended;
-use crate::plan::{agent, docker, local_daemons, local_resources, needed};
+use crate::application::process::Launch;
+use crate::rollout::{LocalApply, applied_services, start_guest, holding_project, install_engine};
+use crate::host::Host;
+use crate::plan::{Mode, agent, docker, local_daemons, local_resources, prepare_guest};
 use crate::services::Services;
 use crate::session::held;
-use crate::worker::routes;
-use crate::error::{DeploymentError, Exchange};
+use crate::worker::{Maintenance, routes};
+use crate::{DeploymentError, Exchange};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub struct LocalSession {
-    work: JoinSet<Result<(), SharesError>>,
-    session: Option<Lease<UnixStream>>,
-    apps: Vec<ProcessOutcome>,
+pub struct Session {
+    work: Maintenance,
+    session: Option<Client<UnixStream>>,
+    apps: Vec<Launch>,
     ports: BTreeMap<Name, BTreeMap<NonZero<u16>, PortAssignment>>,
     pub(crate) record: Record,
 }
@@ -50,16 +46,16 @@ pub struct PortAssignment {
     pub previous: Option<NonZero<u16>>,
 }
 
-impl fmt::Debug for LocalSession {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("LocalSession").field("ports", &self.ports).field("processes", &self.apps.len()).finish_non_exhaustive() }
+impl fmt::Debug for Session {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Session").field("ports", &self.ports).field("processes", &self.apps.len()).finish_non_exhaustive() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl LocalSession {
+impl Session {
     pub async fn start(document: &Document, host: &Host, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let resources = local_resources(document)?;
-        let (install, daemons) = local_daemons(document, host, &resources, bound).await?;
+        let (install, daemons) = local_daemons(document, host, &resources, bound, Mode::Apply).await?;
         install_engine(host, install).await?;
         Box::pin(started(document, host, &resources.containers, &resources.instances, Some(&daemons), bound)).await
     }
@@ -71,23 +67,18 @@ impl LocalSession {
                 None => pending().await,
             }
         };
-        tokio::pin!(closed);
-        loop {
-            let finished = tokio::select! {
-                failure = &mut closed => return Err(failure),
-                Some(result) = self.work.join_next() => result,
-            };
-            let failure: DeploymentError = match finished {
-                Err(error) => std::io::Error::from(error).into(),
-                Ok(Err(error)) => error.into(),
-                Ok(Ok(())) => continue,
-            };
-            if self.work.is_empty() {
-                return Err(failure);
-            }
-            tracing::error!(%failure, "PostgreSQL maintenance stopped for one database");
+        tokio::select! {
+            failure = closed => Err(failure),
+            result = self.work.wait() => result,
         }
     }
+
+    pub async fn hold(mut self, run: &mut crate::host::Run) -> Result<(), DeploymentError> {
+        let result = run.held(async || self.wait().await).await;
+        self.finish(result).await
+    }
+
+    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.work.finish(result).await }
 
     pub const fn ports(&self) -> &BTreeMap<Name, BTreeMap<NonZero<u16>, PortAssignment>> { &self.ports }
 
@@ -104,7 +95,7 @@ impl LocalSession {
         })
     }
 
-    pub fn processes(&self) -> &[ProcessOutcome] { &self.apps }
+    pub fn processes(&self) -> &[Launch] { &self.apps }
 }
 
 pub(crate) async fn started(
@@ -112,22 +103,20 @@ pub(crate) async fn started(
     host: &Host,
     containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
     instances: &[Instance],
-    daemons: Option<&[Vec<Change>]>,
+    daemons: Option<&zirbana_supervisor::jobs::Plan>,
     bound: NonZero<usize>,
-) -> Result<LocalSession, DeploymentError> {
+) -> Result<Session, DeploymentError> {
     let project = project(&document.backend, &literal!(Name, LOCAL));
     let work = routes(instances, &document.backend)?;
     let services = Services::resolve(&host.root, &project, instances, &document.local.postgres, bound).await?;
     let apps = daemons.filter(|_| !document.apps.is_empty()).map(|_| document);
     let needs = apps.is_some() || !containers.is_empty() || !instances.is_empty();
     let home = EngineHome::User(&host.home);
-    tended(&host.home, bound).await;
-    let guarding =
-        OptionFuture::from((SYSTEM == Os::Macos && zirbana_docker::endpoint::configured(SYSTEM, home)?.is_none()).then(|| locked(kept(home, Own::GuestLock), fs_err::File::lock))).await.transpose()?;
-    start_guest(document, host, needed(document, host, needs).await?.as_ref()).await?;
+    let (guest, guarding) = prepare_guest(document, host, needs, bound).await?;
+    start_guest(document, host, guest.as_ref(), bound).await?;
     drop(guarding);
     let starting = agent(host, document.local.docker.start).await?;
-    apply_jobs(host, &starting).await?;
+    starting.apply(Endpoint::Here(SYSTEM), &host.home, bound).await?;
     let runtime = OptionFuture::from(needs.then(async || {
         let (docker, daemon) = docker(host).await?.ok_or_else(|| zirbana_docker::endpoint::stopped(SYSTEM, home))?;
         #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
@@ -139,7 +128,7 @@ pub(crate) async fn started(
     }))
     .await
     .transpose()?;
-    apply_jobs(host, daemons.unwrap_or_default()).await?;
+    OptionFuture::from(daemons.map(|planned| planned.apply(Endpoint::Here(SYSTEM), &host.home, bound))).await.transpose()?;
     let (runtime, session, record, replaced) = match runtime {
         Some((target, session, record, replaced)) => (Some(target), Some(session), record, replaced),
         None => (None, None, Record::default(), BTreeMap::new()),
@@ -155,11 +144,11 @@ pub(crate) async fn started(
     let ports = services
         .names()
         .map(|instance| {
-            let stored = record.instances.get(instance).ok_or_else(|| zirbana_plan::error::PlanError::Unrecorded { instance: instance.clone() })?;
+            let stored = record.instances.get(instance).ok_or_else(|| zirbana_plan::PlanError::Unrecorded { instance: instance.clone() })?;
             let ports = stored.ports.iter().map(|(&port, &published)| (port, PortAssignment { published, previous: replaced.get(&(instance.clone(), port)).copied() })).collect::<BTreeMap<_, _>>();
             Ok((instance.clone(), ports))
         })
         .filter_ok(|(_, ports)| !ports.is_empty())
-        .collect::<Result<_, zirbana_plan::error::PlanError>>()?;
-    Ok(LocalSession { session, work, apps, ports, record })
+        .collect::<Result<_, zirbana_plan::PlanError>>()?;
+    Ok(Session { work, session, apps, ports, record })
 }

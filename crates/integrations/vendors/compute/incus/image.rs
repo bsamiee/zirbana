@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 
-use super::{IncusClient, IncusOperation, OWNERSHIP, metadata, send};
-use crate::compute::AllocationError;
+use super::{Client, Envelope, OWNERSHIP, OperationId};
 use crate::account::Provider;
 use crate::error::{VendorsError, sdk};
+use crate::http::requested;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -58,7 +58,7 @@ pub struct ImageAlias {
 
 // --- [IMAGES] --------------------------------------------------------------------------
 
-impl IncusClient {
+impl Client {
     pub(super) async fn launch_image(&self, source: ImageSource<'_>) -> Result<Option<Image>, VendorsError> {
         let (reference, held) = match source {
             ImageSource::Local(reference) => {
@@ -76,7 +76,7 @@ impl IncusClient {
             .ok_or_else(|| sdk(Provider::Incus, "resolve the virtual machine image")(format!("{reference} does not identify a local virtual machine image")))
     }
 
-    pub async fn capture_image(&self, source: ImageCapture<'_>, alias: &str, owner: Uuid) -> Result<IncusOperation, AllocationError> {
+    pub async fn capture_image(&self, source: ImageCapture<'_>, alias: &str, owner: Uuid) -> Result<OperationId, VendorsError> {
         #[derive(Serialize)]
         struct Capture {
             #[serde(rename = "type")]
@@ -96,7 +96,7 @@ impl IncusClient {
             ImageCapture::Snapshot { instance, name } => Capture { kind: "snapshot", name: format!("{instance}/{name}") },
         };
         let publication = Publication { source, aliases: [ImageAlias { name: alias.to_owned() }], properties: BTreeMap::from([(OWNERSHIP, owner.to_string())]) };
-        self.modify(self.request(Method::POST, &["images"]).map_err(AllocationError::Rejected)?.json(&publication)).await
+        self.modify(self.request(Method::POST, &["images"])?.json(&publication)).await
     }
 
     pub async fn image(&self, fingerprint: &str) -> Result<Option<Image>, VendorsError> {
@@ -124,8 +124,8 @@ impl IncusClient {
             Some(image) if owns(&image) => Ok(Some(image)),
             Some(_) => Err(sdk(Provider::Incus, "recover an image")(format!("alias {alias} targets an image outside allocation {owner}"))),
             None => {
-                let (call, response) = send(self.request(Method::GET, &["images"])?.query(&[("recursion", 1)])).await?;
-                let mut held = metadata::<Vec<Image>>(call, response).await?.into_iter().filter(owns);
+                let request = self.request(Method::GET, &["images"])?.query(&[("recursion", 1)]);
+                let mut held = requested::<Envelope<Vec<Image>>>(Provider::Incus, request).await?.metadata.into_iter().filter(owns);
                 match (held.next(), held.next()) {
                     (left, None) => Ok(left),
                     (_, Some(_)) => Err(sdk(Provider::Incus, "recover an image")(format!("multiple images belong to allocation {owner}"))),
@@ -134,12 +134,11 @@ impl IncusClient {
         }
     }
 
-    pub async fn remove_image(&self, fingerprint: &str, owner: Uuid) -> Result<Option<IncusOperation>, AllocationError> {
-        match self.image(fingerprint).await.map_err(AllocationError::Rejected)? {
+    pub async fn remove_image(&self, fingerprint: &str, owner: Uuid) -> Result<Option<OperationId>, VendorsError> {
+        match self.image(fingerprint).await? {
             None => Ok(None),
-            Some(held) if held.properties.get(OWNERSHIP).and_then(|value| value.parse().ok()) == Some(owner) =>
-                self.modify(self.request(Method::DELETE, &["images", fingerprint]).map_err(AllocationError::Rejected)?).await.map(Some),
-            Some(_) => Err(AllocationError::Rejected(sdk(Provider::Incus, "remove an image")(format!("image {fingerprint} does not belong to allocation {owner}")))),
+            Some(held) if held.properties.get(OWNERSHIP).and_then(|value| value.parse().ok()) == Some(owner) => self.modify(self.request(Method::DELETE, &["images", fingerprint])?).await.map(Some),
+            Some(_) => Err(sdk(Provider::Incus, "remove an image")(format!("image {fingerprint} does not belong to allocation {owner}"))),
         }
     }
 }

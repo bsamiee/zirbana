@@ -1,7 +1,7 @@
-import { createRequire } from 'node:module';
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCallSites, inspect } from 'node:util';
+import manifest from '#manifest' with { type: 'json' };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,8 +23,6 @@ type Accepted = {
 };
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
-
-const manifest: { readonly name: string; readonly version: string } = createRequire(import.meta.url)('#manifest');
 
 export const version: string = manifest.version;
 

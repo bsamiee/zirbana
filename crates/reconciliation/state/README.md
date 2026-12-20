@@ -1,13 +1,17 @@
 # Deployment state
 
-`zirbana-state` persists environment records and claims in local files or S3-compatible object storage. Records retain service assignments, generated values, native resource identities and deployment history across controller runs.
+`zirbana-state` persists resource ownership, issued credentials, port assignments, and operation history in local files or S3-compatible storage.
 
-## Use in a Rust project
+## Environment claims
 
-Add `zirbana-state` to the Cargo dependencies and use the nightly Rust toolchain selected in the repository. Choose an `environment::EnvironmentStore` and use `read` for a snapshot. Create a bucket store with `bucket::Store::from_client` and a configured `aws_sdk_s3::Client`. When changing an environment, use `open` to hold its claim through an `environment::EnvironmentLock`. Writes accept the snapshot issued by that claim. Compare the observed plan basis with the state read under the claim before executing it.
+Open an `environment::ClaimStore` with a directory or a configured `bucket::Store`. Use `read` for planning and `open` to acquire a claim. `Claim::state` borrows the confirmed snapshot. Compare a plan's basis with `require_basis` after opening the claim and before sending mutations.
 
-Use `EnvironmentLock::begin_release` to record a release identity and its intent in one write. Use `intend` before sending an individual operation to its external system. The returned request identity is stable across controller runs. Record native progress with `receive`. Use `complete` to publish a terminal receipt and its applied outcome in one write, or `finish` when its evidence is already durable. When the outcome is unknown, open the same intent and use its native evidence to recover. Call `release` to settle a pending state write and return the claim.
+Use `Claim::update` to publish related changes together. Draft changes become visible through the claim after publication succeeds. When an interrupted write leaves the result uncertain, `reconcile` reads stored state and returns its basis. Claims belong to one environment. File claims read the stored record before each change and expire when the holding file descriptor closes. Bucket claims use conditional requests and require the previous controller to stop before an operator unlocks them.
 
-`EnvironmentStore::inspect` reports the current record, committed revisions and any holder visible to the store. `revision` opens a committed snapshot. Bucket writes require an object store that implements request preconditions. State claims serialize state publication. A mutation that can outlive its caller still needs its native condition or a durable provider request identity.
+Record an operation with `intend` before sending its native request. The journal returns the same request identity when the operation resumes. Use `receive` to record native progress and `complete` to publish a receipt and the applied outcome together. Release publication preserves a revision snapshot. `inspect` reports revisions and the visible holder. `revision` reads a committed snapshot. Call `release` when finished with the claim.
 
-`bucket::Store::import_legacy` explicitly transfers a unit's former bucket layout while holding its original claim. It copies the committed history before publishing the new state record and retains the original objects. Point remaining controllers at the new layout before resuming operations.
+## Bucket records
+
+`bucket::Store::from_client` borrows an `aws_sdk_s3::Client` for an endpoint that honors conditional writes. `StateKey` accepts an age identity or an identity file. The first identity seals new records and every supplied identity can open existing records. Place a replacement identity first during rotation and keep earlier identities available for historical snapshots. `Lock::rekey` re-encrypts the current state and credentials under a claim.
+
+`Store::import_legacy` imports the former bucket layout while holding its original claim. Import copies committed history and retains the source objects. Switch controllers to the imported layout before resuming operations.

@@ -1,216 +1,232 @@
+use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::error::Error;
-use std::io;
+use std::collections::BTreeMap;
+use std::error::Report;
+use std::io::{self, ErrorKind, Write};
 
-use futures::StreamExt;
-use futures::future::OptionFuture;
+use backon::{BackoffBuilder, ExponentialBuilder};
 use futures::stream::FuturesUnordered;
-use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep_until};
-use zirbana_document::session::{HoldParams, Label, ServeMethod};
+use futures::{Stream, StreamExt};
+use jsonrpsee_types::Id;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::protocol::{Messages, codec, decoded, requested, response};
+use crate::wire::{self, Channel};
+use crate::{Label, LeaseState, SessionError};
+
+mod connection;
+mod ledger;
+
+use ledger::Ledger;
+
+// --- [READINESS] -----------------------------------------------------------------------
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Startup {
+    Listening,
+}
 
 #[derive(Debug)]
-pub struct LeasePolicy {
-    pub grace: Duration,
-    pub idle: Duration,
-}
+pub struct Readiness<W>(W);
 
-enum Occupancy {
-    Held(BTreeSet<usize>),
-    Grace(Option<Instant>),
-    Cleaning(BTreeMap<usize, oneshot::Sender<Result<(), ErrorObjectOwned>>>),
-    Failed,
-}
+impl<W: Write> Readiness<W> {
+    #[must_use]
+    pub const fn new(writer: W) -> Self { Self(writer) }
 
-enum Event {
-    Hold(usize, Label, oneshot::Sender<Result<(), ErrorObjectOwned>>),
-    Disconnect(usize),
-}
+    pub fn listening(mut self) -> Result<(), SessionError> {
+        self.0.write_all(&wire::response(&Id::Null, Ok(&Startup::Listening), wire::FRAME_LIMIT)?)?;
+        self.0.flush()?;
+        Ok(())
+    }
 
-struct Connection<'server> {
-    id: usize,
-    events: &'server mpsc::UnboundedSender<Event>,
-}
-
-impl Drop for Connection<'_> {
-    fn drop(&mut self) { drop(self.events.send(Event::Disconnect(self.id))); }
-}
-
-impl Connection<'_> {
-    async fn run(self, socket: UnixStream) -> io::Result<()> {
-        let mut messages = Messages::new(socket);
-        let mut queued = VecDeque::new();
-        let mut buffered = 0;
-        while let Some(message) = match queued.pop_front() {
-            Some((size, message)) => {
-                buffered -= size;
-                Some(message)
-            }
-            None => messages.receive().await?,
-        } {
-            let reply = match message {
-                Ok(line) => {
-                    let (id, parsed) = requested::<ServeMethod>(&line);
-                    let outcome = match parsed.and_then(|(ServeMethod::Hold, params)| decoded::<HoldParams>(params.as_deref())) {
-                        Ok(HoldParams { label }) => {
-                            let (reply, mut admission) = oneshot::channel();
-                            self.events.send(Event::Hold(self.id, label.clone(), reply)).map_err(|_| io::ErrorKind::BrokenPipe)?;
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    result = &mut admission => break result.map_err(|_| io::ErrorKind::BrokenPipe)?.map(|()| label),
-                                    next = messages.receive() => match next? {
-                                        Some(message) => {
-                                            let size = message.as_ref().map_or(1, |line| line.len() + 1);
-                                            buffered += size;
-                                            if buffered > codec().max_length() {
-                                                return Err(io::Error::other("too many pipelined session requests while waiting for admission"));
-                                            }
-                                            queued.push_back((size, message));
-                                        }
-                                        None => return Ok(()),
-                                    },
-                                }
-                            }
-                        }
-                        Err(refused) => Err(refused),
-                    };
-                    response(outcome, id)
-                }
-                Err(code) => response::<()>(Err(code.into()), Id::Null),
-            };
-            messages.send(&reply).await?;
-        }
+    pub fn failed(mut self, error: &dyn core::error::Error) -> Result<(), SessionError> {
+        self.0.write_all(&wire::response::<()>(&Id::Null, Err(&wire::internal(Report::new(error))), wire::FRAME_LIMIT)?)?;
+        self.0.flush()?;
         Ok(())
     }
 }
 
-pub async fn serve<T, E, C>(
-    listener: UnixListener,
-    policy: LeasePolicy,
-    clean: impl AsyncFn(&Label) -> Result<(), C>,
-    idle: impl AsyncFn() -> Result<T, E>,
-    shutdown: impl Future<Output = Result<T, E>>,
-) -> Result<T, E>
+pub async fn wait_ready(input: impl AsyncRead + Unpin) -> Result<(), SessionError> {
+    let Startup::Listening = Channel::new(input, wire::FRAME_LIMIT, 0).answer(&Id::Null).await?;
+    Ok(())
+}
+
+// --- [SERVER] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct Policy {
+    pub grace: Duration,
+    pub idle: Option<Duration> = None,
+    pub cleanup_concurrency: NonZero<usize> = NonZero::<usize>::MIN,
+    pub frame_limit: NonZero<usize> = wire::FRAME_LIMIT,
+    pub max_connections: Option<NonZero<usize>> = None,
+    pub max_pending: NonZero<usize> = wire::PENDING,
+    pub connection_timeout: Option<Duration> = None,
+    pub write_timeout: Option<Duration> = None,
+    pub cleanup_timeout: Option<Duration> = None,
+    pub shutdown_drain: Option<Duration> = None,
+    pub cleanup_retries: u32 = 0,
+    pub retry_delay: Duration = Duration::from_secs(1),
+    pub clean_on_shutdown: bool = false,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Idle,
+    Shutdown,
+    Closed,
+}
+
+#[derive(Debug)]
+pub struct Outcome<C> {
+    pub stop: Result<Stop, SessionError>,
+    pub failed_cleanups: Vec<(Label, C)>,
+    pub remaining: BTreeMap<Label, LeaseState>,
+}
+
+pub async fn serve<S, C>(incoming: impl Stream<Item = io::Result<S>>, policy: Policy, clean: impl AsyncFn(&Label) -> Result<(), C>, shutdown: impl Future<Output = ()>) -> Outcome<C>
 where
-    E: Error + From<io::Error>,
-    C: Error,
+    S: AsyncRead + AsyncWrite + Unpin,
+    C: core::error::Error,
 {
-    let (events, mut incoming) = mpsc::unbounded_channel();
-    let (mut connections, mut removals) = (FuturesUnordered::new(), FuturesUnordered::new());
-    let (mut leases, mut next_connection) = (BTreeMap::new(), 0);
-    let (mut free, mut exiting) = (Instant::now(), None);
-    let remove = async |label: Label| {
-        let outcome = clean(&label).await.inspect_err(|error| tracing::warn!(%label, %error, "session cleanup failed"));
-        (label, outcome)
+    drive(incoming, policy, clean, || Ok(Some(())), shutdown).await.0
+}
+
+pub(crate) async fn drive<S, C, G>(
+    incoming: impl Stream<Item = io::Result<S>>,
+    policy: Policy,
+    clean: impl AsyncFn(&Label) -> Result<(), C>,
+    idle: impl Fn() -> Result<Option<G>, SessionError>,
+    shutdown: impl Future<Output = ()>,
+) -> (Outcome<C>, Option<G>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    C: core::error::Error,
+{
+    let (dispatch, mut commands) = mpsc::unbounded_channel();
+    let mut cleanups = FuturesUnordered::new();
+    let mut ledger = Ledger::new(policy, Instant::now());
+    let mut failures = BTreeMap::new();
+    let clean = async |label: Label| {
+        let effect = clean(&label);
+        let result = match policy.cleanup_timeout {
+            Some(wait) if Instant::now().checked_add(wait).is_some() => tokio::time::timeout(wait, effect).await.ok(),
+            Some(_) | None => Some(effect.await),
+        };
+        (label, result)
     };
-    tokio::pin!(shutdown);
-    let outcome = loop {
-        let grace = leases.values().filter_map(|state| match state {
-            Occupancy::Grace(at) => *at,
-            _ => None,
-        }).min();
-        let quiet = leases.values().all(|state| matches!(state, Occupancy::Failed));
-        let wake = grace.or_else(|| (quiet && exiting.is_none()).then(|| free.checked_add(policy.idle)).flatten());
-        tokio::select! {
-            biased;
-            taken = &mut shutdown => break taken,
-            Some(event) = incoming.recv() => match event {
-                Event::Hold(connection, label, reply) => {
-                    exiting = None;
-                    tracing::debug!(%label, connection, "requested a session hold");
-                    let state = leases.entry(label.clone()).or_insert_with(|| Occupancy::Held(BTreeSet::new()));
-                    match state {
-                        Occupancy::Failed => {
-                            *state = Occupancy::Cleaning(BTreeMap::from([(connection, reply)]));
-                            removals.push(remove(label));
-                        }
-                        Occupancy::Cleaning(waiting) => {
-                            tracing::info!(%label, connection, "held pending cleanup");
-                            waiting.insert(connection, reply);
-                        }
-                        Occupancy::Grace(_) => *state = Occupancy::Held(admitted(&label, [(connection, reply)])),
-                        Occupancy::Held(holders) => holders.extend(admitted(&label, [(connection, reply)])),
-                    }
-                }
-                Event::Disconnect(connection) => {
-                    let now = Instant::now();
-                    leases.iter_mut().for_each(|(label, state)| match state {
-                        Occupancy::Held(holders) => {
-                            if holders.remove(&connection) {
-                                tracing::debug!(%label, connection, "released a session hold");
-                                if holders.is_empty() {
-                                    *state = Occupancy::Grace(now.checked_add(policy.grace));
-                                }
-                            }
-                        }
-                        Occupancy::Cleaning(waiting) => {
-                            if waiting.remove(&connection).is_some() {
-                                tracing::debug!(%label, connection, "cancelled a pending session hold");
-                            }
-                        }
-                        _ => (),
-                    });
-                }
-            },
-            Some((label, result)) = removals.next() => {
-                free = Instant::now();
-                match (leases.remove(&label), result) {
-                    (Some(Occupancy::Cleaning(waiting)), Ok(())) if !waiting.is_empty() => {
-                        leases.insert(label.clone(), Occupancy::Held(admitted(&label, waiting)));
-                    }
-                    (state, Err(error)) => {
-                        if let Some(Occupancy::Cleaning(waiting)) = state {
-                            let message = format!("could not clean session `{label}`: {error}");
-                            waiting.into_values().for_each(|reply| drop(reply.send(Err(ErrorObject::owned(ErrorCode::InternalError.code(), &message, None::<()>)))));
-                        }
-                        leases.insert(label, Occupancy::Failed);
-                    }
-                    (_, Ok(())) => (),
-                }
+    let timer = sleep(Duration::ZERO);
+    tokio::pin!(timer, shutdown);
+    let (mut stop, guard) = {
+        let mut connections = FuturesUnordered::new();
+        let (mut next, mut accepting, mut resume, mut armed) = (0_u64, true, None, None);
+        let retry = ExponentialBuilder::new().with_min_delay(Duration::from_millis(25)).with_max_delay(Duration::from_secs(1)).without_max_times();
+        let mut waits = retry.build();
+        tokio::pin!(incoming);
+        loop {
+            let now = Instant::now();
+            ledger.expire(now);
+            cleanups.extend(ledger.schedule(policy.cleanup_concurrency.get() - cleanups.len()).into_iter().map(&clean));
+            if !accepting && ledger.drained() {
+                break (Ok(Stop::Closed), None);
             }
-            Some(()) = OptionFuture::from(wake.map(sleep_until)) => {
-                let now = Instant::now();
-                removals.extend(leases.iter_mut().filter_map(|(label, state)| match state {
-                    Occupancy::Grace(Some(at)) if *at <= now => {
-                        *state = Occupancy::Cleaning(BTreeMap::new());
-                        Some(remove(label.clone()))
-                    }
-                    _ => None,
-                }));
-                exiting = quiet.then(|| Box::pin(idle()));
-            }
-            Some(()) = connections.next() => (),
-            Some(taken) = OptionFuture::from(exiting.as_mut()) => break taken,
-            accepted = listener.accept() => match accepted {
-                Ok((socket, _)) => {
-                    let connection = Connection { id: next_connection, events: &events };
-                    next_connection += 1;
-                    connections.push(async move {
-                        let id = connection.id;
-                        if let Err(error) = connection.run(socket).await {
-                            tracing::warn!(connection = id, %error, "session connection failed");
-                        }
-                    });
+            let wake = ledger.wake().into_iter().chain(resume).min();
+            if wake != armed {
+                if let Some(deadline) = wake {
+                    timer.as_mut().reset(deadline);
                 }
-                Err(error) => break Err(error.into()),
+                armed = wake;
+            }
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break (Ok(Stop::Shutdown), None),
+                Some((id, result)) = connections.next() => {
+                    if let Err(error) = result {
+                        tracing::warn!(connection = id, error = %Report::new(&error), "session connection failed");
+                    }
+                    ledger.disconnect(id, Instant::now());
+                }
+                Some(call) = commands.recv() => ledger.command(call, Instant::now()),
+                Some(completion) = cleanups.next() => settled(&mut ledger, &mut failures, completion, policy.cleanup_timeout, false),
+                accepted = incoming.next(), if accepting && resume.is_none() && policy.max_connections.is_none_or(|limit| connections.len() < limit.get()) => match accepted {
+                    Some(Ok(stream)) => {
+                        let id = next;
+                        next = next.wrapping_add(1);
+                        waits = retry.build();
+                        ledger.connect(id);
+                        connections.push(connection::serve(id, stream, &dispatch, policy));
+                    }
+                    Some(Err(error)) => match error.kind() {
+                        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted => (),
+                        _ if listener_busy(&error) => {
+                            let wait = waits.next().unwrap_or_default();
+                            tracing::warn!(%error, ?wait, "session listener temporarily busy");
+                            resume = Instant::now().checked_add(wait);
+                        }
+                        _ => break (Err(error.into()), None),
+                    },
+                    None => accepting = false,
+                },
+                () = &mut timer, if armed.is_some() => {
+                    armed = None;
+                    let observed = Instant::now();
+                    resume = resume.filter(|at| *at > observed);
+                    if ledger.idle_at().is_some_and(|at| at <= observed) {
+                        match idle() {
+                            Ok(Some(guard)) => break (Ok(Stop::Idle), Some(guard)),
+                            Ok(None) => ledger.defer_idle(observed, retry.build().next().unwrap_or_default()),
+                            Err(error) => break (Err(error), None),
+                        }
+                    }
+                }
             }
         }
     };
-    drop((listener, connections, exiting));
-    removals.for_each(async |_| ()).await;
-    outcome
+    let now = Instant::now();
+    ledger.drain(now);
+    let drain = async {
+        loop {
+            cleanups.extend(ledger.schedule(policy.cleanup_concurrency.get() - cleanups.len()).into_iter().map(&clean));
+            match cleanups.next().await {
+                Some(completion) => settled(&mut ledger, &mut failures, completion, policy.cleanup_timeout, true),
+                None => break,
+            }
+        }
+    };
+    match policy.shutdown_drain.and_then(|duration| now.checked_add(duration)) {
+        Some(until) => tokio::select! {
+            biased;
+            () = drain => (),
+            () = sleep_until(until) => stop = stop.and(Err(SessionError::DrainTimeout { timeout: policy.shutdown_drain.unwrap_or_default() })),
+        },
+        None => drain.await,
+    }
+    (Outcome { stop, failed_cleanups: failures.into_iter().collect(), remaining: ledger.snapshot(Instant::now()) }, guard)
 }
 
-fn admitted(label: &Label, waiting: impl IntoIterator<Item = (usize, oneshot::Sender<Result<(), ErrorObjectOwned>>)>) -> BTreeSet<usize> {
-    waiting.into_iter().map(|(connection, reply)| {
-        tracing::info!(%label, connection, "held");
-        drop(reply.send(Ok(())));
-        connection
-    }).collect()
+fn listener_busy(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::OutOfMemory | ErrorKind::TooManyOpenFiles)
+        || cfg_select! {
+            unix => rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::NOBUFS),
+            _ => false,
+        }
+}
+
+fn settled<C: core::error::Error>(ledger: &mut Ledger, failures: &mut BTreeMap<Label, C>, (label, result): (Label, Option<Result<(), C>>), timeout: Option<Duration>, draining: bool) {
+    let failure = match result {
+        Some(Ok(())) => None,
+        Some(Err(error)) => {
+            let reason = Report::new(&error).to_string();
+            failures.insert(label.clone(), error);
+            Some(reason)
+        }
+        None => timeout.map(|timeout| format!("cleanup timed out after {timeout:?}")),
+    };
+    if let Some(reason) = &failure {
+        tracing::warn!(%label, %reason, "session cleanup failed");
+    }
+    ledger.cleaned(label, failure, Instant::now(), draining);
 }

@@ -1,4 +1,6 @@
+use core::fmt;
 use std::collections::BTreeMap;
+use std::error::Report;
 use std::io;
 
 use futures::future::{OptionFuture, join_all};
@@ -21,28 +23,28 @@ use serde_with::{DisplayFromStr, serde_as};
 use uuid::Uuid;
 use zirbana_document::definition::Document;
 use zirbana_document::names::Name;
-use zirbana_metrics::error::{ExportError, HistoryError};
+use zirbana_metrics::error::{ExportFailure, HistoryFailure};
 use zirbana_metrics::history::{History, Retained};
 use zirbana_metrics::otlp::{Batch, Collector, Delivery, Signal, unix_nanos};
 use zirbana_metrics::records::scope;
-use zirbana_state::bucket::Revision;
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
+use zirbana_state::unit::Revision;
 
-use super::Error;
+use super::Failure;
+use crate::DeploymentError;
 use crate::host::Host;
 use crate::inventory::access_inputs;
-use crate::remote::Storage;
-use crate::error::DeploymentError;
 use crate::plan::Target;
+use crate::remote::environment_store;
 
 #[derive(Debug, Serialize)]
-pub struct Import<'a> {
-    pub environment: &'a Name,
-    pub releases: Vec<ObservedRelease>,
+pub struct Import<'document> {
+    pub environment: &'document Name,
+    pub releases: Vec<Deployment>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct ObservedRelease {
+pub struct Deployment {
     pub revision: Revision,
     pub signals: Vec<DeliveryReport>,
 }
@@ -52,9 +54,9 @@ pub struct ObservedRelease {
 pub struct DeliveryReport {
     pub signal: Signal,
     #[serde_as(serialize_as = "Result<_, DisplayFromStr>")]
-    pub retained: Result<Retained, HistoryError>,
+    pub retained: Result<Retained, HistoryFailure>,
     #[serde_as(serialize_as = "Option<Result<_, DisplayFromStr>>")]
-    pub collector: Option<Result<Delivery, ExportError>>,
+    pub collector: Option<Result<Delivery, ExportFailure>>,
 }
 
 impl Import<'_> {
@@ -64,12 +66,39 @@ impl Import<'_> {
     }
 }
 
-pub async fn import<'a>(history: &History, collector: Option<&Collector>, document: &'a Document, target: &Target, host: &Host) -> Result<Import<'a>, DeploymentError> {
-    let environment = target.environment(document)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, Error::Environment))?;
+impl fmt::Display for Import<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "{} · {} releases", self.environment, self.releases.len())?;
+        self.releases.iter().try_for_each(|release| {
+            writeln!(out, "  {} · {}", release.revision.at, release.revision.id)?;
+            release.signals.iter().try_for_each(|delivery| {
+                write!(out, "    {} · ", delivery.signal)?;
+                match &delivery.retained {
+                    Ok(Retained { sequence: Some(sequence), evicted }) => write!(out, "stored as {sequence} · {evicted} expired"),
+                    Ok(Retained { sequence: None, evicted }) => write!(out, "already stored · {evicted} expired"),
+                    Err(error) => write!(out, "history failed · {}", Report::new(error)),
+                }?;
+                match &delivery.collector {
+                    Some(Ok(Delivery::Accepted { warning })) => {
+                        write!(out, " · collector accepted")?;
+                        warning.iter().try_for_each(|warning| write!(out, " · {warning}"))?;
+                    }
+                    Some(Ok(Delivery::Rejected { records, reason })) => write!(out, " · collector rejected {records} records · {reason}")?,
+                    Some(Err(error)) => write!(out, " · collector failed · {}", Report::new(error))?,
+                    None => (),
+                }
+                writeln!(out)
+            })
+        })
+    }
+}
+
+pub async fn import<'document>(history: &History, collector: Option<&Collector>, document: &'document Document, target: &Target, host: &Host) -> Result<Import<'document>, DeploymentError> {
+    let environment = target.environment(document)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, Failure::Environment))?;
     let (held, _) = access_inputs(document, environment, host).await;
-    let storage = Storage::load(document, host, &held).await?;
+    let storage = environment_store(document, host, &held).await?;
     let environment = environment.id.name();
-    let state = storage.at(&document.backend).read(environment).await?;
+    let state = storage.read(environment).await?;
     let at = Timestamp::now();
     let releases = stream::iter(state.journal().releases().sorted_unstable_by_key(|(revision, _)| (revision.at, revision.id)))
         .then(async |(revision, operations)| {
@@ -80,7 +109,7 @@ pub async fn import<'a>(history: &History, collector: Option<&Collector>, docume
                 DeliveryReport { signal: batch.signal(), retained, collector }
             }))
             .await;
-            ObservedRelease { revision, signals }
+            Deployment { revision, signals }
         })
         .collect()
         .await;
@@ -90,7 +119,7 @@ pub async fn import<'a>(history: &History, collector: Option<&Collector>, docume
 fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &[(OperationId, Operation)]) -> [Batch; 2] {
     let root = operations.iter().find(|(id, _)| matches!((&id.target, id.action), (OperationTarget::Release, OperationAction::Apply))).map(|(_, root)| root.request());
     let trace = TraceId::from_bytes(*revision.id.as_bytes());
-    let correlation = (trace != TraceId::INVALID).then(|| trace.to_bytes().to_vec()).unwrap_or_default();
+    let correlation = if trace != TraceId::INVALID { trace.to_bytes().to_vec() } else { Default::default() };
     let mut groups = BTreeMap::<_, (Vec<Span>, Vec<LogRecord>)>::new();
     operations.iter().filter_map(|(id, operation)| Some((id, operation, unix_nanos(operation.at())?))).for_each(|(id, operation, start)| {
         let service = match &id.target {
@@ -116,6 +145,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
         let receipts = operation.receipts().iter().filter_map(|receipt| {
             Some(
                 match receipt {
+                    NativeReceipt::ProviderOperation { locator, .. } => locator.clone(),
                     NativeReceipt::Artifact { digest } | NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
                     NativeReceipt::Machine { identity, .. }
                     | NativeReceipt::ProviderAllocation { identity, .. }
@@ -163,7 +193,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
         logs.push(LogRecord {
             time_unix_nano: ended.unwrap_or(start),
             trace_id: correlation.clone(),
-            span_id: correlated.then(|| span.to_bytes().to_vec()).unwrap_or_default(),
+            span_id: if correlated { span.to_bytes().to_vec() } else { Default::default() },
             severity_number: failure.map_or(SeverityNumber::Info, |_| SeverityNumber::Error).into(),
             event_name: outcome.map_or("deployment.action.started", |_| "deployment.action.finished").to_owned(),
             body: Some(opentelemetry::Value::String(failure.map_or(name, str::to_owned).into()).into()),
@@ -201,7 +231,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
     [Batch::Traces(ExportTraceServiceRequest { resource_spans: traces.into_iter().flatten().collect() }), Batch::Logs(ExportLogsServiceRequest { resource_logs: logs })]
 }
 
-fn span_id(request: Uuid) -> SpanId {
+const fn span_id(request: Uuid) -> SpanId {
     let (high, low) = request.as_u64_pair();
     let bits = high ^ low;
     SpanId::from_bytes(

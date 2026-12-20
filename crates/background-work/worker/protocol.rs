@@ -27,6 +27,16 @@ pub enum InitialPosition {
     #[default]
     Start,
     End,
+    At(u64),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCommit {
+    #[default]
+    Immediate,
+    Windowed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -60,7 +70,8 @@ impl PositiveDuration {
     #[must_use]
     pub const fn get(self) -> Duration { self.0 }
 
-    const fn week() -> Self { Self(Duration::from_hours(7 * 24)) }
+    #[must_use]
+    pub const fn week() -> Self { Self(Duration::from_hours(7 * 24)) }
 }
 
 impl Serialize for PositiveDuration {
@@ -154,10 +165,19 @@ pub enum Source {
 pub struct Retry {
     pub attempts: Attempts,
     pub cap: PositiveDuration,
+    pub initial: PositiveDuration,
+    pub jitter: bool,
 }
 
 impl Default for Retry {
-    fn default() -> Self { Self { attempts: const { Attempts::new(5).unwrap() }, cap: const { PositiveDuration::new(Duration::from_mins(5)).unwrap() } } }
+    fn default() -> Self {
+        Self {
+            attempts: const { Attempts::new(5).unwrap() },
+            cap: const { PositiveDuration::new(Duration::from_mins(5)).unwrap() },
+            initial: const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
+            jitter: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -193,20 +213,78 @@ pub struct Envelope<T = Box<RawValue>> {
     pub lease: Lease,
     #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     pub enqueued: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<i64>,
     pub headers: BTreeMap<String, String>,
     pub payload: T,
 }
 
 impl Envelope {
-    pub fn decode<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
-        serde_json::from_str(self.payload.get())
-    }
+    pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 
-    pub(crate) fn into_decoded<T: serde::de::DeserializeOwned>(self) -> Envelope<serde_json::Result<T>> {
+    pub(crate) fn into_decoded<T: serde::de::DeserializeOwned>(self) -> Envelope<Result<T, serde_path_to_error::Error<serde_json::Error>>> {
         let payload = self.decode();
-        let Self { lease, enqueued, headers, payload: _ } = self;
-        Envelope { lease, enqueued, headers, payload }
+        let Self { lease, enqueued, position, headers, payload: _ } = self;
+        Envelope { lease, enqueued, position, headers, payload }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "lowercase"))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum DeadCause {
+    Failed,
+    Attempts,
+    Diverged,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct StreamOrigin {
+    pub group: String,
+    pub position: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeadFilter {
+    pub limit: NonZero<u16>,
+    pub cause: Option<DeadCause>,
+    pub after: Option<(Timestamp, String)>,
+}
+
+impl From<NonZero<u16>> for DeadFilter {
+    fn from(limit: NonZero<u16>) -> Self { Self { limit, cause: None, after: None } }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Pending { leased: bool },
+    Completed { at: Timestamp },
+    Failed { at: Timestamp, cause: DeadCause },
+    Cancelled { at: Timestamp },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct DeadLetter {
+    pub id: String,
+    pub attempt: NonZero<u32>,
+    pub cause: DeadCause,
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    pub enqueued: Timestamp,
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
+    pub finished: Timestamp,
+    pub headers: BTreeMap<String, String>,
+    pub payload: Box<RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamOrigin>,
+}
+
+impl DeadLetter {
+    pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 }
 
 impl Lease {
@@ -267,18 +345,40 @@ pub struct Send {
 }
 
 impl Send {
-    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> {
-        Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: BTreeMap::new() })
+    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> { Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: BTreeMap::new() }) }
+
+    #[must_use]
+    pub fn with_key(mut self, key: String) -> Self {
+        self.key = Some(key);
+        self
     }
 
-    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "The PostgreSQL store alone gathers sends into statements bounded by their cost"))]
-    pub(crate) fn cost(&self, name: &str) -> usize {
-        let Self { payload, key, delay, headers } = self;
-        #[expect(clippy::expect_used, reason = "A map of text by text serializes as JSON for every value")]
-        let carried = serde_json::to_vec(headers).expect("headers written as JSON").len();
-        let interval = delay.map_or(0, |_| size_of::<[i64; 2]>());
-        name.len() + payload.get().len() + key.as_ref().map_or(0, String::len) + carried + interval
+    #[must_use]
+    pub const fn with_delay(mut self, delay: PositiveDuration) -> Self {
+        self.delay = Some(delay);
+        self
     }
+
+    #[must_use]
+    pub fn with_header(mut self, name: String, value: String) -> Self {
+        self.headers.insert(name, value);
+        self
+    }
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub payload: Box<RawValue>,
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Record {
+    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> { Ok(Self { payload: to_raw_value(payload)?, headers: BTreeMap::new() }) }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

@@ -1,18 +1,16 @@
 use core::{error, fmt};
 use std::collections::BTreeSet;
 
-use hickory_resolver::TokioResolver;
 use itertools::Itertools;
 pub use propagation::{Answer, AuthorityEvidence, Propagation, propagation, withdrawal};
-pub use records::{Challenge, ChangeId, ChangeStatus, Concurrency, Edit, Name, Plan, RData, Receipt, RecordError, RecordKey, RecordSet, RecordType, Ttl, challenge, plan, resume};
+pub use records::{Challenge, ChangeId, ChangeStatus, Concurrency, Edit, Name, Plan, RData, Receipt, RecordKey, RecordSet, RecordType, Ttl, challenge, plan, resume};
 use serde::{Deserialize, Serialize};
-use sysexits::ExitCode;
 use zirbana_document::dns::Zone;
 use zirbana_document::identity::ZoneId;
 pub use zones::{PublicZone, ZoneAction, ZoneIntent, ZonePlan, ZoneReceipt};
 
 use crate::account::Accounts;
-use crate::error::{VendorsError, causes};
+use crate::error::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -57,6 +55,7 @@ pub struct Observation {
 }
 
 impl Observation {
+    #[must_use]
     pub fn same_authority(&self, other: &Self) -> bool {
         self.domain == other.domain
             && self.visibility == other.visibility
@@ -78,38 +77,6 @@ impl fmt::Display for Observation {
     }
 }
 
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum LookupError {
-    #[error(transparent)]
-    Vendor(#[from] VendorsError),
-    #[error("could not {operation} for `{zone}`: {}", causes(source.as_ref()))]
-    Read { zone: ZoneId, operation: &'static str, source: Box<dyn error::Error + Send + Sync> },
-    #[error("{provider} returned domain `{actual}` for `{zone}`")]
-    Domain { provider: &'static str, zone: ZoneId, actual: String },
-    #[error("{provider} returned no {field} for `{zone}`")]
-    Unreported { provider: &'static str, zone: ZoneId, field: &'static str },
-    #[error("{provider} returned locator `{actual}` for `{zone}`, where `{expected}` was requested")]
-    Locator { provider: &'static str, zone: ZoneId, expected: String, actual: String },
-    #[error("Cloudflare returned {count} zones for `{zone}`{scope}", scope = account.as_ref().map_or_else(String::new, |account| format!(" in account `{account}`")))]
-    CloudflareZones { zone: ZoneId, account: Option<String>, count: usize },
-    #[error("credential selection could not supply the fields for `{zone}`")]
-    Credential { zone: ZoneId },
-}
-
-impl From<&LookupError> for ExitCode {
-    fn from(value: &LookupError) -> Self {
-        match value {
-            LookupError::Vendor(source) => Self::from(source),
-            LookupError::Read { .. } => Self::Unavailable,
-            LookupError::Domain { .. } | LookupError::Locator { .. } | LookupError::CloudflareZones { .. } => Self::DataErr,
-            LookupError::Unreported { .. } => Self::Protocol,
-            LookupError::Credential { .. } => Self::Config,
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn observed(zone: &ZoneId, authority: Authority, visibility: Option<Visibility>, names: impl IntoIterator<Item = impl AsRef<str>>) -> Observation {
@@ -117,25 +84,26 @@ fn observed(zone: &ZoneId, authority: Authority, visibility: Option<Visibility>,
     Observation { domain: zone.domain.to_string(), authority, visibility, name_servers }
 }
 
-fn failed<E: Into<Box<dyn error::Error + Send + Sync>>>(zone: &ZoneId, operation: &'static str) -> impl FnOnce(E) -> LookupError {
-    move |source| LookupError::Read { zone: zone.clone(), operation, source: source.into() }
+fn failed<E: Into<Box<dyn error::Error + Send + Sync>>>(zone: &ZoneId, operation: &'static str) -> impl FnOnce(E) -> VendorsError {
+    move |source| VendorsError::Read { zone: zone.clone(), operation, source: source.into() }
 }
 
-fn confirmed(zone: &ZoneId, provider: &'static str, actual: &str) -> Result<(), LookupError> {
-    actual.trim_end_matches('.').eq_ignore_ascii_case(zone.domain.as_ref()).then_some(()).ok_or_else(|| LookupError::Domain { provider, zone: zone.clone(), actual: actual.to_owned() })
+fn confirmed(zone: &ZoneId, provider: &'static str, actual: &str) -> Result<(), VendorsError> {
+    actual.trim_end_matches('.').eq_ignore_ascii_case(zone.domain.as_ref()).then_some(()).ok_or_else(|| VendorsError::Domain { provider, zone: zone.clone(), actual: actual.to_owned() })
 }
 
-fn absolute(name: &str) -> Result<Name, hickory_resolver::proto::ProtoError> { Name::from_ascii(name).and_then(|name| name.append_domain(&Name::root())) }
+pub(crate) fn absolute(name: &str) -> Result<Name, hickory_resolver::proto::ProtoError> { Name::from_ascii(name).and_then(|name| name.append_domain(&Name::root())) }
 
 fn relative(name: &Name, apex: &Name) -> Result<String, hickory_resolver::proto::ProtoError> {
-    match name == apex {
-        true => Ok("@".to_owned()),
-        false => Name::from_labels(name.iter().take(name.iter().len().saturating_sub(apex.iter().len()))).map(|name| name.to_ascii().trim_end_matches('.').to_owned()),
+    if name == apex {
+        Ok("@".to_owned())
+    } else {
+        Name::from_labels(name.iter().take(name.iter().len().saturating_sub(apex.iter().len()))).map(|name| name.to_ascii().trim_end_matches('.').to_owned())
     }
 }
 
-async fn external(zone: &ZoneId) -> Result<Observation, LookupError> {
-    let resolver = TokioResolver::builder_tokio().map_err(failed(zone, "read the system DNS resolver configuration"))?.build().map_err(failed(zone, "open the system DNS resolver"))?;
+async fn external(zone: &ZoneId) -> Result<Observation, VendorsError> {
+    let resolver = crate::http::resolver().map_err(failed(zone, "open the system DNS resolver"))?;
     let name = absolute(zone.domain.as_ref()).map_err(failed(zone, "read the DNS name"))?;
     let response = resolver.ns_lookup(name.clone()).await.map_err(failed(zone, "resolve NS records"))?;
     let names = response.answers().iter().filter_map(|record| match &record.data {
@@ -145,59 +113,50 @@ async fn external(zone: &ZoneId) -> Result<Observation, LookupError> {
     Ok(observed(zone, Authority::External, None, names))
 }
 
-pub async fn observe(zone: &Zone, accounts: &Accounts<'_>) -> Result<Observation, LookupError> {
-    BoundZone::connect(zone, accounts).await.map(|zone| zone.observation)
-}
+pub async fn observe(zone: &Zone, accounts: &Accounts) -> Result<Observation, VendorsError> { BoundZone::connect(zone, accounts).await.map(|zone| zone.observation) }
 
-pub struct BoundZone<'token> {
+pub struct BoundZone {
     observation: Observation,
-    target: Option<Target<'token>>,
+    zone: Zone,
+    target: Option<Target>,
 }
 
-impl fmt::Debug for BoundZone<'_> {
+impl fmt::Debug for BoundZone {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.observation.fmt(out) }
 }
 
-impl<'token> BoundZone<'token> {
-    pub async fn connect(zone: &Zone, accounts: &Accounts<'token>) -> Result<Self, LookupError> {
+impl BoundZone {
+    pub async fn connect(zone: &Zone, accounts: &Accounts) -> Result<Self, VendorsError> {
         let accounts = accounts.scope(zone.credential_scope());
-        let token = || accounts.token(zone.credential().ok_or_else(|| LookupError::Credential { zone: zone.id().clone() })?, zone.id()).map_err(LookupError::from);
-        match zone {
-            Zone::External { id } => Ok(Self { observation: external(id).await?, target: None }),
-            Zone::Cloudflare(zone) => Self::cloudflare(zone, token()?).await,
-            Zone::Digitalocean(zone) => Self::digitalocean(&zone.id, token()?).await,
-            Zone::Aws(zone) => Self::route53(zone, accounts.aws(zone.region.as_deref().unwrap_or("us-east-1"), &zone.id).await?).await,
-            Zone::Google(zone) => Self::cloud_dns(zone, accounts.google(&zone.id).await?).await,
-            Zone::Azure(zone) => Self::azure(zone, accounts.azure(&zone.id).await?).await,
-        }
+        let token = || accounts.token(zone.credential().ok_or_else(|| VendorsError::Credential { zone: zone.id().clone() })?, zone.id());
+        let (observation, target) = match zone {
+            Zone::External { id } => (external(id).await?, None),
+            Zone::Cloudflare(zone) => {
+                let (observation, driver) = cloudflare::open(zone, token()?).await?;
+                (observation, Some(Target::Cloudflare(driver)))
+            }
+            Zone::Digitalocean(zone) => {
+                let (observation, driver) = digitalocean::open(&zone.id, accounts.digitalocean(&zone.id)?).await?;
+                (observation, Some(Target::Digitalocean(driver)))
+            }
+            Zone::Aws(zone) => {
+                let config = accounts.aws(zone.region.as_deref().unwrap_or("us-east-1"), &zone.id).await?;
+                let (observation, driver) = aws::aws(zone, config).await?;
+                (observation, Some(Target::Aws(driver)))
+            }
+            Zone::Google(zone) => {
+                let (observation, driver) = google::google(zone, accounts.google(&zone.id).await?).await?;
+                (observation, Some(Target::Google(driver)))
+            }
+            Zone::Azure(zone) => {
+                let (observation, driver) = azure::azure(zone, accounts.azure(&zone.id).await?).await?;
+                (observation, Some(Target::Azure(driver)))
+            }
+        };
+        Ok(Self { observation, zone: zone.clone(), target })
     }
 
-    pub async fn cloudflare(zone: &zirbana_document::dns::CloudflareZone, token: &'token str) -> Result<Self, LookupError> {
-        let (observation, target) = cloudflare::open(zone, token).await?;
-        Ok(Self { observation, target: Some(Target::Cloudflare(target)) })
-    }
-
-    pub async fn digitalocean(zone: &ZoneId, token: &str) -> Result<Self, LookupError> {
-        let (observation, target) = digitalocean::open(zone, token).await?;
-        Ok(Self { observation, target: Some(Target::Digitalocean(target)) })
-    }
-
-    pub async fn route53(zone: &zirbana_document::dns::Route53Zone, config: aws_types::SdkConfig) -> Result<Self, LookupError> {
-        let (observation, target) = aws::aws(zone, config).await?;
-        Ok(Self { observation, target: Some(Target::Aws(target)) })
-    }
-
-    pub async fn cloud_dns(zone: &zirbana_document::dns::GoogleDnsZone, credential: google_cloud_auth::credentials::Credentials) -> Result<Self, LookupError> {
-        let (observation, target) = google::google(zone, credential).await?;
-        Ok(Self { observation, target: Some(Target::Google(target)) })
-    }
-
-    pub async fn azure(zone: &zirbana_document::dns::AzureDnsZone, manager: &crate::azure::ResourceManager) -> Result<Self, LookupError> {
-        let (observation, target) = azure::azure(zone, manager).await?;
-        Ok(Self { observation, target: Some(Target::Azure(target)) })
-    }
-
-    pub fn observation(&self) -> &Observation { &self.observation }
+    pub const fn observation(&self) -> &Observation { &self.observation }
 }
 
 // --- [DRIVERS] -------------------------------------------------------------------------
@@ -208,12 +167,12 @@ trait Driver {
     type Native;
     const CONCURRENCY: Concurrency;
 
-    async fn records(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Live<Self::Native>>, RecordError>;
-    async fn change(&self, edits: &[Edit], live: Vec<Live<Self::Native>>, owner: &str) -> Result<Vec<ChangeId>, RecordError>;
+    async fn records(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Live<Self::Native>>, VendorsError>;
+    async fn change(&self, edits: &[Edit], live: Vec<Live<Self::Native>>, owner: &str) -> Result<Vec<ChangeId>, VendorsError>;
 
-    async fn inspect(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Entry>, RecordError> { self.records(keys).await.map(|live| observations(&live)) }
+    async fn inspect(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Entry>, VendorsError> { self.records(keys).await.map(|live| observations(&live)) }
 
-    async fn apply(&self, keys: &BTreeSet<RecordKey>, basis: &[Entry], edits: &[Edit], owner: &str) -> Result<Receipt, RecordError> {
+    async fn apply(&self, keys: &BTreeSet<RecordKey>, basis: &[Entry], edits: &[Edit], owner: &str) -> Result<Receipt, VendorsError> {
         let live = self.records(keys).await?;
         unchanged(basis, &live)?;
         let changes = match edits {
@@ -224,8 +183,8 @@ trait Driver {
     }
 }
 
-enum Target<'token> {
-    Cloudflare(cloudflare::Driver<'token>),
+enum Target {
+    Cloudflare(cloudflare::Driver),
     Digitalocean(digitalocean::Driver),
     Aws(aws::Aws),
     Google(google::Google),
@@ -244,27 +203,26 @@ macro_rules! dispatch {
     };
 }
 
-impl Target<'_> {
-    fn concurrency(&self) -> Concurrency {
-        fn mode<D: Driver>(_: &D) -> Concurrency { D::CONCURRENCY }
+impl Target {
+    const fn concurrency(&self) -> Concurrency {
+        const fn mode<D: Driver>(_: &D) -> Concurrency { D::CONCURRENCY }
         dispatch!(self, driver => mode(driver))
     }
 
-    async fn inspect(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Entry>, RecordError> { dispatch!(self, driver => driver.inspect(keys).await) }
+    async fn inspect(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Entry>, VendorsError> { dispatch!(self, driver => driver.inspect(keys).await) }
 
-    async fn apply(&self, keys: &BTreeSet<RecordKey>, basis: &[Entry], edits: &[Edit], owner: &str) -> Result<Receipt, RecordError> {
+    async fn apply(&self, keys: &BTreeSet<RecordKey>, basis: &[Entry], edits: &[Edit], owner: &str) -> Result<Receipt, VendorsError> {
         dispatch!(self, driver => driver.apply(keys, basis, edits, owner).await)
     }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-mod cloudflare;
-mod digitalocean;
-pub mod edge;
 mod aws;
 mod azure;
+pub(crate) mod cloudflare;
+mod digitalocean;
 mod google;
 mod propagation;
-mod records;
+pub(crate) mod records;
 mod zones;

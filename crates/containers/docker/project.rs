@@ -8,22 +8,19 @@ use std::path::{Path, PathBuf};
 use bollard::models::{ContainerCreateBody, ContainerSummary, NetworkCreateRequest};
 use hmac_sha256::Hash;
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nev};
-use zirbana_document::catalog::Service;
 use zirbana_document::error::Refusal;
+use zirbana_document::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::names::Name;
-use zirbana_plan::folder::{EngineHome, OWN, Own, Subfolder, kept};
 
 use crate::error::DockerError;
-use crate::container::suffixed;
 use crate::resources::cleared;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-#[display("{}{_variant}", OWN)]
-#[display(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display, strum::IntoStaticStr)]
+#[display("{}", self.key())]
+#[strum(serialize_all = "kebab-case", prefix = "zirbana.", const_into_str)]
 pub enum Label {
     Project,
     Name,
@@ -49,9 +46,13 @@ pub enum Label {
     Cutover,
 }
 
+impl Label {
+    pub(crate) const fn key(self) -> &'static str { self.into_str() }
+}
+
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const HELPER: &str = "helper";
+pub(crate) const HELPER: &str = "helper";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -60,12 +61,11 @@ pub enum Project {
     #[display("{backend}.{environment}")]
     Backend { backend: Name, environment: Name },
     #[display(
-        "{}.{label}{}{}",
-        zirbana_document::session::FIXTURE,
+        "fixture.{label}{}{}",
         home.iter().format_with("", |home, write| write(&format_args!(".{home}"))),
         scope.iter().format_with("", |scope, write| write(&format_args!(".{scope}")))
     )]
-    Fixture { label: zirbana_document::session::Label, home: Option<SessionHome>, scope: Option<String> },
+    Fixture { label: zirbana_session::Label, home: Option<SessionHome>, scope: Option<String> },
     #[display("{}", HELPER)]
     Helper,
     #[display("registry")]
@@ -82,11 +82,11 @@ impl Project {
         let Some(logical) = labelled(labels, Label::Name) else { return false };
         let names = held.names.iter().flatten().map(|name| name.trim_start_matches('/'));
         match labelled(labels, Label::Application) {
-            Some(process) if labelled(labels, Label::Session).is_some() && !logical.starts_with(OWN) => {
-                let prefix = format!("{OWN}{self}.app.{process}");
+            Some(process) if labelled(labels, Label::Session).is_some() && !logical.starts_with(RESOURCE_PREFIX) => {
+                let prefix = format!("{RESOURCE_PREFIX}{self}.app.{process}");
                 names.into_iter().any(|name| name == prefix || name.strip_prefix(&prefix).and_then(|suffix| suffix.strip_prefix('.')).is_some_and(|id| id.parse::<NonZero<usize>>().is_ok()))
             }
-            _ if logical.starts_with(OWN) => names.into_iter().any(|actual| actual == logical),
+            _ if logical.starts_with(RESOURCE_PREFIX) => names.into_iter().any(|actual| actual == logical),
             _ => self.container_address(labels).is_some_and(|expected| names.into_iter().any(|actual| actual == expected)),
         }
     }
@@ -112,7 +112,7 @@ impl SessionHome {
                 reached => reached,
             }
         }
-        let path = canonical(&std::path::absolute(kept(home, Own::In(Subfolder::Session)))?)?;
+        let path = canonical(&std::path::absolute(home.path(Location::Directory(Directory::Session)))?)?;
         Ok(Self(hex::encode(Hash::hash(path.as_os_str().as_encoded_bytes()))))
     }
 
@@ -127,7 +127,7 @@ impl SessionHome {
 pub fn project(backend: &Name, environment: &Name) -> Project { Project::Backend { backend: backend.clone(), environment: environment.clone() } }
 
 #[must_use]
-pub fn name(project: &Project, name: &Name) -> String { format!("{OWN}{project}.{name}") }
+pub fn name(project: &Project, name: &Name) -> String { format!("{RESOURCE_PREFIX}{project}.{name}") }
 
 #[must_use]
 pub fn labels(project: &Project) -> HashMap<String, String> {
@@ -144,27 +144,27 @@ pub fn session_labels(home: EngineHome<'_>, label: &str) -> Result<HashMap<Strin
 
 #[must_use]
 pub fn network(project: &Project) -> NetworkCreateRequest {
-    NetworkCreateRequest { name: format!("{OWN}{project}"), driver: Some("bridge".to_owned()), labels: Some(labels(project)), ..NetworkCreateRequest::default() }
+    NetworkCreateRequest { name: format!("{RESOURCE_PREFIX}{project}"), driver: Some("bridge".to_owned()), labels: Some(labels(project)), ..NetworkCreateRequest::default() }
 }
 
-pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, Refusal> { suffixed(instance, unit).map(|called| name(project, &called)) }
+pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, Refusal> { unit_name(instance, unit).map(|called| name(project, &called)) }
 
-pub fn containers(project: &Project, instance: &Name, services: &NEVec<Service>) -> Result<NEVec<String>, DockerError> {
-    let names = services.nonempty_iter().map(|held| unit(project, instance, held.name)).collect::<NEVec<_>>();
-    let refused = names.iter().filter_map(|name| name.as_ref().err().cloned()).collect();
-    NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(DockerError::Refused(refused)))?;
-    names.into_nonempty_iter().map(|name| name.map_err(|refusal| DockerError::Refused(nev![refusal]))).collect()
-}
+pub fn unit_name(instance: &Name, unit: Option<&str>) -> Result<Name, Refusal> { unit.map_or_else(|| Ok(instance.clone()), |suffix| Name::try_new(format!("{instance}-{suffix}"))) }
 
 pub fn config_hash(body: &ContainerCreateBody) -> Result<String, DockerError> {
     let body = body.clone();
-    let bytes = serde_jcs::to_vec(&ContainerCreateBody { labels: None, host_config: body.host_config.map(cleared), ..body })?;
-    Ok(hex::encode(Hash::hash(&bytes)))
+    fingerprint(&ContainerCreateBody { labels: None, host_config: body.host_config.map(cleared), ..body })
+}
+
+pub(crate) fn fingerprint<T: serde::Serialize>(configuration: &T) -> Result<String, DockerError> {
+    let mut body = serde_json::to_value(configuration)?;
+    body.sort_all_objects();
+    Ok(hex::encode(Hash::hash(&serde_json::to_vec(&body)?)))
 }
 
 pub fn labelled<S>(labels: Option<&HashMap<String, String, S>>, key: Label) -> Option<&str>
 where S: BuildHasher {
-    labels?.get(key.to_string().as_str()).map(String::as_str)
+    labels?.get(key.key()).map(String::as_str)
 }
 
 #[must_use]

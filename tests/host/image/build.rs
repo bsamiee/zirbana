@@ -1,18 +1,21 @@
 use core::assert_matches;
 use std::collections::BTreeMap;
+use std::fs::Permissions;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use bollard::errors::Error;
-use bollard::query_parameters::InspectImageOptions;
-use oci_spec::image::{Digest, Sha256Digest};
+use bollard::models::ContainerCreateBody;
+use bollard::query_parameters::{ContainerArchiveInfoOptions, InspectImageOptions};
+use oci_spec::image::{ANNOTATION_REVISION, Digest, Sha256Digest};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_docker::endpoint::observe_daemon;
-use zirbana_image::error::ImageError;
+use zirbana_docker::command::Temporary;
+use zirbana_docker::endpoint::{Store, observe_daemon};
+use zirbana_image::ImageError;
 use zirbana_image::recipe::{Build, Dockerfile};
-use zirbana_image::repository::serve_repository;
-use zirbana_image::snapshot::WorkingTree;
+use zirbana_image::snapshot::{Snapshot, WorkingTree};
 use zirbana_image::solve::{App, build, solve};
 
 use crate::image::bases::Trial;
@@ -25,58 +28,93 @@ use crate::support::unique;
 async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new()?;
     let repository = home.path().join("source");
-    let folder = "apps/docs/public";
-    let served_file = repository.join(folder).join("index.html");
-    let outside = repository.join("notes.txt");
-    fs_err::tokio::create_dir_all(repository.join(folder)).await?;
-    fs_err::tokio::write(&served_file, b"<p>original</p>\n").await?;
+    let project = repository.join("apps/docs");
+    let folder = project.join("public");
+    let served_file = folder.join("index.html");
+    let outside = project.join("notes.txt");
+    let nested = folder.join("nested");
+    fs_err::tokio::create_dir_all(&nested).await?;
+    let many_bytes = (0_u32..32_785).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let record = nested.join("records.bin");
+    fs_err::tokio::write(&record, &many_bytes).await?;
+    fs_err::tokio::set_permissions(&record, Permissions::from_mode(0o755)).await?;
+    fs_err::tokio::symlink("index.html", folder.join("alias.html")).await?;
+    let first_body = b"<p>original</p>\n";
+    let changed_body = b"<p>modified</p>\n";
+    fs_err::tokio::write(&served_file, first_body).await?;
     fs_err::tokio::write(&outside, b"developer notes\n").await?;
     commit(&repository).await?;
     let revision = git(&repository, &["rev-parse", "HEAD"]).await?;
     let independent_index = home.path().join("git-index");
-    let tree = git_tree(&repository, &independent_index, [folder]).await?;
+    let selected = folder.strip_prefix(&repository)?;
+    let tree = git_tree(&repository, &independent_index, [selected]).await?;
 
     let docker = local_docker().await?;
-    let platform = observe_daemon(&docker).await?.platform;
+    let daemon = observe_daemon(&docker).await?;
+    let platform = &daemon.platform;
     let repository_name = unique("host-build");
     let [first, repeat, changed] = ["first", "repeat", "changed"].map(|tag| format!("{repository_name}:{tag}"));
     let cleanup = Cleanup::images(&docker, vec![first.clone(), repeat.clone(), changed.clone()]);
-    let recipe = Build::Files { folder: Path::new(folder) };
-    let dockerfile = Dockerfile::from(&recipe);
+    let recipe = Build::Files { folder: folder.strip_prefix(&project)?, file: None };
+    let dockerfile = Dockerfile::try_from(&recipe)?;
     let cache = home.path().join("snapshots");
-    let build_tag = async |name: &str| {
-        let taken = WorkingTree::capture(&cache, &repository).await?.scoped(recipe.inputs()).await?;
-        let served = serve_repository(&taken).await?;
-        let app = App { dockerfile: &dockerfile, builder: &platform, platform: &platform, snapshot: &taken, served: &served, env: &BTreeMap::new(), name };
-        let exported = build(&docker, &app).await;
-        served.close().await.map_err(io::Error::from)?;
-        let exported = exported?;
+    let capture = async || WorkingTree::capture(&cache, &project).await?.scoped(recipe.inputs()).await.map_err(Trial::from);
+    let build_tag = async |name: &str, taken: &Snapshot, body: &[u8]| {
+        let app = App { dockerfile: &dockerfile, builder: platform, platform, snapshot: taken, env: &BTreeMap::new(), name };
+        let exported = build(&docker, &app).await?;
         let inspected = docker.inspect_image(name, None::<InspectImageOptions>).await?;
+        assert_eq!((inspected.os, inspected.architecture), (Some(platform.os().to_string()), Some(platform.architecture().to_string())), "the tagged image for {name} runs on the requested Engine platform");
+        let manifest = inspected.descriptor.and_then(|descriptor| descriptor.digest);
+        let expected = matches!(daemon.store, Store::Containerd).then(|| exported.to_string());
+        assert_eq!(manifest, expected, "{name} has the exported descriptor in Docker's containerd store");
         let labels = inspected.config.and_then(|config| config.labels).ok_or_else(|| io::Error::other(format!("Docker states no image labels for {name}")))?;
         let read_label = |key: &str| labels.get(key).cloned().ok_or_else(|| io::Error::other(format!("Docker states no {key} label for {name}")));
         let created = inspected.created.ok_or_else(|| io::Error::other(format!("Docker states no creation time for {name}")))?.parse::<jiff::Timestamp>().map_err(io::Error::other)?.as_second();
+        let container = Temporary::create(&docker, ContainerCreateBody { image: Some(name.to_owned()), ..ContainerCreateBody::default() }, None).await?;
+        let stat = async |path: &str| docker.get_container_archive_info(container.id(), Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await;
+        let files = tokio::join!(
+            docker.read_file(container.id(), "/public/index.html", body.len()),
+            docker.read_file(container.id(), "/public/nested/records.bin", many_bytes.len()),
+            stat("/public/index.html"),
+            stat("/public/nested/records.bin"),
+            stat("/public/alias.html"),
+            stat("/public/notes.txt"),
+        );
+        container.close().await?;
+        let (document, record, plain, executable, link, excluded) = files;
+        assert_eq!(document?.as_deref(), Some(body), "Docker exposes the original bytes of the captured input for {name}");
+        let record = record?.ok_or_else(|| io::Error::other(format!("Docker omitted the binary input for {name}")))?;
+        let first_difference = record.iter().zip(&many_bytes).position(|(received, expected)| received != expected);
+        assert_eq!((record.len(), first_difference), (many_bytes.len(), None), "Docker exposes every part of the binary input for {name}");
+        assert_eq!((plain?.file_mode & 0o777, executable?.file_mode & 0o777), (0o644, 0o755), "plain and executable modes survive the context transfer");
+        assert_eq!(Path::new(&link?.link_target).file_name().and_then(|file| file.to_str()), Some("index.html"), "the link survives the context transfer");
+        assert_matches!(excluded, Err(Error::DockerResponseServerError { status_code: 404, .. }), "the sibling outside the selected folder never reaches the image");
         Ok::<_, Trial>((
             exported,
             inspected.id.ok_or_else(|| io::Error::other(format!("Docker states no image ID for {name}")))?.parse::<Digest>().map_err(io::Error::other)?,
             read_label("zirbana.build")?.parse::<Sha256Digest>().map_err(io::Error::other)?,
             read_label("zirbana.tree")?,
-            labels.get("org.opencontainers.image.revision").cloned(),
+            labels.get(ANNOTATION_REVISION).cloned(),
             created,
         ))
     };
     let outcomes = async {
-        let original = build_tag(&first).await?;
+        let captured = capture().await?;
         fs_err::tokio::write(&outside, b"new developer notes outside the declared source folder\n").await?;
-        git(&repository, &["-c", "user.name=Trial", "-c", "user.email=trial@example.com", "commit", "-qam", "new notes"]).await?;
+        git(&repository, &["commit", "-qam", "new notes"]).await?;
         let next_revision = git(&repository, &["rev-parse", "HEAD"]).await?;
-        let repeated = build_tag(&repeat).await?;
-        fs_err::tokio::write(&served_file, b"<p>modified</p>\n").await?;
-        let changed_tree = git_tree(&repository, &independent_index, [folder]).await?;
-        Ok::<_, Trial>((original, repeated, build_tag(&changed).await?, next_revision, changed_tree))
+        let recaptured = capture().await?;
+        fs_err::tokio::write(&served_file, changed_body).await?;
+        let replacement = capture().await?;
+        let changed_tree = git_tree(&repository, &independent_index, [selected]).await?;
+        let original = build_tag(&first, &captured, first_body).await?;
+        let repeated = build_tag(&repeat, &recaptured, first_body).await?;
+        Ok::<_, Trial>((original, repeated, build_tag(&changed, &replacement, changed_body).await?, next_revision, changed_tree))
     }
     .await;
-    cleanup.closed().await?;
+    let released = cleanup.closed().await;
     let (original, repeated, replacement, next_revision, changed_tree) = outcomes?;
+    released?;
     assert_ne!(revision, next_revision, "the control changes the project's Git revision");
     assert_eq!(original, repeated, "a commit outside the served folder preserves the tagged image and build identity");
     let epoch = jiff::Timestamp::UNIX_EPOCH.as_second();
@@ -88,13 +126,13 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
     Ok(())
 }
 
-const BUSYBOX: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+const BUSYBOX: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
 
 #[rstest]
-#[case::required_build_input("RUN --mount=type=secret,id=fixture-input,required=true true", "no active sessions", None)]
-#[case::program_exit("RUN printf 'fixture refused the build\\n' >&2; exit 17", "exit code: 17", Some("fixture refused the build"))]
+#[case::required_build_input("RUN --mount=type=secret,id=fixture-input,required=true printf 'build command ran\\n' >&2", "no active sessions", "")]
+#[case::program_exit("RUN printf 'fixture refused the build\\n' >&2; exit 17", "exit code: 17", "fixture refused the build")]
 #[tokio::test]
-async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag(#[case] step: &str, #[case] cause: &str, #[case] diagnostic: Option<&str>) -> Result<(), Box<dyn core::error::Error>> {
+async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag(#[case] step: &str, #[case] cause: &str, #[case] diagnostic: &str) -> Result<(), Box<dyn core::error::Error>> {
     let name = unique("host-refused-build");
     let docker = local_docker().await?;
     let cleanup = Cleanup::images(&docker, vec![name.clone()]);
@@ -106,7 +144,7 @@ async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag(#[case]
     assert_matches!(
         &refused,
         Err(ImageError::Unsolved { name: wanted, output, source })
-            if wanted == &name && source.message().contains(cause) && diagnostic.is_none_or(|wanted| output.as_ref() == wanted),
+            if wanted == &name && source.message().contains(cause) && output.as_ref() == diagnostic,
         "{step} must reach BuildKit and report {cause} and {diagnostic:?}"
     );
     assert_matches!(named, Err(Error::DockerResponseServerError { status_code: 404, .. }), "Docker must report the failed build's tag absent");

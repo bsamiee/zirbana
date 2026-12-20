@@ -1,127 +1,56 @@
+use core::array;
+use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::path::Path;
 
-use futures::future::{join_all, join3};
-use oci_spec::image::Arch;
-use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
-use strum::VariantArray;
+use oci_spec::image::{Arch, Os};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use serde_with::{DurationMicroSeconds, SerializeDisplay};
+use shlex::Shlex;
 use uuid::Uuid;
 use zirbana_ssh::connection::Connection;
-use zirbana_ssh::exec::Privilege;
 
-use crate::error::MachineError;
+use crate::error::{Evidence, MachineError};
+use crate::probe;
 
 // --- [HOST] ----------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Host {
     pub architecture: Arch,
-    pub cpus: u64,
-    pub memory_bytes: u64,
-    pub available_memory_bytes: Option<u64>,
-    pub operating_system: String,
+    pub operating_system: Os,
     pub kernel: String,
-    #[serde(serialize_with = "evidence")]
-    pub boot_id: Result<Uuid, MachineError>,
-    #[serde(serialize_with = "pressure")]
-    pub pressure: BTreeMap<PressureResource, Result<Pressure, MachineError>>,
+    pub distribution: Evidence<Distribution>,
+    pub boot_id: Evidence<Uuid>,
+    pub cpus: Evidence<NonZero<u32>>,
+    pub memory: Evidence<Memory>,
+    pub load: Evidence<[f64; 3]>,
+    pub pressure: BTreeMap<PressureResource, Evidence<Pressure>>,
 }
 
-impl Host {
-    pub async fn observe(connection: &Connection) -> Result<Self, MachineError> {
-        let ((platform, cpus, memory), boot_id, pressure) = join3(
-            join3(Platform::observe(connection), observe_cpus(connection), Memory::observe(connection)),
-            observe_boot_id(connection),
-            join_all(PressureResource::VARIANTS.iter().map(async |&resource| (resource, resource.observe(connection).await))),
-        )
-        .await;
-        let Platform { architecture, operating_system, kernel } = platform?;
-        let Memory { total_bytes, available_bytes } = memory?;
-        Ok(Self {
-            architecture,
-            operating_system,
-            kernel,
-            cpus: cpus?.get(),
-            memory_bytes: total_bytes.get(),
-            available_memory_bytes: available_bytes,
-            boot_id,
-            pressure: pressure.into_iter().collect(),
-        })
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Distribution {
+    #[serde(rename(deserialize = "ID"))]
+    pub id: Option<String>,
+    #[serde(rename(deserialize = "VERSION_ID"))]
+    pub version: Option<String>,
+    #[serde(rename(deserialize = "PRETTY_NAME"))]
+    pub name: Option<String>,
 }
 
-#[derive(Debug)]
-pub struct Platform {
-    pub architecture: Arch,
-    pub operating_system: String,
-    pub kernel: String,
-}
-
-impl Platform {
-    pub async fn observe(connection: &Connection) -> Result<Self, MachineError> {
-        let platform = connection.exec(["uname", "-srm"], &[], Privilege::Login).await?;
-        let platform = String::from_utf8_lossy_owned(platform);
-        let [system, kernel, architecture] = platform.split_ascii_whitespace().next_chunk().map_err(|_| malformed(connection, "kernel platform"))?;
-        let architecture = match architecture {
-            "x86_64" | "x86-64" => Arch::Amd64,
-            "i386" | "i486" | "i586" | "i686" => Arch::i386,
-            "aarch64" => Arch::ARM64,
-            "aarch64_be" => Arch::ARM64be,
-            "armv5l" | "armv6l" | "armv7l" | "armv8l" => Arch::ARM,
-            "loongarch64" => Arch::LoongArch64,
-            arch => Arch::from(arch),
-        };
-        Ok(Self { architecture, operating_system: system.to_owned(), kernel: kernel.to_owned() })
-    }
-}
-
-pub async fn observe_cpus(connection: &Connection) -> Result<NonZero<u64>, MachineError> {
-    let stat = read(connection, "/proc/stat").await?;
-    let count = stat.lines().filter_map(|line| line.split_ascii_whitespace().next()?.strip_prefix("cpu")).filter(|cpu| !cpu.is_empty() && cpu.bytes().all(|byte| byte.is_ascii_digit())).count() as u64;
-    NonZero::new(count).ok_or_else(|| malformed(connection, "online CPU count"))
-}
-
-pub async fn observe_boot_id(connection: &Connection) -> Result<Uuid, MachineError> {
-    read(connection, "/proc/sys/kernel/random/boot_id").await?.trim_ascii().parse().map_err(|source| MachineError::BootIdentity { host: connection.host().to_owned(), source })
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memory {
-    pub total_bytes: NonZero<u64>,
-    pub available_bytes: Option<u64>,
+    #[serde(rename(serialize = "totalBytes", deserialize = "MemTotal"))]
+    pub total: NonZero<u64>,
+    #[serde(rename(serialize = "availableBytes", deserialize = "MemAvailable"))]
+    pub available: Option<u64>,
 }
 
-impl Memory {
-    pub async fn observe(connection: &Connection) -> Result<Self, MachineError> {
-        let report = read(connection, "/proc/meminfo").await?;
-        let bytes = |field: &'static str| {
-            report
-                .lines()
-                .find_map(|line| line.strip_prefix(field))
-                .map(|reading| {
-                    let [number, "kB"] = reading.split_ascii_whitespace().next_chunk().map_err(|_| malformed(connection, field))? else {
-                        return Err(malformed(connection, field));
-                    };
-                    number
-                        .parse::<u64>()
-                        .map_err(|source| MachineError::Number { host: connection.host().to_owned(), field, source })?
-                        .checked_mul(bytesize::KIB)
-                        .ok_or_else(|| MachineError::Range { host: connection.host().to_owned(), field })
-                })
-                .transpose()
-        };
-        Ok(Self { total_bytes: bytes("MemTotal:")?.and_then(NonZero::new).ok_or_else(|| malformed(connection, "total memory"))?, available_bytes: bytes("MemAvailable:")? })
-    }
-}
-
-// --- [PRESSURE] ------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, strum::Display, strum::VariantArray)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, strum::Display)]
 #[strum(serialize_all = "lowercase")]
 pub enum PressureResource {
     Cpu,
@@ -129,101 +58,132 @@ pub enum PressureResource {
     Io,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pressure {
     pub some: Stall,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full: Option<Stall>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde_with::serde_as]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Stall {
     pub avg10: f64,
     pub avg60: f64,
     pub avg300: f64,
-    pub total_microseconds: u64,
+    #[serde_as(as = "DurationMicroSeconds")]
+    #[serde(rename(serialize = "totalMicroseconds"))]
+    pub total: Duration,
 }
 
-impl PressureResource {
-    pub async fn observe(self, connection: &Connection) -> Result<Pressure, MachineError> {
-        let source = read(connection, &format!("/proc/pressure/{self}")).await?;
-        let (some, full) = source.lines().filter_map(|line| line.split_once(' ')).fold((None, None), |(some, full), (scope, reading)| match (scope, self) {
-            ("some", _) => (Some(stall(reading, connection)), full),
-            ("full", Self::Memory | Self::Io) => (some, Some(stall(reading, connection))),
-            _ => (some, full),
-        });
-        Ok(Pressure { some: some.ok_or_else(|| malformed(connection, "partial pressure stall"))??, full: full.transpose()? })
+// --- [OBSERVATION] ---------------------------------------------------------------------
+
+const SOURCES: [&str; 8] = ["/etc/os-release", "/proc/sys/kernel/random/boot_id", "/proc/stat", "/proc/meminfo", "/proc/loadavg", "/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"];
+
+impl Host {
+    #[must_use]
+    pub fn local() -> Self {
+        let native = rustix::system::uname();
+        let [host, operating_system, kernel, machine] = [native.nodename(), native.sysname(), native.release(), native.machine()].map(|name| name.to_string_lossy());
+        let platform = platform([&operating_system, &kernel, &machine]);
+        cfg_select! {
+            target_os = "linux" => Self::linux(&host, platform, SOURCES.map(|source| fs_err::read_to_string(source).map_err(unreadable(&host, source)))),
+            target_os = "macos" => Self::macos(&host, platform),
+        }
     }
-}
 
-fn stall(line: &str, connection: &Connection) -> Result<Stall, MachineError> {
-    let fields = line.split_ascii_whitespace().filter_map(|pair| pair.split_once('=')).collect::<BTreeMap<_, _>>();
-    let percent = |field| fields.get(field).and_then(|value| value.parse().ok()).filter(|value| (0.0..=100.0).contains(value)).ok_or_else(|| malformed(connection, field));
-    Ok(Stall {
-        avg10: percent("avg10")?,
-        avg60: percent("avg60")?,
-        avg300: percent("avg300")?,
-        total_microseconds: fields.get("total").and_then(|value| value.parse().ok()).ok_or_else(|| malformed(connection, "pressure stall time"))?,
-    })
-}
+    pub async fn observe(connection: &Connection) -> Result<Self, MachineError> {
+        let commands: [_; SOURCES.len() + 1] = array::from_fn(|index| SOURCES.get(index).map_or_else(|| "uname -srm".to_owned(), |source| format!("cat {source}")));
+        let mut outputs = probe::batch(connection, commands.each_ref().map(String::as_str), [""; 0]).await?.into_iter();
+        let [readings @ .., names] = commands.map(|command| {
+            let output = outputs.next().ok_or_else(|| MachineError::reading(connection, command.as_str()))?.require_success(connection.host(), || command)?;
+            Ok::<_, MachineError>(String::from_utf8_lossy_owned(output.stdout))
+        });
+        let names = names?;
+        let names = names.split_ascii_whitespace().next_chunk().map_err(|_| MachineError::reading(connection, "kernel platform"))?;
+        Ok(Self::linux(connection.host(), platform(names), readings))
+    }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Evidence<'a, T> {
-    Observed(&'a T),
-    Unavailable { error: String },
-}
+    fn linux(
+        host: &str,
+        (operating_system, kernel, architecture): (Os, String, Arch),
+        [release, boot, stat, meminfo, loadavg, cpu, memory, io]: [Result<String, MachineError>; SOURCES.len()],
+    ) -> Self {
+        Self {
+            architecture,
+            operating_system,
+            kernel,
+            distribution: decode(host, "distribution", release, |text| Shlex::new(text).filter_map(|word| word.split_once('=').map(|(name, value)| (name.to_owned(), value.to_owned()))).collect()),
+            boot_id: decode(host, "boot identity", boot, |text| text.trim_ascii().into()),
+            cpus: decode(host, "online CPU count", stat, |text| text.lines().filter(|line| line.strip_prefix("cpu").is_some_and(|rest| !rest.starts_with(' '))).count().into()),
+            memory: decode(host, "memory", meminfo, |text| text.lines().filter_map(|line| line.split_once(':')).map(|(name, amount)| (name, bytes(amount.trim_ascii()))).collect()),
+            load: decode(host, "load average", loadavg, |text| text.split_ascii_whitespace().take(3).map(scalar).collect()),
+            pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)]
+                .map(|(resource, report)| (resource, decode(host, &format!("{resource} pressure"), report, |text| stalls(resource, text))))
+                .into(),
+        }
+    }
 
-impl<'a, T> From<&'a Result<T, MachineError>> for Evidence<'a, T> {
-    fn from(observed: &'a Result<T, MachineError>) -> Self {
-        match observed {
-            Ok(sample) => Self::Observed(sample),
-            Err(error) => Self::Unavailable { error: error.to_string() },
+    #[cfg(target_os = "macos")]
+    fn macos(host: &str, (operating_system, kernel, architecture): (Os, String, Arch)) -> Self {
+        use std::{io, thread};
+
+        use sysctl::{Ctl, Sysctl};
+        use sysinfo::{LoadAvg, MemoryRefreshKind, RefreshKind, System};
+
+        Self {
+            architecture,
+            operating_system,
+            kernel,
+            distribution: System::os_version()
+                .and_then(|version| Ok(Distribution { id: Some(System::distribution_id()), version: Some(version), name: Some(System::long_os_version()?) }))
+                .map_err(unreadable(host, "distribution"))
+                .into(),
+            boot_id: decode(host, "boot identity", Ctl::new("kern.bootsessionuuid").and_then(|control| control.value_string()).map_err(unreadable(host, "boot identity")), |text| text.into()),
+            cpus: thread::available_parallelism().and_then(|count| NonZero::try_from(count).map_err(io::Error::other)).map_err(unreadable(host, "online CPU count")).into(),
+            memory: System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()))
+                .map_err(unreadable(host, "memory"))
+                .and_then(|system| {
+                    NonZero::new(system.total_memory())
+                        .map(|total| Memory { total, available: Some(system.available_memory()).filter(|&available| available > 0) })
+                        .ok_or_else(|| MachineError::Reading { host: host.to_owned(), field: "memory".to_owned(), source: None })
+                })
+                .into(),
+            load: System::load_average().map(|LoadAvg { one, five, fifteen }| [one, five, fifteen]).map_err(unreadable(host, "load average")).into(),
+            pressure: BTreeMap::new(),
         }
     }
 }
 
-fn evidence<T: Serialize, S: Serializer>(observed: &Result<T, MachineError>, serializer: S) -> Result<S::Ok, S::Error> { Evidence::from(observed).serialize(serializer) }
-
-fn pressure<S: Serializer>(observed: &BTreeMap<PressureResource, Result<Pressure, MachineError>>, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut map = serializer.serialize_map(Some(observed.len()))?;
-    observed.iter().try_for_each(|(resource, result)| map.serialize_entry(resource, &Evidence::from(result)))?;
-    map.end()
+fn unreadable<E: Into<Box<dyn Error + Send + Sync>>>(host: &str, subject: &str) -> impl FnOnce(E) -> MachineError {
+    move |source| MachineError::Unavailable { host: host.to_owned(), operation: format!("read {subject}"), source: Some(source.into()) }
 }
 
-// --- [FILESYSTEM] ----------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Filesystem {
-    pub id: u64,
-    pub capacity_bytes: u64,
-    pub free_bytes: u64,
-    pub available_bytes: u64,
+fn decode<T: DeserializeOwned>(host: &str, field: &str, text: Result<String, MachineError>, shape: impl FnOnce(&str) -> Value) -> Evidence<T> {
+    text.and_then(|text| serde_path_to_error::deserialize(shape(&text)).map_err(|source| MachineError::Reading { host: host.to_owned(), field: field.to_owned(), source: Some(Box::new(source)) }))
+        .into()
 }
 
-impl Filesystem {
-    pub async fn observe(connection: &Connection, path: &Path) -> Result<Self, MachineError> {
-        let arguments = ["stat", "-f", "-c", "%i %S %b %f %a", "--"].map(OsStr::new);
-        let output = connection.exec(arguments.into_iter().chain([path.as_os_str()]), &[], Privilege::Login).await?;
-        let observed = str::from_utf8(&output).ok().and_then(|line| match line.split_ascii_whitespace().next_chunk().ok()? {
-            [id, size, blocks, free, available] => {
-                let bytes = size.parse::<NonZero<u64>>().ok()?.get();
-                Some(Self {
-                    id: u64::from_str_radix(id, 16).ok()?,
-                    capacity_bytes: bytes.checked_mul(blocks.parse().ok()?)?,
-                    free_bytes: bytes.checked_mul(free.parse().ok()?)?,
-                    available_bytes: bytes.checked_mul(available.parse().ok()?)?,
-                })
-            }
-        });
-        observed.ok_or_else(|| MachineError::Filesystem { host: connection.host().to_owned(), path: path.to_owned() })
-    }
+// --- [FORMATS] -------------------------------------------------------------------------
+
+fn platform([operating_system, kernel, machine]: [&str; 3]) -> (Os, String, Arch) {
+    let architecture = match machine {
+        "x86_64" => Arch::Amd64,
+        "i386" | "i486" | "i586" | "i686" => Arch::i386,
+        "aarch64" => Arch::ARM64,
+        "aarch64_be" => Arch::ARM64be,
+        "loongarch64" => Arch::LoongArch64,
+        arm if arm.starts_with("armv") && arm.ends_with('l') => Arch::ARM,
+        native => Arch::from(native),
+    };
+    (Os::from(&*operating_system.to_ascii_lowercase()), kernel.to_owned(), architecture)
 }
 
-fn malformed(connection: &Connection, field: &'static str) -> MachineError { MachineError::Reading { host: connection.host().to_owned(), field } }
-
-async fn read(connection: &Connection, path: &str) -> Result<String, MachineError> {
-    connection.exec(["cat", "--", path], &[], Privilege::Login).await.map(String::from_utf8_lossy_owned).map_err(MachineError::from)
+fn stalls(resource: PressureResource, report: &str) -> Value {
+    let stall = |fields: &str| fields.split_ascii_whitespace().filter_map(|field| field.split_once('=')).map(|(name, amount)| (name, scalar(amount))).collect::<Value>();
+    report.lines().filter_map(|line| line.split_once(' ')).filter(|&(scope, _)| (resource, scope) != (PressureResource::Cpu, "full")).map(|(scope, fields)| (scope, stall(fields))).collect()
 }
+
+fn bytes(amount: &str) -> Value { amount.strip_suffix(" kB").and_then(|count| count.parse::<u64>().ok()?.checked_mul(bytesize::KIB)).map_or_else(|| amount.into(), Value::from) }
+
+fn scalar(text: &str) -> Value { text.parse().unwrap_or_else(|_| text.into()) }

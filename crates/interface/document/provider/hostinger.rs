@@ -13,7 +13,7 @@ pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN]];
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "HostingerVps", description = "A VPS plan in the Hostinger billing catalog.")]
 pub struct Vps {
@@ -25,7 +25,7 @@ pub struct Vps {
     pub credential: Option<VariableName>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "HostingerLaunch", description = "Order and set up a prepaid VPS in the selected data center.")]
 pub struct Launch {

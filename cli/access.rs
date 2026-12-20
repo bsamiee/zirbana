@@ -2,6 +2,8 @@ use std::ffi::OsString;
 use std::process::{self, Termination};
 
 use jiff::Timestamp;
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer};
 use zirbana_deployment::access::{self, Address, LogOptions};
 use zirbana_document::names::Name;
 
@@ -33,10 +35,10 @@ pub(crate) enum Access {
         tail: Option<usize>,
         #[arg(long, help = "Include the recorded timestamp of each line")]
         timestamps: bool,
-        #[arg(long, value_parser = timestamp, help = "First timestamp to include, in RFC 3339 or Unix seconds")]
-        since: Option<Timestamp>,
-        #[arg(long, value_parser = timestamp, help = "Stop at this timestamp, in RFC 3339 or Unix seconds")]
-        until: Option<Timestamp>,
+        #[arg(long, allow_negative_numbers = true, help = "First timestamp to include, in RFC 3339 or Unix seconds")]
+        since: Option<LogTime>,
+        #[arg(long, allow_negative_numbers = true, help = "Stop at this timestamp, in RFC 3339 or Unix seconds")]
+        until: Option<LogTime>,
     },
     #[command(about = "Run a local command with the app's settings and service connections")]
     Exec {
@@ -51,21 +53,39 @@ impl Access {
     pub(crate) fn run(self, project: &Project) -> Result<process::ExitCode, CliError> {
         let invocation = <&'static str>::from(&self);
         match self {
-            Self::Connect { name, environment: EnvironmentSelection { environment }, command } => project.run(invocation, async |run, _, declaration, host| {
-                Ok(access::connect(run, declaration, &environment, host, &name, &command).await?)
-            }),
-            Self::Logs { name, environment: EnvironmentSelection { environment }, follow, tail, timestamps, since, until } => project.run(invocation, async |run, _, declaration, host| {
-                let options = LogOptions { follow, tail, timestamps, since, until };
-                Ok(access::logs(run, declaration, &environment, host, &name, options, (tokio::io::stdout(), tokio::io::stderr())).await?)
-            }).map(Termination::report),
+            Self::Connect { name, environment: EnvironmentSelection { environment }, command } =>
+                project.run(invocation, async |run, _, declaration, host| Ok(access::connect(run, declaration, &environment, host, &name, &command).await?)),
+            Self::Logs { name, environment: EnvironmentSelection { environment }, follow, tail, timestamps, since, until } => project
+                .run(invocation, async |run, _, declaration, host| {
+                    let options = LogOptions { follow, tail, timestamps, since: since.map(LogTime::get), until: until.map(LogTime::get) };
+                    Ok(access::logs(run, declaration, &environment, host, &name, options, (tokio::io::stdout(), tokio::io::stderr())).await?)
+                })
+                .map(Termination::report),
             Self::Exec { app, command } => project.run(invocation, async |run, _, declaration, host| Ok(access::command::execute(run, declaration, &app, &command, host).await?)),
         }
     }
 }
 
-pub(crate) fn timestamp(text: &str) -> Result<Timestamp, jiff::Error> {
-    match text.parse::<i64>() {
-        Ok(seconds) => Timestamp::from_second(seconds),
-        Err(_) => text.parse(),
+#[derive(Debug, Clone, Copy, JsonSchema)]
+#[schemars(with = "String", description = "An RFC 3339 timestamp or Unix seconds")]
+pub(crate) struct LogTime(Timestamp);
+
+impl LogTime {
+    pub(crate) const fn get(self) -> Timestamp { self.0 }
+}
+
+impl core::str::FromStr for LogTime {
+    type Err = jiff::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.parse::<i64>() {
+            Ok(seconds) => Timestamp::from_second(seconds),
+            Err(_) => text.parse(),
+        }
+        .map(Self)
     }
+}
+
+impl<'de> Deserialize<'de> for LogTime {
+    fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> { String::deserialize(reader)?.parse().map_err(serde::de::Error::custom) }
 }

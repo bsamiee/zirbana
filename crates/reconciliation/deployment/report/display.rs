@@ -45,7 +45,7 @@ impl fmt::Display for Plan {
                 writeln!(f)?;
             }
             for (from, to, path) in private_paths.iter() {
-                writeln!(f, "Private route via {} from {from} ({}) to {to} ({})", path.network, path.source, path.destination)?;
+                writeln!(f, "Private route via {} from {from} ({}) to {to} ({})", path.network.as_ref().map_or("overlay", AsRef::as_ref), path.source, path.destination)?;
             }
             if let Some(bucket) = backup {
                 write!(f, "Backups to {}", bucket.name())?;

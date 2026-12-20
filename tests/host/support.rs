@@ -5,27 +5,36 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::process::Stdio;
 
-use bollard::Docker;
+use bollard::errors::Error;
 use bollard::query_parameters::WaitContainerOptions;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use jsonrpsee_types::Id;
+#[cfg(target_os = "macos")]
+use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use serde::Deserialize;
+#[cfg(target_os = "macos")]
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
-use tokio_util::codec::FramedRead;
-use zirbana_document::definition::Document;
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::DockerError;
+#[cfg(target_os = "macos")]
+use zirbana_document::definition::{Project, Schema};
+#[cfg(target_os = "macos")]
+use zirbana_document::definition::DocumentError;
+#[cfg(target_os = "macos")]
 use zirbana_document::host::{Os, Scope};
+#[cfg(target_os = "macos")]
 use zirbana_document::local::Daemon;
+#[cfg(target_os = "macos")]
 use zirbana_document::process::{Keep, Restart, Start};
-use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
+#[cfg(target_os = "macos")]
 use zirbana_plan::resources::resolved;
-use zirbana_session::protocol::{answered, codec};
+use zirbana_session::SessionError;
+use zirbana_session::server::wait_ready;
 #[cfg(target_os = "macos")]
 use zirbana_supervisor::endpoint::Endpoint;
 #[cfg(target_os = "macos")]
@@ -37,48 +46,49 @@ pub(crate) mod endpoint;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) fn home() -> io::Result<TempDir> { tempfile::tempdir_in("/tmp") }
+pub(crate) fn home() -> io::Result<TempDir> { TempDir::new_in("/tmp") }
 
 pub(crate) fn unique(purpose: &str) -> String {
     let suffix = UnwrapErr(SysRng).random::<[u8; 6]>();
     format!("{purpose}-{}", hex::encode(suffix))
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>> {
-    let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": backend, "local": { "daemons": rows } });
-    let document = Document::validated(&serde_json::to_vec(&document)?).map_err(io::Error::other)?;
-    resolved(&document, system).map(|resources| resources.daemons).map_err(|refusals| io::Error::other(format!("{refusals:?}")))
+    let document = json!({ "schema": Schema::VERSION, "backend": backend, "local": { "daemons": rows } });
+    let project = Project::from_json(&serde_json::to_vec(&document)?).map_err(io::Error::other)?;
+    resolved(project.document(), system).map(|resources| resources.daemons).map_err(|refusals| {
+        let diagnostics = refusals.into_nonempty_iter().map(|refusal| project.diagnostic(None, refusal)).collect();
+        io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), diagnostics })
+    })
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-    let mut cadence = time::interval(Duration::from_secs(1));
-    cadence.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut last = None;
     let observing = async {
         loop {
-            cadence.tick().await;
-            let observed = status(Endpoint::Here(system), scope, name).await.map_err(io::Error::other)?.status;
-            match holds(&observed) {
-                true => break Ok(observed),
-                false => last = Some(observed),
+            match status(Endpoint::Here(system), scope, name).await.map_err(io::Error::other)?.status {
+                observed if holds(&observed) => break Ok(observed),
+                observed => last = Some(observed),
             }
+            time::sleep(Duration::from_millis(100)).await;
         }
     };
     time::timeout(Duration::from_secs(10), observing).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} did not reach the requested status, last {last:?}")))?
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn awaited<T>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, holds: impl Fn(&T) -> bool) -> io::Result<T> {
+pub(crate) fn awaited<T: fmt::Debug>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, holds: impl Fn(&T) -> bool) -> io::Result<T> {
     let deadline = std::time::Instant::now() + Duration::from_secs(u64::from(seconds));
     loop {
         let value = read()?;
-        match (holds(&value), deadline.saturating_duration_since(std::time::Instant::now())) {
-            (true, _) => break Ok(value),
-            (false, Duration::ZERO) => break Err(ErrorKind::TimedOut.into()),
-            (false, remaining) => std::thread::sleep(remaining.min(Duration::from_secs(1))),
+        match deadline.checked_duration_since(std::time::Instant::now()) {
+            Some(_) if holds(&value) => break Ok(value),
+            Some(remaining) => std::thread::sleep(remaining.min(Duration::from_millis(100))),
+            None => break Err(io::Error::new(ErrorKind::TimedOut, format!("observation exceeded {seconds}s, last {value:?}"))),
         }
     }
 }
@@ -86,9 +96,9 @@ pub(crate) fn awaited<T>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, 
 pub(crate) async fn removed(docker: &Docker, ids: Vec<String>) -> io::Result<()> {
     let options = WaitContainerOptions { condition: "removed".to_owned() };
     let deadline = time::Instant::now() + Duration::from_secs(30);
-    let wait = async |id: &str| match time::timeout_at(deadline, container::waited(docker, id, Some(options.clone()))).await? {
-        Ok(_) | Err(container::WaitError::Daemon(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. })) => Ok(()),
-        Err(source) => Err(source.into()),
+    let wait = async |id: &str| match time::timeout_at(deadline, docker.wait_exit(id, Some(options.clone()))).await? {
+        Err(DockerError::Docker(Error::DockerResponseServerError { status_code: 404, .. })) => Ok(()),
+        outcome => container::exit_code(outcome).map(drop),
     };
     completed(failures(&ids, |id| format!("wait for removal of container `{id}`"), wait).await)
 }
@@ -96,13 +106,6 @@ pub(crate) async fn removed(docker: &Docker, ids: Vec<String>) -> io::Result<()>
 // --- [SESSION] -------------------------------------------------------------------------
 
 pub(crate) async fn session(home: &Path) -> io::Result<Child> {
-    #[derive(Clone, Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    enum Started {
-        Listening,
-    }
-
-    fs_err::tokio::create_dir_all(kept(EngineHome::User(home), Own::In(Subfolder::Session))).await?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_zirbana"))
         .args(["session", "serve", "--due", "2s", "--idle", "5s", "--home"])
         .arg(home)
@@ -113,28 +116,29 @@ pub(crate) async fn session(home: &Path) -> io::Result<Child> {
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
+    let deadline = Duration::from_secs(10);
     let listening = async {
         let stdout = child.stdout.take().ok_or_else(|| io::Error::other("the session process opened no stdout"))?;
-        let mut lines = FramedRead::new(stdout, codec());
-        let line = time::timeout(Duration::from_secs(10), lines.next())
-            .await
-            .map_err(|source| io::Error::new(ErrorKind::TimedOut, source))?
-            .transpose()
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "the session process closed before serving"))?;
-        let Started::Listening = answered(&line, &Id::Null).map_err(io::Error::other)?;
-        Ok(())
+        time::timeout(deadline, wait_ready(stdout)).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, SessionError::StartupTimeout { timeout: deadline }))?.map_err(|source| {
+            let kind = match &source {
+                SessionError::Closed => ErrorKind::UnexpectedEof,
+                SessionError::Io(io) => io.kind(),
+                _ => ErrorKind::Other,
+            };
+            io::Error::new(kind, source)
+        })
     }
     .await;
     match listening {
         Ok(()) => Ok(child),
-        Err(start) => match child.kill().await {
-            Ok(()) => Err(start),
-            Err(reap) => Err(io::Error::new(
-                start.kind(),
-                Failures(vec![Failure { subject: "start the session process".to_owned(), source: start }, Failure { subject: "reap the session process".to_owned(), source: reap }]),
-            )),
-        },
+        Err(start) => {
+            let reaped = match child.try_wait() {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => time::timeout(deadline, child.kill()).await.map_err(io::Error::from).flatten(),
+                Err(source) => Err(source),
+            };
+            paired(Err(start), reaped, || ["read session startup".to_owned(), "reap the session process".to_owned()]).map(|(started, ())| started)
+        }
     }
 }
 
@@ -173,4 +177,20 @@ async fn failures(names: &[String], subject: impl Fn(&str) -> String, operation:
         .filter_map(core::future::ready)
         .collect()
         .await
+}
+
+fn paired<T, U>(primary: io::Result<T>, other: io::Result<U>, subjects: impl FnOnce() -> [String; 2]) -> io::Result<(T, U)> {
+    let failed = |subject, source: io::Error| io::Error::new(source.kind(), Failure { subject, source });
+    match (primary, other) {
+        (Ok(value), Ok(other)) => Ok((value, other)),
+        (Err(source), Ok(_)) => {
+            let [subject, _] = subjects();
+            Err(failed(subject, source))
+        }
+        (Ok(_), Err(source)) => {
+            let [_, subject] = subjects();
+            Err(failed(subject, source))
+        }
+        (Err(primary), Err(other)) => Err(io::Error::new(primary.kind(), Failures(subjects().into_iter().zip([primary, other]).map(|(subject, source)| Failure { subject, source }).collect()))),
+    }
 }

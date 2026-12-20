@@ -9,8 +9,8 @@ use oci_spec::distribution::Reference;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use crate::error::ImageError;
 use crate::closure::{Closure, Images, Input, PackageManagerField, Tool, find_present, find_root, join, join_within, reach};
+use crate::error::ImageError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,13 +26,28 @@ enum OnFail {
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct Lock {
     #[serde(alias = "importers")]
     projects: BTreeMap<String, Project>,
     packages: BTreeMap<String, Locked>,
     snapshots: BTreeMap<String, Snapshot>,
     settings: Settings,
+    patched_dependencies: BTreeMap<String, Patch>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Patch {
+    Located { path: String },
+    Hash(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Workspace {
+    #[serde(default)]
+    patched_dependencies: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -107,6 +122,7 @@ struct Manifest {
     #[serde(default)]
     dev_engines: DevEngines,
     package_manager: Option<String>,
+    pnpm: Option<Workspace>,
 }
 
 #[derive(Default, Deserialize)]
@@ -148,12 +164,7 @@ const LOCK: &str = "pnpm-lock.yaml";
 pub(super) const FILES: [&str; 9] = ["package.json", LOCK, "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", PATCHES, "tsconfig.json", "tsconfig.base.json"];
 
 pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ImageError> {
-    const NODE: [&str; 4] = [
-        crate::closure::IMAGES.node_27,
-        crate::closure::IMAGES.node_26,
-        crate::closure::IMAGES.node_24,
-        crate::closure::IMAGES.node_22,
-    ];
+    const NODE: [&str; 4] = [crate::closure::IMAGES.node_27, crate::closure::IMAGES.node_26, crate::closure::IMAGES.node_24, crate::closure::IMAGES.node_22];
     static RELEASES: LazyLock<[(Option<Version>, &str); NODE.len()]> = LazyLock::new(|| {
         NODE.map(|image| {
             let reference = image.parse::<Reference>().ok();
@@ -187,9 +198,9 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         }
     }
     fn package_name(stated: &str) -> Option<&str> { stated.rsplit_once('@').and_then(|(name, _)| (!name.is_empty()).then_some(name)) }
-    let (root, folder, lock) = find_root(folder, LOCK, snapshot)?;
+    let (root, folder, encoded) = find_root(folder, LOCK, snapshot)?;
     let invalid = |source| ImageError::Yaml { path: Path::new(&root).join(LOCK), source: Box::new(source) };
-    let documents = serde_saphyr::from_slice_multiple::<Lock>(lock).map_err(invalid)?;
+    let documents = serde_saphyr::from_slice_multiple::<Lock>(encoded).map_err(invalid)?;
     let recorded = documents.first().and_then(|first| first.projects.get(".")).and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(Dependency::version).and_then(exact);
     let empty = Lock::default();
     let lock = documents.last().unwrap_or(&empty);
@@ -222,27 +233,26 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             None => keyed(name, value.strip_prefix("npm:").unwrap_or(value), base),
         }
     };
-    let projects = lock.projects.iter().map(|(project, held)| {
-        let Project { name: _, dependencies, dev_dependencies, optional_dependencies, package_manager_dependencies: _ } = held;
-        let at = join_within(&root, project)?;
-        let listed = [dependencies, dev_dependencies, optional_dependencies].into_iter().flatten();
-        let targets = listed
-            .filter_map(|(name, dep)| Some((name, dep.version().or_else(|| dep.specifier())?)))
-            .map(|(name, value)| project_target(name, value, &at))
-            .collect::<Result<BTreeSet<_>, ImageError>>()?;
-        Ok((Node::Folder(at), targets))
-    });
-    let packages = lock.packages.iter().filter(|(key, _)| !lock.snapshots.contains_key(*key)).map(|(key, held)| (key, &held.shared, held.snapshots.as_slice()));
-    let legacy = lock.snapshots.iter().map(|(key, held)| (key, held, [].as_slice()));
-    let packages = packages.chain(legacy).map(|(key, shared, variants)| {
-        let listed = iter::chain([shared], variants).flat_map(|Snapshot { dependencies, optional_dependencies }| iter::chain(dependencies, optional_dependencies));
-        let targets = listed.filter_map(|(name, reference)| Some(keyed(name, reference.version()?, &root)));
-        Ok((Node::Key(key.clone()), targets.collect::<Result<BTreeSet<_>, ImageError>>()?))
-    });
-    let edges = projects.chain(packages).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
-    let app = Node::Folder(folder.clone());
-    edges.contains_key(&app).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) })?;
-    let reached = reach(&app, &edges);
+    let projects = lock.projects.iter().map(|(path, project)| Ok((join_within(&root, path)?, project))).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
+    projects.contains_key(&folder).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) })?;
+    let reached = reach(Node::Folder(folder.clone()), |node| match node {
+        Node::Folder(at) => projects
+            .get(at)
+            .into_iter()
+            .flat_map(|project| [&project.dependencies, &project.dev_dependencies, &project.optional_dependencies])
+            .flatten()
+            .filter_map(|(name, dep)| Some(project_target(name, dep.version().or_else(|| dep.specifier())?, at)))
+            .collect::<Result<Vec<_>, _>>(),
+        Node::Key(key) => {
+            let entry = lock.snapshots.get(key).map(|held| (held, [].as_slice())).or_else(|| lock.packages.get(key).map(|held| (&held.shared, held.snapshots.as_slice())));
+            entry
+                .into_iter()
+                .flat_map(|(shared, variants)| iter::chain([shared], variants))
+                .flat_map(|entry| iter::chain(&entry.dependencies, &entry.optional_dependencies))
+                .filter_map(|(name, reference)| Some(keyed(name, reference.version()?, &root)))
+                .collect::<Result<Vec<_>, _>>()
+        }
+    })?;
     let sources = reached.iter().filter_map(|node| match node {
         Node::Folder(at) => Some(at.clone()),
         Node::Key(_) => None,
@@ -264,12 +274,12 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     let entry = (root != folder).then(|| manifest(join(&folder, "package.json"), snapshot)).transpose()?.flatten();
     let entry = entry.and_then(|(path, member)| member.engines.node.map(|range| (path, range)));
     let path = join(&root, "package.json");
-    let (path, declared, written, stated) = match manifest(path.clone(), snapshot)? {
-        Some((path, Manifest { engines: Engines { node }, dev_engines, package_manager })) => {
+    let (path, declared, written, stated, configured) = match manifest(path.clone(), snapshot)? {
+        Some((path, Manifest { engines: Engines { node }, dev_engines, package_manager, pnpm })) => {
             let range = entry.or_else(|| node.map(|range| (path.clone(), range)));
-            (path, dev_engines.package_manager, package_manager, range)
+            (path, dev_engines.package_manager, package_manager, range, pnpm)
         }
-        None => (path, None, None, entry),
+        None => (path, None, None, entry, None),
     };
     let [newest, ..] = NODE;
     let image = match stated {
@@ -302,11 +312,20 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         (None, None) => Err(unmanaged(PackageManagerField::PackageManager)),
     }?;
     let images = Images { build: image, run: image, manager: Some(manager) };
-    let members = edges.keys().filter_map(|member| match member {
-        Node::Folder(at) if *at != root && !folders.contains(at) => Some(join(at, "package.json")),
-        Node::Folder(_) | Node::Key(_) => None,
-    });
+    let members = projects.keys().filter(|at| *at != &root && !folders.contains(*at)).map(|at| join(at, "package.json"));
     let manifests = members.chain(folders.iter().cloned()).collect();
-    let files = iter::chain(find_present(&root, &FILES, snapshot), tarballs).chain(folders.iter().map(|at| join(at, "package.json"))).collect();
+    let workspace_file = join(&root, "pnpm-workspace.yaml");
+    let workspace = snapshot
+        .get(&workspace_file)
+        .map(|bytes| serde_saphyr::from_slice::<Option<Workspace>>(bytes).map_err(|source| ImageError::Yaml { path: PathBuf::from(&workspace_file), source: Box::new(source) }))
+        .transpose()?
+        .flatten();
+    let patch_paths = documents.iter().flat_map(|document| document.patched_dependencies.values()).filter_map(|patch| match patch {
+        Patch::Located { path: file } => Some(file.as_str()),
+        Patch::Hash(IgnoredAny) => None,
+    });
+    let configured = iter::chain(&workspace, &configured).flat_map(|config| config.patched_dependencies.values().map(String::as_str));
+    let patches = iter::chain(patch_paths, configured).map(|relative| join_within(&root, relative)).collect::<Result<Vec<_>, _>>()?;
+    let files = iter::chain(find_present(&root, &FILES, snapshot), tarballs).chain(folders.iter().map(|at| join(at, "package.json"))).chain(patches).collect();
     Ok(Closure { root, files, manifests, sources: sources.collect(), stubs: BTreeSet::new(), installed: true, images })
 }

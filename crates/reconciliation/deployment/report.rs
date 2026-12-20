@@ -20,12 +20,12 @@ use zirbana_document::process::{Attempts, Keep, Ready, Restart, Start, Stop};
 use zirbana_document::provider::Form;
 use zirbana_document::storage::{BackupPolicy, Bucket};
 use zirbana_image::acquisition::Image;
-use zirbana_plan::connection::{Binding, bindings, needed};
+use zirbana_plan::connection::{Binding, Bindings};
 use zirbana_plan::placement::{Candidates, Placement, Routed};
-use zirbana_plan::shares::{Home, Share, ShareKind, Work};
-use zirbana_plan::instances::{Hosting, Instance};
+use zirbana_plan::services::{Home, Share, ShareKind, Work};
+use zirbana_plan::services::{Hosting, Instance};
 use zirbana_plan::resources::Resources;
-use zirbana_plan::processes::Run;
+use zirbana_plan::resources::Run;
 use crate::shares::worked;
 use zirbana_shares::postgres::roles;
 use zirbana_state::environment::StateBasis;
@@ -67,17 +67,17 @@ pub enum Scope {
         source_tree: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         schemas: Vec<Schema>,
-        ingress: Option<zirbana_document::environment::Ingress>,
+        ingress: Option<Box<zirbana_document::environment::Ingress>>,
         #[serde(rename = "privatePaths")]
         private_paths: zirbana_plan::network::Routes,
         #[serde(skip_serializing_if = "Option::is_none")]
-        backup: Option<Bucket>,
+        backup: Option<Box<Bucket>>,
         #[serde(rename = "backupPolicy", skip_serializing_if = "Option::is_none")]
         backup_policy: Option<BackupPolicy>,
         routes: Vec<Route>,
         images: Vec<ResolvedImage>,
         #[serde(flatten)]
-        inventory: Inventory,
+        inventory: Box<Inventory>,
     },
 }
 
@@ -250,7 +250,7 @@ pub struct Local<C = Option<Steps>> {
     pub containers: C,
     pub services: Vec<Name>,
     pub deferred_services: bool,
-    pub daemons: Vec<Vec<zirbana_supervisor::jobs::Change>>,
+    pub daemons: zirbana_supervisor::jobs::Plan,
 }
 
 // --- [PROJECTION] ----------------------------------------------------------------------
@@ -319,6 +319,7 @@ impl Plan {
 
     #[must_use]
     pub fn local(document: &Document, resources: &Resources, local: &Local, seen: Option<&ProjectObservation>) -> Self {
+        let bindings = Bindings::new(&resources.instances);
         let applications = document
             .apps
             .iter()
@@ -347,7 +348,7 @@ impl Plan {
                     })
                     .collect();
                 let access = Some(if matches!(app.source, Source::Files(_)) { "loopback" } else { "bridge" });
-                (app.id.name().clone(), application(app, processes, &resources.instances, access, None))
+                (app.id.name().clone(), application(app, processes, &bindings, access, None))
             })
             .collect::<BTreeMap<_, _>>();
         let up = applications.keys().cloned().collect();
@@ -355,7 +356,7 @@ impl Plan {
             .apps
             .iter()
             .map(|app| {
-                let selected = needed::<Member, &Instance>(app, resources.instances.iter().collect());
+                let selected = bindings.needed(app);
                 (app.id.name().clone(), selected.into_iter().map(Instance::<Member>::name).cloned().collect())
             })
             .collect();
@@ -396,25 +397,32 @@ impl Plan {
         copies: impl Fn(&P) -> BTreeMap<Name, NonZero<usize>>,
     ) -> Self {
         let mut runs = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for Run { process, entry, port, memory, cpus, gpus, on, keep, once } in &placement.processes {
+        let apps = document.apps.iter().map(|app| (&app.id, app)).collect::<BTreeMap<_, _>>();
+        for run @ Run { process, port, published, memory, cpus, gpus, on, keep, once, .. } in &placement.processes {
+            let command = apps.get(&process.app).map(|app| run.command(&app.source)).transpose();
+            let (entry, unavailable) = match command {
+                Ok(entry) => (entry.flatten().map(|words| words.iter().cloned().collect()), inventory.unscheduled.clone()),
+                Err(error) => (None, Some(error.to_string())),
+            };
             let row = Process {
-                entry: entry.as_ref().map(|words| words.iter().cloned().collect()),
+                entry,
                 port: *port,
-                published: None,
+                published: *published,
                 once: once.clone(),
                 limits: Limits { memory: memory.map(|size| size.0), cpus: *cpus, gpus: *gpus, ..Limits::default() },
                 on: copies(on),
                 policy: Policy::from(keep),
-                unavailable: inventory.unscheduled.clone(),
+                unavailable,
             };
             runs.entry(&process.app).or_default().insert(process.process.clone(), row);
         }
+        let bindings = Bindings::new(&placement.resources.instances);
         let applications = document
             .apps
             .iter()
             .filter_map(|app| {
                 let processes = runs.remove(&app.id)?;
-                Some((app.id.name().clone(), application(app, processes, &placement.resources.instances, None, Some(environment))))
+                Some((app.id.name().clone(), application(app, processes, &bindings, None, Some(environment))))
             })
             .collect();
         let instances = placement
@@ -433,9 +441,8 @@ impl Plan {
         let routes = placement
             .routes
             .iter()
-            .map(|Routed { zone, subdomain, route }| {
-                let prefix = subdomain.iter().format_with("", |labels, write| write(&format_args!("{labels}.")));
-                let name = format!("{prefix}{}{}", zone.domain, route.path.iter().format_with("", |path, write| write(&path.as_ref())));
+            .map(|Routed { fqdn, route, .. }| {
+                let name = format!("{fqdn}{}", route.path.iter().format_with("", |path, write| write(&path.as_ref())));
                 let to = match &route.target {
                     Target::Process(process) => format!("{}.{}", process.app.name(), process.process),
                     Target::Container(container) => container.to_string(),
@@ -452,11 +459,11 @@ impl Plan {
             .collect();
         let scope = Scope::Named {
             scheduling: environment.scheduling,
-            routes, images, inventory,
-            ingress: environment.ingress.clone(),
+            routes, images, inventory: Box::new(inventory),
+            ingress: environment.ingress.clone().map(Box::new),
             private_paths: placement.paths().clone(),
             basis: None, source_tree: None, schemas: Vec::new(),
-            backup: environment.backup.clone(),
+            backup: environment.backup.clone().map(Box::new),
             backup_policy: environment.backup_policy,
         };
         Self { backend: document.backend.clone(), environment: environment.id.name().clone(), applications, instances, containers, daemons, scope }
@@ -474,13 +481,13 @@ impl From<&Keep<Start, Restart, NonZero<u16>>> for Policy {
     }
 }
 
-fn application<P>(app: &App, processes: BTreeMap<Name, Process>, instances: &[Instance<P>], access: Option<&'static str>, environment: Option<&Environment>) -> Application {
+fn application<'app, P>(app: &'app App, processes: BTreeMap<Name, Process>, bindings: &Bindings<'app, P>, access: Option<&'static str>, environment: Option<&Environment>) -> Application {
     let source = match &app.source {
         Source::Files(files) => format!("files at {}", files.folder.display()),
         Source::Base(base) => format!("build at {}", base.folder().display()),
         Source::Image(image) => image.reference().whole(),
     };
-    let needs = bindings(app, instances)
+    let needs = bindings.resolve(app)
         .map(|(key, need, binding)| {
             let (instance, owner, process, unresolved) = match binding {
                 Ok(Binding::Service(binding)) => (Some(binding.instance.name().clone()), Some(binding.share.owner.to_string()), None, None),
@@ -488,7 +495,7 @@ fn application<P>(app: &App, processes: BTreeMap<Name, Process>, instances: &[In
                 Err(error) => (None, None, None, Some(error.to_string())),
             };
             let role = need.client_type.map(|client| client.to_string()).or_else(|| need.request.queue_role().map(|role| role.to_string()));
-            (key.to_string(), Need { category: need.category, process, role, variables: need.variables.into_iter().map(|(_, name)| name).collect(), instance, owner, unresolved })
+            (key.to_string(), Need { category: need.category, process, role, variables: need.fields.into_iter().map(|field| field.variable).collect(), instance, owner, unresolved })
         })
         .collect();
     let overrides = environment.and_then(|environment| environment.settings.iter().find(|set| set.app == app.id));
@@ -602,7 +609,7 @@ fn owned(share: &Share, postgres: bool) -> Owned {
         }
         ShareKind::Bucket(bucket) => SharePolicy::Bucket { public: bucket.public, expire: bucket.expire, lock: bucket.lock },
         ShareKind::Prefix => SharePolicy::Prefix,
-        ShareKind::Project => SharePolicy::Project,
+        ShareKind::Identity(_) => SharePolicy::Project,
     };
     Owned { owner: owner.to_string(), name: spelling.clone(), replicas: *replicas, roles: roles_by_use, kind }
 }

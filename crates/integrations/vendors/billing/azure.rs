@@ -10,8 +10,8 @@ use serde_json::Value;
 use zirbana_document::wire::read;
 
 use super::{Bill, DailyCharge, Usage};
-use crate::azure::{ResourceManager, resource};
 use crate::account::Provider;
+use crate::azure::{ResourceManager, resource};
 use crate::error::{VendorsError, sdk};
 use crate::http::collect_pages;
 
@@ -50,20 +50,23 @@ enum Field {
 
 fn charge(columns: &[Column], row: &[Value]) -> Option<DailyCharge> {
     let value = |wanted: fn(Field) -> bool| columns.iter().zip(row).filter(|(column, _)| wanted(column.name)).map(|(_, value)| value).exactly_one().ok();
-    let date = value(|field| matches!(field, Field::UsageDate))?.as_u64()?;
-    let date = Date::strptime("%Y%m%d", format!("{date:08}")).ok()?;
+    let date = match value(|field| matches!(field, Field::UsageDate))? {
+        Value::String(date) => date.parse().ok(),
+        Value::Number(date) => Date::strptime("%Y%m%d", date.to_string()).ok(),
+        _ => None,
+    }?;
     let currency = value(|field| matches!(field, Field::Currency))?.as_str()?.to_owned();
-    let amount = value(|field| matches!(field, Field::Cost | Field::PreTaxCost))?.as_number()?.to_string();
+    let amount = value(|field| matches!(field, Field::PreTaxCost)).or_else(|| value(|field| matches!(field, Field::Cost)))?.as_number()?.to_string();
     let amount = amount.parse().or_else(|_| Decimal::from_scientific(&amount)).ok()?;
     Some(DailyCharge {
         date,
         currency,
         amount,
+        region: None,
         meter: value(|field| matches!(field, Field::MeterId)).and_then(Value::as_str).map(str::to_owned),
         resource: value(|field| matches!(field, Field::ResourceId)).and_then(Value::as_str).map(str::to_owned),
-        region: None,
         group: None,
-        estimated: true,
+        estimated: false,
     })
 }
 
@@ -77,7 +80,7 @@ pub(super) async fn observe(manager: &ResourceManager, subscription: &str, dates
         "timeframe": "Custom",
         "timePeriod": {
             "from": format!("{}Z", dates.start.to_datetime(Time::MIN)),
-            "to": format!("{}Z", dates.end.to_datetime(Time::MIN)),
+            "to": format!("{}Z", dates.end.yesterday().map_err(sdk(provider, "form the inclusive billing date range"))?.to_datetime(Time::MAX)),
         },
         "dataset": {
             "aggregation": { "total": { "name": "PreTaxCost", "function": "Sum" } },

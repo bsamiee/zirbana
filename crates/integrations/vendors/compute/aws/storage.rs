@@ -8,23 +8,24 @@ use aws_sdk_ec2::operation::create_image::CreateImageOutput;
 use aws_sdk_ec2::operation::create_snapshot::CreateSnapshotOutput;
 use aws_sdk_ec2::operation::create_volume::CreateVolumeOutput;
 use aws_sdk_ec2::operation::detach_volume::DetachVolumeOutput;
+use aws_sdk_ec2::operation::modify_instance_attribute::ModifyInstanceAttributeOutput;
 use aws_sdk_ec2::operation::modify_volume::ModifyVolumeOutput;
 use aws_sdk_ec2::types::{
-    DeviceType, EbsInstanceBlockDeviceSpecification, Filter, Image, InstanceBlockDeviceMappingSpecification, InstanceStateName, ResourceType, Snapshot, Tag, TagSpecification, Volume,
+    DeviceType, EbsInstanceBlockDeviceSpecification, Filter, Image, Instance, InstanceBlockDeviceMappingSpecification, InstanceStateName, ResourceType, Snapshot, Tag, TagSpecification, Volume,
     VolumeAttachmentState, VolumeState, VolumeType,
 };
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_document::machine::StorageDisposition;
 
-use super::{existing, request_id};
+use super::request_id;
 use crate::account::Provider;
 use crate::compute::ALLOCATION_LABEL;
-use crate::error::{VendorsError, sdk};
+use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
 
 // --- [VOLUMES] -------------------------------------------------------------------------
 
-pub async fn volume(client: &Client, zone: &str, size: NonZero<u32>, source: Option<&str>, kind: Option<VolumeType>, identity: Uuid) -> Result<CreateVolumeOutput, VendorsError> {
+pub(super) async fn volume(client: &Client, zone: &str, size: NonZero<u32>, source: Option<&str>, kind: Option<VolumeType>, identity: Uuid) -> Result<CreateVolumeOutput, VendorsError> {
     let provider = Provider::Aws;
     let zones = client.describe_availability_zones().send().await.map_err(sdk(provider, "resolve the EBS volume's Availability Zone"))?;
     let zone = zones
@@ -39,28 +40,29 @@ pub async fn volume(client: &Client, zone: &str, size: NonZero<u32>, source: Opt
         .availability_zone(zone)
         .size(size)
         .set_snapshot_id(source.map(str::to_owned))
-        .set_volume_type(kind)
+        .volume_type(kind.unwrap_or(VolumeType::Gp3))
+        .encrypted(true)
         .client_token(identity.to_string())
         .tag_specifications(marker(ResourceType::Volume, identity))
         .send()
         .await
-        .map_err(sdk(provider, "create the EBS volume"))
+        .map_err(aws_mutation("create the EBS volume"))
 }
 
-pub async fn recover_volume(client: &Client, identity: Uuid) -> Result<Option<Volume>, VendorsError> {
-    let found = client.describe_volumes().filters(filter(identity)).into_paginator().items().send().try_collect().await.map_err(sdk(Provider::Aws, "recover the EBS volume"))?;
+pub(super) async fn recover_volume(client: &Client, identity: Uuid) -> Result<Option<Volume>, VendorsError> {
+    let found = client.describe_volumes().filters(filter(identity)).into_paginator().items().send().try_collect().await.map_err(aws_error("recover the EBS volume"))?;
     unique(found, &identity.to_string(), "recover the EBS volume")
 }
 
-pub async fn find_volume(client: &Client, id: &str) -> Result<Option<Volume>, VendorsError> {
+pub(super) async fn find_volume(client: &Client, id: &str) -> Result<Option<Volume>, VendorsError> {
     let lookup = "observe the EBS volume";
-    let found = client.describe_volumes().filters(attribute("volume-id", id)).into_paginator().items().send().try_collect().await.map_err(sdk(Provider::Aws, lookup))?;
+    let found = client.describe_volumes().filters(attribute("volume-id", id)).into_paginator().items().send().try_collect().await.map_err(aws_error(lookup))?;
     unique(found.into_iter().filter(|item: &Volume| item.volume_id() == Some(id)), id, lookup)
 }
 
-pub(in crate::compute) fn volume_owner(volume: &Volume) -> Option<&str> { volume.tags().iter().find(|tag| tag.key() == Some(ALLOCATION_LABEL)).and_then(|tag| tag.value()) }
+pub(super) fn volume_owner(volume: &Volume) -> Option<&str> { volume.tags().iter().find(|tag| tag.key() == Some(ALLOCATION_LABEL)).and_then(|tag| tag.value()) }
 
-pub async fn adopt(client: &Client, id: &str, ownership: Uuid) -> Result<Option<String>, VendorsError> {
+pub(super) async fn adopt(client: &Client, id: &str, ownership: Uuid) -> Result<Option<String>, VendorsError> {
     let operation = sdk(Provider::Aws, "adopt the EBS volume");
     let volume = find_volume(client, id).await?.ok_or_else(|| operation(format!("{id} is absent")))?;
     let ownership = ownership.to_string();
@@ -68,35 +70,34 @@ pub async fn adopt(client: &Client, id: &str, ownership: Uuid) -> Result<Option<
         Some(tag) if tag == ownership => Ok(None),
         Some(tag) => Err(operation(format!("{id} already belongs to {tag}"))),
         None => {
-            let response = client.create_tags().resources(id).tags(Tag::builder().key(ALLOCATION_LABEL).value(ownership).build()).send().await.map_err(sdk(Provider::Aws, "adopt the EBS volume"))?;
+            let response = client.create_tags().resources(id).tags(Tag::builder().key(ALLOCATION_LABEL).value(ownership).build()).send().await.map_err(aws_mutation("adopt the EBS volume"))?;
             request_id(&response, id).map(Some)
         }
     }
 }
 
-pub(in crate::compute) async fn grow(client: &Client, volume: &Volume, size: NonZero<u32>) -> Result<Option<ModifyVolumeOutput>, VendorsError> {
+pub(super) async fn grow(client: &Client, volume: &Volume, size: NonZero<u32>) -> Result<Option<ModifyVolumeOutput>, VendorsError> {
     let provider = Provider::Aws;
     let size = i32::try_from(size.get()).map_err(sdk(provider, "represent the EBS volume size in GiB"))?;
     let (id, current) = volume.volume_id().zip(volume.size()).ok_or_else(|| sdk(provider, "read the current EBS volume size")("the provider omitted the volume ID or size"))?;
     match size.cmp(&current) {
         core::cmp::Ordering::Equal => Ok(None),
-        core::cmp::Ordering::Greater => client.modify_volume().volume_id(id).size(size).send().await.map(Some).map_err(sdk(provider, "grow the EBS volume")),
+        core::cmp::Ordering::Greater => client.modify_volume().volume_id(id).size(size).send().await.map(Some).map_err(aws_mutation("grow the EBS volume")),
         core::cmp::Ordering::Less => Err(sdk(provider, "grow the EBS volume")(format!("{id} cannot shrink from {current} GiB to {size} GiB"))),
     }
 }
 
 // --- [ATTACHMENTS] ---------------------------------------------------------------------
 
-pub(in crate::compute) async fn attach(client: &Client, instance: &str, found: &Volume, device: &str) -> Result<Option<AttachVolumeOutput>, VendorsError> {
+pub(super) async fn attach(client: &Client, instance: &str, current: &Instance, found: &Volume, device: &str) -> Result<Option<AttachVolumeOutput>, VendorsError> {
     let provider = Provider::Aws;
     let volume = found.volume_id().ok_or_else(|| sdk(provider, "attach the EBS volume")("the provider omitted the volume ID"))?;
-    let current = existing(client, instance).await?;
     match current.block_device_mappings().iter().find(|mapping| mapping.device_name() == Some(device)) {
         Some(mapping) if mapping.ebs().and_then(|ebs| ebs.volume_id()) == Some(volume) => Ok(None),
         Some(_) => Err(sdk(provider, "attach the EBS volume")(format!("{instance} already owns a different device at {device}"))),
         None => {
             let zone = current.placement().and_then(|placement| placement.availability_zone());
-            let same_zone = zone.zip(found.availability_zone()).is_some_and(|(instance, volume)| instance == volume);
+            let same_zone = zone.zip(found.availability_zone()).is_some_and(|(instance_zone, disk_zone)| instance_zone == disk_zone);
             match found.attachments() {
                 [attached]
                     if attached.instance_id() == Some(instance)
@@ -104,15 +105,14 @@ pub(in crate::compute) async fn attach(client: &Client, instance: &str, found: &
                         && matches!(attached.state(), Some(VolumeAttachmentState::Attached | VolumeAttachmentState::Attaching)) =>
                     Ok(None),
                 [] if same_zone && found.state() == Some(&VolumeState::Available) =>
-                    client.attach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map(Some).map_err(sdk(provider, "attach the available EBS volume")),
+                    client.attach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map(Some).map_err(aws_mutation("attach the available EBS volume")),
                 _ => Err(sdk(provider, "attach the EBS volume")(format!("{volume} must be available in the instance's zone {zone:?}"))),
             }
         }
     }
 }
 
-pub async fn detach(client: &Client, instance: &str, volume: &str) -> Result<Option<DetachVolumeOutput>, VendorsError> {
-    let current = existing(client, instance).await?;
+pub(super) async fn detach(client: &Client, instance: &str, current: &Instance, volume: &str) -> Result<Option<DetachVolumeOutput>, VendorsError> {
     match current.block_device_mappings().iter().find(|mapping| mapping.ebs().and_then(|ebs| ebs.volume_id()) == Some(volume)) {
         None => Ok(None),
         Some(mapping) => {
@@ -120,33 +120,71 @@ pub async fn detach(client: &Client, instance: &str, volume: &str) -> Result<Opt
                 .device_name()
                 .filter(|device| Some(*device) != current.root_device_name())
                 .ok_or_else(|| sdk(Provider::Aws, "detach the EBS data volume")(format!("{volume} is a boot volume or has no device on {instance}")))?;
-            client.detach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map(Some).map_err(sdk(Provider::Aws, "detach the EBS data volume"))
+            client.detach_volume().instance_id(instance).volume_id(volume).device(device).send().await.map(Some).map_err(aws_mutation("detach the EBS data volume"))
         }
     }
 }
 
-pub async fn disposition(client: &Client, instance: &str, volume: &str, disposition: StorageDisposition) -> Result<Option<String>, VendorsError> {
-    let current = existing(client, instance).await?;
-    let (device, ebs) = current
+pub(super) async fn disposition(client: &Client, instance: &Instance, owner: Uuid, disposition: StorageDisposition) -> Result<Option<ModifyInstanceAttributeOutput>, VendorsError> {
+    let error = sdk(Provider::Aws, "change the EBS volume's termination policy");
+    let id = instance.instance_id().ok_or_else(|| error("the instance ID is absent".to_owned()))?;
+    validate_disposition(client, instance, id, owner, disposition).await?;
+    let delete = disposition == StorageDisposition::Delete;
+    let updates = instance
         .block_device_mappings()
         .iter()
-        .find_map(|mapping| mapping.ebs().filter(|ebs| ebs.volume_id() == Some(volume)).zip(mapping.device_name()).map(|(ebs, device)| (device, ebs)))
-        .ok_or_else(|| sdk(Provider::Aws, "change the EBS volume's termination policy")(format!("{volume} is not attached to {instance}")))?;
-    let delete = disposition == StorageDisposition::Delete;
-    match ebs.delete_on_termination() {
-        Some(current) if current == delete => Ok(None),
-        _ => {
-            let update = InstanceBlockDeviceMappingSpecification::builder().device_name(device).ebs(EbsInstanceBlockDeviceSpecification::builder().delete_on_termination(delete).build()).build();
-            let response =
-                client.modify_instance_attribute().instance_id(instance).block_device_mappings(update).send().await.map_err(sdk(Provider::Aws, "change the EBS volume's termination policy"))?;
-            request_id(&response, instance).map(Some)
-        }
+        .filter(|mapping| mapping.ebs().and_then(aws_sdk_ec2::types::EbsInstanceBlockDevice::delete_on_termination) != Some(delete))
+        .map(|mapping| {
+            InstanceBlockDeviceMappingSpecification::builder()
+                .set_device_name(mapping.device_name().map(str::to_owned))
+                .ebs(EbsInstanceBlockDeviceSpecification::builder().delete_on_termination(delete).build())
+                .build()
+        })
+        .collect::<Vec<_>>();
+    if updates.is_empty() {
+        Ok(None)
+    } else {
+        client.modify_instance_attribute().instance_id(id).set_block_device_mappings(Some(updates)).send().await.map(Some).map_err(aws_mutation("change the EBS volumes' termination policy"))
     }
+}
+
+pub(super) fn settled(instance: &Instance, disposition: StorageDisposition) -> bool {
+    let delete = disposition == StorageDisposition::Delete;
+    !instance.block_device_mappings().is_empty()
+        && instance.block_device_mappings().iter().all(|mapping| mapping.ebs().and_then(aws_sdk_ec2::types::EbsInstanceBlockDevice::delete_on_termination) == Some(delete))
+}
+
+pub(super) async fn prepared(client: &Client, instance: &Instance, owner: Uuid, disposition: StorageDisposition) -> Result<(), VendorsError> {
+    let error = sdk(Provider::Aws, "confirm the EBS volumes' termination policy");
+    let id = instance.instance_id().ok_or_else(|| error("the instance ID is absent".to_owned()))?;
+    settled(instance, disposition).then_some(()).ok_or_else(|| error(format!("{id} does not yet report the prepared {disposition:?} disk policy")))?;
+    validate_disposition(client, instance, id, owner, disposition).await
+}
+
+async fn validate_disposition(client: &Client, instance: &Instance, id: &str, owner: Uuid, disposition: StorageDisposition) -> Result<(), VendorsError> {
+    let error = sdk(Provider::Aws, "identify the EBS volumes affected by retirement");
+    let volumes = instance
+        .block_device_mappings()
+        .iter()
+        .map(|mapping| mapping.device_name().and_then(|_| mapping.ebs()?.volume_id()).ok_or_else(|| error(format!("{id} has an unreported volume mapping"))))
+        .collect::<Result<Vec<_>, _>>()?;
+    if disposition == StorageDisposition::Delete {
+        let owner = owner.to_string();
+        futures::future::join_all(volumes.into_iter().map(async |volume| {
+            let held = find_volume(client, volume).await?;
+            let exclusive = held.as_ref().is_some_and(|disk| volume_owner(disk) == Some(owner.as_str()) && matches!(disk.attachments(), [attachment] if attachment.instance_id() == Some(id)));
+            exclusive.then_some(()).ok_or_else(|| error(format!("{volume} is missing, shared, or belongs to a different allocation")))
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok(())
 }
 
 // --- [SNAPSHOTS] -----------------------------------------------------------------------
 
-pub async fn snapshot(client: &Client, volume: &str, identity: Uuid) -> Result<CreateSnapshotOutput, VendorsError> {
+pub(super) async fn snapshot(client: &Client, volume: &str, identity: Uuid) -> Result<CreateSnapshotOutput, VendorsError> {
     client
         .create_snapshot()
         .volume_id(volume)
@@ -155,34 +193,32 @@ pub async fn snapshot(client: &Client, volume: &str, identity: Uuid) -> Result<C
         .config_override(once())
         .send()
         .await
-        .map_err(sdk(Provider::Aws, "start the EBS snapshot"))
+        .map_err(aws_mutation("start the EBS snapshot"))
 }
 
-pub async fn recover_snapshot(client: &Client, volume: &str, identity: Uuid) -> Result<Option<Snapshot>, VendorsError> {
+pub(super) async fn recover_snapshot(client: &Client, volume: Option<&str>, identity: Uuid) -> Result<Option<Snapshot>, VendorsError> {
     let owned = client
         .describe_snapshots()
         .owner_ids("self")
-        .filters(filter(identity))
-        .filters(attribute("volume-id", volume))
+        .set_filters(Some(core::iter::once(filter(identity)).chain(volume.map(|volume| attribute("volume-id", volume))).collect()))
         .into_paginator()
         .items()
         .send()
         .try_collect()
         .await
-        .map_err(sdk(Provider::Aws, "recover the EBS snapshot"))?;
+        .map_err(aws_error("recover the EBS snapshot"))?;
     unique(owned, &identity.to_string(), "recover the EBS snapshot")
 }
 
-pub async fn find_snapshot(client: &Client, id: &str) -> Result<Option<Snapshot>, VendorsError> {
+pub(super) async fn find_snapshot(client: &Client, id: &str) -> Result<Option<Snapshot>, VendorsError> {
     let lookup = "observe the EBS snapshot";
-    let found = client.describe_snapshots().filters(attribute("snapshot-id", id)).into_paginator().items().send().try_collect().await.map_err(sdk(Provider::Aws, lookup))?;
+    let found = client.describe_snapshots().filters(attribute("snapshot-id", id)).into_paginator().items().send().try_collect().await.map_err(aws_error(lookup))?;
     unique(found.into_iter().filter(|item: &Snapshot| item.snapshot_id() == Some(id)), id, lookup)
 }
 
 // --- [IMAGES] --------------------------------------------------------------------------
 
-pub async fn image(client: &Client, id: &str, identity: Uuid) -> Result<CreateImageOutput, VendorsError> {
-    let current = existing(client, id).await?;
+pub(super) async fn image(client: &Client, id: &str, current: &Instance, identity: Uuid) -> Result<CreateImageOutput, VendorsError> {
     let () = (current.root_device_type() == Some(&DeviceType::Ebs) && current.state().and_then(|state| state.name()) == Some(&InstanceStateName::Stopped))
         .then_some(())
         .ok_or_else(|| sdk(Provider::Aws, "capture an EC2 machine image")(format!("{id} must be stopped with an EBS root device")))?;
@@ -192,21 +228,22 @@ pub async fn image(client: &Client, id: &str, identity: Uuid) -> Result<CreateIm
         .name(format!("image-{}", identity.simple()))
         .no_reboot(true)
         .tag_specifications(marker(ResourceType::Image, identity))
+        .tag_specifications(marker(ResourceType::Snapshot, identity))
         .customize()
         .config_override(once())
         .send()
         .await
-        .map_err(sdk(Provider::Aws, "capture the EC2 machine image"))
+        .map_err(aws_mutation("capture the EC2 machine image"))
 }
 
-pub async fn recover_image(client: &Client, identity: Uuid) -> Result<Option<Image>, VendorsError> {
+pub(super) async fn recover_image(client: &Client, identity: Uuid) -> Result<Option<Image>, VendorsError> {
     let found = client.describe_images().owners("self").filters(filter(identity)).into_paginator().items().send().try_collect().await.map_err(sdk(Provider::Aws, "recover the EC2 machine image"))?;
     unique(found, &identity.to_string(), "recover the EC2 machine image")
 }
 
-pub async fn find_image(client: &Client, id: &str) -> Result<Option<Image>, VendorsError> {
+pub(super) async fn find_image(client: &Client, id: &str) -> Result<Option<Image>, VendorsError> {
     let lookup = "observe the EC2 machine image";
-    let found = client.describe_images().filters(attribute("image-id", id)).into_paginator().items().send().try_collect().await.map_err(sdk(Provider::Aws, lookup))?;
+    let found = client.describe_images().filters(attribute("image-id", id)).into_paginator().items().send().try_collect().await.map_err(aws_error(lookup))?;
     unique(found.into_iter().filter(|item: &Image| item.image_id() == Some(id)), id, lookup)
 }
 

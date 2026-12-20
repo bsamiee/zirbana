@@ -1,251 +1,263 @@
 use core::num::NonZero;
 
-use azure_core::http::headers::{CONTENT_TYPE, ETAG, HeaderName, IF_MATCH};
+use azure_core::http::headers::ETAG;
 use azure_core::http::{Method, Request, Url};
-use azure_mgmt_compute::models::{
-    AttachDetachDataDisksRequest, CreationData, DataDisk, DataDisksToAttach, DataDisksToDetach, Disk, DiskUpdate, DiskUpdateProperties, Image, ImageProperties, NetworkAccessPolicy,
-    PublicNetworkAccess, Resource, Snapshot, SnapshotProperties, SubResource, creation_data,
-};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_document::provider::azure::VirtualMachine;
 use zirbana_document::wire::read;
 
-use super::{COMPUTE_API, Receipt, ResourceManager, arm, existing, owner, receipt, vm_url};
-use crate::azure::{Operation, resource};
-use crate::compute::ALLOCATION_LABEL;
+use super::{AzureReceipt, identified, receipt, vm_url};
 use crate::account::Provider;
+use crate::azure::compute::{DataDisk, Image, Volume};
+use crate::azure::{AzureOperation, COMPUTE_API, DISK_API, Resource, ResourceManager, Revision, arm, resource};
+use crate::compute::ALLOCATION_LABEL;
+use crate::compute::assets::Identity;
+use crate::compute::lifecycle::OwnedInstance;
 use crate::error::{VendorsError, sdk};
 
 // --- [DISKS] ---------------------------------------------------------------------------
 
-pub(in crate::compute) const DISK_API: &str = "2026-03-02";
-
-pub async fn volume(manager: &ResourceManager, location: (&str, &str), mut disk: Disk, identity: Uuid) -> Result<Receipt, VendorsError> {
-    let url = owned_url(location, "disks", DISK_API, identity)?;
-    match recover_volume(manager, location, identity).await? {
-        Some(current)
-            if current.resource.location.eq_ignore_ascii_case(&disk.resource.location)
-                && current.zones == disk.zones
-                && current.properties.as_ref().zip(disk.properties.as_ref()).is_some_and(|(current, desired)| {
-                    current.creation_data.create_option == desired.creation_data.create_option && current.creation_data.source_resource_id == desired.creation_data.source_resource_id
-                }) =>
-            Ok(observed(&url)),
-        Some(_) => Err(sdk(Provider::Azure, "recover the managed disk volume")(format!("{} has another region, zone or source", url.path()))),
+pub(in crate::compute) async fn volume(
+    manager: &ResourceManager,
+    spec: &VirtualMachine,
+    group: &str,
+    size: NonZero<u32>,
+    source: Option<&Identity>,
+    attempt: Uuid,
+) -> Result<AzureReceipt, VendorsError> {
+    let location = (spec.subscription.as_str(), group);
+    let url = owned_url(location, "disks", DISK_API, attempt)?;
+    let (kind, api_source) = match source {
+        None => ("Empty", json!({ "createOption": "Empty" })),
+        Some(source) => {
+            let source_url = arm(location.0, &source.id, "Microsoft.Compute", "snapshots", DISK_API)?;
+            let snapshot: Resource<Volume> = manager.get(source_url).await?;
+            matches_volume(&snapshot, source)?;
+            ("Copy", json!({ "createOption": "Copy", "sourceResourceId": source.id }))
+        }
+    };
+    match recover_volume(manager, location, attempt).await? {
+        Some(current) => {
+            let settings = current.properties.as_ref().and_then(|properties| properties.creation_data.as_ref());
+            (current.location.as_deref().is_some_and(|region| region.eq_ignore_ascii_case(&spec.region))
+                && current.zones.iter().eq(spec.zone.iter())
+                && settings.and_then(|settings| settings.create_option.as_deref()) == Some(kind)
+                && same_id(settings.and_then(|settings| settings.source_resource_id.as_deref()), source.map(|source| source.id.as_str())))
+            .then(|| observed(&url))
+            .ok_or_else(|| sdk(Provider::Azure, "recover the managed disk volume")(format!("{} has another region, zone or source", url.path())))
+        }
         None => {
-            disk.resource.tags = Some(tags(disk.resource.tags, identity));
-            create(manager, &url, &disk, identity).await
+            let body = json!({
+                "location": spec.region,
+                "zones": spec.zone.iter().collect::<Vec<_>>(),
+                "tags": { (ALLOCATION_LABEL): attempt },
+                "properties": { "diskSizeGB": size, "creationData": api_source, "publicNetworkAccess": "Disabled" }
+            });
+            create(manager, &url, &body, attempt).await
         }
     }
 }
 
-pub async fn recover_volume(manager: &ResourceManager, location: (&str, &str), identity: Uuid) -> Result<Option<Disk>, VendorsError> {
-    let url = owned_url(location, "disks", DISK_API, identity)?;
-    recover(manager, &url, identity, |disk: &Disk| Some(&disk.resource)).await
+pub(in crate::compute) async fn recover_volume(manager: &ResourceManager, location: (&str, &str), identity: Uuid) -> Result<Option<Resource<Volume>>, VendorsError> {
+    recover(manager, &owned_url(location, "disks", DISK_API, identity)?, identity, |_| true).await
 }
 
-pub async fn adopt(manager: &ResourceManager, subscription: &str, id: &str, immutable: &str, ownership: Uuid) -> Result<Option<Receipt>, VendorsError> {
-    let url = arm(subscription, id, "Microsoft.Compute", "disks", DISK_API)?;
-    let (disk, etag) = disk(manager, &url, immutable).await?;
-    let held = disk.resource.tags.as_ref().and_then(Value::as_object).and_then(owner);
-    match held {
-        Some(Value::String(held)) if held == &ownership.to_string() => Ok(None),
-        Some(held) => Err(sdk(Provider::Azure, "adopt the Azure managed disk")(format!("{id} already belongs to {held}"))),
+pub(in crate::compute) async fn adopt(manager: &ResourceManager, subscription: &str, disk: &Identity, ownership: Uuid) -> Result<Option<AzureReceipt>, VendorsError> {
+    let url = arm(subscription, &disk.id, "Microsoft.Compute", "disks", DISK_API)?;
+    let (held, etag) = inspect_disk(manager, &url, disk, None).await?;
+    let wanted = ownership.to_string();
+    match held.tag(ALLOCATION_LABEL) {
+        Some(owner) if owner == wanted => Ok(None),
+        Some(owner) => Err(sdk(Provider::Azure, "adopt the Azure managed disk")(format!("{} already belongs to {owner}", disk.id))),
         None => {
-            let update = DiskUpdate { tags: Some(tags(disk.resource.tags, ownership)), ..DiskUpdate::new() };
-            update_disk(manager, &url, immutable, etag, &update).await.map(Some)
+            let mut tags = held.tags.unwrap_or_default();
+            tags.insert(ALLOCATION_LABEL.to_owned(), wanted);
+            patch(manager, &url, disk, etag.as_deref(), &json!({ "tags": tags }), ownership).await.map(Some)
         }
     }
 }
 
-pub async fn grow(manager: &ResourceManager, subscription: &str, id: &str, immutable: &str, size: NonZero<u32>) -> Result<Option<Receipt>, VendorsError> {
-    let provider = Provider::Azure;
-    let url = arm(subscription, id, "Microsoft.Compute", "disks", DISK_API)?;
-    let (disk, etag) = disk(manager, &url, immutable).await?;
-    let current = disk.properties.and_then(|properties| properties.disk_size_gb).ok_or_else(|| sdk(provider, "read the Azure managed disk size")(id.to_owned()))?;
-    let size = i32::try_from(size.get()).map_err(sdk(provider, "represent the Azure managed disk size in GiB"))?;
+pub(in crate::compute) async fn grow(
+    manager: &ResourceManager,
+    subscription: &str,
+    disk: &Identity,
+    ownership: Option<Uuid>,
+    size: NonZero<u32>,
+    attempt: Uuid,
+) -> Result<Option<AzureReceipt>, VendorsError> {
+    let url = arm(subscription, &disk.id, "Microsoft.Compute", "disks", DISK_API)?;
+    let (held, etag) = inspect_disk(manager, &url, disk, ownership).await?;
+    let current = held.properties.and_then(|properties| properties.disk_size_gb).ok_or_else(|| sdk(Provider::Azure, "read the Azure managed disk size")(disk.id.clone()))?;
+    let size = i32::try_from(size.get()).map_err(sdk(Provider::Azure, "represent the Azure managed disk size in GiB"))?;
     match size.cmp(&current) {
         core::cmp::Ordering::Equal => Ok(None),
-        core::cmp::Ordering::Greater => {
-            let update = DiskUpdate { properties: Some(DiskUpdateProperties { disk_size_gb: Some(size), ..DiskUpdateProperties::default() }), ..DiskUpdate::new() };
-            update_disk(manager, &url, immutable, etag, &update).await.map(Some)
-        }
-        core::cmp::Ordering::Less => Err(sdk(provider, "grow the Azure managed disk")(format!("{id} cannot shrink from {current} GiB to {size} GiB"))),
+        core::cmp::Ordering::Greater => patch(manager, &url, disk, etag.as_deref(), &json!({ "properties": { "diskSizeGB": size } }), attempt).await.map(Some),
+        core::cmp::Ordering::Less => Err(sdk(Provider::Azure, "grow the Azure managed disk")(format!("{} cannot shrink from {current} GiB to {size} GiB", disk.id))),
     }
 }
 
-async fn disk(manager: &ResourceManager, url: &Url, immutable: &str) -> Result<(Disk, Option<String>), VendorsError> {
+async fn inspect_disk(manager: &ResourceManager, url: &Url, disk: &Identity, ownership: Option<Uuid>) -> Result<(Resource<Volume>, Option<String>), VendorsError> {
     let response = manager.send(Request::new(url.clone(), Method::Get)).await.map_err(sdk(Provider::Azure, "observe the Azure managed disk"))?;
-    let disk: Disk = read(response.body().as_ref()).map_err(sdk(Provider::Azure, "decode the Azure managed disk"))?;
-    (disk.resource.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(url.path()))
-        && disk.properties.as_ref().and_then(|properties| properties.unique_id.as_deref()).is_some_and(|id| id.eq_ignore_ascii_case(immutable)))
-    .then(|| (disk, response.headers().get_optional_str(&ETAG).map(str::to_owned)))
-    .ok_or_else(|| sdk(Provider::Azure, "identify the Azure managed disk")(format!("{} no longer identifies disk {immutable}", url.path())))
+    let found: Resource<Volume> = read(response.body().as_ref()).map_err(sdk(Provider::Azure, "decode the Azure managed disk"))?;
+    matches_volume(&found, disk)?;
+    let () = ownership
+        .filter(|owner| !owns(url, *owner, &found))
+        .map_or(Ok(()), |owner| Err(sdk(Provider::Azure, "observe Azure managed disk ownership")(format!("{} does not belong to {owner}", disk.id))))?;
+    let etag = found.etag.clone().or_else(|| response.headers().get_optional_str(&ETAG).map(str::to_owned));
+    Ok((found, etag))
 }
 
-async fn update_disk(manager: &ResourceManager, url: &Url, immutable: &str, etag: Option<String>, update: &DiskUpdate) -> Result<Receipt, VendorsError> {
-    let mut request = Request::new(url.clone(), Method::Patch);
-    request.insert_header(CONTENT_TYPE, "application/json");
-    etag.into_iter().for_each(|etag| request.insert_header(IF_MATCH, etag));
-    request.set_json(update).map_err(sdk(Provider::Azure, "encode the Azure managed disk update"))?;
-    let response = manager.send(request).await.map_err(sdk(Provider::Azure, "update the Azure managed disk"))?;
-    receipt(url, url, &response, Some(immutable.to_owned()), true)
+fn matches_volume(found: &Resource<Volume>, expected: &Identity) -> Result<(), VendorsError> {
+    (same_id(found.id.as_deref(), Some(&expected.id)) && same_id(found.properties.as_ref().and_then(|properties| properties.unique_id.as_deref()), Some(&expected.immutable)))
+        .then_some(())
+        .ok_or_else(|| sdk(Provider::Azure, "identify the Azure managed disk or snapshot")(format!("{} no longer identifies {}", expected.id, expected.immutable)))
+}
+
+async fn patch(manager: &ResourceManager, url: &Url, disk: &Identity, etag: Option<&str>, update: &Value, attempt: Uuid) -> Result<AzureReceipt, VendorsError> {
+    let response = manager.mutate("update the Azure managed disk", Method::Patch, url, etag.map(Revision::Match), Some(attempt), Some(update)).await?;
+    receipt(url, url, &response, Some(disk.immutable.clone()), true).map_err(VendorsError::unconfirmed)
 }
 
 // --- [ATTACHMENTS] ---------------------------------------------------------------------
 
-pub async fn attach(manager: &ResourceManager, spec: &VirtualMachine, id: &str, instance: &str, desired: DataDisksToAttach, identity: Uuid) -> Result<Option<Receipt>, VendorsError> {
-    let url = vm_url(spec, id)?;
-    let disks = data_disks(manager, spec, id, instance, &url).await?;
-    let _disk = arm(&spec.subscription, &desired.disk_id, "Microsoft.Compute", "disks", DISK_API)?;
-    match disks.into_iter().find(|current| managed(current).is_some_and(|id| id.eq_ignore_ascii_case(&desired.disk_id)) || desired.lun == Some(current.lun)) {
-        Some(current)
-            if managed(&current).is_some_and(|id| id.eq_ignore_ascii_case(&desired.disk_id))
-                && desired.lun.is_none_or(|lun| lun == current.lun)
-                && desired.delete_option.as_ref().is_none_or(|option| current.delete_option.as_ref() == Some(option))
-                && desired.caching.as_ref().is_none_or(|mode| current.caching.as_ref() == Some(mode)) =>
-            Ok(None),
-        Some(current) => Err(sdk(Provider::Azure, "attach the managed data disk")(format!("{id} already has a different attachment at LUN {}", current.lun))),
-        None => change(manager, &url, instance, identity, &AttachDetachDataDisksRequest { data_disks_to_attach: vec![desired], ..AttachDetachDataDisksRequest::new() }).await.map(Some),
-    }
+pub(in crate::compute) enum AttachmentChange {
+    Attach { lun: Option<i32> },
+    Detach,
 }
 
-pub async fn detach(manager: &ResourceManager, spec: &VirtualMachine, id: &str, instance: &str, disk: &str, identity: Uuid) -> Result<Option<Receipt>, VendorsError> {
-    let url = vm_url(spec, id)?;
-    let current = data_disks(manager, spec, id, instance, &url).await?;
-    match current.iter().find(|current| managed(current).is_some_and(|id| id.eq_ignore_ascii_case(disk))) {
-        None => Ok(None),
-        Some(_) =>
-            change(manager, &url, instance, identity, &AttachDetachDataDisksRequest { data_disks_to_detach: vec![DataDisksToDetach::new(disk.to_owned())], ..AttachDetachDataDisksRequest::new() })
-                .await
-                .map(Some),
-    }
+pub(in crate::compute) async fn attachment(
+    manager: &ResourceManager,
+    spec: &VirtualMachine,
+    machine: OwnedInstance<'_>,
+    disk: &Identity,
+    ownership: Option<Uuid>,
+    wanted: AttachmentChange,
+    attempt: Uuid,
+) -> Result<Option<AzureReceipt>, VendorsError> {
+    let url = vm_url(spec, machine.id)?;
+    let disk_url = arm(&spec.subscription, &disk.id, "Microsoft.Compute", "disks", DISK_API)?;
+    let (disks, held) = futures::join!(data_disks(manager, spec, machine, &url), inspect_disk(manager, &disk_url, disk, ownership));
+    let disks = disks?;
+    held?;
+    let attached = disks.iter().find(|current| same_id(managed(current), Some(&disk.id)) || matches!(wanted, AttachmentChange::Attach { lun: Some(lun) } if lun == current.lun));
+    let change = match (wanted, attached) {
+        (AttachmentChange::Detach, None) => return Ok(None),
+        (AttachmentChange::Detach, Some(_)) => json!({ "dataDisksToDetach": [{ "diskId": disk.id }] }),
+        (AttachmentChange::Attach { lun }, Some(current))
+            if same_id(managed(current), Some(&disk.id)) && lun.is_none_or(|lun| lun == current.lun) && current.delete_option.as_deref() != Some("Delete") =>
+            return Ok(None),
+        (AttachmentChange::Attach { .. }, Some(current)) =>
+            return Err(sdk(Provider::Azure, "attach the managed data disk")(format!("{} already has another attachment at LUN {}", machine.id, current.lun))),
+        (AttachmentChange::Attach { lun }, None) => {
+            let settings = match lun {
+                Some(lun) => json!({ "diskId": disk.id, "deleteOption": "Detach", "lun": lun }),
+                None => json!({ "diskId": disk.id, "deleteOption": "Detach" }),
+            };
+            json!({ "dataDisksToAttach": [settings] })
+        }
+    };
+    let mut command = url.clone();
+    command.path_segments_mut().map_err(|()| sdk(Provider::Azure, "address the Azure disk attachment")(url.to_string()))?.push("attachDetachDataDisks");
+    let response = manager.mutate("change Azure disk attachments", Method::Post, &command, None, Some(attempt), Some(&change)).await?;
+    receipt(&command, &url, &response, Some(machine.immutable_id.to_owned()), false).map(Some).map_err(VendorsError::unconfirmed)
 }
 
-fn managed(disk: &DataDisk) -> Option<&str> { disk.managed_disk.as_ref()?.sub_resource.id.as_deref() }
+fn managed(disk: &DataDisk) -> Option<&str> { disk.managed_disk.as_ref()?.id.as_deref() }
 
-async fn data_disks(manager: &ResourceManager, spec: &VirtualMachine, id: &str, instance: &str, url: &Url) -> Result<Vec<DataDisk>, VendorsError> {
-    existing(spec, id, instance, url, manager)
-        .await?
-        .properties
+async fn data_disks(manager: &ResourceManager, spec: &VirtualMachine, machine: OwnedInstance<'_>, url: &Url) -> Result<Vec<DataDisk>, VendorsError> {
+    let held = identified(spec, machine, url, manager).await?;
+    held.properties
         .and_then(|properties| properties.storage_profile)
         .map(|storage| storage.data_disks)
-        .ok_or_else(|| sdk(Provider::Azure, "observe the virtual machine's data disks")(format!("{id} lacks a storage profile")))
+        .ok_or_else(|| sdk(Provider::Azure, "observe the virtual machine's data disks")(format!("{} lacks a storage profile", machine.id)))
 }
 
-async fn change(manager: &ResourceManager, url: &Url, instance: &str, identity: Uuid, change: &AttachDetachDataDisksRequest) -> Result<Receipt, VendorsError> {
-    let mut command = url.clone();
-    command.path_segments_mut().map_err(|()| sdk(Provider::Azure, "address the Azure disk attachment operation")(url.to_string()))?.push("attachDetachDataDisks");
-    let mut request = Request::new(command.clone(), Method::Post);
-    request.insert_header(CONTENT_TYPE, "application/json");
-    request.insert_header(HeaderName::from_static("x-ms-client-request-id"), identity.to_string());
-    request.set_json(change).map_err(sdk(Provider::Azure, "encode the Azure disk attachment operation"))?;
-    let response = manager.send(request).await.map_err(sdk(Provider::Azure, "change Azure disk attachments"))?;
-    receipt(&command, url, &response, Some(instance.to_owned()), false)
-}
+// --- [CAPTURES] ------------------------------------------------------------------------
 
-// --- [SNAPSHOTS] -----------------------------------------------------------------------
-
-pub async fn snapshot(manager: &ResourceManager, source_disk: &str, location: (&str, &str, &str), identity: Uuid) -> Result<Receipt, VendorsError> {
+pub(in crate::compute) async fn snapshot(manager: &ResourceManager, disk: &Identity, ownership: Option<Uuid>, location: (&str, &str, &str), attempt: Uuid) -> Result<AzureReceipt, VendorsError> {
     let (subscription, group, region) = location;
-    let _source = arm(subscription, source_disk, "Microsoft.Compute", "disks", DISK_API)?;
-    let url = owned_url((subscription, group), "snapshots", DISK_API, identity)?;
-    match recover_snapshot(manager, (subscription, group), source_disk, identity).await? {
+    let source = arm(subscription, &disk.id, "Microsoft.Compute", "disks", DISK_API)?;
+    inspect_disk(manager, &source, disk, ownership).await?;
+    let url = owned_url((subscription, group), "snapshots", DISK_API, attempt)?;
+    match recover_snapshot(manager, (subscription, group), &disk.id, attempt).await? {
         Some(_) => Ok(observed(&url)),
         None => {
-            let snapshot = Snapshot {
-                properties: Some(SnapshotProperties {
-                    network_access_policy: Some(NetworkAccessPolicy::DenyAll),
-                    public_network_access: Some(PublicNetworkAccess::Disabled),
-                    ..SnapshotProperties::new(CreationData { source_resource_id: Some(source_disk.to_owned()), ..CreationData::new(creation_data::CreateOption::Copy) })
-                }),
-                ..Snapshot::new(Resource { tags: Some(tags(None, identity)), ..Resource::new(region.to_owned()) })
-            };
-            create(manager, &url, &snapshot, identity).await
+            let settings = json!({
+                "location": region,
+                "tags": { (ALLOCATION_LABEL): attempt },
+                "properties": {
+                    "creationData": { "createOption": "Copy", "sourceResourceId": disk.id },
+                    "networkAccessPolicy": "DenyAll",
+                    "publicNetworkAccess": "Disabled"
+                }
+            });
+            create(manager, &url, &settings, attempt).await
         }
     }
 }
 
-pub async fn recover_snapshot(manager: &ResourceManager, location: (&str, &str), source_disk: &str, identity: Uuid) -> Result<Option<Snapshot>, VendorsError> {
-    let url = owned_url(location, "snapshots", DISK_API, identity)?;
-    recover(manager, &url, identity, |snapshot: &Snapshot| {
-        snapshot.properties.as_ref().and_then(|properties| properties.creation_data.source_resource_id.as_deref()).filter(|id| id.eq_ignore_ascii_case(source_disk)).map(|_| &snapshot.resource)
+pub(in crate::compute) async fn recover_snapshot(manager: &ResourceManager, location: (&str, &str), disk: &str, attempt: Uuid) -> Result<Option<Resource<Volume>>, VendorsError> {
+    recover(manager, &owned_url(location, "snapshots", DISK_API, attempt)?, attempt, |snapshot: &Volume| {
+        same_id(snapshot.creation_data.as_ref().and_then(|source| source.source_resource_id.as_deref()), Some(disk))
     })
     .await
 }
 
-// --- [IMAGES] --------------------------------------------------------------------------
-
-pub async fn image(manager: &ResourceManager, source_vm: &str, location: (&str, &str, &str), identity: Uuid) -> Result<Receipt, VendorsError> {
+pub(in crate::compute) async fn image(manager: &ResourceManager, source_vm: &str, location: (&str, &str, &str), attempt: Uuid) -> Result<AzureReceipt, VendorsError> {
     let (subscription, group, region) = location;
-    let _source = arm(subscription, source_vm, "Microsoft.Compute", "virtualMachines", COMPUTE_API)?;
-    let url = owned_url((subscription, group), "images", COMPUTE_API, identity)?;
-    match recover_image(manager, (subscription, group), source_vm, identity).await? {
+    let url = owned_url((subscription, group), "images", COMPUTE_API, attempt)?;
+    match recover_image(manager, (subscription, group), source_vm, attempt).await? {
         Some(_) => Ok(observed(&url)),
         None => {
-            let image = Image {
-                properties: Some(ImageProperties { source_virtual_machine: Some(SubResource { id: Some(source_vm.to_owned()) }), ..ImageProperties::new() }),
-                ..Image::new(Resource { tags: Some(tags(None, identity)), ..Resource::new(region.to_owned()) })
-            };
-            create(manager, &url, &image, identity).await
+            let settings = json!({
+                "location": region,
+                "tags": { (ALLOCATION_LABEL): attempt },
+                "properties": { "sourceVirtualMachine": { "id": source_vm } }
+            });
+            create(manager, &url, &settings, attempt).await
         }
     }
 }
 
-pub async fn recover_image(manager: &ResourceManager, location: (&str, &str), source_vm: &str, identity: Uuid) -> Result<Option<Image>, VendorsError> {
-    let url = owned_url(location, "images", COMPUTE_API, identity)?;
-    recover(manager, &url, identity, |image: &Image| {
-        image
-            .properties
-            .as_ref()
-            .and_then(|properties| properties.source_virtual_machine.as_ref())
-            .and_then(|resource| resource.id.as_deref())
-            .filter(|id| id.eq_ignore_ascii_case(source_vm))
-            .map(|_| &image.resource)
+pub(in crate::compute) async fn recover_image(manager: &ResourceManager, location: (&str, &str), source: &str, attempt: Uuid) -> Result<Option<Resource<Image>>, VendorsError> {
+    recover(manager, &owned_url(location, "images", COMPUTE_API, attempt)?, attempt, |image: &Image| {
+        same_id(image.source_virtual_machine.as_ref().and_then(|resource| resource.id.as_deref()), Some(source))
     })
     .await
 }
 
-fn owned_url((subscription, group): (&str, &str), kind: &str, api: &str, identity: Uuid) -> Result<Url, VendorsError> {
-    resource(subscription, &["resourceGroups", group, "providers", "Microsoft.Compute", kind, &format!("resource-{}", identity.simple())], api)
+// --- [RESOURCE IDENTITY] ---------------------------------------------------------------
+
+fn owned_url((subscription, group): (&str, &str), kind: &str, api: &str, attempt: Uuid) -> Result<Url, VendorsError> {
+    resource(subscription, &["resourceGroups", group, "providers", "Microsoft.Compute", kind, &format!("resource-{}", attempt.simple())], api)
 }
 
-pub(super) fn tags(current: Option<Value>, identity: Uuid) -> Value {
-    let existing = match current {
-        Some(Value::Object(tags)) => tags,
-        _ => serde_json::Map::new(),
-    };
-    Value::Object(existing.into_iter().filter(|(key, _)| !key.eq_ignore_ascii_case(ALLOCATION_LABEL)).chain([(ALLOCATION_LABEL.to_owned(), Value::String(identity.to_string()))]).collect())
-}
+pub(super) fn observed(url: &Url) -> AzureReceipt { AzureReceipt { resource: url.path().to_owned(), operation: Some(AzureOperation::Resource(url.to_string())), instance: None, request: None } }
 
-pub(super) fn observed(url: &Url) -> Receipt { Receipt { resource: url.path().to_owned(), operation: Some(Operation::Resource(url.to_string())), instance: None, request: None } }
-
-async fn recover<T: DeserializeOwned>(manager: &ResourceManager, url: &Url, identity: Uuid, resource: impl FnOnce(&T) -> Option<&Resource>) -> Result<Option<T>, VendorsError> {
+async fn recover<P: serde::de::DeserializeOwned>(manager: &ResourceManager, url: &Url, attempt: Uuid, related: impl FnOnce(&P) -> bool) -> Result<Option<Resource<P>>, VendorsError> {
     manager
         .find(url)
         .await?
-        .map(|found| {
-            resource(&found)
-                .is_some_and(|resource| owns(url, identity, resource.id.as_deref(), resource.tags.as_ref()))
+        .map(|found: Resource<P>| {
+            (owns(url, attempt, &found) && found.properties.as_ref().is_some_and(related))
                 .then_some(found)
                 .ok_or_else(|| sdk(Provider::Azure, "recover the Azure compute object")(format!("{} has a different owner or source", url.path())))
         })
         .transpose()
 }
 
-pub(super) fn owns(url: &Url, identity: Uuid, id: Option<&str>, tags: Option<&Value>) -> bool {
-    id.is_some_and(|id| id.eq_ignore_ascii_case(url.path())) && tags.and_then(Value::as_object).and_then(owner).and_then(Value::as_str) == Some(identity.to_string().as_str())
+pub(super) fn owns<P>(url: &Url, identity: Uuid, found: &Resource<P>) -> bool { same_id(found.id.as_deref(), Some(url.path())) && found.tag(ALLOCATION_LABEL) == Some(identity.to_string().as_str()) }
+
+pub(super) const fn same_id(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
-pub(super) async fn create(manager: &ResourceManager, url: &Url, body: &impl Serialize, identity: Uuid) -> Result<Receipt, VendorsError> {
-    let provider = Provider::Azure;
-    let mut request = Request::new(url.clone(), Method::Put);
-    request.insert_header(CONTENT_TYPE, "application/json");
-    request.insert_header(HeaderName::from_static("if-none-match"), "*");
-    request.insert_header(HeaderName::from_static("x-ms-client-request-id"), identity.to_string());
-    request.set_json(body).map_err(sdk(provider, "encode the Azure resource"))?;
-    let response = manager.send(request).await.map_err(sdk(provider, "create the Azure compute resource"))?;
-    receipt(url, url, &response, None, true)
+pub(super) async fn create(manager: &ResourceManager, url: &Url, body: &Value, attempt: Uuid) -> Result<AzureReceipt, VendorsError> {
+    let response = manager.mutate("create the Azure compute resource", Method::Put, url, Some(Revision::New), Some(attempt), Some(body)).await?;
+    receipt(url, url, &response, None, true).map_err(VendorsError::unconfirmed)
 }

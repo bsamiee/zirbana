@@ -20,7 +20,8 @@ async fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> { git_outp
 async fn git_output(command: &mut Command) -> io::Result<String> {
     let output = command.output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("{:?} ended with {}: {}", command.as_std(), output.status, String::from_utf8_lossy(&output.stderr))))?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
+    let stdout = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+    Ok(stdout.strip_suffix('\n').unwrap_or(&stdout).to_owned())
 }
 
 async fn git_tree(folder: &Path, index: &Path, paths: impl IntoIterator<Item = impl AsRef<OsStr>>) -> io::Result<String> {
@@ -34,7 +35,9 @@ async fn git_tree(folder: &Path, index: &Path, paths: impl IntoIterator<Item = i
 }
 
 async fn commit(folder: &Path) -> io::Result<()> {
-    git(folder, &["init", "--quiet"]).await?;
+    git(folder, &["init", "--quiet", "--initial-branch=main"]).await?;
+    git(folder, &["config", "user.name", "Trial"]).await?;
+    git(folder, &["config", "user.email", "trial@example.com"]).await?;
     git(folder, &["add", "--all"]).await?;
-    git(folder, &["-c", "user.name=Trial", "-c", "user.email=trial@example.com", "commit", "--quiet", "--message", "fixture"]).await.map(drop)
+    git(folder, &["commit", "--quiet", "--message", &format!("fixture {}", folder.display())]).await.map(drop)
 }

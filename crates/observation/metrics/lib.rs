@@ -5,13 +5,17 @@ pub mod error;
 pub mod exceptions;
 #[cfg(feature = "history")]
 pub mod history;
-#[cfg(any(feature = "docker", feature = "postgres"))]
+pub mod host;
 mod measurements;
 pub mod otlp;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "prometheus")]
+pub mod prometheus;
 #[cfg(feature = "receiver")]
 pub mod receiver;
 pub mod records;
+#[cfg(feature = "redis")]
+pub mod redis;
 #[cfg(feature = "history")]
 pub mod report;

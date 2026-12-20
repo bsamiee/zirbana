@@ -1,3 +1,5 @@
+"""Exercise declaration execution and the source locations it publishes."""
+
 from collections import Counter
 import json
 import os
@@ -15,6 +17,7 @@ RELEASE = tomllib.loads((Path(__file__).resolve().parents[4] / "Cargo.toml").rea
 
 @pytest.fixture
 def project(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    """Write the requested files into an isolated project."""
     folder = tmp_path / "project"
     for name, source in request.param.items():
         file = folder / name
@@ -24,6 +27,7 @@ def project(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
 
 
 def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run the declaration in its project and return the process result and output directory."""
     written = project.with_name("written")
     written.mkdir()
     result = subprocess.run(
@@ -142,10 +146,10 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
             },
             {"backend": "studio", "apps": [{"id": "app:web", "source": {"node": {"folder": "./web"}}, "needs": {"db": {"postgres": {}}}}]},
             [
-                ((), os.path.join("parts", "studio.py"), 4),
-                (("apps", 0), os.path.join("parts", "studio.py"), 3),
-                (("apps", 0, "needs", "db"), os.path.join("parts", "studio.py"), 3),
-                (("apps", 0, "source"), os.path.join("parts", "studio.py"), 3),
+                ((), str(Path("parts") / "studio.py"), 4),
+                (("apps", 0), str(Path("parts") / "studio.py"), 3),
+                (("apps", 0, "needs", "db"), str(Path("parts") / "studio.py"), 3),
+                (("apps", 0, "source"), str(Path("parts") / "studio.py"), 3),
             ],
             "draft\n",
             id="named-module-lazy-import-and-original-root-after-chdir",
@@ -159,6 +163,7 @@ def test_definition_writes_document_and_customer_source_locations(
     sites: list[tuple[tuple[str | int, ...], str, int]],
     stdout: str,
 ) -> None:
+    """Relate every emitted source location to its original declaration line."""
     before = set(project.rglob("*"))
     result, written = evaluate(project, "backend.py")
 
@@ -217,6 +222,7 @@ def test_definition_writes_document_and_customer_source_locations(
     indirect=["project"],
 )
 def test_runner_refuses_the_specific_definition_without_publishing_either_file(project: Path, arguments: tuple[str, ...], diagnostic: str) -> None:
+    """Refuse an invalid declaration before publishing either output."""
     result, written = evaluate(project, *arguments)
 
     assert (result.returncode, result.stdout, list(written.iterdir())) == (1, f"{diagnostic}\n", [])
@@ -274,6 +280,7 @@ def test_runner_refuses_the_specific_definition_without_publishing_either_file(p
     indirect=["project"],
 )
 def test_failed_definition_preserves_native_python_status_and_output(project: Path, cause: str, status: int) -> None:
+    """Preserve the native exit status and diagnostic when a definition fails."""
     before = set(project.rglob("*"))
     result, written = evaluate(project, "backend.py")
     native = subprocess.run(

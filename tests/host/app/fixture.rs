@@ -1,32 +1,32 @@
 use core::error::Error;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
 use bollard::models::ContainerInspectResponse;
+use bollard::query_parameters::ListContainersOptions;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
+use oci_spec::distribution::Reference;
 use serde_json::{Value, json};
 use tokio::process::Command;
-use zirbana_deployment::error::DriverError;
-use zirbana_deployment::execution::apply_containers;
+use zirbana_deployment::DriverError;
 use zirbana_docker::container::wanted;
 use zirbana_docker::endpoint::{Docker, observe_daemon};
 use zirbana_docker::project::{Label, Project, project};
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, observe_project, planned};
-use zirbana_document::definition::Document;
 use zirbana_document::host::SYSTEM;
 use zirbana_document::names::Name;
 use zirbana_image::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_image::registry::manifest::inspect_images;
+use zirbana_image::registry::Client;
 use zirbana_plan::resources::resolved;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::unique;
 
-pub(super) const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+pub(super) const BASE: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
 const BOUND: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(1);
 
 pub(super) struct Trial {
@@ -45,7 +45,7 @@ impl Plan {
     pub(super) fn changes(&self) -> impl Iterator<Item = &Change> { self.steps.prepared.iter().chain(self.steps.waves.iter().flatten()).chain(&self.steps.cleared) }
 
     pub(super) async fn apply(self, docker: &Docker) -> Result<(), NEVec<DriverError>> {
-        apply_containers(async |image| acquire(docker, &image).await, async |change| Box::pin(zirbana_docker::rollout::changed(docker, change)).await, BOUND, self.images, self.steps).await
+        self.steps.apply(async |image| acquire(docker, &image).await, async |change| Box::pin(zirbana_docker::rollout::changed(docker, change)).await, BOUND, self.images, Image::selector).await
     }
 }
 
@@ -56,26 +56,38 @@ impl Trial {
 
     pub(super) async fn inspect(&self, name: &str) -> Result<ContainerInspectResponse, bollard::errors::Error> { self.docker.inspect_container(&self.name(name), None).await }
 
-    pub(super) async fn observe(&self) -> Result<ProjectObservation, io::Error> {
+    async fn observe(&self) -> Result<ProjectObservation, io::Error> {
         observe_project(&self.docker, &self.project, BOUND).await.map_err(|errors| io::Error::other(format!("observe project: {errors:?}")))
     }
 
     pub(super) async fn containers(&self) -> Result<BTreeSet<String>, Box<dyn Error>> {
-        self.docker
-            .project_containers(&self.project)
+        let prefix = format!("{}.", self.bridge());
+        let options = ListContainersOptions { all: true, filters: Some(HashMap::from([("name".to_owned(), vec![self.bridge()])])), ..ListContainersOptions::default() };
+        Ok(self
+            .docker
+            .list_containers(Some(options))
             .await?
             .into_iter()
-            .map(|row| row.names.as_ref().and_then(|names| names.first()).map(|name| name.trim_start_matches('/').to_owned()).ok_or_else(|| "Docker omitted a container name".into()))
-            .collect()
+            .flat_map(|row| row.names.into_iter().flatten())
+            .map(|name| name.trim_start_matches('/').to_owned())
+            .filter(|name| name.starts_with(&prefix))
+            .collect())
     }
 
     pub(super) async fn plan(&self, rows: Value) -> Result<Plan, Box<dyn Error>> {
         let declaration = json!({"schema":env!("CARGO_PKG_VERSION"), "backend":self.backend, "local":{"containers":rows}});
-        let document = Document::validated(declaration.to_string().as_bytes())?;
+        let document = zirbana_document::definition::Project::from_json(&serde_json::to_vec(&declaration)?)?.into_document();
         let resources = resolved(&document, SYSTEM).map_err(|errors| format!("resolve local containers: {errors:?}"))?;
-        let (seen, daemon, images) = tokio::join!(self.observe(), observe_daemon(&self.docker), inspect_images(resources.containers.iter().map(|container| &container.image), None, BOUND));
+        let references = resources.containers.iter().map(|row| &row.image).collect::<HashSet<_>>();
+        let (pinned, floating): (Vec<&Reference>, Vec<_>) = references.into_iter().partition(|reference| reference.digest().is_some());
+        let registry = Client::new(None)?;
+        let (seen, daemon, images) = tokio::join!(self.observe(), observe_daemon(&self.docker), registry.inspect_all(floating, BOUND));
         let (seen, gateway, now) = (seen?, daemon?.gateway, Timestamp::now());
-        let images = images.into_iter().map(|(reference, result)| result.map(|found| (reference, found.image))).collect::<Result<HashMap<_, _>, _>>()?;
+        let images = images
+            .into_iter()
+            .map(|(reference, result)| result.map(|found| (reference, found.image)))
+            .chain(pinned.into_iter().filter_map(|reference| Some(Ok((reference, Image::from_reference(&reference.to_string(), reference.digest()?))))))
+            .collect::<Result<HashMap<_, _>, _>>()?;
         let desired = resources
             .containers
             .iter()
@@ -104,10 +116,12 @@ pub(super) async fn trial(purpose: &str, run: impl AsyncFnOnce(&Trial) -> Result
     cleaned.map_err(Into::into)
 }
 
-pub(super) async fn native(arguments: &[&str]) -> io::Result<String> {
+pub(super) async fn native(arguments: &[&str]) -> io::Result<String> { String::from_utf8(native_output(arguments).await?.stdout).map(|text| text.trim_end().to_owned()).map_err(io::Error::other) }
+
+pub(super) async fn native_output(arguments: &[&str]) -> io::Result<Output> {
     let output = Command::new("docker").args(arguments).env_remove("DOCKER_CONTEXT").env("DOCKER_HOST", docker_host()?).stdin(Stdio::null()).kill_on_drop(true).output().await?;
     match output.status.success() {
-        true => String::from_utf8(output.stdout).map(|text| text.trim_end().to_owned()).map_err(io::Error::other),
+        true => Ok(output),
         false => Err(io::Error::other(format!("docker {arguments:?} exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr)))),
     }
 }

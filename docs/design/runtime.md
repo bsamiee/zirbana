@@ -10,6 +10,10 @@ The session process owns its listener and associated runtime resources. A holder
 
 Fixtures use real service implementations. A PostgreSQL fixture prepares a template and gives a caller an isolated database, roles and connection values. A template copy must have the requested extensions and effective database defaults. It cannot assume that a setting attached to the source database was copied with its tables. The fixture API must eventually cover every executable form with a distinct lifetime and independent writes.
 
+The fixture client opens one attachment per project directory. An acquisition has a request, an isolation choice and an optional lifetime. Reply IDs correlate concurrent requests. A handle belongs to one attachment, so two projects can use the same numeric handle. The relay releases allocations whose replies could not be delivered and records failures that still need cleanup. PostgreSQL provisioning can finish after the caller disconnects. The relay drains the result and releases the database.
+
+The TypeScript test client accepts either a PostgreSQL request or the descriptor generated for the app. A descriptor pairs the root-relative request with a reader for that app's connection fields. Disposing a fixture concurrently sends one release. A refused release leaves the handle available for another attempt. Generated readers keep their JSON and inspection behavior when the client adds disposal.
+
 ## Supervisors
 
 | Owner | Responsibility |

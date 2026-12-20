@@ -3,21 +3,24 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::{self, OptionFuture};
+use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
-use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::postgres::{PgArguments, PgConnectOptions, PgDatabaseError, PgSslMode};
+use sqlx::postgres::{PgArguments, PgBindIterExt, PgConnectOptions, PgDatabaseError, PgSslMode};
 use sqlx::query::QueryScalar;
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres, Transaction};
 use strum::VariantArray;
 use validated::Validated;
 use zirbana_document::catalog::postgres::{EngineRole, engine_role};
+use zirbana_worker::postgres::schema::{self, Destination, Route, Topology};
+use zirbana_worker::protocol::Channel;
 
 use super::extensions::{Catalogs, ExtensionChange, ExtensionRequest};
-use super::{Applied, Capacity, Database, DatabaseStructure, Desired, Home, IDLE, Interruption, Login, MAINTENANCE, Observed, Role, Server, Change, Target, Work, configuration, extensions, pooler, senders};
-use crate::error::{Call, PostgresObject, SharesError};
+use super::{
+    Applied, Capacity, Change, Database, DatabaseStructure, Desired, Home, IDLE, Interruption, Login, MAINTENANCE, Observed, Role, Server, Target, Work, configuration, extensions, pooler, senders,
+};
+use crate::error::{Call, PostgresObject, ShareFailure};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -35,9 +38,9 @@ pub struct Address<'record> {
 }
 
 impl Address<'_> {
-    pub(super) async fn admin(self, database: &str) -> Result<PgConnection, SharesError> { admin(self.server, self.password, database).await }
+    pub(super) async fn admin(self, database: &str) -> Result<PgConnection, ShareFailure> { admin(self.server, self.password, database).await }
 
-    pub(super) async fn session<T>(self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, SharesError>) -> Result<T, SharesError> {
+    pub(super) async fn session<T>(self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, ShareFailure>) -> Result<T, ShareFailure> {
         let mut connection = self.admin(database).await?;
         let outcome = run(&mut connection).await;
         let closed = connection.close().await;
@@ -47,7 +50,7 @@ impl Address<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn admin(port: NonZero<u16>, password: &SecretString, database: &str) -> Result<PgConnection, SharesError> {
+pub(super) async fn admin(port: NonZero<u16>, password: &SecretString, database: &str) -> Result<PgConnection, ShareFailure> {
     let connection = options(port, SUPERUSER, password, database)?.options(MAINTENANCE.iter().copied().chain([("session_preload_libraries", "")]));
     opened(&connection, SUPERUSER, database).await
 }
@@ -63,24 +66,20 @@ pub async fn observe(
     credentials: &BTreeMap<String, &SecretString>,
     bound: NonZero<usize>,
     nofile: u64,
-) -> Result<Server, NEVec<SharesError>> {
-    const READ: &str = "CREATE TEMPORARY TABLE free (blocks bigint, size bigint); \
-         COPY pg_temp.free FROM PROGRAM 'stat --file-system --format=\"%a %S\" \"$PGDATA\"' WITH (DELIMITER ' ')";
-    const CAPACITY: &str = "SELECT greatest(blocks * size, 0) AS free, \
-         current_setting('max_connections')::int AS max_connections, \
-         current_setting('superuser_reserved_connections')::int AS superuser_reserved_connections, \
-         current_setting('reserved_connections')::int AS reserved_connections \
-         FROM pg_temp.free";
+    free: Option<u64>,
+) -> Result<Server, NEVec<ShareFailure>> {
+    const CAPACITY: &str = "SELECT current_setting('max_connections')::int AS maximum, \
+         current_setting('superuser_reserved_connections')::int AS superusers, \
+         current_setting('reserved_connections')::int AS reserved";
     const ROLES: &str = "SELECT rolname::text AS name, rolcanlogin AS enabled, nullif(rolconnlimit, -1) AS connections, \
         shobj_description(oid, 'pg_authid') AS comment, \
          coalesce(rolvaliduntil <> 'infinity'::timestamptz, false) AS expiring, \
         EXISTS (SELECT FROM pg_stat_activity a WHERE a.usesysid = r.oid) AS active FROM pg_roles r WHERE rolname = ANY($1)";
     #[derive(sqlx::FromRow)]
     struct Measured {
-        free: i64,
-        max_connections: i32,
-        superuser_reserved_connections: i32,
-        reserved_connections: i32,
+        maximum: i32,
+        superusers: i32,
+        reserved: i32,
     }
     #[derive(sqlx::FromRow)]
     struct Account {
@@ -92,7 +91,7 @@ pub async fn observe(
         active: bool,
     }
 
-    async fn probed(address: Address<'_>, credentials: &BTreeMap<String, &SecretString>, account: &Account, required: bool, database: &str, repairing: bool) -> Result<Login, SharesError> {
+    async fn probed(address: Address<'_>, credentials: &BTreeMap<String, &SecretString>, account: &Account, required: bool, database: &str, repairing: bool) -> Result<Login, ShareFailure> {
         let Account { name, enabled, comment, active, expiring, .. } = account;
         let (role, can, claimed, active) = (name.as_str(), *enabled, comment.as_deref() == Some(CLAIM), *active);
         let password = credentials.get(role).copied();
@@ -112,7 +111,7 @@ pub async fn observe(
             (true, Some(password)) => match connected(address.server, role, password, database).await {
                 Ok(probe) => probe.close().await.map(|()| accepted).map_err(refused(role, database)),
                 Err(failed) => match &failed {
-                    SharesError::Postgres { source, .. } => {
+                    ShareFailure::Postgres { source, .. } => {
                         let Some(answer) = source.as_database_error() else { return Err(failed) };
                         let code = answer.code();
                         let routine = answer.try_downcast_ref::<PgDatabaseError>().and_then(PgDatabaseError::routine);
@@ -129,26 +128,13 @@ pub async fn observe(
             },
         }
     }
-    async fn inside(address: Address<'_>, spelling: &str, wanted: Option<&Desired<'_>>, catalogs: &Catalogs) -> Result<(Database, Vec<ExtensionChange>, bool), SharesError> {
+    async fn inside(address: Address<'_>, spelling: &str, wanted: Option<&Desired<'_>>, catalogs: &Catalogs) -> Result<(Database, Vec<ExtensionChange>, bool), ShareFailure> {
         #[derive(sqlx::FromRow)]
         struct Seen {
             owner: String,
             comment: Option<String>,
             temp: Option<i32>,
             related: bool,
-        }
-        #[derive(sqlx::FromRow)]
-        struct Schema {
-            used: bool,
-            senders: Vec<String>,
-        }
-        #[derive(sqlx::FromRow)]
-        struct Queued {
-            name: String,
-            stream: bool,
-            receiver: Option<String>,
-            retention: i64,
-            senders: Vec<String>,
         }
         const DATABASE: &str = "WITH RECURSIVE runtime AS (SELECT oid FROM pg_roles WHERE rolname IN (current_database(), $1)), \
              bounds AS (SELECT s.setrole, c FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) c \
@@ -165,54 +151,47 @@ pub async fn observe(
              ) \
              SELECT pg_get_userbyid(d.datdba)::text AS owner, shobj_description(d.oid, 'pg_database') AS comment, \
              (SELECT min(temp) FROM (SELECT substring(c FROM '^temp_file_limit=([0-9]+)$')::int AS temp, c FROM bounds) settings \
-              HAVING count(temp) = 2 AND min(temp) = max(temp) AND count(*) FILTER (WHERE c = $2) = 2) AS temp, \
+              HAVING count(temp) = 2 AND min(temp) = max(temp) AND (count(*) FILTER (WHERE c = $2) = 2 OR EXISTS ( \
+                  SELECT FROM pg_db_role_setting defaults CROSS JOIN LATERAL unnest(defaults.setconfig) entry \
+                  WHERE defaults.setdatabase = d.oid AND defaults.setrole = 0 AND starts_with(entry, 'idle_in_transaction_session_timeout=') \
+              ))) AS temp, \
              EXISTS (SELECT FROM objects o JOIN pg_namespace s ON s.oid = o.namespace \
              WHERE NOT pg_catalog.starts_with(s.nspname, 'pg_') AND s.nspname NOT IN ('information_schema', 'zirbana') \
              AND NOT EXISTS (SELECT FROM extension_members e WHERE e.classid = o.classid AND e.oid = o.oid)) AS related \
              FROM pg_database d WHERE d.datname = current_database()";
-        const USED: &str = "SELECT coalesce((SELECT has_schema_privilege(r.oid, 'zirbana', 'USAGE') \
-             AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace = 'zirbana'::regnamespace AND c.relkind IN ('r', 'p') AND NOT c.relispartition \
-             AND EXISTS (SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) p WHERE NOT has_table_privilege(r.oid, c.oid, p))) \
-             AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace = 'zirbana'::regnamespace AND CASE WHEN c.relkind = 'S' THEN \
-                 NOT (has_sequence_privilege(r.oid, c.oid, 'USAGE') AND has_sequence_privilege(r.oid, c.oid, 'SELECT')) END) \
-             AND NOT EXISTS (SELECT FROM pg_proc f WHERE f.pronamespace = 'zirbana'::regnamespace AND NOT has_function_privilege(r.oid, f.oid, 'EXECUTE')) \
-             FROM pg_roles r WHERE r.rolname = current_database()), false) AS used, \
-             ARRAY(SELECT r.rolname::text FROM pg_roles r WHERE NOT r.rolsuper AND has_database_privilege(r.oid, current_database(), 'CONNECT') \
-             AND has_schema_privilege(r.oid, 'zirbana', 'USAGE') AND has_function_privilege(r.oid, to_regproc('zirbana.send'), 'EXECUTE') \
-             AND has_function_privilege(r.oid, to_regproc('zirbana.emit'), 'EXECUTE')) AS senders";
-        const ROWS: &str = "SELECT name, stream, receiver, (extract(epoch FROM retention) * 1000000)::bigint AS retention, senders FROM zirbana.queue";
         let within = refused(SUPERUSER, spelling);
         let mut connection = address.admin(spelling).await?;
         let idle = format!("idle_in_transaction_session_timeout={IDLE}");
         let query = sqlx::query_as::<_, Seen>(DATABASE).bind(engine_role(spelling, EngineRole::Reader)).bind(idle);
         let Seen { owner, comment, temp, related } = query.fetch_one(&mut connection).await.map_err(&within)?;
-        let granted = grants(&mut connection, spelling).await.map_err(&within)?.is_empty();
-        let schema = zirbana_worker::postgres::schema::schema_current(&mut connection).await.map_err(|source| SharesError::Work { database: spelling.to_owned(), source })?;
-        let work = match schema {
-            Some(true) => {
-                let Schema { used, senders: permitted } = sqlx::query_as::<_, Schema>(USED).fetch_one(&mut connection).await.map_err(&within)?;
-                let rows = sqlx::query_as::<_, Queued>(ROWS).fetch_all(&mut connection).await.map_err(&within)?;
-                let rows = rows.into_iter().map(|Queued { name, stream, receiver, retention: micros, senders }| {
-                    let retention = SignedDuration::from_micros(micros);
-                    let home = match receiver {
-                        Some(app) => Home::There { receiver: app },
-                        None => Home::Here { retention, senders: senders.into_iter().collect() },
-                    };
-                    super::Row { name, stream, home }
-                });
-                Some(Work { current: true, rows: rows.collect(), used, senders: permitted.into_iter().collect() })
-            }
-            Some(false) => Some(Work::default()),
-            None => None,
-        };
+        let granted = grants(&mut connection, spelling, &[]).await.map_err(&within)?.is_empty();
+        let work = schema::inspect_topology(&mut connection, spelling, &EngineRole::VARIANTS.iter().map(|&role| engine_role(spelling, role)).collect::<Vec<_>>(), CLAIM)
+            .await
+            .map_err(|source| ShareFailure::Work { database: spelling.to_owned(), source })?
+            .map(|Topology { current, routes, used, senders: permitted, sender_grants }| Work {
+                current,
+                rows: routes
+                    .into_iter()
+                    .map(|Route { name, channel, destination }| {
+                        let home = match destination {
+                            Destination::Here { retention, senders } => Home::Here { retention, senders: senders.into_iter().collect() },
+                            Destination::Remote { receiver } => Home::There { receiver },
+                        };
+                        super::Row { name, stream: channel == Channel::Stream, home }
+                    })
+                    .collect(),
+                used,
+                senders: permitted.into_iter().collect(),
+                sender_grants: sender_grants.into_iter().collect(),
+            });
         let changes = match wanted.filter(|share| !share.extensions.is_empty()) {
             Some(share) => extensions::observed(catalogs, &mut connection, spelling, ExtensionRequest { extensions: share.extensions, settings: share.settings }).await?,
             None => Vec::new(),
         };
         let pending = comment.as_deref().and_then(|text| text.strip_suffix(configuration::PENDING_SETTINGS));
-        let repairing = match wanted {
+        let (repairing, extension_path) = match wanted {
             Some(share) => configuration::settings_drift(&mut connection, spelling, share.settings).await?,
-            None => false,
+            None => (false, None),
         };
         let settings_drift = pending.is_some() || repairing || !changes.is_empty() && wanted.is_some_and(|share| share.settings.keys().any(|name| name.contains('.')));
         connection.close().await.map_err(within)?;
@@ -223,7 +202,7 @@ pub async fn observe(
             (None | Some(""), false) => DatabaseStructure::Empty,
             (Some(digest), _) => DatabaseStructure::Applied(digest.to_owned()),
         };
-        Ok((Database { owner, structure, claimed: mark.is_some(), settings_drift, granted, temp, work }, changes, repairing))
+        Ok((Database { owner, structure, claimed: mark.is_some(), settings_drift, extension_path, granted, temp, work }, changes, repairing))
     }
     enum Inspection<'share> {
         Database { spelling: &'share str, request: Option<&'share Desired<'share>> },
@@ -235,17 +214,17 @@ pub async fn observe(
         inspection: Inspection<'_>,
         accounts: Vec<(&Account, bool)>,
         catalogs: &Catalogs,
-    ) -> Validated<(String, (Observed, Vec<ExtensionChange>)), SharesError> {
+    ) -> Validated<(String, (Observed, Vec<ExtensionChange>)), ShareFailure> {
         let (name, tenant, database_answer) = match inspection {
             Inspection::Database { spelling, request } => (spelling, spelling, inside(address, spelling, request, catalogs).await.map(Some)),
             Inspection::Login { role, tenant } => (role, tenant, Ok(None)),
         };
         let repairing = database_answer.as_ref().is_ok_and(|held| held.as_ref().is_some_and(|(_, _, repairing)| *repairing));
-        let probes = accounts.into_iter().map(async |(account, required)| {
+        let probes = stream::iter(accounts).then(async |(account, required)| {
             let login = probed(address, credentials, account, required, tenant, repairing).await?;
             Ok((account.name.clone(), Role { login, connections: account.connections }))
         });
-        let accounts_answer = future::join_all(probes).await;
+        let accounts_answer = probes.collect::<Vec<_>>().await;
         let logins = accounts_answer.into_iter().collect::<Validated<BTreeMap<_, _>, _>>();
         logins.map2(Validated::from(database_answer), |observed_roles, held| {
             let (observed_database, changes) = held.map_or_else(
@@ -283,19 +262,13 @@ pub async fn observe(
     let names = entries.iter().flat_map(|(_, roles)| roles).map(String::as_str).collect::<Vec<_>>();
     let administered = refused(SUPERUSER, SUPERUSER);
     let mut admin = address.admin(SUPERUSER).await?;
-    sqlx::raw_sql(READ).execute(&mut admin).await.map_err(&administered)?;
     let measured = sqlx::query_as::<_, Measured>(CAPACITY).fetch_one(&mut admin).await.map_err(&administered)?;
-    let Measured { free, max_connections, superuser_reserved_connections, reserved_connections } = measured;
-    let capacity = Capacity {
-        max_connections: max_connections.cast_unsigned(),
-        superuser_reserved_connections: superuser_reserved_connections.cast_unsigned(),
-        reserved_connections: reserved_connections.cast_unsigned(),
-        nofile,
-    };
+    let Measured { maximum, superusers, reserved } = measured;
+    let capacity = Capacity { max_connections: maximum.cast_unsigned(), superuser_reserved_connections: superusers.cast_unsigned(), reserved_connections: reserved.cast_unsigned(), nofile };
     let accounts = sqlx::query_as::<_, Account>(ROLES).bind(&names).fetch_all(&mut admin).await.map_err(&administered)?;
     let existing = databases(&mut admin, &database_names).await.map_err(&administered)?;
+    let catalogs = Catalogs::read(&mut admin).await.map_err(&administered)?;
     admin.close().await.map_err(administered)?;
-    let catalogs = Catalogs::default();
     let missing = wanted
         .iter()
         .filter(|share| !share.extensions.is_empty() && !existing.contains(share.spelling))
@@ -342,91 +315,80 @@ pub async fn observe(
         })
         .ok()?;
     let roles = required.into_iter().filter_map(|role| {
-        shares.values().any(|seen| seen.roles.get(&role).is_some_and(|held| held.login == Login::Occupied)).then_some(SharesError::Occupied { kind: PostgresObject::Role, name: role })
+        shares.values().any(|seen| seen.roles.get(&role).is_some_and(|account| account.login == Login::Occupied)).then_some(ShareFailure::Occupied { kind: PostgresObject::Role, name: role })
     });
     let occupied = wanted.iter().filter_map(|share| {
         let spelling = share.spelling;
         let seen = shares.get(spelling)?;
-        let held = seen.database.as_ref()?;
-        let authority = [spelling.to_owned(), engine_role(spelling, EngineRole::Migrator)].contains(&held.owner)
-            && seen.roles.get(&held.owner).is_some_and(|role| role.login.claimed() || role.login == Login::Adoptable);
-        (!held.claimed && !authority).then(|| SharesError::Occupied { kind: PostgresObject::Database, name: spelling.to_owned() })
+        let database = seen.database.as_ref()?;
+        let authority = [spelling.to_owned(), engine_role(spelling, EngineRole::Migrator)].contains(&database.owner)
+            && seen.roles.get(&database.owner).is_some_and(|role| role.login.claimed() || role.login == Login::Adoptable);
+        (!database.claimed && !authority).then(|| ShareFailure::Occupied { kind: PostgresObject::Database, name: spelling.to_owned() })
     });
     let errors = roles.chain(occupied).collect::<Vec<_>>();
     NEVec::try_from_vec(errors).map_or(Ok(()), Err)?;
-    Ok(Server { free: free.cast_unsigned(), capacity, extension_changes: changes, shares })
+    Ok(Server { free, capacity, extension_changes: changes, shares })
 }
 
 pub async fn apply<'step, 'credentials>(
     address: Address<'_>,
     steps: &'step [Change],
-    credential: &(dyn Fn(&str) -> Result<&'credentials SecretString, SharesError> + Sync),
+    credential: &(dyn Fn(&str) -> Result<&'credentials SecretString, ShareFailure> + Sync),
+    bound: NonZero<usize>,
 ) -> BTreeMap<Target<'step>, Applied<'step>> {
-    async fn run<'credentials>(credential: &(dyn Fn(&str) -> Result<&'credentials SecretString, SharesError> + Sync), address: Address<'_>, step: &Change) -> Result<(), SharesError> {
+    async fn run<'credentials>(
+        credential: &(dyn Fn(&str) -> Result<&'credentials SecretString, ShareFailure> + Sync),
+        address: Address<'_>,
+        connection: &mut PgConnection,
+        within: &str,
+        step: &Change,
+    ) -> Result<(), ShareFailure> {
         let format = |template: &'static str| sqlx::query_scalar::<Postgres, String>(template);
-        let admin = |database, statements| administered(address, database, statements);
-        let login = async |template, role: &String| {
-            let password = credential(role)?;
-            administered(address, SUPERUSER, vec![format(template).bind(role).bind(password.expose_secret()).bind(CLAIM)]).await
-        };
-        match step {
-            Change::CreateRole { role } => login("SELECT format('CREATE ROLE %1$I LOGIN PASSWORD %2$L; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text)", role).await,
-            Change::ResetPassword { role } | Change::EnableLogin { role } =>
-                login("SELECT format('ALTER ROLE %1$I LOGIN PASSWORD %2$L VALID UNTIL ''infinity''; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text)", role).await,
-            Change::CreateDatabase { name, owner } => {
-                let mut connection = address.admin(SUPERUSER).await?;
-                let statement = format("SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)").bind(name).bind(owner);
-                issued(&mut connection, statement).await.map_err(refused(SUPERUSER, SUPERUSER))
+        let on = refused(SUPERUSER, within);
+        let work_failure = |source| ShareFailure::Work { database: within.to_owned(), source };
+        let statement = match step {
+            Change::CreateRole { role } | Change::ResetPassword { role } | Change::EnableLogin { role } => {
+                let template = match step {
+                    Change::CreateRole { .. } => "SELECT format('CREATE ROLE %1$I LOGIN PASSWORD %2$L; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text)",
+                    _ => "SELECT format('ALTER ROLE %1$I LOGIN PASSWORD %2$L VALID UNTIL ''infinity''; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text)",
+                };
+                format(template).bind(role).bind(credential(role)?.expose_secret()).bind(CLAIM)
             }
-            Change::Own { database, owner } => admin(SUPERUSER, vec![format("SELECT format('ALTER DATABASE %I OWNER TO %I', $1::text, $2::text)").bind(database).bind(owner)]).await,
-            Change::Limit { role, connections } => admin(
-                SUPERUSER,
-                vec![format("SELECT format('ALTER ROLE %1$I CONNECTION LIMIT %2$s; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::int, $3::text)").bind(role).bind(*connections).bind(CLAIM)],
-            ).await,
+            Change::CreateDatabase { name, owner } => format("SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)").bind(name).bind(owner),
+            Change::Own { database, owner } => format("SELECT format('ALTER DATABASE %I OWNER TO %I', $1::text, $2::text)").bind(database).bind(owner),
+            Change::Limit { role, connections } =>
+                format("SELECT format('ALTER ROLE %1$I CONNECTION LIMIT %2$s; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::int, $3::text)").bind(role).bind(*connections).bind(CLAIM),
             Change::Bound { database, temp } => {
                 let reader = engine_role(database, EngineRole::Reader);
-                let bounds = [database.clone(), reader].into_iter().flat_map(|role| {
-                    [
-                        format("SELECT format('ALTER ROLE %I IN DATABASE %I SET idle_in_transaction_session_timeout = %L', $1::text, $2::text, $3::text)").bind(role.clone()).bind(database).bind(IDLE),
-                        format("SELECT format('ALTER ROLE %I IN DATABASE %I SET temp_file_limit = %s', $1::text, $2::text, $3::int)").bind(role).bind(database).bind(*temp),
-                    ]
-                });
-                admin(database, bounds.collect()).await
+                format(
+                    "SELECT string_agg(\
+                    format('ALTER ROLE %1$I IN DATABASE %2$I SET temp_file_limit = %3$s', account, $1::text, $3::int) || \
+                    CASE WHEN EXISTS (SELECT FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) entry \
+                         WHERE s.setdatabase = (SELECT oid FROM pg_database WHERE datname = $1) AND s.setrole = 0 \
+                           AND starts_with(entry, 'idle_in_transaction_session_timeout=')) THEN '' \
+                         ELSE format('; ALTER ROLE %I IN DATABASE %I SET idle_in_transaction_session_timeout = %L', account, $1::text, $2::text) END, ';') \
+                    FROM unnest($4::text[]) roles(account)",
+                )
+                .bind(database)
+                .bind(IDLE)
+                .bind(*temp)
+                .bind([database.clone(), reader].into_iter().bind_iter())
             }
-            Change::Queue { database, row: super::Row { name, stream, home } } => {
-                let statement = match home {
-                    Home::Here { retention, senders } => sqlx::query("SELECT zirbana.home($1, $2, $3, $4)")
-                        .bind(name).bind(*stream).bind(retention.unsigned_abs()).bind(senders.iter().map(String::as_str).collect::<Vec<_>>()),
-                    Home::There { receiver } => sqlx::query(
-                        "INSERT INTO zirbana.queue (name, stream, receiver) VALUES ($1, $2, $3) \
-                         ON CONFLICT (name) DO UPDATE SET stream = excluded.stream, receiver = excluded.receiver",
-                    ).bind(name).bind(*stream).bind(receiver),
+            Change::Queue { row: super::Row { name, stream, home }, .. } => {
+                let channel = if *stream { Channel::Stream } else { Channel::Queue };
+                let destination = match home {
+                    Home::Here { retention, senders } => Destination::Here { retention: *retention, senders: senders.iter().cloned().collect() },
+                    Home::There { receiver } => Destination::Remote { receiver: receiver.clone() },
                 };
-                address.session(database, async |connection| statement.execute(connection).await.map(drop).map_err(refused(SUPERUSER, database))).await
+                return schema::reconcile_route(connection, &Route { name: name.clone(), channel, destination }).await.map_err(work_failure);
             }
-            Change::Use { database, role } => {
-                let used = [
-                    "SELECT format('GRANT USAGE ON SCHEMA zirbana TO %I', $1::text)",
-                    "SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA zirbana TO %I', $1::text)",
-                    "SELECT format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA zirbana TO %I', $1::text)",
-                    "SELECT format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA zirbana TO %I', $1::text)",
-                ];
-                admin(database, used.into_iter().map(|template| format(template).bind(role)).collect()).await
-            }
-            Change::Send { database, role } => admin(
-                database,
-                vec![
-                    format("SELECT format('GRANT CONNECT ON DATABASE %I TO %I', $1::text, $2::text)").bind(database).bind(role),
-                    format("SELECT format('GRANT USAGE ON SCHEMA zirbana TO %I', $1::text)").bind(role),
-                    format("SELECT format('GRANT EXECUTE ON FUNCTION zirbana.send, zirbana.emit TO %I', $1::text)").bind(role),
-                ],
-            ).await,
-            Change::Apply { .. } => Ok(()),
+            Change::Use { role, .. } => return schema::grant_worker(connection, role).await.map_err(work_failure),
+            Change::Send { database, role } => return schema::grant_sender(connection, database, role).await.map_err(work_failure),
+            Change::RevokeSend { database, role } => return schema::revoke_sender(connection, database, role).await.map_err(work_failure),
+            Change::Apply { .. } => return Ok(()),
             Change::Grant { database, structured } => {
-                let on = refused(SUPERUSER, database);
-                let mut connection = address.admin(database).await?;
                 let mut transaction = connection.begin().await.map_err(&on)?;
-                reconcile_grants(&mut transaction, database).await.map_err(&on)?;
+                reconcile_grants(&mut transaction, database, &[]).await.map_err(&on)?;
                 let mark = sqlx::query_scalar::<Postgres, String>(
                     "WITH held AS (SELECT datname, coalesce(shobj_description(oid, 'pg_database'), '') AS comment FROM pg_database WHERE datname = $1) \
                      SELECT format('COMMENT ON DATABASE %I IS %L', datname, \
@@ -439,84 +401,85 @@ pub async fn apply<'step, 'credentials>(
                 .bind(PENDING_STRUCTURE)
                 .bind(configuration::PENDING_SETTINGS);
                 issued(&mut transaction, mark).await.map_err(&on)?;
-                transaction.commit().await.map_err(&on)?;
-                connection.close().await.map_err(on)
+                return transaction.commit().await.map_err(on);
             }
             Change::Retire { role } => {
-                let on = refused(SUPERUSER, SUPERUSER);
-                let mut admin = address.admin(SUPERUSER).await?;
-                let disabled = sqlx::query_scalar("SELECT format('ALTER ROLE %I NOLOGIN', $1::text)").bind(role);
-                issued(&mut admin, disabled).await.map_err(&on)?;
+                let disabled = sqlx::query_scalar("SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', $1::text)").bind(role);
+                issued(connection, disabled).await.map_err(&on)?;
                 pooler::drained(address, role).await?;
-                sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(&mut admin).await.map_err(&on)?;
-                admin.close().await.map_err(on)
+                return sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection).await.map(drop).map_err(on);
             }
-            Change::Extensions { database, extensions } => address.session(database, async |connection| extensions::reconcile(connection, database, extensions).await).await,
-            Change::Configure { database, settings } => address.session(database, async |connection| {
-                match configuration::configured(connection, database, settings).await? {
-                    true => {
-                        pooler::reconnect(address, database).await?;
-                        configuration::pending(connection, database, false).await.map_err(refused(SUPERUSER, database))
-                    }
-                    false => Ok(()),
+            Change::ExtensionPath { database, setting } => return configuration::extension_path(connection, database, setting.as_deref()).await,
+            Change::Extensions { database, extensions } => return extensions::reconcile(connection, database, extensions).await,
+            Change::Configure { database, settings } => {
+                if configuration::configured(connection, database, settings).await? {
+                    pooler::reconnect(address.pooler, address.password, Some(database)).await?;
+                    configuration::pending(connection, database, false).await.map_err(on)?;
                 }
-            }).await,
+                return Ok(());
+            }
             Change::Install { database, mover: role } => {
                 let password = credential(role)?;
                 let grant = format("SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I', $1::text, $2::text)").bind(database).bind(role);
-                administered(address, database, vec![grant]).await?;
-                let on = refused(role, database);
-                let options = options(address.server, role, password, database)?.options(MAINTENANCE.iter().copied());
-                let mut connection = opened(&options, role, database).await?;
-                zirbana_worker::postgres::schema::install(&mut connection, []).await.map_err(|source| SharesError::Work { database: database.to_owned(), source })?;
-                connection.close().await.map_err(on)
+                issued(connection, grant).await.map_err(on)?;
+                let rejected = refused(role, database);
+                let connect_options = options(address.server, role, password, database)?.options(MAINTENANCE.iter().copied());
+                let mut mover = opened(&connect_options, role, database).await?;
+                schema::install(&mut mover, []).await.map_err(|source| ShareFailure::Work { database: database.to_owned(), source })?;
+                return mover.close().await.map_err(rejected);
             }
-        }
+        };
+        issued(connection, statement).await.map_err(on)
     }
-    let custom = steps
-        .iter()
-        .filter_map(|step| match step {
-            Change::Configure { database, settings } if settings.keys().any(|name| name.contains('.')) => Some((database, step)),
-            _ => None,
-        })
-        .collect::<BTreeMap<_, _>>();
-    let plans = zirbana_document::error::grouped::<_, _, Vec<_>>(steps.iter().flat_map(|step| {
-            let activated = match step {
-                Change::Extensions { database, .. } => custom.get(database).copied(),
-                _ => None,
-            };
-            [Some(step), activated].into_iter().flatten().map(|step| (step.target(), [step]))
-        }));
+    let plans = zirbana_document::error::grouped::<_, _, Vec<_>>(steps.iter().map(|step| (step.target(), [step])));
     let (roles, databases): (Vec<_>, Vec<_>) = plans.into_iter().partition(|(target, _)| matches!(target, Target::Role(_)));
-    let apply = async |steps: Vec<&'step Change>| {
-        let mut completed = Vec::with_capacity(steps.len());
-        for step in steps.into_iter().filter(|step| !matches!(step, Change::Apply { .. })) {
-            match run(credential, address, step).await {
+    let apply = async |operations: Vec<&'step Change>| {
+        let mut completed = Vec::<&Change>::with_capacity(operations.len());
+        let mut session = None::<(&str, PgConnection)>;
+        for step in operations.into_iter().filter(|step| !matches!(step, Change::Apply { .. })) {
+            let within = match (step, step.target()) {
+                (Change::CreateDatabase { .. } | Change::Own { .. }, _) | (_, Target::Role(_)) => SUPERUSER,
+                (_, Target::Database(database)) => database,
+            };
+            let outcome = async {
+                let mut connection = match session.take() {
+                    Some((name, connection)) if name == within && !matches!(completed.last().copied(), Some(Change::ExtensionPath { .. })) => connection,
+                    held => {
+                        OptionFuture::from(held.map(async |(name, connection)| connection.close().await.map_err(refused(SUPERUSER, name)))).await.transpose()?;
+                        address.admin(within).await?
+                    }
+                };
+                let outcome = run(credential, address, &mut connection, within, step).await;
+                session = Some((within, connection));
+                outcome
+            }
+            .await;
+            match outcome {
                 Ok(()) => completed.push(step),
                 Err(error) => return Applied { completed, interruption: Some(Interruption::Failed { operation: step, error: NEVec::new(error) }) },
             }
         }
         Applied { completed, interruption: None }
     };
-    let mut outcomes = stream::iter(roles).then(async |(role, operations)| (role, apply(operations).await)).collect::<BTreeMap<_, _>>().await;
+    let mut outcomes = stream::iter(roles).map(async |(role, operations)| (role, apply(operations).await)).buffer_unordered(bound.get()).collect::<BTreeMap<_, _>>().await;
     let failed_roles = outcomes
         .iter()
         .filter_map(|(target, outcome)| match (target, &outcome.interruption) {
-            (Target::Role(role), Some(_)) => Some(*role),
+            (Target::Role(role), Some(Interruption::Failed { operation, .. })) if !matches!(operation, Change::Retire { .. }) => Some(*role),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    let databases = stream::iter(databases).then(async |(target, operations): (Target<'step>, Vec<&'step Change>)| {
+    let databases = stream::iter(databases).map(async |(target, operations): (Target<'step>, Vec<&'step Change>)| {
         let blocked = match target {
             Target::Database(database) => {
-                let roles = operations.iter().filter_map(|step| match step {
+                let prerequisites = operations.iter().filter_map(|step| match step {
                     Change::CreateDatabase { owner, .. } | Change::Own { owner, .. } => Some(owner.as_str()),
                     Change::Install { mover, .. } => Some(mover.as_str()),
                     Change::Send { role, .. } => Some(role.as_str()),
                     _ => None,
                 });
                 let generated = EngineRole::VARIANTS.iter().map(|&kind| engine_role(database, kind));
-                iter::once(database.to_owned()).chain(generated).chain(roles.map(str::to_owned)).find(|role| failed_roles.contains(role.as_str()))
+                iter::once(database.to_owned()).chain(generated).chain(prerequisites.map(str::to_owned)).find(|role| failed_roles.contains(role.as_str()))
             }
             Target::Role(_) => None,
         };
@@ -526,15 +489,15 @@ pub async fn apply<'step, 'credentials>(
         };
         (target, applied)
     });
-    outcomes.extend(databases.collect::<Vec<_>>().await);
+    outcomes.extend(databases.buffer_unordered(bound.get()).collect::<Vec<_>>().await);
     outcomes
 }
 
-pub async fn recorded_structure(address: Address<'_>, database: &str, digest: &str) -> Result<(), NEVec<SharesError>> {
+pub async fn recorded_structure(address: Address<'_>, database: &str, digest: &str) -> Result<(), NEVec<ShareFailure>> {
     let on = refused(SUPERUSER, database);
     let mut connection = address.admin(database).await?;
     let mut transaction = connection.begin().await.map_err(&on)?;
-    reconcile_grants(&mut transaction, database).await.map_err(&on)?;
+    reconcile_grants(&mut transaction, database, &[]).await.map_err(&on)?;
     let comment = sqlx::query_scalar(
         "SELECT pg_catalog.format('COMMENT ON DATABASE %I IS %L', datname,
             CASE WHEN pg_catalog.right(pg_catalog.shobj_description(oid, 'pg_database'), pg_catalog.length($3)) = $3 THEN $2 || $3 ELSE $2 END)
@@ -549,28 +512,28 @@ pub async fn recorded_structure(address: Address<'_>, database: &str, digest: &s
     Ok(())
 }
 
-async fn grants(connection: &mut PgConnection, database: &str) -> Result<Vec<(i32, String)>, sqlx::Error> {
+async fn grants(connection: &mut PgConnection, database: &str, transferred: &[&str]) -> Result<Vec<(i32, String)>, sqlx::Error> {
     let auxiliary = [EngineRole::Migrator, EngineRole::Mover].map(|role| engine_role(database, role));
-    sqlx::query_as(include_str!("grants.sql")).bind(database).bind(engine_role(database, EngineRole::Reader)).bind(&auxiliary).bind(CLAIM).fetch_all(connection).await
+    sqlx::query_as(include_str!("grants.sql")).bind(database).bind(engine_role(database, EngineRole::Reader)).bind(&auxiliary).bind(CLAIM).bind(transferred).fetch_all(connection).await
 }
 
-pub(super) async fn reconcile_grants(transaction: &mut Transaction<'_, Postgres>, database: &str) -> Result<(), sqlx::Error> {
-    let mut pending = grants(transaction, database).await?;
-    for phase in [1, 2] {
+pub(super) async fn reconcile_grants(transaction: &mut Transaction<'_, Postgres>, database: &str, transferred: &[&str]) -> Result<(), sqlx::Error> {
+    let mut pending = grants(transaction, database, transferred).await?;
+    for phase in [0, 1, 2] {
         let (selected, remaining): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(priority, _)| *priority == phase);
         pending = remaining;
         if !selected.is_empty() {
             for (_, statement) in selected {
                 sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut **transaction).await?;
             }
-            pending = grants(transaction, database).await?;
+            pending = grants(transaction, database, transferred).await?;
         }
     }
     let delegated = pending.iter().filter(|(priority, _)| *priority == 3).cloned().collect::<Vec<_>>();
     for revoke in delegated {
         if pending.contains(&revoke) {
             sqlx::raw_sql(AssertSqlSafe(revoke.1)).execute(&mut **transaction).await?;
-            pending = grants(transaction, database).await?;
+            pending = grants(transaction, database, transferred).await?;
         }
     }
     for (_, statement) in pending {
@@ -579,35 +542,134 @@ pub(super) async fn reconcile_grants(transaction: &mut Transaction<'_, Postgres>
     Ok(())
 }
 
-pub fn mover(port: NonZero<u16>, database: &str, password: &SecretString) -> Result<zirbana_worker::postgres::maintenance::Mover, SharesError> {
+pub fn mover(port: NonZero<u16>, database: &str, password: &SecretString) -> Result<zirbana_worker::postgres::maintenance::Mover, ShareFailure> {
     let role = engine_role(database, EngineRole::Mover);
     options(port, &role, password, database).map(|connection| zirbana_worker::postgres::maintenance::Mover::new(connection.options(MAINTENANCE.iter().copied())))
 }
 
-fn options(port: NonZero<u16>, role: &str, password: &SecretString, database: &str) -> Result<PgConnectOptions, SharesError> {
-    let options = PgConnectOptions::new_without_pgpass().host(&Ipv4Addr::LOCALHOST.to_string()).hostaddr(Ipv4Addr::LOCALHOST).port(port.get());
-    let options = options.username(role).password(password.expose_secret()).database(database).ssl_mode(PgSslMode::Disable).application_name(env!("CARGO_PKG_NAME"));
-    options.get_options().is_none().then_some(options).ok_or(SharesError::Options)
+// --- [HOSTED_DATABASE] -----------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Hosted {
+    options: PgConnectOptions,
+    administrator: String,
+    maintenance: String,
 }
 
-pub(super) async fn connected(port: NonZero<u16>, role: &str, password: &SecretString, database: &str) -> Result<PgConnection, SharesError> {
+impl Hosted {
+    pub fn new(host: &str, port: NonZero<u16>, administrator: &str, password: &SecretString, maintenance: &str) -> Result<Self, ShareFailure> {
+        let options = PgConnectOptions::new_without_pgpass()
+            .host(host)
+            .port(port.get())
+            .username(administrator)
+            .password(password.expose_secret())
+            .database(maintenance)
+            .ssl_mode(PgSslMode::Require)
+            .application_name(env!("CARGO_PKG_NAME"));
+        options.get_options().is_none().then_some(()).ok_or(ShareFailure::Options)?;
+        Ok(Self { options, administrator: administrator.to_owned(), maintenance: maintenance.to_owned() })
+    }
+
+    pub async fn reconcile(&self, database: &str, writer: &SecretString, reader: &SecretString) -> Result<(), ShareFailure> {
+        let maintenance = refused(&self.administrator, &self.maintenance);
+        let mut admin = opened(&self.options, &self.administrator, &self.maintenance).await?;
+        let reading = engine_role(database, EngineRole::Reader);
+        for (role, password) in [(database, writer), (reading.as_str(), reader)] {
+            let existing: Option<(Option<String>, bool)> =
+                sqlx::query_as("SELECT shobj_description(oid, 'pg_authid'), rolcanlogin FROM pg_roles WHERE rolname = $1").bind(role).fetch_optional(&mut admin).await.map_err(&maintenance)?;
+            match existing {
+                None => {
+                    issued(
+                        &mut admin,
+                        sqlx::query_scalar("SELECT format('CREATE ROLE %1$I LOGIN PASSWORD %2$L; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text)")
+                            .bind(role)
+                            .bind(password.expose_secret())
+                            .bind(CLAIM),
+                    )
+                    .await
+                    .map_err(&maintenance)?;
+                }
+                Some((mark, enabled)) if mark.as_deref() == Some(CLAIM) => {
+                    let current = enabled && self.login(&self.maintenance, role, password).await?;
+                    if !current {
+                        issued(
+                            &mut admin,
+                            sqlx::query_scalar("SELECT format('ALTER ROLE %I LOGIN PASSWORD %L VALID UNTIL ''infinity''', $1::text, $2::text)").bind(role).bind(password.expose_secret()),
+                        )
+                        .await
+                        .map_err(&maintenance)?;
+                    }
+                }
+                Some(_) => return Err(ShareFailure::Occupied { kind: PostgresObject::Role, name: role.to_owned() }),
+            }
+        }
+        let database_owner: Option<String> =
+            sqlx::query_scalar("SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = $1").bind(database).fetch_optional(&mut admin).await.map_err(&maintenance)?;
+        match database_owner {
+            Some(owner) if owner == database => (),
+            Some(_) => return Err(ShareFailure::Occupied { kind: PostgresObject::Database, name: database.to_owned() }),
+            None => {
+                issued(&mut admin, sqlx::query_scalar("SELECT format('GRANT %I TO %I WITH SET TRUE, INHERIT TRUE', $1::text, current_user)").bind(database)).await.map_err(&maintenance)?;
+                issued(&mut admin, sqlx::query_scalar("SELECT format('CREATE DATABASE %1$I OWNER %1$I', $1::text)").bind(database)).await.map_err(&maintenance)?;
+            }
+        }
+        admin.close().await.map_err(maintenance)?;
+        let administrator_refused = refused(&self.administrator, database);
+        let options = self.options.clone().database(database);
+        let mut connection = opened(&options, &self.administrator, database).await?;
+        let mut transaction = connection.begin().await.map_err(&administrator_refused)?;
+        reconcile_grants(&mut transaction, database, &[]).await.map_err(&administrator_refused)?;
+        transaction.commit().await.map_err(&administrator_refused)?;
+        connection.close().await.map_err(administrator_refused)?;
+        for (role, password) in [(database, writer), (reading.as_str(), reader)] {
+            let login = self.options.clone().database(database).username(role).password(password.expose_secret());
+            opened(&login, role, database).await?.close().await.map_err(refused(role, database))?;
+        }
+        Ok(())
+    }
+
+    pub async fn pool_capacity(&self) -> Result<i32, ShareFailure> {
+        let refused = refused(&self.administrator, &self.maintenance);
+        let mut database = opened(&self.options, &self.administrator, &self.maintenance).await?;
+        let capacity = sqlx::query_scalar(
+            "SELECT current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int - coalesce(current_setting('reserved_connections', true)::int, 0) - 1",
+        )
+        .fetch_one(&mut database)
+        .await
+        .map_err(&refused)?;
+        database.close().await.map_err(refused)?;
+        Ok(capacity)
+    }
+
+    pub async fn pooled(&self, host: &str, port: NonZero<u16>, database: &str, role: &str, password: &SecretString) -> Result<(), ShareFailure> {
+        let options = self.options.clone().host(host).port(port.get()).database(database).username(role).password(password.expose_secret()).statement_cache_capacity(0);
+        opened(&options, role, database).await?.close().await.map_err(refused(role, database))
+    }
+
+    async fn login(&self, database: &str, role: &str, password: &SecretString) -> Result<bool, ShareFailure> {
+        let options = self.options.clone().database(database).username(role).password(password.expose_secret());
+        match PgConnection::connect_with(&options).await {
+            Ok(connection) => connection.close().await.map(|()| true).map_err(refused(role, database)),
+            Err(source) if source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("28P01") => Ok(false),
+            Err(source) => Err(refused(role, database)(source)),
+        }
+    }
+}
+
+pub(super) fn options(port: NonZero<u16>, role: &str, password: &SecretString, database: &str) -> Result<PgConnectOptions, ShareFailure> {
+    let options = PgConnectOptions::new_without_pgpass().host(&Ipv4Addr::LOCALHOST.to_string()).hostaddr(Ipv4Addr::LOCALHOST).port(port.get());
+    let options = options.username(role).password(password.expose_secret()).database(database).ssl_mode(PgSslMode::Disable).application_name(env!("CARGO_PKG_NAME"));
+    options.get_options().is_none().then_some(options).ok_or(ShareFailure::Options)
+}
+
+async fn connected(port: NonZero<u16>, role: &str, password: &SecretString, database: &str) -> Result<PgConnection, ShareFailure> {
     let options = options(port, role, password, database)?;
     opened(&options, role, database).await
 }
 
-async fn opened(options: &PgConnectOptions, role: &str, database: &str) -> Result<PgConnection, SharesError> {
+async fn opened(options: &PgConnectOptions, role: &str, database: &str) -> Result<PgConnection, ShareFailure> {
     let call = Call::Postgres { role: role.to_owned(), database: database.to_owned() };
-    PgConnection::connect_with(options).await.map_err(|source| SharesError::Postgres { call, source: Box::new(source) })
-}
-
-pub(super) async fn administered(address: Address<'_>, database: &str, statements: Vec<QueryScalar<'_, Postgres, String, PgArguments>>) -> Result<(), SharesError> {
-    let on = refused(SUPERUSER, database);
-    let mut connection = address.admin(database).await?;
-    let mut transaction = connection.begin().await.map_err(&on)?;
-    for statement in statements {
-        issued(&mut transaction, statement).await.map_err(&on)?;
-    }
-    transaction.commit().await.map_err(on)
+    PgConnection::connect_with(options).await.map_err(|source| ShareFailure::Postgres { call, source: Box::new(source) })
 }
 
 pub(super) async fn issued(connection: &mut PgConnection, statement: QueryScalar<'_, Postgres, String, PgArguments>) -> Result<(), sqlx::Error> {
@@ -615,7 +677,7 @@ pub(super) async fn issued(connection: &mut PgConnection, statement: QueryScalar
     connection.execute(sqlx::raw_sql(AssertSqlSafe(written))).await.map(drop)
 }
 
-pub(super) fn refused(role: &str, database: &str) -> impl Fn(sqlx::Error) -> SharesError {
+pub(super) fn refused(role: &str, database: &str) -> impl Fn(sqlx::Error) -> ShareFailure {
     let call = Call::Postgres { role: role.to_owned(), database: database.to_owned() };
-    move |source| SharesError::Postgres { call: call.clone(), source: Box::new(source) }
+    move |source| ShareFailure::Postgres { call: call.clone(), source: Box::new(source) }
 }

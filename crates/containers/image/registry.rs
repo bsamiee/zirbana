@@ -1,18 +1,18 @@
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::str::FromStr;
-use core::{iter, slice};
+use core::{fmt, slice};
 use std::collections::{BTreeMap, HashMap};
-use std::string::FromUtf8Error;
+use std::io;
 
+use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use base64::{DecodeError, Engine};
+use bollard::auth::DockerCredentials;
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
 use bollard::query_parameters::{PushImageOptions, RemoveImageOptions, TagImageOptions};
-use bollard_stubs::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
-use futures::{TryStreamExt, future, stream};
+use futures::TryStreamExt;
 use itertools::{Either, Itertools};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nev};
-use oci_client::Client;
 use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
@@ -21,39 +21,64 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::error::Category;
 use serde_path_to_error::Path;
-use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
+use serde_with::{MapPreventDuplicates, serde_as};
+use tokio_util::sync::CancellationToken;
 use validated::Validated;
+use zirbana_docker::DockerError;
 use zirbana_docker::container::{Wanted, created};
-use zirbana_docker::endpoint::{Docker, Gateway};
-use zirbana_docker::error::DockerError;
+use zirbana_docker::endpoint::{Docker, Gateway, Store};
 use zirbana_docker::project::{Project, name, network};
-use zirbana_docker::readiness::{DIGEST, PIN, ready};
-use zirbana_docker::rollout::{Change, Steps, changed, inspect_container, observe_project, planned};
-use zirbana_document::literal;
+use zirbana_docker::readiness::ready;
+use zirbana_docker::rollout::{Change, changed, gone, inspect_container, observe_project, planned};
 use zirbana_document::error::{Refusal, Rule};
 use zirbana_document::identity::Id;
+use zirbana_document::literal;
 use zirbana_document::local::Container;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Http, HttpPath, Keep, Probe, Ready, Restart, Start};
 use zirbana_document::registry::{DOCKER_AUTH_CONFIG, HUB_KEY, Registry};
 
-use crate::acquisition::{Image, acquire, platform_json};
+use crate::acquisition::{Image, acquire, matches_platform, observe_image, platform_json, select_acquisitions};
 use crate::error::ImageError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Credential {
-    user: String,
+    user: Option<String>,
     token: SecretString,
 }
 
 impl Credential {
     #[must_use]
-    pub fn user(&self) -> &str { &self.user }
+    pub const fn new(user: String, token: SecretString) -> Self { Self { user: Some(user), token } }
+
+    #[must_use]
+    pub const fn bearer(token: SecretString) -> Self { Self { user: None, token } }
+
+    #[must_use]
+    pub fn user(&self) -> Option<&str> { self.user.as_deref() }
 
     #[must_use]
     pub const fn token(&self) -> &SecretString { &self.token }
+
+    #[must_use]
+    pub fn oci(&self) -> RegistryAuth {
+        let token = self.token.expose_secret().to_owned();
+        match &self.user {
+            Some(user) => RegistryAuth::Basic(user.clone(), token),
+            None => RegistryAuth::Bearer(token),
+        }
+    }
+
+    #[must_use]
+    pub fn docker(&self) -> DockerCredentials {
+        let token = self.token.expose_secret().to_owned();
+        match &self.user {
+            Some(user) => DockerCredentials { username: Some(user.clone()), password: Some(token), ..DockerCredentials::default() },
+            None => DockerCredentials { registrytoken: Some(token), ..DockerCredentials::default() },
+        }
+    }
 }
 
 impl PartialEq for Credential {
@@ -72,60 +97,40 @@ impl FromStr for AuthConfig {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         const HUB: &str = "docker.io";
-        #[derive(DeserializeFromStr, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-        enum Key {
-            #[display("{HUB_KEY}")]
-            Hub,
-            #[display("{HUB}")]
-            Bare,
-            #[display("{_0}")]
-            Host(String),
-        }
-        impl FromStr for Key {
-            type Err = !;
-
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Ok(match s {
-                    HUB_KEY => Self::Hub,
-                    HUB => Self::Bare,
-                    host => Self::Host(host.to_owned()),
-                })
-            }
-        }
         #[serde_as]
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Written {
             #[serde(default)]
             #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
-            auths: BTreeMap<Key, Entry>,
+            auths: BTreeMap<String, Entry>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Entry {
             auth: SecretString,
         }
-        let keyed = |key: &Key| {
-            let host = match key {
-                Key::Hub => Registry::try_new(HUB),
-                Key::Bare => Err(Refusal::Value { rule: Rule::Registry, found: HUB.to_owned() }),
-                Key::Host(written) => Registry::try_new(written),
-            };
-            host.map_err(Unpaired::Host)
-        };
-        let paired = |Entry { auth }: Entry| match BASE64_STANDARD.decode(auth.expose_secret()).map(String::from_utf8) {
-            Ok(Ok(text)) => {
-                let text = SecretString::from(text);
-                let pair = text.expose_secret().split_once(':').filter(|(user, token)| !user.is_empty() && !token.is_empty());
-                pair.map(|(user, token)| Credential { user: user.to_owned(), token: SecretString::from(token) }).ok_or(Unpaired::Pair)
+        let keyed = |key: &str| {
+            match key {
+                HUB_KEY => Registry::try_new(HUB),
+                HUB => Err(Refusal::Value { rule: Rule::Registry, found: HUB.to_owned() }),
+                host => Registry::try_new(host),
             }
-            Ok(Err(FromUtf8Error { .. })) => Err(Unpaired::Utf8),
-            Err(DecodeError::InvalidByte(_, _) | DecodeError::InvalidLength(_) | DecodeError::InvalidLastSymbol(_, _) | DecodeError::InvalidPadding) => Err(Unpaired::Base64),
+            .map_err(Unpaired::Host)
+        };
+        let paired = |Entry { auth }: Entry| {
+            let decoded = BASE64_STANDARD.decode(auth.expose_secret()).map_err(|_| Unpaired::Base64)?;
+            let text = SecretString::from(String::from_utf8(decoded).map_err(|_| Unpaired::Utf8)?);
+            text.expose_secret()
+                .split_once(':')
+                .filter(|(user, token)| !user.is_empty() && !token.is_empty())
+                .map(|(user, token)| Credential::new(user.to_owned(), SecretString::from(token)))
+                .ok_or(Unpaired::Pair)
         };
         let Written { auths } = zirbana_document::wire::read(s.as_bytes()).map_err(|error| AuthConfigError::Unread { path: error.path().clone(), category: error.inner().classify() })?;
         let (held, refused) = auths.into_iter().partition_map::<BTreeMap<_, _>, Vec<_>, _, _, _>(|(key, entry)| match keyed(&key).and_then(|host| Ok((host, paired(entry)?))) {
             Ok(pair) => Either::Left(pair),
-            Err(reason) => Either::Right((key.to_string(), reason)),
+            Err(reason) => Either::Right((key, reason)),
         });
         NEVec::try_from_vec(refused).map_or(Ok(Self { auths: held }), |refused| Err(AuthConfigError::Refused(refused)))
     }
@@ -164,49 +169,44 @@ pub enum AuthConfigError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn serve_registry(docker: &Docker, gateway: Gateway, bound: NonZero<usize>) -> Result<SocketAddr, NEVec<ImageError>> {
+pub async fn serve(docker: &Docker, gateway: Gateway, bound: NonZero<usize>) -> Result<SocketAddr, NEVec<ImageError>> {
     let raised = |failures: NEVec<DockerError>| failures.into_nonempty_iter().map(ImageError::from).collect::<NEVec<_>>();
-    let wanted = want_registry(gateway)?;
+    let wanted = wanted(gateway)?;
     let name = wanted.name.as_str();
     let held = observe_project(docker, &Project::Registry, bound).await.map_err(raised)?;
-    let Steps { prepared, waves, cleared, .. } = planned(&Project::Registry, slice::from_ref(&wanted), &[], &held).map_err(ImageError::from)?;
+    let steps = planned(&Project::Registry, slice::from_ref(&wanted), &[], &held).map_err(ImageError::from)?;
     let distribution = Image::from_reference(&wanted.image.name, wanted.image.digest.as_ref());
-    let probe = Image::from_reference(PIN, DIGEST);
-    let (distribution, probe) = future::join(acquire(docker, &distribution), acquire(docker, &probe)).await;
-    match (distribution, probe) {
-        (Ok(()), Ok(())) => {}
-        (Err(mut distribution), Err(probe)) => {
-            distribution.extend(probe);
-            return Err(distribution);
-        }
-        (Err(failed), Ok(())) | (Ok(()), Err(failed)) => return Err(failed),
+    let acquisitions = select_acquisitions(&steps, [&distribution]);
+    let unchanged = steps.waves.iter().flatten().any(|change| matches!(change, Change::Unchanged { .. }));
+    steps.apply::<_, ImageError, DockerError, ImageError>(async |image| acquire(docker, &image).await, async |change| changed(docker, change).await, bound, acquisitions, Image::selector).await?;
+    if unchanged {
+        ready(docker, &wanted).await.map_err(raised)?;
     }
-    let changes = iter::chain(prepared, waves.into_iter().flatten()).chain(cleared);
-    stream::iter(changes.map(Ok))
-        .try_for_each(async |change| match change {
-            Change::Unchanged { .. } => ready(docker, &wanted).await.map_err(raised),
-            change => Box::pin(changed(docker, change)).await.map_err(raised),
-        })
-        .await?;
     let mut ports = inspect_container(docker, name).await.map_err(ImageError::from)?.and_then(|container| container.network_settings?.ports).unwrap_or_default();
-    let loopback = Ipv4Addr::LOCALHOST.to_string();
-    let published = wanted
-        .body
-        .exposed_ports
-        .iter()
-        .flatten()
-        .filter_map(|port| ports.remove(port).flatten())
-        .flatten()
-        .find_map(|binding| (binding.host_ip.as_ref() == Some(&loopback)).then_some(binding.host_port).flatten());
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let published = wanted.body.exposed_ports.iter().flatten().filter_map(|port| ports.remove(port).flatten()).flatten().find_map(|binding| {
+        let address = binding.host_ip?.parse::<IpAddr>().ok()?.to_canonical();
+        (address == loopback).then_some(binding.host_port?)
+    });
     let published = published.ok_or_else(|| ImageError::Unanswered { subject: name.to_owned() })?;
-    let port = published.parse::<u16>().map_err(|source| ImageError::Ported { container: name.to_owned(), source })?;
-    Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    let port = published.parse::<NonZero<u16>>().map_err(|source| ImageError::Ported { container: name.to_owned(), source })?;
+    Ok(SocketAddr::new(loopback, port.get()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Digests {
     pub manifest: Digest,
     pub config: Digest,
+}
+
+impl Digests {
+    #[must_use]
+    pub const fn native_id(&self, store: Store) -> &Digest {
+        match store {
+            Store::Containerd => &self.manifest,
+            Store::Graph => &self.config,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,27 +219,64 @@ pub async fn push(docker: &Docker, registry: SocketAddr, image: &Digest, platfor
     let (repository, tag) = (format!("{registry}/{backend}/{app}"), image.digest());
     let tagged = format!("{repository}:{tag}");
     let reference = tagged.parse::<Reference>().map_err(|source| ImageError::Reference { image: tagged.clone(), source })?;
-    let client = Client::try_from(ClientConfig { protocol: ClientProtocol::Http, platform_resolver: None, no_proxy: Some(registry.ip().to_string()), ..ClientConfig::default() })
-        .map_err(|source| ImageError::manifest(&reference, source))?;
-    docker.tag_image(image.as_ref(), Some(TagImageOptions { repo: Some(repository.clone()), tag: Some(tag.to_owned()) })).await.map_err(ImageError::from)?;
-    let options = PushImageOptions { tag: Some(tag.to_owned()), platform: Some(platform_json(platform)) };
-    let pushing = docker.push_image(&repository, Some(options), None).try_for_each(async |_| Ok(())).await.map_err(|source| ImageError::from_registry(tagged.clone(), source));
-    let untagged = docker.remove_image(&tagged, Some(RemoveImageOptions { noprune: true, ..RemoveImageOptions::default() }), None).await.map_err(ImageError::from);
-    Validated::from(pushing).map2(Validated::from(untagged), |(), _| ()).ok()?;
-    let (root, variants) = manifest::inspect(&client, &reference, &RegistryAuth::Anonymous).await?;
-    let mut matching = variants.into_iter().filter(|variant| {
-        variant.platform.os() == platform.os()
-            && variant.platform.architecture() == platform.architecture()
-            && platform.variant().as_ref().is_none_or(|wanted| variant.platform.variant().as_ref() == Some(wanted))
-            && platform.os_version().as_ref().is_none_or(|wanted| variant.platform.os_version().as_ref() == Some(wanted))
-    });
-    match (matching.next(), matching.next()) {
-        (Some(selected), None) => Ok(Publication { root, platform: Digests { manifest: selected.manifest, config: selected.config } }),
-        _ => Err(ImageError::Unanswered { subject: format!("{reference} for {}", crate::acquisition::spell_platform(platform)) }.into()),
+    let client =
+        Client::with_config(|| ClientConfig { protocol: ClientProtocol::Http, no_proxy: Some(registry.ip().to_string()), ..ClientConfig::default() }, Ok(AuthConfig::default()), BTreeMap::new())?;
+    client.push(docker, image, &reference, platform).await
+}
+
+impl Client {
+    pub async fn push(&self, docker: &Docker, image: &Digest, target: &Reference, platform: &Platform) -> Result<Publication, NEVec<ImageError>> {
+        let tagged = target.whole();
+        let prior = observe_image(docker, &tagged, None).await?;
+        match prior.as_ref() {
+            Some(prior) if !prior.carries(image) => return Err(ImageError::Moved { image: tagged, digest: image.clone() }.into()),
+            Some(_) | None => {}
+        }
+        let created = prior.is_none();
+        let tag = target.tag().ok_or_else(|| ImageError::RegistryTag { reference: Box::new(target.clone()) })?;
+        let target_options = PushImageOptions { tag: Some(tag.to_owned()), platform: Some(platform_json(platform)) };
+        let repo = format!("{}/{}", target.registry(), target.repository());
+        let tagging = TagImageOptions { repo: Some(repo.clone()), tag: Some(tag.to_owned()) };
+        let credential = self.signer(target)?.map(|signer| signer.credential.docker());
+        let (docker, image) = (docker.clone(), image.clone());
+        let stopped = CancellationToken::new();
+        let _cancel = stopped.clone().drop_guard();
+        tokio::spawn(async move {
+            let applied = async {
+                if created {
+                    docker.tag_image(image.as_ref(), Some(tagging)).await?;
+                }
+                tokio::select! {
+                    () = stopped.cancelled() => Err(ImageError::Io(io::ErrorKind::Interrupted.into())),
+                    sent = docker.push_image(&repo, Some(target_options), credential).try_for_each(async |_| Ok(())) =>
+                        sent.map_err(|source| ImageError::from_registry(tagged.clone(), source)),
+                }
+            }
+            .await;
+            let removed = async {
+                if created && observe_image(&docker, &tagged, None).await?.is_some_and(|held| held.carries(&image)) {
+                    let options = RemoveImageOptions { noprune: true, ..RemoveImageOptions::default() };
+                    gone(docker.remove_image(&tagged, Some(options), None).await)?;
+                }
+                Ok::<_, ImageError>(())
+            }
+            .await;
+            Validated::from(applied).map2(Validated::from(removed), |(), ()| ()).ok()
+        })
+        .await
+        .map_err(io::Error::other)
+        .map_err(ImageError::from)??;
+
+        let held = self.inspect(target, Some(platform), NonZero::<usize>::MIN).await?;
+        let mut matching = held.variants.into_iter().filter(|variant| matches_platform(&variant.platform, platform));
+        match (matching.next(), matching.next()) {
+            (Some(selected), None) => Ok(Publication { root: held.image.digest, platform: Digests { manifest: selected.manifest, config: selected.config } }),
+            _ => Err(ImageError::Unanswered { subject: format!("{target} for {}", crate::acquisition::spell_platform(platform)) }.into()),
+        }
     }
 }
 
-pub fn want_registry(gateway: Gateway) -> Result<Wanted, ImageError> {
+pub fn wanted(gateway: Gateway) -> Result<Wanted, ImageError> {
     const PIN: &str = crate::closure::IMAGES.registry;
     const DIGEST: &str = zirbana_document::catalog::digest(PIN).unwrap();
     const PORT: NonZero<u16> = NonZero::new(5000).unwrap();
@@ -258,3 +295,14 @@ pub fn want_registry(gateway: Gateway) -> Result<Wanted, ImageError> {
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 pub mod manifest;
+
+pub struct Client {
+    anonymous: oci_client::Client,
+    authenticated: oci_client::Client,
+    credentials: Result<AuthConfig, AuthConfigError>,
+    mirrors: BTreeMap<Registry, Registry>,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result { output.debug_struct("Client").field("mirrors", &self.mirrors).finish_non_exhaustive() }
+}

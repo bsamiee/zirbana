@@ -8,7 +8,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana_document::error::By;
 
-use crate::error::SharesError;
+use crate::error::ShareFailure;
 
 // --- [DECLARATION] ---------------------------------------------------------------------
 
@@ -28,14 +28,14 @@ impl<'files> Declaration<'files> {
     }
 
     #[must_use]
-    pub fn digest(self) -> String { structure_hash(self.files.iter().filter(|(path, _)| sql(path)).flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()])) }
+    pub fn digest(self) -> String { digest(self.files.iter().filter(|(path, _)| sql(path)).flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()])) }
 }
 
 #[must_use]
 pub fn sql(path: &Path) -> bool { path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")) }
 
 #[must_use]
-pub fn structure_hash<'piece>(pieces: impl IntoIterator<Item = &'piece [u8]>) -> String {
+pub fn digest<'piece>(pieces: impl IntoIterator<Item = &'piece [u8]>) -> String {
     let digest = pieces.into_iter().fold(Hash::new(), |mut digest, piece| {
         digest.update((piece.len() as u64).to_be_bytes());
         digest.update(piece);
@@ -44,14 +44,14 @@ pub fn structure_hash<'piece>(pieces: impl IntoIterator<Item = &'piece [u8]>) ->
     hex::encode(digest.finalize())
 }
 
-pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, SharesError> {
+pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, ShareFailure> {
     let root = folder.to_owned();
     let walked = move || {
         ignore::WalkBuilder::new(&root)
             .standard_filters(false)
             .follow_links(true)
             .build()
-            .map(|entry| entry.map_err(|source| SharesError::Folder { folder: root.clone(), source }))
+            .map(|entry| entry.map_err(|source| ShareFailure::Folder { folder: root.clone(), source }))
             .filter_ok(|entry| entry.file_type().is_some_and(|kind| kind.is_file()) && sql(entry.path()))
             .map(|entry| {
                 let entry = entry?;

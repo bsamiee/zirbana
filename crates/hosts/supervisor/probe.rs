@@ -2,29 +2,34 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
+use std::io;
 
-use futures::{FutureExt, future};
+use backon::{BackoffBuilder, ExponentialBuilder};
+use futures::{TryStreamExt, future};
 use http::header::HOST;
 use http::{Request, StatusCode};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use rustix::io::Errno;
+use rustix::process::{Pid, test_kill_process};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::{self, Instant};
 use tokio_util::either::Either;
-use zirbana_document::host::Scope;
+use tokio_util::io::StreamReader;
+use zirbana_document::host::{Os, Scope};
 use zirbana_document::process::{Http, HttpPath, Probe, Ready};
-use zirbana_ssh::error::SshError;
+use zirbana_ssh::SshError;
 
-use crate::endpoint::{command, ran, succeeded};
-use crate::error::Call;
-use crate::endpoint::Endpoint;
-use crate::error::SupervisorError;
+use crate::endpoint::{Endpoint, command, ran, succeeded};
+use crate::error::{Call, SupervisorError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZero<u16>>) -> Result<(), SupervisorError> {
-    async fn reached(on: Endpoint<'_>, port: NonZero<u16>, path: Option<&HttpPath>) -> Result<(), SupervisorError> {
+    async fn reached(on: Endpoint<'_>, port: NonZero<u16>, path: Option<&HttpPath>, diagnostic: Duration) -> Result<(), SupervisorError> {
         let call = || Call::Probe { port };
         let [v4, v6] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].map(|address| SocketAddr::new(address, port.get()));
         let (stream, at) = match on {
@@ -34,8 +39,8 @@ pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZ
                 (Either::Left(stream), at)
             }
             Endpoint::Machine(machine) => {
-                let opened = match machine.direct_tcp(v4).await {
-                    Err(SshError::ChannelOpen { .. }) => machine.direct_tcp(v6).await.map(|stream| (stream, v6)),
+                let opened = match machine.direct(v4.into()).await {
+                    Err(SshError::ChannelOpen { .. }) => machine.direct(v6.into()).await.map(|stream| (stream, v6)),
                     opened => opened.map(|stream| (stream, v4)),
                 };
                 let (stream, at) = opened?;
@@ -43,19 +48,18 @@ pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZ
             }
         };
         if let Some(path) = path {
-            let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(String::new()).map_err(|source| SupervisorError::Request { call: call(), source })?;
+            let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(Empty::<Bytes>::new()).map_err(|source| SupervisorError::Request { call: call(), source })?;
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
             let exchange = async {
                 let answer = sender.send_request(request).await?;
                 let status = answer.status();
-                match status < StatusCode::BAD_REQUEST {
-                    true => Ok((status, String::new())),
-                    false => {
-                        let mut body = answer.into_body();
-                        let frame = body.frame().now_or_never().flatten().transpose()?;
-                        let body = frame.and_then(|frame| frame.into_data().ok()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
-                        Ok::<_, hyper::Error>((status, body))
-                    }
+                if status < StatusCode::BAD_REQUEST {
+                    Ok((status, String::new()))
+                } else {
+                    let mut body = Vec::new();
+                    let mut incoming = StreamReader::new(answer.into_body().into_data_stream().map_err(io::Error::other)).take(4096);
+                    drop(time::timeout(diagnostic, incoming.read_to_end(&mut body)).await);
+                    Ok::<_, hyper::Error>((status, String::from_utf8_lossy_owned(body)))
                 }
             };
             let answer = match future::select(pin!(exchange), pin!(connection)).await {
@@ -73,36 +77,62 @@ pub async fn wait(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<NonZ
         Ready::Notify => Ok(()),
         Ready::Probe { probe, within } => {
             let within = Duration::from(*within);
-            let executable = |exec: &nonempty_collections::NEVec<String>| {
-                let mut called = command(on, scope, exec.first());
-                called.args(exec.iter().skip(1));
-                called
+            let diagnostic = (within / 8).min(Duration::from_secs(1));
+            let started = Instant::now();
+            let process = match on {
+                Endpoint::Here(Os::Linux) => std::env::var("MAINPID").ok().and_then(|pid| pid.parse::<i32>().ok()).filter(|&pid| pid > 0).and_then(Pid::from_raw),
+                _ => None,
             };
             let call = match probe {
                 Probe::Tcp(port) | Probe::Http(Http { port, path: _ }) => Call::Probe { port: *port },
-                Probe::Exec(exec) => Call::Command { command: format!("{:?}", executable(exec).as_std()) },
+                Probe::Exec(exec) => Call::Command { command: format!("{exec:?}") },
             };
             let attempt = async || match probe {
-                Probe::Tcp(port) => reached(on, *port, None).await,
-                Probe::Http(Http { port, path }) => reached(on, *port, Some(path)).await,
-                Probe::Exec(exec) => succeeded(on, ran(on, &mut executable(exec), &[]).await?).map(drop),
+                Probe::Tcp(port) => reached(on, *port, None, diagnostic).await,
+                Probe::Http(Http { port, path }) => reached(on, *port, Some(path), diagnostic).await,
+                Probe::Exec(exec) => {
+                    let invocation = match on {
+                        Endpoint::Here(_) => {
+                            let mut called = command(on, scope, exec.first());
+                            called.args(exec.iter().skip(1));
+                            called
+                        }
+                        Endpoint::Machine(_) => {
+                            let mut called = command(on, scope, "timeout");
+                            let remaining = within.saturating_sub(started.elapsed()).max(Duration::from_nanos(1));
+                            let budget = format!("{}.{:09}s", remaining.as_secs(), remaining.subsec_nanos());
+                            called.args(["--signal=KILL", "--", &budget]).args(exec.iter());
+                            called
+                        }
+                    };
+                    succeeded(on, ran(on, &invocation, &[]).await?).map(drop)
+                }
             };
-            let started = Instant::now();
+            let ceiling = (within / 10).min(Duration::from_secs(1));
+            let delays = ExponentialBuilder::default()
+                .with_min_delay((within / 128).clamp(Duration::from_millis(1), Duration::from_millis(50)).min(ceiling))
+                .with_max_delay(ceiling)
+                .without_max_times()
+                .build();
             let mut last = None;
-            let ready = time::timeout(within, async {
-                loop {
+            let connection = time::timeout(within, async {
+                for delay in delays {
                     match attempt().await {
-                        Ok(()) => break,
+                        Ok(()) => return Ok(()),
                         Err(failed) => last = Some(failed),
                     }
-                    time::sleep(started.elapsed().min(within.saturating_sub(started.elapsed()))).await;
+                    match process.map(test_kill_process) {
+                        Some(Err(Errno::SRCH)) => return Err(SupervisorError::ProcessEnded { name: name.to_owned() }),
+                        _ => time::sleep(delay).await,
+                    }
                 }
+                Ok(())
             })
             .await;
-            ready.map_err(|_| {
+            connection.map_err(|_| {
                 let source = last.unwrap_or(SupervisorError::Stalled { call, within });
                 SupervisorError::Missed { name: name.to_owned(), within, source: Box::new(source) }
-            })
+            })?
         }
     }
 }

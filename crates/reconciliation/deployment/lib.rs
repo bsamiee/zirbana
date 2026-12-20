@@ -1,14 +1,15 @@
 #![feature(default_field_values, deref_patterns, error_reporter, try_blocks, type_changing_struct_update)]
 
 pub mod access;
+mod artifact;
 pub mod application;
 pub mod bindings;
 pub mod continuity;
 pub mod delivery;
-pub mod error;
-pub mod execution;
+mod error;
 pub mod fixture;
 pub mod host;
+mod hosted;
 pub mod housekeeping;
 mod ingress;
 pub mod inspection;
@@ -24,9 +25,11 @@ pub mod report;
 pub mod retirement;
 pub mod rollback;
 pub mod rollout;
-mod services;
+pub mod services;
 pub mod session;
 pub mod shares;
 mod storage;
 mod structure;
 pub mod worker;
+
+pub use error::{Cancel, DeploymentError, DriverError, Exchange, Operation, Recovery};

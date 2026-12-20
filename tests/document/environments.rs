@@ -1,19 +1,22 @@
 use core::str::FromStr;
-use std::collections::BTreeSet;
+use std::path::Path;
 
-use nonempty_collections::nebts;
+use jiff::Timestamp;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nebts};
 use rstest::rstest;
 use zirbana_document::category::Part;
-use zirbana_document::environment::{Environment, Scheduling, Weekday, answered};
-use zirbana_document::error::{By, Field, Refusal, Row, Rule, Subject};
+use zirbana_document::environment::{Environment, Scheduling, Target, Visibility, Weekday};
+use zirbana_document::definition::DocumentError;
+use zirbana_document::error::{By, Field, Refusal, Row, Subject};
 use zirbana_document::identity::{Kind, Owner, ProcessReference, Thing, ZoneId};
 use zirbana_document::machine::{Capacity, Machine};
 use zirbana_document::names::{Domain, Key, Name, VariableName};
 use zirbana_document::process::HttpPath;
 use zirbana_document::provider::{Form, aws};
 use zirbana_document::secret::Secret;
+use zirbana_document::source::Sites;
 
-use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
+use crate::document::{assert_refusals, assert_refused_at, checked, decode, project, thing};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -63,8 +66,10 @@ fn unresolved(subject: Subject, names: Subject, within: Subject) -> Refusal { Re
 
 #[test]
 fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn core::error::Error>> {
-    let environments = decode(include_str!("../fixtures/definitions/environment-bare/document.json"))?.environments;
-    assert_eq!(environments, vec![Environment { id: id("environment:production")?, scheduling: Scheduling::Machine, apps: None, place: Vec::new(), .. }], "`'machine'`, every app, nothing placed");
+    let project = project(include_str!("../fixtures/definitions/environment-bare/document.json"))?;
+    let production = Name::try_new("production")?;
+    assert_eq!(project.environment(&production), Some(&Environment { id: id("environment:production")?, scheduling: Scheduling::Machine, apps: None, place: Vec::new(), .. }));
+    assert_eq!(project.environment(&Name::try_new("preview")?), None);
     Ok(())
 }
 
@@ -95,29 +100,78 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
     "environments[0].machines[0].capacity.ssh.user",
     "`de\0ploy` is not a user name"
 )]
+#[case::route_path_query(
+    r#""routes":[{"target":{"app":"app:portfolio","process":"web"},"path":"/orders?since=latest"}]"#,
+    "environments[0].routes[0].path",
+    "`/orders?since=latest` is not a route path from `/` without a query string"
+)]
 #[case::set_key_repeated(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn","logLevel":"error"}}]"#, "environments[0].settings[0].values", "invalid entry: found duplicate key")]
 #[case::window_of_equal_hours(r#""window":{"weekdays":["mon"],"start":3,"end":3}"#, "environments[0].window", "`3 to 3` is not a window")]
 #[case::window_past_the_last_hour(r#""window":{"weekdays":["mon"],"start":23,"end":24}"#, "environments[0].window", "`23 to 24` is not a window")]
+#[case::window_without_a_weekday(r#""window":{"weekdays":[],"start":23,"end":4}"#, "environments[0].window", "`[]` is not a window")]
 #[case::window_weekday_repeated(r#""window":{"weekdays":["sat","sat"],"start":2,"end":4}"#, "environments[0].window.weekdays", "invalid entry: found duplicate value")]
 fn invalid_environment_field_reports_what_it_rejected(#[case] fields: &str, #[case] path: &str, #[case] reason: &str) { assert_refused_at(&production(fields), path, reason); }
 
 #[test]
-fn window_closing_past_midnight_and_a_machine_of_no_user_keep_what_was_stated() -> Result<(), Box<dyn core::error::Error>> {
-    let environment = decode(&production(r#""machines":[@web],"window":{"weekdays":["sun","sat"],"start":22,"end":4}"#))?.environments.into_iter().next().ok_or("one environment")?;
-    let ssh = environment
+fn ssh_defaults_leave_per_machine_values_independent() -> Result<(), Box<dyn core::error::Error>> {
+    let project = project(&production(r#""machines":[@web,@box]"#))?;
+    let environment = project.environment(&Name::try_new("production")?).ok_or("production")?;
+    let machines = environment
         .machines
-        .first()
-        .and_then(|Machine { capacity, .. }| match capacity {
-            Capacity::Ssh(ssh) => Some(ssh),
-            Capacity::Digitalocean(_) | Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_) | Capacity::Hostinger(_) | Capacity::Incus(_) => None,
+        .iter()
+        .map(|Machine { id, capacity, .. }| match capacity {
+            Capacity::Ssh(ssh) => Some((id.name().as_ref(), ssh.host.as_ref(), ssh.user.as_ref(), ssh.port.get())),
+            _ => None,
         })
-        .ok_or("one owned machine")?;
-    let window = environment.window.as_ref().ok_or("a window")?;
-    assert_eq!(
-        (window.weekdays.iter().copied().collect::<Vec<_>>(), window.start, window.end, ssh.user.as_ref()),
-        (vec![Weekday::Sat, Weekday::Sun], 22, 4, "root"),
-        "a window from 22:00 to 04:00 UTC on Saturday and Sunday, and a machine reached as `root`"
-    );
+        .collect::<Vec<_>>();
+    assert_eq!(machines, [Some(("web", "203.0.113.7", "root", 22)), Some(("box", "box.example.com", "deploy", 22))]);
+    Ok(())
+}
+
+#[test]
+fn maintenance_windows_open_on_the_declared_utc_weekday() -> Result<(), Box<dyn core::error::Error>> {
+    let production = r#"[{"id":"environment:production","window":{"weekdays":["mon","sat"],"start":22,"end":4}},
+                        {"id":"environment:staging","window":{"weekdays":["sun"],"start":2,"end":4}}]"#;
+    let project = project(&backend(None, production))?;
+    let expected = [
+        (
+            "production",
+            &[Weekday::Mon, Weekday::Sat][..],
+            22,
+            4,
+            [
+                ("2026-12-18T22:00:00Z", false),
+                ("2026-12-19T21:59:59Z", false),
+                ("2026-12-19T17:00:00-05:00", true),
+                ("2026-12-20T03:59:59Z", true),
+                ("2026-12-20T04:00:00Z", false),
+                ("2026-12-21T03:59:59Z", false),
+                ("2026-12-21T22:00:00Z", true),
+            ],
+        ),
+        (
+            "staging",
+            &[Weekday::Sun][..],
+            2,
+            4,
+            [
+                ("2026-12-19T02:00:00Z", false),
+                ("2026-12-20T01:59:59Z", false),
+                ("2026-12-20T02:00:00Z", true),
+                ("2026-12-20T03:59:59Z", true),
+                ("2026-12-20T04:00:00Z", false),
+                ("2026-12-20T22:00:00Z", false),
+                ("2026-12-21T02:00:00Z", false),
+            ],
+        ),
+    ];
+    for (environment, weekdays, start, end, observations) in expected {
+        let window = project.environment(&Name::try_new(environment)?).and_then(|environment| environment.window.as_ref()).ok_or(environment)?;
+        assert_eq!((window.weekdays().iter().copied().collect::<Vec<_>>().as_slice(), window.start(), window.end()), (weekdays, start, end));
+        for (timestamp, is_open) in observations {
+            assert_eq!(window.is_open(timestamp.parse::<Timestamp>()?), is_open, "{environment} at {timestamp}");
+        }
+    }
     Ok(())
 }
 
@@ -242,7 +296,26 @@ fn secret_setting_whose_variable_is_a_key_of_the_engine_is_refused_naming_both(#
 )]
 #[case::labelled_name_past_sixty_three(
     r#""label":"live","routes":[{"target":"container:search","subdomain":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#,
-    || Ok(vec![Refusal::Value { rule: Rule::Domain, found: format!("live-{}", "a".repeat(60)) }])
+    || {
+        let subdomain = "a".repeat(60);
+        Ok(vec![Refusal::Unhonored {
+            subject: Box::new(address(Some(&subdomain), None)?),
+            field: Field::Subdomain,
+            by: By::RouteDomain(format!("live-{subdomain}")),
+            within: Box::new(production_id()?),
+        }])
+    }
+)]
+#[case::private_edge_and_unavailable_target(
+    r#""routes":[{"target":"container:missing","path":"/orders","visibility":"private","edge":{"cloudflare.tunnel":{}}}]"#,
+    || {
+        let subject = address(None, Some("/orders"))?;
+        let production = production_id()?;
+        Ok(vec![
+            unresolved(subject.clone(), thing(Kind::Container, "missing")?, production.clone()),
+            Refusal::Unhonored { subject: Box::new(subject), field: Field::Edge, by: By::TunnelAuthority, within: Box::new(production) }
+        ])
+    }
 )]
 fn route_breaking_a_rule_is_refused_by_its_address(#[case] routes: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Refusal> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"busybox:1.37.0","port":7700}}],{routes}"#);
@@ -255,18 +328,6 @@ fn route_breaking_a_rule_is_refused_by_its_address(#[case] routes: &str, #[case]
     None,
     r#"[{"id":"environment:production","routes":[{"target":{"app":"app:portfolio","process":"web"}},{"target":"identity"}]}]"#,
     || Ok(vec![Refusal::Unhonored { subject: Box::new(production_id()?), field: Field::Routes, by: By::NoZone, within: Box::new(Subject::Backend) }])
-)]
-#[case::subdomain_of_two_environments(
-    None,
-    r#"[{"id":"environment:production","zone":@com,"routes":[{"target":{"app":"app:portfolio","process":"web"},"subdomain":"www","path":"/shop"}]},
-        {"id":"environment:staging","zone":@com,"routes":[{"target":{"app":"app:portfolio","process":"web"},"subdomain":"www"}]}]"#,
-    || Ok(vec![Refusal::Duplicate { subject: address(Some("www"), None)?, by: nebts![production_id()?, thing(Kind::Environment, "staging")?] }])
-)]
-#[case::label_equal_to_a_subdomain(
-    None,
-    r#"[{"id":"environment:production","zone":@com,"routes":[{"target":{"app":"app:portfolio","process":"web"},"subdomain":"staging"}]},
-        {"id":"environment:staging","zone":@com,"label":"staging","routes":[{"target":{"app":"app:portfolio","process":"web"}}]}]"#,
-    || Ok(vec![Refusal::Duplicate { subject: address(Some("staging"), None)?, by: nebts![production_id()?, thing(Kind::Environment, "staging")?] }])
 )]
 #[case::machine_of_two_environments(
     None,
@@ -289,6 +350,102 @@ fn scope_breaking_a_rule_is_refused_by_that_scope(#[case] local: Option<&str>, #
 }
 
 #[test]
+fn conflicting_public_hosts_locate_the_routes_across_environments() -> Result<(), Box<dyn core::error::Error>> {
+    let environments = r#"[
+        {"id":"environment:production","zone":@com,"routes":[
+            {"target":"identity","subdomain":"www","path":"/shop"},
+            {"target":"identity","subdomain":"staging","path":"/admin"},
+            {"target":"identity","subdomain":"api","zone":{"externalZone":{"id":"zone:example.net"}},"path":"/metrics"}]},
+        {"id":"environment:preview","zone":@com,"routes":[
+            {"target":"identity","subdomain":"www"},
+            {"target":{"app":"app:portfolio","process":"web"},"zone":{"externalZone":{"id":"zone:api.example.net"}}}]},
+        {"id":"environment:staging","zone":@com,"label":"staging","routes":[
+            {"target":{"app":"app:portfolio","process":"web"},"path":"/"}]},
+        {"id":"environment:internal","zone":@com,"routes":[
+            {"target":"identity","subdomain":"www","visibility":"private"},
+            {"target":"identity","subdomain":"api","zone":{"externalZone":{"id":"zone:example.net"}},"visibility":"private"}]}
+    ]"#;
+    let diagnostics = match project(&backend(None, environments)) {
+        Err(DocumentError::Rules { diagnostics, .. }) => Ok(diagnostics),
+        outcome => Err(format!("Expected route conflicts, received {outcome:?}")),
+    }?;
+    let sites = Sites::read(
+        br#"[
+        [[],"backend.ts",1],
+        [["environments",0,"routes",0],"production.ts",8],
+        [["environments",0,"routes",1],"production.ts",11],
+        [["environments",0,"routes",2],"production.ts",17],
+        [["environments",1,"routes",0],"preview.ts",9],
+        [["environments",1,"routes",1],"preview.ts",15],
+        [["environments",2,"routes"],"staging.ts",12],
+        [["environments",3,"routes",0],"internal.ts",5],
+        [["environments",3,"routes",1],"internal.ts",6]
+    ]"#,
+    )?;
+    let mut located = diagnostics.into_nonempty_iter().map(|diagnostic| sites.locate(diagnostic)).collect::<NEVec<_>>();
+    located.sort_by_key(|diagnostic| diagnostic.refusal.to_string());
+    let actual = located
+        .iter()
+        .map(|diagnostic| {
+            (&diagnostic.refusal, diagnostic.site.as_ref().map(|site| (site.0.as_path(), site.1.get())), diagnostic.related.iter().map(|site| (site.0.as_path(), site.1.get())).collect::<Vec<_>>())
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        ("api.example.net", "preview", ("preview.ts", 15), ("production.ts", 17)),
+        ("staging.example.com", "staging", ("staging.ts", 12), ("production.ts", 11)),
+        ("www.example.com", "preview", ("preview.ts", 9), ("production.ts", 8)),
+    ]
+    .into_iter()
+    .map(|(host, environment, primary, related)| {
+        Ok::<_, Refusal>((
+            Refusal::Duplicate { subject: Subject::RouteHost { host: Domain::try_new(host)?, visibility: Visibility::Public }, by: nebts![production_id()?, thing(Kind::Environment, environment)?] },
+            Some((Path::new(primary.0), primary.1)),
+            vec![(Path::new(related.0), related.1)],
+        ))
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(actual, expected.iter().map(|(refusal, primary, related)| (refusal, *primary, related.clone())).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn route_addresses_respect_the_total_dns_name_limit() -> Result<(), Box<dyn core::error::Error>> {
+    let subdomain = "a".repeat(63);
+    let zone = format!("{}.{}.{}", "b".repeat(63), "c".repeat(63), "d".repeat(61));
+    let declaration = |zone: &str| production(&format!(r#""routes":[{{"target":"identity","subdomain":"{subdomain}","zone":{{"externalZone":{{"id":"zone:{zone}"}}}}}}]"#));
+    let accepted = project(&declaration(&zone))?;
+    let environment = accepted.environment(&Name::try_new("production")?).ok_or("production")?;
+    let route = environment.routes.first().ok_or("the route")?;
+    let address = environment.route_address(route)?.ok_or("the route address")?;
+    assert_eq!(address.fqdn.as_ref(), format!("{subdomain}.{zone}"));
+    assert_eq!(address.fqdn.as_ref().len(), 253);
+
+    let zone = format!("{zone}d");
+    let origin = declaration(&zone);
+    let diagnostics = match project(&origin) {
+        Err(DocumentError::Rules { diagnostics, .. }) => Ok(diagnostics),
+        outcome => Err(format!("Expected an overlong hostname refusal, received {outcome:?}")),
+    }?;
+    let want = Refusal::Unhonored {
+        subject: Box::new(Row::Route { zone: format!("zone:{zone}").parse()?, subdomain: Some(Domain::try_new(&subdomain)?), path: None }.into()),
+        field: Field::Subdomain,
+        by: By::RouteDomain(format!("{subdomain}.{zone}")),
+        within: Box::new(production_id()?),
+    };
+    let sites = Sites::read(
+        br#"[
+        [[],"backend.ts",1],
+        [["environments",0,"routes",0],"routes.ts",31],
+        [["environments",0,"routes",0,"subdomain"],"routes.ts",34]
+    ]"#,
+    )?;
+    let found = diagnostics.into_nonempty_iter().map(|diagnostic| sites.locate(diagnostic)).collect::<NEVec<_>>();
+    let located = found.iter().map(|diagnostic| (&diagnostic.refusal, diagnostic.site.as_ref().map(|site| (site.0.as_path(), site.1.get())), diagnostic.related.as_slice())).collect::<Vec<_>>();
+    assert_eq!(located, [(&want, Some((Path::new("routes.ts"), 34)), &[][..])]);
+    Ok(())
+}
+
+#[test]
 fn labeled_and_unlabeled_environments_keep_their_routes_on_one_zone() -> Result<(), Box<dyn core::error::Error>> {
     let environments = r#"[
         {"id":"environment:production","zone":@com,"machines":[@web,@box],
@@ -304,36 +461,43 @@ fn labeled_and_unlabeled_environments_keep_their_routes_on_one_zone() -> Result<
          "settings":[{"app":"app:portfolio","values":{"logLevel":"warn"}}]},
         {"id":"environment:staging","zone":@com,"label":"staging","machines":[@far],
          "containers":[{"id":"container:search","image":"busybox:1.37.0","port":7700}],"daemons":[{"id":"daemon:net","command":["net"]}],
-         "routes":[{"target":{"app":"app:portfolio","process":"web"},"path":"/"},{"target":"identity"},{"target":"container:search","subdomain":"auth"}],
+         "routes":[{"target":{"app":"app:portfolio","process":"web"},"path":"/"},{"target":"identity"},{"target":"container:search","subdomain":"auth"},
+                   {"target":"container:search","subdomain":"status","zone":{"externalZone":{"id":"zone:example.net"}},"visibility":"private"}],
          "settings":[{"app":"app:portfolio","values":{"logLevel":"debug"}}]}
     ]"#;
     let document = decode(&backend(Some(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}"#), environments))?;
-    let addresses = document
+    let mut addresses = document
         .environments
         .iter()
         .flat_map(|environment| {
             environment.routes.iter().map(move |route| {
-                answered(environment, route).map(|answer| {
-                    let address = answer.map(|(zone, subdomain)| (zone.to_string(), subdomain.map(|domain| domain.to_string())));
-                    (environment.id.name().as_ref(), address, route.path.as_ref().map(AsRef::as_ref))
+                environment.route_address(route).map(|address| {
+                    let address = address.map(|address| address.fqdn.to_string());
+                    let target = match &route.target {
+                        Target::Process(process) => process.hostname().to_string(),
+                        Target::Container(container) => container.to_string(),
+                        Target::Identity => "identity".to_owned(),
+                    };
+                    (environment.id.name().as_ref(), address, route.path.as_ref().map(AsRef::as_ref), target, route.visibility)
                 })
             })
         })
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    let expected = [
-        ("production", None, None),
-        ("production", None, Some("/shop")),
-        ("production", Some("www"), Some("/blog")),
-        ("production", Some("www"), None),
-        ("production", Some("login"), None),
-        ("production", Some("auth"), None),
-        ("staging", Some("staging"), Some("/")),
-        ("staging", Some("auth-staging"), None),
-        ("staging", Some("staging-auth"), None),
+        .collect::<Result<Vec<_>, _>>()?;
+    addresses.sort_unstable();
+    let mut expected = [
+        ("production", "example.com", None, "portfolio.web", Visibility::Public),
+        ("production", "example.com", Some("/shop"), "portfolio.web", Visibility::Public),
+        ("production", "www.example.com", Some("/blog"), "container:search", Visibility::Public),
+        ("production", "www.example.com", None, "portfolio.web", Visibility::Public),
+        ("production", "login.example.com", None, "identity", Visibility::Public),
+        ("production", "auth.example.com", None, "container:search", Visibility::Public),
+        ("staging", "staging.example.com", Some("/"), "portfolio.web", Visibility::Public),
+        ("staging", "auth-staging.example.com", None, "identity", Visibility::Public),
+        ("staging", "staging-auth.example.com", None, "container:search", Visibility::Public),
+        ("staging", "staging-status.example.net", None, "container:search", Visibility::Private),
     ]
-    .into_iter()
-    .map(|(environment, subdomain, path)| (environment, Some(("zone:example.com".to_owned(), subdomain.map(str::to_owned))), path))
-    .collect::<BTreeSet<_>>();
+    .map(|(environment, host, path, target, visibility)| (environment, Some(host.to_owned()), path, target.to_owned(), visibility));
+    expected.sort_unstable();
     assert_eq!(addresses, expected);
     Ok(())
 }

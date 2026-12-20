@@ -1,64 +1,17 @@
-use itertools::Itertools;
-use nonempty_collections::NEVec;
-use zirbana_document::category::Category;
-use zirbana_document::error::Refusal;
-use zirbana_document::identity::{Id, Kind, Owner, ProcessReference};
-use zirbana_document::names::Name;
-
+use core::fmt;
 use core::num::NonZero;
 
-use crate::connection::InstancePort;
+use itertools::Itertools;
+use nonempty_collections::NEVec;
+use zirbana_document::environment::Move;
+use zirbana_document::names::Name;
+use zirbana_document::provider::Form;
+
 use crate::scheduling::{Resource, Workload};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-pub enum PlanError {
-    #[error("{}", _0.iter().format("\n"))]
-    Refused(NEVec<Refusal>),
-    #[error("the store keeps no loopback port for {}", ports.iter().format(", "))]
-    Unported { ports: NEVec<InstancePort> },
-    #[error("no service instance satisfies `{owner}`")]
-    Unbound { owner: Owner },
-    #[error("the store holds no record of instance `{instance}`")]
-    Unrecorded { instance: Name },
-    #[error("the store's record of instance `{instance}` holds no login of `{spelling}`")]
-    Unlogged { instance: Name, spelling: String },
-    #[error("instance `{instance}` gives no value of a `{category}` on this computer")]
-    Unvalued { instance: Name, category: Category },
-    #[error("queue `{queue}` has no home among the instances this computer runs")]
-    Unhomed { queue: Owner },
-    #[error("{0} has no serving port")]
-    ProcessPort(ProcessReference),
-    #[error("connection URL: {0}")]
-    Endpoint(#[source] url::ParseError),
-    #[error("{} cannot carry login information", endpoint.ascii_serialization())]
-    Credentials { endpoint: url::Origin },
-}
-
-// --- [REFUSALS] ------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum ScheduleError {
-    #[error(transparent)]
-    Binding(#[from] PlanError),
-    #[error("placement solver: {0}")]
-    Solver(#[from] microlp::Error),
-    #[error("placement ended before a feasible assignment was found")]
-    Interrupted,
-    #[error("no joint assignment for {}", .0.iter().format(", "))]
-    Infeasible(Vec<Workload>),
-    #[error("a cycle of application readiness involves {0}")]
-    Cycle(Id<{ Kind::App }>),
-    #[error("{app} requires {target} in this placement")]
-    AppDependency { app: Id<{ Kind::App }>, target: ProcessReference },
-    #[error("a release task of {app} requires {target} before its own app starts")]
-    TaskDependency { app: Id<{ Kind::App }>, target: ProcessReference },
-    #[error("{}", .0.iter().format("\n"))]
-    Conflicts(Vec<PlacementConflict>),
-}
-
-#[derive(Debug, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum PlacementConflict {
     #[display("{workload} requires {copies} copies, assigned {assigned}")]
     Count { workload: Workload, copies: usize, assigned: usize },
@@ -70,27 +23,50 @@ pub enum PlacementConflict {
     Incompatible { workload: Workload, machine: Name },
     #[display("{workload} cannot use {machine}: its retained data is on {retained}")]
     Retained { workload: Workload, machine: Name, retained: Name },
+    #[display("{workload} cannot move from {retained} to {machine}: the declared {method} transfer is unavailable")]
+    Transfer { workload: Workload, machine: Name, retained: Name, method: Move },
+    #[display("instance:{instance} cannot move retained data from {machine} to {vendor} without a supported transfer")]
+    HostedTransfer { instance: Name, machine: Name, vendor: Box<Form> },
     #[display("{workload} cannot reach {dependency} from {machine}")]
     Unreachable { workload: Workload, machine: Name, dependency: Workload },
     #[display("{workload} cannot reach ingress on {ingress} from {machine}")]
     Ingress { workload: Workload, machine: Name, ingress: Name },
-    #[display("{machine} needs {required} {resource}, observed {}", observed.map_or_else(|| "unknown".to_owned(), |known| known.to_string()))]
+    #[display("{machine} needs {}, observed {}", quantity(*resource, *required), observed_capacity(*resource, *observed))]
     Capacity { machine: Name, resource: Resource, required: u128, observed: Option<u64> },
     #[display("{machine} cannot publish TCP port {port} for {}", workloads.iter().format(", "))]
-    Port { machine: Name, port: NonZero<u16>, workloads: Vec<Workload> },
+    Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Workload> },
     #[display("{machine} has no observed Docker filesystem capacity after bootstrap")]
     PendingDisk { machine: Name },
+    #[display("quota {name} in {scope} requires {required}, with {remaining} remaining")]
+    Quota { scope: String, name: String, required: u128, remaining: u64 },
+}
+
+fn quantity(resource: Resource, amount: u128) -> impl fmt::Display {
+    fmt::from_fn(move |formatter| match (resource, u64::try_from(amount)) {
+        (Resource::Memory | Resource::Disk, Ok(bytes)) => write!(formatter, "{} of {resource}", bytesize::ByteSize::b(bytes).display().iec()),
+        (Resource::Memory | Resource::Disk, Err(_)) => write!(formatter, "{amount} bytes of {resource}"),
+        _ => write!(formatter, "{amount} {resource}"),
+    })
+}
+
+fn observed_capacity(resource: Resource, observed: Option<u64>) -> impl fmt::Display {
+    fmt::from_fn(move |formatter| match observed {
+        Some(amount) => write!(formatter, "{}", quantity(resource, u128::from(amount))),
+        None => formatter.write_str("unknown"),
+    })
 }
 
 impl PlacementConflict {
     #[must_use]
     pub const fn machine(&self) -> Option<&Name> {
         match self {
-            Self::Count { .. } => None,
+            Self::Count { .. } | Self::Quota { .. } => None,
             Self::Unobserved { machine, .. }
             | Self::Unavailable { machine, .. }
             | Self::Incompatible { machine, .. }
             | Self::Retained { machine, .. }
+            | Self::Transfer { machine, .. }
+            | Self::HostedTransfer { machine, .. }
             | Self::Unreachable { machine, .. }
             | Self::Ingress { machine, .. }
             | Self::Capacity { machine, .. }
@@ -99,4 +75,3 @@ impl PlacementConflict {
         }
     }
 }
-

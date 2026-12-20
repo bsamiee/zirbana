@@ -1,19 +1,32 @@
 use core::{iter, slice};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
 use zirbana_document::contract::{Fill, Role};
 
 use crate::declaration::schema::{Field, Node, Shape};
-use crate::error::CodegenError;
-use crate::{python, typescript};
+use crate::{Artifact, DeclarationError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Language {
     TypeScript,
     Python,
+}
+
+impl Language {
+    #[must_use]
+    pub const fn header(self) -> &'static str {
+        match self {
+            Self::TypeScript => "// --- [DECLARATIONS] -------------------------------------------------------------------\n\n",
+            Self::Python => "# --- [DECLARATIONS] --------------------------------------------------------------------\n\n",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderOptions<'version> {
+    pub version: Option<&'version str>,
 }
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -70,6 +83,8 @@ pub(crate) struct RecordField<'description> {
     pub(crate) key: &'description str,
     pub(crate) field: Field<'description>,
     pub(crate) kind: ParameterKind<'description>,
+    pub(crate) step: Option<Step<'description>>,
+    pub(crate) project: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,7 +97,7 @@ pub(crate) struct Naming<'made, 'description> {
 #[derive(Debug)]
 pub(crate) struct Tag<'description> {
     pub(crate) key: &'description str,
-    pub(crate) word: Option<Node<'description>>,
+    pub(crate) word: Option<Box<Node<'description>>>,
 }
 
 #[derive(Debug)]
@@ -93,7 +108,6 @@ pub(crate) struct Builder<'description> {
     pub(crate) owner: Option<&'description str>,
     pub(crate) root: bool,
     pub(crate) form: Option<Node<'description>>,
-    signature: [Vec<usize>; 2],
     pub(crate) made: Made<'description>,
     pub(crate) keyed: Vec<Keyed<'description>>,
     pub(crate) attached: Vec<Attach<'description>>,
@@ -128,38 +142,81 @@ pub(crate) struct Kind<'description> {
     pub(crate) shape: &'description str,
 }
 
-pub(crate) struct Step<'read, 'description> {
-    pub(crate) list: bool,
+#[derive(Debug, Clone)]
+pub(crate) struct Constructor<'description> {
+    pub(crate) word: &'description str,
+    pub(crate) module: Module<'description>,
+    pub(crate) name: &'description str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Step<'description> {
     pub(crate) uncalled: bool,
     pub(crate) kinds: BTreeSet<&'description str>,
     pub(crate) rows: bool,
-    pub(crate) builders: Vec<Uncalled<'read, 'description>>,
+    pub(crate) builders: Vec<Constructor<'description>>,
     pub(crate) words: Vec<&'description str>,
     pub(crate) tags: Vec<&'description str>,
-    nested: &'read [Node<'description>],
+    pub(crate) nested: Option<Box<Self>>,
 }
 
-impl<'read, 'description> Step<'read, 'description> {
-    pub(crate) fn nested(&self, read: &'read Bindings<'description>) -> Option<Self> { self.nested.iter().filter_map(|member| member.shape.item()).find_map(|item| step(read, item)) }
+impl Step<'_> {
+    fn joined(mut self, other: Self) -> Self {
+        self.kinds.extend(other.kinds);
+        self.builders.extend(other.builders);
+        self.words.extend(other.words);
+        self.tags.extend(other.tags);
+        self.rows |= other.rows;
+        self.uncalled |= other.uncalled;
+        self.nested = match (self.nested, other.nested) {
+            (Some(first), Some(second)) => Some(Box::new(first.joined(*second))),
+            (first, second) => first.or(second),
+        };
+        self
+    }
+}
+
+impl<'description> From<Uncalled<'_, 'description>> for Constructor<'description> {
+    fn from(held: Uncalled<'_, 'description>) -> Self { Self { word: held.word, module: held.module.clone(), name: held.builder.name } }
 }
 
 #[derive(Debug)]
 pub struct Bindings<'description> {
+    title: &'description str,
     pub(crate) shapes: BTreeMap<&'description str, (Module<'description>, Node<'description>)>,
     pub(crate) modules: BTreeMap<Module<'description>, Vec<Builder<'description>>>,
     pub(crate) identities: BTreeMap<&'description str, Kind<'description>>,
     pub(crate) attached: BTreeMap<&'description str, &'description str>,
     pub(crate) narrowed: BTreeMap<&'description str, BTreeSet<BTreeSet<&'description str>>>,
-    keys: BTreeMap<&'description str, Node<'description>>,
+    keys: BTreeMap<usize, (Node<'description>, Option<&'description str>)>,
     makers: BTreeMap<(&'description str, &'description str), (Module<'description>, usize)>,
 }
 
-impl Bindings<'_> {
-    pub fn render(&self, language: Language) -> Result<Vec<(PathBuf, String)>, NEVec<CodegenError>> {
+impl<'description> Bindings<'description> {
+    #[must_use]
+    pub const fn title(&self) -> &'description str { self.title }
+
+    pub fn shape_names(&self) -> impl Iterator<Item = &'description str> { self.shapes.keys().copied() }
+
+    pub fn builder_names(&self) -> impl Iterator<Item = &'description str> { self.modules.values().flatten().map(|builder| builder.name) }
+
+    pub fn render(&self, language: Language, options: &RenderOptions<'_>) -> Result<Vec<Artifact>, NEVec<DeclarationError>> {
         match language {
             Language::TypeScript => typescript::modules(self),
-            Language::Python => python::modules(self),
+            Language::Python => python::modules(self, options.version.unwrap_or(env!("CARGO_PKG_VERSION"))),
         }
+        .map(|files| files.into_iter().map(|(path, source)| Artifact { path, source }).collect())
+    }
+
+    pub fn render_all(&self, languages: impl IntoIterator<Item = Language>, options: &RenderOptions<'_>) -> Result<Vec<(Language, Vec<Artifact>)>, NEVec<DeclarationError>> {
+        languages
+            .into_iter()
+            .map(|language| match self.render(language, options) {
+                Ok(files) => validated::Validated::Good((language, files)),
+                Err(faults) => validated::Validated::Fail(faults),
+            })
+            .collect::<validated::Validated<Vec<_>, _>>()
+            .ok()
     }
 }
 
@@ -167,8 +224,8 @@ impl Bindings<'_> {
 
 pub(crate) fn keyed_builder<'read, 'description>(read: &'read Bindings<'description>, node: &Node<'_>) -> Option<&'read Builder<'description>> {
     match node.role.as_ref()? {
-        Role::Key { field, tag: Some(tag) } => {
-            let (shape, _) = read.keys.get(*field)?.shape.named()?;
+        Role::Key { field: _, tag: Some(tag) } => {
+            let (shape, _) = read.keys.get(&node.key?)?.0.shape.named()?;
             let (module, index) = read.makers.get(&(shape, tag))?;
             read.modules.get(module)?.get(*index)
         }
@@ -178,16 +235,11 @@ pub(crate) fn keyed_builder<'read, 'description>(read: &'read Bindings<'descript
 
 pub(crate) fn exclusive<'description>(read: &Bindings<'description>, builder: &Builder<'_>, argument: &str) -> Option<&'description str> {
     let (_, node) = read.shapes.get(builder.owner?)?;
-    match node.exclusive? {
-        [first, second] if first == argument => Some(second),
-        [first, second] if second == argument => Some(first),
-        _ => None,
-    }
+    node.exclusive.iter().find_map(|fields| (fields.len() == 2 && fields.contains(argument)).then(|| fields.iter().copied().find(|field| *field != argument)).flatten())
 }
 
 pub(crate) fn requires_argument(read: &Bindings<'_>, builder: &Builder<'_>, field: &str, argument: &str) -> bool {
-    builder.owner.and_then(|owner| read.shapes.get(owner))
-        .and_then(|(_, node)| node.dependencies.get(field)).is_some_and(|requirements| requirements.contains(&argument))
+    builder.owner.and_then(|owner| read.shapes.get(owner)).and_then(|(_, node)| node.dependencies.get(field)).is_some_and(|requirements| requirements.contains(&argument))
 }
 
 pub(crate) fn alternatives<'read, 'description>(declared: &'read Node<'description>, inferred: Option<&'read Node<'description>>, referred: bool) -> impl Iterator<Item = &'read Node<'description>> {
@@ -196,7 +248,7 @@ pub(crate) fn alternatives<'read, 'description>(declared: &'read Node<'descripti
 
 pub(crate) fn valued<'read, 'description>(read: &'read Bindings<'description>, node: &Node<'_>) -> Option<&'read Node<'description>> {
     match node.role.as_ref()? {
-        Role::Key { field, tag: None } => read.keys.get(*field),
+        Role::Key { field: _, tag: None } => read.keys.get(&node.key?).map(|(values, _)| values),
         Role::Key { field: _, tag: Some(_) } => keyed_builder(read, node)?.form.as_ref(),
         Role::Builder { name: _, module: _, positional: _ } | Role::Fill(_) | Role::Identity | Role::Kind { word: _, part: _ } | Role::Attach(_) | Role::Uncalled(_) => None,
     }
@@ -223,25 +275,25 @@ pub(crate) fn projected_map<'description>(read: &Bindings<'description>, node: &
 
 pub(crate) fn lines<'node>(node: &'node Node<'_>) -> Vec<Cow<'node, str>> { node.doc.into_iter().flat_map(str::lines).map(Cow::Borrowed).collect() }
 
-pub(crate) fn step<'read, 'description>(read: &'read Bindings<'description>, node: &'read Node<'description>) -> Option<Step<'read, 'description>> {
+fn step<'description>(read: &Bindings<'description>, node: &Node<'description>) -> Option<Step<'description>> {
     let item = node.shape.item();
     let list = item.is_some();
     let item = item.unwrap_or(node);
     match uncalled(read, node) {
-        Some(builders) => (!builders.is_empty()).then_some(Step { list: false, uncalled: true, builders, kinds: BTreeSet::new(), rows: false, words: Vec::new(), tags: Vec::new(), nested: &[] }),
+        Some(builders) => (!builders.is_empty()).then(|| Step { uncalled: true, builders: builders.into_iter().map(Constructor::from).collect(), ..Step::default() }),
         None => {
-            let (members, union) = match &item.shape {
-                Shape::Union(members) => (members.as_slice(), true),
-                _ => (slice::from_ref(item), false),
+            let members = match &item.shape {
+                Shape::Union(members) => members.as_slice(),
+                _ => slice::from_ref(item),
             };
-            let inner = |member: &'read Node<'description>| union.then(|| member.shape.item()).flatten().unwrap_or(member);
+            let nested = members.iter().filter_map(|member| member.shape.item()).filter_map(|child| step(read, child)).reduce(Step::joined).map(Box::new);
             let mut kinds = BTreeSet::new();
             let mut rows = false;
             let mut builders = Vec::new();
             let mut words = Vec::new();
             let mut tags = Vec::new();
             members.iter().for_each(|member| {
-                let shape = &inner(member).shape;
+                let shape = &member.shape;
                 let uncalled = uncalled(read, member);
                 match shape.named() {
                     Some((name, _)) if read.attached.contains_key(name) => rows = true,
@@ -254,9 +306,10 @@ pub(crate) fn step<'read, 'description>(read: &'read Bindings<'description>, nod
                     }),
                     _ => {}
                 }
-                builders.extend(uncalled.into_iter().flatten());
+                builders.extend(uncalled.into_iter().flatten().map(Constructor::from));
             });
-            (!kinds.is_empty() || rows || !builders.is_empty()).then_some(Step { list, uncalled: false, kinds, rows, builders, words, tags, nested: if union { members } else { &[] } })
+            let held = (!kinds.is_empty() || rows || !builders.is_empty() || nested.is_some()).then_some(Step { uncalled: false, kinds, rows, builders, words, tags, nested });
+            held.map(|held| if list { Step { nested: Some(Box::new(held)), ..Step::default() } } else { held })
         }
     }
 }
@@ -267,7 +320,7 @@ fn plain<'description>(read: &Bindings<'description>, shape: &Shape<'description
         Shape::Record(fields) => fields.keys().next().filter(|_| fields.len() == 1).copied().map(Plain::Tag).into_iter().collect(),
         Shape::Union(members) => members.iter().flat_map(|member| plain(read, &member.shape)).collect(),
         Shape::Named { name, required: _ } => read.shapes.get(name).map_or_default(|(_, named)| plain(read, &named.shape)),
-        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) => Vec::new(),
+        Shape::Null | Shape::String | Shape::Integer | Shape::Number | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) => Vec::new(),
     }
 }
 
@@ -309,10 +362,11 @@ pub(crate) fn naming<'made, 'description>(made: &'made Made<'description>) -> Op
 }
 
 impl<'description> Builder<'description> {
-    pub(crate) fn parameters(&self) -> [Vec<&RecordField<'description>>; 2] {
-        let fields = placing(&self.made);
-        self.signature.each_ref().map(|positions| positions.iter().map(|&position| &fields[position]).collect())
+    pub(crate) fn arguments(&self) -> impl Iterator<Item = &RecordField<'description>> {
+        placing(&self.made).iter().filter(|entry| matches!(entry.kind, ParameterKind::Name { .. } | ParameterKind::Argument))
     }
+
+    pub(crate) fn options(&self) -> impl Iterator<Item = &RecordField<'description>> { placing(&self.made).iter().filter(|entry| matches!(entry.kind, ParameterKind::Option)) }
 }
 
 pub(crate) const fn said<'description>(made: &Made<'description>) -> Option<(&'description str, Option<&'description str>)> {
@@ -324,5 +378,7 @@ pub(crate) const fn said<'description>(made: &Made<'description>) -> Option<(&'d
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-mod read;
-pub(crate) mod schema;
+mod compile;
+mod python;
+mod schema;
+mod typescript;

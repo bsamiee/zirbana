@@ -1,3 +1,5 @@
+"""Exercise the Python engine through an actual child process."""
+
 import json
 import os
 from pathlib import Path
@@ -9,7 +11,9 @@ from zirbana.engine import Engine
 
 # --- [PROCESS CONTRACT] -----------------------------------------------------------------
 
+
 def test_engine_run_preserves_arguments_context_streams_and_exit_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep original arguments, merged environment, working directory and raw output."""
     directory = tmp_path / "studio workspace"
     directory.mkdir()
     executable = tmp_path / "engine executable"
@@ -52,6 +56,7 @@ def test_engine_run_preserves_arguments_context_streams_and_exit_status(tmp_path
 
 
 def test_engine_deadline_terminates_and_reaps_the_started_process(tmp_path: Path) -> None:
+    """Report partial output and leave no waitable child after timeout."""
     deadline = 2
     command = dedent(f"""\
         import os

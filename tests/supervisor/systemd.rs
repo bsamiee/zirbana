@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::string::FromUtf8Error;
 
+use itertools::Itertools;
 use rstest::rstest;
+use zirbana_document::host::paths::EngineHome;
 use zirbana_document::host::{Os, Scope};
 use zirbana_document::names::Name;
-use zirbana_plan::folder::EngineHome;
-use zirbana_supervisor::error::SupervisorError;
+use zirbana_supervisor::SupervisorError;
 use zirbana_supervisor::housekeeping::timer;
-use zirbana_supervisor::jobs::{File, files};
+use zirbana_supervisor::jobs::{File, Kind, files};
 
 use super::{daemons, local, prefix};
 
@@ -104,13 +105,14 @@ fn systemd_reads_unit_dependencies_process_settings_and_install_target_in_their_
     Ok(())
 }
 
-fn sections(unit: &str) -> BTreeMap<&str, Vec<&str>> {
-    unit.trim_start_matches('[').split("\n[")
-        .filter_map(|section| section.split_once("]\n"))
+pub(super) fn sections(unit: &str) -> BTreeMap<&str, Vec<&str>> {
+    unit.trim_start_matches('[')
+        .split("\n[")
+        .map(|section| section.split_once("]\n").expect("native unit section header"))
+        .into_group_map()
+        .into_iter()
         .map(|(name, directives)| {
-            let mut directives = directives.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>();
-            directives.sort_unstable();
-            (name, directives)
+            (name, directives.into_iter().flat_map(str::lines).filter(|line| !line.is_empty()).sorted_unstable().collect())
         })
         .collect()
 }
@@ -124,18 +126,36 @@ fn sections(unit: &str) -> BTreeMap<&str, Vec<&str>> {
 #[case::program_of_a_space_a_dollar_and_a_percent(r#""command":["/opt/my $dir/sync%1","--watch"]"#, "/home/dev", r#"ExecStart=:"/opt/my $dir/sync%%1" --watch"#)]
 #[case::folder_of_a_percent_ending_in_an_escaped_backslash(r#""command":["/opt/sync/sync"],"cwd":"/srv/100% a\\\\""#, "/home/dev", r"WorkingDirectory=/srv/100%% a\\")]
 #[case::home_of_a_percent(r#""command":["/opt/sync/sync"]"#, "/home/ops%1", "EnvironmentFile=/home/ops%%1/.zirbana/daemons/zirbana.tools.local.sync.env")]
-#[case::probe_of_a_system_daemon_run_by_the_engine_s_own_copy(
-    r#""command":["/opt/sync/sync"],"scope":"system","keep":{"ready":{"exec":["test","-e","/run/100% $up"],"within":"1m 30s"}}"#,
-    "/home/dev",
-    r#"ExecStartPost=+:/usr/local/sbin/zirbana/engine/<version>/zirbana probe --system zirbana.tools.local.sync "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"],\"within\":\"1m 30s\"}""#
-)]
 fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home: &str, #[case] want: &str) -> Result<(), Failure> {
-    let want = want.replace("<version>", env!("CARGO_PKG_VERSION"));
     let written = rendered(&format!(r#"{{"id":"daemon:sync",{fields}}}"#), home)?;
     let key = want.split_once('=').ok_or(Failure::Unstated)?.0;
     let directives = written.iter().find(|(path, _)| path.extension().is_some_and(|ext| ext == "service")).map(|(_, text)| sections(text)).ok_or(Failure::Unstated)?;
     let service = directives.get("Service").ok_or(Failure::Unstated)?;
-    assert_eq!(service.iter().copied().filter(|line| line.split_once('=').is_some_and(|(name, _)| name == key)).collect::<Vec<_>>(), [want.as_str()], "{fields} under {home}:\n{}", printed(&written));
+    assert_eq!(service.iter().copied().filter(|line| line.split_once('=').is_some_and(|(name, _)| name == key)).collect::<Vec<_>>(), [want], "{fields} under {home}:\n{}", printed(&written));
+    Ok(())
+}
+
+#[test]
+fn a_systemd_exec_probe_runs_as_the_service_user_and_shares_its_start_deadline() -> Result<(), Failure> {
+    let written = rendered(
+        r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"scope":"system","user":"backup",
+            "keep":{"ready":{"exec":["test","-e","/run/100% $up"],"within":"1m 30s 125ms"},"stop":{"within":"2s"}}}"#,
+        "/home/dev",
+    )?;
+    let path = Path::new("/etc/systemd/system/zirbana.tools.local.sync.service");
+    let service = sections(written.get(path).ok_or(Failure::Unstated)?);
+    let directives = service.get("Service").ok_or(Failure::Unstated)?;
+    let probe = concat!(
+        "ExecStartPost=:/usr/local/sbin/zirbana/engine/",
+        env!("CARGO_PKG_VERSION"),
+        r#"/zirbana probe zirbana.tools.local.sync "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"],\"within\":\"1m 30s 125ms\"}""#
+    );
+    let lifecycle = ["ExecStartPost", "TimeoutStartSec", "TimeoutStopSec", "Type", "User"];
+    assert_eq!(
+        directives.iter().copied().filter(|line| line.split_once('=').is_some_and(|(key, _)| lifecycle.contains(&key))).collect::<Vec<_>>(),
+        [probe, "TimeoutStartSec=92125000us", "TimeoutStopSec=2", "Type=exec", "User=backup"],
+        "the post-start command must run under User=backup, preserve argument literals and have time to finish",
+    );
     Ok(())
 }
 
@@ -166,7 +186,9 @@ fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> R
 #[case::system(Scope::System, "/home/dev", "/etc/systemd/system",
     concat!("/usr/local/sbin/zirbana/engine/", env!("CARGO_PKG_VERSION"), "/zirbana tend --system"))]
 fn systemd_timer_persists_and_runs_the_installed_engine(#[case] scope: Scope, #[case] home: &str, #[case] units: &str, #[case] command: &str) -> Result<(), Failure> {
-    let written = texts(timer(Os::Linux, EngineHome::new(scope, Path::new(home)))?)?;
+    let outputs = timer(Os::Linux, EngineHome::new(scope, Path::new(home)))?;
+    assert_eq!(outputs.values().map(|file| file.kind).collect::<Vec<_>>(), [Kind::Service, Kind::Timer]);
+    let written = texts(outputs)?;
     let [timer, service] = ["timer", "service"].map(|extension| written.iter().find(|(path, _)| path.extension().is_some_and(|kind| kind == extension)));
     let (timer_path, timer) = timer.ok_or(Failure::Unstated)?;
     let (service_path, service) = service.ok_or(Failure::Unstated)?;

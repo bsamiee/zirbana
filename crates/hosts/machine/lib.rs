@@ -1,7 +1,12 @@
-#![feature(iter_next_chunk)]
+#![feature(array_try_from_fn, error_reporter, iter_next_chunk, iter_order_by)]
 
-pub mod baseline;
+pub mod access;
 pub mod devices;
-pub mod error;
+mod error;
 pub mod host;
-pub mod interfaces;
+pub mod network;
+pub mod storage;
+
+mod probe;
+
+pub use error::{Evidence, MachineError};

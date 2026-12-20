@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use futures::stream::{self, StreamExt};
-use itertools::Itertools;
 use nonempty_collections::NEVec;
+use petgraph::algo::toposort;
+use petgraph::graphmap::DiGraphMap;
 use secrecy::SecretString;
 use serde::Serialize;
 use sqlx::{Acquire, AssertSqlSafe, Connection, PgConnection};
@@ -14,7 +15,7 @@ use validated::Validated;
 use zirbana_document::catalog::postgres::{Extension, Setting};
 
 use super::server::{SUPERUSER, admin, databases, refused};
-use crate::error::SharesError;
+use crate::error::ShareFailure;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -33,17 +34,29 @@ pub struct ExtensionRequest<'request> {
 }
 
 impl ExtensionRequest<'_> {
-    fn path(self) -> Option<String> { self.settings.iter().find(|(name, _)| name.eq_ignore_ascii_case(CONTROL_PATH)).map(|(_, setting)| setting.to_string()) }
+    fn path(self) -> Option<String> { requested_path(self.settings) }
 }
 
 // --- [CATALOG] -------------------------------------------------------------------------
 
-const CONTROL_PATH: &str = "extension_control_path";
+pub(super) const CONTROL_PATH: &str = "extension_control_path";
 
-#[derive(Default)]
-pub(super) struct Catalogs(Mutex<BTreeMap<String, Arc<OnceCell<Catalog>>>>);
+pub(super) fn requested_path(settings: &BTreeMap<String, Setting>) -> Option<String> {
+    settings.iter().find(|(name, _)| name.eq_ignore_ascii_case(CONTROL_PATH)).map(|(_, setting)| setting.to_string())
+}
+
+pub(super) struct Catalogs {
+    by_path: Mutex<BTreeMap<String, Arc<OnceCell<Catalog>>>>,
+    baseline: Option<String>,
+}
 
 impl Catalogs {
+    pub(super) async fn read(connection: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let baseline =
+            sqlx::query_scalar("SELECT setting FROM pg_catalog.pg_settings WHERE name = $1 AND source NOT IN ('database', 'database user')").bind(CONTROL_PATH).fetch_optional(connection).await?;
+        Ok(Self { by_path: Mutex::default(), baseline })
+    }
+
     async fn changes(
         &self,
         connection: &mut PgConnection,
@@ -52,10 +65,10 @@ impl Catalogs {
         held: &BTreeMap<String, String>,
         current: &str,
         desired: Option<&str>,
-    ) -> Result<Vec<ExtensionChange>, SharesError> {
+    ) -> Result<Vec<ExtensionChange>, ShareFailure> {
         let rejected = refused(SUPERUSER, database);
         let read = async |session: &mut PgConnection, path: &str| {
-            let loaded = Arc::clone(self.0.lock().await.entry(path.to_owned()).or_default());
+            let loaded = Arc::clone(self.by_path.lock().await.entry(path.to_owned()).or_default());
             let catalog = loaded.get_or_try_init(async || Catalog::read(&mut *session).await).await.map_err(&rejected)?;
             catalog.changes(session, database, requested, held).await
         };
@@ -66,8 +79,8 @@ impl Catalogs {
                 let applied: String = sqlx::query_scalar("SELECT pg_catalog.set_config($1, $2, true)").bind(CONTROL_PATH).bind(path).fetch_one(&mut *transaction).await.map_err(&rejected)?;
                 let changes = read(&mut transaction, &applied).await;
                 match (changes, transaction.rollback().await) {
-                    (Err(source), Err(rollback)) => Err(SharesError::ExtensionRollback { database: database.to_owned(), source: Box::new(source), rollback: Box::new(rollback) }),
-                    (result, rolled_back) => result.and_then(|changes| rolled_back.map(|()| changes).map_err(rejected)),
+                    (Err(source), Err(rollback)) => Err(ShareFailure::ExtensionRollback { database: database.to_owned(), source: Box::new(source), rollback: Box::new(rollback) }),
+                    (result, rolled_back) => result.and_then(|planned| rolled_back.map(|()| planned).map_err(rejected)),
                 }
             }
         }
@@ -90,9 +103,9 @@ impl Catalog {
         pinned.or(default.as_deref()).ok_or_else(|| format!("extension {name} has no default version on this PostgreSQL server"))
     }
 
-    async fn changes(&self, connection: &mut PgConnection, database: &str, requested: &BTreeSet<Extension>, held: &BTreeMap<String, String>) -> Result<Vec<ExtensionChange>, SharesError> {
+    async fn changes(&self, connection: &mut PgConnection, database: &str, requested: &BTreeSet<Extension>, held: &BTreeMap<String, String>) -> Result<Vec<ExtensionChange>, ShareFailure> {
         let rejected = refused(SUPERUSER, database);
-        let invalid = |reason| SharesError::DatabaseConfiguration { database: database.to_owned(), reason };
+        let invalid = |reason| ShareFailure::DatabaseConfiguration { database: database.to_owned(), reason };
         let mut selected = BTreeMap::new();
         let mut errors = Vec::new();
         for extension in requested {
@@ -200,60 +213,49 @@ impl<'request> Plan<'request, '_> {
     }
 
     fn order(&self, requested: &'request BTreeSet<Extension>) -> Result<Vec<ExtensionChange>, String> {
-        enum Visit<'request> {
-            Resolve(&'request str),
-            Ready { name: &'request str, version: &'request str },
-        }
-        let (mut active, mut done) = (BTreeSet::new(), BTreeSet::new());
-        let mut ordered = Vec::new();
-        let mut pending = requested
-            .iter()
-            .sorted_by_key(|extension| (self.held.contains_key(extension.name()), extension.version().is_none()))
-            .rev()
-            .map(|extension| Visit::Resolve(extension.name()))
-            .collect::<Vec<_>>();
-        while let Some(visit) = pending.pop() {
-            match visit {
-                Visit::Resolve(name) if done.contains(name) || (active.contains(name) && self.held.contains_key(name)) => {}
-                Visit::Resolve(name) => {
-                    (!active.contains(name)).then_some(()).ok_or_else(|| format!("cyclic PostgreSQL extension requirement at {name}"))?;
-                    match self.target(name)? {
-                        Some(version) => {
-                            active.insert(name);
-                            pending.push(Visit::Ready { name, version });
-                            pending.extend(self.requirements(name, version)?.into_iter().rev().map(Visit::Resolve));
-                        }
-                        None => {
-                            done.insert(name);
-                        }
+        let mut graph = DiGraphMap::<&str, ()>::new();
+        let mut releases = BTreeMap::new();
+        let mut pending = requested.iter().map(Extension::name).collect::<BTreeSet<_>>();
+        while let Some(name) = pending.pop_first() {
+            if let (Entry::Vacant(entry), Some(version)) = (releases.entry(name), self.target(name)?) {
+                entry.insert(version);
+                graph.add_node(name);
+                for dependency in self.requirements(name, version)? {
+                    if self.target(dependency)?.is_some() {
+                        graph.add_edge(dependency, name, ());
+                        pending.insert(dependency);
                     }
-                }
-                Visit::Ready { name, version } => {
-                    active.remove(name);
-                    done.insert(name);
-                    ordered.push(ExtensionChange { name: name.to_owned(), installed: self.held.get(name).cloned(), version: version.to_owned(), dependency: !self.selected.contains_key(name) });
                 }
             }
         }
-        Ok(ordered)
+        let ordered = toposort(&graph, None).map_err(|cycle| format!("cyclic PostgreSQL extension requirement at {}", cycle.node_id()))?;
+        ordered
+            .into_iter()
+            .map(|name| {
+                let version = releases.get(name).ok_or_else(|| format!("extension {name} has no selected release"))?;
+                Ok(ExtensionChange { name: name.to_owned(), installed: self.held.get(name).cloned(), version: (*version).to_owned(), dependency: !self.selected.contains_key(name) })
+            })
+            .collect()
     }
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-pub(super) async fn observed(catalogs: &Catalogs, connection: &mut PgConnection, database: &str, request: ExtensionRequest<'_>) -> Result<Vec<ExtensionChange>, SharesError> {
+pub(super) async fn observed(catalogs: &Catalogs, connection: &mut PgConnection, database: &str, request: ExtensionRequest<'_>) -> Result<Vec<ExtensionChange>, ShareFailure> {
     let rejected = refused(SUPERUSER, database);
     let (source, current): (String, String) =
         sqlx::query_as("SELECT source, setting FROM pg_catalog.pg_settings WHERE name = $1").bind(CONTROL_PATH).fetch_one(&mut *connection).await.map_err(&rejected)?;
+    let declared = request.path();
+    let reset = (source == "database").then_some(catalogs.baseline.as_deref()).flatten();
     let path = match source.as_str() {
         "user" | "database user" => None,
-        _ => request.path(),
+        _ => declared.as_deref().or(reset),
     };
     if source == "database" && path.is_none() {
         return Ok(Vec::new());
     }
     let held = installed(connection).await.map_err(rejected)?;
-    catalogs.changes(connection, database, request.extensions, &held, &current, path.as_deref()).await
+    catalogs.changes(connection, database, request.extensions, &held, &current, path).await
 }
 
 pub async fn extension_changes(
@@ -261,7 +263,7 @@ pub async fn extension_changes(
     password: &SecretString,
     requested: &BTreeMap<&str, ExtensionRequest<'_>>,
     bound: NonZero<usize>,
-) -> Result<BTreeMap<String, Vec<ExtensionChange>>, NEVec<SharesError>> {
+) -> Result<BTreeMap<String, Vec<ExtensionChange>>, NEVec<ShareFailure>> {
     let wanted = requested.iter().filter(|(_, request)| !request.extensions.is_empty()).map(|(&name, &request)| (name, request)).collect::<Vec<_>>();
     if wanted.is_empty() {
         return Ok(BTreeMap::new());
@@ -271,9 +273,9 @@ pub async fn extension_changes(
     let mut connection = admin(server, password, SUPERUSER).await?;
     let names = wanted.iter().map(|&(name, _)| name).collect::<Vec<_>>();
     let existing = databases(&mut connection, &names).await.map_err(&rejected)?;
+    let catalogs = Catalogs::read(&mut connection).await.map_err(&rejected)?;
     let closed = Validated::from(connection.close().await.map_err(rejected));
     let (live, fresh): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|(name, _)| existing.contains(*name));
-    let catalogs = Catalogs::default();
     let existing_changes = stream::iter(live)
         .map(|(name, extensions)| current(server, password, &catalogs, name, extensions))
         .buffered(bound.get())
@@ -285,7 +287,7 @@ pub async fn extension_changes(
     existing_changes.map2(cold, |present, missing| present.into_iter().chain(missing).filter(|(_, changes)| !changes.is_empty()).collect()).map2(closed, |changes, ()| changes).ok()
 }
 
-async fn current(server: NonZero<u16>, password: &SecretString, catalogs: &Catalogs, name: &str, request: ExtensionRequest<'_>) -> Validated<(String, Vec<ExtensionChange>), SharesError> {
+async fn current(server: NonZero<u16>, password: &SecretString, catalogs: &Catalogs, name: &str, request: ExtensionRequest<'_>) -> Validated<(String, Vec<ExtensionChange>), ShareFailure> {
     match admin(server, password, name).await {
         Ok(mut connection) => {
             let found = observed(catalogs, &mut connection, name, request).await;
@@ -301,7 +303,7 @@ pub(super) async fn uncreated(
     password: &SecretString,
     catalogs: &Catalogs,
     requested: Vec<(&str, ExtensionRequest<'_>)>,
-) -> Validated<BTreeMap<String, Vec<ExtensionChange>>, SharesError> {
+) -> Validated<BTreeMap<String, Vec<ExtensionChange>>, ShareFailure> {
     if requested.is_empty() {
         return Validated::Good(BTreeMap::new());
     }
@@ -363,7 +365,7 @@ pub(super) async fn uncreated(
 
 // --- [APPLY] ---------------------------------------------------------------------------
 
-pub(super) async fn reconcile(connection: &mut PgConnection, database: &str, requested: &BTreeSet<Extension>) -> Result<(), SharesError> {
+pub(super) async fn reconcile(connection: &mut PgConnection, database: &str, requested: &BTreeSet<Extension>) -> Result<(), ShareFailure> {
     let rejected = refused(SUPERUSER, database);
     let mut transaction = Connection::begin(connection).await.map_err(&rejected)?;
     let catalog = Catalog::read(&mut transaction).await.map_err(&rejected)?;
@@ -401,7 +403,7 @@ pub(super) async fn reconcile(connection: &mut PgConnection, database: &str, req
                     None
                 };
                 match conflict {
-                    Some((required, found, pinned)) => Err(SharesError::DatabaseConfiguration {
+                    Some((required, found, pinned)) => Err(ShareFailure::DatabaseConfiguration {
                         database: database.to_owned(),
                         reason: format!("installing {name} selected extension {required} {found}, which is pinned to {pinned}"),
                     }),
@@ -418,7 +420,7 @@ pub(super) async fn reconcile(connection: &mut PgConnection, database: &str, req
                     let settled = attempt.rollback().await;
                     let failed = match settled {
                         Ok(()) => failed,
-                        Err(rollback) => return Err(SharesError::ExtensionRollback { database: database.to_owned(), source: Box::new(failed), rollback: Box::new(rollback) }),
+                        Err(rollback) => return Err(ShareFailure::ExtensionRollback { database: database.to_owned(), source: Box::new(failed), rollback: Box::new(rollback) }),
                     };
                     deferred.push(change);
                     failure.get_or_insert(failed);

@@ -1,49 +1,56 @@
-use core::{fmt, num::NonZero};
+use core::fmt;
+use core::num::NonZero;
+use std::path::PathBuf;
 
 use itertools::Itertools;
 use serde::Serialize;
 use uuid::Uuid;
-use zirbana_deployment::error::DeploymentError;
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::processors;
-use zirbana_deployment::local::LocalSession;
-use zirbana_deployment::{bindings, continuity, inspection, plan, retirement, rollback, rollout};
+use zirbana_deployment::local::Session;
+use zirbana_deployment::rollback::Rollback;
+use zirbana_deployment::{bindings, inspection, plan, retirement, rollback, rollout};
 use zirbana_document::definition::Document;
 use zirbana_document::names::Name;
-use zirbana_state::address::StateUnit;
-use zirbana_state::bucket::Holder;
+use zirbana_state::unit::{Holder, Scope};
 
 use crate::error::CliError;
-use crate::invocation::{EnvironmentReport, EnvironmentSelection, NamedReport};
+use crate::invocation::{EnvironmentReport, EnvironmentSelection};
 use crate::project::Project;
-use crate::report::{document, output, show, write};
+use crate::report::{document, json, output, show, show_partial};
 
 #[derive(Debug, clap::Subcommand, strum::IntoStaticStr)]
 #[strum(serialize_all = "kebab-case")]
 pub(crate) enum Deployment {
-    #[command(about = "Restore a PostgreSQL snapshot in isolation and compare it to its source")]
-    Recover {
-        #[arg(help = "Database request in app.request form")]
-        request: String,
-        #[command(flatten)]
-        report: EnvironmentReport,
-    },
     #[command(about = "Show the retirement plan or retire the selected resources")]
     Retire {
-        #[command(flatten)]
-        report: NamedReport,
+        #[arg(required_unless_present = "plan", conflicts_with = "plan", help = "The named environment to plan")]
+        environment: Option<Name>,
         #[arg(long, help = "Retire the selected resources")]
         apply: bool,
-        #[arg(long, help = "Select all workloads instead of obsolete resources")]
+        #[arg(long, conflicts_with = "plan", help = "Select all workloads instead of obsolete resources")]
         workloads: bool,
+        #[arg(long, conflicts_with_all = ["apply", "plan"], value_hint = clap::ValueHint::FilePath, help = "Save a reviewable retirement plan")]
+        out: Option<PathBuf>,
+        #[arg(long, requires = "apply", value_hint = clap::ValueHint::FilePath, help = "Use a saved retirement plan")]
+        plan: Option<PathBuf>,
+        #[arg(long, help = "Print the report as JSON")]
+        json: bool,
     },
     #[command(about = "Plan or restore an earlier retained release")]
     Rollback {
-        #[command(flatten)]
-        report: NamedReport,
-        #[arg(long, value_name = "UUID", help = "Select a revision instead of the last applied predecessor")]
+        #[arg(required_unless_present = "plan", conflicts_with = "plan", help = "The named environment")]
+        environment: Option<Name>,
+        #[arg(long, value_name = "UUID", conflicts_with = "plan", help = "Select a revision instead of the last applied predecessor")]
         to: Option<Uuid>,
         #[arg(long, help = "Restore the retained workloads and route")]
         apply: bool,
+        #[arg(long, conflicts_with_all = ["apply", "plan"], value_hint = clap::ValueHint::FilePath, help = "Save a reviewable rollback plan")]
+        out: Option<PathBuf>,
+        #[arg(long, requires = "apply", value_hint = clap::ValueHint::FilePath, help = "Use a saved rollback plan")]
+        plan: Option<PathBuf>,
+        #[arg(long, help = "Print the report as JSON")]
+        json: bool,
     },
     #[command(about = "Show placement, observed resources and proposed changes without applying them")]
     Plan(EnvironmentReport),
@@ -56,7 +63,7 @@ pub(crate) enum Deployment {
     },
     #[command(about = "Release the claim on a unit of state after the previous holder has stopped")]
     Unlock {
-        unit: StateUnit,
+        unit: Scope,
         #[arg(long, help = "Print the result as JSON")]
         json: bool,
     },
@@ -75,77 +82,122 @@ impl Deployment {
     pub(crate) fn run(self, project: &Project) -> Result<(), CliError> {
         let invocation = <&'static str>::from(&self);
         match self {
-            Self::Recover { request, report: EnvironmentReport { environment: EnvironmentSelection { environment }, json } } =>
-                project.run(invocation, async |run, _, declaration, host| show(&continuity::recover(run, declaration, &environment, host, &request).await?, json)),
-            Self::Retire { report: NamedReport { environment, json }, apply, workloads } => project.run(invocation, async |run, _, declaration, host| {
-                let selection = match workloads { true => retirement::Selection::Workloads, false => retirement::Selection::Obsolete };
-                let plan = run.bounded(async || retirement::plan(declaration, &environment, host, selection).await).await?;
-                let partial = match apply {
-                    true => {
-                        let applied = plan.apply(run, declaration, host).await?;
-                        show(&applied, json)?;
-                        applied.partial()
-                    }
-                    false => {
-                        show(&plan, json)?;
-                        plan.partial()
-                    }
+            Self::Retire { environment, apply, workloads, out, plan, json } => project.run(invocation, async |run, _, declaration, host| {
+                let plan = match (plan, environment) {
+                    (Some(path), None) => run.bounded(async || retirement::Retirement::load(&host.root.join(path)).await).await?,
+                    (None, Some(environment)) => run.bounded(async || retirement::plan(declaration, &environment, host, retirement_selection(workloads)).await).await?,
+                    (Some(_), Some(_)) | (None, None) => return Err(CliError::RetirementSelection),
                 };
-                (!partial).then_some(()).ok_or(CliError::Partial("retirement operations"))
+                if apply {
+                    let applied = plan.apply(run, declaration, host).await?;
+                    show_partial(&applied, json, applied.partial(), "retirement operations")
+                } else {
+                    let saved = out.map(|path| plan.save(&host.root.join(path))).transpose().map_err(CliError::from);
+                    let printed = show(&plan, json);
+                    CliError::multiple([saved.err(), printed.err()].into_iter().flatten().chain(plan.partial().then_some(CliError::Partial("retirement observations"))))
+                }
             }),
-            Self::Rollback { report: NamedReport { environment, json }, to, apply } => project.run(invocation, async |run, _, declaration, host| {
-                let plan = run.bounded(async || rollback::plan(declaration, &environment, host, to).await).await?;
-                match apply {
-                    false => show(&plan, json),
-                    true => {
-                        (!json).then(|| show(&plan, false)).transpose()?;
-                        let restored = plan.apply(run).await?;
-                        write(&restored, json, format_args!("Restored release {} as {restored}\n", plan.target()))
-                    }
+            Self::Rollback { environment, to, apply, out, plan, json } => project.run(invocation, async |run, _, declaration, host| {
+                let plan = match (plan, environment) {
+                    (Some(path), None) => run.bounded(async || Rollback::load(&host.root.join(path)).await).await?,
+                    (None, Some(environment)) => rollback::plan(run, declaration, &environment, host, to).await?,
+                    (Some(_), Some(_)) | (None, None) => return Err(CliError::RollbackSelection),
+                };
+                if !apply {
+                    let saved = out.map(|path| plan.save(&host.root.join(path))).transpose().map_err(CliError::from);
+                    CliError::multiple(saved.err().into_iter().chain(show(&plan, json).err()))
+                } else {
+                    (!json).then(|| show(&plan, false)).transpose()?;
+                    let revision = plan.apply(run, declaration, host).await?;
+                    show(&RollbackApplied { plan, revision }, json)
                 }
             }),
             Self::Plan(EnvironmentReport { environment: EnvironmentSelection { environment }, json }) => project.run(invocation, async |run, _, declaration, host| {
                 let plan = plan::inspect(run, declaration, &environment, host).await?;
-                show(&plan, json)?;
-                (!plan.partial()).then_some(()).ok_or_else(|| DeploymentError::PartialPlan(Box::new(plan)).into())
+                let printed = show(&plan, json);
+                CliError::multiple(printed.err().into_iter().chain(plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan)).into())))
             }),
             Self::Apply { parallel, report: EnvironmentReport { environment: EnvironmentSelection { environment }, json } } => project.run(invocation, async |run, _, declaration, host| {
-                match rollout::apply(run, declaration, &environment, parallel, host).await {
-                    Err(DeploymentError::PartialPlan(plan)) => {
-                        show(&*plan, json)?;
-                        Err(DeploymentError::PartialPlan(plan).into())
-                    }
-                    result => {
-                        let applied = result?;
-                        show(&applied, json)?;
-                        Ok(applied.into_result()?)
-                    }
-                }
+                let ((), failure) = report_apply(rollout::apply(run, declaration, &environment, parallel, host).await, |report| show(&report, json))?;
+                failure.map_or(Ok(()), Err)
             }),
-            Self::Unlock { unit, json } => project.run(invocation, async |run, _, declaration, _| {
-                let lock = inspection::unlock(run, declaration, &unit).await?;
-                #[derive(Serialize)]
-                struct Unlocked<'a> { unit: &'a StateUnit, removed: Option<&'a Holder> }
-                let text = fmt::from_fn(|out| match &lock {
-                    Some(Holder { user, host, engine, command, started }) =>
-                        write!(out, "lock {unit}: removed\n  user: {user}\n  host: {host}\n  engine: {engine}\n  command: {command}\n  started: {started}\n"),
-                    None => writeln!(out, "lock {unit}: absent"),
-                });
-                write(&Unlocked { unit: &unit, removed: lock.as_ref() }, json, text)
+            Self::Unlock { unit, json } => project.run(invocation, async |run, _, declaration, host| {
+                let removed = inspection::unlock(run, declaration, host, &unit).await?;
+                show(&Unlocked { unit, removed }, json)
             }),
             Self::Up => project.run(invocation, async |run, _, declaration, host| {
-                let files = bindings::generate(&declaration.apps, &host.home, &host.root)?;
-                let mut session = run.bounded(async || LocalSession::start(declaration, host, processors()?).await).await?;
+                let files = run.bounded(async || bindings::generate(&declaration.apps, host).await).await?;
+                let session = run.bounded(async || Session::start(declaration, host, processors()?).await).await?;
                 let files = files.iter().format_with("", |path, line| line(&format_args!("file {}\n", path.display())));
                 let processes = session.processes().iter().format_with("", |answer, line| line(&format_args!("{answer}\n")));
                 output(format_args!("{}{files}{processes}", session.services()))?;
-                Ok(run.held(async || session.wait().await).await?)
+                Ok(session.hold(run).await?)
             }),
-            Self::Emit { schema: true, .. } => write(&Document::schema(), true, ""),
-            Self::Emit { check, schema: false } => project.run(invocation, async |_, written, declaration, host| {
-                (!check).then(|| bindings::generate(&declaration.apps, &host.home, &host.root)).transpose()?;
+            Self::Emit { schema: true, .. } => json(&Document::schema(), false),
+            Self::Emit { check, schema: false } => project.run(invocation, async |run, written, declaration, host| {
+                futures::future::OptionFuture::from((!check).then(async || run.bounded(async || bindings::generate(&declaration.apps, host).await).await)).await.transpose()?;
                 document(&written.bytes)
             }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ApplicationReport<'report> {
+    Applied(&'report rollout::Applied),
+    PartialPlan(&'report zirbana_deployment::report::Plan),
+}
+
+impl fmt::Display for ApplicationReport<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Applied(applied) => write!(out, "{applied}"),
+            Self::PartialPlan(plan) => write!(out, "{plan}"),
+        }
+    }
+}
+
+pub(crate) fn report_apply<T>(outcome: Result<rollout::Applied, DeploymentError>, emit: impl FnOnce(ApplicationReport<'_>) -> Result<T, CliError>) -> Result<(T, Option<CliError>), CliError> {
+    let (result, failure) = match outcome {
+        Err(DeploymentError::PartialPlan(plan)) => (emit(ApplicationReport::PartialPlan(&plan)), Some(DeploymentError::PartialPlan(plan).into())),
+        Err(error) => return Err(error.into()),
+        Ok(applied) => (emit(ApplicationReport::Applied(&applied)), applied.into_result().err().map(CliError::from)),
+    };
+    match (result, failure) {
+        (Ok(result), failure) => Ok((result, failure)),
+        (Err(error), None) => Err(error),
+        (Err(error), Some(failure)) => Err(CliError::Multiple(Box::new(nonempty_collections::nev![error, failure]))),
+    }
+}
+
+pub(crate) const fn retirement_selection(workloads: bool) -> retirement::Selection {
+    if workloads { retirement::Selection::Workloads } else { retirement::Selection::Obsolete }
+}
+
+#[derive(Serialize)]
+pub(crate) struct RollbackApplied {
+    pub(crate) plan: Rollback,
+    pub(crate) revision: zirbana_state::unit::Revision,
+}
+
+impl fmt::Display for RollbackApplied {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { writeln!(out, "Restored release {} as {}", self.plan.target(), self.revision) }
+}
+
+#[derive(Serialize)]
+pub(crate) struct Unlocked {
+    pub(crate) unit: Scope,
+    pub(crate) removed: Option<Holder>,
+}
+
+impl fmt::Display for Unlocked {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unit = &self.unit;
+        match &self.removed {
+            Some(Holder { user, host, engine, command, started }) =>
+                writeln!(out, "lock {unit}: removed\n  user: {user}\n  host: {host}\n  engine: {engine}\n  command: {command}\n  started: {started}"),
+            None => writeln!(out, "lock {unit}: absent"),
         }
     }
 }

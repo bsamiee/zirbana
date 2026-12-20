@@ -4,21 +4,19 @@ use std::path::PathBuf;
 
 use ipnet::IpNet;
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, NEVec};
+use nonempty_collections::NEBTreeSet;
 use url::ParseError;
 
-use crate::identity::reserved;
-use crate::names::{DOMAIN_LENGTH, LABEL_LENGTH};
-use crate::registry::HUB_KEY;
+use crate::catalog::postgres::InstallationError;
 use crate::category::Served;
-use crate::definition::Document;
+use crate::environment::Visibility;
 use crate::host::Supervisor;
-use crate::identity::{Id, Kind, Owner, ProcessReference, Thing, ZoneId};
+use crate::identity::{Id, Kind, Owner, ProcessReference, Thing, ZoneId, reserved};
 use crate::machine::assets::AssetKey;
-use crate::names::{Domain, Key, Name};
+use crate::names::{DOMAIN_LENGTH, Domain, Key, LABEL_LENGTH, Name};
 use crate::process::HttpPath;
 use crate::provider::Form;
-use crate::registry::Registry;
+use crate::registry::{HUB_KEY, Registry};
 use crate::secret::Secret;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -46,6 +44,8 @@ pub enum Rule {
     HttpPort,
     #[display("a path: `/`, then no whitespace and no control character")]
     Path,
+    #[display("a route path from `/` without a query string")]
+    RoutePath,
     #[display("a size above zero: a count of bytes, or a number and an SI or IEC unit")]
     Size,
     #[display("a span of time above zero in whole microseconds, with no month or year")]
@@ -105,6 +105,10 @@ pub enum Rule {
     Uri(ParseError),
     #[display("an HTTP or HTTPS OpenTelemetry endpoint with a host")]
     Collector,
+    #[display("a five-field GitHub Actions cron expression")]
+    Cron,
+    #[display("one GitHub repository or owner name")]
+    Repository,
     #[display("a queue with a `name`, a `retention`, a private `database`, or a named sender's `from`. A named queue's receiver chooses its database")]
     Queue,
     #[display("a window: at least one weekday from `mon` to `sun`, and whole UTC hours `start` and `end` from 0 to 23 that differ, `end` excluded")]
@@ -144,6 +148,12 @@ pub enum Subject {
     Thing { kind: Kind, name: Name },
     #[display("`{_0}`")]
     Zone(ZoneId),
+    #[display("the {visibility} routes to `{host}`")]
+    RouteHost { host: Domain, visibility: Visibility },
+    #[display("Prometheus service `{_0}`")]
+    Scrape(Name),
+    #[display("Prometheus endpoint `{_0}`")]
+    ScrapeEndpoint(String),
     #[display("`{_0}`")]
     Owner(Owner),
     #[display("`{name}` of `{app}`")]
@@ -184,6 +194,14 @@ impl From<&ZoneId> for Subject {
 pub enum Field {
     #[display("prefix `{_0}`")]
     Prefix(IpNet),
+    #[display("a NAT gateway")]
+    Nat,
+    #[display("a NAT gateway's uplink")]
+    NatUplink,
+    #[display("a route's gateway machine")]
+    Gateway,
+    #[display("PostgreSQL configuration")]
+    Postgres,
     #[display("a `keep.start`")]
     Start,
     #[display("a `keep.restart`")]
@@ -192,6 +210,10 @@ pub enum Field {
     Attempts,
     #[display("a `keep.ready`")]
     Ready,
+    #[display("an `entry`")]
+    Entry,
+    #[display("app needs")]
+    Needs,
     #[display("a `port`")]
     Port,
     #[display("a `keep.stop.signal`")]
@@ -222,10 +244,14 @@ pub enum Field {
     Server,
     #[display("an explicit `retireMachines` entry")]
     RetireMachine,
-    #[display("a `power` target")]
-    Power,
     #[display("an `attachment`")]
     Attachment,
+    #[display("a `machine`")]
+    Machine,
+    #[display("a `scope`")]
+    Scope,
+    #[display("a `source`")]
+    Source,
     #[display("`state`")]
     State,
     #[display("a `backup`")]
@@ -234,10 +260,16 @@ pub enum Field {
     BackupPolicy,
     #[display("`routes`")]
     Routes,
+    #[display("the route's `subdomain`")]
+    Subdomain,
     #[display("an `edge`")]
     Edge,
     #[display("a `target`")]
     Target,
+    #[display("a route path")]
+    RoutePath,
+    #[display("an identity callback path")]
+    Callback,
     #[display("`{_0}` in `values`")]
     Value(Key),
     #[display("an `on`")]
@@ -266,6 +298,8 @@ pub enum Field {
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum By {
+    #[display("because the generated address `{_0}` is outside the DNS limits")]
+    RouteDomain(String),
     #[display("which has host bits set. Use `{_0}`")]
     HostBits(IpNet),
     #[display("which overlaps `{_0}`")]
@@ -302,10 +336,10 @@ pub enum By {
     NonServing(ProcessReference),
     #[display("which requires a private runtime unavailable to static files")]
     PrivateEndpoint,
+    #[display("which cannot replace the file server's entry")]
+    FileServer,
     #[display("other than `machine`, the one value this release runs")]
     Cluster,
-    #[display("left out, where `machines` holds more than one")]
-    Several,
     #[display("where its environment holds no machine")]
     NoMachine,
     #[display("which requires provider capacity matching the selected server")]
@@ -322,10 +356,30 @@ pub enum By {
     AssetProvider,
     #[display("which participates in a storage dependency cycle")]
     AssetCycle,
+    #[display("which participates in an app dependency cycle")]
+    ProcessCycle,
+    #[display("which needs a process that starts after its own release task")]
+    ReleaseDependency,
+    #[display("which cannot contain a query string")]
+    RouteQuery,
+    #[display("which differs from its provider location or credential scope")]
+    AssetLocality,
+    #[display("which is outside its provider's network or credential scope")]
+    NetworkMember,
+    #[display("which needs a subnet at a different IPv4 prefix")]
+    UplinkSubnet,
+    #[display("which needs an IPv4 subnet")]
+    Ipv6Nat,
+    #[display("which conflicts with the subnet's explicit default route")]
+    DefaultRoute,
+    #[display("which needs a gateway attached to exactly one other subnet")]
+    GatewaySubnet,
+    #[display("whose networks do not support peering together")]
+    PeeringProvider,
+    #[display("with {_0}")]
+    Postgres(Box<InstallationError>),
     #[display("for a machine also selected for retirement")]
     Retired,
-    #[display("which requires ownership of the provider machine")]
-    PowerOwnership,
     #[display("with no `zone` to answer under")]
     NoZone,
     #[display("which requires a public route in a Cloudflare zone")]
@@ -342,8 +396,6 @@ pub enum By {
     Upload,
     #[display("past one copy, which this release runs of an app process alone")]
     Copies,
-    #[display("over more than one machine, where this release chooses none by capacity")]
-    Choice,
     #[display("which differs from the folder its database took, a change no command of this release makes")]
     Changed,
     #[display("inside a subfolder, which a folder's transaction never runs")]
@@ -400,12 +452,4 @@ where K: Ord {
         .into_iter()
         .filter_map(|(key, by)| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| (key, by)))
         .collect()
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum DocumentError {
-    #[error(transparent)]
-    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("{}", refusals.iter().format("\n"))]
-    Rules { document: Box<Document>, refusals: NEVec<Refusal> },
 }

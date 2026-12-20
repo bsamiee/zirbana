@@ -7,7 +7,7 @@ use std::process::Command;
 
 use rstest::rstest;
 use zirbana_docker::access::{Account, RELEASE, installing, login, regrouped};
-use zirbana_docker::error::GroupRefusal;
+use zirbana_docker::GroupRefusal;
 use zirbana_document::error::Refusal;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -23,14 +23,21 @@ fn account(name: &str, uid: u32) -> Result<Account, Refusal> { Ok(Account { name
 // --- [LOGINS]
 
 #[rstest]
-#[case::third_field_and_not_the_group_s(1000, Some("zirbana-trial"))]
+#[case::uid_differs_from_another_accounts_gid(1000, Some("zirbana-trial"))]
 #[case::no_entry(1004, None)]
 #[case::a_name_a_shell_line_cannot_hold(1003, None)]
-fn a_user_id_names_the_login_whose_third_field_it_is_where_that_name_is_one_a_user_holds(#[case] uid: u32, #[case] named: Option<&str>) -> Result<(), Refusal> {
-    const PASSWD: &str =
-        "root:x:0:0:root:/root:/bin/bash\nann:x:1002:1000::/home/ann:/bin/sh\nzirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\nzir\0bana:x:1003:1003::/home/zirbana:/bin/sh\n";
+#[case::valid_entry_after_an_unusable_entry(1005, Some("reader"))]
+fn passwd_uid_selects_a_usable_account(#[case] uid: u32, #[case] named: Option<&str>) -> Result<(), Refusal> {
+    const PASSWD: &str = concat!(
+        "root:x:0:0:root:/root:/bin/bash\n",
+        "ann:x:1002:1000::/home/ann:/bin/sh\n",
+        "zirbana-trial:x:1000:1000:Trial,,,:/home/zirbana-trial:/bin/bash\n",
+        "zir\0bana:x:1003:1003::/home/zirbana:/bin/sh\n",
+        "zir\0bana:x:1005:1005::/nonexistent:/bin/sh\n",
+        "reader:x:1005:1005::/home/reader:/bin/sh\n",
+    );
     let want = named.map(|name| account(name, uid)).transpose()?;
-    assert_eq!(login(PASSWD, uid), want, "`ann` holds 1000 as its group id, passwd(5)'s fourth field, and id 1003 is named `zir\\0bana`");
+    assert_eq!(login(PASSWD, uid), want, "UID {uid} in passwd(5)");
     Ok(())
 }
 
@@ -60,15 +67,16 @@ fn the_install_runs_at_the_catalog_release_with_the_accounts_privilege_and_termi
 
 #[test]
 fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_and_its_own_path_whole() -> io::Result<()> {
+    let path = "/usr/bin:/bin:/opt/trial tools:/opt/a'path";
     let words = [b"it's".as_slice(), b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xFF\x01\x7F"];
     let invocation = iter::chain([b"/bin/sh".as_slice(), b"-c", br#"printf '%s\0' "$PATH" "${ZIRBANA_RERUN-unset}" "$@""#, b"sh"], words).map(OsStr::from_bytes);
     let trial = account("zirbana-trial", 1000).map_err(io::Error::other)?;
-    let rerun = regrouped(GROUPS, &trial, &[1000, 27], Some(OsStr::new("/usr/bin:/bin")), invocation).map_err(io::Error::other)?;
+    let rerun = regrouped(GROUPS, &trial, &[1000, 27], Some(OsStr::new(path)), invocation).map_err(io::Error::other)?;
     let arguments = rerun.get_args().map(OsStr::to_owned).collect::<Vec<_>>();
     let [group, flag, handed] = <[OsString; 3]>::try_from(arguments).map_err(|arguments| io::Error::other(format!("`sg` takes {} words", arguments.len())))?;
     let carried = rerun.get_envs().filter_map(|(name, value)| Some((name, value?)));
     let printed = Command::new("/bin/sh").arg("-c").arg(&handed).env_clear().env("PATH", "/var/empty").envs(carried).output()?;
-    let want = iter::chain([b"/usr/bin:/bin".as_slice(), b"unset"], words).flat_map(|word| [word, b"\0"]).flatten().copied().collect::<Vec<_>>();
+    let want = iter::chain([path.as_bytes(), b"unset"], words).flat_map(|word| [word, b"\0"]).flatten().copied().collect::<Vec<_>>();
     assert_eq!(
         ((rerun.get_program(), group.as_os_str(), flag.as_os_str()), printed.status.code(), printed.stdout),
         ((OsStr::new("sg"), OsStr::new("docker"), OsStr::new("-c")), Some(0), want),

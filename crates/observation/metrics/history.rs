@@ -2,22 +2,25 @@ use core::num::NonZero;
 use core::ops::RangeInclusive;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::Path;
 
-use futures::{Stream, StreamExt, TryStreamExt};
-use jiff::{SignedDuration, Timestamp};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
+use jiff::Timestamp;
 use opentelemetry::trace::TraceId;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use serde::Serialize;
-use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteAutoVacuum, SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::types::Json;
+use sqlx::error::BoxDynError;
+use sqlx::sqlite::{SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
+use sqlx::types::{Json, Text};
+use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
-use crate::availability::{ProbeKey, Reading};
-use crate::error::HistoryError;
+use crate::availability::{Probe, Reading};
+use crate::error::HistoryFailure;
 use crate::otlp::{Batch, Signal, metrics_data};
+use crate::records::timestamp;
 
 // --- [API] ------------------------------------------------------------------------------
 
@@ -30,8 +33,13 @@ pub struct Retention {
 
 #[derive(Debug, Clone)]
 pub struct History {
-    pool: SqlitePool,
-    retention: Retention,
+    access: Access,
+}
+
+#[derive(Debug, Clone)]
+enum Access {
+    Writable { writer: SqlitePool, readers: SqlitePool, retention: Retention },
+    ReadOnly(Option<SqlitePool>),
 }
 
 #[derive(Debug, Serialize)]
@@ -57,67 +65,87 @@ pub struct Retained {
     pub evicted: u64,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+pub struct Notification {
+    pub sequence: i64,
+    pub delivery: String,
+    pub payload: String,
+}
+
 impl History {
-    pub async fn open(path: &Path, retention: Retention) -> Result<Self, HistoryError> {
-        let options = SqliteConnectOptions::new().filename(path).create_if_missing(true);
-        Self::connect(options, retention).await
+    pub async fn open(path: &Path, retention: Retention) -> Result<Self, HistoryFailure> {
+        let options = SqliteConnectOptions::new().filename(path);
+        let writable = options.clone().create_if_missing(true).auto_vacuum(SqliteAutoVacuum::Full).journal_mode(SqliteJournalMode::Wal);
+        let writer = SqlitePoolOptions::new().max_connections(1).connect_with(writable).await?;
+        sqlx::raw_sql(include_str!("history.sql")).execute(&writer).await?;
+        let readers = SqlitePool::connect_lazy_with(options.read_only(true));
+        Ok(Self { access: Access::Writable { writer, readers, retention } })
     }
 
-    pub async fn connect(options: SqliteConnectOptions, retention: Retention) -> Result<Self, HistoryError> {
-        let options = options.auto_vacuum(SqliteAutoVacuum::Full);
-        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(options).await?;
-        sqlx::raw_sql(include_str!("history.sql")).execute(&pool).await?;
-        Ok(Self { pool, retention })
+    pub async fn open_read_only(path: &Path) -> Result<Self, HistoryFailure> {
+        let failed = |source| HistoryFailure::Open { path: path.to_owned(), source };
+        let file = std::path::absolute(path).map_err(|source| failed(source.into()))?;
+        let readers = match fs_err::tokio::metadata(&file).await {
+            Ok(_) => Some(SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(file).read_only(true)).await.map_err(failed)?),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(failed(error.into())),
+        };
+        Ok(Self { access: Access::ReadOnly(readers) })
     }
 
-    pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>) -> Result<Retained, HistoryError> {
-        let Some((first, last)) = batch.extent(received) else { return Ok(Retained::default()) };
-        let bytes = batch.encoded_len();
-        let limit = self.retention.bytes.get();
-        (u64::try_from(bytes).unwrap_or(u64::MAX) <= limit).then_some(()).ok_or(HistoryError::TooLarge { bytes, limit })?;
-        let mut transaction = self.pool.begin().await?;
-        let sequence = sqlx::query_scalar::<_, i64>(
+    const fn readers(&self) -> Option<&SqlitePool> {
+        match &self.access {
+            Access::Writable { readers, .. } => Some(readers),
+            Access::ReadOnly(readers) => readers.as_ref(),
+        }
+    }
+
+    const fn writable(&self) -> Result<(&SqlitePool, Retention), HistoryFailure> {
+        match &self.access {
+            Access::Writable { writer, retention, .. } => Ok((writer, *retention)),
+            Access::ReadOnly(_) => Err(HistoryFailure::ReadOnly),
+        }
+    }
+
+    pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>) -> Result<Retained, HistoryFailure> {
+        let (writer, retention) = self.writable()?;
+        let Some([first, last]) = batch.extent(received) else { return Ok(Retained::default()) };
+        let (bytes, limit) = (batch.encoded_len(), retention.bytes.get());
+        (bytes as u64 <= limit).ok_or(HistoryFailure::TooLarge { bytes, limit })?;
+        let oldest = time_key(received.checked_sub(retention.age).unwrap_or(Timestamp::MIN));
+        let mut transaction = writer.begin().await?;
+        let sequence = sqlx::query_scalar(
             "
-            INSERT INTO observations (signal, identity, received, first_measurement, last_measurement, payload)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(signal, identity) DO UPDATE SET
-                sequence = excluded.sequence,
-                received = excluded.received,
-                first_measurement = excluded.first_measurement,
-                last_measurement = excluded.last_measurement,
-                payload = excluded.payload
-            WHERE observations.payload <> excluded.payload
+            INSERT OR REPLACE INTO observations (signal, identity, received, first_measurement, last_measurement, payload)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6
+            WHERE NOT EXISTS (SELECT 1 FROM observations WHERE signal = ?1 AND identity = ?2 AND payload = ?6 AND received >= ?7)
             RETURNING sequence
             ",
         )
-        .bind(batch.signal().to_string())
-        .bind(identity.map(|id| id.to_string()))
-        .bind(time_key(received.as_nanosecond()).to_vec())
-        .bind(first.as_slice())
-        .bind(last.as_slice())
+        .bind(Text(batch.signal()))
+        .bind(identity.map(Text))
+        .bind(time_key(received))
+        .bind(time_key(first))
+        .bind(time_key(last))
         .bind(batch.encode())
+        .bind(oldest)
         .fetch_optional(&mut *transaction)
         .await?;
-        let cutoff = time_key(self.cutoff(received).as_nanosecond());
         let evicted = sqlx::query(
             "
-            DELETE FROM observations
-            WHERE received < ? OR sequence IN (
-               SELECT sequence FROM (
-                   SELECT sequence,
-                          row_number() OVER kept AS batches,
-                          sum(length(payload)) OVER kept AS bytes
-                   FROM observations
-                   WHERE received >= ?
-                   WINDOW kept AS (ORDER BY sequence DESC ROWS UNBOUNDED PRECEDING)
-               )
-               WHERE batches > ? OR bytes > ?
+            WITH RECURSIVE excess (sequence, batches, bytes) AS (
+                SELECT 0, count(*) - ?2, sum(octet_length(payload)) - ?3 FROM observations WHERE received >= ?1
+                UNION ALL
+                SELECT oldest.sequence, batches - 1, bytes - octet_length(payload)
+                FROM excess JOIN observations AS oldest
+                    ON oldest.sequence = (SELECT min(sequence) FROM observations WHERE sequence > excess.sequence AND received >= ?1)
+                WHERE batches > 0 OR bytes > 0
             )
+            DELETE FROM observations WHERE received < ?1 OR sequence IN (SELECT sequence FROM excess)
             ",
         )
-        .bind(cutoff.as_slice())
-        .bind(cutoff.as_slice())
-        .bind(i64::from(self.retention.batches.get()))
+        .bind(oldest)
+        .bind(retention.batches.get())
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .execute(&mut *transaction)
         .await?
@@ -126,119 +154,136 @@ impl History {
         Ok(Retained { sequence, evicted })
     }
 
-    pub async fn read(&self, at: Timestamp, query: &Query) -> Result<Vec<Recorded>, HistoryError> {
-        self.scan(at, &query.range, &query.signals, query.before)
-            .try_filter_map(async |mut record| {
-                record.batch.select(query, record.received);
-                Ok((!record.batch.is_empty()).then_some(record))
-            })
-            .take(usize::try_from(query.limit.get()).unwrap_or(usize::MAX))
-            .try_collect()
-            .await
+    pub async fn read(&self, at: Timestamp, query: &Query) -> Result<Vec<Recorded>, HistoryFailure> { self.selected(at, query).take(query.limit.get() as usize).try_collect().await }
+
+    pub async fn probes(&self, at: Timestamp, range: RangeInclusive<Timestamp>, probe: Probe<'_>) -> Result<Vec<Reading>, HistoryFailure> {
+        let resource = probe.resource().map(|(name, value)| (name.to_owned(), Value::StringValue(value.to_owned()))).into();
+        let query = Query { range, signals: vec![Signal::Logs], resource, trace: None, before: None, limit: NonZero::<u32>::MAX };
+        self.selected(at, &query).map_ok(|record| record.batch.probes(probe).collect::<Vec<_>>()).try_concat().await
     }
 
-    pub async fn probes(&self, at: Timestamp, range: RangeInclusive<Timestamp>, probe: ProbeKey<'_>) -> Result<Vec<Reading>, HistoryError> {
-        self.scan(at, &range, &[Signal::Logs], None)
-            .try_fold(BTreeMap::<_, Reading>::new(), async |mut readings, record| {
-                record.batch.probes(probe).filter(|reading| range.contains(&reading.scheduled) && range.contains(&reading.observed) && reading.scheduled <= reading.observed).for_each(|reading| {
-                    readings.entry(reading.scheduled).and_modify(|last| *last = last.first(reading)).or_insert(reading);
-                });
-                Ok(readings)
-            })
-            .await
-            .map(|readings| readings.into_values().collect())
-    }
-
-    fn scan<'history>(&'history self, at: Timestamp, range: &RangeInclusive<Timestamp>, signals: &[Signal], before: Option<i64>) -> impl Stream<Item = Result<Recorded, HistoryError>> + use<'history> {
-        sqlx::query_as::<_, (i64, Vec<u8>, String, Vec<u8>)>(
-            "
+    pub(crate) fn selected(&self, at: Timestamp, query: &Query) -> impl Stream<Item = Result<Recorded, HistoryFailure>> {
+        stream::iter(self.readers())
+            .flat_map(move |readers| {
+                sqlx::query(
+                    "
             SELECT sequence, received, signal, payload FROM observations
-            WHERE received BETWEEN ?1 AND ?2
-              AND (json_array_length(?3) = 0 OR signal IN (SELECT value FROM json_each(?3)))
-              AND last_measurement >= ?4 AND first_measurement <= ?5
-              AND (?6 IS NULL OR sequence < ?6)
+            WHERE sequence < ?1 AND received <= ?2 AND ifnull(first_measurement, received) <= ?3 AND ifnull(last_measurement, received) >= ?4
+              AND (json_array_length(?5) = 0 OR signal IN (SELECT value FROM json_each(?5)))
+              AND ifnull(instr(payload, ?6), TRUE)
+              AND NOT EXISTS (SELECT 1 FROM json_each(?7) WHERE NOT instr(payload, CAST(value ->> 'stringValue' AS BLOB)))
             ORDER BY sequence DESC
             ",
-        )
-        .bind(time_key(self.cutoff(at).as_nanosecond()).to_vec())
-        .bind(time_key(at.as_nanosecond()).to_vec())
-        .bind(Json(signals.to_vec()))
-        .bind(time_key(range.start().as_nanosecond()).to_vec())
-        .bind(time_key(range.end().as_nanosecond()).to_vec())
-        .bind(before)
-        .fetch(&self.pool)
-        .map_err(HistoryError::from)
-        .and_then(async |(sequence, received, signal, payload)| {
-            Ok(Recorded { sequence, received: Timestamp::from_nanosecond(i128::from_be_bytes(received.as_slice().try_into()?) ^ i128::MIN)?, batch: Batch::decode(signal.parse()?, &payload)? })
-        })
+                )
+                .bind(query.before.unwrap_or(i64::MAX))
+                .bind(time_key(at))
+                .bind(time_key(*query.range.end()))
+                .bind(time_key(*query.range.start()))
+                .bind(Json(&query.signals))
+                .bind(query.trace.map(TraceId::to_bytes))
+                .bind(Json(&query.resource))
+                .try_map(|row: SqliteRow| {
+                    let sequence = row.try_get("sequence")?;
+                    stored(&row, sequence).map_err(|source| sqlx::Error::ColumnDecode { index: format!("values of observation {sequence}"), source })
+                })
+                .fetch(readers)
+            })
+            .err_into()
+            .try_filter_map(async |mut record: Recorded| Ok(record.batch.select(query, record.received).then_some(record)))
     }
 
-    fn cutoff(&self, at: Timestamp) -> Timestamp { at.saturating_sub(SignedDuration::try_from(self.retention.age).unwrap_or(SignedDuration::MAX)).unwrap_or(Timestamp::MIN) }
+    pub async fn advance_alert(&self, identity: &str, through: Timestamp, firing: bool, payload: &str) -> Result<(), HistoryFailure> {
+        let (writer, _) = self.writable()?;
+        let mut transaction = writer.begin().await?;
+        sqlx::query(
+            "
+            INSERT INTO objective_notifications (identity, payload)
+            SELECT ?1, ?4 WHERE ?3 <> ifnull((SELECT iif(through < ?2, firing, ?3) FROM objective_state WHERE identity = ?1), FALSE);
+            INSERT INTO objective_state (identity, through, firing) VALUES (?1, ?2, ?3)
+            ON CONFLICT (identity) DO UPDATE SET through = excluded.through, firing = excluded.firing WHERE excluded.through > through;
+            ",
+        )
+        .bind(identity)
+        .bind(time_key(through))
+        .bind(firing)
+        .bind(payload)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn pending_alert(&self, identity: &str) -> Result<Option<Notification>, HistoryFailure> {
+        match self.readers() {
+            Some(readers) =>
+                Ok(sqlx::query_as("SELECT sequence, delivery, payload FROM objective_notifications WHERE identity = ? ORDER BY sequence LIMIT 1").bind(identity).fetch_optional(readers).await?),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn acknowledge_alert(&self, sequence: i64) -> Result<(), HistoryFailure> {
+        let (writer, _) = self.writable()?;
+        sqlx::query("DELETE FROM objective_notifications WHERE sequence = ?").bind(sequence).execute(writer).await?;
+        Ok(())
+    }
 }
 
-fn time_key(nanoseconds: i128) -> [u8; 16] { (nanoseconds ^ i128::MIN).to_be_bytes() }
+// --- [ROWS] -----------------------------------------------------------------------------
+
+fn time_key(at: Timestamp) -> [u8; 16] { (at.as_nanosecond() ^ i128::MIN).to_be_bytes() }
+
+fn stored(row: &SqliteRow, sequence: i64) -> Result<Recorded, BoxDynError> {
+    let received = Timestamp::from_nanosecond(i128::from_be_bytes(row.try_get("received")?) ^ i128::MIN)?;
+    let batch = Batch::decode(row.try_get::<Text<_>, _>("signal")?.0, row.try_get("payload")?)?;
+    Ok(Recorded { sequence, received, batch })
+}
 
 // --- [SELECTION] ------------------------------------------------------------------------
 
+fn measured(start: u64, end: u64, received: Timestamp) -> [Timestamp; 2] {
+    let start = timestamp(start).unwrap_or(received);
+    [start, timestamp(end).map_or(start, |end| end.max(start))]
+}
+
+fn prune<T>(items: &mut Vec<T>, keep: impl FnMut(&mut T) -> bool) -> bool {
+    items.retain_mut(keep);
+    !items.is_empty()
+}
+
 impl Batch {
-    fn extent(&self, received: Timestamp) -> Option<([u8; 16], [u8; 16])> {
-        let extrema = |extent: Option<(i128, i128)>, (start, end)| match extent {
-            None => Some((start, end)),
-            Some((first, last)) => Some((first.min(start), last.max(end))),
-        };
-        let moment = |time| (time, time);
-        let log_moment = |log| moment(Self::log_time(log, received).as_nanosecond());
-        let extent = match self {
-            Self::Traces(_) => self.spans().map(|(_, span)| (i128::from(span.start_time_unix_nano), i128::from(span.end_time_unix_nano.max(span.start_time_unix_nano)))).fold(None, extrema),
-            Self::Logs(_) => self.logs().map(|(_, log)| log_moment(log)).fold(None, extrema),
-            Self::Metrics(_) => self
-                .metric_data()
-                .fold(None, |extent, data| metrics_data!(data, measurement => measurement.data_points.iter().map(|point| moment(i128::from(point.time_unix_nano))).fold(extent, extrema))),
-        };
-        extent.map(|(first, last)| (time_key(first), time_key(last)))
+    fn extent(&self, received: Timestamp) -> Option<[Timestamp; 2]> {
+        let widen = |[first, last]: [Timestamp; 2], [start, end]: [Timestamp; 2]| [first.min(start), last.max(end)];
+        self.metric_data()
+            .filter_map(|data| metrics_data!(data, series => series.data_points.iter().map(|point| measured(point.time_unix_nano, point.time_unix_nano, received)).reduce(widen)))
+            .chain(self.logs().map(|(_, log)| [Self::log_time(log, received); 2]))
+            .chain(self.spans().map(|(_, span)| measured(span.start_time_unix_nano, span.end_time_unix_nano, received)))
+            .reduce(widen)
     }
 
-    fn select(&mut self, query: &Query, received: Timestamp) {
-        let range = query.range.start().as_nanosecond()..=query.range.end().as_nanosecond();
-        let time = |nanos| nanos != 0 && range.contains(&i128::from(nanos));
-        let trace = |trace: &[u8]| query.trace.is_none_or(|id| trace == id.to_bytes());
-        let resource = |resource: &Option<Resource>| query.resource.iter().all(|(name, value)| resource.as_ref().and_then(|resource| Self::attribute(&resource.attributes, name)) == Some(value));
-        macro_rules! retain {
-            ($groups:expr, $scopes:ident, $records:ident, $select:expr) => {
-                $groups.retain_mut(|group| {
-                    resource(&group.resource) && {
-                        group.$scopes.retain_mut(|scope| {
-                            scope.$records.retain_mut($select);
-                            !scope.$records.is_empty()
-                        });
-                        !group.$scopes.is_empty()
-                    }
-                })
-            };
-        }
+    fn select(&mut self, query: &Query, received: Timestamp) -> bool {
+        let within = |[start, end]: [Timestamp; 2]| start <= *query.range.end() && end >= *query.range.start();
+        let dated = |nanos| within(measured(nanos, nanos, received));
+        let traced = |trace: &[u8]| query.trace.is_none_or(|id| trace == id.to_bytes());
+        let described = |resource: Option<&Resource>| query.resource.iter().all(|(name, value)| resource.and_then(|resource| Self::attribute(&resource.attributes, name)) == Some(value));
         match self {
-            Self::Metrics(request) => retain!(request.resource_metrics, scope_metrics, metrics, |metric| {
-                metric.data.as_mut().is_some_and(|data| {
-                    metrics_data!(data, measurement => {
-                        measurement.data_points.retain_mut(|point| {
-                            time(point.time_unix_nano) && query.trace.is_none_or(|id| {
-                                point.exemplars.retain(|sample| sample.trace_id == id.to_bytes());
-                                !point.exemplars.is_empty()
+            Self::Metrics(request) => prune(&mut request.resource_metrics, |group| {
+                described(group.resource.as_ref())
+                    && prune(&mut group.scope_metrics, |scope| {
+                        prune(&mut scope.metrics, |metric| {
+                            metric.data.as_mut().is_some_and(|data| {
+                                metrics_data!(data, series => prune(&mut series.data_points, |point| {
+                                    dated(point.time_unix_nano) && (query.trace.is_none() || prune(&mut point.exemplars, |sample| traced(&sample.trace_id)))
+                                }), query.trace.is_none() && prune(&mut series.data_points, |point| dated(point.time_unix_nano)))
                             })
-                        });
-                        !measurement.data_points.is_empty()
-                    }, {
-                        measurement.data_points.retain(|point| query.trace.is_none() && time(point.time_unix_nano));
-                        !measurement.data_points.is_empty()
+                        })
                     })
-                })
             }),
-            Self::Logs(request) => retain!(request.resource_logs, scope_logs, log_records, |log| { query.range.contains(&Self::log_time(log, received)) && trace(&log.trace_id) }),
-            Self::Traces(request) => retain!(request.resource_spans, scope_spans, spans, |span| {
-                span.start_time_unix_nano != 0
-                    && i128::from(span.start_time_unix_nano) <= *range.end()
-                    && i128::from(span.end_time_unix_nano.max(span.start_time_unix_nano)) >= *range.start()
-                    && trace(&span.trace_id)
+            Self::Logs(request) => prune(&mut request.resource_logs, |group| {
+                described(group.resource.as_ref()) && prune(&mut group.scope_logs, |scope| prune(&mut scope.log_records, |log| within([Self::log_time(log, received); 2]) && traced(&log.trace_id)))
+            }),
+            Self::Traces(request) => prune(&mut request.resource_spans, |group| {
+                described(group.resource.as_ref())
+                    && prune(&mut group.scope_spans, |scope| prune(&mut scope.spans, |span| within(measured(span.start_time_unix_nano, span.end_time_unix_nano, received)) && traced(&span.trace_id)))
             }),
         }
     }

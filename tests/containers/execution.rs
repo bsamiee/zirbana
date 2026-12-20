@@ -1,23 +1,24 @@
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::nonpoison::Mutex;
 
+use bollard::models::{ContainerInspectResponse, Network, PortBinding};
 use nonempty_collections::NEVec;
-use bollard_stubs::models::{ContainerCreateBody, HostConfig, Network, PortBinding};
 use proptest::collection::vec;
 use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
+use serde_json::json;
 use tokio::runtime::Builder;
-use zirbana_deployment::execution::apply_containers;
-use zirbana_docker::container::Wanted;
-use zirbana_docker::rollout::{Change, ProjectObservation, Resource, Steps, planned};
+use zirbana_docker::container::wanted;
+use zirbana_docker::endpoint::Gateway;
+use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
 use zirbana_document::host::Os;
-use zirbana_image::acquisition::Image;
+use zirbana_image::acquisition::{Image, select_acquisitions};
 
-use super::{DIGEST, Failure, IMAGE, PROJECT, SEARCH, holding, labels, owned, row, search, tools, wanted_of};
+use super::{BRIDGE, DIGEST, Failure, IMAGE, NOW, PROJECT, SEARCH, owned, row, search, tools};
 
 #[derive(Debug, Clone, Copy)]
 enum Kind {
@@ -69,36 +70,24 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
     let stepped = Steps { prepared: built.next().unwrap_or_default(), cleared: built.next_back().unwrap_or_default(), waves: built.collect(), ..Steps::default() };
     let walk = Walk { planned, open: AtomicUsize::new(0), peak: AtomicUsize::new(0), stages: Mutex::new(Vec::new()), ended: Mutex::new(Vec::new()) };
     let contained = async |change| {
-        let marked = match change {
-            Change::Unchanged { name } | Change::Remove { name, .. } => Some(name),
-            Change::CreateNetwork(_)
-            | Change::RemoveNetwork { name: _, id: _ }
-            | Change::CreateVolume { name: _, body: _ }
-            | Change::Create(_)
-            | Change::Group(_)
-            | Change::Recreate { .. }
-            | Change::Start { .. }
-            | Change::Probe { .. }
-            | Change::Update { .. } => None,
+        let name = match change {
+            Change::Unchanged { name } | Change::Remove { name, .. } => name,
+            unexpected => panic!("unexpected effect in stage fixture: {unexpected:?}"),
         };
-        match marked.as_ref().and_then(|name| walk.planned.get(name)) {
-            None => Ok(()),
-            Some(&(step, kind)) => {
-                let open = walk.open.fetch_add(1, Ordering::SeqCst) + 1;
-                walk.peak.fetch_max(open, Ordering::SeqCst);
-                walk.stages.lock().push(step.stage);
-                tokio::task::yield_now().await;
-                walk.open.fetch_sub(1, Ordering::SeqCst);
-                walk.stages.lock().push(step.stage);
-                walk.ended.lock().push(step);
-                match kind {
-                    Kind::Failing => Err(NEVec::new(step)),
-                    Kind::Unchanged | Kind::Made => Ok(()),
-                }
-            }
+        let &(step, kind) = &walk.planned[&name];
+        let open = walk.open.fetch_add(1, Ordering::SeqCst) + 1;
+        walk.peak.fetch_max(open, Ordering::SeqCst);
+        walk.stages.lock().push(step.stage);
+        tokio::task::yield_now().await;
+        walk.open.fetch_sub(1, Ordering::SeqCst);
+        walk.stages.lock().push(step.stage);
+        walk.ended.lock().push(step);
+        match kind {
+            Kind::Failing => Err(NEVec::new(step)),
+            Kind::Unchanged | Kind::Made => Ok(()),
         }
     };
-    let outcome = Builder::new_current_thread().build()?.block_on(apply_containers(async |_: Image| Ok::<(), NEVec<Step>>(()), contained, bound, Vec::new(), stepped));
+    let outcome = Builder::new_current_thread().build()?.block_on(stepped.apply(async |_: Image| Ok::<(), NEVec<Step>>(()), contained, bound, Vec::new(), Image::selector));
     let Walk { planned: _, open: _, peak, stages, ended } = walk;
     let mut ended = ended.into_inner();
     ended.sort_unstable();
@@ -143,69 +132,111 @@ proptest! {
         let failures = ran.filter_map(|(step, kind)| match kind {
             Kind::Failing => Some(*step),
             Kind::Made | Kind::Unchanged => None,
-        }).collect::<BTreeSet<_>>();
-        let expected = if failures.is_empty() { Ok(()) } else { Err(failures) };
+        }).collect::<Vec<_>>();
+        let mut recorded = outcome.err().into_iter().flatten().collect::<Vec<_>>();
+        recorded.sort_unstable();
         prop_assert_eq!(
-            (outcome.map_err(|refused| refused.into_iter().collect::<BTreeSet<_>>()), ended),
-            (expected, carried.collect::<Vec<_>>()),
+            (recorded, ended),
+            (failures, carried.collect::<Vec<_>>()),
             "failures of the attempted changes and changes carried out, under a bound of {} over {:?}", bound, plan
         );
     }
 }
 
 #[rstest]
-#[case::pull_fails(Some("registry refused candidate"))]
-#[case::pull_succeeds(None)]
+#[case::pull_fails(Some("registry refused candidate"), None, None, &["registry refused candidate"])]
+#[case::release_and_sibling_fail(None, Some("could not retire predecessor"), Some("worker could not start"), &["could not retire predecessor", "worker could not start"])]
+#[case::pull_succeeds(None, None, None, &[])]
 #[tokio::test]
-async fn published_port_is_released_only_for_an_available_replacement(#[case] failure: Option<&'static str>) -> Result<(), Failure> {
+async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
+    #[case] pull_failure: Option<&'static str>,
+    #[case] release_failure: Option<&'static str>,
+    #[case] worker_failure: Option<&'static str>,
+    #[case] failures: &[&str],
+) -> Result<(), Failure> {
     let old = "zirbana.tools.local.old-search";
+    let old_id = "137093b4cf69";
+    let datagrams = "zirbana.tools.local.old-datagrams";
+    let datagrams_id = "8430a0d7bc7e";
     let sibling = "zirbana.tools.local.worker";
     let image = Image::from_reference(IMAGE, DIGEST);
-    let target = search("", Os::Linux)?;
+    let mut target = search("", Os::Linux)?;
     let provision = Image::from_reference("docker.io/library/alpine:3.24", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-    let worker = wanted_of(&row("worker", "", Os::Linux)?, Os::Linux, &[], &BTreeMap::new())?;
-    let worker = Wanted { body: ContainerCreateBody { image: Some(provision.name.clone()), ..worker.body }, image: provision.selector(), ..worker };
+    let project = tools()?;
+    let worker = wanted(&project, &row("worker", "", Os::Linux)?, Gateway::Bridge(BRIDGE.into()), &provision.selector(), NOW, &[], &BTreeMap::new())?;
     let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some("49160".to_owned()) };
-    let target = Wanted {
-        body: ContainerCreateBody {
-            host_config: Some(HostConfig { port_bindings: Some(HashMap::from([("7700/tcp".to_owned(), Some(vec![binding]))])), ..target.body.host_config.unwrap_or_default() }),
-            ..target.body
-        },
-        ..target
-    };
-    let held = holding(&Wanted { name: old.to_owned(), ..target.clone() });
+    target.configure(|body| body.host_config.get_or_insert_default().port_bindings = Some(HashMap::from([("7700/tcp".to_owned(), Some(vec![binding]))])))?;
+    let held = serde_json::from_value::<Vec<ContainerInspectResponse>>(json!([{
+        "Id": old_id,
+        "Name": format!("/{old}"),
+        "State": {"Running":true},
+        "Config": {"Labels": {"zirbana.project": PROJECT}},
+        "HostConfig": {"PortBindings": {"9900/tcp":[{"HostIp":"","HostPort":""}]}},
+        "NetworkSettings": {"Ports": {"9900/tcp":[{"HostIp":"0.0.0.0","HostPort":"49160"}]}}
+    }, {
+        "Id": datagrams_id,
+        "Name": format!("/{datagrams}"),
+        "State": {"Running":true},
+        "Config": {"Labels": {"zirbana.project": PROJECT}},
+        "HostConfig": {"PortBindings": {"9900/udp":[{"HostIp":"","HostPort":""}]}},
+        "NetworkSettings": {"Ports": {"9900/udp":[{"HostIp":"0.0.0.0","HostPort":"49160"}]}}
+    }]))?;
     let (departing, free) = ("search-retired-bridge", "unused-bridge");
     let observed = ProjectObservation {
-        containers: vec![held],
-        networks: [departing, free].into_iter().map(|name| Network {
-            name: Some(name.to_owned()), id: Some(format!("id-{name}")), labels: Some(labels([("zirbana.project", PROJECT)])), ..Network::default()
-        }).chain([owned()]).collect(),
-        network_members: BTreeMap::from([(format!("id-{departing}"), BTreeSet::from([format!("id-{old}")])), (format!("id-{free}"), BTreeSet::new())]),
+        containers: held,
+        networks: [departing, free]
+            .into_iter()
+            .map(|name| Network { name: Some(name.to_owned()), id: Some(format!("id-{name}")), ..owned() })
+            .chain([owned()])
+            .collect(),
+        network_members: BTreeMap::from([
+            (format!("id-{departing}"), BTreeSet::from([old_id.to_owned()])),
+            (format!("id-{free}"), BTreeSet::from([datagrams_id.to_owned()])),
+        ]),
         ..ProjectObservation::default()
     };
-    let steps = planned(&tools()?, &[target, worker], &[], &observed)?;
+    let steps = planned(&project, &[target, worker], &[], &observed)?;
+    let acquisitions = select_acquisitions(&steps, [&image, &provision]);
     let pulls = RefCell::new(Vec::new());
     let changes = RefCell::new(Vec::new());
-    let outcome: Result<(), NEVec<&str>> = apply_containers(
+    let outcome: Result<(), NEVec<&str>> = steps.apply(
         async |image: Image| {
-            pulls.borrow_mut().push(image.name.clone());
-            failure.filter(|_| image.name == IMAGE).map_or(Ok(()), |reason| Err(NEVec::new(reason)))
+            pulls.borrow_mut().push((image.name.clone(), image.digest.to_string()));
+            pull_failure.filter(|_| image.name == IMAGE).map_or(Ok(()), |reason| Err(NEVec::new(reason)))
         },
         async |change: Change| {
-            changes.borrow_mut().push((pulls.borrow().len(), change.resource()));
-            Ok::<_, NEVec<&'static str>>(())
+            let (operation, name, subject) = match change {
+                Change::Remove { name, id } => ("remove", name, id),
+                Change::Create(wanted) => ("create", wanted.name, wanted.image.name),
+                Change::RemoveNetwork { name, id } => ("remove bridge", name, id),
+                unexpected => panic!("unexpected Docker operation {unexpected:?}"),
+            };
+            let failure = match (operation, name.as_str(), subject.as_str()) {
+                ("remove", _, id) if id == old_id => release_failure,
+                ("create", name, _) if name == sibling => worker_failure,
+                _ => None,
+            };
+            changes.borrow_mut().push((pulls.borrow().len(), operation, name, subject));
+            failure.map_or(Ok(()), |reason| Err(NEVec::new(reason)))
         },
         NonZero::<usize>::MIN,
-        vec![image, provision],
-        steps,
-    ).await;
-    let container = |name: &str| Resource::Container(name.to_owned());
-    let network = |name: &str| Resource::Network(name.to_owned());
-    let expected = match failure {
-        Some(_) => vec![container(sibling), network(free)],
-        None => vec![container(old), container(SEARCH), container(sibling), network(departing), network(free)],
-    };
-    assert_eq!(pulls.into_inner(), [IMAGE, "docker.io/library/alpine:3.24"]);
-    assert_eq!((outcome, changes.into_inner()), (failure.map_or(Ok(()), |reason| Err(NEVec::new(reason))), expected.into_iter().map(|change| (2, change)).collect::<Vec<_>>()));
+        acquisitions,
+        Image::selector,
+    )
+    .await;
+    let retire = pull_failure.is_none().then_some(("remove", old, old_id));
+    let promoted = (pull_failure.is_none() && release_failure.is_none()).then_some((("create", SEARCH, IMAGE), ("remove bridge", departing, "id-search-retired-bridge")));
+    let expected = [("remove", datagrams, datagrams_id)]
+        .into_iter()
+        .chain(retire)
+        .chain(promoted.map(|(create, _)| create))
+        .chain([("create", sibling, provision.name.as_str())])
+        .chain(promoted.map(|(_, clear)| clear))
+        .chain([("remove bridge", free, "id-unused-bridge")]);
+    let mut pulls = pulls.into_inner();
+    pulls.sort_unstable();
+    assert_eq!(pulls, [(&provision.name, &provision.digest), (&image.name, &image.digest)].map(|(name, digest)| (name.clone(), digest.to_string())));
+    assert_eq!(outcome.err().map_or_default(Vec::from).as_slice(), failures);
+    assert_eq!(changes.into_inner(), expected.into_iter().map(|(action, name, subject)| (2, action, name.to_owned(), subject.to_owned())).collect::<Vec<_>>());
     Ok(())
 }

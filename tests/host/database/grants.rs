@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::{env, io};
@@ -10,15 +11,17 @@ use nonempty_collections::NEVec;
 use serde_json::json;
 use sqlx::{Connection, PgConnection};
 use tokio::process::Command;
-use zirbana_deployment::error::DriverError;
-use zirbana_deployment::shares::{SharePlan, ShareRequests, apply_shares, plan_shares};
-use zirbana_docker::error::DockerError;
+use tokio::time::{sleep, timeout};
+use zirbana_deployment::DriverError;
+use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
+use zirbana_docker::DockerError;
 use zirbana_docker::project::project;
 use zirbana_document::catalog::postgres::{Extension, Setting};
+use zirbana_document::error::Subject;
 use zirbana_document::identity::Owner;
 use zirbana_document::names::Name;
 use zirbana_document::secret::Generated;
-use zirbana_shares::error::SharesError;
+use zirbana_shares::error::ShareFailure;
 use zirbana_shares::postgres::structure::{Declaration, SchemaRisk, Structure, read};
 use zirbana_shares::postgres::{Change, Desired, Plan, Target};
 use zirbana_state::record::{CredentialKind, Instance};
@@ -71,7 +74,7 @@ impl Share {
 
 async fn proposal(case: &Started, shares: &[&Share]) -> Result<SharePlan, NEVec<DriverError>> {
     let requests = ShareRequests::Postgres(shares.iter().map(|share| share.desired()).collect());
-    plan_shares(requests, &case.docker, &case.project, &case.instance, &case.held, NonZero::<usize>::MIN).await
+    shares::plan(requests, &case.docker, &case.project, &case.instance, &case.held, NonZero::<usize>::MIN).await
 }
 
 fn changes(plan: &SharePlan) -> &Plan {
@@ -80,7 +83,7 @@ fn changes(plan: &SharePlan) -> &Plan {
 }
 
 async fn reconcile(case: &Started, plan: &SharePlan) -> Result<BTreeSet<String>, io::Error> {
-    apply_shares(&case.docker, &case.project, &case.instance, &case.held, plan).await.map_err(|errors| io::Error::other(format!("{errors:?}")))
+    shares::apply(&case.docker, &case.project, &case.instance, &case.held, plan).await.map_err(|errors| io::Error::other(format!("{errors:?}")))
 }
 
 fn drivers(errors: NEVec<DriverError>) -> io::Error { io::Error::other(format!("{errors:?}")) }
@@ -185,13 +188,14 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let limit = sqlx::query_scalar::<_, i32>("SELECT rolconnlimit FROM pg_roles WHERE rolname = 'shop_db'").fetch_one(&mut admin).await?;
     let direct = i32::try_from(shop.replicas)? + 1;
     assert!(limit > direct, "the role needs simultaneous direct and pooled sessions");
-    let (pooled, backends): (Vec<_>, BTreeSet<_>) = tokio::time::timeout(
-        core::time::Duration::from_secs(20),
+    let backend_pid = "SELECT pg_backend_pid()";
+    let (pooled, backends): (Vec<_>, BTreeSet<_>) = timeout(
+        Duration::from_secs(20),
         stream::iter(0..limit - direct)
             .then(async |_| {
                 let mut client = login(address.pooler, SHOP, key, SHOP).await?;
                 sqlx::query("BEGIN").execute(&mut client).await?;
-                let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut client).await?;
+                let pid = sqlx::query_scalar::<_, i32>(backend_pid).fetch_one(&mut client).await?;
                 Ok::<_, sqlx::Error>((client, pid))
             })
             .try_collect::<Vec<_>>(),
@@ -199,15 +203,35 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     .await??
     .into_iter()
     .unzip();
-    let opened = stream::iter(0..direct).then(async |_| login(address.server, SHOP, key, SHOP).await).try_collect::<Vec<_>>().await?;
+    let mut opened = stream::iter(0..direct)
+        .then(async |_| {
+            let mut client = login(address.server, SHOP, key, SHOP).await?;
+            let pid = sqlx::query_scalar::<_, i32>(backend_pid).fetch_one(&mut client).await?;
+            Ok::<_, sqlx::Error>((client, pid))
+        })
+        .try_collect::<Vec<_>>()
+        .await?;
     let past = sqlstate(login(address.server, SHOP, key, SHOP).await)?;
-    let counted = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE usename = 'shop_db'").fetch_one(&mut admin).await?;
-    assert_eq!((backends.len(), counted, past.as_deref()), (usize::try_from(limit - direct)?, i64::from(limit), Some("53300")));
-    stream::iter(pooled.into_iter().chain(opened)).then(async |session| session.close().await).try_collect::<()>().await?;
+    let watched = "SELECT pid FROM pg_stat_activity WHERE usename = 'shop_db'";
+    let active = sqlx::query_scalar::<_, i32>(watched).fetch_all(&mut admin).await?.into_iter().collect::<BTreeSet<_>>();
+    let held = backends.iter().copied().chain(opened.iter().map(|(_, pid)| *pid)).collect::<BTreeSet<_>>();
+    assert_eq!((active.len(), active, past.as_deref()), (usize::try_from(limit)?, held, Some("53300")));
+    let (closed, pid) = opened.pop().ok_or_else(|| io::Error::other("no direct connection to release"))?;
+    closed.close().await?;
+    let live = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)";
+    timeout(Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, bool>(live).bind(pid).fetch_one(&mut admin).await? {
+            sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<(), sqlx::Error>(())
+    })
+    .await??;
+    let mut replacement = login(address.server, SHOP, key, SHOP).await?;
+    assert_eq!(sqlx::query_scalar::<_, i32>("SELECT amount FROM sale").fetch_one(&mut replacement).await?, 19);
+    stream::iter(pooled.into_iter().chain(opened.into_iter().map(|(client, _)| client)).chain([replacement])).then(async |session| session.close().await).try_collect::<()>().await?;
 
     let mut previous = login(address.server, PORTFOLIO, case.credential(PORTFOLIO)?, PORTFOLIO).await?;
     let previous_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut previous).await?;
-    let live = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)";
     assert!(sqlx::query_scalar::<_, bool>(live).bind(previous_pid).fetch_one(&mut admin).await?);
     let retire = proposal(&case, &[&shop]).await.map_err(drivers)?;
     assert_eq!(
@@ -222,11 +246,13 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
         ["portfolio_db", "portfolio_db_owner", "portfolio_db_read"]
     );
     assert!(reconcile(&case, &retire).await?.is_empty());
-    let retired = sqlstate(login(address.pooler, PORTFOLIO, case.credential(PORTFOLIO)?, PORTFOLIO).await)?;
-    assert_eq!(retired.as_deref(), Some("08P01"));
-    tokio::time::timeout(core::time::Duration::from_secs(5), async {
+    let password = case.credential(PORTFOLIO)?;
+    let retired_pool = sqlstate(login(address.pooler, PORTFOLIO, password, PORTFOLIO).await)?;
+    let retired_direct = sqlstate(login(address.server, PORTFOLIO, password, PORTFOLIO).await)?;
+    assert_eq!((retired_pool.as_deref(), retired_direct.as_deref()), (Some("08P01"), Some("28000")));
+    timeout(Duration::from_secs(5), async {
         while sqlx::query_scalar::<_, bool>(live).bind(previous_pid).fetch_one(&mut admin).await? {
-            tokio::task::yield_now().await;
+            sleep(Duration::from_millis(25)).await;
         }
         Ok::<(), sqlx::Error>(())
     })
@@ -276,7 +302,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let declined = proposal(&case, &[&portfolio, &shop]).await;
     assert_matches!(
         declined.as_ref().err().map(NEVec::split_first),
-        Some((DriverError::Shares(SharesError::SchemaHazards { database, hazards }), []))
+        Some((DriverError::Shares(ShareFailure::SchemaHazards { database, hazards }), []))
             if database == PORTFOLIO && hazards.iter().any(|hazard| hazard.kind == SchemaRisk::DropColumn) && hazards.iter().any(|hazard| hazard.kind == SchemaRisk::DropSchema)
     );
     assert_eq!(sqlx::query_as::<_, (String, String, bool)>(saved).fetch_one(&mut schema).await?, data);
@@ -304,9 +330,9 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
         let record = record.into_string().map_err(|_| io::Error::other("invalid UTF-8 in database test input"))?;
         let (backend, held) = zirbana_document::wire::read::<(Name, Instance)>(record.as_bytes())?;
         let (docker, local) = (local_docker().await?, project(&backend, &Name::try_new("local")?));
-        let plan = plan_shares(ShareRequests::Postgres(vec![repaired.desired()]), &docker, &local, &Name::try_new("postgres")?, &held, NonZero::<usize>::MIN).await;
+        let plan = shares::plan(ShareRequests::Postgres(vec![repaired.desired()]), &docker, &local, &Name::try_new("postgres")?, &held, NonZero::<usize>::MIN).await;
         match env::var_os("PGOPTIONS") {
-            Some(_) => assert_matches!(plan.as_ref().err().map(NEVec::split_first), Some((DriverError::Shares(SharesError::Options), []))),
+            Some(_) => assert_matches!(plan.as_ref().err().map(NEVec::split_first), Some((DriverError::Shares(ShareFailure::Options), []))),
             None => assert_eq!(changes(&plan.map_err(drivers)?), &Plan::default()),
         }
         return Ok(());
@@ -316,7 +342,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
         begun("host-folder", [(BLOG, &broken.extensions)], [("blog_db", CredentialKind::Migrated), ("blog_db_read", CredentialKind::Login)].map(|(role, kind)| (role.to_owned(), kind)).into()).await?;
     let address = case.address()?;
     let first = proposal(&case, &[&broken]).await.map_err(drivers)?;
-    let result = apply_shares(&case.docker, &case.project, &case.instance, &case.held, &first).await;
+    let result = shares::apply(&case.docker, &case.project, &case.instance, &case.held, &first).await;
     assert_matches!(
         result.as_ref().err().map(NEVec::split_first),
         Some((DriverError::Docker(DockerError::Exited { command, status: 3, said, .. }), [])) if command == "psql" && said.contains("type \"nonexistent_type\" does not exist")
@@ -358,23 +384,28 @@ async fn an_unavailable_login_blocks_its_database_and_retry_keeps_the_other_data
     let address = case.address()?;
     let wanted = [shop.desired(), blog.desired()];
     let held = claims.into_iter().collect();
-    let bound = NonZero::<usize>::MIN;
-    let credentials = claims.into_iter().map(|role| Ok::<_, SharesError>((role.to_owned(), case.credential(role)?))).collect::<Result<_, _>>()?;
-    let observe = async || zirbana_shares::postgres::server::observe(address, &wanted, &held, &credentials, bound, 1024).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
+    let bound = NonZero::<usize>::new(wanted.len()).unwrap_or(NonZero::MIN);
+    let credentials = claims.into_iter().map(|role| Ok::<_, ShareFailure>((role.to_owned(), case.credential(role)?))).collect::<Result<_, _>>()?;
+    let observe = async || zirbana_shares::postgres::server::observe(address, &wanted, &held, &credentials, bound, 1024, None).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
     let initial = observe().await?;
-    let first = zirbana_shares::postgres::plan(&wanted, &initial, None, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+    let first = zirbana_shares::postgres::plan(&wanted, &initial, None, bound, &Subject::Local).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let missing = "blog_db_read";
-    let receipts = zirbana_shares::postgres::server::apply(address, &first.steps, &|role| match role {
-        "blog_db_read" => Err(SharesError::Keyless { instance: case.instance.clone(), share: role.to_owned(), word: Generated::Password }),
-        _ => case.credential(role),
-    })
+    let receipts = zirbana_shares::postgres::server::apply(
+        address,
+        &first.steps,
+        &|role| match role {
+            "blog_db_read" => Err(ShareFailure::Keyless { instance: case.instance.clone(), share: role.to_owned(), word: Generated::Password }),
+            _ => case.credential(role),
+        },
+        bound,
+    )
     .await;
     assert_matches!(
         receipts.get(&Target::Role(missing)),
         Some(zirbana_shares::postgres::Applied { completed, interruption: Some(zirbana_shares::postgres::Interruption::Failed { operation: Change::CreateRole { role }, error }) })
             if completed.is_empty() && role == missing && matches!(
                 error.split_first(),
-                (SharesError::Keyless { instance, share, word: Generated::Password }, []) if instance == &case.instance && share == missing
+                (ShareFailure::Keyless { instance, share, word: Generated::Password }, []) if instance == &case.instance && share == missing
             )
     );
     assert_matches!(
@@ -396,10 +427,13 @@ async fn an_unavailable_login_blocks_its_database_and_retry_keeps_the_other_data
     let retry_basis = observe().await?;
     assert!(retry_basis.shares.get(BLOG).is_some_and(|share| share.database.is_none()));
     assert!(retry_basis.shares.get(SHOP).is_some_and(|share| share.database.is_some()));
-    let retry = zirbana_shares::postgres::plan(&wanted, &retry_basis, None, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+    let retry = zirbana_shares::postgres::plan(&wanted, &retry_basis, None, bound, &Subject::Local).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     assert!(retry.steps.iter().all(|step| matches!(step.target(), Target::Role("blog_db_read") | Target::Database(BLOG))), "{retry:?}");
-    let applied = zirbana_shares::postgres::server::apply(address, &retry.steps, &|role| case.credential(role)).await;
-    assert!(applied.values().all(|outcome| outcome.interruption.is_none()), "{applied:?}");
+    let applied = zirbana_shares::postgres::server::apply(address, &retry.steps, &|role| case.credential(role), bound).await;
+    assert_matches!(applied.get(&Target::Role(missing)), Some(outcome) if outcome.interruption.is_none()
+        && matches!(&outcome.completed[..], [Change::CreateRole { role }, ..] if role == missing));
+    assert_matches!(applied.get(&Target::Database(BLOG)), Some(outcome) if outcome.interruption.is_none()
+        && outcome.completed.iter().any(|change| matches!(change, Change::CreateDatabase { name, owner } if name == BLOG && owner == BLOG)));
     let mut blog = login(address.server, missing, case.credential(missing)?, BLOG).await?;
     assert_eq!(current(&mut blog).await?, (missing.to_owned(), BLOG.to_owned(), "0".to_owned()));
     assert_eq!(sqlx::query_scalar::<_, String>(identity).fetch_one(&mut shop).await?, original);

@@ -52,3 +52,7 @@ $$;
 create or replace function zirbana.digest(queue text, id uuid, event text, key text, delay interval, message json, headers jsonb) returns bytea language sql immutable as $$
     select sha256(convert_to(jsonb_build_array(digest.queue, digest.id, digest.event, digest.key, digest.delay, digest.message::jsonb, digest.headers)::text, 'UTF8'))
 $$;
+
+create or replace function zirbana.notify() returns void language sql as $$
+    select pg_notify('zirbana_work', '')
+$$;

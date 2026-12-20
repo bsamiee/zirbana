@@ -1,8 +1,10 @@
 use rstest::rstest;
 use zirbana_document::error::{By, Field, Refusal, Rule, Subject};
 use zirbana_document::identity::{Kind, ZoneId};
+use zirbana_document::machine::{ExistingPolicy, ProviderLocation, Server};
+use zirbana_document::names::Name;
 
-use crate::document::{assert_refusals, assert_refused_at, checked, thing};
+use crate::document::{assert_refusals, assert_refused_at, checked, project, thing};
 
 fn backend(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio",{fields}}}"#) }
 
@@ -43,7 +45,7 @@ fn malformed_provider_declaration_reports_its_tag_and_cause(#[case] document: &s
 #[case::domain_without_its_kind("example.com")]
 #[case::kind_of_a_machine("machine:example.com")]
 #[case::domain_refused("zone:Example.com")]
-fn zone_identity_not_written_zone_and_a_domain_is_refused_whole(#[case] zone: &str) {
+fn zone_identity_refuses_an_invalid_kind_or_domain(#[case] zone: &str) {
     assert_eq!(zone.parse::<ZoneId>().map(|_| ()), Err(Refusal::Value { rule: Rule::Zone, found: zone.to_owned() }), "zone: {zone:?}");
 }
 
@@ -70,5 +72,54 @@ fn backups_require_their_own_destination_even_when_apps_use_object_storage() -> 
         Refusal::Unhonored { subject: Box::new(thing(Kind::Environment, "missing")?), field: Field::BackupPolicy, by: By::BackupDestination, within: Box::new(Subject::Backend) },
     ];
     assert_refusals(&text, checked, &want, "one bucket at the state endpoint, the same name at a separate endpoint, and a schedule without a destination");
+    Ok(())
+}
+
+#[test]
+fn a_provider_offer_an_existing_server_and_a_purchase_have_distinct_operations() -> Result<(), Box<dyn core::error::Error>> {
+    let declaration = production(
+        r#""machines":[
+        {"id":"machine:quote","capacity":{"digitalocean.server":{"size":"s-2vcpu-4gb","credential":"CATALOG"}}},
+        {"id":"machine:find","capacity":{"digitalocean.server":{"size":"s-2vcpu-4gb","region":"nyc3","credential":"OWNED"}},
+         "server":{"existing":{"id":"57259","user":"deployer","port":2222,"private":true,"policy":"adopt"}}},
+        {"id":"machine:buy","capacity":{"digitalocean.server":{"size":"s-2vcpu-4gb","region":"sfo3","credential":"PURCHASE"}},
+         "server":{"digitalocean.droplet":{"image":"ubuntu-26-04-x64","ipv6":true}}}
+    ]"#,
+    );
+    let project = project(&declaration)?;
+    let environment = project.environment(&Name::try_new("production")?).ok_or("production")?;
+    let got = environment
+        .machines
+        .iter()
+        .map(|machine| {
+            let provider = machine.capacity.provider_scope().map(|scope| (scope.location, scope.credential.map(AsRef::as_ref)));
+            let existing = match machine.server.as_ref() {
+                Some(Server::Existing { id, policy, .. }) => Some((id.as_str(), *policy)),
+                _ => None,
+            };
+            let purchase = match machine.provisioning() {
+                Some(Server::Droplet { image, ipv6, .. }) => Some((image.as_str(), *ipv6)),
+                _ => None,
+            };
+            let connection = machine.server_connection().map(|ssh| (ssh.user.as_ref().to_string(), ssh.port.get(), ssh.private));
+            (machine.id.name().as_ref(), provider, existing, purchase, connection, machine.uses_ssh())
+        })
+        .collect::<Vec<_>>();
+    let account = |region, credential| Some((ProviderLocation::Digitalocean { region }, Some(credential)));
+    assert_eq!(
+        got,
+        [
+            ("quote", account(None, "CATALOG"), None, None, None, false),
+            ("find", account(Some("nyc3"), "OWNED"), Some(("57259", ExistingPolicy::Adopt)), None, Some(("deployer".to_owned(), 2222, true)), true),
+            ("buy", account(Some("sfo3"), "PURCHASE"), None, Some(("ubuntu-26-04-x64", true)), Some(("root".to_owned(), 22, false)), true),
+        ]
+    );
+    let mismatched = declaration.replace(r#""region":"sfo3","#, "");
+    assert_refusals(
+        &mismatched,
+        checked,
+        &[Refusal::Unhonored { subject: Box::new(thing(Kind::Machine, "buy")?), field: Field::Server, by: By::Region, within: Box::new(thing(Kind::Environment, "production")?) }],
+        "the catalog can search all regions and a purchase requires one",
+    );
     Ok(())
 }

@@ -1,6 +1,7 @@
 mod bucket;
 mod environment;
 mod files;
+mod journal;
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::{NonZero, TryFromIntError};
@@ -21,7 +22,9 @@ use zirbana_document::error::Refusal;
 use zirbana_document::names::Name;
 use zirbana_document::secret::Generated;
 use zirbana_document::wire::read;
-use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, Lost, OwnershipConflict, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
+use zirbana_state::record::{
+    CredentialKind, CredentialRequest, Instance, Lost, OwnershipConflict, Record, Replaced, ShareCredentials, VolumeObservation, assign_ports, draw_credentials, draw_secrets,
+};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -219,6 +222,11 @@ fn a_share_keeps_each_secret_it_holds_and_draws_each_secret_its_ask_lacks() -> R
         ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[], vec![("portfolio_cache", ShareCredentials::Login { password: ONE.into() })])?),
     ])?;
     let asked = [("portfolio", CredentialKind::Migrated), ("shop", CredentialKind::Login), ("shop_owner", CredentialKind::Login), ("notes", CredentialKind::Migrated), ("files", CredentialKind::Key)];
+    assert_eq!(
+        held.instances.get(&postgres).and_then(|instance| instance.share_secret("shop_owner", Generated::Password)).map(ExposeSecret::expose_secret),
+        Some(ONE),
+        "an app's old owner login works before the record is updated"
+    );
     let after = draw_credentials(held.clone(), &postgres, asked, StdRng::seed_from_u64(286));
     let shares = after.instances.get(&postgres).map_or_default(|kept| kept.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share))).collect::<BTreeMap<_, _>>());
     let got = |spelling: &str| shares.get(spelling).map(|(holds, texts)| (*holds, texts.as_slice()));
@@ -235,28 +243,24 @@ fn a_share_keeps_each_secret_it_holds_and_draws_each_secret_its_ask_lacks() -> R
 
 // --- [PORTED]
 
-fn unheld() -> io::Result<NonZero<u16>> {
-    let free = |port: NonZero<u16>| [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].into_iter().all(|address| TcpListener::bind((address, port.get())).is_ok());
-    iter::repeat_with(|| TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr())
-        .find_map(|address| address.map(|bound| NonZero::new(bound.port()).filter(|&port| free(port))).transpose())
-        .ok_or(io::ErrorKind::AddrNotAvailable)?
-}
-
 #[test]
 fn every_wanted_port_takes_one_loopback_port_of_its_own() -> Result<(), Failure> {
     let owner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let was = NonZero::<u16>::try_from(owner.local_addr()?.port())?;
     let names = [Name::try_new("blog")?, Name::try_new("shop")?];
     let containers = [NonZero::<u16>::try_from(8000)?, NonZero::try_from(8443)?, NonZero::try_from(9090)?];
-    let [first, _] = &names;
+    let [first, second] = &names;
     let [container, ..] = containers;
-    let held = record([(first.as_ref(), instance(&[], &[(container.get(), was.get())], vec![])?)])?;
+    let prior = instance(&[], &[(container.get(), was.get())], vec![])?;
+    let held = record([(first.as_ref(), prior.clone()), (second.as_ref(), prior)])?;
     let wanted = names.iter().flat_map(|name| containers.iter().map(move |&port| (name, port))).collect::<Vec<_>>();
     let (after, replaced) = assign_ports(held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::from([was]), &BTreeSet::new())?;
     let ports = after.instances.iter().flat_map(|(name, kept)| kept.ports.iter().map(move |(&port, &loopback)| ((name, port), loopback))).collect::<BTreeMap<_, _>>();
     assert_eq!(ports.keys().copied().collect::<BTreeSet<_>>(), wanted.into_iter().collect::<BTreeSet<_>>(), "both apps get every requested port despite asking twice");
     assert_eq!(ports.values().collect::<BTreeSet<_>>().len(), ports.len(), "each publisher gets a distinct loopback port");
-    assert_eq!((ports.get(&(first, container)), replaced), (Some(&was), BTreeSet::new()), "the project's active publisher keeps its port");
+    assert_eq!(ports.iter().filter(|((_, port), bound)| *port == container && **bound == was).count(), 1, "one existing publisher keeps the contested port");
+    let displaced = names.iter().filter(|&name| ports.get(&(name, container)) != Some(&was)).cloned();
+    assert_eq!(replaced, displaced.map(|instance| Replaced { instance, port: container, was }).collect(), "the duplicate assignment identifies the displaced publisher");
     Ok(())
 }
 
@@ -284,10 +288,11 @@ fn a_kept_port_another_process_holds_is_replaced_where_its_instance_is_wanted(
 }
 
 #[test]
-fn a_kept_port_docker_refused_is_replaced_though_its_bind_would_pass() -> Result<(), Failure> {
-    let (was, postgres, server) = (unheld()?, Name::try_new("postgres")?, NonZero::<u16>::try_from(5432)?);
+fn a_docker_refusal_overrides_an_existing_publisher() -> Result<(), Failure> {
+    let publisher = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let (was, postgres, server) = (NonZero::try_from(publisher.local_addr()?.port())?, Name::try_new("postgres")?, NonZero::<u16>::try_from(5432)?);
     let held = record([("postgres", instance(&[], &[(server.get(), was.get())], vec![])?)])?;
-    let (after, replaced) = assign_ports(held, [(&postgres, server)], &BTreeSet::new(), &BTreeSet::from([was]))?;
+    let (after, replaced) = assign_ports(held, [(&postgres, server)], &BTreeSet::from([was]), &BTreeSet::from([was]))?;
     let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
     assert_matches!(now, Some(assigned) if assigned != was, "a new loopback port replaces the one Docker refused");
     assert_eq!(replaced, BTreeSet::from([Replaced { instance: postgres, port: server, was }]), "the refusal records the actual replaced binding");
@@ -303,14 +308,19 @@ fn retained_volume_identity_requires_the_same_observed_creation_time() {
     let replacement = jiff::Timestamp::constant(1_795_593_018, 0);
     let initialized = Instance { volume_created_at: Some(expected), system_identifier: Some(7769), ..Instance::default() };
     let legacy = Instance { system_identifier: initialized.system_identifier, ..Instance::default() };
+    let interrupted = Instance { volume_created_at: Some(expected), ..Instance::default() };
+    let present = |created_at| VolumeObservation::Present { created_at };
+    let missing = || Some(OwnershipConflict::VolumeMissing { volume: volume.clone() });
     let distinct = [
-        (&initialized, Some(Some(expected)), None),
-        (&initialized, Some(Some(replacement)), Some(OwnershipConflict::VolumeReplaced { volume: volume.clone(), expected, observed: replacement })),
-        (&initialized, Some(None), Some(OwnershipConflict::VolumeUnobserved { volume: volume.clone(), expected })),
-        (&initialized, None, Some(OwnershipConflict::VolumeMissing { volume: volume.clone() })),
-        (&legacy, None, Some(OwnershipConflict::VolumeMissing { volume: volume.clone() })),
-        (&legacy, Some(None), None),
-        (&Instance::default(), None, None),
+        (&initialized, present(Some(expected)), None),
+        (&initialized, present(Some(replacement)), Some(OwnershipConflict::VolumeReplaced { volume: volume.clone(), expected, observed: replacement })),
+        (&initialized, present(None), Some(OwnershipConflict::VolumeUnobserved { volume: volume.clone(), expected })),
+        (&initialized, VolumeObservation::Missing, missing()),
+        (&legacy, VolumeObservation::Missing, missing()),
+        (&legacy, present(None), None),
+        (&interrupted, VolumeObservation::Missing, missing()),
+        (&interrupted, present(Some(expected)), None),
+        (&Instance::default(), VolumeObservation::Missing, None),
     ];
     distinct.into_iter().for_each(|(instance, observed, want)| {
         assert_eq!(instance.volume_conflict(&volume, observed), want, "recorded creation {:?}, cluster identity {:?}, observed {observed:?}", instance.volume_created_at, instance.system_identifier);

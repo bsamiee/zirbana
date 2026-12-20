@@ -1,16 +1,23 @@
 use core::assert_matches;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
+use core::time::Duration;
+use std::collections::BTreeSet;
+use std::io;
 
 use aws_sdk_iam::types::StatusType;
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
 use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, TransitionDefaultMinimumObjectSize};
 use nonempty_collections::NEVec;
 use rstest::rstest;
+use secrecy::SecretString;
 use serde_json::{Value, json};
+use tiny_http::{Header, Method, Response};
 use zirbana_document::measure::Days;
-use zirbana_shares::error::{Call, SharesError};
+use zirbana_shares::error::{Call, ShareFailure};
 use zirbana_shares::seaweedfs::buckets::Configuration;
-use zirbana_shares::seaweedfs::{Action, BucketPolicy, Identity, Objects, plan, policy};
+use zirbana_shares::seaweedfs::{Action, BucketPolicy, Identity, Objects, Server, plan};
 
 const BUCKET: &str = "portfolio-files";
 const CURRENT: &str = "AKIACURRENTEXAMPLE1";
@@ -18,10 +25,7 @@ const OLD: &str = "AKIAOLDESTEXAMPLE2";
 const INACTIVE: &str = "AKIARETIREDKEY0003";
 
 fn access_policy(bucket: &str, lock: bool) -> Value {
-    let actions = match lock {
-        true => vec!["s3:GetObject", "s3:PutObject", "s3:ListBucket"],
-        false => vec!["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"],
-    };
+    let actions = if lock { vec!["s3:GetObject", "s3:PutObject", "s3:ListBucket"] } else { vec!["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"] };
     json!({
         "Version": "2012-10-17",
         "Statement": [{
@@ -35,13 +39,6 @@ fn access_policy(bucket: &str, lock: bool) -> Value {
 fn keys<const N: usize>(entries: [(&str, StatusType); N], policy: Option<Value>) -> Identity { Identity { keys: entries.map(|(key, status)| (key.to_owned(), status)).into(), policy } }
 
 fn key_status(key: &str, status: StatusType) -> Action { Action::UpdateAccessKey { user: BUCKET.to_owned(), key: key.to_owned(), status } }
-
-#[rstest]
-#[case::writable(false)]
-#[case::locked(true)]
-fn a_share_policy_is_scoped_to_its_bucket_and_lock_removes_delete_and_tag_operations(#[case] lock: bool) {
-    assert_eq!(policy(BUCKET, lock), access_policy(BUCKET, lock));
-}
 
 #[rstest]
 #[case::fresh(None, false, false, vec![
@@ -98,14 +95,79 @@ fn replacement_access_is_established_before_old_keys_are_retired(
     #[case] bucket: bool,
     #[case] lock: bool,
     #[case] expected: Vec<Action>,
-) -> Result<(), NEVec<SharesError>> {
+) -> Result<(), NEVec<ShareFailure>> {
     let observed = Objects { bucket: bucket.then(Configuration::default), user };
     assert_eq!(plan(BUCKET, Some((CURRENT, BucketPolicy { lock, ..BucketPolicy::default() })), &observed)?, expected, "{observed:?}");
     Ok(())
 }
 
+#[tokio::test]
+async fn failed_access_confirmation_keeps_the_old_key_and_the_siblings_receipt() -> Result<(), Box<dyn core::error::Error>> {
+    let peer = tiny_http::Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
+    let deadline = Duration::from_secs(8);
+    let admin = SecretString::from("administration-id");
+    let server = Server::connect(&format!("http://{}", peer.server_addr()), "us-east-1", &admin, &SecretString::from("admin-fixture"), deadline);
+    let served = tokio::task::spawn_blocking(move || {
+        let receive = |operation| peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other(operation));
+        let signed_by = |request: &tiny_http::Request, id: &str| {
+            let auth = format!("AWS4-HMAC-SHA256 Credential={id}/");
+            assert!(request.headers().iter().any(|field| field.field.equiv("Authorization") && field.value.as_str().starts_with(&auth)));
+        };
+        let request_id = |value: &str| Header::from_bytes(b"x-amz-request-id", value.as_bytes()).map_err(|()| io::Error::other("invalid fixture request ID"));
+        let mut issue = receive("IAM key creation never reached the peer")?;
+        signed_by(&issue, "administration-id");
+        assert_eq!((issue.method(), issue.url()), (&Method::Post, "/"));
+        let mut form = String::new();
+        issue.as_reader().read_to_string(&mut form)?;
+        let fields = form.split('&').collect::<BTreeSet<_>>();
+        assert_eq!(fields, ["Action=CreateAccessKey", "Version=2010-05-08", "UserName=portfolio-files", "AccessKeyId=AKIACURRENTEXAMPLE1", "SecretAccessKey=sample%2B%2F%3D%26"].into());
+        issue.respond(
+            Response::from_string(concat!(
+                "<CreateAccessKeyResponse><CreateAccessKeyResult><AccessKey><UserName>portfolio-files</UserName>",
+                "<AccessKeyId>AKIACURRENTEXAMPLE1</AccessKeyId><Status>Active</Status><SecretAccessKey>sample+/=&amp;</SecretAccessKey>",
+                "<CreateDate>2026-12-19T22:45:00Z</CreateDate></AccessKey></CreateAccessKeyResult>",
+                "<ResponseMetadata><RequestId>created-key</RequestId></ResponseMetadata></CreateAccessKeyResponse>"
+            ))
+            .with_header(request_id("created-key")?),
+        )?;
+
+        let confirm = receive("the SDK never attempted to use the replacement key")?;
+        signed_by(&confirm, CURRENT);
+        let (path, query) = confirm.url().split_once('?').expect("ListObjectsV2 query");
+        assert_eq!((confirm.method(), path), (&Method::Get, "/portfolio-files"));
+        assert_eq!(query.split('&').collect::<BTreeSet<_>>(), ["list-type=2", "max-keys=1"].into());
+        confirm.respond(Response::from_string("<Error><Code>AccessDenied</Code><Message>replacement ACL has not loaded</Message></Error>").with_status_code(403))?;
+
+        let sibling = receive("the independent bucket creation never reached the peer")?;
+        signed_by(&sibling, "administration-id");
+        assert_eq!((sibling.method(), sibling.url()), (&Method::Put, "/shop-files"));
+        sibling.respond(Response::empty(200).with_header(request_id("created-shop")?))
+    });
+    let id = SecretString::from(CURRENT);
+    let secret = SecretString::from("sample+/=&");
+    let steps = [
+        Action::CreateAccessKey { user: BUCKET.to_owned() },
+        Action::ConfirmAccess { user: BUCKET.to_owned() },
+        key_status(OLD, StatusType::Inactive),
+        Action::CreateBucket { bucket: "shop-files".to_owned() },
+    ];
+    let outcome = server.apply(&steps, |_| Ok((&id, &secret)), NonZero::<usize>::MIN);
+    let (outcome, served) = tokio::join!(outcome, served);
+    served??;
+    assert_eq!(outcome[BUCKET].completed, [(&steps[0], Some("created-key".to_owned()))]);
+    assert_matches!(
+        &outcome[BUCKET].failed,
+        Some((step, errors)) if *step == &steps[1] && matches!(errors.split_first(),
+            (ShareFailure::S3 { call: Call::Seaweedfs { action: "ConfirmAccess", share }, source }, [])
+                if share == BUCKET && source.code() == Some("AccessDenied") && source.message() == Some("replacement ACL has not loaded"))
+    );
+    assert_eq!(outcome["shop-files"].completed, [(&steps[3], Some("created-shop".to_owned()))]);
+    assert!(outcome["shop-files"].failed.is_none());
+    Ok(())
+}
+
 #[test]
-fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configuration() -> Result<(), Box<dyn std::error::Error>> {
+fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configuration() -> Result<(), Box<dyn core::error::Error>> {
     let native_rule = LifecycleRule::builder()
         .id("archive-uploads")
         .status(ExpirationStatus::Enabled)
@@ -136,10 +198,18 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
         key_status(CURRENT, StatusType::Inactive),
         key_status(OLD, StatusType::Inactive),
         Action::PutBucketPolicy { bucket: BUCKET.to_owned(), policy: json!({ "Version": "2012-10-17", "Statement": [private] }) },
-        Action::PutBucketLifecycleConfiguration { bucket: BUCKET.to_owned(), lifecycle: BucketLifecycleConfiguration::builder().rules(native_rule).build()?, minimum: Some(minimum) },
+        Action::PutBucketLifecycleConfiguration { bucket: BUCKET.to_owned(), lifecycle: BucketLifecycleConfiguration::builder().rules(native_rule.clone()).build()?, minimum: Some(minimum.clone()) },
     ];
     let observed = Objects { bucket: Some(bucket), user: Some(user) };
     assert_matches!(plan(BUCKET, None, &observed), Ok(got) if got == expected, "{expected:?}");
+    let retired = Objects {
+        user: Some(keys([(CURRENT, StatusType::Inactive), (OLD, StatusType::Inactive), (INACTIVE, StatusType::Inactive)], None)),
+        bucket: Some(Configuration {
+            policy: Some(json!({ "Version": "2012-10-17", "Statement": [private] })),
+            lifecycle: Some(GetBucketLifecycleConfigurationOutput::builder().rules(native_rule).transition_default_minimum_object_size(minimum).build()),
+        }),
+    };
+    assert_matches!(plan(BUCKET, None, &retired), Ok(steps) if steps.is_empty());
     Ok(())
 }
 
@@ -159,13 +229,13 @@ fn unowned_anonymous_access_and_unrepresentable_expiry_are_reported_together() {
         plan(BUCKET, Some((CURRENT, request)), &observed),
         Err(errors) if matches!(
             errors.split_first(),
-            (SharesError::PublicPolicy { bucket }, [SharesError::Expiry { bucket: expiry, days: held }])
+            (ShareFailure::PublicPolicy { bucket }, [ShareFailure::Expiry { bucket: expiry, days: held }])
                 if bucket == BUCKET && expiry == BUCKET && *held == days
         )
     );
     let malformed = Objects { bucket: Some(Configuration { policy: Some(json!({ "Version": "2012-10-17" })), lifecycle: None }), user: None };
     assert_matches!(
         plan(BUCKET, Some((CURRENT, BucketPolicy::default())), &malformed),
-        Err(errors) if matches!(errors.split_first(), (SharesError::Incomplete { call: Call::Seaweedfs { action: "GetBucketPolicy", share }, field: "Statement" }, []) if share == BUCKET)
+        Err(errors) if matches!(errors.split_first(), (ShareFailure::Incomplete { call: Call::Seaweedfs { action: "GetBucketPolicy", share }, field: "Statement" }, []) if share == BUCKET)
     );
 }

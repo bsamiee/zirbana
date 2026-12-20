@@ -1,14 +1,15 @@
 use core::net::IpAddr;
+use std::sync::Arc;
 
 use futures::future::join;
 use futures::{StreamExt, TryStreamExt};
-use google_cloud_auth::credentials::Credentials;
-use google_cloud_compute_v1::client::{GlobalOperations, Instances, RegionOperations, ZoneOperations, Zones};
+use google_cloud_compute_v1::client::{Instances, ZoneOperations};
 use google_cloud_compute_v1::model::instance::Status;
 use google_cloud_compute_v1::model::{
     AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetLabelsRequest, InstancesSetMachineTypeRequest, Metadata, NetworkInterface, Operation, access_config, attached_disk, metadata,
     operation,
 };
+use google_cloud_gax::options::RequestOptionsBuilder;
 use google_cloud_gax::paginator::ItemPaginator;
 use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
@@ -16,54 +17,49 @@ use uuid::Uuid;
 use zirbana_document::machine::StorageDisposition;
 use zirbana_document::provider::google::{Compute, Launch};
 
-use super::{ALLOCATION_LABEL, AllocationError, Instance, PowerState};
+use super::{ALLOCATION_LABEL, Instance, PowerState};
 use crate::account::Provider;
 use crate::capacity::{Hardware, google};
 use crate::error::{VendorsError, sdk};
+use crate::google::Session;
 
-pub mod addresses;
-pub mod storage;
+mod addresses;
+pub(super) mod assets;
+mod storage;
 
 // --- [ALLOCATION] -----------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Receipt {
+pub struct GoogleReceipt {
     pub name: String,
     pub operation: Option<String>,
     pub instance: Option<u64>,
 }
 
-impl Receipt {
+impl GoogleReceipt {
     #[must_use]
     pub fn id(&self) -> &str { &self.name }
 }
 
 fn allocation_name(identity: Uuid) -> String { format!("vm-{}", identity.simple()) }
 
-pub(super) async fn client(credential: Credentials) -> Result<Instances, VendorsError> {
-    Instances::builder().with_credentials(credential).build().await.map_err(sdk(Provider::Google, "open the Compute Engine Instances client"))
-}
+pub(super) async fn client(credential: Arc<Session>) -> Result<Instances, VendorsError> { credential.instances().await }
 
-async fn operations(credential: Credentials) -> Result<ZoneOperations, VendorsError> {
-    ZoneOperations::builder().with_credentials(credential).build().await.map_err(sdk(Provider::Google, "open the Compute Engine Zone Operations client"))
-}
+async fn operations(credential: Arc<Session>) -> Result<ZoneOperations, VendorsError> { credential.zone_operations().await }
 
-pub async fn allocate(
-    spec: &Compute,
-    launch: &Launch,
-    name: &str,
-    identity: Uuid,
-    public_key: &str,
-    attachment: Option<(&str, &str)>,
-    forwarding: bool,
-    credential: Credentials,
-) -> Result<Receipt, AllocationError> {
-    let client = client(credential).await.map_err(AllocationError::Rejected)?;
+pub(super) async fn allocate(spec: &Compute, launch: &Launch, launch_context: super::LaunchContext<'_>, credential: Arc<Session>) -> Result<GoogleReceipt, VendorsError> {
+    let super::LaunchContext { name, identity, public_key, attachment, forwarding } = launch_context;
+    let client = client(credential).await?;
     let id = allocation_name(identity);
-    let (network, subnetwork) = binding(spec, launch, attachment).map_err(AllocationError::Rejected)?;
-    let interface =
-        NetworkInterface::new().set_network(network).set_or_clear_subnetwork(subnetwork).set_access_configs(launch.external_ip.then(|| AccessConfig::new().set_type(access_config::Type::OneToOneNat)));
-    let boot = AttachedDisk::new().set_boot(true).set_auto_delete(false).set_initialize_params(AttachedDiskInitializeParams::new().set_source_image(&launch.image));
+    let (network, subnetwork) = binding(spec, launch, attachment)?;
+    let interface = NetworkInterface::new()
+        .set_or_clear_network(network)
+        .set_or_clear_subnetwork(subnetwork)
+        .set_access_configs(launch.external_ip.then(|| AccessConfig::new().set_type(access_config::Type::OneToOneNat)));
+    let boot = AttachedDisk::new()
+        .set_boot(true)
+        .set_auto_delete(false)
+        .set_initialize_params(AttachedDiskInitializeParams::new().set_source_image(&launch.image).set_labels([(ALLOCATION_LABEL, identity.to_string())]));
     let body = google_cloud_compute_v1::model::Instance::new()
         .set_name(&id)
         .set_description(name)
@@ -76,21 +72,24 @@ pub async fn allocate(
         ]))
         .set_disks([boot])
         .set_network_interfaces([interface]);
-    let submitted = client.insert().set_project(&spec.project).set_zone(&spec.zone).set_request_id(identity.to_string()).set_body(body).send().await.map_err(|error| {
-        let status = error.http_status_code();
-        let error = sdk(Provider::Google, "insert the Compute Engine instance")(error);
-        match status {
-            Some(400 | 401 | 403 | 404 | 422) => AllocationError::Rejected(error),
-            _ => AllocationError::Unconfirmed(error),
-        }
-    })?;
-    receipt(id, submitted, None, identity).map_err(AllocationError::Unconfirmed)
+    let submitted = client
+        .insert()
+        .set_project(&spec.project)
+        .set_zone(&spec.zone)
+        .set_request_id(identity.to_string())
+        .with_idempotency(true)
+        .set_body(body)
+        .send()
+        .await
+        .map_err(sdk(Provider::Google, "insert the Compute Engine instance"))
+        .map_err(VendorsError::mutation)?;
+    receipt(id, &submitted, None, identity).map_err(VendorsError::unconfirmed)
 }
 
-pub async fn recover(spec: &Compute, _name: &str, identity: Uuid, credential: Credentials) -> Result<Option<Receipt>, VendorsError> {
+pub(super) async fn recover(spec: &Compute, _name: &str, identity: Uuid, credential: Arc<Session>) -> Result<Option<GoogleReceipt>, VendorsError> {
     let id = allocation_name(identity);
     match describe(spec, &id, &client(credential.clone()).await?).await? {
-        Some(instance) if instance.labels.get(ALLOCATION_LABEL) == Some(&identity.to_string()) => Ok(Some(Receipt { name: id, operation: None, instance: instance.id })),
+        Some(instance) if instance.labels.get(ALLOCATION_LABEL) == Some(&identity.to_string()) => Ok(Some(GoogleReceipt { name: id, operation: None, instance: instance.id })),
         Some(_) => Err(sdk(Provider::Google, "recover the Compute Engine allocation")(format!("{id} does not belong to allocation {identity}"))),
         None => {
             let operations = operations(credential).await?;
@@ -104,7 +103,7 @@ pub async fn recover(spec: &Compute, _name: &str, identity: Uuid, credential: Cr
                 .by_item()
                 .into_stream()
                 .try_filter(|operation| {
-                    futures::future::ready(operation.client_operation_id.as_deref() == Some(request.as_str()) && operation.target_link.as_deref().is_some_and(|link| resource(spec, link) == target))
+                    core::future::ready(operation.client_operation_id.as_deref() == Some(request.as_str()) && operation.target_link.as_deref().is_some_and(|link| resource(spec, link) == target))
                 })
                 .take(2)
                 .try_collect::<Vec<_>>()
@@ -113,8 +112,8 @@ pub async fn recover(spec: &Compute, _name: &str, identity: Uuid, credential: Cr
             match found.into_iter().at_most_one() {
                 Ok(operation) => operation
                     .map(|operation| {
-                        let _ready = status(&operation)?;
-                        receipt(id, operation, None, identity)
+                        let receipt = receipt(id, &operation, None, identity)?;
+                        status(operation).map(|_| receipt)
                     })
                     .transpose(),
                 Err(_) => Err(sdk(Provider::Google, "recover the Compute Engine launch operation")(format!("more than one operation matches {identity} and {id}"))),
@@ -123,38 +122,36 @@ pub async fn recover(spec: &Compute, _name: &str, identity: Uuid, credential: Cr
     }
 }
 
-pub async fn ready(spec: &Compute, receipt: &Receipt, credential: Credentials) -> Result<bool, VendorsError> {
+pub(super) async fn ready(spec: &Compute, receipt: &GoogleReceipt, credential: Arc<Session>) -> Result<bool, VendorsError> {
     match receipt.operation.as_deref() {
         None => Ok(true),
         Some(operation) => operation_ready(&spec.project, OperationScope::Zone(&spec.zone), operation, credential).await,
     }
 }
 
-pub(super) enum OperationScope<'location> {
+pub(crate) enum OperationScope<'location> {
     Zone(&'location str),
     Region(&'location str),
     Global,
 }
 
-pub(super) async fn operation_ready(project: &str, scope: OperationScope<'_>, operation: &str, credential: Credentials) -> Result<bool, VendorsError> {
-    let connect = sdk(Provider::Google, "open the Compute Engine operations client");
+pub(crate) async fn operation_ready(project: &str, scope: OperationScope<'_>, operation: &str, credential: Arc<Session>) -> Result<bool, VendorsError> {
     let read = sdk(Provider::Google, "read the Compute Engine operation");
     let found = match scope {
         OperationScope::Zone(zone) => operations(credential).await?.get().set_project(project).set_zone(zone).set_operation(operation).send().await,
-        OperationScope::Region(region) =>
-            RegionOperations::builder().with_credentials(credential).build().await.map_err(connect)?.get().set_project(project).set_region(region).set_operation(operation).send().await,
-        OperationScope::Global => GlobalOperations::builder().with_credentials(credential).build().await.map_err(connect)?.get().set_project(project).set_operation(operation).send().await,
+        OperationScope::Region(region) => credential.region_operations().await?.get().set_project(project).set_region(region).set_operation(operation).send().await,
+        OperationScope::Global => credential.global_operations().await?.get().set_project(project).set_operation(operation).send().await,
     }
     .map_err(read)?;
     (found.name.as_deref() == Some(operation))
         .then_some(())
         .ok_or_else(|| sdk(Provider::Google, "identify the Compute Engine operation")(format!("the response did not identify operation {operation}")))?;
-    status(&found)
+    status(found)
 }
 
-pub async fn ready_allocation(spec: &Compute, receipt: &Receipt, credential: Credentials) -> Result<bool, VendorsError> {
+pub(super) async fn ready_allocation(spec: &Compute, receipt: &GoogleReceipt, credential: Arc<Session>) -> Result<bool, VendorsError> {
     match ready(spec, receipt, credential.clone()).await {
-        Err(VendorsError::Sdk { ref source, .. }) if source.downcast_ref::<google_cloud_gax::error::Error>().and_then(google_cloud_gax::error::Error::http_status_code) == Some(404) => {
+        Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
             let client = client(credential).await?;
             let Some(found) = describe(spec, &receipt.name, &client).await? else { return Ok(false) };
             let ownership =
@@ -168,36 +165,30 @@ pub async fn ready_allocation(spec: &Compute, receipt: &Receipt, credential: Cre
     }
 }
 
-pub(super) fn status(operation: &Operation) -> Result<bool, VendorsError> {
-    let errors = operation.error.as_ref().map(|error| error.errors.as_slice()).unwrap_or_default();
-    match (operation.status.as_ref(), operation.http_error_status_code, errors) {
-        (_, Some(_), _) | (_, _, [_, ..]) => Err(sdk(Provider::Google, "complete the Compute Engine operation")(format!(
-            "{}: {:?}, {:?}",
-            operation.name.as_deref().unwrap_or("unidentified operation"),
-            operation.http_error_message,
-            errors
-        ))),
-        (Some(operation::Status::Done), _, _) => Ok(true),
-        (Some(operation::Status::Pending | operation::Status::Running), _, _) => Ok(false),
-        (status, _, _) => Err(sdk(Provider::Google, "identify the Compute Engine operation state")(format!("{} returned {status:?}", operation.name.as_deref().unwrap_or("unidentified operation")))),
+pub(crate) fn status(operation: Operation) -> Result<bool, VendorsError> {
+    let operation = operation.to_result().map_err(sdk(Provider::Google, "complete the Compute Engine operation"))?;
+    match operation.status {
+        Some(operation::Status::Done) => Ok(true),
+        Some(operation::Status::Pending | operation::Status::Running) => Ok(false),
+        status => Err(sdk(Provider::Google, "identify the Compute Engine operation state")(format!("{} returned {status:?}", operation.name.as_deref().unwrap_or("unidentified operation")))),
     }
 }
 
-fn binding<'a>(spec: &Compute, launch: &'a Launch, attachment: Option<(&'a str, &'a str)>) -> Result<(&'a str, Option<&'a str>), VendorsError> {
+fn binding<'native>(spec: &Compute, launch: &'native Launch, attachment: Option<(&'native str, &'native str)>) -> Result<(Option<&'native str>, Option<&'native str>), VendorsError> {
     let mismatch = |reason| sdk(Provider::Google, "resolve the Compute Engine launch network")(reason);
     match (launch.network.as_deref(), launch.subnetwork.as_deref(), attachment) {
         (network, subnet, Some((vpc, bound))) => {
             let () = (network.is_none_or(|network| resource(spec, network) == resource(spec, vpc)) && subnet.is_none_or(|subnet| resource(spec, subnet) == resource(spec, bound)))
                 .then_some(())
                 .ok_or_else(|| mismatch(format!("declared {network:?}/{subnet:?} differs from prepared {vpc}/{bound}")))?;
-            Ok((vpc, Some(bound)))
+            Ok((Some(vpc), Some(bound)))
         }
-        (Some(network), subnet, None) => Ok((network, subnet)),
-        (None, _, None) => Err(mismatch("no explicit VPC or prepared network attachment".to_owned())),
+        (network @ Some(_), subnet, None) | (network, subnet @ Some(_), None) => Ok((network, subnet)),
+        (None, None, None) => Err(mismatch("no explicit VPC or prepared network attachment".to_owned())),
     }
 }
 
-pub(super) fn resource<'a>(spec: &Compute, url: &'a str) -> &'a str {
+pub(super) fn resource<'native>(spec: &Compute, url: &'native str) -> &'native str {
     let path = url.strip_prefix("https://compute.googleapis.com/compute/v1/").or_else(|| url.strip_prefix("https://www.googleapis.com/compute/v1/")).unwrap_or(url);
     match path.strip_prefix("projects/").and_then(|path| path.split_once('/')) {
         Some((project, path)) if project == spec.project => path,
@@ -207,19 +198,19 @@ pub(super) fn resource<'a>(spec: &Compute, url: &'a str) -> &'a str {
 
 fn machine_type(spec: &Compute) -> String { format!("zones/{}/machineTypes/{}", spec.zone, spec.machine_type) }
 
-pub(super) fn receipt(name: String, operation: Operation, instance: Option<u64>, identity: Uuid) -> Result<Receipt, VendorsError> {
+pub(super) fn receipt(name: String, operation: &Operation, instance: Option<u64>, identity: Uuid) -> Result<GoogleReceipt, VendorsError> {
     let request = identity.to_string();
     let missing = || sdk(Provider::Google, "read the Compute Engine operation receipt")(format!("request {request} for {name} did not return matching operation evidence"));
     let () = (operation.client_operation_id.as_ref().is_none_or(|id| id == &request) && instance.zip(operation.target_id).is_none_or(|(expected, actual)| expected == actual))
         .then_some(())
         .ok_or_else(missing)?;
     let operation_name = operation.name.as_ref().filter(|id| !id.is_empty()).ok_or_else(missing)?.clone();
-    Ok(Receipt { name, operation: Some(operation_name), instance: operation.target_id.or(instance) })
+    Ok(GoogleReceipt { name, operation: Some(operation_name), instance: operation.target_id.or(instance) })
 }
 
 // --- [OPERATIONS] -----------------------------------------------------------------------
 
-pub async fn adopt(spec: &Compute, id: &str, instance: u64, ownership: Uuid, credential: Credentials) -> Result<Option<Receipt>, VendorsError> {
+pub(super) async fn adopt(spec: &Compute, id: &str, instance: u64, ownership: Uuid, attempt: Uuid, credential: Arc<Session>) -> Result<Option<GoogleReceipt>, VendorsError> {
     let client = client(credential).await?;
     let current = existing(spec, id, instance, &client).await?;
     let owner = ownership.to_string();
@@ -233,22 +224,24 @@ pub async fn adopt(spec: &Compute, id: &str, instance: u64, ownership: Uuid, cre
                 .set_project(&spec.project)
                 .set_zone(&spec.zone)
                 .set_instance(id)
-                .set_request_id(&owner)
+                .set_request_id(attempt.to_string())
+                .with_idempotency(true)
                 .set_body(InstancesSetLabelsRequest::new().set_label_fingerprint(fingerprint).set_labels(current.labels.into_iter().chain([(ALLOCATION_LABEL.to_owned(), owner)])))
                 .send()
                 .await
-                .map_err(sdk(Provider::Google, "adopt the Compute Engine instance"))?;
-            receipt(id.to_owned(), submitted, Some(instance), ownership).map(Some)
+                .map_err(sdk(Provider::Google, "adopt the Compute Engine instance"))
+                .map_err(VendorsError::mutation)?;
+            receipt(id.to_owned(), &submitted, Some(instance), attempt).map(Some).map_err(VendorsError::unconfirmed)
         }
     }
 }
 
-pub async fn adopted(spec: &Compute, id: &str, instance: u64, ownership: Uuid, credential: Credentials) -> Result<bool, VendorsError> {
+pub(super) async fn adopted(spec: &Compute, id: &str, instance: u64, ownership: Uuid, credential: Arc<Session>) -> Result<bool, VendorsError> {
     let current = existing(spec, id, instance, &client(credential).await?).await?;
     Ok(current.labels.get(ALLOCATION_LABEL) == Some(&ownership.to_string()))
 }
 
-pub async fn power(spec: &Compute, target @ (id, instance, _): (&str, u64, Uuid), running: bool, identity: Uuid, credential: Credentials) -> Result<Option<Receipt>, VendorsError> {
+pub(super) async fn power(spec: &Compute, target @ (id, instance, _): (&str, u64, Uuid), running: bool, identity: Uuid, credential: Arc<Session>) -> Result<Option<GoogleReceipt>, VendorsError> {
     let client = client(credential).await?;
     let current = owned(spec, target, &client).await?;
     let request = identity.to_string();
@@ -260,27 +253,31 @@ pub async fn power(spec: &Compute, target @ (id, instance, _): (&str, u64, Uuid)
             .set_zone(&spec.zone)
             .set_instance(id)
             .set_request_id(&request)
+            .with_idempotency(true)
             .send()
             .await
             .map(Some)
-            .map_err(sdk(Provider::Google, "start the Compute Engine instance")),
+            .map_err(sdk(Provider::Google, "start the Compute Engine instance"))
+            .map_err(VendorsError::mutation),
         (Some(Status::Running), false) => client
             .stop()
             .set_project(&spec.project)
             .set_zone(&spec.zone)
             .set_instance(id)
             .set_request_id(&request)
+            .with_idempotency(true)
             .set_or_clear_discard_local_ssd(current.disks.iter().any(|disk| disk.r#type.as_ref() == Some(&attached_disk::Type::Scratch)).then_some(false))
             .send()
             .await
             .map(Some)
-            .map_err(sdk(Provider::Google, "stop the Compute Engine instance")),
+            .map_err(sdk(Provider::Google, "stop the Compute Engine instance"))
+            .map_err(VendorsError::mutation),
         (state, _) => Err(sdk(Provider::Google, "change the Compute Engine instance's power state")(format!("{id} is {state:?}"))),
     }?;
-    submitted.map(|operation| receipt(id.to_owned(), operation, Some(instance), identity)).transpose()
+    submitted.map(|operation| receipt(id.to_owned(), &operation, Some(instance), identity)).transpose().map_err(VendorsError::unconfirmed)
 }
 
-pub async fn resize(spec: &Compute, target @ (id, instance, _): (&str, u64, Uuid), identity: Uuid, credential: Credentials) -> Result<Option<Receipt>, VendorsError> {
+pub(super) async fn resize(spec: &Compute, target @ (id, instance, _): (&str, u64, Uuid), identity: Uuid, credential: Arc<Session>) -> Result<Option<GoogleReceipt>, VendorsError> {
     let client = client(credential).await?;
     let current = owned(spec, target, &client).await?;
     let desired = machine_type(spec);
@@ -292,48 +289,75 @@ pub async fn resize(spec: &Compute, target @ (id, instance, _): (&str, u64, Uuid
             .set_zone(&spec.zone)
             .set_instance(id)
             .set_request_id(identity.to_string())
+            .with_idempotency(true)
             .set_body(InstancesSetMachineTypeRequest::new().set_machine_type(desired))
             .send()
             .await
             .map_err(sdk(Provider::Google, "resize the stopped Compute Engine instance"))
-            .and_then(|operation| receipt(id.to_owned(), operation, Some(instance), identity).map(Some)),
+            .map_err(VendorsError::mutation)
+            .and_then(|operation| receipt(id.to_owned(), &operation, Some(instance), identity).map(Some).map_err(VendorsError::unconfirmed)),
         (_, state) => Err(sdk(Provider::Google, "resize the Compute Engine instance")(format!("{id} must be stopped, found {state:?}"))),
     }
 }
 
-pub async fn retire(spec: &Compute, (id, instance, ownership): (&str, u64, Uuid), storage: StorageDisposition, identity: Uuid, credential: Credentials) -> Result<Option<Receipt>, VendorsError> {
-    let client = client(credential).await?;
+pub(super) async fn prepare_retirement(
+    spec: &Compute,
+    (id, instance, ownership): (&str, u64, Uuid),
+    disposition: StorageDisposition,
+    attempt: Uuid,
+    credential: Arc<Session>,
+) -> Result<Option<GoogleReceipt>, VendorsError> {
+    let client = client(credential.clone()).await?;
+    let Some(current) = describe(spec, id, &client).await? else { return Ok(None) };
+    require_identity(id, instance, &current)?;
+    require_owner(id, ownership, &current)?;
+    let delete = disposition == StorageDisposition::Delete;
+    let disks = storage::retirement_disks(spec, &current, ownership, disposition, &credential).await?;
+    match disks.into_iter().find(|(_, _, auto_delete)| *auto_delete != Some(delete)) {
+        None => Ok(None),
+        Some((device, source, _)) => {
+            let attempt = Uuid::new_v5(&attempt, device.as_bytes());
+            storage::disposition(&client, spec, id, instance, (device, source), disposition, attempt).await
+        }
+    }
+}
+
+pub(super) async fn retire(
+    spec: &Compute,
+    (id, instance, ownership): (&str, u64, Uuid),
+    storage: StorageDisposition,
+    identity: Uuid,
+    credential: Arc<Session>,
+) -> Result<Option<GoogleReceipt>, VendorsError> {
+    let client = client(credential.clone()).await?;
     match describe(spec, id, &client).await? {
         None => Ok(None),
         Some(current) => {
             let () = require_identity(id, instance, &current)?;
             let () = require_owner(id, ownership, &current)?;
             let delete = storage == StorageDisposition::Delete;
+            let prepared = storage::retirement_disks(spec, &current, ownership, storage, &credential).await?.into_iter().all(|(_, _, policy)| policy == Some(delete));
             match current.status {
-                Some(Status::Terminated | Status::Stopped)
-                    if current.disks.iter().all(|disk| match disk.r#type.as_ref() {
-                        Some(attached_disk::Type::Persistent) | None => disk.auto_delete == Some(delete),
-                        Some(attached_disk::Type::Scratch) => delete,
-                        _ => false,
-                    }) =>
-                    client
-                        .delete()
-                        .set_project(&spec.project)
-                        .set_zone(&spec.zone)
-                        .set_instance(id)
-                        .set_request_id(identity.to_string())
-                        .send()
-                        .await
-                        .map_err(sdk(Provider::Google, "retire the stopped Compute Engine instance"))
-                        .and_then(|operation| receipt(id.to_owned(), operation, Some(instance), identity).map(Some)),
-                Some(Status::Stopping | Status::PendingStop | Status::Deprovisioning) => Ok(None),
+                Some(Status::Terminated | Status::Stopped) if prepared => client
+                    .delete()
+                    .set_project(&spec.project)
+                    .set_zone(&spec.zone)
+                    .set_instance(id)
+                    .set_request_id(identity.to_string())
+                    .with_idempotency(true)
+                    .send()
+                    .await
+                    .map_err(sdk(Provider::Google, "retire the stopped Compute Engine instance"))
+                    .map_err(VendorsError::mutation)
+                    .and_then(|operation| receipt(id.to_owned(), &operation, Some(instance), identity).map(Some).map_err(VendorsError::unconfirmed)),
+                Some(Status::Deprovisioning) => Ok(None),
                 _ => Err(sdk(Provider::Google, "retire the Compute Engine instance")(format!("{id} must be stopped with each disk configured for {storage:?}"))),
             }
         }
     }
 }
 
-pub async fn retired(spec: &Compute, (id, instance, ownership): (&str, u64, Uuid), credential: Credentials) -> Result<bool, VendorsError> {
+pub(super) async fn retired(spec: &Compute, (id, instance, ownership): (&str, u64, Uuid), credential: Arc<Session>) -> Result<bool, VendorsError> {
     match describe(spec, id, &client(credential).await?).await? {
         None => Ok(true),
         Some(current) => {
@@ -374,7 +398,7 @@ fn require_owner(id: &str, ownership: Uuid, instance: &google_cloud_compute_v1::
         .ok_or_else(|| sdk(Provider::Google, "observe Compute Engine instance ownership")(format!("{id} does not belong to {ownership}")))
 }
 
-pub(super) async fn observe(spec: &Compute, id: &str, credential: Credentials) -> Result<Instance, VendorsError> {
+pub(super) async fn observe(spec: &Compute, id: &str, credential: Arc<Session>) -> Result<Instance, VendorsError> {
     let provider = Provider::Google;
     let instances = client(credential.clone()).await?;
     let found = describe(spec, id, &instances).await?.ok_or_else(|| VendorsError::MissingInstance { provider, id: id.to_owned() })?;
@@ -386,7 +410,7 @@ pub(super) async fn observe(spec: &Compute, id: &str, credential: Credentials) -
     let status = found.status.as_ref().ok_or_else(|| missing("status"))?;
     let state = status.name().ok_or_else(|| missing("status name"))?.to_owned();
     let location = async {
-        let zones = Zones::builder().with_credentials(credential.clone()).build().await.map_err(sdk(provider, "open the Compute Engine Zones client"))?;
+        let zones = credential.zones().await?;
         zones.get().set_project(&spec.project).set_zone(&zone).send().await.map_err(sdk(provider, "read the Compute Engine instance's zone"))
     };
     let (location, machine_type) = join(location, google::specification(credential.clone(), &spec.project, &zone, &size)).await;
@@ -407,7 +431,7 @@ pub(super) async fn observe(spec: &Compute, id: &str, credential: Credentials) -
         .map_err(sdk(provider, "decode a Compute Engine instance address"))?;
     let (public, private) = addresses.into_iter().unique().partition_map(core::convert::identity);
     let hardware = machine_type
-        .and_then(|machine_type| machine_type.ok_or_else(|| VendorsError::MissingOffering { provider, sku: size.clone(), location: zone.clone() }))
+        .and_then(|machine_type| machine_type.or_else(|| google::custom_shape(&size)).ok_or_else(|| VendorsError::MissingOffering { provider, sku: size.clone(), location: zone.clone() }))
         .as_ref()
         .map_or_else(Hardware::unread, google::hardware);
     let gpus = match found.guest_accelerators.as_slice() {

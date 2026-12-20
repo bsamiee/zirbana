@@ -1,3 +1,8 @@
+create or replace function zirbana.partition_high(relation regclass) returns bigint language sql stable as $$
+    select substring(pg_get_expr(c.relpartbound, c.oid) from ', ['']?([0-9]+)['']?[)]$')::bigint
+    from pg_class c where c.oid = partition_high.relation
+$$;
+
 create or replace function zirbana.append(stream text) returns int language plpgsql as $$
 declare
     head zirbana.head;
@@ -5,23 +10,28 @@ declare
     spent bigint := 0;
     taken uuid[] := '{}';
     bound bigint;
+    tail bigint;
+    horizon bigint;
     part text;
     entry record;
     given int;
 begin
     perform zirbana.here(append.stream, true);
     select * into head from zirbana.head h where h.stream = append.stream for update;
-    for i in 0..2 loop
-        bound := (head.next / head.width + i) * head.width;
-        continue when exists (select from zirbana.partition p where p.stream = append.stream and p.low = bound);
-        part := format('log_%s_%s', head.number, head.next / head.width + i);
+    select coalesce(max(p.high), head.next),
+           coalesce(min(p.high) filter (where p.high > head.next), head.next + head.width) + 2 * head.width into tail, horizon
+        from zirbana.partition p where p.stream = append.stream;
+    while tail < horizon loop
+        bound := tail + head.width;
+        part := format('log_%s_%s_range', head.number, tail);
         execute format('create table zirbana.%I (like zirbana.log including defaults including constraints)', part);
-        execute format('alter table zirbana.log attach partition zirbana.%I for values from (%L, %s) to (%L, %s)', part, append.stream, bound, append.stream, bound + head.width);
-        insert into zirbana.partition (stream, low, relation) values (append.stream, bound, format('zirbana.%I', part)::regclass);
+        execute format('alter table zirbana.log attach partition zirbana.%I for values from (%L, %s) to (%L, %s)', part, append.stream, tail, append.stream, bound);
+        insert into zirbana.partition (stream, low, high, relation) values (append.stream, tail, bound, format('zirbana.%I', part)::regclass);
+        tail := bound;
     end loop;
     for entry in select i.id, octet_length(i.payload::text)::bigint + octet_length(i.headers::text) + pg_column_size(i.id) + pg_column_size(i.at) as size
                  from zirbana.intake i where i.stream = append.stream order by i.at, i.id loop
-        exit when cardinality(taken) = (head.next / head.width + 3) * head.width - head.next or (spent > 0 and spent + entry.size > budget);
+        exit when cardinality(taken) = tail - head.next or (spent > 0 and spent + entry.size > budget);
         taken := taken || entry.id;
         spent := spent + entry.size;
     end loop;
@@ -30,21 +40,38 @@ begin
         select append.stream, head.next + row_number() over (order by g.at, g.id) - 1, g.id, g.at, g.payload, g.headers from gone g;
     get diagnostics given = row_count;
     update zirbana.head h set next = h.next + given where h.stream = append.stream;
+    if given > 0 then
+        perform zirbana.notify();
+    end if;
     return given;
 end $$;
 
-create or replace function zirbana.claim(stream text, "group" text, from_start boolean, lease interval) returns uuid language plpgsql as $$
+create or replace function zirbana.position(stream text, from_start boolean, at_position bigint) returns bigint language sql stable as $$
+    select coalesce(case when position.at_position is not null then greatest(position.at_position, 0) end,
+                    case when position.from_start then (select min(l.position) from zirbana.log l where l.stream = position.stream) end, h.next)
+    from zirbana.head h where h.stream = position.stream
+$$;
+
+create or replace function zirbana.claim(stream text, "group" text, from_start boolean, lease interval, at_position bigint default null) returns uuid language plpgsql as $$
 declare
     taken uuid := uuidv7();
 begin
     perform zirbana.here(claim.stream, true);
     insert into zirbana.reader (stream, "group", position)
-        select claim.stream, claim."group", case when claim.from_start then coalesce((select min(l.position) from zirbana.log l where l.stream = claim.stream), h.next) else h.next end
-        from zirbana.head h where h.stream = claim.stream
+        values (claim.stream, claim."group", zirbana.position(claim.stream, claim.from_start, claim.at_position))
         on conflict do nothing;
     update zirbana.reader r set token = taken, until = clock_timestamp() + claim.lease
         where r.stream = claim.stream and r."group" = claim."group" and (r.token is null or r.until <= clock_timestamp());
     return case when found then taken end;
+end $$;
+
+create or replace function zirbana.seek(stream text, "group" text, from_start boolean, at_position bigint) returns boolean language plpgsql as $$
+begin
+    perform zirbana.here(seek.stream, true);
+    update zirbana.reader r set position = zirbana.position(seek.stream, seek.from_start, seek.at_position),
+                               reach = null, token = null, until = null, attempt = 0, retry_at = null, retried = null
+        where r.stream = seek.stream and r."group" = seek."group" and (r.until is null or r.until <= clock_timestamp());
+    return found;
 end $$;
 
 create or replace function zirbana.delivery(token uuid, "position" bigint, attempt int) returns uuid language sql immutable as $$
@@ -159,10 +186,10 @@ begin
         else
             select * into logged from zirbana.log l where l.stream = settle_entry.stream and l.position = settle_entry."position";
             if found then
-                insert into zirbana.job (id, queue, message, headers, state, attempt, visible_at, enqueued_at, finished_at)
-                    values (md5(logged.id::text || '/' || settle_entry."group")::uuid, settle_entry.stream, logged.payload,
-                            logged.headers || jsonb_build_object('dead', settle_entry.next::zirbana.cause, 'group', settle_entry."group", 'position', settle_entry."position"::text),
-                            'dead', got.attempt, zirbana.visible(null), logged.at, clock_timestamp())
+                insert into zirbana.job (id, queue, message, headers, state, attempt, visible_at, enqueued_at, finished_at, dead_cause, stream_group, stream_position)
+                    values (md5(logged.id::text || '/' || settle_entry."group")::uuid, settle_entry.stream, logged.payload, logged.headers,
+                            'dead', got.attempt, zirbana.visible(null), logged.at, clock_timestamp(), settle_entry.next::zirbana.cause,
+                            settle_entry."group", settle_entry."position")
                     on conflict do nothing;
             end if;
             perform zirbana.advance(got, got.position + 1, case when logged.id is null then 1 else 0 end);
@@ -172,14 +199,6 @@ begin
 exception when sqlstate 'ZW001' then
     return 'lost';
 end $$;
-
-create or replace function zirbana.finish_entry(stream text, "group" text, token uuid, "position" bigint, delivery uuid) returns zirbana.status language sql as $$
-    select zirbana.settle_entry(finish_entry.stream, finish_entry."group", finish_entry.token, null, null, finish_entry."position", finish_entry.delivery, 'done', null)
-$$;
-
-create or replace function zirbana.retry_entry(stream text, "group" text, token uuid, "position" bigint, delivery uuid, delay interval) returns zirbana.status language sql as $$
-    select zirbana.settle_entry(retry_entry.stream, retry_entry."group", retry_entry.token, null, null, retry_entry."position", retry_entry.delivery, 'retry', retry_entry.delay)
-$$;
 
 create or replace function zirbana.park(stream text, "group" text, token uuid, want bigint, done uuid, "position" bigint, delivery uuid, cause zirbana.cause) returns zirbana.status language sql as $$
     select zirbana.settle_entry(park.stream, park."group", park.token, park.want, park.done, park."position", park.delivery, park.cause::text, null)

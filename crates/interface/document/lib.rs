@@ -1,4 +1,4 @@
-#![feature(adt_const_params, default_field_values, deref_patterns, iterator_try_collect)]
+#![feature(adt_const_params, default_field_values, deref_patterns, iter_next_chunk, iterator_try_collect)]
 
 pub mod application;
 pub mod catalog;
@@ -21,7 +21,7 @@ pub mod provider;
 pub mod registry;
 pub mod secret;
 pub mod service;
-pub mod session;
+pub mod source;
 pub mod storage;
 pub mod telemetry;
 pub mod wire;

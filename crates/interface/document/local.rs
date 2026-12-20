@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
 use nutype::nutype;
-use oci_spec::distribution::{ParseError, Reference};
+use oci_spec::distribution::Reference;
+use oci_spec::image::Digest;
 use schemars::JsonSchema;
 use serde::de::{Error, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SerializeDisplay, SetPreventDuplicates, serde_as};
 
@@ -25,7 +26,7 @@ use crate::wire::Text;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "When Docker of this computer starts, as a writer departs from its start on first use.")]
 #[serde(rename_all = "lowercase")]
 pub enum DockerStart {
@@ -35,7 +36,8 @@ pub enum DockerStart {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "What runs on this computer, the one implied machine of the environment every backend has.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Local {
@@ -44,6 +46,7 @@ pub struct Local {
     #[schemars(description = "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.")]
     pub docker: Docker = Docker { .. },
     #[schemars(description = "Server-start settings for PostgreSQL instances on this computer.")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     pub postgres: BTreeMap<String, crate::catalog::postgres::Setting> = BTreeMap::new(),
     #[schemars(description = "Containers this computer runs.")]
     pub containers: Vec<Container> = Vec::new(),
@@ -51,7 +54,7 @@ pub struct Local {
     pub daemons: Vec<Daemon> = Vec::new(),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Docker of this computer, as a writer departs from the engine's own choices.")]
 #[serde(deny_unknown_fields)]
 pub struct Docker {
@@ -64,9 +67,9 @@ pub struct Docker {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A Docker container for any purpose, with a lifetime.")]
-#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>"))]
+#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>", serialize = "K: Serialize, I: fmt::Display"))]
 #[schemars(rename = "Container", bound = "K: JsonSchema + Default")]
 #[schemars(transform = Role::Builder { name: "container", module: "zirbana", positional: vec!["id"] })]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
@@ -76,7 +79,7 @@ pub struct Container<K = Keep, O = (), I = Reference> {
     pub id: Id<{ Kind::Container }>,
     #[schemars(description = "Image it runs.")]
     #[schemars(with = "String")]
-    #[serde_as(deserialize_as = "Pulled")]
+    #[serde_as(deserialize_as = "Pulled", serialize_as = "serde_with::DisplayFromStr")]
     pub image: I,
     #[schemars(description = "Arguments that replace its image's command, run through its image's entrypoint.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
@@ -104,7 +107,7 @@ pub struct Container<K = Keep, O = (), I = Reference> {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.")]
 #[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
 #[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default")]
@@ -141,7 +144,7 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = ()> {
     pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
     #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
     #[schemars(with = "Logs")]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     pub logs: Option<Logs> = None,
     #[schemars(description = "How it is kept running.")]
     #[serde(default)]
@@ -180,6 +183,10 @@ impl<'de> Deserialize<'de> for CommandLine {
     }
 }
 
+impl Serialize for CommandLine {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_seq(iter::once(self.program.as_ref()).chain(self.arguments.iter().map(String::as_str))) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr)]
 pub struct Program(Cow<'static, str>);
 
@@ -211,7 +218,7 @@ impl AsRef<str> for Program {
     fn as_ref(&self) -> &str { &self.0 }
 }
 
-#[nutype(validate(with = directory, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
+#[nutype(validate(with = directory, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr, serde::Serialize))]
 pub struct WorkingDirectory(String);
 
 #[nutype(
@@ -228,7 +235,7 @@ described! {
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Where a daemon's program comes from.")]
 #[serde(rename_all = "lowercase")]
 pub enum Binary {
@@ -240,7 +247,7 @@ pub enum Binary {
     File(#[serde_as(deserialize_as = "Text")] String),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Resources a daemon may hold.")]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -252,7 +259,7 @@ pub struct Limits {
     pub files: Option<NonZero<u32>> = None,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Log file limits for a Docker container or a launchd job.")]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 #[expect(clippy::struct_field_names, reason = "Each field is the key of the `json-file` option it sets, `max-size` and `max-file`")]
@@ -315,14 +322,8 @@ const fn rooted(text: &[u8], program: bool) -> bool {
 const fn ended(text: &[u8]) -> bool { !matches!(text, [.., b'/'] | [.., b'/', b'.'] | [.., b'/', b'.', b'.']) }
 
 pub(crate) fn referenced(text: &str) -> Result<Reference, Refusal> {
-    text.parse::<Reference>().map_err(|error| match error {
-        ParseError::DigestInvalidFormat
-        | ParseError::DigestInvalidLength
-        | ParseError::DigestUnsupported
-        | ParseError::NameContainsUppercase
-        | ParseError::NameEmpty
-        | ParseError::NameTooLong
-        | ParseError::ReferenceInvalidFormat
-        | ParseError::TagInvalidFormat => Refusal::Value { rule: Rule::Image, found: text.to_owned() },
-    })
+    text.parse::<Reference>()
+        .ok()
+        .filter(|reference| reference.digest().is_none_or(|digest| digest.parse::<Digest>().is_ok()))
+        .ok_or_else(|| Refusal::Value { rule: Rule::Image, found: text.to_owned() })
 }

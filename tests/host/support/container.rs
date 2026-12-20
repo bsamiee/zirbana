@@ -1,18 +1,20 @@
-use core::pin::pin;
 use core::time::Duration;
 use std::io::{self, ErrorKind};
 
 use bollard::container::LogOutput;
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerWaitResponse, HostConfig, HostConfigLogConfig};
-use bollard::query_parameters::{CreateContainerOptions, LogsOptions, WaitContainerOptions};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig};
+use bollard::query_parameters::{CreateContainerOptions, LogsOptions};
 use futures::TryStreamExt;
 use tokio::time::timeout;
+use zirbana_docker::command::Exit;
 use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::{Project, labels};
+use zirbana_docker::DockerError;
+use zirbana_docker::project::{Label, Project, labels};
+use zirbana_docker::rollout::warned;
 
 use super::cleanup::Cleanup;
-use super::{Failure, Failures, unique};
+use super::{paired, unique};
 
 // --- [EXECUTION] -----------------------------------------------------------------------
 
@@ -24,27 +26,26 @@ pub(crate) async fn run_image(docker: &Docker, image: &str, command: &[&str]) ->
         image: Some(image.to_owned()),
         cmd: Some(command.iter().map(|&argument| argument.to_owned()).collect()),
         labels: Some(labels(&project)),
+        tty: Some(false),
         host_config: Some(host),
         ..ContainerCreateBody::default()
     };
-    let options = CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() };
-    let cleanup = Cleanup::containers(docker, vec![name]);
+    let options = CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() };
+    let mut cleanup = Cleanup::labelled(docker, Label::Project, project.to_string(), None);
     let running = async {
-        let id = docker.create_container(Some(options), body).await.map_err(io::Error::other)?.id;
+        let ContainerCreateResponse { id, warnings } = docker.create_container(Some(options), body).await.map_err(io::Error::other)?;
+        cleanup.acquired_container(id.clone());
+        warned(&id, warnings);
         docker.start_container(&id, None).await.map_err(io::Error::other)?;
-        let exit = waited(docker, &id, None).await?;
-        let (inspected, logs) = tokio::join!(docker.inspect_container(&id, None), output(docker, &id));
-        let image = inspected.map_err(io::Error::other)?.image.ok_or_else(|| io::Error::other(format!("Docker omitted the image ID of container `{id}`")))?;
-        let (stdout, stderr) = logs?;
-        Ok((image, exit, stdout, stderr))
+        let exit = exit_code(docker.wait_exit(&id, None).await)?;
+        let inspect = async { docker.inspect_container(&id, None).await.map_err(io::Error::other)?.image.ok_or_else(|| io::Error::other(format!("Docker omitted the image ID of container `{id}`"))) };
+        let (inspected, logs) = tokio::join!(inspect, output(docker, &id));
+        let (image_id, (stdout, stderr)) = paired(inspected, logs, || [format!("inspect container `{id}`"), format!("read logs for container `{id}`")])?;
+        Ok((image_id, exit, stdout, stderr))
     };
     let ran = timeout(Duration::from_secs(30), running).await.map_err(io::Error::from).flatten();
-    match (ran, cleanup.closed().await) {
-        (Ok(output), Ok(())) => Ok(output),
-        (Err(source), Ok(())) | (Ok(_), Err(source)) => Err(source.into()),
-        (Err(run), Err(release)) =>
-            Err(Failures(vec![Failure { subject: format!("run image `{image}`"), source: run }, Failure { subject: format!("clean up after image `{image}`"), source: release }]).into()),
-    }
+    let (output, ()) = paired(ran, cleanup.closed().await, || [format!("run image `{image}`"), format!("clean up after image `{image}`")])?;
+    Ok(output)
 }
 
 async fn output(docker: &Docker, id: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
@@ -65,32 +66,12 @@ async fn output(docker: &Docker, id: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
 
 // --- [WAIT] ----------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum WaitError {
-    #[error("Docker ended the wait for container `{0}` without a result")]
-    Closed(String),
-    #[error(transparent)]
-    Daemon(#[from] Error),
-}
-
-impl From<WaitError> for io::Error {
-    fn from(source: WaitError) -> Self {
-        let kind = match source {
-            WaitError::Closed(_) => ErrorKind::UnexpectedEof,
-            WaitError::Daemon(_) => ErrorKind::Other,
-        };
-        Self::new(kind, source)
-    }
-}
-
-pub(super) async fn waited(docker: &bollard::Docker, id: &str, options: Option<WaitContainerOptions>) -> Result<i64, WaitError> {
-    match pin!(docker.wait_container(id, options)).try_next().await {
-        Ok(Some(ContainerWaitResponse { status_code, error })) => match error.and_then(|error| error.message).filter(|message| !message.is_empty()) {
-            Some(error) => Err(Error::DockerContainerWaitError { error, code: status_code }.into()),
-            None => Ok(status_code),
-        },
-        Err(Error::DockerContainerWaitError { code, error }) if error.is_empty() => Ok(code),
-        Ok(None) => Err(WaitError::Closed(id.to_owned())),
-        Err(source) => Err(source.into()),
+pub(super) fn exit_code(outcome: Result<Exit, DockerError>) -> io::Result<i64> {
+    match outcome {
+        Ok(Exit { status, message: Some(error) }) if !error.is_empty() => Err(io::Error::other(Error::DockerContainerWaitError { error, code: status })),
+        Ok(Exit { status, .. }) => Ok(status),
+        Err(source @ DockerError::Unanswered { .. }) => Err(io::Error::new(ErrorKind::UnexpectedEof, source)),
+        Err(DockerError::Io(source)) => Err(source),
+        Err(source) => Err(io::Error::other(source)),
     }
 }

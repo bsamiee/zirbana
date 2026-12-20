@@ -3,15 +3,20 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use nonempty_collections::NEVec;
+use jiff::tz::TimeZone;
+use nonempty_collections::nev;
+use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_document::host::{Os, Scope};
 use zirbana_document::local::CommandLine;
-use zirbana_supervisor::error::SupervisorError;
-use zirbana_supervisor::jobs::{File, JobKey, Kind};
-use zirbana_supervisor::schedule::{Schedule, ScheduledJob};
+use zirbana_supervisor::endpoint::Endpoint;
+use zirbana_supervisor::SupervisorError;
+use zirbana_supervisor::jobs::{File, JobKey, Kind, Status};
+use zirbana_supervisor::schedule::{Schedule, ScheduledJob, TimerStatus, status};
 
 use super::home;
+use super::ssh::with_host;
+use super::systemd::sections;
 
 fn command() -> Result<CommandLine, zirbana_document::error::Refusal> { Ok(CommandLine { program: "/opt/bin/export".parse()?, arguments: ["--region", "west %2"].map(str::to_owned).into() }) }
 
@@ -27,15 +32,13 @@ fn linux(job: &ScheduledJob<'_>, folder: &str) -> Result<(String, String), Box<d
 
 fn macos(written: BTreeMap<PathBuf, File>, path: &str) -> Result<Value, Box<dyn core::error::Error>> {
     assert_eq!(written.iter().map(|(path, file)| (path.as_path(), file.kind)).collect::<Vec<_>>(), [(Path::new(path), Kind::List)]);
-    super::launchd::property_list(written)
+    super::launchd::property_list(&written)
 }
 
 #[test]
-fn a_daily_schedule_runs_the_command_once_at_each_distinct_wall_clock_time() -> Result<(), Box<dyn core::error::Error>> {
-    let morning = "07:13:00".parse()?;
-    let night = "22:49:00".parse()?;
-    let times = NEVec::from((night, vec![morning, night]));
-    let job = ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::System), schedule: Schedule::Daily(&times), command: &command()?, cwd: Some(Path::new("/srv/export")) };
+fn daily_schedules_enroll_each_distinct_wall_clock_time_and_keep_supported_precision() -> Result<(), Box<dyn core::error::Error>> {
+    let patterns = nev!["49 22 * * *".parse()?, "13 7 * * *".parse()?, "49 22 * * *".parse()?];
+    let job = ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::System), schedule: Schedule::Calendar { patterns: &patterns, zone: None }, command: &command()?, env: &BTreeMap::new(), cwd: Some(Path::new("/srv/export")) };
     let list = macos(job.files(Os::Macos, home(Os::Macos))?, "/Library/LaunchDaemons/zirbana.tools.local.export.plist")?;
     assert_eq!(
         ["Label", "LimitLoadToSessionType", "RunAtLoad", "KeepAlive", "StartCalendarInterval", "StartInterval", "ProgramArguments", "WorkingDirectory"].map(|key| &list[key]),
@@ -51,23 +54,19 @@ fn a_daily_schedule_runs_the_command_once_at_each_distinct_wall_clock_time() -> 
         ],
     );
     let (timer, service) = linux(&job, "/etc/systemd/system")?;
-    assert_eq!(
-        timer.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(),
-        ["[Timer]", "OnCalendar=*-*-* 07:13:00", "OnCalendar=*-*-* 22:49:00", "Persistent=true", "[Install]", "WantedBy=timers.target",]
-    );
-    assert_eq!(service.lines().collect::<Vec<_>>(), ["[Service]", "Type=oneshot", r#"ExecStart=:/opt/bin/export --region "west %%2""#, "WorkingDirectory=/srv/export"]);
-    let off_minute = "07:13:02".parse()?;
-    let times = NEVec::new(off_minute);
-    let job = ScheduledJob { schedule: Schedule::Daily(&times), ..job };
-    assert_matches!(job.files(Os::Macos, home(Os::Macos)), Err(SupervisorError::Schedule { platform: Os::Macos, time }) if time == off_minute);
+    assert_eq!(sections(&timer), BTreeMap::from([("Timer", vec!["OnCalendar=*-*-* 07:13:00", "OnCalendar=*-*-* 22:49:00", "Persistent=true"]), ("Install", vec!["WantedBy=timers.target"]),]));
+    assert_eq!(sections(&service), BTreeMap::from([("Service", vec![r#"ExecStart=:/opt/bin/export --region "west %%2""#, "Type=oneshot", "WorkingDirectory=/srv/export"])]));
+    let patterns = nev!["13 7 * * *".parse()?, "2 13 7 * * *".parse()?];
+    let job = ScheduledJob { schedule: Schedule::Calendar { patterns: &patterns, zone: None }, ..job };
+    assert_matches!(job.files(Os::Macos, home(Os::Macos)), Err(SupervisorError::Schedule { platform: Os::Macos, patterns: refused }) if refused.as_ref() == &[patterns.last().to_string()]);
     let (timer, _) = linux(&job, "/etc/systemd/system")?;
-    assert_eq!(timer.lines().filter(|line| line.starts_with("OnCalendar=")).collect::<Vec<_>>(), ["OnCalendar=*-*-* 07:13:02"]);
+    assert_eq!(sections(&timer).get("Timer").map(Vec::as_slice), Some(["OnCalendar=*-*-* 07:13:00", "OnCalendar=*-*-* 07:13:02", "Persistent=true"].as_slice()),);
     Ok(())
 }
 
 #[test]
 fn a_recurring_interval_preserves_native_timer_precision_and_user_scope() -> Result<(), Box<dyn core::error::Error>> {
-    let job = ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::User), schedule: Schedule::Interval("23s".parse()?), command: &command()?, cwd: None };
+    let job = ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::User), schedule: Schedule::Interval("23s".parse()?), command: &command()?, env: &BTreeMap::new(), cwd: None };
     let list = macos(job.files(Os::Macos, home(Os::Macos))?, "/Users/dev/Library/LaunchAgents/zirbana.tools.local.export.plist")?;
     assert_eq!(
         ["LimitLoadToSessionType", "StartInterval", "StartCalendarInterval", "RunAtLoad", "WorkingDirectory"].map(|key| &list[key]),
@@ -76,7 +75,84 @@ fn a_recurring_interval_preserves_native_timer_precision_and_user_scope() -> Res
     let job = ScheduledJob { schedule: Schedule::Interval("23s 1us".parse()?), ..job };
     assert_matches!(job.files(Os::Macos, home(Os::Macos)), Err(SupervisorError::Interval { platform: Os::Macos, every }) if every == Duration::new(23, 1_000));
     let (timer, service) = linux(&job, "/home/dev/.config/systemd/user")?;
-    assert_eq!(timer.lines().filter(|line| line.starts_with("On")).collect::<Vec<_>>(), ["OnActiveSec=23000001us", "OnUnitActiveSec=23000001us"]);
-    assert_eq!(service.lines().collect::<Vec<_>>(), ["[Service]", "Type=oneshot", r#"ExecStart=:/opt/bin/export --region "west %%2""#]);
+    assert_eq!(sections(&timer), BTreeMap::from([("Timer", vec!["AccuracySec=1us", "OnActiveSec=23000001us", "OnUnitActiveSec=23000001us"]), ("Install", vec!["WantedBy=timers.target"]),]));
+    assert_eq!(sections(&service), BTreeMap::from([("Service", vec![r#"ExecStart=:/opt/bin/export --region "west %%2""#, "Type=oneshot"])]));
     Ok(())
+}
+
+#[test]
+fn weekday_calendar_preserves_distinct_days_and_applies_an_explicit_zone_only_where_supported() -> Result<(), Box<dyn core::error::Error>> {
+    let patterns = nev!["35 9 * * WED".parse()?, "35 9 * * SUN".parse()?, "35 9 * * WED".parse()?, "24 18 * * *".parse()?];
+    let job =
+        ScheduledJob { job: JobKey::new("zirbana.tools.local.export".to_owned(), Scope::System), schedule: Schedule::Calendar { patterns: &patterns, zone: None }, command: &command()?, env: &BTreeMap::new(), cwd: None };
+    let list = macos(job.files(Os::Macos, home(Os::Macos))?, "/Library/LaunchDaemons/zirbana.tools.local.export.plist")?;
+    let mut calendar = list.get("StartCalendarInterval").and_then(Value::as_array).ok_or("weekday calendar is missing")?.clone();
+    calendar.sort_by_key(|entry| entry.get("Weekday").and_then(Value::as_i64));
+    assert_eq!(calendar, [json!({"Hour":18,"Minute":24}), json!({"Weekday":0,"Hour":9,"Minute":35}), json!({"Weekday":3,"Hour":9,"Minute":35}),], "{list}");
+    let utc = TimeZone::UTC;
+    let job = ScheduledJob { schedule: Schedule::Calendar { patterns: &patterns, zone: Some(&utc) }, ..job };
+    let (timer, _) = linux(&job, "/etc/systemd/system")?;
+    assert_eq!(
+        sections(&timer).get("Timer").map(Vec::as_slice),
+        Some(["OnCalendar=*-*-* 18:24:00 UTC", "OnCalendar=Sun *-*-* 09:35:00 UTC", "OnCalendar=Wed *-*-* 09:35:00 UTC", "Persistent=true"].as_slice()),
+        "{timer}",
+    );
+    assert_matches!(job.files(Os::Macos, home(Os::Macos)), Err(SupervisorError::ScheduleTimeZone { platform: Os::Macos, zone }) if zone.contains("UTC"), "the native calendar can use its host's zone");
+    Ok(())
+}
+
+#[rstest]
+#[case::armed("active", "enabled", "@1797742222.654321", true, true, true)]
+#[case::active_but_not_enabled("active", "disabled", "@1797742222.654321", true, false, false)]
+#[case::enabled_but_inactive("inactive", "enabled", "n/a", false, true, false)]
+#[tokio::test]
+async fn timer_status_keeps_activity_and_enablement_separate_from_the_failed_run(
+    #[case] activity: &'static str,
+    #[case] enrollment: &'static str,
+    #[case] next: &'static str,
+    #[case] active: bool,
+    #[case] enabled: bool,
+    #[case] armed: bool,
+) -> Result<(), Box<dyn core::error::Error>> {
+    const NAME: &str = "zirbana.tools.local.export";
+    let reply = move |command: &str| match command {
+        command if command.contains("/run/user/$(id -u)/systemd/private") => (0, Vec::new()),
+        command
+            if command.contains("systemctl --user")
+                && command.contains(" show ")
+                && command.contains(" --timestamp=unix ")
+                && command.ends_with("zirbana.tools.local.export.timer zirbana.tools.local.export.service") =>
+            (
+                0,
+                format!(
+                    concat!(
+                        "Id={name}.service\nLoadState=loaded\nActiveState=failed\nMainPID=0\nExecMainCode=1\nExecMainStatus=23\n\n",
+                        "Id={name}.timer\nLoadState=loaded\nActiveState={activity}\nUnitFileState={enrollment}\n",
+                        "NextElapseUSecRealtime={next}\nLastTriggerUSec=@1797742108.123456\n",
+                    ),
+                    name = NAME,
+                    enrollment = enrollment,
+                    activity = activity,
+                    next = next,
+                )
+                .into_bytes(),
+            ),
+        command => (127, command.as_bytes().to_vec()),
+    };
+    with_host(reply, async |host| {
+        let timer = status(Endpoint::Machine(&host), Scope::User, NAME).await?.ok_or("fixture advertised a reachable user manager")?;
+        assert_eq!(
+            timer,
+            TimerStatus {
+                active,
+                enabled: Some(enabled),
+                next: active.then(|| "2026-12-20T04:50:22.654321Z".parse()).transpose()?,
+                last: Some("2026-12-20T04:48:28.123456Z".parse()?),
+                last_run: Status::Exited { code: 23 },
+            }
+        );
+        assert_eq!(timer.armed(), armed, "{activity}, {enrollment} - {timer:?}");
+        Ok(())
+    })
+    .await
 }

@@ -1,11 +1,11 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeMap;
 
-use futures::future::try_join_all;
+use futures::future::join_all;
 use itertools::Itertools;
 use serde::Deserialize;
 
-use super::{IncusClient, InstanceCreate};
+use super::{Client, InstanceCreate};
 use crate::account::Provider;
 use crate::error::{VendorsError, sdk};
 
@@ -32,7 +32,7 @@ impl Device<'_> {
 
 fn config<'value>(entries: impl IntoIterator<Item = (&'value str, &'value str)>) -> BTreeMap<String, String> { entries.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect() }
 
-impl IncusClient {
+impl Client {
     pub(super) async fn launch_devices(&self, profiles: &[String], input: &InstanceCreate<'_>) -> Result<BTreeMap<String, BTreeMap<String, String>>, VendorsError> {
         #[derive(Deserialize)]
         struct Profile {
@@ -44,13 +44,15 @@ impl IncusClient {
         if matches!((input.pool, input.network, input.cloud_init), (None, None, None)) {
             return Ok(local);
         }
-        let loaded = try_join_all(profiles.iter().map(async |name| {
+        let loaded = join_all(profiles.iter().map(async |name| {
             self.named(&["profiles", name], name, |profile: &Profile| &profile.name)
                 .await?
                 .map(|(profile, _)| profile.devices)
                 .ok_or_else(|| sdk(Provider::Incus, "resolve a launch profile")(format!("profile {name} was not found in this project")))
         }))
-        .await?;
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
         let effective: BTreeMap<_, _> = loaded.into_iter().flatten().chain(local.clone()).collect();
         local.extend(input.pool.map(|pool| root_device(&effective, pool)).transpose()?);
         local.extend(input.network.map(|network| network_device(&effective, network)).transpose()?.flatten());
@@ -82,9 +84,10 @@ fn root_device(devices: &BTreeMap<String, BTreeMap<String, String>>, pool: &str)
 
 fn network_device(devices: &BTreeMap<String, BTreeMap<String, String>>, network: &str) -> Result<Option<(String, BTreeMap<String, String>)>, VendorsError> {
     let mut nics = devices.iter().filter(|(_, device)| value(device, "type") == Some("nic"));
-    match nics.clone().any(|(_, device)| value(device, "network") == Some(network)) {
-        true => Ok(None),
-        false => Ok(Some(match (nics.next(), nics.next()) {
+    if nics.clone().any(|(_, device)| value(device, "network") == Some(network)) {
+        Ok(None)
+    } else {
+        Ok(Some(match (nics.next(), nics.next()) {
             (None, _) => (free_label(devices, "network"), Device::Network { network, ipv4: None, ipv6: None }.config()),
             (Some((label, device)), None) => {
                 let mut device = device.clone();
@@ -94,7 +97,7 @@ fn network_device(devices: &BTreeMap<String, BTreeMap<String, String>>, network:
                 (label.clone(), device)
             }
             _ => return Err(sdk(Provider::Incus, "select the network interface")("multiple interfaces exist and none uses the requested network")),
-        })),
+        }))
     }
 }
 

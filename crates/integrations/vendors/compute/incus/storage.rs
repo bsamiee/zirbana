@@ -2,16 +2,15 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use bytesize::ByteSize;
-use futures::future::try_join_all;
+use futures::future::join_all;
 use reqwest::Method;
 use reqwest::header::{HeaderValue, IF_MATCH};
 use serde::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 
-use super::{IncusClient, IncusOperation, OWNERSHIP};
+use super::{Client, OWNERSHIP, OperationId};
 use crate::account::Provider;
-use crate::compute::AllocationError;
 use crate::error::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -61,6 +60,10 @@ pub struct VolumeSnapshot {
     pub content_type: String,
 }
 
+impl VolumeSnapshot {
+    pub(super) fn owner(&self) -> Option<Uuid> { self.name.strip_prefix("asset-").and_then(|attempt| attempt.parse().ok()) }
+}
+
 #[derive(Serialize)]
 struct VolumeUpdate {
     config: BTreeMap<String, String>,
@@ -75,23 +78,23 @@ pub struct Snapshot {
 
 // --- [STORAGE] -------------------------------------------------------------------------
 
-impl IncusClient {
+impl Client {
     pub async fn snapshot(&self, instance: &str, name: &str) -> Result<Option<Snapshot>, VendorsError> {
         self.named(&["instances", instance, "snapshots", name], name, |snapshot: &Snapshot| &snapshot.name).await.map(|held| held.map(|(snapshot, _)| snapshot))
     }
 
-    pub async fn create_snapshot(&self, instance: &str, name: &str, stateful: bool) -> Result<IncusOperation, AllocationError> {
+    pub async fn create_snapshot(&self, instance: &str, name: &str, stateful: bool) -> Result<OperationId, VendorsError> {
         #[derive(Serialize)]
         struct Create<'input> {
             name: &'input str,
             stateful: bool,
         }
 
-        self.modify(self.request(Method::POST, &["instances", instance, "snapshots"]).map_err(AllocationError::Rejected)?.json(&Create { name, stateful })).await
+        self.modify(self.request(Method::POST, &["instances", instance, "snapshots"])?.json(&Create { name, stateful })).await
     }
 
-    pub async fn remove_snapshot(&self, instance: &str, name: &str) -> Result<IncusOperation, AllocationError> {
-        self.modify(self.request(Method::DELETE, &["instances", instance, "snapshots", name]).map_err(AllocationError::Rejected)?).await
+    pub async fn remove_snapshot(&self, instance: &str, name: &str) -> Result<OperationId, VendorsError> {
+        self.modify(self.request(Method::DELETE, &["instances", instance, "snapshots", name])?).await
     }
 
     pub async fn volume(&self, pool: &str, name: &str) -> Result<Option<StorageVolume>, VendorsError> {
@@ -99,13 +102,13 @@ impl IncusClient {
     }
 
     pub async fn volume_devices(&self, pool: &str, volume: &StorageVolume) -> Result<Vec<VolumeDevice>, VendorsError> {
-        let devices = try_join_all(volume.used_by.iter().map(async |reference| {
+        let devices = join_all(volume.used_by.iter().map(async |reference| {
             let endpoint = self.endpoint.join(reference).map_err(sdk(Provider::Incus, "decode the volume consumer URL"))?;
             let Some(mut path) = endpoint.path_segments() else { return Ok::<_, VendorsError>(Vec::new()) };
             match (path.next(), path.next(), path.next(), path.next()) {
                 (Some("1.0"), Some("instances"), Some(name), None) if endpoint.origin() == self.endpoint.origin() => {
                     let project = endpoint.query_pairs().find(|(key, _)| key == "project").map_or_else(|| String::from("default"), |(_, value)| value.into_owned());
-                    let client = Self::new(self.http.clone(), self.endpoint.clone(), project.clone())?;
+                    let client = Self::new(self.http.clone(), self.endpoint.clone(), &project)?;
                     let (instance, _) = client.instance(name).await?.ok_or_else(|| sdk(Provider::Incus, "read the volume consumer")(format!("{project}/{name} no longer exists")))?;
                     Ok(instance
                         .expanded_devices
@@ -117,11 +120,13 @@ impl IncusClient {
                 _ => Ok(Vec::new()),
             }
         }))
-        .await?;
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
         Ok(devices.into_iter().flatten().collect())
     }
 
-    pub async fn create_volume(&self, pool: &str, name: &str, content_type: VolumeContent, size: Option<NonZero<u64>>, owner: Uuid) -> Result<Option<IncusOperation>, AllocationError> {
+    pub async fn create_volume(&self, pool: &str, name: &str, content_type: VolumeContent, size: Option<NonZero<u64>>, owner: Uuid) -> Result<Option<OperationId>, VendorsError> {
         self.create_named_volume((pool, name), content_type, size, owner, None).await
     }
 
@@ -132,7 +137,7 @@ impl IncusClient {
         size: Option<NonZero<u64>>,
         owner: Uuid,
         source: VolumeSnapshotSource<'_>,
-    ) -> Result<Option<IncusOperation>, AllocationError> {
+    ) -> Result<Option<OperationId>, VendorsError> {
         self.create_named_volume((pool, name), content_type, size, owner, Some(source)).await
     }
 
@@ -143,7 +148,7 @@ impl IncusClient {
         size: Option<NonZero<u64>>,
         owner: Uuid,
         source: Option<VolumeSnapshotSource<'_>>,
-    ) -> Result<Option<IncusOperation>, AllocationError> {
+    ) -> Result<Option<OperationId>, VendorsError> {
         #[derive(Serialize)]
         struct CopyFrom<'pool> {
             #[serde(rename = "type")]
@@ -167,21 +172,18 @@ impl IncusClient {
             name,
             content_type,
             kind: "custom",
-            config: [(OWNERSHIP, owner.to_string())].into_iter().chain(size.map(|bytes| ("size", format!("{bytes}B")))).collect(),
+            config: core::iter::once((OWNERSHIP, owner.to_string())).chain(size.map(|bytes| ("size", format!("{bytes}B")))).collect(),
             source: source.map(|source| CopyFrom { kind: "copy", pool: source.pool, name: format!("{}/{}", source.volume, source.snapshot) }),
         };
-        self.submit(self.request(Method::POST, &["storage-pools", pool, "volumes", "custom"]).map_err(AllocationError::Rejected)?.json(&body)).await
+        self.submit(self.request(Method::POST, &["storage-pools", pool, "volumes", "custom"])?.json(&body)).await
     }
 
-    pub async fn adopt_volume(&self, pool: &str, name: &str, owner: Uuid) -> Result<Option<IncusOperation>, AllocationError> {
+    pub async fn adopt_volume(&self, pool: &str, name: &str, owner: Uuid) -> Result<Option<OperationId>, VendorsError> {
         let route = ["storage-pools", pool, "volumes", "custom", name];
-        let (held, etag) = self
-            .named(&route, name, |volume: &StorageVolume| &volume.name)
-            .await
-            .map_err(AllocationError::Rejected)?
-            .ok_or_else(|| AllocationError::Rejected(sdk(Provider::Incus, "adopt a volume")(format!("volume {pool}/{name} does not exist"))))?;
+        let (held, etag) =
+            self.named(&route, name, |volume: &StorageVolume| &volume.name).await?.ok_or_else(|| sdk(Provider::Incus, "adopt a volume")(format!("volume {pool}/{name} does not exist")))?;
         match held.config.get(OWNERSHIP) {
-            Some(_) => owns_volume(&held, name, owner).map(|()| None).map_err(AllocationError::Rejected),
+            Some(_) => owns_volume(&held, name, owner).map(|()| None),
             None => {
                 let mut config = held.config;
                 config.insert(OWNERSHIP.to_owned(), owner.to_string());
@@ -190,18 +192,15 @@ impl IncusClient {
         }
     }
 
-    pub async fn resize_volume(&self, pool: &str, name: &str, size: NonZero<u64>, owner: Uuid) -> Result<Option<IncusOperation>, AllocationError> {
+    pub async fn resize_volume(&self, pool: &str, name: &str, size: NonZero<u64>, owner: Uuid) -> Result<Option<OperationId>, VendorsError> {
         let segments = ["storage-pools", pool, "volumes", "custom", name];
-        let (held, etag) = self
-            .named(&segments, name, |volume: &StorageVolume| &volume.name)
-            .await
-            .map_err(AllocationError::Rejected)?
-            .ok_or_else(|| AllocationError::Rejected(sdk(Provider::Incus, "resize a volume")(format!("volume {pool}/{name} does not exist"))))?;
-        owns_volume(&held, name, owner).map_err(AllocationError::Rejected)?;
+        let (held, etag) =
+            self.named(&segments, name, |volume: &StorageVolume| &volume.name).await?.ok_or_else(|| sdk(Provider::Incus, "resize a volume")(format!("volume {pool}/{name} does not exist")))?;
+        owns_volume(&held, name, owner)?;
         let observed = held.config.get("size").and_then(|value| value.parse::<ByteSize>().ok()).map(|value| value.as_u64());
         match observed {
             Some(old) if old == size.get() => Ok(None),
-            Some(old) if old > size.get() => Err(AllocationError::Rejected(sdk(Provider::Incus, "resize a volume")(format!("refusing to shrink {pool}/{name} from {old} to {size} bytes")))),
+            Some(old) if old > size.get() => Err(sdk(Provider::Incus, "resize a volume")(format!("refusing to shrink {pool}/{name} from {old} to {size} bytes"))),
             _ => {
                 let mut config = held.config;
                 config.insert("size".to_owned(), format!("{size}B"));
@@ -210,11 +209,11 @@ impl IncusClient {
         }
     }
 
-    pub async fn remove_volume(&self, pool: &str, name: &str, owner: Uuid) -> Result<Option<IncusOperation>, AllocationError> {
-        match self.volume(pool, name).await.map_err(AllocationError::Rejected)? {
+    pub async fn remove_volume(&self, pool: &str, name: &str, owner: Uuid) -> Result<Option<OperationId>, VendorsError> {
+        match self.volume(pool, name).await? {
             Some(held) => {
-                owns_volume(&held, name, owner).map_err(AllocationError::Rejected)?;
-                self.submit(self.request(Method::DELETE, &["storage-pools", pool, "volumes", "custom", name]).map_err(AllocationError::Rejected)?).await
+                owns_volume(&held, name, owner)?;
+                self.submit(self.request(Method::DELETE, &["storage-pools", pool, "volumes", "custom", name])?).await
             }
             None => Ok(None),
         }
@@ -224,37 +223,36 @@ impl IncusClient {
         self.named(&["storage-pools", pool, "volumes", "custom", volume, "snapshots", name], name, |snapshot: &VolumeSnapshot| &snapshot.name).await.map(|held| held.map(|(snapshot, _)| snapshot))
     }
 
-    pub async fn create_volume_snapshot(&self, pool: &str, volume: &str, name: &str, volume_owner: Uuid) -> Result<IncusOperation, AllocationError> {
+    pub async fn create_volume_snapshot(&self, pool: &str, volume: &str, name: &str, volume_owner: Uuid) -> Result<OperationId, VendorsError> {
         #[derive(Serialize)]
         struct Create<'snapshot> {
             name: &'snapshot str,
         }
 
-        let held = self
-            .volume(pool, volume)
-            .await
-            .map_err(AllocationError::Rejected)?
-            .ok_or_else(|| AllocationError::Rejected(sdk(Provider::Incus, "snapshot a volume")(format!("volume {pool}/{volume} does not exist"))))?;
-        owns_volume(&held, volume, volume_owner).map_err(AllocationError::Rejected)?;
-        self.modify(self.request(Method::POST, &["storage-pools", pool, "volumes", "custom", volume, "snapshots"]).map_err(AllocationError::Rejected)?.json(&Create { name })).await
+        let held = self.volume(pool, volume).await?.ok_or_else(|| sdk(Provider::Incus, "snapshot a volume")(format!("volume {pool}/{volume} does not exist")))?;
+        owns_volume(&held, volume, volume_owner)?;
+        self.modify(self.request(Method::POST, &["storage-pools", pool, "volumes", "custom", volume, "snapshots"])?.json(&Create { name })).await
     }
 
-    pub async fn remove_volume_snapshot(&self, pool: &str, volume: &str, name: &str, volume_owner: Uuid) -> Result<Option<IncusOperation>, AllocationError> {
-        match self.volume(pool, volume).await.map_err(AllocationError::Rejected)? {
+    pub async fn remove_volume_snapshot(&self, pool: &str, volume: &str, name: &str, owner: Uuid) -> Result<Option<OperationId>, VendorsError> {
+        let path = ["storage-pools", pool, "volumes", "custom", volume, "snapshots", name];
+        match self.named(&path, name, |snapshot: &VolumeSnapshot| &snapshot.name).await? {
             None => Ok(None),
-            Some(held) => {
-                owns_volume(&held, volume, volume_owner).map_err(AllocationError::Rejected)?;
-                match self.volume_snapshot(pool, volume, name).await.map_err(AllocationError::Rejected)? {
-                    Some(_) => self.modify(self.request(Method::DELETE, &["storage-pools", pool, "volumes", "custom", volume, "snapshots", name]).map_err(AllocationError::Rejected)?).await.map(Some),
-                    None => Ok(None),
-                }
+            Some((held, revision)) if held.owner() == Some(owner) => {
+                let request = self.request(Method::DELETE, &path)?;
+                let request = match revision {
+                    Some(revision) => request.header(IF_MATCH, revision),
+                    None => request,
+                };
+                self.modify(request).await.map(Some)
             }
+            Some(_) => Err(sdk(Provider::Incus, "match the snapshot owner")(format!("snapshot {pool}/{volume}/{name} does not belong to allocation {owner}"))),
         }
     }
 
-    async fn update_volume(&self, route: &[&str], etag: Option<HeaderValue>, update: VolumeUpdate) -> Result<Option<IncusOperation>, AllocationError> {
-        let etag = etag.ok_or_else(|| AllocationError::Rejected(sdk(Provider::Incus, "update a volume")("the provider omitted the volume ETag")))?;
-        let request = self.request(Method::PUT, route).map_err(AllocationError::Rejected)?.header(IF_MATCH, etag).json(&update);
+    async fn update_volume(&self, route: &[&str], etag: Option<HeaderValue>, update: VolumeUpdate) -> Result<Option<OperationId>, VendorsError> {
+        let etag = etag.ok_or_else(|| sdk(Provider::Incus, "update a volume")("the provider omitted the volume ETag"))?;
+        let request = self.request(Method::PUT, route)?.header(IF_MATCH, etag).json(&update);
         self.submit(request).await
     }
 }

@@ -11,11 +11,10 @@ use serde::de::{Error, IntoDeserializer, MapAccess, Unexpected};
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::names::{domain_pattern, name_pattern};
 use crate::category::Part;
 use crate::contract::Role;
 use crate::error::{Refusal, Rule};
-use crate::names::{Domain, Key, Name};
+use crate::names::{Domain, Key, Name, domain_pattern, name_pattern};
 use crate::service::Request;
 use crate::wire::Tagged;
 
@@ -60,7 +59,15 @@ impl<const KIND: Kind> Id<KIND> {
     #[must_use]
     pub const fn name(&self) -> &Name { &self.name }
 
-    fn parse_name(name: &str) -> Result<Self, Refusal> { Name::try_new(name).and_then(Self::try_from) }
+    pub fn parse_name(name: &str) -> Result<Self, Refusal> { Name::try_new(name).and_then(Self::try_from) }
+}
+
+impl<const KIND: Kind> AsRef<Name> for Id<KIND> {
+    fn as_ref(&self) -> &Name { self.name() }
+}
+
+impl<const KIND: Kind> core::borrow::Borrow<Name> for Id<KIND> {
+    fn borrow(&self) -> &Name { self.name() }
 }
 
 impl<const KIND: Kind> TryFrom<Name> for Id<KIND> {
@@ -129,7 +136,7 @@ impl ProcessReference {
         Ok(Self { app: Id::parse_name(app)?, process: Name::try_new(process)? })
     }
 
-    pub(crate) fn remaining<'de, A: MapAccess<'de>>(first: ProcessField, mut map: A) -> Result<Self, A::Error> {
+    pub(crate) fn remaining<'de, A: MapAccess<'de>>(first: &ProcessField, mut map: A) -> Result<Self, A::Error> {
         match first {
             ProcessField::App => {
                 let app = map.next_value()?;
@@ -160,7 +167,8 @@ pub enum Owner {
     Backend { name: Name },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
+#[serde(untagged)]
 pub enum Thing {
     #[display("{_0}")]
     Process(ProcessReference),

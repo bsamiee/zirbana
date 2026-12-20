@@ -11,34 +11,36 @@ use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use zirbana_docker::container::{Formed, PartLifetime};
 use zirbana_docker::endpoint::{Daemon, Docker};
-use zirbana_docker::error::DockerError;
+use zirbana_docker::DockerError;
 use zirbana_docker::project::{Project, name};
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, changed, stage_change};
-use zirbana_document::catalog::postgres::installation::{Installation, InstallationError};
+use zirbana_document::catalog::postgres::installation::{Installation, Retained};
+use zirbana_document::catalog::postgres::InstallationError;
 use zirbana_document::catalog::postgres::{EngineRole, Setting, engine_role};
-use zirbana_document::catalog::{MachineForm, Member, Routing, ServiceMode, form, interface, ports};
+use zirbana_document::catalog::{MachineForm, Member, Routing, ServiceMode, Upload, form, interface, ports};
 use zirbana_document::identity::Owner;
 use zirbana_document::local::Container;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Restart, Start};
 use zirbana_image::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_plan::connection::{Credential, Serving};
-use zirbana_plan::error::PlanError;
-use zirbana_plan::instances::Instance;
-use zirbana_plan::shares::{Share, ShareKind};
-use zirbana_shares::error::SharesError;
-use zirbana_shares::postgres::structure::{Declaration, read, structure_hash};
+use zirbana_plan::connection::{Credential, ServiceEndpoint, Serving};
+use zirbana_plan::PlanError;
+use zirbana_plan::services::{Instance, Share, ShareKind};
+use zirbana_shares::error::ShareFailure;
+use zirbana_shares::postgres::structure::{Declaration, read};
 use zirbana_shares::postgres::{Desired, Row, roles};
-use zirbana_state::error::StateError;
-use zirbana_state::record::{CredentialKind, CredentialRequest, OwnershipConflict, Placement, Record, ShareCredentials, draw_credentials, draw_secrets};
+use zirbana_state::error::StateFailure;
+use zirbana_state::record::{CredentialKind, CredentialRequest, OwnershipConflict, Placement, Record, ShareCredentials, VolumeObservation, draw_credentials, draw_secrets};
 
-use crate::error::{DeploymentError, DriverError};
+use self::assembly::{Formed, PartLifetime};
+use crate::{DeploymentError, DriverError};
 use crate::host::Host;
 use crate::ingress::ContainerScope;
 use crate::plan::steps;
-use crate::shares::{ShareRequests, reconcile_shares, review_shares, worked};
+use crate::shares::{self, ShareRequests, worked};
+
+pub mod assembly;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -77,7 +79,7 @@ impl SchemaInputs {
             let files = Arc::clone(files.get(sql.folder.as_path())?);
             let declaration = Declaration { files: &files, allow: &sql.allow };
             let content = declaration.digest();
-            let digest = structure_hash(iter::once(content.as_bytes()).chain(sql.allow.iter().map(String::as_bytes)));
+            let digest = zirbana_shares::postgres::structure::digest(iter::once(content.as_bytes()).chain(sql.allow.iter().map(String::as_bytes)));
             Some((instance.clone(), [(owner.clone(), Arc::new(SchemaInput { files, source: sql.clone(), digest }))]))
         });
         (Self(zirbana_document::error::grouped(inputs)), failed)
@@ -197,7 +199,7 @@ impl<'definition> Services<'definition> {
             let form = form(category, member).ok_or(DeploymentError::Formless { category, member })?;
             match member {
                 Member::Postgres | Member::Valkey | Member::Redis | Member::Seaweedfs | Member::Traefik => (),
-                Member::Cloudflared | Member::Rustfs | Member::Zitadel => return Err(SharesError::Unshared { member }.into()),
+                Member::Cloudflared | Member::Rustfs | Member::Zitadel => return Err(ShareFailure::Unshared { member }.into()),
             }
             let (requests, errors): (Vec<_>, Vec<_>) = source
                 .shares
@@ -217,7 +219,7 @@ impl<'definition> Services<'definition> {
                                 .transpose()?;
                             (schema, worked(queues, streams))
                         }
-                        ShareKind::Project => return Err(DriverError::Unshared { owner: share.owner.clone(), category }),
+                        ShareKind::Identity(_) => return Err(DriverError::Unshared { owner: share.owner.clone(), category }),
                         ShareKind::Bucket(_) | ShareKind::Prefix => (None, (Vec::new(), BTreeMap::new())),
                     };
                     Ok(Request { share, schema, work, sender_replicas })
@@ -235,7 +237,7 @@ impl<'definition> Services<'definition> {
                 .map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
             entries.push(Service { source, form, volume, installation, requests });
         }
-        NEVec::try_from_vec(failures).map_or(Ok(Self { project, bound, entries, postgres, unlocked }), |errors| Err(DeploymentError::Driver(errors)))
+        NEVec::try_from_vec(failures).map_or(Ok(Self { project, bound, entries, unlocked, postgres }), |errors| Err(DeploymentError::Driver(errors)))
     }
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &Name> { self.entries.iter().map(|part| part.source.name()) }
@@ -244,12 +246,12 @@ impl<'definition> Services<'definition> {
 
     pub(crate) fn ports(&self) -> impl Iterator<Item = (&Name, NonZero<u16>)> { self.entries.iter().flat_map(|part| ports(part.source.placed).iter().map(|&port| (part.source.name(), port))) }
 
-    pub(crate) fn credentials(&self, previous: Record, observed: &ProjectObservation) -> Result<Record, StateError> {
+    pub(crate) fn credentials(&self, previous: Record, observed: &ProjectObservation) -> Result<Record, StateFailure> {
         let claimed = observed.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>();
         let displaced = self.entries.iter().filter(|part| part.volume.is_some()).find_map(|part| {
             let default = zirbana_document::catalog::instance(part.source.category);
             let volume = name(self.project, &default);
-            (default != *part.source.name() && !previous.instances.contains_key(&default) && claimed.contains(&volume)).then(|| StateError::Misplaced { volume, instance: part.source.name().clone() })
+            (default != *part.source.name() && !previous.instances.contains_key(&default) && claimed.contains(&volume)).then(|| StateFailure::Misplaced { volume, instance: part.source.name().clone() })
         });
         displaced.map_or(Ok(()), Err)?;
         let volumes = observed.volumes.iter().map(|volume| (&volume.name, volume)).collect::<BTreeMap<_, _>>();
@@ -262,9 +264,9 @@ impl<'definition> Services<'definition> {
                 lost_volume(stored, volume, volumes.get(volume).copied())
             })
             .collect();
-        NEVec::try_from_vec(retained).map_or(Ok(()), |errors| Err(StateError::Ownership(errors)))?;
+        NEVec::try_from_vec(retained).map_or(Ok(()), |errors| Err(StateFailure::Ownership(errors)))?;
         let wanted = self.entries.iter().map(|part| CredentialRequest { instance: part.source.name().clone(), volume: part.volume.as_deref(), secrets: part.form.secrets() });
-        let mut drawn = draw_secrets(previous, &wanted.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
+        let mut drawn = draw_secrets(previous, &wanted.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng)).map_err(StateFailure::Lost)?;
         self.entries.iter().filter(|part| part.installation.is_some() && part.volume.as_ref().is_some_and(|volume| !claimed.contains(volume))).for_each(|part| {
             drawn.instances.entry(part.source.name().clone()).or_default().postgres = Some(Box::default());
         });
@@ -294,13 +296,10 @@ impl<'definition> Services<'definition> {
                 Some(requested) => {
                     let unit = name(self.project, &instance);
                     let unsupported = |source: InstallationError| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() };
-                    let installation = match observed.volumes.iter().any(|volume| volume.name == unit) {
-                        true => requested.clone().preserving(stored.postgres.as_deref()).map_err(unsupported)?,
-                        false => requested.clone(),
-                    };
+                    let installation = if observed.volumes.iter().any(|volume| volume.name == unit) { requested.clone().preserving(Retained::from(stored.postgres.as_deref())).map_err(unsupported)? } else { requested.clone() };
                     let settings = installation.parameters(self.postgres).map_err(unsupported)?;
                     let image = Image::resolve(installation.image());
-                    servers.insert(unit, (settings, stored.system_identifier));
+                    servers.insert(unit, (settings, stored.system_identifier, shares::postgres_address(&instance, stored)?));
                     postgres::startup(services.first_mut());
                     (image, Some(installation))
                 }
@@ -312,8 +311,8 @@ impl<'definition> Services<'definition> {
             Ok::<_, DeploymentError>((Formed { instance, image: image.selector(), category, member, services, ports: &stored.ports }, image))
         });
         let (formed, members): (Vec<_>, Vec<_>) = formed.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        let (flags, upload) = zirbana_shares::traefik::fronted(zirbana_docker::container::fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
-        let mut parts = zirbana_docker::container::parts(self.project, formed, containers, daemon, &flags, &upload, lifetime)?;
+        let (flags, upload) = fronted(&formed)?;
+        let mut parts = assembly::parts(self.project, formed, containers, daemon, &flags, &upload, lifetime)?;
         private.map(|private| private.publish(&mut parts, self.entries.iter().map(|part| (part.source.name(), part.source.category)), record, &observed)).transpose()?;
         let reloads = postgres::configure(docker, &mut parts, &mut observed, servers, self.bound).await?;
         observed.retained_containers.extend(ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned());
@@ -330,8 +329,11 @@ impl<'definition> Services<'definition> {
         Ok(Operations { images: select_acquisitions(&changes, iter::chain(&pulled, &members)), steps: changes, reloads, volumes, handovers })
     }
 
-    pub(crate) async fn reconcile(&self, docker: &Docker, record: &Record) -> ServiceApplication {
-        let (created, failures): (Vec<_>, Vec<_>) = stream::iter(&self.entries)
+    pub(crate) async fn reconcile(
+        &self, docker: &Docker, record: &Record, before: impl AsyncFn(&Name, &shares::SharePlan) -> Result<(), DeploymentError>,
+    ) -> Result<ServiceApplication, DeploymentError> {
+        let before = &before;
+        let results = stream::iter(&self.entries)
             .map(async |part| {
                 let instance = part.source.name();
                 let outcome = async {
@@ -343,36 +345,47 @@ impl<'definition> Services<'definition> {
                             part.requests
                                 .iter()
                                 .filter_map(|request| {
-                                    let ShareKind::Bucket(zirbana_plan::shares::BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
+                                    let ShareKind::Bucket(zirbana_plan::services::BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
                                     Some((request.share.spelling.as_str(), zirbana_shares::seaweedfs::BucketPolicy { public, expire, lock }))
                                 })
                                 .collect(),
                         ),
                         Member::Traefik => ShareRequests::Traefik(&self.unlocked),
-                        member @ (Member::Cloudflared | Member::Rustfs | Member::Zitadel) => return Err(DriverError::from(SharesError::Unshared { member }).into()),
+                        member @ (Member::Cloudflared | Member::Rustfs | Member::Zitadel) => return Err(DriverError::from(ShareFailure::Unshared { member }).into()),
                     };
-                    let (plan, mut reviewed) = review_shares(requests, docker, self.project, instance, stored, self.bound).await?;
-                    let (created, applied) = reconcile_shares(docker, self.project, instance, stored, &plan).await.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect()));
-                    reviewed.extend(applied);
-                    Ok::<_, NEVec<DriverError>>((created, reviewed))
+                    shares::review(requests, docker, self.project, instance, stored, self.bound).await.map(|(plan, refused)| (stored, plan, refused))
                 }
                 .await;
-                let (created, failures) = outcome.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect()));
-                (created.into_iter().map(move |database| (instance.clone(), database)), failures)
+                let (created, failures) = match outcome {
+                    Ok((stored, plan, mut reviewed)) => {
+                        before(instance, &plan).await?;
+                        let (created, applied) = shares::reconcile(docker, self.project, instance, stored, &plan, self.bound).await.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect()));
+                        reviewed.extend(applied);
+                        (created, reviewed)
+                    }
+                    Err(failures) => (BTreeSet::new(), failures.into_iter().collect()),
+                };
+                Ok::<_, DeploymentError>((created.into_iter().map(move |database| (instance.clone(), database)), failures))
             })
             .buffered(self.bound.get())
             .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .unzip();
-        ServiceApplication { created: created.into_iter().flatten().collect(), failures: NEVec::try_from_vec(failures.into_iter().flatten().collect()) }
+            .await;
+        let (created, failures): (Vec<_>, Vec<_>) = results.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        Ok(ServiceApplication { created: created.into_iter().flatten().collect(), failures: NEVec::try_from_vec(failures.into_iter().flatten().collect()) })
     }
+}
+
+pub(crate) fn fronted(services: &[Formed<'_>]) -> Result<(Vec<String>, Upload), DeploymentError> {
+    let fronts = assembly::fronts(services)?;
+    let (flags, file) = zirbana_shares::traefik::fronted(fronts.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
+    let (uid, gid) = zirbana_document::catalog::traefik::USER;
+    Ok((flags, Upload { path: zirbana_document::catalog::traefik::FRONTS, uid, gid, bytes: file.into() }))
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn lost_volume(stored: &zirbana_state::record::Instance, volume: &str, current: Option<&bollard::models::Volume>) -> Option<OwnershipConflict> {
-    stored.volume_conflict(volume, current.map(volume_created))
+    stored.volume_conflict(volume, current.map_or(VolumeObservation::Missing, |held| VolumeObservation::Present { created_at: volume_created(held) }))
 }
 
 fn volume_created(held: &bollard::models::Volume) -> Option<jiff::Timestamp> { held.created_at.as_deref()?.parse().ok() }
@@ -401,7 +414,7 @@ async fn retained(docker: &Docker, state: &mut Record, volumes: Vec<Volume>, bou
                     outcome => outcome?,
                 };
                 let created = volume_created(&held);
-                row.volume_conflict(&volume.unit, Some(created)).map_or(Ok(()), |reason| Err(io::Error::other(StateError::Ownership(NEVec::new(reason)))))?;
+                row.volume_conflict(&volume.unit, VolumeObservation::Present { created_at: created }).map_or(Ok(()), |reason| Err(io::Error::other(StateFailure::Ownership(NEVec::new(reason)))))?;
                 row.volume_created_at = created;
                 row.system_identifier = cluster?.or(row.system_identifier);
                 row.postgres = volume.postgres.map(Box::new);
@@ -432,7 +445,7 @@ pub(crate) async fn apply_with_ports(
             Change::Recreate { wanted, .. } if handovers.contains(&wanted.name) => Box::pin(stage_change(docker, step)).await,
             _ => Box::pin(changed(docker, step)).await,
         };
-        let applied = crate::execution::apply_containers::<_, _, DriverError>(async |image| acquire(docker, &image).await, contain, bound, images, steps).await;
+        let applied = steps.apply::<_, _, _, DriverError>(async |image| acquire(docker, &image).await, contain, bound, images, Image::selector).await;
         let mut failed = match applied {
             Ok(()) => stream::iter(reloads).map(async |pending| pending.apply(docker).await).buffered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await,
             Err(errors) => {
@@ -461,7 +474,7 @@ pub(crate) async fn apply_with_ports(
 }
 
 pub(crate) async fn database_identity(docker: &Docker, project: &Project, instance: &Name, database: &str) -> Result<zirbana_state::journal::DatabaseIdentity, DriverError> {
-    let unit = crate::shares::container(project, instance, None)?;
+    let unit = shares::container(project, instance, None)?;
     postgres::database_identity(docker, &unit, database).await
 }
 
@@ -477,7 +490,7 @@ pub(crate) fn serving(record: &Record) -> BTreeMap<Name, Serving<'_>> {
                 };
                 (spelling.as_str(), credential)
             });
-            (instance.clone(), Serving { ports: &kept.ports, credentials: credentials.collect() })
+            (instance.clone(), Serving { endpoint: ServiceEndpoint::Machine(&kept.ports), credentials: credentials.collect() })
         })
         .collect()
 }

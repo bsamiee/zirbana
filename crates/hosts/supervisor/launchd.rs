@@ -1,31 +1,33 @@
 use core::iter;
-use core::num::{NonZero, TryFromIntError};
+use core::num::NonZero;
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::Cursor;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 
+use backon::{BackoffBuilder, ExponentialBuilder};
+use croner::time::days_in_month;
 use futures::future::OptionFuture;
 use futures::{StreamExt, future, stream};
-use itertools::Itertools;
+use itertools::{Either, iproduct};
 use nonempty_collections::NEVec;
 use plist::Value;
 use serde::{Deserialize, Serialize};
-use tokio::time::{self, Instant};
+use tokio::time;
 use validated::Validated;
+use zirbana_document::host::paths::{Directory, EngineHome, Location};
 use zirbana_document::host::{Os, Scope};
 use zirbana_document::local::{CommandLine, Daemon, Limits, Logs};
 use zirbana_document::measure::Size;
+use zirbana_document::names::VariableName;
 use zirbana_document::process::{Keep, Restart, Start, Stop};
-use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
-use zirbana_plan::keep::HOUSEKEEPING_MINUTES;
 
-use crate::endpoint::{command, laid, ran, removed, succeeded};
-use crate::jobs::{Act, Change, Filed, JobKey, Kind, Shown, Status, folder};
-use crate::schedule::Schedule;
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, command, contents, laid, ran, removed, succeeded};
 use crate::error::SupervisorError;
+use crate::jobs::{Act, Change, Control, File, Filed, JobKey, Kind, Shown, Status, folder, job_path, text};
+use crate::schedule::{Recurrence, Schedule, ScheduledJob};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -51,7 +53,7 @@ struct Job<'job> {
     soft_resource_limits: Option<ResourceLimits>,
     standard_error_path: &'job str,
     standard_out_path: &'job str,
-    start_calendar_interval: Option<Vec<Calendar>>,
+    start_calendar_interval: Option<BTreeSet<Calendar>>,
     start_interval: Option<u64>,
     user_name: Option<&'job str>,
     working_directory: Option<&'job str>,
@@ -104,6 +106,8 @@ struct Held {
     zirbana_logs_max_size: Option<Value>,
 }
 
+pub(crate) fn is_scheduled(bytes: &[u8]) -> bool { plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|file| file.contains_key("StartCalendarInterval") || file.contains_key("StartInterval")) }
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct ResourceLimits {
@@ -117,12 +121,14 @@ enum KeepAlive {
     Exited { successful_exit: bool },
 }
 
-#[derive(Serialize)]
+#[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "PascalCase")]
-#[serde_with::skip_serializing_none]
 struct Calendar {
-    hour: Option<i8>,
-    minute: i8,
+    month: Option<u16>,
+    day: Option<u16>,
+    weekday: Option<u16>,
+    hour: Option<u16>,
+    minute: u16,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -142,7 +148,6 @@ pub(crate) fn job(name: &str, program: &str, daemon: &Daemon<Keep<Start, Restart
         keep: Keep { start: _, restart, attempts: _, ready: _, stop: Stop { signal: _, within } },
         on: (),
     } = daemon;
-    let variables = iter::once(("PATH", Os::Macos.default_path())).chain(env.iter().map(|(key, value)| (key.as_ref(), value.as_str())));
     let alive = match restart {
         Restart::Never => None,
         Restart::OnFailure => Some(KeepAlive::Exited { successful_exit: false }),
@@ -151,7 +156,7 @@ pub(crate) fn job(name: &str, program: &str, daemon: &Daemon<Keep<Start, Restart
     let limits = files.map(|number_of_files| ResourceLimits { number_of_files });
     let program = iter::once(program).chain(arguments.iter().map(String::as_str));
     let job = Job {
-        environment_variables: Some(variables.collect()),
+        environment_variables: Some(variables(env)),
         exit_time_out: Some(within.seconds().unsigned_abs()),
         hard_resource_limits: limits,
         keep_alive: alive,
@@ -163,50 +168,61 @@ pub(crate) fn job(name: &str, program: &str, daemon: &Daemon<Keep<Start, Restart
     job.written()
 }
 
-pub(crate) fn timer<'list>(name: &'list str, scope: Scope, removed: &'list [String; 4], tended: impl Iterator<Item = &'list str>, log: &'list str) -> Result<Vec<u8>, SupervisorError> {
-    const WRAPPER: &str = r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#;
-    let minutes = (0..60).step_by(HOUSEKEEPING_MINUTES.into()).map(|minute| Calendar { hour: None, minute });
-    let words = iter::chain(["/bin/sh", "-c", WRAPPER, name], removed.iter().map(String::as_str)).chain(tended);
-    let job = Job { low_priority_io: Some(true), nice: Some(1), start_calendar_interval: Some(minutes.collect()), ..Job::new(name, scope, words, log, Logs::default()) };
-    job.written()
+pub(crate) fn scheduled(job: &ScheduledJob<'_>, home: EngineHome<'_>, background: bool) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
+    let ScheduledJob { job: JobKey { name, scope }, schedule, command: CommandLine { program, arguments }, env, cwd } = job;
+    let platform = Os::Macos;
+    let (start_calendar_interval, start_interval) = match (schedule, job.timing(platform, rows)?) {
+        (Schedule::Calendar { patterns: _, zone: Some(zone) }, _) => Err(SupervisorError::ScheduleTimeZone { platform, zone: format!("{zone:?}") }),
+        (_, Either::Left(rows)) => Ok((Some(rows), None)),
+        (_, Either::Right(every)) if every.subsec_nanos() == 0 => Ok((None, Some(every.as_secs()))),
+        (_, Either::Right(every)) => Err(SupervisorError::Interval { platform, every }),
+    }?;
+    let (log, cwd) = (text(home.path(Location::Log { name }))?, cwd.map(|path| text(path.to_owned())).transpose()?);
+    let program = iter::chain([program.as_ref()], arguments.iter().map(String::as_str));
+    let list = Job {
+        environment_variables: (!env.is_empty()).then(|| variables(env)),
+        low_priority_io: background.then_some(true),
+        nice: background.then_some(1),
+        run_at_load: background,
+        start_calendar_interval,
+        start_interval,
+        working_directory: cwd.as_deref(),
+        ..Job::new(name, *scope, program, &log, Logs::default())
+    };
+    Ok(BTreeMap::from([(job_path(platform, home, name, Start::Login), File { kind: Kind::List, bytes: list.written()? })]))
 }
 
-pub(crate) fn scheduled(name: &str, scope: Scope, command: &CommandLine, cwd: Option<&str>, log: &str, schedule: Schedule<'_>) -> Result<Vec<u8>, SupervisorError> {
-    let (start_calendar_interval, start_interval) = match schedule {
-        Schedule::Daily(times) => {
-            let convert = |time: jiff::civil::Time| {
-                (time.second() == 0 && time.subsec_nanosecond() == 0)
-                    .then(|| Calendar { hour: Some(time.hour()), minute: time.minute() })
-                    .ok_or(SupervisorError::Schedule { platform: Os::Macos, time })
-            };
-            (Some(times.iter().copied().sorted_unstable().dedup().map(convert).collect::<Result<_, _>>()?), None)
+fn rows(Recurrence { years, months, days, from_end, weekdays, hours, minutes, seconds }: Recurrence) -> Option<Vec<Calendar>> {
+    let each = |stated: Vec<u16>, every: RangeInclusive<u16>| if stated.is_empty() { every.collect() } else { stated };
+    let dates = match (weekdays.as_slice(), months.as_slice(), days.as_slice()) {
+        ([], [], []) => Some(vec![Calendar::default()]),
+        (weekdays, [], []) => Some(weekdays.iter().map(|&weekday| Calendar { weekday: Some(weekday), ..Calendar::default() }).collect()),
+        ([], [], days) if days.iter().all(|&day| day <= 28) => Some(days.iter().map(|&day| Calendar { day: Some(day), ..Calendar::default() }).collect()),
+        ([], ..) => {
+            let dates = iproduct!(each(months, 1..=12), each(days, 1..=31)).filter(|&(month, day)| u32::from(day) <= days_in_month(2_024, month.into()));
+            dates.map(|(month, day)| ((month, day) != (2, 29)).then(|| Calendar { month: Some(month), day: Some(day), ..Calendar::default() })).collect()
         }
-        Schedule::Interval(every) => {
-            let period = core::time::Duration::from(every);
-            (period.subsec_nanos() == 0).ok_or(SupervisorError::Interval { platform: Os::Macos, every: period })?;
-            (None, Some(period.as_secs()))
-        }
+        _ => None,
     };
-    let program = iter::once(command.program.as_ref()).chain(command.arguments.iter().map(String::as_str));
-    Job { run_at_load: false, start_calendar_interval, start_interval, working_directory: cwd, ..Job::new(name, scope, program, log, Logs::default()) }.written()
+    let dates = dates.filter(|_| years.is_empty() && !from_end && seconds == [0])?;
+    let hours = match (hours.as_slice(), dates.iter().any(|date| date.day.is_some())) {
+        ([], false) => vec![None],
+        _ => each(hours, 0..=23).into_iter().map(Some).collect(),
+    };
+    Some(iproduct!(dates, hours, each(minutes, 0..=59)).map(|(date, hour, minute)| Calendar { hour, minute, ..date }).collect())
+}
+
+fn variables(env: &BTreeMap<VariableName, String>) -> BTreeMap<&str, &str> {
+    iter::chain([("PATH", Os::Macos.default_path())], env.iter().map(|(key, value)| (key.as_ref(), value.as_str()))).collect()
 }
 
 pub(crate) fn parsed(bytes: &[u8]) -> Option<Filed> {
-    let mut events = plist::stream::Reader::new(Cursor::new(bytes));
-    let held = serde_path_to_error::deserialize(&mut plist::Deserializer::new(&mut events));
-    match held {
-        Ok(Held { program, program_arguments, zirbana_logs_max_files, zirbana_logs_max_size }) if events.next().is_none() => {
-            let counted = |value: Option<Value>| value.as_ref().and_then(Value::as_unsigned_integer).and_then(NonZero::new);
-            let files = match counted(zirbana_logs_max_files).map(NonZero::<u32>::try_from) {
-                Some(Ok(kept)) => Some(kept),
-                Some(Err(TryFromIntError { .. })) | None => None,
-            };
-            let words = program.into_iter().chain(program_arguments.into_iter().flatten());
-            let logs = counted(zirbana_logs_max_size).map(|limit| Logs { max_size: Size(limit), max_files: files.unwrap_or(Logs::default().max_files) });
-            Some(Filed { logs, words: words.collect() })
-        }
-        Ok(_) | Err(serde_path_to_error::Error { .. }) => None,
-    }
+    let Held { program, program_arguments, zirbana_logs_max_files, zirbana_logs_max_size } = plist::from_bytes(bytes).ok()?;
+    let counted = |value: Option<Value>| value.as_ref().and_then(Value::as_unsigned_integer).and_then(NonZero::new);
+    let files = counted(zirbana_logs_max_files).and_then(|value| NonZero::<u32>::try_from(value).ok());
+    let words = program.into_iter().chain(program_arguments.into_iter().flatten());
+    let logs = counted(zirbana_logs_max_size).map(|limit| Logs { max_size: Size(limit), max_files: files.unwrap_or(Logs::default().max_files) });
+    Some(Filed { logs, words: words.collect() })
 }
 
 pub(crate) async fn observed(prefix: &str, bound: NonZero<usize>) -> Result<BTreeMap<JobKey, Shown>, NEVec<SupervisorError>> {
@@ -225,29 +241,47 @@ pub(crate) async fn read_status(scope: Scope, name: &str) -> Result<Shown, Super
     decode_status(name, answer.status, &String::from_utf8_lossy(&answer.stdout))
 }
 
-pub(crate) async fn apply(home: &Path, change: &Change) -> Result<(), SupervisorError> {
-    async fn booted_out(scope: Scope, target: &str) -> Result<(), SupervisorError> {
-        let (invocation, answer) = ran(HERE, command(HERE, scope, "launchctl").args(["bootout", target]), &[]).await?;
+async fn booted_out(scope: Scope, target: &str) -> Result<(), SupervisorError> {
+    let default = core::time::Duration::from(Stop::within());
+    let inspected = time::timeout(default, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print", target]), &[])).await;
+    let grace = inspected.ok().and_then(Result::ok).and_then(|(_, answer)| {
+        String::from_utf8_lossy(&answer.stdout).lines().find_map(|line| {
+            let seconds = line.strip_prefix('\t')?.strip_prefix("exit timeout = ")?.parse::<NonZero<u64>>().ok()?;
+            Some(core::time::Duration::from_secs(seconds.get()))
+        })
+    });
+    let within = grace.unwrap_or(default).saturating_add(default);
+    time::timeout(within, async {
+        let (invocation, answer) = match ran(HERE, command(HERE, scope, "launchctl").args(["bootout", "--wait", target]), &[]).await? {
+            (_, answer) if answer.status == 64 => ran(HERE, command(HERE, scope, "launchctl").args(["bootout", target]), &[]).await?,
+            answer => answer,
+        };
         match answer.status {
-            0 | 3 | 113 => Ok(()),
+            0 | 3 | 112 | 113 => Ok(()),
             36 => {
-                let started = Instant::now();
-                loop {
-                    let (invocation, answer) = ran(HERE, command(HERE, scope, "launchctl").args(["print", target]), &[]).await?;
-                    match answer.status {
-                        3 | 113 => break Ok(()),
-                        0 => time::sleep(started.elapsed()).await,
-                        _ => break succeeded(HERE, (invocation, answer)).map(drop),
+                let delays = ExponentialBuilder::default().with_min_delay(core::time::Duration::from_millis(50)).with_max_delay(within / 20).without_max_times().build();
+                for delay in delays {
+                    let (inspection, printed) = ran(HERE, command(HERE, scope, "launchctl").args(["print", target]), &[]).await?;
+                    match printed.status {
+                        3 | 112 | 113 => return Ok(()),
+                        0 => time::sleep(delay).await,
+                        _ => return succeeded(HERE, (inspection, printed)).map(drop),
                     }
                 }
+                Ok(())
             }
             _ => succeeded(HERE, (invocation, answer)).map(drop),
         }
-    }
+    })
+    .await
+    .map_err(|_| SupervisorError::Stalled { call: crate::error::Call::Command { command: format!("launchctl bootout {target}") }, within })?
+}
+
+pub(crate) async fn apply(home: &Path, change: &Change) -> Result<(), SupervisorError> {
     let Change { job: JobKey { name, scope }, act, .. } = change;
     let scoped = EngineHome::new(*scope, home);
     let install = async |files: &BTreeMap<_, _>| {
-        let logs = kept(scoped, Own::In(Subfolder::Logs));
+        let logs = scoped.path(Location::Directory(Directory::Logs));
         succeeded(HERE, ran(HERE, command(HERE, *scope, "mkdir").arg("-p").arg(logs), &[]).await?)?;
         laid(HERE, home, change, files).await
     };
@@ -258,13 +292,13 @@ pub(crate) async fn apply(home: &Path, change: &Change) -> Result<(), Supervisor
             let domain = domain(*scope).await?;
             let target = format!("{domain}/{name}");
             booted_out(*scope, &target).await?;
-            removed(HERE, *scope, iter::chain(paths.iter().cloned(), [kept(scoped, Own::Uploads { name })])).await
+            removed(HERE, *scope, iter::chain(paths.iter().cloned(), [scoped.path(Location::Uploads { name })])).await
         }
         Act::Load(files) | Act::Reload(files) => {
             let domain = domain(*scope).await?;
             let target = format!("{domain}/{name}");
-            OptionFuture::from(matches!(act, Act::Reload(_)).then(|| booted_out(*scope, &target))).await.transpose()?;
             install(files).await?;
+            OptionFuture::from(matches!(act, Act::Reload(_)).then(|| booted_out(*scope, &target))).await.transpose()?;
             if let Some((job, _)) = files.iter().find(|(_, file)| matches!(file.kind, Kind::List)) {
                 let enabling = job.starts_with(folder(Os::Macos, scoped))
                     && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
@@ -280,29 +314,90 @@ pub(crate) async fn apply(home: &Path, change: &Change) -> Result<(), Supervisor
     }
 }
 
+pub(crate) async fn stop(scope: Scope, name: &str) -> Result<(), SupervisorError> {
+    let domain = domain(scope).await?;
+    booted_out(scope, &format!("{domain}/{name}")).await
+}
+
+pub(crate) async fn resume(scope: Scope, file: &Path) -> Result<(), SupervisorError> {
+    let domain = domain(scope).await?;
+    let arguments = [OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()];
+    succeeded(HERE, ran(HERE, command(HERE, scope, "launchctl").args(arguments), &[]).await?).map(drop)
+}
+
+pub(crate) async fn control(home: &Path, JobKey { name, scope }: &JobKey, action: Control) -> Result<(), SupervisorError> {
+    let domain = domain(*scope).await?;
+    let target = format!("{domain}/{name}");
+    let mut invocation = command(HERE, *scope, "launchctl");
+    match action {
+        Control::Start | Control::Restart => {
+            let restart = (action == Control::Restart).then_some("-k");
+            let started = ran(HERE, invocation.arg("kickstart").args(restart).arg(&target), &[]).await?;
+            match started.1.status {
+                113 => {
+                    let scoped = EngineHome::new(*scope, home);
+                    let [installed, manual] = [Start::Login, Start::Manual].map(|start| job_path(Os::Macos, scoped, name, start));
+                    let held = contents(HERE, *scope, [installed.as_path(), manual.as_path()]).await?;
+                    let file = [&installed, &manual].into_iter().find(|file| held.contains_key(*file)).ok_or_else(|| crate::endpoint::failed(HERE, started))?;
+                    resume(*scope, file).await
+                }
+                _ => succeeded(HERE, started).map(drop),
+            }
+        }
+        Control::Stop => booted_out(*scope, &target).await,
+        Control::Enable | Control::Disable => {
+            let operation = match action {
+                Control::Enable => "enable",
+                _ => "disable",
+            };
+            succeeded(HERE, ran(HERE, invocation.args([operation, &target]), &[]).await?).map(drop)
+        }
+        Control::Signal(signal) => succeeded(HERE, ran(HERE, invocation.args(["kill", &format!("SIG{signal}"), &target]), &[]).await?).map(drop),
+    }
+}
+
 async fn domain(scope: Scope) -> Result<String, SupervisorError> {
     match scope {
         Scope::System => Ok("system".to_owned()),
         Scope::User => {
             let uid = rustix::process::getuid().as_raw();
-            let console = fs_err::tokio::metadata("/dev/console").await?.uid();
-            Ok(format!("{}/{uid}", if console == uid { "gui" } else { "user" }))
+            let gui = format!("gui/{uid}");
+            let answered = ran(HERE, command(HERE, scope, "launchctl").args(["print", &gui]), &[]).await?;
+            match answered.1.status {
+                0 => Ok(gui),
+                112 | 113 => Ok(format!("user/{uid}")),
+                _ => succeeded(HERE, answered).map(|_| gui),
+            }
         }
     }
 }
 
 pub fn decode_status(name: &str, exit: u32, output: &str) -> Result<Shown, SupervisorError> {
-    let fields = output.lines().filter_map(|line| line.strip_prefix('\t')?.strip_suffix(';')?.split_once(" = ")).collect::<BTreeMap<_, _>>();
-    let pid = fields.get("\"PID\"").map(|text| text.parse::<NonZero<u32>>());
-    let wait = fields.get("\"LastExitStatus\"").and_then(|text| text.parse::<u16>().ok()).map(u16::to_le_bytes);
-    let status = match (exit, pid, wait) {
-        (113, _, _) => Some(Status::Unloaded),
-        (0, Some(Ok(pid)), _) => Some(Status::Running { pid }),
-        (0, None, Some([0 | 0x80, code])) => Some(Status::Exited { code }),
-        (0, None, Some([low, _])) => NonZero::new(low & 0x7F).filter(|signal| signal.get() < 0x7F).map(|signal| Status::Signalled { signal }),
+    #[derive(Deserialize)]
+    struct Listed {
+        #[serde(rename = "PID")]
+        pid: Option<NonZero<u32>>,
+        #[serde(rename = "LastExitStatus")]
+        wait: Option<u16>,
+    }
+    let output = output.trim_ascii_end();
+    let status = match exit {
+        112 | 113 => Some(Status::Unloaded),
+        0 => plist::from_reader_ascii(output.strip_suffix(';').unwrap_or(output).as_bytes()).ok().and_then(|Listed { pid, wait }| match (pid, wait) {
+            (Some(pid), _) => Some(Status::Running { pid }),
+            (None, Some(wait)) => {
+                let exited = ExitStatus::from_raw(i32::from(wait));
+                match (exited.code(), exited.signal()) {
+                    (Some(code), None) => u8::try_from(code).ok().map(|code| Status::Exited { code }),
+                    (None, Some(signal)) => u8::try_from(signal).ok().and_then(NonZero::new).map(|signal| Status::Signalled { signal }),
+                    _ => None,
+                }
+            }
+            (None, None) => None,
+        }),
         _ => None,
     };
-    status.map(|status| Shown { status, reload: false, drop_ins: Vec::new() }).ok_or_else(|| SupervisorError::Status {
+    status.map(|status| Shown { status, ..Shown::default() }).ok_or_else(|| SupervisorError::Status {
         supervisor: zirbana_document::host::Supervisor::Launchd,
         label: name.to_owned(),
         exit,

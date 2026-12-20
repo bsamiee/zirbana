@@ -2,35 +2,33 @@ use core::num::NonZero;
 use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::body_full;
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, HostConfig, ImageInspect, MountType, Network,
-    NetworkCreateRequest, NetworkCreateResponse, Volume, VolumeCreateRequest, VolumeListResponse,
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, HostConfig, ImageInspect, Mount, MountType, Network,
+    NetworkCreateRequest, Volume, VolumeCreateRequest, VolumeListResponse,
 };
-use bollard::query_parameters::{
-    CreateContainerOptions, InspectImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, UploadToContainerOptions, WaitContainerOptions,
-};
+use bollard::query_parameters::{CreateContainerOptions, InspectImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, WaitContainerOptions};
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
-use oci_spec::distribution::Reference;
-use oci_spec::image::Digest;
 use secrecy::ExposeSecret;
 use validated::Validated;
 use zirbana_document::catalog::Upload;
 
-use crate::container::{Gate, Wanted, matches_runtime};
+use crate::archive::Entry;
+use crate::container::{Drift, Gate, Wanted};
 use crate::endpoint::Docker;
-use crate::archive::archived;
-use crate::group::{ReplacementGroup, receipts};
-use crate::readiness::{ready_at, ready_for};
+use crate::error::{DockerError, Held, Holder};
+pub use crate::group::ReplacementGroup;
+use crate::group::receipts;
+use crate::network;
 use crate::project::{Label, Project, SessionHome, belongs, labelled, labels, network};
+use crate::readiness::{ready_at, wait_ready};
 use crate::replacement::{Replacement, renamed, same_owner};
 use crate::resources::updated;
-use crate::network;
-use crate::error::{DockerError, Held, Holder};
+
+mod execution;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -55,9 +53,9 @@ pub enum Change {
     CreateVolume { name: String, body: Box<VolumeCreateRequest> },
     Create(Box<Wanted>),
     Group(ReplacementGroup),
-    Recreate { id: String, wanted: Box<Wanted> },
+    Recreate { id: String, wanted: Box<Wanted>, reasons: NEVec<Drift> },
     Start { id: String, wanted: Box<Wanted>, update: Option<Box<ContainerUpdateBody>> },
-    Probe { name: String, id: String, gate: Box<Gate> },
+    Probe { name: String, id: String, gate: Option<Gate> },
     Update { name: String, id: String, body: Box<ContainerUpdateBody> },
     Unchanged { name: String },
     Remove { name: String, id: String },
@@ -78,7 +76,7 @@ pub struct Dependencies {
     pub cleanup: BTreeMap<String, BTreeSet<String>>,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Resource {
     Container(String),
     Network(String),
@@ -129,8 +127,8 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
     let owned = networks.iter().filter(|held| !foreign_network(held.labels.as_ref())).filter_map(|held| Some((held.name.as_deref()?, held))).collect::<BTreeMap<_, _>>();
     let foreign_members = |network: &Network| network.id.as_ref().and_then(|id| network_members.get(id)).into_iter().flatten().filter(|id| !owned_ids.contains(id.as_str()));
     let short = |id: Option<&String>| id.map(|held| held.get(..12).unwrap_or(held).to_owned());
-    let mounted = staged.iter().flat_map(|(_, row)| row.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).map(move |mount| (mount, *row)));
-    let mounted = mounted.filter(|(mount, _)| mount.typ == Some(MountType::VOLUME)).filter_map(|(mount, row)| Some((mount.source.as_deref()?, labelled(row.body.labels.as_ref(), Label::Name)?)));
+    let mounted = staged.iter().flat_map(|(_, row)| volume_names(&row.body).map(move |mount| (mount, row.body.labels.as_ref())));
+    let mounted = mounted.filter(|(_, owner)| labelled(*owner, Label::Name).is_some());
     let mounted = mounted.collect::<BTreeMap<_, _>>();
     let holders = listed.iter().flat_map(|held| held.names.iter().flatten().map(move |name| (name.trim_start_matches('/'), held))).collect::<HashMap<_, _>>();
     let existing = volumes.iter().map(|held| (held.name.as_str(), &held.labels)).collect::<HashMap<_, _>>();
@@ -146,7 +144,7 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
     let incompatible = requests.iter().filter_map(|(address, request)| {
         let bridge = owned.get(address.as_str())?;
         let different = network::incompatible(request, bridge);
-        (!different.is_empty()).then_some((address.clone(), Holder::Bridge(different)))
+        NEVec::try_from_vec(different).map(|different| (address.clone(), Holder::Bridge(different)))
     });
     let foreign_bridges = networks.iter().filter(|network| foreign_network(network.labels.as_ref())).filter_map(|network| network.name.as_deref()).collect::<BTreeSet<_>>();
     let foreign_connections = names.iter().filter_map(|&address| Some((address, ours.get(address)?.network_settings.as_ref()?.networks.as_ref()?))).flat_map(|(address, attached)| {
@@ -157,7 +155,7 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
     });
     let claimed = mounted
         .iter()
-        .filter(|(volume, identity)| existing.get(*volume).is_some_and(|labels| foreign(Some(labels)) || labelled(Some(labels), Label::Name) != Some(*identity)))
+        .filter(|(volume, owner)| existing.get(*volume).is_some_and(|labels| foreign(Some(labels)) || !owns_volume(**owner, labels)))
         .map(|(&volume, _)| (volume.to_owned(), Holder::Volume));
     let refused = occupied.chain(taken).chain(crossed).chain(incompatible).chain(foreign_connections).chain(claimed).map(|(name, holder)| Held { name, holder }).collect();
     NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(DockerError::Held(refused)))?;
@@ -166,12 +164,12 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
         let image = held.image.as_ref().and_then(|id| images.get(id));
         let connected = network::connected(row, held, |name| owned.get(name)?.id.as_deref());
         let restart = held.id.as_ref().is_some_and(|id| pending_restart.contains(id));
-        difference(row, held, image, connected && !restart, restoring)
+        difference(row, held, image, [(!connected).then_some(Drift::NetworkAttachment), restart.then_some(Drift::PendingRestart)].into_iter().flatten(), restoring)
     };
     let changed = |row: &Wanted| {
         let previous = replacements.get(row.name.as_str()).into_iter().flat_map(Replacement::previous).find_map(|name| ours.get(name));
         match previous {
-            Some(prior) => Ok(Change::Recreate { id: physical(prior, &row.name)?.to_owned(), wanted: Box::new(row.clone()) }),
+            Some(prior) => Ok(Change::Recreate { id: physical(prior, &row.name)?.to_owned(), wanted: Box::new(row.clone()), reasons: nev![Drift::Cutover] }),
             None => compare(row, ours.get(row.name.as_str()).copied(), false),
         }
     };
@@ -199,7 +197,7 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
             .collect::<Result<Vec<_>, _>>()?;
         let replacing_unit = actions.iter().any(|change| matches!(change, Change::Recreate { .. }));
         let initial = actions.iter().all(|change| matches!(change, Change::Create(_)));
-        let first = actions.iter().position(|change| !matches!(change, Change::Unchanged { .. } | Change::Probe { .. }));
+        let first = actions.iter().position(|change| matches!(change, Change::Create(_) | Change::Recreate { .. }));
         let durable = part.iter().all(|row| labelled(row.body.labels.as_ref(), Label::Session).is_none() && row.body.host_config.as_ref().is_none_or(|host| host.auto_remove != Some(true)));
         if !interrupted.is_empty() || durable && (initial || part.len().get() > 1 && replacing_unit) {
             grouped.extend(interrupted.iter().filter(|receipt| !receipt.active() || rollback).map(|receipt| receipt.address));
@@ -209,12 +207,12 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
                 .zip(actions)
                 .enumerate()
                 .map(|(position, (row, change))| match change {
-                    Change::Update { id, .. } => Ok(Change::Recreate { id, wanted: Box::new(row.clone()) }),
-                    Change::Start { id, wanted: resuming, update: _ } => Ok(Change::Recreate { id, wanted: resuming }),
+                    Change::Update { id, .. } if first.is_some_and(|first| position > first) => Ok(Change::Recreate { id, wanted: Box::new(row.clone()), reasons: nev![Drift::GroupDependency] }),
+                    Change::Start { id, wanted: resuming, .. } if first.is_some_and(|first| position > first) => Ok(Change::Recreate { id, wanted: resuming, reasons: nev![Drift::GroupDependency] }),
                     Change::Unchanged { .. } | Change::Probe { .. }
                         if first.is_some_and(|first| position > first)
                             && let Some(held) = grounded(row) =>
-                        Ok(Change::Recreate { id: physical(held, &row.name)?.to_owned(), wanted: Box::new(row.clone()) }),
+                        Ok(Change::Recreate { id: physical(held, &row.name)?.to_owned(), wanted: Box::new(row.clone()), reasons: nev![Drift::GroupDependency] }),
                     other => Ok(other),
                 })
                 .collect::<Result<Vec<_>, DockerError>>()?;
@@ -226,10 +224,12 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
         }
     }
     let waves = ordered.into_iter().chunk_by(|((wave, _), _)| *wave).into_iter().map(|(_, wave)| wave.map(|(_, change)| change).collect::<Vec<_>>()).collect::<Vec<_>>();
-    let identified = |identity: &str| Some(labels(project).into_iter().chain([(Label::Name.to_string(), identity.to_owned())]).collect());
     let mounts = mounted.iter().filter(|(volume, _)| !existing.contains_key(*volume));
-    let mounts =
-        mounts.map(|(&volume, identity)| Change::CreateVolume { name: volume.to_owned(), body: Box::new(VolumeCreateRequest { labels: identified(identity), ..VolumeCreateRequest::default() }) });
+    let mounts = mounts.map(|(&volume, owner)| {
+        let scope = [Label::Name, Label::Session, Label::Home, Label::Engine].into_iter().filter_map(|label| Some((label.to_string(), labelled(*owner, label)?.to_owned())));
+        let labels = Some(labels(project).into_iter().chain(scope).collect());
+        Change::CreateVolume { name: volume.to_owned(), body: Box::new(VolumeCreateRequest { labels, ..VolumeCreateRequest::default() }) }
+    });
     let separately_owned = |held: &ContainerInspectResponse| {
         *retaining
             || held.id.as_ref().is_some_and(|id| retained_containers.contains(id))
@@ -267,7 +267,7 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
             Some((id.as_str(), name))
         })
     });
-    let retiring = retired.clone().chain(switched).chain(recovered).collect::<BTreeMap<_, _>>();
+    let retiring = retired.chain(switched).chain(recovered).collect::<BTreeMap<_, _>>();
     let cleanup = cleared
         .iter()
         .filter_map(|change| match change {
@@ -278,8 +278,9 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
             _ => None,
         })
         .collect();
-    let sockets = retired.filter_map(|(id, name)| Some((ours.get(name.as_str()).filter(|held| held.id.as_deref() == Some(id))?, name)));
+    let sockets = ours.values().filter_map(|held| Some((*held, retiring.get(held.id.as_deref()?)?)));
     let sockets = sockets
+        .filter(|(held, _)| held.state.as_ref().is_none_or(|state| state.running != Some(false) || state.restarting == Some(true)))
         .map(|(held, name)| {
             let live = held.network_settings.as_ref().and_then(|settings| settings.ports.as_ref());
             let requested = held.host_config.as_ref().and_then(|config| config.port_bindings.as_ref());
@@ -295,13 +296,41 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
                 Change::Create(row) | Change::Recreate { wanted: row, .. } | Change::Start { wanted: row, .. } if row.started => row.body.host_config.as_ref()?.port_bindings.as_ref(),
                 _ => None,
             });
-            let occupying =
-                sockets.iter().filter(|(ports, _)| bindings.clone().any(|wanted| network::conflicting_ports(Some(wanted), *ports))).map(|(_, name)| name.clone()).collect::<BTreeSet<_>>();
+            let occupying = sockets
+                .iter()
+                .filter(|(ports, owner)| *owner != &name && bindings.clone().any(|claim| network::conflicting_ports(Some(claim), *ports)))
+                .map(|(_, name)| (*name).clone())
+                .collect::<BTreeSet<_>>();
             (!occupying.is_empty()).then_some((name, occupying))
         })
         .collect();
     let prepared = bridged.chain(mounts).chain(orphans).collect();
-    Ok(Steps { prepared, waves, cleared, dependencies: Dependencies { previous, ports: port_predecessors, cleanup } })
+    let dependencies = Dependencies { previous, ports: port_predecessors, cleanup };
+    let waves = ordered_waves(waves, &dependencies)?;
+    Ok(Steps { prepared, waves, cleared, dependencies })
+}
+
+fn ordered_waves(waves: Vec<Vec<Change>>, dependencies: &Dependencies) -> Result<Vec<Vec<Change>>, DockerError> {
+    let mut pending = waves.into_iter().flatten().map(|change| (change.resource(), change)).collect::<BTreeMap<_, _>>();
+    let mut ready = Vec::new();
+    while !pending.is_empty() {
+        let wave = pending
+            .keys()
+            .filter(|resource| match resource {
+                Resource::Container(name) => {
+                    let before = dependencies.previous.get(name).into_iter().chain(dependencies.ports.get(name).into_iter().flatten());
+                    before.into_iter().all(|prior| !pending.contains_key(&Resource::Container(prior.clone())))
+                }
+                Resource::Network(_) | Resource::Volume(_) => true,
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        match NEVec::try_from_vec(wave) {
+            Some(wave) => ready.push(wave.into_iter().filter_map(|resource| pending.remove(&resource)).collect()),
+            None => return Err(DockerError::DependencyCycle { resources: pending.into_keys().collect() }),
+        }
+    }
+    Ok(ready)
 }
 
 pub(crate) fn named(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }
@@ -312,42 +341,34 @@ pub(crate) fn physical<'held>(held: &'held ContainerInspectResponse, name: &str)
 
 pub(crate) fn container_labels(held: &ContainerInspectResponse) -> Option<&HashMap<String, String>> { held.config.as_ref()?.labels.as_ref() }
 
-pub fn same_revision(wanted: &Wanted, held: &ContainerInspectResponse) -> bool { revision(wanted, held, None) }
+pub fn same_revision(wanted: &Wanted, held: &ContainerInspectResponse) -> bool { wanted.drift(held, None).next().is_none() }
 
-fn revision(wanted: &Wanted, held: &ContainerInspectResponse, image: Option<&ImageInspect>) -> bool {
-    let native = image.is_none_or(|image| {
-        let digest = &wanted.image.digest;
-        let matches = |entry: &str| entry.parse::<Digest>().is_ok_and(|entry| &entry == digest);
-        let published = image.repo_digests.iter().flatten().filter_map(|entry| entry.parse::<Reference>().ok()).any(|entry| entry.digest().is_some_and(matches));
-        held.image.as_deref().is_some_and(matches)
-            || held.image_manifest_descriptor.as_ref().and_then(|descriptor| descriptor.digest.as_deref()).is_some_and(matches)
-            || image.descriptor.as_ref().and_then(|descriptor| descriptor.digest.as_deref()).is_some_and(matches)
-            || published
-    });
-    [Label::ConfigHash, Label::Image, Label::Readiness, Label::Lifetime, Label::Renew, Label::Time, Label::Expiry, Label::Session, Label::Engine, Label::Home, Label::Uploads]
-        .into_iter()
-        .all(|key| labelled(wanted.body.labels.as_ref(), key) == labelled(container_labels(held), key))
-        && native
-        && matches_runtime(&wanted.body, held, image.and_then(|image| image.config.as_ref()))
-}
-
-fn difference(wanted: &Wanted, held: &ContainerInspectResponse, image: Option<&ImageInspect>, compatible: bool, restoring: bool) -> Result<Change, DockerError> {
+fn difference(wanted: &Wanted, held: &ContainerInspectResponse, image: Option<&ImageInspect>, additional: impl IntoIterator<Item = Drift>, restoring: bool) -> Result<Change, DockerError> {
     let state = held.state.as_ref().and_then(|state| state.status);
     let unset = HostConfig::default();
     let update = updated(wanted.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset));
+    let update = update.map(|body| (body != ContainerUpdateBody::default()).then_some(body));
     let id = || physical(held, &wanted.name).map(str::to_owned);
     let name = || wanted.name.clone();
-    Ok(match update.filter(|_| compatible && revision(wanted, held, image) && state != Some(ContainerStateStatusEnum::DEAD)) {
-        None => Change::Recreate { id: id()?, wanted: Box::new(wanted.clone()) },
-        Some(update) if !restoring && wanted.started && matches!(state, Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED)) =>
+    let reasons = wanted
+        .drift(held, image)
+        .chain(additional)
+        .chain(update.is_none().then_some(Drift::Resources))
+        .chain((state == Some(ContainerStateStatusEnum::DEAD)).then_some(Drift::Dead))
+        .unique()
+        .collect();
+    Ok(match (NEVec::try_from_vec(reasons), update.flatten()) {
+        (Some(reasons), _) => Change::Recreate { id: id()?, wanted: Box::new(wanted.clone()), reasons },
+        (None, update) if !restoring && wanted.started && matches!(state, Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED)) =>
             Change::Start { id: id()?, wanted: Box::new(wanted.clone()), update: update.map(Box::new) },
-        Some(Some(body)) => Change::Update { name: name(), id: id()?, body: Box::new(body) },
-        Some(None)
+        (None, Some(body)) => Change::Update { name: name(), id: id()?, body: Box::new(body) },
+        (None, None)
             if wanted.started
                 && (restoring || matches!(state, Some(ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED)))
-                && let Some(gate) = &wanted.gate =>
-            Change::Probe { name: name(), id: id()?, gate: Box::new(gate.clone()) },
-        Some(None) => Change::Unchanged { name: name() },
+                && (wanted.gate.is_some()
+                    || wanted.body.healthcheck.as_ref().and_then(|health| health.test.as_deref()).is_some_and(|test| !test.is_empty() && test.first().is_some_and(|word| word != "NONE"))) =>
+            Change::Probe { name: name(), id: id()?, gate: wanted.gate.clone() },
+        (None, None) => Change::Unchanged { name: name() },
     })
 }
 
@@ -357,15 +378,15 @@ pub async fn plan_container(docker: &Docker, wanted: &Wanted, observed: &Contain
     same_owner(expected, actual).then_some(()).ok_or_else(|| DockerError::Held(nev![Held { name: wanted.name.clone(), holder: Holder::Container(observed.id.clone()) }]))?;
     let inspected = async {
         match &observed.image {
-            Some(id) => gone(docker.inspect_image(id, None::<InspectImageOptions>).await),
+            Some(id) => gone(docker.inspect_image(id, Some(InspectImageOptions { manifests: true, ..InspectImageOptions::default() })).await),
             None => Err(DockerError::Unanswered { subject: wanted.name.clone() }),
         }
     };
     let desired_networks = wanted.body.networking_config.iter().filter_map(|network| network.endpoints_config.as_ref()).flat_map(HashMap::keys);
     let networks = future::join_all(desired_networks.map(async |name| {
         let expected = labelled(expected, Label::Project);
-        let inspected = gone(docker.inspect_network(name, None).await)?;
-        match inspected {
+        let inspect_reply = gone(docker.inspect_network(name, None).await)?;
+        match inspect_reply {
             Some(held) if expected.is_some() && labelled(held.labels.as_ref(), Label::Project) == expected => {
                 let id = held.id.ok_or_else(|| DockerError::Unanswered { subject: name.clone() })?;
                 Ok(Some((name.as_str(), id)))
@@ -377,7 +398,7 @@ pub async fn plan_container(docker: &Docker, wanted: &Wanted, observed: &Contain
     let (image, networks) = future::join(inspected, networks).await;
     let networks = networks.into_iter().flatten_ok().collect::<Result<BTreeMap<_, _>, _>>()?;
     let connected = network::connected(wanted, observed, |name| networks.get(name).map(String::as_str));
-    difference(wanted, observed, image?.as_ref(), connected, false)
+    difference(wanted, observed, image?.as_ref(), (!connected).then_some(Drift::NetworkAttachment), false)
 }
 
 pub fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, DockerError> {
@@ -444,7 +465,7 @@ pub async fn observe_project(docker: &Docker, project: &Project, bound: NonZero<
         };
         let images = containers.iter().filter_map(|held| held.image.clone()).collect::<BTreeSet<_>>();
         let images = stream::iter(images)
-            .map(async |id| Ok(gone(docker.inspect_image(&id, None::<InspectImageOptions>).await)?.map(|image| (id, image))))
+            .map(async |id| Ok(gone(docker.inspect_image(&id, Some(InspectImageOptions { manifests: true, ..InspectImageOptions::default() })).await)?.map(|image| (id, image))))
             .buffer_unordered(bound.get())
             .filter_map(async |answer| answer.transpose())
             .collect::<Vec<_>>()
@@ -453,7 +474,12 @@ pub async fn observe_project(docker: &Docker, project: &Project, bound: NonZero<
     };
     let options = ListContainersOptions { all: true, filters: Some(filters("name", vec![format!("^/{prefix}")])), ..ListContainersOptions::default() };
     let named = async { docker.list_containers(Some(options)).await.map_err(DockerError::from) };
-    let volumes = listed_volumes(docker, filters("name", vec![format!("^{prefix}")]));
+    let volumes = async {
+        let matching = listed_volumes(docker, filters("name", vec![format!("^{prefix}")]));
+        let owned = listed_volumes(docker, filters("label", vec![format!("{}={project}", Label::Project)]));
+        let (by_name, owned) = future::join(matching, owned).await;
+        Ok(by_name?.into_iter().chain(owned?).unique_by(|volume| volume.name.clone()).collect())
+    };
     let network = async {
         match docker.list_networks(None::<ListNetworksOptions>).await {
             Ok(networks) => network::members(docker, &networks, project, bound).await.map(|members| {
@@ -476,18 +502,24 @@ pub async fn observe_project(docker: &Docker, project: &Project, bound: NonZero<
     observed.ok()
 }
 
-pub async fn create(docker: &Docker, name: &str, body: ContainerCreateBody) -> Result<String, NEVec<DockerError>> {
+pub async fn create(docker: &Docker, name: &str, body: ContainerCreateBody) -> Result<String, NEVec<DockerError>> { create_with_volumes(docker, name, body, |_| false).await }
+
+pub(crate) fn volume_names(body: &ContainerCreateBody) -> impl Iterator<Item = &str> { volume_mounts(body).filter_map(|mount| mount.source.as_deref()) }
+
+fn volume_mounts(body: &ContainerCreateBody) -> impl Iterator<Item = &Mount> {
+    body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).filter(|mount| mount.typ == Some(MountType::VOLUME))
+}
+
+fn owns_volume(expected: Option<&HashMap<String, String>>, observed: &HashMap<String, String>) -> bool {
+    [Label::Project, Label::Name].into_iter().all(|key| labelled(expected, key).is_some_and(|wanted| labelled(Some(observed), key) == Some(wanted)))
+        && [Label::Session, Label::Home, Label::Engine].into_iter().all(|key| labelled(Some(observed), key).is_none_or(|held| labelled(expected, key) == Some(held)))
+}
+
+pub(crate) async fn create_with_volumes(docker: &Docker, name: &str, body: ContainerCreateBody, inherited: impl Fn(&Mount) -> bool) -> Result<String, NEVec<DockerError>> {
     let labels = body.labels.as_ref();
-    let owned = body
-        .host_config
-        .iter()
-        .flat_map(|host| host.mounts.iter().flatten())
-        .filter(|mount| mount.typ == Some(MountType::VOLUME))
-        .filter_map(|mount| mount.source.as_deref())
-        .collect::<BTreeSet<_>>();
-    for volume in owned {
+    for (volume, anonymous) in volume_mounts(&body).filter_map(|mount| Some((mount.source.as_deref()?, inherited(mount)))).unique() {
         let held = docker.inspect_volume(volume).await.map_err(DockerError::from)?;
-        let owns = [Label::Project, Label::Name].into_iter().all(|key| labelled(labels, key).is_some_and(|expected| labelled(Some(&held.labels), key) == Some(expected)));
+        let owns = anonymous || owns_volume(labels, &held.labels);
         owns.then_some(()).ok_or_else(|| DockerError::Held(nev![Held { name: volume.to_owned(), holder: Holder::Volume }]))?;
     }
     let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
@@ -497,13 +529,10 @@ pub async fn create(docker: &Docker, name: &str, body: ContainerCreateBody) -> R
 }
 
 pub async fn upload(docker: &Docker, id: &str, files: &[Upload]) -> Result<(), DockerError> {
-    if !files.is_empty() {
-        let files = files.iter().map(|Upload { path, uid, gid, bytes }| (path.trim_start_matches('/'), 0o600, *uid, *gid, bytes.expose_secret()));
-        let archive = archived(files)?;
-        let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
-        docker.upload_to_container(id, Some(root), body_full(archive.into())).await?;
+    match files {
+        [] => Ok(()),
+        files => docker.put_files(id, "/", files.iter().map(|Upload { path, uid, gid, bytes }| Entry { path, uid: *uid, gid: *gid, content: bytes.expose_secret(), .. })).await,
     }
-    Ok(())
 }
 
 pub(crate) async fn installed(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<DockerError>> {
@@ -527,7 +556,7 @@ pub(crate) async fn installed(docker: &Docker, wanted: &Wanted) -> Result<(), NE
     begun(docker, wanted, &id).await
 }
 
-pub(crate) async fn retired(docker: &Docker, container: &str) -> Result<(), DockerError> {
+pub async fn retired(docker: &Docker, container: &str) -> Result<(), DockerError> {
     gone(docker.stop_container(container, None).await)?;
     discarded(docker, container).await
 }
@@ -536,10 +565,9 @@ pub async fn retire_container(docker: &Docker, project: &Project, id: &str) -> R
     match inspect_container(docker, id).await? {
         None => Ok(()),
         Some(held) if held.id.as_deref() == Some(id) && belongs(container_labels(&held), project) && labelled(container_labels(&held), Label::Session).is_none() => {
-            let automatic = held.host_config.as_ref().is_some_and(|config| config.auto_remove == Some(true));
-            (!automatic).then_some(()).ok_or_else(|| DockerError::Unretainable { name: named(&held).unwrap_or(id).to_owned() })?;
             gone(docker.stop_container(id, None).await)?;
-            gone(docker.remove_container(id, None).await)?;
+            let options = RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() };
+            gone(docker.remove_container(id, Some(options)).await)?;
             inspect_container(docker, id).await?.is_none().then_some(()).ok_or_else(|| DockerError::Present { subject: id.to_owned() })
         }
         Some(held) => Err(DockerError::Held(nev![Held { name: id.to_owned(), holder: Holder::Container(held.id) }])),
@@ -562,40 +590,24 @@ pub(crate) async fn begun(docker: &Docker, wanted: &Wanted, id: &str) -> Result<
 
 pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<DockerError>> {
     match change {
-        Change::CreateNetwork(request) => {
-            let name = request.name.clone();
-            let NetworkCreateResponse { id: _, warning } = docker.create_network(*request).await.map_err(DockerError::from)?;
-            warned(&name, [warning]);
-            Ok(())
-        }
+        Change::CreateNetwork(request) => Ok(docker.ensure_network(*request).await.map(drop)?),
         Change::RemoveNetwork { name, id } => Ok(network::remove(docker, &name, &id).await?),
         Change::CreateVolume { name, mut body } => {
-            let expected = body.labels.clone();
-            body.name = Some(name.clone());
-            let volume = docker.create_volume(*body).await.map_err(DockerError::from)?;
-            let ours = expected.iter().flatten().all(|(key, value)| volume.labels.get(key) == Some(value));
-            ours.then_some(()).ok_or_else(|| DockerError::Held(NEVec::new(Held { name, holder: Holder::Volume })).into())
+            body.name = Some(name);
+            Ok(docker.ensure_volume(*body).await.map(drop)?)
         }
         Change::Create(wanted) => installed(docker, &wanted).await,
-        Change::Group(group) => group.applied(docker).await,
-        Change::Recreate { id, wanted } => Replacement::new(&wanted.name).replaced(docker, &wanted, &id, false).await,
+        Change::Group(group) => Box::pin(group.applied(docker)).await,
+        Change::Recreate { id, wanted, .. } => Box::pin(Replacement::new(&wanted.name).replaced(docker, &wanted, &id, false)).await,
         Change::Start { id, wanted, update } => {
             if let Some(body) = update {
                 docker.update_container(&id, *body).await.map_err(DockerError::from)?;
             }
-            if !wanted.uploads.is_empty() {
-                let observed = docker.inspect_container(&id, None).await.map_err(DockerError::from)?;
-                let created = observed.state.and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
-                for file in &wanted.uploads {
-                    if created || crate::archive::read(docker, &id, file.path).await?.is_none() {
-                        upload(docker, &id, slice::from_ref(file)).await?;
-                    }
-                }
-            }
+            upload(docker, &id, &wanted.uploads).await?;
             begun(docker, &wanted, &id).await
         }
         Change::Update { name: _, id, body } => Ok(docker.update_container(&id, *body).await.map_err(DockerError::from)?),
-        Change::Probe { name, id, gate } => ready_for(docker, &name, &id, &gate).await,
+        Change::Probe { name, id, gate } => wait_ready(docker, &name, &id, gate.as_ref()).await,
         Change::Unchanged { name: _ } => Ok(()),
         Change::Remove { name: _, id } => Ok(retired(docker, &id).await?),
     }
@@ -603,7 +615,7 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Docker
 
 pub async fn stage_change(docker: &Docker, change: Change) -> Result<(), NEVec<DockerError>> {
     match change {
-        Change::Recreate { id, wanted } => Replacement::new(&wanted.name).replaced(docker, &wanted, &id, true).await,
+        Change::Recreate { id, wanted, .. } => Box::pin(Replacement::new(&wanted.name).replaced(docker, &wanted, &id, true)).await,
         other => changed(docker, other).await,
     }
 }

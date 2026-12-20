@@ -4,55 +4,80 @@ use std::process::Command;
 use rstest::rstest;
 use tempfile::TempDir;
 
-use super::{Failure, ROOT, passed, typed};
+use super::{Failure, ROOT, typed};
 
-const TYPESCRIPT: &str = r#"
+const TYPESCRIPT: &str = "
 route(shop.processes.web);
 place(shop.processes.web, { on: primary });
-receive(queue('invoices', { from: ledger }));
-// @ts-expect-error
+receive(queue('invoices', { from: ledger }), { database: warehouse });
+queue({ database: ledger });
 route({ port: 3000 });
-// @ts-expect-error
 place({ port: 3000 }, { on: primary });
-// @ts-expect-error
 route(shop.processes.absent);
-// @ts-expect-error
 receive(queue());
-// @ts-expect-error
+receive(invoices, { database: invoices });
 queue({ database: invoices });
-// @ts-expect-error
 queue('invoices', { database: ledger });
-"#;
+";
+
+fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Failure> {
+    let output = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"))
+        .args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--pretty", "false"])
+        .arg(file).output()?;
+    let printed = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let expected = [
+        ("route({ port: 3000 });", "TS2345"),
+        ("place({ port: 3000 }, { on: primary });", "TS2345"),
+        ("route(shop.processes.absent);", "TS2339"),
+        ("receive(queue());", "TS2345"),
+        ("receive(invoices, { database: invoices });", "TS2741"),
+        ("queue({ database: invoices });", "TS2769"),
+        ("queue('invoices', { database: ledger });", "TS2322"),
+    ];
+    let lines = source.lines().collect::<Vec<_>>();
+    let errors = printed.lines().filter(|line| line.contains("error TS")).collect::<Vec<_>>();
+    let diagnostics = errors.iter().filter_map(|line| {
+        let (location, message) = line.split_once(": error ")?;
+        let (file, position) = location.rsplit_once('(')?;
+        let (line, _) = position.split_once(',')?;
+        let (code, _) = message.split_once(':')?;
+        let index = line.parse::<usize>().ok()?.checked_sub(1)?;
+        Some((Path::new(file).file_name(), lines.get(index).copied(), code))
+    }).collect::<Vec<_>>();
+    assert!(!output.status.success(), "{printed}");
+    assert_eq!(errors.len(), diagnostics.len(), "{printed}");
+    assert_eq!(diagnostics, expected.map(|(line, code)| (file.file_name(), Some(line), code)), "{printed}");
+    Ok(())
+}
 
 const PYTHON: &str = r#"
 from zirbana import Process
 
 route(shop["processes"]["web"])
 place(shop["processes"]["web"], on=primary)
-receive(queue("invoices", from_=ledger))
+receive(queue("invoices", from_=ledger), database=warehouse)
+queue(database=ledger)
 plain: Process = {"port": 3000}
 route(plain)  # ty: ignore[invalid-argument-type]
 place(plain, on=primary)  # ty: ignore[invalid-argument-type]
 receive(queue())  # ty: ignore[invalid-argument-type]
+receive(invoices, database=invoices)  # ty: ignore[invalid-argument-type]
 queue(database=invoices)  # ty: ignore[no-matching-overload]
 queue("invoices", database=ledger)  # ty: ignore[no-matching-overload]
 "#;
 
 #[rstest]
-#[case::typescript(include_str!("../fixtures/definitions/queue-homes/backend.ts"), "backend.ts", TYPESCRIPT, |_: &Path, file: &Path| {
-    passed(Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"))
-        .args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext"])
-        .arg(file))
-})]
-#[case::python(include_str!("../fixtures/definitions/queue-homes/backend.py"), "backend.py", PYTHON, |_: &Path, file: &Path| typed(&Path::new(ROOT).join("packages/python/zirbana/python"), &[file]))]
+#[case::typescript(include_str!("../fixtures/definitions/queue-homes/backend.ts"), "backend.ts", TYPESCRIPT, typescript_diagnostics)]
+#[case::python(include_str!("../fixtures/definitions/queue-homes/backend.py"), "backend.py", PYTHON, |file: &Path, _: &str| typed(&Path::new(ROOT).join("packages/python/zirbana/python"), &[file]))]
 fn sdk_consumers_distinguish_attached_processes_and_queue_forms(
     #[case] definition: &str,
     #[case] filename: &str,
     #[case] consumer: &str,
-    #[case] compile: fn(&Path, &Path) -> Result<(), Failure>,
+    #[case] compile: fn(&Path, &str) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let file = project.path().join(filename);
-    fs_err::write(&file, format!("{definition}\n{consumer}"))?;
-    compile(project.path(), &file)
+    let source = format!("{definition}\n{consumer}");
+    fs_err::write(&file, &source)?;
+    compile(&file, &source)
 }

@@ -4,12 +4,11 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use reqwest::Method;
-use rsdo::types::{VpcnatgatewaysCreateBodyType, VpcnatgatewaysGetResponseVpcNatGatewayState};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{Account, missing, refuse};
-use crate::network::Error;
+use crate::error::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -30,12 +29,25 @@ pub struct NatAttachment {
     pub gateway_ip: Option<Ipv4Addr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NatState {
+    New,
+    Provisioning,
+    Active,
+    Deleting,
+    Error,
+    Invalid,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NatGateway {
     pub id: Uuid,
     pub name: String,
     pub region: String,
-    pub state: VpcnatgatewaysGetResponseVpcNatGatewayState,
+    pub state: NatState,
     pub size: NonZero<u64>,
     #[serde(rename = "vpcs")]
     pub attachments: BTreeSet<NatAttachment>,
@@ -48,11 +60,14 @@ pub struct NatGateway {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NatTimeouts {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tcp_timeout_seconds: Option<NonZero<u64>>,
+    #[serde(rename = "tcp_timeout_seconds")]
+    pub tcp: Option<NonZero<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub udp_timeout_seconds: Option<NonZero<u64>>,
+    #[serde(rename = "udp_timeout_seconds")]
+    pub udp: Option<NonZero<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub icmp_timeout_seconds: Option<NonZero<u64>>,
+    #[serde(rename = "icmp_timeout_seconds")]
+    pub icmp: Option<NonZero<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +82,7 @@ pub struct NatRequest<'scope> {
 
 impl NatGateway {
     #[must_use]
-    pub fn active(&self) -> bool { self.state == VpcnatgatewaysGetResponseVpcNatGatewayState::Active }
+    pub fn active(&self) -> bool { self.state == NatState::Active }
 
     #[must_use]
     pub fn attached(&self, desired: NatPlacement) -> bool { self.attachments.iter().map(|attachment| attachment.placement).eq([desired]) }
@@ -83,9 +98,9 @@ impl NatGateway {
             && self.region == desired.region
             && self.size == desired.size
             && self.attached(desired.placement)
-            && matches(self.timeouts.tcp_timeout_seconds, desired.timeouts.tcp_timeout_seconds)
-            && matches(self.timeouts.udp_timeout_seconds, desired.timeouts.udp_timeout_seconds)
-            && matches(self.timeouts.icmp_timeout_seconds, desired.timeouts.icmp_timeout_seconds)
+            && matches(self.timeouts.tcp, desired.timeouts.tcp)
+            && matches(self.timeouts.udp, desired.timeouts.udp)
+            && matches(self.timeouts.icmp, desired.timeouts.icmp)
     }
 }
 
@@ -93,55 +108,51 @@ fn matches(held: Option<NonZero<u64>>, expected: Option<NonZero<u64>>) -> bool {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Account<'_> {
-    pub async fn nat(&self, id: Uuid) -> Result<Option<NatGateway>, Error> {
+impl Account {
+    pub async fn nat(&self, id: Uuid) -> Result<Option<NatGateway>, VendorsError> {
         let found = self.read::<NatGateway>([NAT_PATH, &id.to_string()]).await?;
         found.map(|observed| (observed.id == id).then_some(observed).ok_or_else(|| missing(id))).transpose()
     }
 
-    pub async fn nat_gateways(&self) -> Result<Vec<NatGateway>, Error> { self.list([NAT_PATH]).await.map_err(Error::from) }
+    pub async fn nat_gateways(&self) -> Result<Vec<NatGateway>, VendorsError> { self.list([NAT_PATH]).await }
 
-    pub async fn create_nat(&self, desired: &NatRequest<'_>) -> Result<NatGateway, Error> {
+    pub async fn create_nat(&self, desired: &NatRequest<'_>) -> Result<NatGateway, VendorsError> {
         let body = Create {
             name: desired.name,
             region: desired.region,
             size: desired.size,
             timeouts: desired.timeouts,
-            kind: VpcnatgatewaysCreateBodyType::Public,
+            kind: "PUBLIC",
             vpcs: [desired.placement],
             egresses: desired.egress.map(|ip| Egresses { public_gateways: vec![GatewayAddress { ip: Some(ip), ipv4: None }] }),
         };
-        Ok(self.write(Method::POST, [NAT_PATH], &body).await?)
+        self.write(Method::POST, [NAT_PATH], &body).await
     }
 
-    pub async fn resize_nat(&self, known: &NatGateway, size: NonZero<u64>, timeouts: NatTimeouts) -> Result<NatGateway, Error> {
+    pub async fn resize_nat(&self, known: &NatGateway, size: NonZero<u64>, timeouts: NatTimeouts) -> Result<NatGateway, VendorsError> {
         let known = self.fresh_nat(known).await?;
-        let timeouts = NatTimeouts {
-            tcp_timeout_seconds: timeouts.tcp_timeout_seconds.or(known.timeouts.tcp_timeout_seconds),
-            udp_timeout_seconds: timeouts.udp_timeout_seconds.or(known.timeouts.udp_timeout_seconds),
-            icmp_timeout_seconds: timeouts.icmp_timeout_seconds.or(known.timeouts.icmp_timeout_seconds),
-        };
+        let timeouts = NatTimeouts { tcp: timeouts.tcp.or(known.timeouts.tcp), udp: timeouts.udp.or(known.timeouts.udp), icmp: timeouts.icmp.or(known.timeouts.icmp) };
         match (known.size, known.timeouts) {
             (capacity, current_timeouts) if capacity == size && current_timeouts == timeouts => Ok(known),
             _ => {
                 let vpcs = known.attachments.iter().map(|attachment| attachment.placement).collect::<Vec<_>>();
-                let body = Resize { name: &known.name, size, timeouts, vpcs: &vpcs };
-                Ok(self.write(Method::PUT, [NAT_PATH, &known.id.to_string()], &body).await?)
+                let body = Resize { name: &known.name, size, vpcs: &vpcs, timeouts };
+                self.write(Method::PUT, [NAT_PATH, &known.id.to_string()], &body).await
             }
         }
     }
 
-    pub async fn retire_nat(&self, known: &NatGateway) -> Result<(), Error> {
+    pub async fn retire_nat(&self, known: &NatGateway) -> Result<(), VendorsError> {
         let observed = self.nat(known.id).await?;
         match observed {
             None => Ok(()),
-            Some(current) if current.state == VpcnatgatewaysGetResponseVpcNatGatewayState::Deleting => Ok(()),
+            Some(current) if current.state == NatState::Deleting => Ok(()),
             Some(current) if current == *known => self.remove([NAT_PATH, &current.id.to_string()]).await,
             Some(_) => Err(refuse(&known.name, "the NAT gateway changed after it was observed")),
         }
     }
 
-    async fn fresh_nat(&self, known: &NatGateway) -> Result<NatGateway, Error> {
+    async fn fresh_nat(&self, known: &NatGateway) -> Result<NatGateway, VendorsError> {
         self.nat(known.id).await?.filter(|current| current == known).ok_or_else(|| refuse(&known.name, "the NAT gateway changed after it was observed"))
     }
 }
@@ -172,7 +183,7 @@ struct Create<'scope> {
     #[serde(flatten)]
     timeouts: NatTimeouts,
     #[serde(rename = "type")]
-    kind: VpcnatgatewaysCreateBodyType,
+    kind: &'static str,
     vpcs: [NatPlacement; 1],
     #[serde(skip_serializing_if = "Option::is_none")]
     egresses: Option<Egresses>,

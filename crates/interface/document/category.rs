@@ -19,7 +19,7 @@ pub enum Category {
     Process,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[schemars(description = "Part a request names by its builder's word, passed uncalled.\n\nAn instance runs one, and a place row places the \
     instance its requests derive. A queue is none, since its share sits on PostgreSQL.")]
 #[serde(rename_all = "lowercase")]

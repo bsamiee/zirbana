@@ -12,14 +12,13 @@ use crate::secret::Generated;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-
 pub const FRONTS: &str = "/etc/traefik/dynamic/fronts.toml";
 
 pub const BUCKETS: &str = "/etc/traefik/dynamic/buckets.toml";
 
 pub const USER: (u32, u32) = (0, 0);
 
-pub(super) const PING: NonZero<u16> = NonZero::new(8080).unwrap();
+pub const ADMIN_PORT: NonZero<u16> = NonZero::new(8080).unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -29,7 +28,7 @@ pub(super) const fn ready(port: NonZero<u16>) -> Ready<NonZero<u16>> {
 }
 
 pub(crate) fn services(_: &Name, _: ServiceMode, _: &BTreeMap<Generated, SecretString>) -> NEVec<Service> {
-    let flags = ["--ping=true", "--global.checkNewVersion=false"];
+    let flags = ["--ping=true", "--api.insecure=true", "--api.dashboard=false", "--global.checkNewVersion=false"];
     let providers = ["--providers.file.directory=/etc/traefik/dynamic", "--providers.providersThrottleDuration=0s"];
-    NEVec::new(Service { command: NEVec::from(("traefik".to_owned(), iter::chain(flags, providers).map(str::to_owned).collect())), port: PING, ready: ready(PING), stop: Stop { .. }, .. })
+    NEVec::new(Service { command: NEVec::from(("traefik".to_owned(), iter::chain(flags, providers).map(str::to_owned).collect())), port: ADMIN_PORT, ready: ready(ADMIN_PORT), stop: Stop { .. }, .. })
 }

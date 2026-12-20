@@ -37,3 +37,14 @@ await using db = await fixture(postgres(), { instance: 'own' });
 ```
 
 A fixture exposes PostgreSQL connection details and releases its database when the scope ends. The default `shared` instance uses separate databases on one server when the requested settings permit it. Fixtures require a local engine with Docker available.
+
+When an app already declares a PostgreSQL database, run `zirbana emit` in the project and use its generated fixture. The example assumes the test sits beside the app's `zirbana` directory and the process starts in the project root.
+
+```ts
+import { fixture } from 'zirbana/test';
+import { fixtures } from './zirbana/resources.ts';
+
+await using db = await fixture(fixtures.db);
+```
+
+The descriptor carries the database request and the app's typed reader. The engine resolves the declared SQL folder from the registered project root. Set `directory` to the project directory when the test runner starts elsewhere. A decoding failure releases the allocation. If that release also fails, the thrown `AggregateError` contains both causes. Explicit disposal can be retried after a refused release.

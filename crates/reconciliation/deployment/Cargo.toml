@@ -5,12 +5,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Plan, reconcile and operate a deployment from a typed backend declaration"
+keywords = ["deployment", "infrastructure", "orchestration"]
+categories = ["development-tools", "asynchronous"]
 
 [lib]
 path    = "lib.rs"
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
+test    = false
+doctest = false
+bench   = false
 
 [dependencies]
 atomic-write-file.workspace = true
@@ -19,9 +21,7 @@ aws-sdk-s3.workspace = true
 backon.workspace = true
 base64.workspace = true
 bollard.workspace = true
-bytes.workspace = true
 bytesize.workspace = true
-cargo_metadata.workspace = true
 derive_more = { workspace = true, features = ["add", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
@@ -31,25 +31,24 @@ hmac-sha256.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 ipnet = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-jsonrpsee-types.workspace = true
+microlp.workspace = true
 nonempty-collections.workspace = true
 octocrab.workspace = true
 oci-spec.workspace = true
 percent-encoding.workspace = true
+petgraph = { workspace = true, features = ["graphmap", "std"] }
 opentelemetry.workspace = true
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
 rand = { workspace = true, features = ["sys_rng"] }
-sqlx = { workspace = true, features = ["sqlite"] }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 russh.workspace = true
-rust_decimal.workspace = true
-rustix = { workspace = true, features = ["param", "pty", "system", "termios"] }
-secrecy.workspace = true
+rustix = { workspace = true, features = ["system", "termios"] }
+secrecy = { workspace = true, features = ["serde"] }
 semver.workspace = true
 serde.workspace = true
 serde_jcs.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
 shlex.workspace = true
@@ -61,14 +60,15 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing.workspace = true
+url.workspace = true
 uuid.workspace = true
 validated.workspace = true
-zirbana-codegen.workspace = true
+zirbana-codegen = { workspace = true, features = ["application"] }
 zirbana-docker.workspace = true
 zirbana-document.workspace = true
 zirbana-image.workspace = true
 zirbana-machine.workspace = true
-zirbana-metrics = { workspace = true, features = ["history"] }
+zirbana-metrics = { workspace = true, features = ["history", "prometheus", "redis"] }
 zirbana-plan.workspace = true
 zirbana-session.workspace = true
 zirbana-shares.workspace = true

@@ -2,6 +2,8 @@ use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
@@ -9,48 +11,50 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::image::Digest;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_docker::endpoint::{Docker, dialed};
-use zirbana_docker::error::{DockerError, Held, Holder};
+use zirbana_docker::{DockerError, Held, Holder};
 use zirbana_docker::project::{Project, project};
 use zirbana_docker::rollout::inspect_container;
 use zirbana_document::definition::Document;
 use zirbana_document::identity::{Id, Kind, ProcessReference};
 use zirbana_document::names::Name;
 use zirbana_document::process::Ready;
-use zirbana_state::bucket::Revision;
-use zirbana_state::environment::{DeploymentIdentity, EnvironmentState, StateBasis};
+use zirbana_state::unit::Revision;
+use zirbana_state::environment::{DeploymentIdentity, Snapshot, StateBasis};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_vendors::account::Accounts;
 
-use crate::application::replacement::{historical, interrupts, renamed, restage, retain};
+use zirbana_docker::replacement::renamed;
+use crate::application::replacement::{historical, interrupts, restage, retain};
 use crate::application::process::process_name;
 use crate::host::{Host, Run, processors};
 use crate::inventory::access_inputs;
-use crate::remote::{Storage, server};
-use crate::error::DeploymentError;
+use zirbana_state::environment::ClaimStore;
+use crate::remote::{environment_store, server};
+use crate::DeploymentError;
 use crate::host::released;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Rollback {
     backend: Name,
     environment: Name,
     current: Revision,
+    active: Revision,
+    ingress: Revision,
     target: Revision,
     revision: Revision,
     basis: StateBasis,
     changes: Vec<Change>,
-    #[serde(rename = "completed", serialize_with = "completion")]
-    prepared: Option<Prepared>,
+    completed: bool,
 }
 
 struct Prepared {
-    storage: Storage,
-    claim: zirbana_state::bucket::Holder,
+    storage: ClaimStore,
     identity: DeploymentIdentity,
     project: Project,
     engines: BTreeMap<Name, Docker>,
@@ -62,10 +66,7 @@ impl fmt::Debug for Prepared {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Prepared").field("machines", &self.engines.keys()).finish_non_exhaustive() }
 }
 
-#[expect(clippy::ref_option, reason = "serde passes the field by reference")]
-fn completion<S: serde::Serializer>(prepared: &Option<Prepared>, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_bool(prepared.is_none()) }
-
-#[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 #[display("{machine}/{}{}", process.hostname(), replica.iter().format_with("", |index, write| write(&format_args!(".{index}"))))]
 pub struct Slot {
@@ -75,7 +76,7 @@ pub struct Slot {
     pub replica: Option<NonZero<usize>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
     pub slot: Slot,
@@ -85,7 +86,7 @@ pub struct Change {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum RollbackError {
+pub enum RestoreError {
     #[error("the environment has no applied release")]
     Unapplied,
     #[error("there is no earlier retained release")]
@@ -104,111 +105,151 @@ pub enum RollbackError {
     Stale(Box<Slot>),
     #[error("required machine {0} is absent from the environment")]
     MissingMachine(Name),
+    #[error("the saved rollback for {0} no longer agrees with the deployment")]
+    Changed(Name),
+    #[error("could not read rollback plan {}", path.display())]
+    Read { path: PathBuf, #[source] source: io::Error },
+    #[error("could not write rollback plan {}", path.display())]
+    Save { path: PathBuf, #[source] source: io::Error },
 }
 
-impl From<RollbackError> for DeploymentError {
-    fn from(error: RollbackError) -> Self { Self::Rollback(Box::new(error)) }
+impl From<RestoreError> for DeploymentError {
+    fn from(error: RestoreError) -> Self { Self::Rollback(Box::new(error)) }
 }
 
 // --- [PLANNING] ------------------------------------------------------------------------
 
-pub async fn plan(document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>) -> Result<Rollback, DeploymentError> {
+pub async fn plan(run: &mut Run, document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>) -> Result<Rollback, DeploymentError> {
+    run.bounded(async || prepare(document, environment, host, requested, None).await.map(|(plan, _)| plan)).await
+}
+
+async fn prepare(document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>, revision: Option<Revision>) -> Result<(Rollback, Option<Prepared>), DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let (held, native) = access_inputs(document, named, host).await;
-    let storage = Storage::load(document, host, &held).await?;
-    let store = storage.at(&document.backend);
+    let storage = environment_store(document, host, &held).await?;
+    let store = &storage;
     let observed = store.inspect(environment).await?;
-    let state = observed.state.ok_or(RollbackError::Unapplied)?;
-    let current = state.applied.as_ref().ok_or(RollbackError::Unapplied)?.revision;
+    let state = observed.state.ok_or(RestoreError::Unapplied)?;
+    let current = state.applied().ok_or(RestoreError::Unapplied)?.revision;
     let basis = state.basis()?;
     let backend = document.backend.clone();
-    let plan = |current, target, revision, changes, prepared| Rollback { backend, environment: environment.clone(), current, target, revision, basis, changes, prepared };
-    if let Some((from, to)) = history(&state, current).filter(|(_, to)| state.pending.is_none() && requested.is_none_or(|wanted| wanted == to.id || wanted == current.id)) {
-        return Ok(plan(from, to, current, Vec::new(), None));
+    if let Some((from, to)) = history(&state, current).filter(|(_, to)| state.pending().is_none() && requested.is_none_or(|wanted| wanted == to.id || wanted == current.id)) {
+        return Ok((Rollback { backend, environment: environment.clone(), current: from, active: from, ingress: from, target: to, revision: current, basis, changes: Vec::new(), completed: true }, None));
     }
-    let mut retained = observed.revisions.iter().copied().skip_while(|revision| *revision != current).skip(1);
-    let (target, revision) = match &state.pending {
-        Some(pending) => {
-            let (_, to) = history(&state, pending.revision).filter(|(from, _)| *from == current).ok_or(RollbackError::Pending(pending.revision))?;
-            requested.is_none_or(|wanted| wanted == to.id).then_some((to, pending.revision)).ok_or(RollbackError::InProgress(to))?
-        }
-        None => {
-            let target = retained.find(|revision| requested.is_none_or(|wanted| wanted == revision.id)).ok_or_else(|| requested.map_or(RollbackError::NoHistory, RollbackError::UnknownRevision))?;
-            (target, Revision::new(host.started))
-        }
+    let fresh = || revision.unwrap_or_else(|| Revision::new(host.started));
+    let choose = || observed.revisions.iter().copied().skip_while(|revision| *revision != current).skip(1)
+        .find(|revision| requested.is_none_or(|wanted| wanted == revision.id)).ok_or_else(|| requested.map_or(RestoreError::NoHistory, RestoreError::UnknownRevision));
+    let (active, target, revision) = match state.pending() {
+        Some(pending) => match history(&state, pending.revision) {
+            Some((from, to)) => requested.is_none_or(|wanted| wanted == to.id).then_some((from, to, pending.revision)).ok_or(RestoreError::InProgress(to))?,
+            None => {
+                let stable = evidence(&state, current)?;
+                let proposed = guard(&state, pending.revision).ok_or(RestoreError::Pending(pending.revision))?;
+                (stable == proposed).ok_or(RestoreError::Infrastructure(pending.revision))?;
+                let target = match requested {
+                    Some(wanted) if wanted != current.id => choose()?,
+                    _ => current,
+                };
+                (pending.revision, target, fresh())
+            }
+        },
+        None => (current, choose()?, fresh()),
     };
-    let prior = store.revision(environment, target).await?.ok_or(RollbackError::UnknownRevision(target.id))?;
+    let prior = store.revision(environment, target).await?.ok_or(RestoreError::UnknownRevision(target.id))?;
     let identity =
-        prior.applied.as_ref().filter(|identity| identity.revision == target).map(|identity| DeploymentIdentity { revision, ..identity.clone() }).ok_or(RollbackError::UnknownRevision(target.id))?;
+        prior.applied().filter(|identity| identity.revision == target).map(|identity| DeploymentIdentity { revision, ..identity.clone() }).ok_or(RestoreError::UnknownRevision(target.id))?;
     let crossed = observed.revisions.into_iter().skip_while(|revision| *revision != current).take_while(|revision| *revision != target).collect::<Vec<_>>();
     let guard = evidence(&state, current)?;
     for &revision in crossed.iter().filter(|&&revision| revision != current) {
-        (guard == evidence(&state, revision)?).then_some(()).ok_or(RollbackError::Infrastructure(revision))?;
+        (guard == evidence(&state, revision)?).then_some(()).ok_or(RestoreError::Infrastructure(revision))?;
     }
-    (guard == evidence(&prior, target)?).then_some(()).ok_or(RollbackError::Infrastructure(target))?;
-    if let Some((id, _)) =
-        state.journal().iter().find(|(id, entry)| crossed.contains(&id.revision) && matches!(id.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. }) && !entry.receipts().is_empty())
+    (guard == evidence(&prior, target)?).then_some(()).ok_or(RestoreError::Infrastructure(target))?;
+    if let Some((id, _)) = state.journal().iter().find(|(id, entry)| {
+        (crossed.contains(&id.revision) || active != current && id.revision == active)
+            && matches!(id.target, OperationTarget::Task { .. } | OperationTarget::Seed { .. }) && !entry.receipts().is_empty()
+    })
     {
-        return Err(RollbackError::Work(Box::new(id.clone())).into());
+        return Err(RestoreError::Work(Box::new(id.clone())).into());
     }
-    let ingress = crate::ingress::rollback_machines(&state, current, target)?;
-    let (running, retained) = (workloads(&state, current), workloads(&prior, target));
-    let slots = running.keys().chain(retained.keys()).collect::<BTreeSet<_>>();
-    let required = slots.iter().map(|slot| slot.machine.name()).chain(&ingress).collect::<BTreeSet<_>>();
+    let ingress = crate::ingress::rollback_source(environment, &state, current, active)?;
+    let ingress_hosts = crate::ingress::rollback_machines(&state, ingress, target)?;
+    let mut running = workloads(&state, current);
+    if active != current {
+        running.extend(workloads(&state, active));
+    }
+    let retained = workloads(&prior, target);
+    let unsettled = (active != current).then(|| state.journal().for_revision(active)).into_iter().flatten().filter_map(|(id, operation)| {
+        operation.outcome().is_none().then(|| slot(id)).flatten()
+    });
+    let slots = running.keys().chain(retained.keys()).cloned().chain(unsettled).collect::<BTreeSet<_>>();
+    let required = slots.iter().map(|slot| slot.machine.name()).chain(&ingress_hosts).collect::<BTreeSet<_>>();
     let project = project(&document.backend, environment);
     let bound = processors()?;
     let accounts = Accounts::new(&held.names, native);
     let machines = named.machines.iter().filter(|machine| machine.uses_ssh()).map(|machine| (machine.id.name(), machine)).collect::<BTreeMap<_, _>>();
     let engines = gathered(required.into_iter().map(|name| (name, ())), bound, async |name, ()| {
-        let machine = machines.get(name).ok_or_else(|| RollbackError::MissingMachine(name.clone()))?;
+        let machine = machines.get(name).ok_or_else(|| RestoreError::MissingMachine(name.clone()))?;
         let connection = server::observe(&project, machine, &accounts, &held.names, &state).await?.connected(name)?;
         Ok((name.clone(), dialed(&connection)?))
     })
     .await?
     .into_iter()
     .collect();
-    let changes = gathered(slots.into_iter().map(|slot| (slot.machine.name(), slot)), bound, async |machine, slot| {
+    let changes = gathered(slots.iter().map(|slot| (slot.machine.name(), slot)), bound, async |machine, slot| {
         let mut change = Change { slot: slot.clone(), current: running.get(slot).cloned(), retained: retained.get(slot).cloned(), stop_first: false };
         let (_, current, retained) = change.observed(engine(&engines, machine)?, &project).await?;
         change.stop_first = interrupts(current.as_ref(), retained.as_ref());
         Ok(change)
     })
     .await?;
-    let claim = host.claimant(format_args!("rollback {environment}"))?;
-    let prepared = Prepared { storage, claim, identity, project, engines, within: document.timeout.unwrap_or_else(Ready::within).into(), bound };
-    Ok(plan(current, target, revision, changes, Some(prepared)))
+    let changes = changes.into_iter().filter(|change| change.current.is_some() || change.retained.is_some()).collect();
+    let prepared = Prepared { storage, identity, project, engines, within: document.timeout.unwrap_or_else(Ready::within).into(), bound };
+    Ok((Rollback { backend, environment: environment.clone(), current, active, ingress, target, revision, basis, changes, completed: false }, Some(prepared)))
 }
 
-fn history(state: &EnvironmentState, revision: Revision) -> Option<(Revision, Revision)> {
+fn history(state: &Snapshot, revision: Revision) -> Option<(Revision, Revision)> {
     state.journal().get(&transition(revision))?.receipts().iter().find_map(|receipt| match receipt {
         NativeReceipt::Rollback { from, to } => Some((*from, *to)),
         _ => None,
     })
 }
 
-fn transition(revision: Revision) -> OperationId { OperationId { revision, target: OperationTarget::Release, action: OperationAction::Rollback } }
+const fn transition(revision: Revision) -> OperationId { OperationId { revision, target: OperationTarget::Release, action: OperationAction::Rollback } }
 
-fn evidence(state: &EnvironmentState, revision: Revision) -> Result<&Digest, RollbackError> {
+fn evidence(state: &Snapshot, revision: Revision) -> Result<&Digest, RestoreError> {
     state
         .journal()
-        .iter()
-        .filter(|(id, operation)| id.revision == revision && id.target == OperationTarget::Release && operation.outcome() == Some(&OperationOutcome::Applied))
+        .for_revision(revision)
+        .filter(|(id, operation)| id.target == OperationTarget::Release && operation.outcome() == Some(&OperationOutcome::Applied))
         .flat_map(|(_, operation)| operation.receipts())
         .find_map(|receipt| match receipt {
             NativeReceipt::ReleaseGuard { digest } => Some(digest),
             _ => None,
         })
-        .ok_or(RollbackError::Infrastructure(revision))
+        .ok_or(RestoreError::Infrastructure(revision))
 }
 
-fn workloads(state: &EnvironmentState, revision: Revision) -> BTreeMap<Slot, String> {
+fn guard(state: &Snapshot, revision: Revision) -> Option<&Digest> {
+    state.journal().for_revision(revision).filter(|(id, _)| id.target == OperationTarget::Release).flat_map(|(_, operation)| operation.receipts()).find_map(|receipt| match receipt {
+        NativeReceipt::ReleaseGuard { digest } => Some(digest),
+        _ => None,
+    })
+}
+
+fn slot(id: &OperationId) -> Option<Slot> {
+    match &id.target {
+        OperationTarget::Process { machine, app, process, replica } => Some(Slot { machine: machine.clone(), process: ProcessReference { app: app.clone(), process: process.clone() }, replica: *replica }),
+        _ => None,
+    }
+}
+
+fn workloads(state: &Snapshot, revision: Revision) -> BTreeMap<Slot, String> {
     state
         .journal()
-        .iter()
+        .for_revision(revision)
         .filter_map(|(id, operation)| match (&id.target, id.action, operation.receipts().last(), operation.outcome()) {
-            (OperationTarget::Process { machine, app, process, replica }, OperationAction::Apply, Some(NativeReceipt::Process { id: physical, .. }), Some(OperationOutcome::Applied))
-                if id.revision == revision =>
-                Some((Slot { machine: machine.clone(), process: ProcessReference { app: app.clone(), process: process.clone() }, replica: *replica }, physical.clone())),
+            (_, OperationAction::Apply, Some(NativeReceipt::Process { id: physical, .. }), Some(OperationOutcome::Applied)) =>
+                slot(id).map(|slot| (slot, physical.clone())),
             _ => None,
         })
         .collect()
@@ -224,7 +265,7 @@ async fn gathered<'name, T, U>(
     NEVec::try_from_vec(failed).map_or(Ok(found), |failed| Err(DeploymentError::Machines(failed)))
 }
 
-fn engine<'engines>(engines: &'engines BTreeMap<Name, Docker>, name: &Name) -> Result<&'engines Docker, RollbackError> { engines.get(name).ok_or_else(|| RollbackError::MissingMachine(name.clone())) }
+fn engine<'engines>(engines: &'engines BTreeMap<Name, Docker>, name: &Name) -> Result<&'engines Docker, RestoreError> { engines.get(name).ok_or_else(|| RestoreError::MissingMachine(name.clone())) }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -257,33 +298,56 @@ impl Change {
 }
 
 impl Rollback {
+    pub async fn load(path: &Path) -> Result<Self, DeploymentError> {
+        let read = |source| RestoreError::Read { path: path.to_owned(), source };
+        let bytes = fs_err::tokio::read(path).await.map_err(read)?;
+        Ok(zirbana_document::wire::read(&bytes).map_err(|source| read(io::Error::other(source)))?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
+        let write = |source| RestoreError::Save { path: path.to_owned(), source };
+        let contents = serde_json::to_vec_pretty(self).map_err(|error| write(io::Error::from(error)))?;
+        Ok(crate::artifact::write(path, &contents).map_err(write)?)
+    }
+
     #[must_use]
     pub const fn target(&self) -> Revision { self.target }
 
     #[must_use]
     pub const fn changes(&self) -> &[Change] { self.changes.as_slice() }
 
-    pub async fn apply(&self, run: &mut Run) -> Result<Revision, DeploymentError> {
-        let Some(prepared) = &self.prepared else { return Ok(self.revision) };
-        let store = prepared.storage.at(&self.backend);
-        let (mut state, mut lock) = store.open(&self.environment, &prepared.claim).await?;
+    pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Revision, DeploymentError> {
+        let (observed, prepared) = run.bounded(async || prepare(document, &self.environment, host, Some(self.target.id), Some(self.revision)).await).await?;
+        (observed == *self).ok_or_else(|| RestoreError::Changed(self.environment.clone()))?;
+        let Some(prepared) = prepared else { return Ok(self.revision) };
+        let store = &prepared.storage;
+        let holder = host.claimant(format_args!("rollback {}", self.environment))?;
+        let mut claim = store.open(&self.environment, &holder).await?;
         let done = run
             .bounded(async || {
-                lock.require_basis(self.basis).await?;
+                claim.require_basis(self.basis).await?;
                 let observed = gathered(self.changes.iter().map(|change| (change.slot.machine.name(), change)), prepared.bound, async |machine, change| {
                     let docker = engine(&prepared.engines, machine)?;
                     let (name, current, retained) = change.observed(docker, &prepared.project).await?;
-                    (change.stop_first || !interrupts(current.as_ref(), retained.as_ref())).then_some(()).ok_or_else(|| RollbackError::Stale(Box::new(change.slot.clone())))?;
+                    (change.stop_first || !interrupts(current.as_ref(), retained.as_ref())).then_some(()).ok_or_else(|| RestoreError::Stale(Box::new(change.slot.clone())))?;
                     Ok((change, docker, name, current, retained))
                 })
                 .await?;
-                let guard = evidence(&state, self.current)?.clone();
-                let direction = NativeReceipt::Rollback { from: self.current, to: self.target };
-                let identity = prepared.identity.clone();
-                let operation = lock.begin_release(&mut state, identity.clone(), OperationAction::Rollback, Some(direction), Timestamp::now()).await?;
-                for change in &self.changes {
-                    lock.intend(&mut state, &change.operation(self.revision), Timestamp::now(), Some(change.slot.machine.clone())).await?;
-                }
+                let guard = evidence(claim.state(), self.current)?.clone();
+                let direction = NativeReceipt::Rollback { from: self.active, to: self.target };
+                let operation = claim.update(|draft| {
+                    let now = Timestamp::now();
+                    if self.active != self.current && draft.pending().is_some_and(|pending| pending.revision == self.active) {
+                        let previous = OperationId { revision: self.active, target: OperationTarget::Release, action: OperationAction::Apply };
+                        draft.journal_mut().finish(&previous, OperationOutcome::Rejected { reason: format!("restoring release {}", self.target) }, now)?;
+                        draft.abandon_release();
+                    }
+                    let release = draft.begin_release(prepared.identity.clone(), OperationAction::Rollback, Some(direction), now)?;
+                    self.changes.iter().try_for_each(|change| {
+                        draft.journal_mut().intend(&change.operation(self.revision), now, Some(change.slot.machine.clone())).map(drop)
+                    })?;
+                    Ok::<_, zirbana_state::error::StateFailure>(release)
+                }).await?;
                 gathered(observed.iter().map(|row| (row.0.slot.machine.name(), row)), prepared.bound, async |_, (_, docker, name, current, retained)| {
                     if let Some(retained) = retained {
                         restage(docker, current.as_ref(), retained, name).await?;
@@ -291,7 +355,7 @@ impl Rollback {
                     Ok(())
                 })
                 .await?;
-                crate::ingress::rollback(&prepared.project, &prepared.engines, (self.current, self.target, self.revision), &mut state, &mut lock, prepared.within).await?;
+                crate::ingress::rollback(&prepared.project, &prepared.engines, (self.ingress, self.target, self.revision), &mut claim, prepared.within).await?;
                 for (change, docker, name, _, _) in observed {
                     let previous = change.current.as_ref().filter(|id| Some(*id) != change.retained.as_ref());
                     if let Some(previous) = previous {
@@ -300,25 +364,24 @@ impl Rollback {
                     if let Some(retained) = &change.retained {
                         renamed(docker, retained, &name).await?;
                     }
-                    let id = change.retained.as_ref().or(change.current.as_ref()).ok_or_else(|| RollbackError::Stale(Box::new(change.slot.clone())))?;
+                    let id = change.retained.as_ref().or(change.current.as_ref()).ok_or_else(|| RestoreError::Stale(Box::new(change.slot.clone())))?;
                     let entry = change.operation(self.revision);
-                    lock.complete(&mut state, &entry, NativeReceipt::Process { id: id.clone(), predecessor: previous.filter(|prior| *prior != id).cloned() }, Timestamp::now()).await?;
+                    claim.complete(&entry, NativeReceipt::Process { id: id.clone(), predecessor: previous.filter(|prior| *prior != id).cloned() }, Timestamp::now()).await?;
                 }
-                lock.complete(&mut state, &operation, NativeReceipt::ReleaseGuard { digest: guard }, Timestamp::now()).await?;
-                lock.applied(&mut state, identity).await?;
+                claim.update(|draft| draft.commit_release(&operation, guard, Timestamp::now())).await?;
                 Ok(self.revision)
             })
             .await;
-        released(lock, done).await
+        released(claim, done).await
     }
 }
 
 impl fmt::Display for Rollback {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.prepared.is_none() {
+        if self.completed {
             return writeln!(out, "Restored release {} as {}", self.target, self.revision);
         }
-        writeln!(out, "Rollback {}.{} from {} to {}", self.backend, self.environment, self.current, self.target)?;
+        writeln!(out, "Rollback {}.{} from {} to {}", self.backend, self.environment, self.active, self.target)?;
         for Change { slot, current, retained, stop_first } in &self.changes {
             match (current, retained) {
                 (Some(current), Some(prior)) if current == prior => writeln!(out, "  {slot} keep {prior}")?,

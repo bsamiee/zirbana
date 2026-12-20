@@ -45,7 +45,10 @@ export class Engine {
         const exit = new Promise<Pick<Output, 'status' | 'signal'>>((resolve, reject) => {
             let failure: Error | undefined;
             child.on('error', (cause) => { failure ??= cause; });
-            child.once('close', (status, signal) => failure === undefined ? resolve({ status, signal }) : reject(failure));
+            child.once('close', (status, signal) => {
+                if (failure === undefined) resolve({ status, signal });
+                else reject(failure);
+            });
         });
         child.stdin.end();
         const [result, stdout, stderr] = await Promise.all([exit, text(child.stdout), text(child.stderr)]);

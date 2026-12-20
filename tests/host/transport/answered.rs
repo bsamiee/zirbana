@@ -1,4 +1,5 @@
 use core::assert_matches;
+use core::mem::DropGuard;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use core::time::Duration;
@@ -8,13 +9,16 @@ use futures::FutureExt;
 use futures::future::OptionFuture;
 use nonempty_collections::nev;
 use rstest::rstest;
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{self, Instant};
 use zirbana_document::host::{SYSTEM, Scope};
 use zirbana_document::process::{Http, HttpPath, Probe, Ready};
 use zirbana_supervisor::endpoint::Endpoint;
-use zirbana_supervisor::error::{Call, SupervisorError};
+use zirbana_supervisor::{Call, SupervisorError};
 use zirbana_supervisor::probe::wait;
 
 use super::{headers, request_head};
@@ -23,7 +27,8 @@ const NAME: &str = "zirbana.trial-ready.local.web";
 const ENDPOINT: Endpoint<'static> = Endpoint::Here(SYSTEM);
 const PATH: &str = "/service/health?deep=true";
 const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
-const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 600\r\nContent-Length: 0\r\n\r\n";
+const BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\nbad query";
+const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 600\r\nContent-Length: 18\r\n\r\nindex unavailable\n";
 
 async fn health_request(listener: &TcpListener) -> io::Result<BufReader<TcpStream>> {
     let mut peer = BufReader::new(listener.accept().await?.0);
@@ -55,6 +60,7 @@ async fn tcp_readiness_preserves_connection_refused_until_its_deadline() -> Resu
     let port = NonZero::try_from(v4.local_addr()?.port())?;
     let v6 = TcpSocket::new_v6()?;
     v6.bind((Ipv6Addr::LOCALHOST, port.get()).into())?;
+    drop((v4, v6));
     let within = "1s".parse()?;
     let ready = Ready::Probe { probe: Probe::Tcp(port), within };
     let started = Instant::now();
@@ -92,19 +98,22 @@ async fn http_readiness_follows_the_status_from_the_requested_endpoint(#[case] r
 
 #[rstest]
 #[case::no_response(None)]
-#[case::bad_request_before_a_stall(Some((b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".as_slice(), 400)))]
-#[case::service_unavailable_before_a_stall(Some((UNAVAILABLE, 503)))]
+#[case::bad_request_after_unavailable(Some(([UNAVAILABLE, BAD_REQUEST], 400, "bad query")))]
+#[case::unavailable_after_bad_request(Some(([BAD_REQUEST, UNAVAILABLE], 503, "index unavailable\n")))]
 #[tokio::test]
-async fn http_deadline_closes_the_stalled_request_and_preserves_the_last_response(#[case] first: Option<(&[u8], u16)>) -> Result<(), Box<dyn core::error::Error>> {
+async fn http_deadline_closes_the_stalled_request_and_preserves_the_last_response(#[case] completed: Option<([&[u8]; 2], u16, &str)>) -> Result<(), Box<dyn core::error::Error>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = NonZero::try_from(listener.local_addr()?.port())?;
     let within = "1s".parse()?;
     let ready = Ready::Probe { probe: Probe::Http(Http { port, path: HttpPath::from_static(PATH) }), within };
     let serving = async {
-        OptionFuture::from(first.map(async |(reply, _)| {
-            let mut peer = health_request(&listener).await?;
-            peer.get_mut().write_all(reply).await?;
-            peer.get_mut().shutdown().await
+        OptionFuture::from(completed.map(async |(replies, _, _)| {
+            for reply in replies {
+                let mut peer = health_request(&listener).await?;
+                peer.get_mut().write_all(reply).await?;
+                peer.get_mut().shutdown().await?;
+            }
+            io::Result::Ok(())
         }))
         .await
         .transpose()?;
@@ -117,16 +126,17 @@ async fn http_deadline_closes_the_stalled_request_and_preserves_the_last_respons
     let (_, outcome) = time::timeout(Duration::from_secs(3), async { tokio::try_join!(serving, probing) }).await??;
     assert!(started.elapsed() >= Duration::from(within));
     let failure = outcome.err().ok_or_else(|| io::Error::other("an unanswered request passed readiness"))?;
-    match first {
+    match completed {
         None => assert_matches!(
             failure,
             SupervisorError::Missed { name, within: elapsed, source } if name == NAME && elapsed == Duration::from(within)
                 && matches!(source.as_ref(), SupervisorError::Stalled { call: Call::Probe { port: attempted }, within: remaining } if *attempted == port && *remaining == elapsed)
         ),
-        Some((_, received)) => assert_matches!(
+        Some((_, received, diagnostic)) => assert_matches!(
             failure,
             SupervisorError::Missed { name, within: elapsed, source } if name == NAME && elapsed == Duration::from(within)
-                && matches!(source.as_ref(), SupervisorError::Answered { call: Call::Probe { port: attempted }, status, .. } if *attempted == port && status.as_u16() == received)
+                && matches!(source.as_ref(), SupervisorError::Answered { call: Call::Probe { port: attempted }, status, body }
+                    if *attempted == port && status.as_u16() == received && body == diagnostic)
         ),
     }
     Ok(())
@@ -134,22 +144,61 @@ async fn http_deadline_closes_the_stalled_request_and_preserves_the_last_respons
 
 #[tokio::test]
 async fn an_exec_probe_can_use_more_than_one_second_of_its_deadline() -> Result<(), Box<dyn core::error::Error>> {
-    let ready = Ready::Probe { probe: Probe::Exec(nev!["/bin/sleep".to_owned(), "2".to_owned()]), within: "5s".parse()? };
+    let home = TempDir::new()?;
+    let receipt = home.path().join("ready receipt");
+    let ready = Ready::Probe {
+        probe: Probe::Exec(nev![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            r#"/bin/sleep 2 && printf 'ready\n' > "$1""#.to_owned(),
+            "sh".to_owned(),
+            receipt.to_str().ok_or(ErrorKind::InvalidData)?.to_owned()
+        ]),
+        within: "5s".parse()?,
+    };
     wait(ENDPOINT, Scope::User, NAME, &ready).await?;
+    assert_eq!(fs_err::tokio::read(&receipt).await?, b"ready\n");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_exec_probe_preserves_the_failed_command_status_and_stderr() -> Result<(), Box<dyn core::error::Error>> {
-    let words = ["/bin/sh", "-c", "printf '%s\\n' 'index is rebuilding' >&2; exit 17"];
-    let command = format!("{:?}", std::process::Command::new(words[0]).args(&words[1..]));
+async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> Result<(), Box<dyn core::error::Error>> {
+    let home = TempDir::new()?;
+    let receipt = home.path().join("attempt");
+    let script = home.path().join("ready probe.sh");
+    fs_err::write(
+        &script,
+        r#"case "$(cat "$1" 2>/dev/null)" in
+        '') printf '%s\n' first > "$1"; printf '%s\n' 'index is rebuilding' >&2; exit 17 ;;
+        first) printf '%s\n' "$$" > "$1"; exec /bin/sleep 30 ;;
+        *) exit 99 ;;
+    esac"#,
+    )?;
+    let script_name = script.to_str().ok_or(ErrorKind::InvalidData)?;
+    let receipt_path = receipt.to_str().ok_or(ErrorKind::InvalidData)?;
     let within = "1s".parse()?;
-    let ready = Ready::Probe { probe: Probe::Exec(nev![words[0].to_owned(), words[1].to_owned(), words[2].to_owned()]), within };
-    let outcome = time::timeout(Duration::from_secs(3), wait(ENDPOINT, Scope::User, NAME, &ready)).await?;
+    let ready = Ready::Probe { probe: Probe::Exec(nev!["/bin/sh".to_owned(), script_name.to_owned(), receipt_path.to_owned()]), within };
+    let outcome = time::timeout(Duration::from_secs(3), wait(ENDPOINT, Scope::User, NAME, &ready)).await;
+    let pid = Pid::from_raw(fs_err::tokio::read_to_string(receipt).await?.trim().parse()?).ok_or(ErrorKind::InvalidData)?;
+    let cleanup = DropGuard::new(pid, |pid| {
+        let _sent = kill_process(pid, Signal::KILL);
+    });
+    time::timeout(Duration::from_secs(3), async {
+        loop {
+            match test_kill_process(pid) {
+                Err(Errno::SRCH) => break Ok(()),
+                Err(failed) => break Err(failed),
+                Ok(()) => time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await??;
+    let _reaped = DropGuard::dismiss(cleanup);
     assert_matches!(
-        outcome,
+        outcome?,
         Err(SupervisorError::Missed { name, within: elapsed, source }) if name == NAME && elapsed == Duration::from(within)
-            && matches!(source.as_ref(), SupervisorError::Exited { command: failed, status: 17, said } if failed == &command && said == "index is rebuilding\n")
+            && matches!(source.as_ref(), SupervisorError::Exited { command: failed, status: 17, said }
+                if failed.contains("/bin/sh") && failed.contains(script_name) && said == "index is rebuilding\n")
     );
     Ok(())
 }

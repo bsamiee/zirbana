@@ -1,8 +1,9 @@
+use core::assert_matches;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::{env, io};
 
 use rstest::rstest;
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana_document::network::VirtualNetwork;
+use zirbana_document::network::vpc::VirtualNetwork;
 
 use super::Process;
 
@@ -55,15 +56,15 @@ const PRODUCTION: &str = r#"export default {
 struct Project {
     root: TempDir,
     home: TempDir,
-    definition: Option<String>,
+    definition: String,
 }
 
 impl Project {
-    fn new(definition: Option<&str>) -> io::Result<Self> {
+    fn new(definition: &str) -> io::Result<Self> {
         let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
         let home = TempDir::new_in("/tmp")?;
-        let definition = definition.map(|source| source.replace("<version>", env!("CARGO_PKG_VERSION")));
-        definition.as_ref().map(|source| fs_err::write(root.path().join("backend.ts"), source)).transpose()?;
+        let definition = definition.replace("<version>", env!("CARGO_PKG_VERSION"));
+        fs_err::write(root.path().join("backend.ts"), &definition)?;
         Ok(Self { root, home, definition })
     }
 
@@ -82,10 +83,8 @@ impl Project {
 
     #[track_caller]
     fn assert_project_unchanged(&self) -> io::Result<()> {
-        let expected = self.definition.iter().map(|_| OsStr::new("backend.ts")).collect::<Vec<_>>();
-        assert_eq!(entries(self.root.path())?, expected, "the files in the project directory");
-        let current = self.definition.as_ref().map(|_| fs_err::read_to_string(self.root.path().join("backend.ts"))).transpose()?;
-        assert_eq!(current, self.definition, "the original backend declaration");
+        assert_eq!(entries(self.root.path())?, [OsStr::new("backend.ts")], "the files in the project directory");
+        assert_eq!(fs_err::read_to_string(self.root.path().join("backend.ts"))?, self.definition, "the original backend declaration");
         Ok(())
     }
 
@@ -98,20 +97,18 @@ impl Project {
 
 fn entries(directory: &Path) -> io::Result<Vec<OsString>> { fs_err::read_dir(directory)?.map(|entry| entry.map(|entry| entry.file_name())).collect() }
 
-fn run(command: &mut Command) -> io::Result<Output> { Process::start(command, Some(tempfile::tempfile()?))?.output() }
-
 // --- [REFUSALS] ------------------------------------------------------------------------
 
 #[rstest]
 #[case::plan(&["plan"])]
 #[case::apply(&["apply", "local", "--parallel", "2"])]
 fn unsupported_container_start_names_the_declaration_site(#[case] command: &[&str]) -> io::Result<()> {
-    let project = Project::new(Some(
+    let project = Project::new(
         r#"import { backend, container } from "zirbana";
 const web = container("web", { image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6", keep: { start: "login" } });
 export default backend("tools", { local: { containers: [web] } });"#,
-    ))?;
-    let output = run(&mut project.command(command))?;
+    )?;
+    let output = Process::captured(&mut project.command(command))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref(), output.stdout.as_slice()),
         (
@@ -128,8 +125,8 @@ export default backend("tools", { local: { containers: [web] } });"#,
 #[case::plan(&["plan", "staging"])]
 #[case::apply(&["apply", "staging"])]
 fn an_unknown_environment_names_the_available_choices(#[case] command: &[&str]) -> io::Result<()> {
-    let project = Project::new(Some(r#"export default { schema: "<version>", backend: "tools", environments: [{ id: "environment:production" }] };"#))?;
-    let output = run(&mut project.command(command))?;
+    let project = Project::new(r#"export default { schema: "<version>", backend: "tools", environments: [{ id: "environment:production" }] };"#)?;
+    let output = Process::captured(&mut project.command(command))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref(), output.stdout.as_slice()),
         (Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n", b"".as_slice()),
@@ -148,11 +145,12 @@ fn an_unknown_environment_names_the_available_choices(#[case] command: &[&str]) 
     "error: `ZIRBANA_LOG` holds no filter of events: error parsing level filter:"
 )]
 fn usage_errors_precede_loading_the_definition(#[case] arguments: &[&str], #[case] variables: &[(&str, &str)], #[case] diagnostic: &str) -> io::Result<()> {
-    let project = Project::new(None)?;
-    let output = run(project.command(arguments).envs(variables.iter().copied()))?;
+    let project = Project::new("throw new Error('unexpected declaration evaluation');")?;
+    let output = Process::captured(project.command(arguments).envs(variables.iter().copied()))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Usage), b"".as_slice()), "{arguments:?} with {variables:?}: {stderr}",);
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Usage), b"".as_slice()), "{arguments:?} with {variables:?}: {stderr}");
     assert!(stderr.starts_with(diagnostic), "{arguments:?} with {variables:?}: {stderr}");
+    assert!(!stderr.contains("unexpected declaration evaluation"), "argument handling must precede the declaration host: {stderr}");
     project.assert_unchanged()
 }
 
@@ -172,6 +170,8 @@ struct PartialPlan {
     instances: Vec<Assignment>,
     daemons: Vec<Assignment>,
     declared_networks: Vec<VirtualNetwork>,
+    private_paths: BTreeMap<String, Value>,
+    images: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -226,15 +226,19 @@ struct Assignment {
 #[case::plan("plan")]
 #[case::apply("apply")]
 fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb: &str) -> io::Result<()> {
-    let project = Project::new(Some(PRODUCTION))?;
-    let output = run(&mut project.command(&[verb, "production", "--json"]))?;
+    let project = Project::new(PRODUCTION)?;
+    let output = Process::captured(&mut project.command(&[verb, "production", "--json"]))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref()),
         (Ok(ExitCode::Unavailable), "error: the plan contains unresolved observations or unsatisfied placement constraints\n"),
         "{verb} must present an unavailable plan",
     );
     let plan: PartialPlan = serde_json::from_slice(&output.stdout)?;
-    assert_eq!((plan.backend.as_str(), plan.environment.as_str(), plan.scope.as_str()), ("tools", "production", "named"), "{verb} report identity");
+    assert_eq!(
+        (plan.backend.as_str(), plan.environment.as_str(), plan.scope.as_str(), &plan.private_paths, plan.images.as_slice()),
+        ("tools", "production", "named", &BTreeMap::new(), &[][..]),
+        "{verb} identifies the report without inventing observed routes or images",
+    );
     assert_eq!(
         plan.machines,
         ["aws", "azure", "edge", "google", "vps", "web"].into_iter().map(|name| (name.to_owned(), Machine { observed: Value::Null, requested: Demand::default() })).collect::<BTreeMap<_, _>>(),
@@ -256,11 +260,8 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
         ],
         "{verb} retains the missing secret store and each affected machine's input",
     );
-    assert!(
-        plan.failures.iter().any(|failure| failure.starts_with("web: ") && failure.ends_with(": ZIRBANA_MACHINE_WEB_KEY is unavailable")),
-        "{verb} explains why the direct SSH host was not observed: {:?}",
-        plan.failures,
-    );
+    let unreached = plan.failures.iter().filter(|failure| failure.starts_with("web: ")).collect::<Vec<_>>();
+    assert_matches!(unreached.as_slice(), [failure] if failure.ends_with(": ZIRBANA_MACHINE_WEB_KEY is unavailable"), "{verb} reports the direct SSH failure once: {:?}", plan.failures);
 
     let reasons = [
         "process `web` of `app:api` cannot use web: the machine is unavailable",
@@ -301,6 +302,46 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
     project.assert_unchanged()
 }
 
+#[test]
+fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() -> io::Result<()> {
+    let project = Project::new(
+        r#"export default {
+        schema: "<version>", backend: "tools", forms: ["doppler.project"],
+        state: { "cloudflare.r2": { bucket: "deployment-journal", credential: "STATE" } },
+        environments: [{id: "environment:production", backup: { "cloudflare.r2": { bucket: "recovery-copies", credential: "RECOVERY" } }}]
+    };"#,
+    )?;
+    let output = Process::captured(&mut project.command(&["plan", "production", "--json"]))?;
+    assert_eq!(
+        (ExitCode::try_from(output.status), output.stderr.as_slice()),
+        (Ok(ExitCode::Unavailable), b"error: the plan contains unresolved observations or unsatisfied placement constraints\n".as_slice()),
+        "an unreadable state bucket makes the named plan unavailable",
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        (report.pointer("/basis"), report.pointer("/sourceTree"), report.pointer("/backup/cloudflare.r2/bucket")),
+        (Some(&Value::Null), None, Some(&Value::from("recovery-copies"))),
+        "unreadable state supplies neither a revision nor a source tree, and the report retains the separate backup destination",
+    );
+    let diagnostics = |key: &str| serde_json::from_value::<Vec<String>>(report.get(key).cloned().ok_or_else(|| io::Error::other(format!("the plan omitted {key}")))?).map_err(io::Error::from);
+    let mut missing = diagnostics("missing")?;
+    missing.sort_unstable();
+    assert_eq!(
+        missing,
+        [
+            "DOPPLER_TOKEN for Doppler project tools, config production",
+            "credential `RECOVERY_R2_ACCESS_KEY_ID` with `RECOVERY_R2_SECRET_ACCESS_KEY` with `RECOVERY_R2_ENDPOINT` required by `environment:production` could not be read",
+            "credential `STATE_R2_ACCESS_KEY_ID` with `STATE_R2_SECRET_ACCESS_KEY` with `STATE_R2_ENDPOINT` required by the backend could not be read",
+            "secret `ZIRBANA_ROOT_KEY` required by the backend could not be read",
+        ],
+        "deployment state and recovery storage retain separate owners and input names",
+    );
+    let failures = diagnostics("failures")?;
+    let state = failures.iter().filter(|failure| failure.starts_with("environment state: ")).collect::<Vec<_>>();
+    assert_matches!(state.as_slice(), [failure] if failure.ends_with("ZIRBANA_ROOT_KEY must contain an age identity to open the state bucket"), "state refusal: {failures:?}");
+    project.assert_unchanged()
+}
+
 // --- [LOCAL DAEMON] --------------------------------------------------------------------
 
 #[rstest]
@@ -308,41 +349,37 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
 #[case::apply("apply", false)]
 #[case::plan_with_present_program("plan", true)]
 fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb: &str, #[case] executable: bool) -> io::Result<()> {
-    let project = Project::new(Some(
+    let project = Project::new(
         r#"export default {
             schema: "<version>", backend: "zirbana-trial-program",
             local: { daemons: [{ id: "daemon:sync", command: ["zirbana-trial-sync", "two words"] }] }
         };"#,
-    ))?;
+    )?;
     let bin = TempDir::new()?;
     let program = bin.path().join("zirbana-trial-sync");
     fs_err::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$ZIRBANA_TRIAL_DAEMON\"\n")?;
     fs_err::set_permissions(
         &program,
-        std::fs::Permissions::from_mode(match executable {
-            true => 0o700,
-            false => 0o600,
-        }),
+        std::fs::Permissions::from_mode(if executable { 0o700 } else { 0o600 }),
     )?;
     let original = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(core::iter::once(bin.path().to_owned()).chain(env::split_paths(&original))).map_err(io::Error::other)?;
-    let output = run(project.command(&[verb]).env("PATH", path).env("ZIRBANA_TRIAL_DAEMON", project.home.path().join("daemon-ran")))?;
+    let output = Process::captured(project.command(&[verb, "--json"]).env("PATH", path).env("ZIRBANA_TRIAL_DAEMON", project.home.path().join("daemon-ran")))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    match executable {
-        true => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let daemons = stdout.lines().filter_map(|line| line.strip_prefix("daemon ")?.split_once(": ")).collect::<Vec<_>>();
-            assert_eq!((ExitCode::try_from(output.status), stderr.as_ref()), (Ok(ExitCode::Ok), ""), "planning an executable daemon: {stdout}",);
-            let load = [("zirbana.zirbana-trial-program.local.sync", "load")];
-            let write = [("zirbana.zirbana-trial-program.local.sync", "write")];
-            assert!(daemons == load || cfg!(target_os = "linux") && daemons == write, "the only daemon action loads its job or writes the unit for an offline systemd manager: {daemons:?}");
-        }
-        false => assert_eq!(
-            (ExitCode::try_from(output.status), stderr.as_ref(), output.stdout.as_slice()),
-            (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses: `daemon:sync` names program `zirbana-trial-sync`, which `local` does not hold\n", b"".as_slice()),
-            "{verb} with a file that exists but lacks execute permission",
-        ),
-    }
+    if executable {
+        assert_eq!((ExitCode::try_from(output.status), stderr.as_ref()), (Ok(ExitCode::Ok), ""), "planning an executable daemon");
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        let actions = report.pointer("/apply/daemons");
+        let effect = |change| serde_json::json!([{"kind":"daemon","name":"zirbana.zirbana-trial-program.local.sync","change":change}]);
+        assert!(
+            actions == Some(&effect("load")) || cfg!(target_os = "linux") && actions == Some(&effect("write")),
+            "the only daemon action loads its job or writes the unit for an offline systemd manager: {actions:?}"
+        );
+    } else { assert_eq!(
+        (ExitCode::try_from(output.status), stderr.as_ref(), output.stdout.as_slice()),
+        (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses: `daemon:sync` names program `zirbana-trial-sync`, which `local` does not hold\n", b"".as_slice()),
+        "{verb} with a file that exists but lacks execute permission",
+    ) }
     project.assert_unchanged()
 }
 

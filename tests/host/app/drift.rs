@@ -1,12 +1,18 @@
 use core::error::Error;
+use core::time::Duration;
 use std::collections::BTreeSet;
 
-use bollard::models::RestartPolicyNameEnum;
+use bollard::container::LogOutput;
+use bollard::models::{ContainerConfig, ContainerCreateBody, ContainerInspectResponse, EndpointSettings, NetworkingConfig, RestartPolicyNameEnum};
+use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveContainerOptions};
+use futures::{StreamExt, TryStreamExt};
 use serde_json::{Value, json};
-use zirbana_docker::error::{DockerError, Held, Holder};
+use tokio::time::timeout;
+use zirbana_docker::{DockerError, Held, Holder};
+use zirbana_docker::project::Label;
 use zirbana_docker::rollout::Change;
 
-use super::fixture::{BASE, Plan, Trial, id, native, running, trial};
+use super::fixture::{BASE, Plan, Trial, id, native, native_output, running, trial};
 use crate::support::cleanup::Cleanup;
 
 fn declaration() -> Value { json!([{"id":"container:search","image":BASE,"command":["sleep","3600"]}]) }
@@ -18,31 +24,39 @@ fn unchanged(plan: &Plan, target: &str) {
 
 fn recreates(plan: &Plan, target: &str, predecessor: &str) {
     assert!(matches!(plan.changes().collect::<Vec<_>>().as_slice(), [Change::Recreate { wanted, id }] if id == predecessor && wanted.name == target), "{plan:?}");
-    assert!(matches!(plan.images.as_slice(), [image] if image.source.reference.rsplit_once('@').map(|(_, digest)| digest) == BASE.rsplit_once('@').map(|(_, digest)| digest)), "{plan:?}");
 }
 
-async fn recreated(case: &Trial, keep_label: impl Fn(&str) -> bool, extra: &[&str]) -> Result<String, Box<dyn Error>> {
+async fn recreated(case: &Trial, change: impl FnOnce(&mut ContainerCreateBody)) -> Result<ContainerInspectResponse, Box<dyn Error>> {
     let name = case.name("search");
-    let bridge = case.bridge();
     let initial = case.inspect("search").await?;
+    let predecessor = id(&initial)?.to_owned();
     let config = initial.config.ok_or("Docker omitted runtime config")?;
-    let host = initial.host_config.ok_or("Docker omitted host config")?;
-    let labels = config.labels.iter().flatten().filter(|(label, _)| keep_label(label)).flat_map(|(key, value)| ["--label".to_owned(), format!("{key}={value}")]);
-    let logs = host
-        .log_config
-        .iter()
-        .flat_map(|log| {
-            log.typ.iter().map(|driver| ["--log-driver".to_owned(), driver.clone()]).chain(log.config.iter().flatten().map(|(key, value)| ["--log-opt".to_owned(), format!("{key}={value}")]))
-        })
-        .flatten();
-    let hosts = host.extra_hosts.iter().flatten().flat_map(|entry| ["--add-host", entry.as_str()]);
-    let arguments = ["run", "--detach", "--name", &name, "--network", &bridge, "--network-alias", "search", "--restart", "unless-stopped", "--stop-timeout", "10", "--no-healthcheck"]
-        .into_iter().map(str::to_owned)
-        .chain(labels).chain(logs)
-        .chain(hosts.chain(extra.iter().copied()).chain([BASE, "sleep", "3600"]).map(str::to_owned))
-        .collect::<Vec<_>>();
-    native(&["rm", "--force", "--volumes", &name]).await?;
-    Ok(native(&arguments.iter().map(String::as_str).collect::<Vec<_>>()).await?)
+    let endpoints = initial.network_settings.and_then(|settings| settings.networks).ok_or("Docker omitted the network attachments")?;
+    let endpoints_config = endpoints.into_iter().map(|(name, endpoint)| (name, EndpointSettings { aliases: endpoint.aliases, ..EndpointSettings::default() })).collect();
+    let mut body = ContainerCreateBody {
+        cmd: config.cmd,
+        entrypoint: config.entrypoint,
+        env: config.env,
+        healthcheck: config.healthcheck,
+        image: config.image,
+        labels: config.labels,
+        stop_signal: config.stop_signal,
+        stop_timeout: config.stop_timeout,
+        user: config.user,
+        working_dir: config.working_dir,
+        host_config: initial.host_config,
+        networking_config: Some(NetworkingConfig { endpoints_config: Some(endpoints_config) }),
+        ..ContainerCreateBody::default()
+    };
+    change(&mut body);
+    let remove = RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() };
+    case.docker.remove_container(&predecessor, Some(remove)).await?;
+    let created = case.docker.create_container(Some(CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() }), body).await?;
+    case.docker.start_container(&created.id, None).await?;
+    let held = case.docker.inspect_container(&created.id, None).await?;
+    assert_eq!((id(&held)?, running(&held)), (created.id.as_str(), Some(true)));
+    assert_ne!(id(&held)?, predecessor);
+    Ok(held)
 }
 
 #[tokio::test]
@@ -108,16 +122,23 @@ async fn a_manually_recreated_owned_container_requires_its_configuration_receipt
         let desired = declaration();
         let target = case.name("search");
         case.apply(desired.clone()).await?;
-        let intact = recreated(case, |_| true, &[]).await?;
+        let intact = recreated(case, |_| {}).await?;
         unchanged(&case.plan(desired.clone()).await?, &target);
-        let drifted = recreated(case, |label| label != "zirbana.config-hash", &[]).await?;
-        assert_ne!(intact, drifted);
+        let receipt = Label::ConfigHash.to_string();
+        let drifted = recreated(case, |body| {
+            drop(body.labels.as_mut().and_then(|labels| labels.remove(&receipt)));
+        })
+        .await?;
+        let mut expected = intact.config.and_then(|config| config.labels).ok_or("Docker omitted the control's labels")?;
+        assert!(expected.remove(&receipt).is_some(), "the unchanged native clone carries the receipt");
+        assert_eq!(drifted.config.as_ref().and_then(|config| config.labels.as_ref()), Some(&expected));
         let plan = case.plan(desired.clone()).await?;
-        recreates(&plan, &target, &drifted);
+        recreates(&plan, &target, id(&drifted)?);
         plan.apply(&case.docker).await.map_err(|errors| format!("{errors:?}"))?;
         let restored = case.inspect("search").await?;
-        assert_ne!(id(&restored)?, drifted);
+        assert_ne!(id(&restored)?, id(&drifted)?);
         assert_eq!(running(&restored), Some(true));
+        assert!(restored.config.and_then(|config| config.labels).is_some_and(|labels| labels.contains_key(&receipt)));
         unchanged(&case.plan(desired).await?, &target);
         Ok(())
     })
@@ -130,20 +151,23 @@ async fn copied_receipts_cannot_hide_an_extra_runtime_variable() -> Result<(), B
         let desired = declaration();
         let target = case.name("search");
         case.apply(desired.clone()).await?;
-        let original = case.inspect("search").await?.config.and_then(|config| config.labels).ok_or("no ownership labels")?;
-        let drifted = recreated(case, |_| true, &["--env", "EXTRA=manual"]).await?;
-        let config = case.inspect("search").await?.config.ok_or("Docker omitted runtime config")?;
-        assert_eq!(config.labels, Some(original));
-        assert!(config.env.is_some_and(|entries| entries.iter().any(|entry| entry == "EXTRA=manual")));
+        let original = case.inspect("search").await?.config.ok_or("Docker omitted runtime config")?;
+        let extra = "EXTRA=manual";
+        let drifted = recreated(case, |body| body.env.get_or_insert_default().push(extra.to_owned())).await?;
+        let config = drifted.config.as_ref().ok_or("Docker omitted runtime config")?;
+        assert_eq!(config.labels, original.labels);
+        let expected = original.env.into_iter().flatten().collect::<BTreeSet<_>>();
+        let env = |config: &ContainerConfig| config.env.iter().flatten().cloned().collect::<BTreeSet<_>>();
+        assert_eq!(env(config), expected.iter().cloned().chain([extra.to_owned()]).collect());
+        assert_eq!(native(&["exec", id(&drifted)?, "printenv", "EXTRA"]).await?, "manual");
 
         let plan = case.plan(desired.clone()).await?;
-        recreates(&plan, &target, &drifted);
+        recreates(&plan, &target, id(&drifted)?);
         plan.apply(&case.docker).await.map_err(|errors| format!("{errors:?}"))?;
         let restored = case.inspect("search").await?;
-        assert_ne!(id(&restored)?, drifted);
+        assert_ne!(id(&restored)?, id(&drifted)?);
         assert_eq!(running(&restored), Some(true));
-        let env = restored.config.and_then(|config| config.env).ok_or("Docker omitted the restored environment")?;
-        assert!(env.iter().all(|entry| !entry.starts_with("EXTRA=")), "{env:?}");
+        assert_eq!(env(&restored.config.ok_or("Docker omitted the restored environment")?), expected);
         unchanged(&case.plan(desired).await?, &target);
         Ok(())
     })
@@ -159,7 +183,8 @@ async fn a_foreign_container_keeps_its_name_and_network_attachment_when_a_plan_r
         case.apply(desired.clone()).await?;
         unchanged(&case.plan(desired.clone()).await?, &target);
         let cleanup = Cleanup::containers(&case.docker, vec![target.clone()]);
-        let foreign = recreated(case, |_| false, &[]).await?;
+        let foreign = recreated(case, |body| drop(body.labels.take())).await?;
+        let foreign = id(&foreign)?;
         let failure = case.plan(desired).await.err().ok_or("plan accepted a foreign container and its attachment")?.downcast::<DockerError>()?;
         let holders = match *failure {
             DockerError::Held(holders) => Ok(holders),
@@ -167,12 +192,12 @@ async fn a_foreign_container_keeps_its_name_and_network_attachment_when_a_plan_r
         }?;
         let ids = native(&["ps", "--all", "--filter", &format!("id={foreign}"), "--format", "{{.ID}}"]).await?;
         let name = Held { name: target, holder: Holder::Container(Some(ids)) };
-        let member = Held { name: bridge.clone(), holder: Holder::Endpoint(foreign.clone()) };
+        let member = Held { name: bridge.clone(), holder: Holder::Endpoint(foreign.to_owned()) };
         assert_eq!(holders.len().get(), 2, "{holders:?}");
         assert!(holders.iter().any(|held| held == &name) && holders.iter().any(|held| held == &member), "{holders:?}");
         let held = case.inspect("search").await?;
         let networks = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()).ok_or("Docker omitted the attachment")?;
-        assert_eq!((id(&held)?, running(&held), networks.contains_key(&bridge)), (foreign.as_str(), Some(true), true));
+        assert_eq!((id(&held)?, running(&held), networks.contains_key(&bridge)), (foreign, Some(true), true));
         Ok(cleanup.closed().await?)
     })
     .await
@@ -201,22 +226,54 @@ async fn a_foreign_bridge_is_named_and_left_untouched_when_a_plan_refuses_it() -
 #[tokio::test]
 async fn docker_logs_include_the_workload_identity_and_the_declared_retention() -> Result<(), Box<dyn Error>> {
     trial("drift-logs", async |case| {
-        let desired = declaration();
-        let target = case.name("search");
+        let bridge = case.bridge();
+        let project = bridge.strip_prefix("zirbana.").ok_or("missing project prefix")?;
+        let workload = |name: &str| {
+            json!({"id":format!("container:{name}"),"image":BASE,
+                   "command":["sh","-c",format!("echo '{name}:375'; echo '{name}:376' >&2; exec sleep 3600")]})
+        };
+        let mut retained = workload("retained");
+        retained["logs"] = json!({"maxSize":"7 MB","maxFiles":3});
+        let desired = json!([workload("default"), retained]);
         case.apply(desired.clone()).await?;
-        let original = case.inspect("search").await?;
-        native(&["exec", &target, "sh", "-c", "printf 'seq=375\n' >/proc/1/fd/1"]).await?;
-        let driver =
-            native(&["inspect", "--format", r#"{{.HostConfig.LogConfig.Type}} {{index .HostConfig.LogConfig.Config "max-size"}} {{index .HostConfig.LogConfig.Config "max-file"}}"#, &target]).await?;
-        let logs = native(&["logs", "--details", &target]).await?;
-        let (details, line) = logs.split_once(' ').ok_or_else(|| format!("Docker omitted log details: {logs:?}"))?;
-        let project = case.bridge().strip_prefix("zirbana.").ok_or("missing ownership prefix")?.to_owned();
-        let expected = [format!("tag={target}"), "zirbana.name=container%3Asearch".to_owned(), format!("zirbana.project={project}")];
-        assert_eq!(driver, "json-file 50000000 1");
-        assert_eq!(details.split(',').collect::<BTreeSet<_>>(), expected.iter().map(String::as_str).collect());
-        assert_eq!(line, "seq=375");
-        unchanged(&case.plan(desired).await?, &target);
-        assert_eq!(id(&case.inspect("search").await?)?, id(&original)?);
+        for (name, size, files) in [("default", "50000000", "1"), ("retained", "7000000", "3")] {
+            let target = case.name(name);
+            let held = case.inspect(name).await?;
+            let config = held.host_config.as_ref().and_then(|host| host.log_config.as_ref()).ok_or("Docker omitted logging options")?;
+            let options = config.config.as_ref().ok_or("Docker omitted logging retention")?;
+            let option = |key| options.get(key).map(String::as_str);
+            assert_eq!((config.typ.as_deref(), option("max-size"), option("max-file")), (Some("json-file"), Some(size), Some(files)), "{target}");
+            let options = LogsOptions { follow: true, stdout: true, stderr: true, ..LogsOptions::default() };
+            let logs = timeout(Duration::from_secs(10), case.docker.logs(id(&held)?, Some(options)).take(2).try_collect::<Vec<_>>()).await??;
+            let lines = logs
+                .iter()
+                .map(|log| match log {
+                    LogOutput::StdOut { message } => Ok((375, message.as_ref())),
+                    LogOutput::StdErr { message } => Ok((376, message.as_ref())),
+                    other => Err(format!("unexpected log stream: {other:?}")),
+                })
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            let lines_expected = [375, 376].map(|sequence| (sequence, format!("{name}:{sequence}\n")));
+            assert_eq!(lines, lines_expected.iter().map(|(sequence, line)| (*sequence, line.as_bytes())).collect(), "{target}");
+
+            let printed = native_output(&["logs", "--details", id(&held)?]).await?;
+            let expected = [format!("tag={target}"), format!("zirbana.name=container%3A{name}"), format!("zirbana.project={project}")];
+            for ((_, expected_line), message) in lines_expected.iter().zip([printed.stdout, printed.stderr]) {
+                let text = str::from_utf8(&message)?;
+                let (details, line) = text.split_once(' ').ok_or_else(|| format!("Docker omitted log details: {text:?}"))?;
+                assert_eq!(details.split(',').collect::<BTreeSet<_>>(), expected.iter().map(String::as_str).collect(), "{target}");
+                assert_eq!(line, expected_line);
+            }
+        }
+        let plan = case.plan(desired).await?;
+        let keeping = plan
+            .changes()
+            .map(|change| match change {
+                Change::Unchanged { name } => Ok(name.clone()),
+                change => Err(format!("logged workload would change: {change:?}")),
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        assert_eq!(keeping, BTreeSet::from(["default", "retained"].map(|name| case.name(name))));
         Ok(())
     })
     .await

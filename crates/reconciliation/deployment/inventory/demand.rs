@@ -2,18 +2,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use itertools::Itertools;
+use microlp::SolveOptions;
 use oci_spec::image::Arch;
 use zirbana_document::definition::Document;
 use zirbana_document::environment::Environment;
+use zirbana_document::error::grouped;
 use zirbana_document::machine::Capacity;
 use zirbana_document::measure::Size;
 use zirbana_document::names::Name;
 use zirbana_plan::placement::{Candidates, Placement};
-use zirbana_plan::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Workload};
+use zirbana_plan::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Quota, Workload};
 use zirbana_vendors::account::Provider;
 use zirbana_vendors::capacity::{Availability, Storage};
 
-use super::{Demand, Inventory, Machine, Provision, ssh};
+use super::{Demand, Inventory, Machine, Provision, overlay_addresses, ssh};
 
 impl Demand {
     fn requested(count: usize, Compute { cpus, memory, gpus }: Compute) -> Self {
@@ -39,22 +41,18 @@ enum SharedIdentity {
 
 pub(crate) fn overlaps<'machine>(hosts: impl IntoIterator<Item = (&'machine Name, &'machine ssh::Observation)>) -> impl Iterator<Item = (Vec<&'machine Name>, String)> {
     let observations = hosts.into_iter().collect::<Vec<_>>();
-    let boot = observations.iter().filter_map(|&(name, host)| Some((host.machine.boot_id.as_ref().ok().copied()?, [name])));
+    let boot = observations.iter().filter_map(|&(name, host)| Some((host.machine.boot_id.0.as_ref().ok().copied()?, [name])));
     let docker = observations.iter().filter_map(|&(name, host)| Some((host.docker.identity()?, [name])));
     let groups = |names: &[_]| names.len() > 1;
-    let boots = zirbana_document::error::grouped::<_, _, Vec<_>>(boot).into_values().filter(|names| groups(names)).map(|names| (names, [SharedIdentity::Boot]));
-    let engines = zirbana_document::error::grouped::<_, _, Vec<_>>(docker).into_values().filter(|names| groups(names)).map(|names| (names, [SharedIdentity::Docker]));
-    zirbana_document::error::grouped::<_, _, BTreeSet<_>>(boots.chain(engines)).into_iter().map(|(names, kinds)| {
+    let boots = grouped::<_, _, Vec<_>>(boot).into_values().filter(|names| groups(names)).map(|names| (names, [SharedIdentity::Boot]));
+    let engines = grouped::<_, _, Vec<_>>(docker).into_values().filter(|names| groups(names)).map(|names| (names, [SharedIdentity::Docker]));
+    grouped::<_, _, BTreeSet<_>>(boots.chain(engines)).into_iter().map(|(names, kinds)| {
         let reason = format!("Machines {} share the same {}", names.iter().format(", "), kinds.iter().format(" and "));
         (names, reason)
     })
 }
 
 impl Machine {
-    fn quoted(&self, declaration: &zirbana_document::machine::Machine) -> bool {
-        self.provision == Some(Provision::Allocate) || (declaration.server.is_none() && !matches!(declaration.capacity, Capacity::Ssh(_)))
-    }
-
     fn limits(&self, declaration: &zirbana_document::machine::Machine) -> Limits {
         let catalog = self.observed.as_ref();
         let actual = self.server.as_ref();
@@ -115,7 +113,9 @@ impl Inventory {
         retained: Option<&BTreeMap<Name, Name>>,
         deadline: Option<Instant>,
     ) -> Option<Placement> {
-        self.quotas(environment);
+        let allocating = self.machines.iter().filter_map(|(name, machine)| (machine.provision == Some(Provision::Allocate)).then(|| name.clone())).collect();
+        let (quotas, diagnostics) = self.quotas(&allocating);
+        self.quota_diagnostics = diagnostics;
         let mut conflicting = BTreeSet::new();
         for (names, reason) in overlaps(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?)))) {
             conflicting.extend(names);
@@ -144,14 +144,15 @@ impl Inventory {
                 Some((name.clone(), limits))
             })
             .collect::<BTreeMap<_, _>>();
-        let addresses = self
-            .machines
-            .iter()
-            .filter_map(|(name, machine)| {
-                let addresses = machine.host.as_ref().and_then(ssh::Observation::addresses).or_else(|| Some(machine.server.as_ref()?.private.iter().copied().collect()))?;
-                Some((name.clone(), addresses))
-            })
-            .collect();
+        let live = self.machines.iter().filter_map(|(name, machine)| Some((name.clone(), machine.host.as_ref()?.addresses()?))).collect::<BTreeMap<_, _>>();
+        let overlay_addresses = overlay_addresses(&live, &self.peers);
+        let addresses = self.machines.iter().filter_map(|(name, machine)| {
+            let native = &machine.server.as_ref()?.private;
+            (!native.is_empty()).then(|| (name.clone(), native.iter().copied().collect()))
+        }).chain(live).collect();
+        let pending_network = self.machines.iter().filter_map(|(name, machine)| {
+            (machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize))).then(|| name.clone())
+        }).collect();
         let running = requested
             .processes
             .iter()
@@ -170,10 +171,14 @@ impl Inventory {
             })
             .collect();
         let pending_disk = self.machines.iter().filter_map(|(name, machine)| machine.host.as_ref()?.bootstrap.then(|| name.clone())).collect();
-        let evidence = Evidence { machines, addresses, running, pending_disk, retained: retained.cloned().unwrap_or_default(), ..Evidence::default() };
+        let evidence = Evidence { machines, addresses, overlay_addresses, pending_network, running, pending_disk, quotas, allocating, retained: retained.cloned().unwrap_or_default(), ..Evidence::default() };
         let plan = async {
             let schedule = requested.schedule(document, environment, evidence).map_err(|error| error.to_string())?;
-            tokio::task::spawn_blocking(move || schedule.solve(deadline.map(|end| end.saturating_duration_since(Instant::now()))))
+            tokio::task::spawn_blocking(move || {
+                let mut options = SolveOptions::default();
+                options.time_limit = deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now().into_std()));
+                schedule.solve(options)
+            })
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())
@@ -194,44 +199,27 @@ impl Inventory {
         accepted
     }
 
-    fn quotas(&mut self, environment: &Environment) {
-        let prospective = environment
-            .machines
-            .iter()
-            .filter_map(|declared| {
-                let machine = self.machines.get(declared.id.name())?;
-                machine.observed.as_ref().filter(|offering| machine.quoted(declared) && !offering.unavailable()).map(|offering| (declared.id.name(), offering))
-            })
-            .collect::<Vec<_>>();
-        let readings = prospective.iter().flat_map(|(_, offering)| offering.quotas.iter().map(|quota| ((offering.provider, &quota.scope, &quota.name), [quota])));
-        let totals = zirbana_document::error::grouped::<_, _, Vec<_>>(readings)
-            .into_iter()
-            .map(|(scope, quotas)| {
-                let required = quotas.iter().map(|quota| u128::from(quota.required)).sum::<u128>();
-                let remaining = quotas.into_iter().map(|quota| quota.limit.saturating_sub(quota.used)).min().unwrap_or_default();
-                (scope, (required, remaining))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let shortages = prospective
-            .iter()
-            .map(|(name, offering)| {
-                let constraints = offering
-                    .quotas
-                    .iter()
-                    .filter_map(|quota| {
-                        let &(required, remaining) = totals.get(&(offering.provider, &quota.scope, &quota.name))?;
-                        (required > u128::from(remaining)).then(|| format!("{} in {} needs {required} across the environment, {remaining} remaining", quota.name, quota.scope))
-                    })
-                    .unique()
-                    .collect::<Vec<_>>();
-                ((*name).clone(), constraints)
-            })
-            .collect::<Vec<_>>();
-        shortages.into_iter().for_each(|(name, constraints)| {
-            if let Some(machine) = self.machines.get_mut(&name) {
-                machine.constraints.extend(constraints);
-            }
+    fn quotas(&self, allocating: &BTreeSet<Name>) -> (Vec<Quota>, Vec<String>) {
+        let offerings = allocating.iter().map(|name| (name, self.machines.get(name).and_then(|machine| machine.observed.as_ref())));
+        let readings = offerings.clone().filter_map(|(name, offering)| Some((name, offering?))).flat_map(|(machine, offering)| {
+            offering.quotas.iter().map(move |reading| ((offering.provider, &reading.scope, &reading.name), [(machine, reading)]))
         });
+        let observed = grouped::<_, _, Vec<_>>(readings);
+        let limits = observed.iter().map(|((provider, scope, name), readings)| {
+            let remaining = readings.iter().map(|(_, reading)| reading.limit.saturating_sub(reading.used)).min().unwrap_or_default();
+            let by_machine = grouped::<_, _, BTreeSet<_>>(readings.iter().map(|(machine, reading)| ((*machine).clone(), [reading.required])));
+            let amounts = by_machine.iter().map(|(machine, required)| (machine.clone(), required.last().copied().unwrap_or_default())).collect();
+            let scope = format!("{provider} {scope}");
+            let disagreeing = readings.iter().map(|(_, reading)| (reading.limit, reading.used)).unique().nth(1).is_some()
+                || by_machine.values().any(|required| required.len() > 1);
+            (
+                Quota { scope: scope.clone(), name: (*name).clone(), remaining, by_machine: amounts },
+                disagreeing.then(|| format!("{name} in {scope} had varying readings, using {remaining} remaining and the largest observed requirement per machine")),
+            )
+        });
+        let (quotas, diagnostics): (Vec<_>, Vec<_>) = limits.unzip();
+        let unknown = offerings.filter(|(_, offering)| offering.is_none_or(|offering| offering.quotas.is_empty())).map(|(name, _)| format!("{name} has no observed allocation quotas"));
+        (quotas, diagnostics.into_iter().flatten().chain(unknown).collect())
     }
 }
 

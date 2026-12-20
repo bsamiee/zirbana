@@ -1,10 +1,35 @@
-use std::collections::BTreeSet;
-
+use itertools::Itertools;
 use rstest::rstest;
-use zirbana_plan::secrets::{access_secrets, secrets};
+use zirbana_document::error::{Refusal, Subject};
+use zirbana_document::identity::{Kind, Owner, ZoneId};
+use zirbana_document::secret::Secret;
+use zirbana_plan::secrets::{Scope, input_variables, required, unheld};
 
 use super::{Failure, observed, solved};
-use crate::document::decode;
+use crate::document::{decode, thing};
+
+// --- [REQUIREMENTS] --------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Operation {
+    Access,
+    Backup,
+    Deploy,
+}
+
+struct Required {
+    first: Operation,
+    owner: Subject,
+    value: Secret,
+}
+
+fn credential(owner: Subject, scope: Option<&str>, sets: &'static [&'static [&'static str]], first: Operation) -> Result<Required, Refusal> {
+    Ok(Required { first, owner, value: Secret::Credential { scope: scope.map(str::parse).transpose()?, sets } })
+}
+
+fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, Refusal> { Ok(Required { first, owner, value: Secret::Named(name.parse()?) }) }
+
+// --- [SECRETS] -------------------------------------------------------------------------
 
 #[rstest]
 #[case::owned_machine_and_a_running_app(
@@ -24,12 +49,19 @@ use crate::document::decode;
         ],
         "environments": [{ "id": "environment:production", "machines": [{ "id": "machine:web-1", "capacity": { "ssh": { "host": "203.0.113.7" } } }] }]
     }"#,
-    &[
-        ("the backend wants credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`", false),
-        ("the backend wants secret `ZIRBANA_ROOT_KEY`", true),
-        ("`portfolio.stripeKey` wants secret `ZIRBANA_APP_PORTFOLIO__STRIPE_KEY`", false),
-        ("`machine:web-1` wants secret `ZIRBANA_MACHINE_WEB_1_KEY`", true),
-    ]
+    || Ok(vec![
+        credential(Subject::Backend, None, &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], Operation::Deploy)?,
+        credential(Subject::Backend, None, &[&["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], Operation::Access)?,
+        named(Subject::Backend, "ZIRBANA_ROOT_KEY", Operation::Access)?,
+        named(Subject::Owner(Owner::App { app: "app:portfolio".parse()?, key: "stripeKey".parse()? }), "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY", Operation::Deploy)?,
+        named(thing(Kind::Machine, "web-1")?, "ZIRBANA_MACHINE_WEB_1_KEY", Operation::Access)?,
+    ]),
+    Some((
+        &["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_SESSION_TOKEN", "TAILSCALE_API_KEY", "TAILSCALE_OAUTH_CLIENT_ID",
+            "TAILSCALE_OAUTH_CLIENT_SECRET", "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY", "ZIRBANA_MACHINE_WEB_1_KEY", "ZIRBANA_ROOT_KEY"][..],
+        &["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET",
+            "ZIRBANA_MACHINE_WEB_1_KEY", "ZIRBANA_ROOT_KEY"][..]
+    ))
 )]
 #[case::rented_machine_with_a_zone_and_a_backup_beside_an_app_that_runs_elsewhere(
     r#"{
@@ -51,13 +83,13 @@ use crate::document::decode;
             }
         ]
     }"#,
-    &[
-        ("the backend wants credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`", false),
-        ("`zone:example.com` wants credential `CLOUDFLARE_API_TOKEN`", true),
-        ("`machine:web` wants credential `DIGITALOCEAN_TOKEN`, or `DIGITALOCEAN_ACCESS_TOKEN`", true),
-        ("`environment:production` wants credential `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`", false),
-        ("`instance:object-storage-app-worker-assets` wants credential `MEDIA_SPACES_KEY` with `MEDIA_SPACES_SECRET`", false),
-    ]
+    || Ok(vec![
+        credential(Subject::Backend, None, &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], Operation::Deploy)?,
+        credential(Subject::from(&"zone:example.com".parse::<ZoneId>()?), None, &[&["CLOUDFLARE_API_TOKEN"]], Operation::Access)?,
+        credential(thing(Kind::Machine, "web")?, None, &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]], Operation::Access)?,
+        credential(thing(Kind::Environment, "production")?, None, &[&["B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY"]], Operation::Backup)?,
+        credential(thing(Kind::Instance, "object-storage-app-worker-assets")?, Some("MEDIA"), &[&["SPACES_KEY", "SPACES_SECRET"]], Operation::Deploy)?,
+    ])
 )]
 #[case::machineless_environment_of_a_backend_with_machines(
     r#"{
@@ -70,9 +102,9 @@ use crate::document::decode;
             { "id": "environment:staging", "machines": [{ "id": "machine:stage", "capacity": { "ssh": { "host": "203.0.113.8" } } }] }
         ]
     }"#,
-    &[
-        ("the backend wants credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`", false),
-    ]
+    || Ok(vec![
+        credential(Subject::Backend, None, &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], Operation::Deploy)?,
+    ])
 )]
 #[case::instance_at_a_vendor_form(
     r#"{
@@ -80,23 +112,42 @@ use crate::document::decode;
         "backend": "tools",
         "environments": [{ "id": "environment:production", "forms": ["cloudflare.r2"], "instances": [{ "part": "bucket", "id": "instance:files" }] }]
     }"#,
-    &[("`instance:files` wants credential `R2_ACCESS_KEY_ID` with `R2_SECRET_ACCESS_KEY` with `R2_ENDPOINT`", false)]
+    || Ok(vec![credential(thing(Kind::Instance, "files")?, None, &[&["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], Operation::Deploy)?])
 )]
 #[case::vendor_form_no_instance_takes(
     r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "forms": ["cloudflare.r2"] }] }"#,
-    &[]
+    || Ok(vec![])
 )]
 #[case::zone_of_a_machineless_backend(
     r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "zone": { "cloudflare.zone": { "id": "zone:example.com" } } }] }"#,
-    &[("`zone:example.com` wants credential `CLOUDFLARE_API_TOKEN`", true)]
+    || Ok(vec![credential(Subject::from(&"zone:example.com".parse::<ZoneId>()?), None, &[&["CLOUDFLARE_API_TOKEN"]], Operation::Access)?])
 )]
-fn shared_credentials_keep_each_recipient(#[case] text: &str, #[case] want: &[(&str, bool)]) -> Result<(), Failure> {
+fn each_operation_requests_only_the_inputs_of_its_owners(
+    #[case] text: &str,
+    #[case] want: fn() -> Result<Vec<Required>, Refusal>,
+    #[case(default(None))] variables: Option<(&[&str], &[&str])>,
+) -> Result<(), Failure> {
     let document = decode(text)?;
     let environment = document.environments.first().ok_or(Failure::Environment)?;
     let placement = solved(&document, environment, observed(environment))?;
-    let required = secrets(&document, environment, &placement).into_iter().map(|(secret, reader)| format!("{reader} wants {secret}")).collect::<BTreeSet<_>>();
-    let access = access_secrets(&document, environment).into_iter().map(|(secret, reader)| format!("{reader} wants {secret}")).collect::<BTreeSet<_>>();
-    assert_eq!(required, want.iter().map(|&(request, _)| request.to_owned()).collect(), "{text}");
-    assert_eq!(access, want.iter().filter(|(_, inspect)| *inspect).map(|&(request, _)| request.to_owned()).collect(), "{text}");
+    let expected = want()?;
+    let expected = |operation| expected.iter().filter(|requirement| requirement.first <= operation).map(|requirement| (requirement.value.clone(), requirement.owner.clone())).collect();
+    let actual = [Scope::Access, Scope::Backup, Scope::deploy(&placement)].map(|scope| required(&document, environment, scope));
+    assert_eq!(actual, [Operation::Access, Operation::Backup, Operation::Deploy].map(expected), "{text}");
+    variables
+        .map(|(expected, supplied)| -> Result<(), Refusal> {
+            let deployed = &actual[2];
+            assert_eq!(input_variables(deployed).iter().map(|name| name.as_ref()).counts(), expected.iter().copied().counts());
+            let within = thing(Kind::Environment, "production")?;
+            let missing = unheld(deployed.iter().cloned(), |name| supplied.contains(&name), false, &within);
+            let want = Refusal::Unresolved {
+                subject: Subject::Owner(Owner::App { app: "app:portfolio".parse()?, key: "stripeKey".parse()? }),
+                names: Subject::Secret(Secret::Named("ZIRBANA_APP_PORTFOLIO__STRIPE_KEY".parse()?)),
+                within: within.into(),
+            };
+            assert_eq!(missing, Err(nonempty_collections::nev![want]));
+            Ok(())
+        })
+        .transpose()?;
     Ok(())
 }

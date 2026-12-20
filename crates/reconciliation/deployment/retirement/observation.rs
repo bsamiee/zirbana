@@ -8,7 +8,7 @@ use zirbana_docker::rollout::ProjectObservation;
 use zirbana_document::catalog::postgres::POOLER;
 use zirbana_document::identity::{Id, Kind, ProcessReference};
 use zirbana_document::names::{Domain, Name};
-use zirbana_state::environment::EnvironmentState;
+use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use super::discovery::Runtime;
@@ -25,7 +25,7 @@ pub(super) struct Desired {
     pub(super) public_domains: BTreeSet<Domain>,
 }
 
-pub(super) fn protected(state: &EnvironmentState) -> BTreeMap<&Id<{ Kind::Machine }>, BTreeSet<&str>> {
+pub(super) fn protected(state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, BTreeSet<&str>> {
     let releases = state
         .journal()
         .iter()
@@ -36,8 +36,7 @@ pub(super) fn protected(state: &EnvironmentState) -> BTreeMap<&Id<{ Kind::Machin
         .collect::<BTreeSet<_>>();
     let mut retained = BTreeMap::<_, BTreeSet<_>>::new();
     for (id, operation) in state.journal().iter().filter(|(id, operation)| releases.contains(&id.revision.id) && operation.outcome() == Some(&OperationOutcome::Applied)) {
-        match &id.target {
-            OperationTarget::Process { machine, .. } => retained.entry(machine).or_default().extend(
+        if let OperationTarget::Process { machine, .. } = &id.target { retained.entry(machine).or_default().extend(
                 operation
                     .receipts()
                     .iter()
@@ -46,9 +45,7 @@ pub(super) fn protected(state: &EnvironmentState) -> BTreeMap<&Id<{ Kind::Machin
                         _ => [None, None],
                     })
                     .flatten(),
-            ),
-            _ => (),
-        }
+            ); }
     }
     retained
 }
@@ -71,7 +68,7 @@ pub(super) fn observed(
     machine: &Id<{ Kind::Machine }>,
     runtime: &Runtime,
     desired: &Desired,
-    state: &EnvironmentState,
+    state: &Snapshot,
     (upstreams, protected): (&BTreeSet<IpAddr>, Option<&BTreeSet<&str>>),
     selection: Selection,
 ) -> Impact {

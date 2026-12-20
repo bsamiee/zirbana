@@ -1,21 +1,21 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use nonempty_collections::{nebts, nev};
 use rstest::rstest;
 use zirbana_document::catalog::{Member, MemberOverride};
 use zirbana_document::category::Category;
 use zirbana_document::definition::Document;
-use zirbana_document::error::{DocumentError, Refusal, Subject};
+use zirbana_document::definition::DocumentError;
+use zirbana_document::error::{Refusal, Subject};
 use zirbana_document::host::{Os, Scope};
-use zirbana_document::identity::{Id, ProcessReference};
 use zirbana_document::local::Binary;
 use zirbana_document::measure::Size;
-use zirbana_document::names::Name;
 use zirbana_document::process::{Attempts, Keep, Lifetime, Probe, Ready, Renew, Restart, Signal, Start, Stop};
 use zirbana_plan::resources::resolved;
 
-use super::Failure;
+use super::{Failure, process};
 use crate::document::decode;
 
 fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
@@ -38,12 +38,11 @@ fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, O
     let [sync] = resources.daemons.as_slice() else { panic!("expected the sync daemon: {resources:?}") };
     assert_eq!(search.id.name().as_ref(), "search");
     assert_eq!(search.image.to_string(), "docker.io/library/busybox:1.37.0");
-    assert_eq!((search.lifetime.clone(), search.keep.start, search.keep.restart), (Lifetime::Stable, Start::Boot, Restart::Always));
+    assert_eq!((search.lifetime, search.keep.start, search.keep.restart), (Lifetime::Stable, Start::Boot, Restart::Always));
     assert_eq!(sync.id.name().as_ref(), "sync");
     assert_eq!((sync.scope, sync.keep.start, sync.keep.restart), (Scope::User, Start::Login, Restart::OnFailure));
-    assert_eq!(sync.command.program, "sync".parse()?);
+    assert_eq!(sync.command.program.as_ref(), "sync");
     assert!(sync.command.arguments.is_empty());
-    assert!(resources.instances.is_empty());
     Ok(())
 }
 
@@ -90,33 +89,29 @@ fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(),
 #[case::default(Vec::new(), Member::Valkey)]
 #[case::redis(vec![MemberOverride::Redis], Member::Redis)]
 fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::Linux)] system: Os, #[case] members: Vec<MemberOverride>, #[case] cache: Member) -> Result<(), Failure> {
-    let mut document = ported(3001, "")?;
+    let mut document = ported(3001, r#","prepare":{"once":true},"publish":{"once":true}"#)?;
     document.local.members = members;
     let resources = resolved(&document, system).map_err(Failure::Declaration)?;
     let got = resources
         .instances
         .iter()
-        .map(|instance| {
-            let [share] = instance.shares.as_slice() else { panic!("expected private service share: {instance:?}") };
-            (instance.name().as_ref(), instance.category, instance.placed, share.owner.to_string(), share.replicas)
-        })
+        .map(|instance| (instance.name().as_ref(), instance.category, instance.placed, instance.shares.iter().map(|share| (share.owner.to_string(), share.replicas)).collect::<Vec<_>>()))
+        .sorted_unstable()
         .collect::<Vec<_>>();
     let want = [
-        ("main-app-portfolio-db", Category::RelationalDatabase, Member::Postgres, "portfolio.db".to_owned(), 2),
-        ("cache-app-api-cache", Category::Cache, cache, "api.cache".to_owned(), 1),
-        ("cache-app-portfolio-cache", Category::Cache, cache, "portfolio.cache".to_owned(), 2),
+        ("cache-app-api-cache", Category::Cache, cache, vec![("api.cache".to_owned(), 1)]),
+        ("cache-app-portfolio-cache", Category::Cache, cache, vec![("portfolio.cache".to_owned(), 3)]),
+        ("main-app-portfolio-db", Category::RelationalDatabase, Member::Postgres, vec![("portfolio.db".to_owned(), 3)]),
     ];
-    assert_eq!(got.len(), want.len());
-    want.iter().for_each(|expected| assert!(got.contains(expected), "{expected:?} absent from {got:?}"));
-
+    assert_eq!(got, want, "{system:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::of_two_apps(3000, "", [("api", "web"), ("portfolio", "web")])]
-#[case::of_one_app(3001, r#","admin":{"port":3000}"#, [("portfolio", "admin"), ("portfolio", "web")])]
-fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[case] more: &str, #[case] holders: [(&str, &str); 2]) -> Result<(), Failure> {
-    let [first, second] = holders.map(|(app, name)| -> Result<Subject, Refusal> { Ok(Subject::Process(ProcessReference { app: Id::try_from(Name::try_new(app)?)?, process: Name::try_new(name)? })) });
+#[case::across_apps(3000, "", [("api", "web"), ("portfolio", "web")])]
+#[case::within_an_app(3001, r#","admin":{"port":3000}"#, [("portfolio", "admin"), ("portfolio", "web")])]
+fn local_port_conflicts_identify_both_processes(#[case] api: u16, #[case] more: &str, #[case] holders: [(&str, &str); 2]) -> Result<(), Failure> {
+    let [first, second] = holders.map(|(app, name)| process(app, name).map(Subject::Process));
     let want = nev![Refusal::Duplicate { subject: Subject::Port(const { NonZero::new(3000).unwrap() }), by: nebts![first?, second?] }];
     assert_eq!(resolved(&ported(api, more)?, Os::Linux), Err(want), "api on {api}, portfolio's more: {more}");
     Ok(())

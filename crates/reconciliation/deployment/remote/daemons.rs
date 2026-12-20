@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -17,15 +16,15 @@ use zirbana_document::identity::{Id, Kind};
 use zirbana_document::local::Daemon;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Ready, Restart, Start};
-use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_document::host::paths::{EngineHome, Location};
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::Privilege;
 use zirbana_supervisor::endpoint::Endpoint;
 use zirbana_supervisor::endpoint::{discover_programs, install_executable};
 use zirbana_supervisor::housekeeping::Install;
-use zirbana_supervisor::jobs::{Act, Change, prefixed, resolve_programs};
+use zirbana_supervisor::jobs::{prefixed, resolve_programs};
 
-use crate::error::{DeploymentError, DriverError};
+use crate::DeploymentError;
 use crate::session::VERSION;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -66,16 +65,13 @@ pub(super) async fn reconcile(
     let subject = Subject::from(machine);
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) };
     let mine = daemons.iter().filter(|daemon| daemon.on == *machine).collect::<Vec<_>>();
-    dependencies(environment, daemons)?;
-    let after = mine
-        .iter()
-        .map(|daemon| (format!("{prefix}{}", daemon.id.name()), daemon.after.iter().map(|before| format!("{prefix}{}", before.name())).collect::<BTreeSet<_>>()))
-        .collect::<BTreeMap<_, _>>();
     let wanted = mine.into_iter().map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();
     let (home, architecture) = destination(connection, machine).await?;
     let on = Endpoint::Machine(connection);
-    let (found, seen) =
-        tokio::join!(discover_programs(on, Os::Linux.default_path(), &wanted, bound), zirbana_supervisor::jobs::observe_remote(connection, &home, &document.backend, environment, &wanted, bound));
+    let (found, seen) = tokio::join!(discover_programs(on, Os::Linux.default_path(), &wanted, bound), async {
+        zirbana_supervisor::jobs::recover(on, &home, &prefix, bound).await?;
+        zirbana_supervisor::jobs::observe(on, &home, &prefix, &wanted, bound).await
+    });
     let (found, seen) = match (found, seen) {
         (Ok(found), Ok(seen)) => Ok((found, seen)),
         (Err(errors), Ok(_)) | (Ok(_), Err(errors)) => Err(errors),
@@ -85,46 +81,11 @@ pub(super) async fn reconcile(
         }
     }?;
     let wanted = resolve_programs(wanted, &found, &subject).map_err(refused)?;
-    let mut changes = zirbana_supervisor::jobs::plan(Os::Linux, &prefix, &home, &wanted, &seen, &subject)?.into_iter();
-    let first = changes.next();
-    let (removals, first) = match first {
-        Some(stage) if stage.iter().all(|change| matches!(change.act, Act::Remove(_))) => (stage, None),
-        first => (Vec::new(), first),
-    };
-    let mut paired = BTreeMap::<String, Vec<Change>>::new();
-    let retired = removals
-        .into_iter()
-        .filter_map(|change| match after.get(&change.job.name) {
-            Some(_) => {
-                paired.entry(change.job.name.clone()).or_default().push(change);
-                None
-            }
-            None => Some(change),
-        })
-        .collect::<Vec<_>>();
-    let stages = iter::once(retired).chain(first).chain(changes);
+    let plan = zirbana_supervisor::jobs::plan(Os::Linux, &prefix, &home, &wanted, &seen, &subject)?;
     let needed = wanted.iter().filter_map(|daemon| matches!(daemon.keep.ready, Some(Ready::Probe { .. })).then_some(daemon.scope)).collect::<BTreeSet<_>>();
     stream::iter(needed).map(Ok).try_for_each(async |scope| engine(connection, machine, &home, &architecture, scope, executable).await.map(drop)).await?;
 
-    let mut blocked = BTreeSet::new();
-    let mut failures = Vec::new();
-    for change in stages.flatten() {
-        let name = change.job.name.clone();
-        if after.get(&name).is_some_and(|before| !blocked.is_disjoint(before)) {
-            blocked.insert(name);
-            continue;
-        }
-        let mut actions = paired.remove(&name).unwrap_or_default();
-        actions.push(change);
-        match zirbana_supervisor::jobs::apply_remote(connection, &home, &name, &actions, &seen).await {
-            Ok(()) => (),
-            Err(errors) => {
-                blocked.insert(name);
-                failures.extend(errors.into_iter().map(DriverError::from));
-            }
-        }
-    }
-    NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))
+    Ok(plan.apply(on, &home, bound).await?)
 }
 
 async fn destination(connection: &Connection, machine: &Id<{ Kind::Machine }>) -> Result<(PathBuf, Arch), DeploymentError> {
@@ -163,7 +124,7 @@ async fn engine(connection: &Connection, machine: &Id<{ Kind::Machine }>, home: 
     };
     let on = Endpoint::Machine(connection);
     let scoped = EngineHome::new(scope, home);
-    let copy = kept(scoped, Own::Engine { version: VERSION });
+    let copy = scoped.path(Location::Engine { version: VERSION });
     let privilege = match scope {
         Scope::User => Privilege::Login,
         Scope::System => Privilege::Root,

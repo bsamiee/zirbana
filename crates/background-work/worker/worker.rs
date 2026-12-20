@@ -1,224 +1,291 @@
 use core::future;
 use core::num::NonZero;
+use core::panic::AssertUnwindSafe;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, LazyLock};
-use std::{io, panic};
+use std::sync::{Arc, PoisonError};
 
-use futures::future::{BoxFuture, Either};
+use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
-use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::mpsc::error::SendError;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{Mutex, OnceCell, oneshot, watch};
-use tokio::task::{JoinError, JoinHandle, JoinSet};
+use tokio::sync::{Mutex, Notify, oneshot, watch};
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::{self, Instant};
+use tokio_util::task::AbortOnDropHandle;
+use tracing::Instrument;
 
-use crate::error::{Code, WorkerError};
+use crate::error::{Code, Fault, StepFailure};
 use crate::leases::{Answered, Command, Event, Machine, Request};
-use crate::memory::Memory;
-use crate::protocol::{self, Answer, Channel, Call, Complete, Envelope, Open, Outcome, Poll, Queue, Reason, Replay, Source, Stop, Stream};
+pub use crate::memory::stream::MemoryStream;
+use crate::memory::{Memory, stream};
 #[cfg(feature = "postgres")]
-use crate::postgres::Postgres;
+use crate::postgres::Consumer;
+#[cfg(feature = "postgres")]
+use crate::protocol::Lease;
+use crate::protocol::{self, Answer, Call, Channel, Complete, DeadFilter, DeadLetter, Envelope, JobStatus, Outcome, Poll, PositiveDuration, Reason, Replay, Retry, Stop, StreamCommit, Waited};
+use crate::schedule::Cron;
 
-// --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug)]
-enum Queued {
-    Send { send: protocol::Send, reply: oneshot::Sender<String> },
-    Dead { reply: oneshot::Sender<Vec<Envelope>> },
-    Replay { id: String, reply: oneshot::Sender<Replay> },
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub timeout: Option<PositiveDuration>,
+    pub retry: Retry,
+    pub version: Option<String>,
+    pub schedule: Option<Cron>,
+    pub lease: Option<PositiveDuration>,
+    pub poll_interval: Option<PositiveDuration>,
+    pub stream_commit: StreamCommit,
 }
 
-// --- [SERVICES] ------------------------------------------------------------------------
+// --- [STORES] --------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum Store {
+pub(crate) enum Store {
     Memory {
-        memory: Memory,
-        queued: UnboundedReceiver<Queued>,
+        queue: MemoryQueue,
+        changed: watch::Receiver<()>,
+        version: Option<String>,
+    },
+    Stream {
+        reader: stream::Consumer,
+        changed: watch::Receiver<()>,
     },
     #[cfg(feature = "postgres")]
-    Postgres(Postgres),
+    Postgres {
+        consumer: Consumer,
+        changed: watch::Receiver<()>,
+    },
 }
 
 impl Store {
-    fn run(&mut self, request: Request, now: Instant, wall: Timestamp) -> BoxFuture<'static, Result<Answered, WorkerError>> {
-        match (self, request) {
-            (Self::Memory { memory, queued: _ }, Request::Lease { count, .. }) => {
-                let (envelopes, again) = memory.lease(count, now);
-                Box::pin(future::ready(Ok(Answered::Leased { envelopes, again })))
-            }
-            (Self::Memory { memory, queued: _ }, Request::Renew { at, leases, .. }) => Box::pin(future::ready(Ok(Answered::Renewed { at, statuses: memory.renew(leases, now) }))),
-            (Self::Memory { memory, queued: _ }, Request::Settle { settlements, .. }) => Box::pin(future::ready(Ok(Answered::Settled(memory.settle(settlements, now))))),
-            (Self::Memory { memory, queued: _ }, Request::Fire { slot, .. }) => {
-                memory.fire(slot, now, wall);
-                Box::pin(future::ready(Ok(Answered::Fired { slot })))
-            }
-            (Self::Memory { memory: _, queued: _ }, Request::Release) => Box::pin(future::ready(Ok(Answered::Released))),
-            #[cfg(feature = "postgres")]
-            (Self::Postgres(postgres), request) => {
-                let postgres = postgres.clone();
-                Box::pin(async move { postgres.run(request).await })
-            }
-        }
-    }
-
-    fn journal(&mut self, delivery: Option<String>, call: Call, reply: oneshot::Sender<Result<protocol::Reply, WorkerError>>, now: Instant) -> BoxFuture<'static, Event> {
+    fn run(&self, request: Request, now: Instant, wall: Timestamp) -> BoxFuture<'static, Result<Answered, Fault>> {
         match self {
-            Self::Memory { memory, queued: _ } => Box::pin(future::ready(Event::Journaled { delivery, result: memory.journal(call, now), reply })),
-            #[cfg(feature = "postgres")]
-            Self::Postgres(postgres) => {
-                let postgres = postgres.clone();
-                Box::pin(async move { Event::Journaled { delivery, result: postgres.journal(call).await, reply } })
-            }
-        }
-    }
-
-    async fn received(&mut self) -> Option<Event> {
-        match self {
-            Self::Memory { memory, queued } => match queued.recv().await {
-                Some(Queued::Send { send, reply }) => {
-                    drop(reply.send(memory.send(send, Instant::now(), Timestamp::now())));
-                    Some(Event::Sent)
-                }
-                Some(Queued::Dead { reply }) => {
-                    drop(reply.send(memory.dead(Instant::now())));
-                    None
-                }
-                Some(Queued::Replay { id, reply }) => {
-                    let replayed = memory.replay(&id, Instant::now());
-                    match reply.send(replayed) {
-                        Ok(()) | Err(_) => {}
+            Self::Memory { queue, version, .. } => {
+                let answer = queue.change(|memory| match request {
+                    Request::Lease { count, duration, attempts } => {
+                        let (envelopes, again) = memory.lease(count, now, wall, duration, attempts, version.as_deref());
+                        Answered::Leased { envelopes, again, deadline: None }
                     }
-                    (replayed == Replay::Queued).then_some(Event::Sent)
-                }
-                None => future::pending().await,
-            },
+                    Request::Renew { at, leases, duration } => Answered::Renewed { at, statuses: memory.renew(leases, now, duration) },
+                    Request::Settle { settlements } => Answered::Settled(memory.settle(settlements, now, wall)),
+                    Request::Fire { slot } => {
+                        memory.fire(slot, now, wall);
+                        Answered::Fired { slot }
+                    }
+                    Request::Release => Answered::Released,
+                });
+                matches!(answer, Answered::Settled(_) | Answered::Fired { .. }).then(|| queue.changed.send_replace(()));
+                Box::pin(future::ready(Ok(answer)))
+            }
+            Self::Stream { reader, .. } => Box::pin(future::ready(reader.run(request, wall))),
             #[cfg(feature = "postgres")]
-            Self::Postgres(_) => future::pending().await,
+            Self::Postgres { consumer, .. } => {
+                let consumer = consumer.clone();
+                Box::pin(async move { consumer.run(request).await })
+            }
         }
     }
-}
 
-#[derive(Debug)]
-pub(crate) struct Spawned {
-    task: Mutex<JoinHandle<()>>,
-    joined: OnceCell<Result<(), Arc<JoinError>>>,
-}
+    fn journal(&self, call: Call, now: Instant) -> BoxFuture<'static, Result<protocol::Reply, Fault>> {
+        match self {
+            Self::Memory { queue, .. } => {
+                let answer = queue.change(|memory| memory.journal(call, now));
+                queue.changed.send_replace(());
+                Box::pin(future::ready(answer))
+            }
+            Self::Stream { .. } => Box::pin(future::ready(Err(Fault::StreamOperation { operation: "record queue operations" }))),
+            #[cfg(feature = "postgres")]
+            Self::Postgres { consumer, .. } => {
+                let consumer = consumer.clone();
+                Box::pin(async move { consumer.journal(&call).await })
+            }
+        }
+    }
 
-impl Drop for Spawned {
-    fn drop(&mut self) { self.task.get_mut().abort(); }
-}
-
-impl Spawned {
-    pub(crate) fn new(task: JoinHandle<()>) -> Self { Self { task: Mutex::new(task), joined: OnceCell::new() } }
-
-    pub(crate) async fn ended<T>(&self, ended: Result<T, WorkerError>) -> Result<T, WorkerError> {
-        let joined = self.joined.get_or_init(async || (&mut *self.task.lock().await).await.map_err(Arc::new)).await;
-        joined.clone().map_err(|source| WorkerError::Ended { source: Some(source) }).and(ended)
+    async fn changed(&mut self) {
+        match self {
+            Self::Memory { changed, .. } | Self::Stream { changed, .. } => drop(changed.changed().await),
+            #[cfg(feature = "postgres")]
+            Self::Postgres { changed, .. } => drop(changed.changed().await),
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct Worker {
-    asks: UnboundedSender<Event>,
+    asks: Sender<Event>,
+    unread: Arc<Unread>,
     stops: watch::Sender<Option<Stop>>,
-    task: Spawned,
+    ended: Shared<BoxFuture<'static, Result<(), Arc<JoinError>>>>,
+    #[cfg(feature = "postgres")]
+    postgres: Option<sqlx::PgPool>,
 }
 
 #[derive(Debug)]
 pub struct Delivery<'worker, T> {
     worker: &'worker Worker,
     envelope: Envelope<T>,
+    cancelled: watch::Receiver<Option<Reason>>,
+    journal: Mutex<()>,
+    released: AtomicBool,
+    cooperative: AtomicBool,
 }
 
 impl<T> Delivery<'_, T> {
-    pub fn envelope(&self) -> &Envelope<T> { &self.envelope }
+    pub const fn envelope(&self) -> &Envelope<T> { &self.envelope }
 
-    pub async fn finish(self, outcome: Outcome) -> Result<(), WorkerError> {
-        self.worker.complete(self.envelope.lease.completion(outcome)).await
+    pub async fn cancelled(&self) -> Reason {
+        self.cooperative.store(true, Ordering::Relaxed);
+        let mut shutdown = self.worker.stops.subscribe();
+        tokio::select! {
+            biased;
+            reason = cancellation_reason(self.cancelled.clone()) => reason,
+            _ = shutdown.wait_for(Option::is_some) => Reason::Shutdown,
+        }
     }
 
-    pub async fn step(&self, name: String, result: Option<Box<serde_json::value::RawValue>>) -> Result<protocol::Reply, WorkerError> {
-        let lease = &self.envelope.lease;
-        self.worker.call(Call::Step { id: lease.id.clone(), delivery: lease.delivery.clone(), name, result }).await
+    #[must_use]
+    pub fn idempotency_key(&self, name: &str) -> uuid::Uuid { crate::leases::key(&self.envelope.lease.id, name) }
+
+    pub async fn step<R: serde::Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce() -> Result<R, E>) -> Result<R, StepFailure<E>> {
+        let _journal = self.journal.lock().await;
+        match self.record_step(name, None).await? {
+            Some(recorded) => Ok(serde_path_to_error::deserialize(recorded.as_ref()).map_err(Fault::from)?),
+            None => {
+                let result = effect().await.map_err(StepFailure::Effect)?;
+                let recorded = serde_json::value::to_raw_value(&result).map_err(Fault::from)?;
+                self.record_step(name, Some(recorded)).await?;
+                Ok(result)
+            }
+        }
     }
 
-    pub async fn sleep(&self, duration: protocol::PositiveDuration) -> Result<protocol::Reply, WorkerError> {
+    pub async fn sleep(&self, duration: PositiveDuration) -> Result<bool, Fault> {
+        let _journal = self.journal.lock().await;
         let lease = &self.envelope.lease;
-        self.worker.call(Call::Sleep { id: lease.id.clone(), delivery: lease.delivery.clone(), duration }).await
+        match self.worker.call(Call::Sleep { id: lease.id.clone(), delivery: lease.delivery.clone(), duration }).await? {
+            protocol::Reply::Sleep(ready) => {
+                (!ready).then(|| self.released.store(true, Ordering::Relaxed));
+                Ok(ready)
+            }
+            _ => Err(Fault::UnexpectedReply),
+        }
     }
 
-    pub async fn wait(&self, name: String, timeout: protocol::PositiveDuration) -> Result<protocol::Reply, WorkerError> {
+    pub async fn wait(&self, name: &str, timeout: PositiveDuration) -> Result<Option<Waited>, Fault> {
+        let _journal = self.journal.lock().await;
         let lease = &self.envelope.lease;
-        self.worker.call(Call::Wait { id: lease.id.clone(), delivery: lease.delivery.clone(), name, timeout }).await
+        match self.worker.call(Call::Wait { id: lease.id.clone(), delivery: lease.delivery.clone(), name: name.to_owned(), timeout }).await? {
+            protocol::Reply::Wait(ready) => {
+                ready.is_none().then(|| self.released.store(true, Ordering::Relaxed));
+                Ok(ready)
+            }
+            _ => Err(Fault::UnexpectedReply),
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    pub async fn step_in<R: serde::Serialize + DeserializeOwned, E>(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        name: &str,
+        effect: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<R, E>,
+    ) -> Result<R, StepFailure<E>> {
+        let _journal = self.journal.lock().await;
+        let (lease, _) = self.postgres_lease()?;
+        let result = crate::postgres::step(transaction, lease, name, effect).await;
+        match &result {
+            Err(StepFailure::Worker(error)) => drop(self.worker.asks.send(Event::DirectFault { lease: lease.clone(), error: error.clone() }).await),
+            Ok(_) | Err(StepFailure::Effect(_)) => {}
+        }
+        result
+    }
+
+    #[cfg(feature = "postgres")]
+    pub async fn complete_with<E>(&self, effect: impl AsyncFnOnce(&mut sqlx::PgConnection) -> Result<(), E>) -> Result<(), StepFailure<E>> {
+        let _journal = self.journal.lock().await;
+        let (lease, pool) = self.postgres_lease()?;
+        let mut transaction = pool.begin().await.map_err(Fault::from)?;
+        let required = match crate::postgres::fence_completion(&mut transaction, lease).await {
+            Ok(required) => required,
+            Err(error) => {
+                drop(transaction);
+                drop(self.worker.asks.send(Event::DirectFault { lease: lease.clone(), error: error.clone() }).await);
+                return Err(error.into());
+            }
+        };
+        if required {
+            effect(&mut transaction).await.map_err(StepFailure::Effect)?;
+        }
+        self.released.store(true, Ordering::Relaxed);
+        let owner = Arc::new(());
+        let evidence = Arc::downgrade(&owner);
+        let active = CommitGuard { owner: Some(owner), ready: &self.worker.unread.ready };
+        let (answer, receipt) = oneshot::channel();
+        self.worker.asks.send(Event::Committing { lease: lease.clone(), owner: evidence, answer }).await.map_err(|_| Fault::Ended { source: None })?;
+        receipt.await.map_err(|_| Fault::Ended { source: None })??;
+        let committed = crate::postgres::commit(transaction).await;
+        drop(active);
+        Ok(committed?)
+    }
+
+    #[cfg(feature = "postgres")]
+    fn postgres_lease(&self) -> Result<(&Lease, &sqlx::PgPool), Fault> {
+        self.worker
+            .postgres
+            .as_ref()
+            .filter(|_| self.envelope.position.is_none())
+            .map(|pool| (&self.envelope.lease, pool))
+            .ok_or(Fault::StreamOperation { operation: "record transactional queue work" })
+    }
+
+    async fn record_step(&self, name: &str, result: Option<Box<serde_json::value::RawValue>>) -> Result<Option<Box<serde_json::value::RawValue>>, Fault> {
+        let lease = &self.envelope.lease;
+        match self.worker.call(Call::Step { id: lease.id.clone(), delivery: lease.delivery.clone(), name: name.to_owned(), result }).await? {
+            protocol::Reply::Step { result } => Ok(result),
+            _ => Err(Fault::UnexpectedReply),
+        }
     }
 }
 
 impl Worker {
-    // --- [OPEN]
-
-    #[cfg_attr(not(feature = "postgres"), expect(unused_variables, reason = "The PostgreSQL store alone binds a run's journal to the code version it started under"))]
-    pub fn open(open: Open) -> Result<Opened, WorkerError> {
-        let handle = runtime()?;
-        let _entered = handle.enter();
-        let Open { source, timeout, retry, version } = open;
-        let queue = |store, schedule| {
-            let machine = Machine::new(Channel::Queue, retry, timeout, schedule, Instant::now(), Timestamp::now());
-            match store {
-                Queue::Memory { retention } => {
-                    let (queued, received) = mpsc::unbounded_channel();
-                    let memory = Store::Memory { memory: Memory::new(retry.attempts, retention), queued: received };
-                    Ok(Opened::Memory(Self::spawned(&handle, memory, machine), MemoryQueue { queued }))
-                }
-                #[cfg(feature = "postgres")]
-                Queue::Postgres { url, name } => Ok(Opened::Postgres(Self::spawned(&handle, Store::Postgres(Postgres::queue(&url, name, retry.attempts, version)?), machine))),
-                #[cfg(not(feature = "postgres"))]
-                Queue::Postgres { url: _, name: _ } => Err(WorkerError::Unbuilt),
-            }
+    pub(crate) fn spawn(store: Store, channel: Channel, config: Config) -> Self {
+        #[cfg(feature = "postgres")]
+        let postgres = match &store {
+            Store::Postgres { consumer, .. } => Some(consumer.pool().clone()),
+            Store::Memory { .. } | Store::Stream { .. } => None,
         };
-        match source {
-            Source::Queue(store) => queue(store, None),
-            Source::Schedule { cron, into } => queue(into, Some(cron)),
-            #[cfg(feature = "postgres")]
-            Source::Stream(Stream::Postgres { url, name, app, worker, from }) => {
-                let store = Store::Postgres(Postgres::stream(&url, name, format!("{app}/{worker}"), from, retry.attempts)?);
-                Ok(Opened::Postgres(Self::spawned(&handle, store, Machine::new(Channel::Stream, retry, timeout, None, Instant::now(), Timestamp::now()))))
-            }
-            #[cfg(not(feature = "postgres"))]
-            Source::Stream(Stream::Postgres { url: _, name: _, app: _, worker: _, from: _ }) => Err(WorkerError::Unbuilt),
-        }
-    }
-
-    fn spawned(handle: &Handle, store: Store, machine: Machine) -> Self {
-        let ((asks, asked), (stops, stopped)) = (mpsc::unbounded_channel(), watch::channel(None));
-        let task = handle.spawn(async move {
+        let machine = Machine::new(channel, config, Instant::now(), Timestamp::now());
+        let ((asks, asked), (stops, stopped)) = (mpsc::channel(256), watch::channel(None));
+        let unread = Arc::<Unread>::default();
+        let inbox = Arc::clone(&unread);
+        let task = tokio::spawn(async move {
             let (mut backend, mut state, mut requests, mut shutdowns) = (store, machine, asked, stopped);
             let mut journals = JoinSet::new();
             let mut pending = VecDeque::from([Event::Tick]);
-            let mut flight: Option<BoxFuture<'static, Result<Answered, WorkerError>>> = None;
+            let mut flights = FuturesUnordered::new();
             let mut wake = None;
+            let mut sleeping = core::pin::pin!(time::sleep_until(Instant::now()));
             'drive: loop {
-                let stopped = shutdowns.has_changed().unwrap_or(false).then(|| shutdowns.borrow_and_update().map(Event::ShutdownAsked)).flatten();
-                let event = match stopped.or_else(|| pending.pop_front()) {
+                let stop_request = shutdowns.has_changed().unwrap_or(false).then(|| shutdowns.borrow_and_update().map(Event::ShutdownAsked)).flatten();
+                let event = match stop_request.or_else(|| pending.pop_front()).or_else(|| inbox.pop()) {
                     Some(event) => Some(event),
                     None => {
-                        let calling = flight.as_mut().map_or_else(|| Either::Left(future::pending()), Either::Right);
-                        let sleeping = wake.map(time::sleep_until).map_or_else(|| Either::Left(future::pending()), Either::Right);
-                        let resume = |failure: JoinError| panic::resume_unwind(failure.into_panic());
+                        let resume = |failure: JoinError| std::panic::resume_unwind(failure.into_panic());
                         tokio::select! {
                             Ok(()) = shutdowns.changed() => shutdowns.borrow_and_update().map(Event::ShutdownAsked),
-                            result = calling => {
-                                drop(flight.take());
-                                Some(Event::Answered { result })
-                            }
+                            Some((lane, result)) = flights.next() => Some(Event::Answered { lane, result }),
+                            () = inbox.ready.notified() => Some(inbox.pop().unwrap_or(Event::Tick)),
                             ask = requests.recv() => match ask { Some(event) => Some(event), None => break },
                             Some(joined) = journals.join_next() => Some(joined.unwrap_or_else(resume)),
-                            received = backend.received() => received,
-                            () = sleeping => Some(Event::Tick),
+                            () = backend.changed() => Some(Event::Sent),
+                            () = &mut sleeping, if wake.is_some() => {
+                                wake = None;
+                                Some(Event::Tick)
+                            },
                         }
                     }
                 };
@@ -229,87 +296,152 @@ impl Worker {
                         Command::Completed { reply, result } => drop(reply.send(result)),
                         Command::Replied { reply, result } => drop(reply.send(result)),
                         Command::Journal { delivery, call, reply } => {
-                            drop(journals.spawn(backend.journal(delivery, call, reply, now)));
+                            let effect = backend.journal(call, now);
+                            drop(journals.spawn(async move { Event::Journaled { delivery, result: effect.await, reply } }));
                         }
-                        Command::Call(request) => flight = Some(backend.run(request, now, wall)),
-                        Command::Wait { until } => wake = until,
+                        Command::Call(request) => {
+                            let lane = request.lane();
+                            let effect = backend.run(request, now, wall);
+                            flights.push(async move { (lane, effect.await) });
+                        }
+                        Command::Wait { until } => {
+                            until.filter(|&next| wake != Some(next)).into_iter().for_each(|next| sleeping.as_mut().reset(next));
+                            wake = until;
+                        }
                         Command::Exit => break 'drive,
                     }
                 }
             }
         });
-        Self { asks, stops, task: Spawned::new(task) }
+        Self {
+            asks,
+            unread,
+            stops,
+            ended: AbortOnDropHandle::new(task).map(|joined| joined.map_err(Arc::new)).boxed().shared(),
+            #[cfg(feature = "postgres")]
+            postgres,
+        }
     }
+
+    async fn ended<T>(&self, result: Result<T, Fault>) -> Result<T, Fault> { self.ended.clone().await.map_err(|source| Fault::Ended { source: Some(source) }).and(result) }
 
     // --- [ASKS]
 
-    pub async fn poll(&self, poll: Poll) -> Result<Answer, WorkerError> {
+    pub async fn poll(&self, poll: Poll) -> Result<Answer, Fault> {
         let Poll { slots } = poll;
         let (reply, answer) = oneshot::channel();
-        drop(self.asks.send(Event::Asked { slots, reply }));
+        drop(self.asks.send(Event::Asked { slots, reply }).await);
         let mut answering = Answering { worker: self, answer };
         match (&mut answering.answer).await {
             Ok(answered) => answered,
-            Err(_ended) => self.task.ended(Ok(Answer::Shutdown)).await,
+            Err(_ended) => self.ended(Ok(Answer::Shutdown)).await,
         }
     }
 
-    pub async fn complete(&self, complete: Complete) -> Result<(), WorkerError> {
+    pub async fn complete(&self, complete: Complete) -> Result<(), Fault> {
         let (reply, answer) = oneshot::channel();
-        drop(self.asks.send(Event::Completed { complete, reply }));
+        drop(self.asks.send(Event::Completed { complete, reply }).await);
         match answer.await {
             Ok(answered) => answered,
-            Err(_ended) => self.task.ended(Err(WorkerError::Ended { source: None })).await,
+            Err(_ended) => self.ended(Err(Fault::Ended { source: None })).await,
         }
     }
 
-    pub async fn call(&self, call: Call) -> Result<protocol::Reply, WorkerError> {
+    pub async fn call(&self, call: Call) -> Result<protocol::Reply, Fault> {
         let (reply, answer) = oneshot::channel();
-        drop(self.asks.send(Event::Called { call, reply }));
+        drop(self.asks.send(Event::Called { call, reply }).await);
         match answer.await {
             Ok(answered) => answered,
-            Err(_ended) => self.task.ended(Err(WorkerError::Ended { source: None })).await,
+            Err(_ended) => self.ended(Err(Fault::Ended { source: None })).await,
         }
     }
 
     pub fn shutdown(&self, stop: Stop) { self.stops.send_if_modified(|asked| asked.replace(asked.unwrap_or(stop)).is_none()); }
+
+    pub async fn close(self, stop: Stop) -> Result<(), Fault> {
+        self.shutdown(stop);
+        loop {
+            match self.poll(Poll { slots: 0 }).await? {
+                Answer::Shutdown => return self.ended(Ok(())).await,
+                Answer::Cancel(_) | Answer::Work(_) => {}
+            }
+        }
+    }
 
     pub async fn run<T: DeserializeOwned>(
         self,
         slots: NonZero<u16>,
         grace: Stop,
         stop: impl Future<Output = ()>,
-        handle: impl AsyncFn(&Delivery<'_, serde_json::Result<T>>) -> Outcome,
-    ) -> Result<(), WorkerError> {
+        handle: impl AsyncFn(&Delivery<'_, Result<T, serde_path_to_error::Error<serde_json::Error>>>) -> Outcome,
+    ) -> Result<(), Fault> {
         let worker = &self;
         let mut stop = core::pin::pin!(stop);
         let mut handlers = FuturesUnordered::new();
-        let mut cancellation = BTreeMap::<String, oneshot::Sender<Reason>>::new();
+        let mut cancellation = BTreeMap::<String, watch::Sender<Option<Reason>>>::new();
         let mut failure = None;
         let mut stopping = false;
-        let dispatched = |envelope: Envelope, cancelled: oneshot::Receiver<Reason>| {
+        let dispatched = |envelope: Envelope, cancelled: watch::Receiver<Option<Reason>>| {
             let handle = &handle;
             async move {
-                let delivery = Delivery { worker, envelope: envelope.into_decoded() };
-                let identity = delivery.envelope.lease.delivery.clone();
-                let outcome = tokio::select! {
+                let delivery = Delivery {
+                    worker,
+                    envelope: envelope.into_decoded(),
+                    cancelled: cancelled.clone(),
+                    journal: Mutex::new(()),
+                    released: AtomicBool::new(false),
+                    cooperative: AtomicBool::new(false),
+                };
+                let lease = &delivery.envelope.lease;
+                let span = tracing::info_span!(
+                    "process work",
+                    messaging.message.id = %lease.id,
+                    messaging.delivery.attempt = lease.attempt.get(),
+                    delivery = %lease.delivery,
+                    position = delivery.envelope.position,
+                );
+                let handled = AssertUnwindSafe(async { handle(&delivery).await }).catch_unwind().instrument(span);
+                let mut handled = core::pin::pin!(handled);
+                let completed = |result: Result<Outcome, Box<dyn core::any::Any + Send>>| {
+                    result.unwrap_or_else(|panic| {
+                        let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
+                        tracing::error!(job = %lease.id, delivery = %lease.delivery, ?message, "Worker handler panicked");
+                        Outcome::Failed
+                    })
+                };
+                let mut hard_stop = cancelled.clone();
+                let result = tokio::select! {
                     biased;
-                    stopped = cancelled => match stopped {
-                        Ok(Reason::Timeout) => Some(Outcome::Retry { delay: None }),
-                        Ok(Reason::Shutdown | Reason::Lost) | Err(_) => None,
+                    result = &mut handled => Some(completed(result)),
+                    reason = cancellation_reason(cancelled) => match reason {
+                        Reason::Timeout if delivery.cooperative.load(Ordering::Relaxed) => tokio::select! {
+                            result = time::timeout(grace.grace.get(), handled) => Some(result.map_or(Outcome::Retry { delay: None }, completed)),
+                            _ = hard_stop.wait_for(|reason_update| matches!(reason_update, Some(Reason::Shutdown | Reason::Lost))) => None,
+                        },
+                        Reason::Timeout => Some(Outcome::Retry { delay: None }),
+                        Reason::Shutdown | Reason::Lost => None,
                     },
-                    handled = handle(&delivery) => Some(handled),
                 };
-                let result = match outcome {
-                    Some(outcome) => delivery.finish(outcome).await,
-                    None => Ok(()),
+                let settled = match result {
+                    Some(outcome) if !delivery.released.load(Ordering::Relaxed) =>
+                        worker.complete(lease.completion(outcome)).await.inspect(|()| tracing::debug!(job = %lease.id, ?outcome, "Work settled")),
+                    Some(_) | None => Ok(()),
                 };
-                (identity, result)
+                (lease.delivery.clone(), settled)
             }
         };
+        let mut polling = None;
+        let mut requested = 0;
         loop {
             let available = slots.get().saturating_sub(u16::try_from(handlers.len()).unwrap_or(u16::MAX));
-            let poll = Poll { slots: available * u16::from(!stopping) };
+            let capacity = available * u16::from(!stopping);
+            if (requested == 0 && capacity > 0) || (stopping && requested > 0) {
+                polling = None;
+            }
+            let poll = polling.get_or_insert_with(|| {
+                requested = capacity;
+                Box::pin(worker.poll(Poll { slots: capacity }))
+            });
             let fault = tokio::select! {
                 biased;
                 () = &mut stop, if !stopping => {
@@ -319,27 +451,30 @@ impl Worker {
                 }
                 Some((delivery, settled)) = handlers.next() => {
                     cancellation.remove(&delivery);
-                    let settled: Result<(), WorkerError> = settled;
+                    let settled: Result<(), Fault> = settled;
                     settled.err().filter(|error| error.code() != Some(Code::Lapsed))
                 }
-                polled = worker.poll(poll) => match polled {
-                    Ok(Answer::Work(envelope)) => {
-                        let (cancel, cancelled) = oneshot::channel();
-                        cancellation.insert(envelope.lease.delivery.clone(), cancel);
-                        handlers.push(dispatched(envelope, cancelled));
-                        None
-                    }
-                    Ok(Answer::Cancel(cancel)) => {
-                        cancellation.remove(&cancel.lease.delivery).into_iter().for_each(|waiting| match waiting.send(cancel.reason) {
-                            Ok(()) | Err(_) => {}
-                        });
-                        None
-                    }
-                    Ok(Answer::Shutdown) => break,
-                    Err(error) => {
-                        match worker.asks.is_closed() {
-                            true => return Err(error),
-                            false => Some(error),
+                polled = poll => {
+                    polling = None;
+                    match polled {
+                        Ok(Answer::Work(envelope)) => {
+                            let (cancel, cancelled) = watch::channel(None);
+                            cancellation.insert(envelope.lease.delivery.clone(), cancel);
+                            handlers.push(dispatched(envelope, cancelled));
+                            None
+                        }
+                        Ok(Answer::Cancel(cancel)) => {
+                            cancellation.get(&cancel.lease.delivery).into_iter().for_each(|waiting| {
+                                waiting.send_replace(Some(cancel.reason));
+                            });
+                            None
+                        }
+                        Ok(Answer::Shutdown) => break,
+                        Err(error) => {
+                            if worker.asks.is_closed() {
+                                return Err(error);
+                            }
+                            Some(error)
                         }
                     }
                 },
@@ -351,63 +486,121 @@ impl Worker {
             });
         }
         drop(cancellation);
-        let result = handlers.fold(failure, async |prior, (_, outcome)| {
-            prior.or_else(|| outcome.err().filter(|error| error.code() != Some(Code::Lapsed)))
-        }).await;
-        worker.task.ended(result.map_or(Ok(()), Err)).await
+        let result = handlers.fold(failure, async |prior, (_, outcome)| prior.or_else(|| outcome.err().filter(|error| error.code() != Some(Code::Lapsed)))).await;
+        worker.ended(result.map_or(Ok(()), Err)).await
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct MemoryQueue {
-    queued: UnboundedSender<Queued>,
+    state: Arc<std::sync::Mutex<Memory>>,
+    changed: watch::Sender<()>,
 }
 
 impl MemoryQueue {
-    pub async fn send(&self, send: protocol::Send) -> Result<String, WorkerError> { self.asked(|reply| Queued::Send { send, reply }).await }
+    #[must_use]
+    pub fn new(retention: PositiveDuration) -> Self { Self { state: Arc::new(std::sync::Mutex::new(Memory::new(retention))), changed: watch::Sender::new(()) } }
 
-    pub async fn dead(&self) -> Result<Vec<Envelope>, WorkerError> { self.asked(|reply| Queued::Dead { reply }).await }
+    #[must_use]
+    pub fn worker(&self, config: Config) -> Worker { Worker::spawn(Store::Memory { queue: self.clone(), changed: self.changed.subscribe(), version: config.version.clone() }, Channel::Queue, config) }
 
-    pub async fn replay(&self, id: String) -> Result<Replay, WorkerError> { self.asked(|reply| Queued::Replay { id, reply }).await }
-
-    async fn asked<T>(&self, asking: impl FnOnce(oneshot::Sender<T>) -> Queued) -> Result<T, WorkerError> {
-        let (reply, answer) = oneshot::channel();
-        drop(self.queued.send(asking(reply)));
-        answer.await.map_err(|_ended| WorkerError::Ended { source: None })
+    #[must_use]
+    pub fn send(&self, message: protocol::Send) -> String {
+        let id = self.change(|memory| memory.send(message, Instant::now(), Timestamp::now()));
+        self.changed.send_replace(());
+        id
     }
-}
 
-#[derive(Debug)]
-pub enum Opened {
-    Memory(Worker, MemoryQueue),
-    Postgres(Worker),
+    pub fn emit(&self, name: String, payload: &impl serde::Serialize) -> Result<usize, Fault> {
+        let payload = serde_json::value::to_raw_value(payload)?;
+        let woken = self.change(|memory| memory.emit(name, payload, Instant::now()));
+        self.changed.send_replace(());
+        Ok(woken)
+    }
+
+    pub fn dead(&self, filter: impl Into<DeadFilter>) -> Vec<DeadLetter> { self.change(|memory| memory.dead(Instant::now(), &filter.into())) }
+
+    #[must_use]
+    pub fn status(&self, id: &str) -> Option<JobStatus> { self.change(|memory| memory.status(id, Instant::now())) }
+
+    #[must_use]
+    pub fn cancel(&self, id: &str) -> bool {
+        let cancelled = self.change(|memory| memory.cancel(id, Instant::now(), Timestamp::now()));
+        cancelled.then(|| self.changed.send_replace(()));
+        cancelled
+    }
+
+    #[must_use]
+    pub fn discard_dead(&self, id: &str) -> bool { self.change(|memory| memory.discard_dead(id)) }
+
+    pub fn pause(&self, paused: bool) {
+        self.change(|memory| memory.pause(paused));
+        self.changed.send_replace(());
+    }
+
+    #[must_use]
+    pub fn replay(&self, id: &str) -> Replay {
+        let replayed = self.change(|memory| memory.replay(id, Instant::now()));
+        (replayed == Replay::Queued).then(|| self.changed.send_replace(()));
+        replayed
+    }
+
+    pub fn rebind_version(&self, version: String) {
+        self.change(|memory| memory.rebind_version(version));
+        self.changed.send_replace(());
+    }
+
+    #[must_use]
+    pub fn observe(&self) -> crate::observation::Snapshot {
+        let (now, at) = (Instant::now(), Timestamp::now());
+        let queue = self.change(|memory| memory.observe(now));
+        crate::observation::Snapshot { at, queues: vec![queue], readers: Vec::new(), outboxes: Vec::new() }
+    }
+
+    fn change<T>(&self, change: impl FnOnce(&mut Memory) -> T) -> T { change(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner)) }
 }
 
 struct Answering<'worker> {
     worker: &'worker Worker,
-    answer: oneshot::Receiver<Result<Answer, WorkerError>>,
+    answer: oneshot::Receiver<Result<Answer, Fault>>,
+}
+
+#[derive(Debug, Default)]
+struct Unread {
+    answers: std::sync::Mutex<VecDeque<Result<Answer, Fault>>>,
+    ready: Notify,
+}
+
+impl Unread {
+    fn pop(&self) -> Option<Event> { self.answers.lock().unwrap_or_else(PoisonError::into_inner).pop_front().map(Event::Unread) }
 }
 
 impl Drop for Answering<'_> {
     fn drop(&mut self) {
         self.answer.close();
         match self.answer.try_recv() {
-            Ok(answer) => Some(Event::Unread(answer)),
-            Err(TryRecvError::Empty | TryRecvError::Closed) => None,
+            Ok(answer) => {
+                let unread = &self.worker.unread;
+                unread.answers.lock().unwrap_or_else(PoisonError::into_inner).push_back(answer);
+                unread.ready.notify_one();
+            }
+            Err(TryRecvError::Empty | TryRecvError::Closed) => {}
         }
-        .into_iter()
-        .for_each(|event| match self.worker.asks.send(event) {
-            Ok(()) | Err(SendError(_)) => {}
-        });
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[cfg(feature = "postgres")]
+struct CommitGuard<'worker> {
+    owner: Option<Arc<()>>,
+    ready: &'worker Notify,
+}
 
-pub(crate) fn runtime() -> Result<Handle, WorkerError> {
-    static RUNTIME: LazyLock<Result<Runtime, Arc<io::Error>>> = LazyLock::new(|| Builder::new_multi_thread().enable_all().build().map_err(Arc::new));
-    match Handle::try_current() {
-        Ok(current) => Ok(current),
-        Err(_outside) => RUNTIME.as_ref().map(Runtime::handle).cloned().map_err(Arc::clone).map_err(|source| WorkerError::Runtime { source }),
+#[cfg(feature = "postgres")]
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.owner.take());
+        self.ready.notify_one();
     }
 }
+
+async fn cancellation_reason(mut receiver: watch::Receiver<Option<Reason>>) -> Reason { receiver.wait_for(Option::is_some).await.map_or(Reason::Lost, |reason| reason.unwrap_or(Reason::Lost)) }

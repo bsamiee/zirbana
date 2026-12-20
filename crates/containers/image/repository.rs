@@ -4,7 +4,7 @@ use core::ops::RangeInclusive;
 use std::error::Report;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -12,12 +12,11 @@ use std::process::Stdio;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use gix::bstr::ByteSlice;
-use hmac_sha256::Hash;
 use sysctl::{Ctl, Sysctl};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::task::JoinError;
-use tokio_util::task::AbortOnDropHandle;
+use tokio::task::JoinHandle;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::error::ImageError;
 use crate::snapshot::Snapshot;
@@ -25,25 +24,23 @@ use crate::snapshot::Snapshot;
 // --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct RepositoryServer {
+pub struct Server {
     pub address: SocketAddr,
     pub path: String,
-    accepting: AbortOnDropHandle<()>,
+    stop: DropGuard,
+    accepting: JoinHandle<io::Result<()>>,
 }
 
-impl RepositoryServer {
-    pub async fn close(self) -> Result<(), JoinError> {
-        self.accepting.abort();
-        match self.accepting.await {
-            Err(error) if error.is_cancelled() => Ok(()),
-            result => result,
-        }
+impl Server {
+    pub async fn close(self) -> io::Result<()> {
+        drop(self.stop);
+        self.accepting.await.map_err(io::Error::other)?
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, ImageError> {
+pub async fn serve(snapshot: &Snapshot) -> Result<Server, ImageError> {
     fn read_ephemeral_ports() -> Result<RangeInclusive<u16>, ImageError> {
         let keys: &[&'static str] = cfg_select! {
             target_os = "macos" => &["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"],
@@ -57,32 +54,52 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
             Ok(_) | Err(ParseIntError { .. }) => Err(ImageError::Unranged { stated }),
         }
     }
-    async fn accepted(listener: TcpListener, repository: PathBuf, capacity: NonZero<usize>) {
+    async fn accepted(listener: TcpListener, repository: PathBuf, capacity: NonZero<usize>, stopped: CancellationToken) -> io::Result<()> {
         let mut interpolated = OsString::from("--interpolated-path=");
         interpolated.push(OsStr::from_bytes(&repository.as_os_str().as_bytes().replace("%", "%%")));
-        let session = |stream: TcpStream| {
+        let session = move |stream: TcpStream| {
             stream.set_nonblocking(false)?;
+            let input = OwnedFd::from(stream.try_clone()?);
             let output = OwnedFd::from(stream.try_clone()?);
             let daemon = ["daemon", "--inetd", "--export-all", "--strict-paths"];
-            Command::new("git").args(daemon).arg(&interpolated).arg(&repository).stdin(OwnedFd::from(stream)).stdout(output).stderr(Stdio::null()).kill_on_drop(true).spawn()
+            Command::new("git").args(daemon).arg(&interpolated).arg(&repository).stdin(input).stdout(output).stderr(Stdio::null()).kill_on_drop(true).spawn().map(|child| (child, stream))
         };
-        let incoming = stream::try_unfold(listener, async |socket| socket.accept().await.map(|(connection, _)| Some((connection, socket))));
+        let incoming = stream::try_unfold((listener, stopped.clone()), async |(socket, cancelled)| {
+            tokio::select! {
+                () = cancelled.cancelled() => Ok(None),
+                accepted = socket.accept() => accepted.map(|(connection, _)| Some((connection, (socket, cancelled)))),
+            }
+        });
         incoming
-            .try_for_each_concurrent(capacity.get(), async |connection| {
-                match connection.into_std().and_then(session) {
-                    Ok(mut daemon) => daemon.wait().await.map_or_else(|error| tracing::warn!(error = %Report::new(&error), "git daemon ended"), drop),
-                    Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
+            .map(move |connection| {
+                let daemon = connection.map(|socket| socket.into_std().and_then(&session));
+                let cancelled = stopped.clone();
+                async move {
+                    match daemon? {
+                        Ok((mut child, stream)) => {
+                            let result = tokio::select! {
+                                () = cancelled.cancelled() => {
+                                    let closed = stream.shutdown(Shutdown::Both);
+                                    child.kill().await.and(closed)
+                                }
+                                waited = child.wait() => waited.map(drop),
+                            };
+                            result.unwrap_or_else(|error| tracing::warn!(error = %Report::new(&error), "git daemon ended"));
+                        }
+                        Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
+                    }
+                    Ok(())
                 }
-                Ok(())
             })
+            .buffer_unordered(capacity.get())
+            .try_collect()
             .await
-            .unwrap_or_else(|error| tracing::warn!(error = %Report::new(&error), "repository listener stopped"));
     }
     let repository = fs_err::tokio::canonicalize(&snapshot.repository).await?;
-    let digest = Hash::hash(repository.as_os_str().as_bytes());
+    let prefix = snapshot.commit.as_bytes().first_chunk::<2>().copied().ok_or_else(|| ImageError::Unanswered { subject: snapshot.commit.to_string() })?;
     let ports = read_ephemeral_ports()?;
-    let drawn = usize::from(u16::from_be_bytes([digest[0], digest[1]])) % ports.len();
-    let path = hex::encode(digest);
+    let drawn = usize::from(u16::from_be_bytes(prefix)) % ports.len();
+    let path = snapshot.commit.to_string();
     let candidates = stream::iter(ports.clone().cycle().skip(drawn).take(ports.len())).then(async |port| {
         let bound = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await;
         let listener = match bound {
@@ -112,6 +129,13 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
     let listener = core::pin::pin!(available).next().await.transpose()?.ok_or(io::ErrorKind::AddrInUse).map_err(io::Error::from)?;
     let address = listener.local_addr()?;
     let capacity = std::thread::available_parallelism()?;
-    let accepting = AbortOnDropHandle::new(tokio::spawn(accepted(listener, repository, capacity)));
-    Ok(RepositoryServer { address, path, accepting })
+    let stopped = CancellationToken::new();
+    let stop = stopped.clone().drop_guard();
+    let storage = snapshot.storage.clone();
+    let accepting = tokio::spawn(async move {
+        let result = accepted(listener, repository, capacity, stopped).await;
+        drop(storage);
+        result
+    });
+    Ok(Server { address, path, stop, accepting })
 }

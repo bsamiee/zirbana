@@ -4,10 +4,10 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
 
-use futures::{StreamExt,stream};
 use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
-use zirbana_docker::container::{PartLifetime, published};
+use zirbana_docker::container::published;
+use crate::services::assembly::PartLifetime;
 use zirbana_docker::endpoint::{Daemon, Docker};
 use zirbana_docker::guest::{Guest, file, prepared};
 use zirbana_docker::project::{Label, Project, SessionHome, labelled, project};
@@ -19,22 +19,22 @@ use zirbana_document::identity::LOCAL;
 use zirbana_document::local::Container;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Restart, Start};
-use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
-use zirbana_plan::instances::Instance;
+use zirbana_document::host::paths::{EngineHome, Location, Directory};
+use zirbana_plan::services::Instance;
 use zirbana_state::environment::{DeploymentIdentity, StateBasis};
 use zirbana_state::file::update;
 use zirbana_state::journal::ReleaseSource;
 use zirbana_state::record::{Record, Replaced, assign_ports};
 use zirbana_supervisor::endpoint::Endpoint;
-use zirbana_supervisor::jobs::{Act, Change};
+use zirbana_supervisor::jobs::Act;
 use zirbana_supervisor::housekeeping::Install;
 
-use crate::application::process::ProcessOutcome;
+use crate::application::process::Launch;
 use crate::host::{Host, Run, locked, processors};
 use crate::plan::{Mode, Target, agent, local, local_resources};
 use crate::report::{Local, Plan};
 use crate::services::{Services, apply_with_ports};
-use crate::error::DeploymentError;
+use crate::DeploymentError;
 
 // --- [RESULT] ---------------------------------------------------------------------------
 
@@ -53,7 +53,7 @@ pub struct Applied {
 pub struct MachineApplied {
     pub host: String,
     pub services: Vec<PublishedService>,
-    pub processes: Vec<ProcessOutcome>,
+    pub processes: Vec<Launch>,
 }
 
 #[derive(Debug, Serialize)]
@@ -106,7 +106,7 @@ pub(crate) enum LocalApply<'plan> {
 pub(crate) async fn install_engine(host: &Host, installations: Vec<Install>) -> Result<(), DeploymentError> {
     for Install { version, differs, timer } in installations {
         if differs {
-            let copy = kept(EngineHome::new(timer.job.scope, &host.home), Own::Engine { version: &version });
+            let copy = EngineHome::new(timer.job.scope, &host.home).path(Location::Engine { version: &version });
             zirbana_supervisor::endpoint::install_executable(Endpoint::Here(SYSTEM), timer.job.scope, &host.engine, &copy).await?;
         }
         if !matches!(timer.act, Act::Unchanged) {
@@ -116,24 +116,15 @@ pub(crate) async fn install_engine(host: &Host, installations: Vec<Install>) -> 
     Ok(())
 }
 
-pub(crate) async fn apply_jobs(host: &Host, stages: &[Vec<Change>]) -> Result<(), DeploymentError> {
-    for stage in stages {
-        let changes = stage.iter().filter(|change| !matches!(change.act, Act::Unchanged));
-        let failures = stream::iter(changes).filter_map(async |change| change.apply(Endpoint::Here(SYSTEM), &host.home).await.err()).collect().await;
-        if let Some(faults) = NEVec::try_from_vec(failures) { return Err(faults.into()) }
-    }
-    Ok(())
-}
-
-pub(crate) async fn start_guest(document: &Document, host: &Host, guest: Option<&Guest>) -> Result<(), DeploymentError> {
+pub(crate) async fn start_guest(document: &Document, host: &Host, guest: Option<&Guest>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let Some(changing) = guest.filter(|wanted| !matches!(wanted, Guest::Made { running: true, edits: None })) else { return Ok(()) };
-    apply_jobs(host, &agent(host, None).await?).await?;
+    agent(host, None).await?.apply(Endpoint::Here(SYSTEM), &host.home, bound).await?;
     let script = prepared(&host.home).await?;
     Ok(zirbana_docker::guest::carried(changing, &file(&document.local.docker, &script), &host.home, &host.path).await?)
 }
 
 pub(crate) async fn holding_project(host: &Host, project: &Project) -> Result<fs_err::File, DeploymentError> {
-    let file = kept(EngineHome::User(&host.home), Own::ProjectLock { project: &project.to_string() });
+    let file = EngineHome::User(&host.home).path(Location::ProjectLock { project: &project.to_string() });
     locked(file, fs_err::File::lock).await
 }
 
@@ -146,7 +137,7 @@ pub(crate) async fn applied_services(
     bound: NonZero<usize>,
 ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>), DeploymentError> {
     let home = EngineHome::User(&host.home);
-    let store = kept(home, Own::In(Subfolder::Store));
+    let store = home.path(Location::Directory(Directory::Store));
     let backend = &document.backend;
     let project = services.project;
     let names = services.names().cloned().collect::<Vec<_>>();
@@ -201,8 +192,15 @@ pub(crate) async fn applied_services(
     }
     applied.effects?;
     if !names.is_empty() {
-        let effects = services.reconcile(docker, &applied.record).await;
-        crate::application::seeds::register((docker, project), (document, host), instances, &effects.created).await?;
+        let effects = crate::application::seeds::claimed(document, host, async |claim| {
+            let revision = zirbana_state::unit::Revision::new(host.started);
+            let claim = tokio::sync::Mutex::new(claim);
+            let effects = services.reconcile(docker, &applied.record, async |instance, plan| {
+                crate::application::seeds::intend(document, instances, instance, plan, revision, None, &mut *claim.lock().await).await
+            }).await?;
+            crate::application::seeds::acknowledge((docker, project), document, instances, (&effects.created, effects.failures.is_none()), None, claim.into_inner()).await?;
+            Ok(effects)
+        }).await?;
         effects.failures.map_or(Ok(()), Err)?;
     }
     Ok((applied.record, replaced))
@@ -234,7 +232,7 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
                 None => Ok(()),
             }
         };
-        let (services, supervisor) = tokio::join!(services, apply_jobs(host, &daemons));
+        let (services, supervisor) = tokio::join!(services, async { daemons.apply(Endpoint::Here(SYSTEM), &host.home, bound).await.map_err(DeploymentError::from) });
         let failures = [services, supervisor].into_iter().filter_map(Result::err).map(|error| (literal!(Name, LOCAL), error)).collect();
         drop(holding);
         Ok(Applied { plan, release: None, machines: BTreeMap::new(), failures })

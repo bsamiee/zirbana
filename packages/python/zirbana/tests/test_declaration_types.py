@@ -1,3 +1,5 @@
+"""Type-check declarations written by a Python consumer."""
+
 import json
 import os
 from pathlib import Path
@@ -7,7 +9,9 @@ from textwrap import dedent
 
 # --- [PUBLIC TYPES] ---------------------------------------------------------------------
 
+
 def test_python_consumer_can_reference_declared_processes_and_rejects_incompatible_inputs(tmp_path: Path) -> None:
+    """Accept attached process references and reject invalid builder arguments and records."""
     definition = tmp_path / "backend.py"
     source = dedent("""\
         from zirbana import Container, DaemonId, Files, Keep, app, backend, container, daemon, files, node, place, route

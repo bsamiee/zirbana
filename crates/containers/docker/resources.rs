@@ -10,10 +10,22 @@ macro_rules! resources {
             fn requested<T: PartialEq>(wanted: Option<&T>, held: Option<&T>) -> bool {
                 wanted.is_none_or(|value| held == Some(value))
             }
-            $(requested(wanted.$fixed.as_ref(), held.$fixed.as_ref()))&&+
+            let same = |wanted: Option<bool>, held: Option<bool>| wanted.unwrap_or_default() == held.unwrap_or_default();
+            wanted.devices.as_deref().unwrap_or_default() == held.devices.as_deref().unwrap_or_default()
+                && wanted.device_cgroup_rules.as_deref().unwrap_or_default() == held.device_cgroup_rules.as_deref().unwrap_or_default()
+                && wanted.device_requests.as_deref().unwrap_or_default() == held.device_requests.as_deref().unwrap_or_default()
+                && wanted.ulimits.as_deref().unwrap_or_default() == held.ulimits.as_deref().unwrap_or_default()
+                && same(wanted.init, held.init)
+                && same(wanted.oom_kill_disable, held.oom_kill_disable)
+                && wanted.cgroup_parent.as_deref().unwrap_or_default() == held.cgroup_parent.as_deref().unwrap_or_default()
+                && requested(wanted.memory_swappiness.as_ref(), held.memory_swappiness.as_ref())
+                && requested(wanted.cpu_count.as_ref(), held.cpu_count.as_ref())
+                && requested(wanted.cpu_percent.as_ref(), held.cpu_percent.as_ref())
+                && requested(wanted.io_maximum_iops.as_ref(), held.io_maximum_iops.as_ref())
+                && requested(wanted.io_maximum_bandwidth.as_ref(), held.io_maximum_bandwidth.as_ref())
         }
 
-        pub(crate) fn updated(wanted: &HostConfig, held: &HostConfig) -> Option<Option<ContainerUpdateBody>> {
+        pub(crate) fn updated(wanted: &HostConfig, held: &HostConfig) -> Option<ContainerUpdateBody> {
             fn differing<T>(wanted: Option<&T>, held: Option<&T>) -> Option<Option<T>>
             where T: Clone + Default + PartialEq {
                 match [wanted, held].map(|value| value.filter(|value| **value != T::default())) {
@@ -28,7 +40,13 @@ macro_rules! resources {
                     .then(|| wanted.iter().any(|declared| !held.contains(declared)).then(|| wanted.to_vec()))
             }
             let ContainerUpdateBody { restart_policy: _, memory_swap: _, pids_limit: _, $($updated: _,)+ $($device: _,)+ $($fixed: _),+ } = ContainerUpdateBody::default();
-            let default_swap = wanted.memory.filter(|&limit| limit > 0).and_then(|limit| limit.checked_mul(2));
+            let memory = wanted.memory.filter(|&limit| limit > 0);
+            let default_swap = match held.memory_swap {
+                None | Some(0) => None,
+                Some(-1) => Some(-1),
+                Some(swap) if Some(swap) == held.memory => memory,
+                Some(_) => memory.and_then(|limit| limit.checked_mul(2)),
+            };
             let wanted_swap = wanted.memory_swap.filter(|&limit| limit != 0).or(default_swap);
             let memory_swap = differing(wanted_swap.as_ref(), held.memory_swap.as_ref())?;
             let finite = |limit: &i64| !matches!(*limit, -1 | 0);
@@ -48,10 +66,9 @@ macro_rules! resources {
             };
             let (mode, retries) = effective(wanted.restart_policy.as_ref());
             let restarting = (mode, retries) != effective(held.restart_policy.as_ref());
-            let changed = resources != ContainerUpdateBody::default() || restarting;
             let restart_policy = restarting.then_some(RestartPolicy { name: Some(mode), maximum_retry_count: Some(retries) });
             let memory_swap = resources.memory.and(wanted_swap).or(resources.memory_swap);
-            Some(changed.then_some(ContainerUpdateBody { restart_policy, memory_swap, ..resources }))
+            Some(ContainerUpdateBody { restart_policy, memory_swap, ..resources })
         }
     };
 }

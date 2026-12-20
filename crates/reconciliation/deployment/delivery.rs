@@ -2,6 +2,8 @@ use core::num::NonZero;
 use std::path::Path;
 
 use gix::ObjectId;
+use gix::bstr::ByteSlice;
+use gix::remote::Direction;
 use hmac_sha256::Hash;
 use jiff::Timestamp;
 use octocrab::Octocrab;
@@ -15,6 +17,20 @@ use zirbana_document::identity::{Id, Kind};
 use zirbana_document::measure::Duration;
 use zirbana_document::names::Name;
 use zirbana_state::journal::ReleaseSource;
+
+pub fn github_origin(root: &Path) -> Result<String, GitHubError> {
+    let repository = gix::discover(root)?;
+    let origin = repository.find_remote("origin")?;
+    let url = origin.url(Direction::Fetch)
+        .filter(|url| url.host().is_some_and(|host| host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com")))
+        .ok_or(GitHubError::Origin)?;
+    let path = url.path_query_fragment().path.to_str().map_err(|_| GitHubError::Origin)?.trim_matches('/');
+    let name = path.strip_suffix(".git").unwrap_or(path);
+    match name.split_once('/') {
+        Some((owner, repository)) if !owner.is_empty() && !repository.is_empty() && !repository.contains('/') => Ok(name.to_owned()),
+        _ => Err(GitHubError::Origin),
+    }
+}
 
 // --- [MODELS] ---------------------------------------------------------------------------
 
@@ -36,7 +52,7 @@ pub enum Pull {
     OtherBranch,
     OpenWithoutPreview,
     Stage(Preview),
-    Retire(Result<Option<ReleaseSource>, DeliveryError>),
+    Retire(Result<Option<ReleaseSource>, GitHubError>),
 }
 
 // --- [GITHUB] ---------------------------------------------------------------------------
@@ -50,31 +66,31 @@ pub struct GitHub<'client> {
 }
 
 impl<'client> GitHub<'client> {
-    pub async fn open(client: &'client Octocrab, owner: &str, name: &str) -> Result<Self, DeliveryError> {
+    pub async fn open(client: &'client Octocrab, owner: &str, name: &str) -> Result<Self, GitHubError> {
         let repository = client.repos(owner, name).get().await?;
-        let origin = NonZero::new(repository.id.0).ok_or(DeliveryError::MissingRepository)?;
-        let owner = repository.owner.as_ref().ok_or(DeliveryError::MissingRepository)?.login.clone();
+        let origin = NonZero::new(repository.id.0).ok_or(GitHubError::MissingRepository)?;
+        let owner = repository.owner.as_ref().ok_or(GitHubError::MissingRepository)?.login.clone();
         Ok(Self { client, repository, origin, owner })
     }
 
     #[must_use]
     pub const fn id(&self) -> NonZero<u64> { self.origin }
 
-    pub fn branch<'branch>(&'branch self, stated: Option<&'branch str>) -> Result<&'branch str, DeliveryError> {
-        stated.or(self.repository.default_branch.as_deref()).ok_or(DeliveryError::MissingBranch(self.repository.id))
+    pub fn branch<'branch>(&'branch self, stated: Option<&'branch str>) -> Result<&'branch str, GitHubError> {
+        stated.or(self.repository.default_branch.as_deref()).ok_or(GitHubError::MissingBranch(self.repository.id))
     }
 
-    pub async fn head(&self, branch: &str) -> Result<ReleaseSource, DeliveryError> {
+    pub async fn head(&self, branch: &str) -> Result<ReleaseSource, GitHubError> {
         let mut path = self.repository.url.clone();
-        path.path_segments_mut().map_err(|()| DeliveryError::MissingRepository)?.pop_if_empty().extend(["git", "ref", "heads"]).extend(branch.split('/'));
+        path.path_segments_mut().map_err(|()| GitHubError::MissingRepository)?.pop_if_empty().extend(["git", "ref", "heads"]).extend(branch.split('/'));
         let reference: Ref = self.client.get(path.as_str(), None::<&()>).await?;
         match reference.object {
             Object::Commit { sha, .. } => self.source(&sha),
-            _ => Err(DeliveryError::NotCommit(reference.ref_field)),
+            _ => Err(GitHubError::NotCommit(reference.ref_field)),
         }
     }
 
-    pub async fn pull(&self, branch: &str, number: NonZero<u64>, previews: Option<Duration>, now: Timestamp) -> Result<Pull, DeliveryError> {
+    pub async fn pull(&self, branch: &str, number: NonZero<u64>, previews: Option<Duration>, now: Timestamp) -> Result<Pull, GitHubError> {
         let pull = self.client.pulls(&self.owner, &self.repository.name).get(number.get()).await?;
         match pull.state {
             Some(IssueState::Closed) => {
@@ -84,7 +100,7 @@ impl<'client> GitHub<'client> {
                             let merged = self.source(&merge)?;
                             Ok((self.head(branch).await? == merged).then_some(merged))
                         }
-                        (Some(_), None, true) => Err(DeliveryError::MissingMerge(number)),
+                        (Some(_), None, true) => Err(GitHubError::MissingMerge(number)),
                         _ => Ok(None),
                     }
                 }
@@ -94,27 +110,24 @@ impl<'client> GitHub<'client> {
             Some(IssueState::Open) if pull.base.ref_field != branch => Ok(Pull::OtherBranch),
             Some(IssueState::Open) => match (previews, pull.head.repo.as_ref()) {
                 (Some(lifetime), Some(origin)) if origin.id == self.repository.id => {
-                    let started = pull.created_at.ok_or(DeliveryError::MissingPullDate(number))?;
+                    let started = pull.created_at.ok_or(GitHubError::MissingPullDate(number))?;
                     let expires = started.checked_add(*lifetime.as_ref())?;
-                    match now < expires {
-                        true => Ok(Pull::Stage(Preview { source: self.source(&pull.head.sha)?, pull: number, expires })),
-                        false => Ok(Pull::Retire(Ok(None))),
-                    }
+                    if now < expires { Ok(Pull::Stage(Preview { source: self.source(&pull.head.sha)?, pull: number, expires })) } else { Ok(Pull::Retire(Ok(None))) }
                 }
                 _ => Ok(Pull::OpenWithoutPreview),
             },
-            _ => Err(DeliveryError::MissingPullState(number)),
+            _ => Err(GitHubError::MissingPullState(number)),
         }
     }
 
-    pub async fn checkout(&self, source: ReleaseSource, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, DeliveryError> {
-        let url = self.repository.clone_url.as_ref().ok_or(DeliveryError::MissingClone(self.repository.id))?;
-        (source.repository == self.origin).ok_or(DeliveryError::WrongOrigin { source_id: source.repository, available: self.origin })?;
-        checkout::clone(url.as_str(), source, credential, scratch).await
+    pub async fn checkout(&self, source: ReleaseSource, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
+        let url = self.repository.clone_url.as_ref().ok_or(GitHubError::MissingClone(self.repository.id))?;
+        (source.repository == self.origin).ok_or(GitHubError::WrongOrigin { source_id: source.repository, available: self.origin })?;
+        checkout::clone(url, source, credential, scratch).await
     }
 
-    fn source(&self, sha: &str) -> Result<ReleaseSource, DeliveryError> {
-        let commit = ObjectId::from_hex(sha.as_bytes()).map_err(|source| DeliveryError::Commit { sha: sha.to_owned(), source })?;
+    fn source(&self, sha: &str) -> Result<ReleaseSource, GitHubError> {
+        let commit = ObjectId::from_hex(sha.as_bytes()).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source })?;
         Ok(ReleaseSource { repository: self.origin, commit })
     }
 }
@@ -122,7 +135,11 @@ impl<'client> GitHub<'client> {
 // --- [ERRORS] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
-pub enum DeliveryError {
+pub enum GitHubError {
+    #[error(transparent)]
+    Git(#[from] gix::Error),
+    #[error("the origin remote must identify a GitHub owner and repository")]
+    Origin,
     #[error(transparent)]
     GitHub(#[from] octocrab::Error),
     #[error("GitHub did not identify the repository")]
@@ -164,4 +181,4 @@ fn preview_namespace(repository: NonZero<u64>, production: &Name) -> String {
     hex::encode(&scope.finalize()[..16])
 }
 
-pub use preview::{ActivePreview, DeliveryState, PreviewError, apply_preview, delivery_state, retire_preview};
+pub use preview::{ActivePreview, State, PreviewError, apply_preview, state, retire_preview};

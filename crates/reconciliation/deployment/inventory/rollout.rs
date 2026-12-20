@@ -1,5 +1,5 @@
 use core::fmt;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -14,22 +14,23 @@ use zirbana_docker::endpoint::{Docker, dialed};
 use zirbana_docker::project::{Project, name};
 use zirbana_docker::rollout::{ProjectObservation, observe_project};
 use zirbana_document::catalog::postgres::{LIMITS, POOLER, POOLER_PORT, PORT, Setting};
-use zirbana_document::catalog::postgres::installation::{Installation, InstallationError};
+use zirbana_document::catalog::postgres::installation::Installation;
+use zirbana_document::catalog::postgres::InstallationError;
 use zirbana_document::catalog::{Member, form};
 use zirbana_document::names::Name;
 use zirbana_image::acquisition::Image;
-use zirbana_plan::instances::{Hosting, Instance, Placed};
 use zirbana_plan::placement::Placement;
+use zirbana_plan::services::{Hosting, Instance, Placed, ShareKind};
+use zirbana_shares::postgres::configuration::Changes;
 use zirbana_shares::postgres::extensions::{ExtensionChange, ExtensionRequest, extension_changes};
 use zirbana_shares::postgres::pooler;
 use zirbana_ssh::connection::Connection;
-use zirbana_state::environment::EnvironmentState;
-use zirbana_state::error::StateError;
+use zirbana_state::environment::Snapshot;
+use zirbana_state::error::StateFailure;
 
 use super::{Inventory, ssh};
-use crate::error::DeploymentError;
+use crate::DeploymentError;
 use crate::services::postgres::{argument, changes};
-use zirbana_shares::postgres::configuration::Changes;
 use crate::shares::{container, postgres_admin, postgres_port};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -93,7 +94,7 @@ impl fmt::Display for Service {
 struct Machine<'host> {
     project: &'host Project,
     connection: &'host Connection,
-    state: &'host EnvironmentState,
+    state: &'host Snapshot,
     settings: &'host BTreeMap<String, Setting>,
     docker: Docker,
     observed: ProjectObservation,
@@ -115,7 +116,7 @@ impl Machine<'_> {
         if let Some(record) = stored
             && let Some(reason) = crate::services::lost_volume(record, &unit, volume)
         {
-            return Err(StateError::Ownership(NEVec::new(reason)).into());
+            return Err(StateFailure::Ownership(NEVec::new(reason)).into());
         }
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);
@@ -125,7 +126,7 @@ impl Machine<'_> {
             .shares
             .iter()
             .filter_map(|share| match &share.kind {
-                zirbana_plan::shares::ShareKind::Database { extensions, settings, .. } => Some((share.spelling.as_str(), ExtensionRequest { extensions, settings })),
+                ShareKind::Database { extensions, settings, .. } => Some((share.spelling.as_str(), ExtensionRequest { extensions, settings })),
                 _ => None,
             })
             .collect::<BTreeMap<_, _>>();
@@ -134,7 +135,7 @@ impl Machine<'_> {
             Member::Postgres => {
                 let requested = Installation::requested(databases.iter().map(|(&database, request)| (database, request.extensions))).map_err(unsupported)?;
                 let installation = match &volume {
-                    Some(_) => requested.preserving(stored.and_then(|record| record.postgres.as_deref())).map_err(unsupported)?,
+                    Some(_) => requested.preserving(stored.and_then(|record| record.postgres.as_deref()).into()).map_err(unsupported)?,
                     None => requested,
                 };
                 (Image::resolve(installation.image()), Some(installation.parameters(self.settings).map_err(unsupported)?))
@@ -187,12 +188,9 @@ impl Machine<'_> {
 
     async fn forwarded<T, E>(&self, remote: NonZero<u16>, query: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, DeploymentError>
     where DeploymentError: From<E> {
-        let tunnel = self.connection.listen((Ipv4Addr::LOCALHOST, remote.get()).into()).await?;
+        let tunnel = self.connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, remote.get())).into()).await?;
         let changes = query(tunnel.port()).await;
-        let release = tunnel.close().await;
-        let changes = changes?;
-        release?;
-        Ok(changes)
+        DeploymentError::cleaned(changes.map_err(DeploymentError::from), tunnel.close().await.map_err(DeploymentError::Ssh))
     }
 }
 
@@ -205,7 +203,7 @@ impl Inventory {
         placement: &Placement,
         settings: &BTreeMap<String, Setting>,
         machines: &BTreeMap<Name, Connection>,
-        state: &EnvironmentState,
+        state: &Snapshot,
         bound: NonZero<usize>,
     ) {
         let managed = placement.resources.instances.iter().filter_map(|instance| {
@@ -254,6 +252,6 @@ impl Inventory {
     }
 }
 
-fn answer<T>(observation: Result<Option<T>, impl std::error::Error>, unavailable: &mut Vec<String>) -> Option<T> {
+fn answer<T>(observation: Result<Option<T>, impl core::error::Error>, unavailable: &mut Vec<String>) -> Option<T> {
     observation.inspect_err(|error| unavailable.push(Report::new(error).to_string())).ok().flatten()
 }

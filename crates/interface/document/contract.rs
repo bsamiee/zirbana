@@ -2,6 +2,8 @@ use schemars::Schema;
 use schemars::transform::Transform;
 use serde::{Deserialize, Serialize};
 
+pub const EXTENSION: &str = "x-zirbana";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -39,23 +41,24 @@ pub enum Role<'text> {
 
 impl Transform for Role<'_> {
     #[expect(clippy::expect_used, reason = "A role holds text, lists of text, and unit words alone, each of which JSON writes")]
-    fn transform(&mut self, schema: &mut Schema) { schema.insert("x-zirbana".to_owned(), serde_json::to_value(&*self).expect("a role JSON writes")); }
+    fn transform(&mut self, schema: &mut Schema) { schema.insert(EXTENSION.to_owned(), serde_json::to_value(&*self).expect("a role JSON writes")); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 #[expect(clippy::expect_used, reason = "Serde writes a tagged variant as its tag alone or as an object requiring its one tag key")]
-pub fn builder(positional: &'static [&'static str]) -> impl Transform {
-    #[derive(Deserialize)]
-    struct Variant {
-        #[serde(rename = "const")]
-        tag: Option<String>,
-        required: Option<(String,)>,
-    }
+pub(crate) fn builder(positional: &'static [&'static str]) -> impl Transform {
     move |schema: &mut Schema| {
-        let Variant { tag, required } = serde_path_to_error::deserialize(schema.as_value()).expect("a variant's tag as text");
-        let tag = tag.or_else(|| required.map(|(key,)| key)).expect("a variant's tag");
+        let tag = schema
+            .get("const")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| match schema.get("required").and_then(serde_json::Value::as_array).map(Vec::as_slice) {
+                Some([value]) => value.as_str(),
+                _ => None,
+            })
+            .expect("a variant's tag")
+            .to_owned();
         let (module, name) = match tag.split_once('.') {
             Some((vendor, name)) => (format!("zirbana/{vendor}"), name),
             None => ("zirbana".to_owned(), tag.as_str()),

@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use core::str::FromStr;
 
-use bytesize::ByteSize;
+use bytesize::{ByteSize, Unit};
 use jiff::{SignedDuration, Span, SpanRelativeTo};
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
@@ -23,13 +23,31 @@ impl Duration {
     pub const fn from_secs(count: NonZero<u32>) -> Self { Self(SignedDuration::from_secs(count.get() as i64)) }
 
     #[must_use]
-    pub fn seconds(self) -> i64 { self.0.as_secs() + i64::from(self.0.subsec_nanos() > 0) }
+    pub const fn from_millis(count: NonZero<u64>) -> Self { Self(SignedDuration::from_millis_i128(count.get() as i128)) }
+
+    #[must_use]
+    pub const fn from_micros(count: NonZero<u64>) -> Self { Self(SignedDuration::from_micros_i128(count.get() as i128)) }
+
+    #[must_use]
+    pub const fn seconds(self) -> i64 { self.0.as_secs().saturating_add((self.0.subsec_nanos() > 0) as i64) }
 }
 
 impl FromStr for Duration {
     type Err = Refusal;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> { length(s, Rule::Duration).map(Self) }
+}
+
+impl TryFrom<core::time::Duration> for Duration {
+    type Error = Refusal;
+
+    fn try_from(value: core::time::Duration) -> Result<Self, Refusal> {
+        SignedDuration::try_from(value)
+            .ok()
+            .filter(|duration| duration.is_positive() && duration.subsec_nanos() % 1_000 == 0)
+            .map(Self)
+            .ok_or_else(|| Refusal::Value { rule: Rule::Duration, found: format!("{value:?}") })
+    }
 }
 
 impl From<Duration> for core::time::Duration {
@@ -53,7 +71,7 @@ impl FromStr for Days {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "A size above zero, as bytesize reads text: a count of bytes, or a number and a unit, SI (`'50 MB'`) or IEC (`'8GiB'`).")]
 #[schemars(with = "String")]
 pub struct Size(pub NonZero<u64>);
@@ -63,15 +81,33 @@ impl FromStr for Size {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let refused = || Refusal::Value { rule: Rule::Size, found: s.to_owned() };
-        match s.parse::<ByteSize>() {
-            Ok(ByteSize(u64::MAX)) if s.trim_end_matches(['b', 'B']).trim_end().parse::<u64>() != Ok(u64::MAX) => Err(refused()),
-            Ok(ByteSize(bytes)) => NonZero::new(bytes).map(Self).ok_or_else(refused),
-            Err(_) => Err(refused()),
-        }
+        let written = s.trim_matches([' ', '\t']);
+        let bytes = match written.parse::<ByteSize>().map_err(|_| refused())?.0 {
+            u64::MAX => unsaturated(written).ok_or_else(refused)?,
+            bytes => bytes,
+        };
+        NonZero::new(bytes).map(Self).ok_or_else(refused)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn unsaturated(text: &str) -> Option<u64> {
+    text.parse().ok().or_else(|| {
+        let end = text.bytes().position(|byte| !byte.is_ascii_digit() && byte != b'.').unwrap_or(text.len());
+        let (number, unit) = text.split_at(end);
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        let unit = unit.trim_start_matches([' ', '\t']);
+        let factor = match unit {
+            "" => Unit::Byte,
+            unit => unit.parse::<Unit>().ok()?,
+        }
+        .bytes();
+        let whole = if whole.is_empty() { 0 } else { whole.parse::<u64>().ok()? };
+        let fraction = fraction.bytes().rev().fold(0, |carry, digit| (u64::from(digit - b'0') * factor + carry) / 10);
+        whole.checked_mul(factor)?.checked_add(fraction)
+    })
+}
 
 fn length(text: &str, rule: Rule) -> Result<SignedDuration, Refusal> {
     match text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())) {

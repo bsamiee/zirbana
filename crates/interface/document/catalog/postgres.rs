@@ -4,22 +4,22 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use nonempty_collections::{NEVec, nev};
+use itertools::Itertools;
+use nonempty_collections::{NEBTreeSet, NEVec, nev};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_with::{TryFromInto, serde_as};
+use serde_with::{MapPreventDuplicates, TryFromInto, serde_as};
 use strum::VariantArray;
 
-use crate::wire::ExternallyTagged;
 use crate::catalog::{Service, ServiceMode, Upload};
 use crate::measure::Duration;
 use crate::names::{Folder, Name};
 use crate::process::{Probe, Ready, Signal, Stop};
 use crate::secret::Generated;
-use crate::wire::Tagged;
+use crate::wire::{ExternallyTagged, Tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -115,11 +115,10 @@ pub const POOLER_PORT: NonZero<u16> = NonZero::new(6432).unwrap();
 
 pub(crate) const PORTS: [NonZero<u16>; 2] = [PORT, POOLER_PORT];
 
-
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A request of a PostgreSQL database.")]
 #[serde(deny_unknown_fields)]
 pub struct Postgres {
@@ -128,6 +127,7 @@ pub struct Postgres {
     pub extensions: BTreeSet<Extension>,
     #[schemars(description = "Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     pub settings: BTreeMap<String, Setting> = BTreeMap::new(),
     #[schemars(description = "Wanted structure of the database, written as its folder alone or with the hazards a change may carry.")]
     #[serde_as(deserialize_as = "Option<ExternallyTagged<Structure>>")]
@@ -208,10 +208,6 @@ pub(super) fn ready(port: NonZero<u16>) -> Ready<NonZero<u16>> {
     Ready::Probe { probe, .. }
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("PostgreSQL setting `{0}` is named more than once")]
-pub struct DuplicateSetting(pub String);
-
 pub fn setting_names(settings: &BTreeMap<String, Setting>) -> Result<BTreeMap<String, &Setting>, DuplicateSetting> {
     let mut names = BTreeMap::new();
     settings.iter().try_for_each(|(name, value)| match names.entry(name.to_ascii_lowercase()) {
@@ -279,3 +275,40 @@ ignore_startup_parameters = extra_float_digits
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 pub mod installation;
+
+use installation::DatabaseWorker;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("PostgreSQL setting `{0}` is named more than once")]
+pub struct DuplicateSetting(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{worker} runs in one database per server, requested by {}", databases.iter().format(", "))]
+pub struct WorkerConflict {
+    pub worker: DatabaseWorker,
+    pub databases: NEBTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InstallationError {
+    #[error("{}", .0.iter().format(", "))]
+    Parameters(Box<NEVec<Self>>),
+    #[error(transparent)]
+    DuplicateSetting(#[from] DuplicateSetting),
+    #[error("{}", .0.iter().format(", "))]
+    WorkerOwners(NEVec<WorkerConflict>),
+    #[error("{setting} already belongs to retained database {owner}, but is requested for {requested}")]
+    RetainedOwner { setting: String, owner: String, requested: String },
+    #[error("invalid PostgreSQL configuration entry {}", .0.iter().format_with(", ", |name, write| write(&format_args!("{name:?}"))))]
+    InvalidEntries(NEVec<String>),
+    #[error("PostgreSQL service owns {}", .0.iter().format(", "))]
+    OwnedEntries(NEVec<String>),
+    #[error("{setting} names {configured}, but the extension belongs to {owner}")]
+    ConfiguredOwner { setting: String, configured: String, owner: String },
+    #[error("pgactive requires wal_level=logical")]
+    ActiveWal,
+    #[error("pgactive requires track_commit_timestamp=on")]
+    CommitTimestamp,
+    #[error("pg_squeeze requires wal_level=replica or logical")]
+    SqueezeWal,
+}

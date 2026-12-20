@@ -5,18 +5,17 @@ use std::borrow::Cow;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::provider::incus;
 use crate::contract::{Role, builder};
 use crate::environment::Environment;
 use crate::error::{By, Field, Refusal, Subject};
 use crate::identity::{Id, Kind};
 use crate::local::UserName;
 use crate::names::{Host, VariableName};
-use crate::provider::{aws, azure, digitalocean, google, hostinger};
+use crate::provider::{aws, azure, digitalocean, google, hostinger, incus};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A machine of an environment, and what it runs on.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Role::Builder { name: "machine", module: "zirbana", positional: vec!["id", "capacity"] })]
@@ -30,7 +29,7 @@ pub struct Machine {
     pub server: Option<Server> = None,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A machine a project owns, reached over SSH by a user who holds passwordless sudo there, its key held in the secret store \
     by machine name.")]
 #[serde(deny_unknown_fields)]
@@ -56,15 +55,15 @@ impl Machine {
 
     #[must_use]
     pub fn server_connection(&self) -> Option<ServerConnection<'_>> {
-        let port = Ssh::default_port();
+        let standard = Ssh::default_port();
         let (user, port, private) = match self.server.as_ref()? {
             Server::Existing { user, port, private, .. } => (Cow::Borrowed(user), *port, *private),
-            Server::Droplet { .. } => (Cow::Owned(UserName::default()), port, false),
-            Server::Ec2(aws::Launch { user, private, public_ip, .. }) => (Cow::Borrowed(user), port, *private || *public_ip == Some(false)),
-            Server::Compute(google::Launch { user, private, external_ip, .. }) => (Cow::Borrowed(user), port, *private || !*external_ip),
-            Server::VirtualMachine(azure::Launch { user, private, .. }) => (Cow::Borrowed(user), port, *private),
-            Server::Vps(hostinger::Launch { user, .. }) => (Cow::Borrowed(user), port, false),
-            Server::Incus(incus::Launch { user, private, .. }) => (Cow::Borrowed(user), port, private.unwrap_or(true)),
+            Server::Droplet { .. } => (Cow::Owned(UserName::default()), standard, false),
+            Server::Ec2(aws::Launch { user, private, public_ip, .. }) => (Cow::Borrowed(user), standard, *private || *public_ip == Some(false)),
+            Server::Compute(google::Launch { user, private, external_ip, .. }) => (Cow::Borrowed(user), standard, *private || !*external_ip),
+            Server::VirtualMachine(azure::Launch { user, private, .. }) => (Cow::Borrowed(user), standard, *private),
+            Server::Vps(hostinger::Launch { user, .. }) => (Cow::Borrowed(user), standard, false),
+            Server::Incus(incus::Launch { user, private, .. }) => (Cow::Borrowed(user), standard, private.unwrap_or(true)),
         };
         Some(ServerConnection { user, port, private })
     }
@@ -97,7 +96,7 @@ pub struct ServerConnection<'server> {
     pub private: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(description = "A server that supplies a machine's declared provider capacity.")]
 pub enum Server {
@@ -158,10 +157,10 @@ pub enum ExistingPolicy {
     Resize,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(transform = Role::Builder { name: "retireMachine", module: "zirbana", positional: vec!["machine", "capacity", "providerId"] })]
-pub struct RetireMachine {
+#[schemars(rename = "RetireMachine", transform = Role::Builder { name: "retireMachine", module: "zirbana", positional: vec!["machine", "capacity", "providerId"] })]
+pub struct Retirement {
     pub machine: Id<{ Kind::Machine }>,
     #[schemars(description = "The account and location of the recorded machine.")]
     pub capacity: Capacity,
@@ -179,7 +178,7 @@ pub enum StorageDisposition {
     Delete,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "What a machine runs on: a server a vendor rents, or a machine a project owns.")]
 pub enum Capacity {
     #[serde(rename = "ssh")]
@@ -222,6 +221,21 @@ pub enum ProviderLocation<'machine> {
     Google { project: &'machine str, zone: &'machine str },
     Hostinger { data_center: Option<NonZero<u64>> },
     Incus { endpoint: &'machine incus::Endpoint, project: &'machine str },
+}
+
+impl ProviderLocation<'_> {
+    pub(crate) fn compatible_with(self, other: Self) -> bool {
+        let known = |left: Option<&str>, right: Option<&str>| left.zip(right).is_none_or(|(left, right)| left == right);
+        match (self, other) {
+            (Self::Aws { region, zone }, Self::Aws { region: target, zone: target_zone }) => region == target && known(zone, target_zone),
+            (Self::Azure { subscription, region, zone }, Self::Azure { subscription: account, region: target, zone: target_zone }) =>
+                subscription == account && region.eq_ignore_ascii_case(target) && known(zone, target_zone),
+            (Self::Digitalocean { region }, Self::Digitalocean { region: target }) => known(region, target),
+            (Self::Google { project, zone }, Self::Google { project: account, zone: target }) => project == account && zone == target,
+            (Self::Incus { endpoint, project }, Self::Incus { endpoint: owner, project: account }) => endpoint == owner && project == account,
+            _ => false,
+        }
+    }
 }
 
 impl Capacity {

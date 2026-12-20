@@ -1,25 +1,21 @@
 use core::fmt;
-use core::time::Duration;
 use std::error::Report;
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{self, Termination};
 
 use clap::Parser;
-use clap::builder::ValueParser;
 use clap_verbosity_flag::{Verbosity, WarnLevel};
-use jiff::{Span, SpanRelativeTo};
 use sysexits::ExitCode;
 use tracing_subscriber::EnvFilter;
-use zirbana_deployment::error::{DeploymentError, Operation};
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::ignore_broken_pipe;
 use zirbana_deployment::plan::Target;
-use zirbana_document::error::Refusal;
 use zirbana_document::identity::LOCAL;
 use zirbana_document::names::Name;
 
-use crate::error::CliError;
-use crate::project::{Project, blocked};
+use crate::error::{CliError, Operation};
+use crate::project::{Project, service};
 use crate::{access, backup, delivery, deployment, maintenance, mcp, observe, state};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,7 +23,7 @@ use crate::{access, backup, delivery, deployment, maintenance, mcp, observe, sta
 #[derive(Debug, Parser)]
 #[command(about = "Plan, deploy and operate a backend from one definition", long_about = None)]
 #[command(name = env!("CARGO_BIN_NAME"), version)]
-pub(crate) struct Arguments {
+struct Arguments {
     #[command(subcommand)]
     command: Command,
     #[command(flatten)]
@@ -46,7 +42,7 @@ enum Command {
     Mcp,
     Deliver(delivery::Delivery),
     #[command(subcommand, about = "Collect, query and explore deployment telemetry")]
-    Observe(observe::Observe),
+    Observe(Box<observe::Observe>),
     #[command(about = "Inspect and recover named deployment state")]
     State(state::State),
     #[command(about = "Manage scheduled backups and recover stored data")]
@@ -63,7 +59,7 @@ enum Command {
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct EnvironmentSelection {
-    #[arg(default_value = LOCAL, value_parser = parse_environment, help = "The environment")]
+    #[arg(default_value = LOCAL, help = "The environment")]
     pub(crate) environment: Target,
 }
 
@@ -85,54 +81,52 @@ pub(crate) struct NamedReport {
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
-pub(crate) fn waited(text: &str) -> Result<Duration, jiff::Error> { text.parse::<Span>()?.to_duration(SpanRelativeTo::days_are_24_hours())?.try_into() }
-
-fn parse_environment(value: &str) -> Result<Target, Refusal> {
-    match value {
-        LOCAL => Ok(Target::Local),
-        name => name.parse().map(Target::Named),
-    }
+pub(crate) enum Outcome {
+    Exit(process::ExitCode),
+    Replace { operation: Operation, command: Box<process::Command> },
 }
 
-pub(crate) fn targeted() -> ValueParser { ValueParser::new(parse_environment) }
-
 impl Arguments {
-    fn run(self) -> Result<process::ExitCode, CliError> {
+    fn run(self) -> Result<Outcome, CliError> {
         let Self { command, verbosity, log, project } = self;
         let level = verbosity.tracing_level_filter();
         let filter = EnvFilter::builder().with_default_directive(level.into()).parse(log.unwrap_or_default())?;
-        tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).init();
+        tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).with_ansi(false).init();
         let completed = match command {
-            Command::Mcp => blocked(mcp::serve(&project)),
+            Command::Mcp => service(tokio::task::LocalSet::new().run_until(mcp::serve(&project))),
             Command::Deliver(delivery) => delivery.run(&project),
             Command::Observe(command) => command.run(&project),
             Command::State(state) => state.run(&project),
-            Command::Backup(command) => command.run(&project),
-            Command::Access(command) => return command.run(&project),
+            Command::Backup(command) => return command.run(&project),
+            Command::Access(command) => return command.run(&project).map(Outcome::Exit),
             Command::Deployment(command) => command.run(&project),
             Command::Maintenance(command) => command.run(&project),
             Command::Metrics(command) => command.run(&project),
         };
-        completed.map(Termination::report)
+        completed.map(|()| Outcome::Exit(process::ExitCode::SUCCESS))
     }
 }
 
 pub(crate) fn main() -> process::ExitCode {
-    let status = match Arguments::try_parse().map(|arguments| match arguments.run() {
-        Err(CliError::Deployment(DeploymentError::Regroup(mut command))) =>
-            Err(DeploymentError::Io { operation: Operation::Regroup, source: command.exec() }.into()),
+    let outcome = Arguments::try_parse().map(|arguments| match arguments.run() {
+        Err(CliError::Deployment(DeploymentError::Regroup(command))) => Ok(Outcome::Replace { operation: Operation::Regroup, command }),
         other => other,
+    });
+    match outcome.map(|result| {
+        result.and_then(|outcome| match outcome {
+            Outcome::Exit(code) => Ok(code),
+            Outcome::Replace { operation, mut command } => Err(CliError::Io { operation, source: command.exec() }),
+        })
     }) {
-        Ok(Ok(exit)) => return exit,
+        Ok(Ok(exit)) => exit,
         Ok(Err(error)) => {
             let recovery = fmt::from_fn(|out| match error.recovery() {
                 Some(action) => write!(out, "\nnext: {action}"),
                 None => Ok(()),
             });
-            writeln!(io::stderr(), "error: {}{recovery}", Report::new(&error)).map(|()| ExitCode::from(error))
+            writeln!(io::stderr(), "error: {}{recovery}", Report::new(&error)).map(|()| ExitCode::from(error)).unwrap_or_else(ExitCode::from).report()
         }
-        Err(error) if error.use_stderr() => error.print().map(|()| ExitCode::Usage),
-        Err(help) => ignore_broken_pipe(help.print()).map(|()| ExitCode::Ok),
-    };
-    status.unwrap_or_else(ExitCode::from).report()
+        Err(error) if error.use_stderr() => error.print().map_or_else(ExitCode::from, |()| ExitCode::Usage).report(),
+        Err(help) => ignore_broken_pipe(help.print()).map_or_else(ExitCode::from, |()| ExitCode::Ok).report(),
+    }
 }

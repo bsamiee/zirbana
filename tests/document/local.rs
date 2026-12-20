@@ -6,7 +6,9 @@ use nonempty_collections::{nebts, nev};
 use oci_spec::distribution::Reference;
 use rstest::rstest;
 use zirbana_document::catalog::MemberOverride;
-use zirbana_document::error::{By, DocumentError, Field, Refusal, Rule, Subject};
+use zirbana_document::definition::Project;
+use zirbana_document::definition::DocumentError;
+use zirbana_document::error::{By, Field, Refusal, Rule, Subject};
 use zirbana_document::host::Scope;
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::local::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program};
@@ -121,7 +123,13 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
     })
 )]
 fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] fields: &str, #[case] want: fn() -> Result<Local, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    assert_eq!(decode(&with_local(fields))?.local, want()?, "local: {fields}");
+    let document = decode(&with_local(fields))?;
+    let want = want()?;
+    assert_eq!(document.local, want, "local: {fields}");
+    let mut serialized = Vec::new();
+    document.write_json(&mut serialized)?;
+    let restored = Project::from_json(&serialized)?;
+    assert_eq!(restored.document().local, want, "local: {fields}");
     Ok(())
 }
 
@@ -201,6 +209,7 @@ fn invalid_daemon_policy_reports_what_it_rejected(#[case] keep: &str, #[case] pa
 #[case::backslash("sy\\nc")]
 #[case::question_mark("sy?nc")]
 #[case::name_of_256_bytes("a".repeat(256))]
+#[case::multibyte_name_over_the_byte_limit("é".repeat(128))]
 #[case::path_with_a_name_of_256_bytes(format!("/opt/{}", "a".repeat(256)))]
 #[case::path_of_1024_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(255)))]
 fn program_a_supervisor_refuses_is_refused_as_written(#[case] text: String) {
@@ -208,19 +217,21 @@ fn program_a_supervisor_refuses_is_refused_as_written(#[case] text: String) {
 }
 
 #[rstest]
-#[case::name_of_255_bytes("a".repeat(255), |program: &Program| program.bare().is_some())]
-#[case::name_with_a_space_a_percent_a_dollar_and_inner_marks("my sync%$x-y@z", |program: &Program| program.bare().is_some())]
-#[case::path_of_1023_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(254)), |program: &Program| program.bare().is_none())]
-#[case::path_through_a_parent_to_a_name_after_a_dash("/opt/my app/../bin/-sync", |program: &Program| program.bare().is_none())]
-fn program_within_every_limit_decodes_to_its_form(#[case] text: String, #[case] form: fn(&Program) -> bool) -> Result<(), Refusal> {
+#[case::name_of_255_bytes("a".repeat(255), true)]
+#[case::unicode_name_of_255_bytes(format!("{}a", "é".repeat(127)), true)]
+#[case::quoted_command_metacharacters("my sync%$x-y@z", true)]
+#[case::path_of_1023_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(254)), false)]
+#[case::path_through_a_parent_to_a_name_after_a_dash("/opt/my app/../bin/-sync", false)]
+fn accepted_program_preserves_native_command_text(#[case] text: String, #[case] bare: bool) -> Result<(), Refusal> {
     let program = text.parse::<Program>()?;
-    assert_eq!((form(&program), program.as_ref()), (true, text.as_str()), "program {text:?}");
+    assert_eq!((program.bare(), program.as_ref()), (bare.then_some(text.as_str()), text.as_str()), "program {text:?}");
     Ok(())
 }
 
 #[rstest]
 #[case::a_microsecond_past_a_second("1s 1us", 2)]
 #[case::a_microsecond_short_of_a_second("999999us", 1)]
+#[case::exactly_one_second("1s", 1)]
 #[case::largest("1043497w 7304484d 175307616h 10518456960m 631107417600s 631107417600000ms 631107417600000000us 9223372036854775000ns", 4_426_974_863_237)]
 fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i64) -> Result<(), DocumentError> {
     let daemon = decode(&with_keep(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#)))?.local.daemons.into_iter().next();

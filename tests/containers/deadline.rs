@@ -1,31 +1,21 @@
 use core::assert_matches;
 
-use bollard_stubs::models::ContainerSummary;
+use bollard::models::ContainerSummary;
 use jiff::{SignedDuration, Span, Timestamp};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use zirbana_docker::deadline::{Record, renewal};
-use zirbana_docker::error::DockerError;
+use zirbana_docker::DockerError;
 use zirbana_docker::project::Label;
 use zirbana_document::error::{Refusal, Rule};
+
+use super::Failure;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const RECORD: Record = Record { deadline: Timestamp::constant(1_795_514_400, 0), accepted: 12 };
 
 const NOW: Timestamp = Timestamp::constant(1_795_512_600, 0);
-
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error(transparent)]
-    Time(#[from] jiff::Error),
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -83,7 +73,7 @@ async fn a_missing_deadline_record_differs_from_an_unreadable_existing_record() 
     let text = r#"{"deadline":"2026-11-26T10:00:00Z","accepted":13}"#;
     fs_err::write(&file, text)?;
     assert_eq!(zirbana_docker::deadline::held(&file).await?, recorded(Some(("2026-11-26T10:00:00Z", 13)))?);
-    fs_err::write(&file, text.replace("13", "\"13\""))?;
+    fs_err::write(&file, r#"{"deadline":"2026-11-26T10:00:00Z","accepted":"13"}"#)?;
     assert_matches!(zirbana_docker::deadline::held(&file).await,
         Err(DockerError::Unread { file: path, source }) if path == file && source.path().to_string() == "accepted");
     Ok(())
@@ -93,7 +83,7 @@ async fn a_missing_deadline_record_differs_from_an_unreadable_existing_record() 
 
 proptest! {
     #[test]
-    fn renewal_is_written_whenever_it_moves_the_deadline_later(
+    fn new_connections_update_the_watermark_and_never_shorten_the_deadline(
         (second, nanosecond, nanoseconds, moved) in (
             -1_000_000_000_i64..=2_000_000_000,
             0_i32..1_000_000_000,
@@ -107,9 +97,10 @@ proptest! {
         let span = SignedDuration::from_nanos_i128(nanoseconds);
         let later = deadline.checked_add(SignedDuration::from_nanos_i128(moved))?;
         let (now, labelled) = (later.checked_sub(span)?, container(&[(Label::Time, Span::try_from(span)?.to_string().as_str())]));
-        let [held, written] = [deadline, later].map(|deadline| Record { deadline, accepted: 0 });
-        let want = (moved > 0).then_some(Record { deadline: later, accepted: 1 });
-        prop_assert_eq!(renewal(Some(&held), &labelled, Some(1), now)?, want, "deadline {}, now {}, time {}ns", deadline, now, nanoseconds);
-        prop_assert_eq!(renewal(Some(&written), &labelled, Some(1), now)?, None, "a second renewal of {} at {}", later, now);
+        let held = Record { deadline, accepted: 0 };
+        let written = Record { deadline: deadline.max(later), accepted: 1 };
+        let next = renewal(Some(&held), &labelled, Some(1), now)?;
+        prop_assert_eq!(next.as_ref(), Some(&written), "deadline {}, now {}, time {}ns", deadline, now, nanoseconds);
+        prop_assert_eq!(renewal(Some(&written), &labelled, Some(1), now)?, None, "a second sweep at {} with {} already recorded", now, written.deadline);
     }
 }

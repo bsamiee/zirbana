@@ -1,14 +1,15 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
+use core::error::Error;
 
 use jiff::SignedDuration;
 use rstest::rstest;
 use zirbana_deployment::shares::worked;
-use zirbana_document::error::Refusal;
-use zirbana_document::identity::Owner;
+use zirbana_document::error::{Refusal, Subject};
+use zirbana_document::identity::{Id, Owner};
 use zirbana_document::names::Name;
-use zirbana_shares::error::SharesError;
+use zirbana_plan::services;
+use zirbana_shares::error::ShareFailure;
 use zirbana_shares::postgres::{Capacity, Change, Database, DatabaseStructure, Desired, Home, Login, Observed, Role, Row, Server, Work, plan};
 
 use super::postgres::{CAPACITY, owner, requested, server};
@@ -40,13 +41,13 @@ fn database_work(wanted: [Row; 3]) -> Vec<Change> {
 fn declaration() -> Result<(Vec<Row>, BTreeMap<String, usize>), Refusal> {
     let [transcoded, uploads] = ["transcoded", "uploads"].map(Name::try_new);
     let queues = [
-        zirbana_plan::shares::Work {
+        services::Work {
             name: Owner::Backend { name: transcoded? },
-            home: zirbana_plan::shares::Home::Here { retention: "1d".parse()?, senders: BTreeMap::from([(Owner::App { app: "app:media".parse()?, key: "transcodeJobs".parse()? }, 2)]) },
+            home: services::Home::Here { retention: "1d".parse()?, senders: BTreeMap::from([(Owner::App { app: Id::parse_name("media")?, key: "transcodeJobs".parse()? }, 2)]) },
         },
-        zirbana_plan::shares::Work { name: Owner::Backend { name: uploads? }, home: zirbana_plan::shares::Home::There("app:media".parse()?) },
+        services::Work { name: Owner::Backend { name: uploads? }, home: services::Home::There(Id::parse_name("media")?) },
     ];
-    let streams = [zirbana_plan::shares::Work { name: Owner::App { app: "app:api".parse()?, key: "events".parse()? }, home: zirbana_plan::shares::Home::There("app:api".parse()?) }];
+    let streams = [services::Work { name: Owner::App { app: Id::parse_name("api")?, key: "events".parse()? }, home: services::Home::There(Id::parse_name("api")?) }];
     Ok(worked(&queues.into(), &streams.into()))
 }
 
@@ -57,7 +58,7 @@ fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use
     assert_eq!(sender_replicas, [(SENDER.to_owned(), 2)].into(), "the sender's process demand travels with its database role");
     let wanted = Desired { work: &work, sender_replicas: &sender_replicas, ..requested(&owner, DATABASE) };
     let observed = server(Capacity { max_connections: 18, ..CAPACITY });
-    let got = plan(&[wanted], &observed, None, NonZero::<usize>::MIN).map_err(SharesError::Refused)?;
+    let got = plan(&[wanted], &observed, None, NonZero::<usize>::MIN, &Subject::Local).map_err(ShareFailure::Refused)?;
     let roles = [(DATABASE, 4), (MOVER, 4), ("api_db_read", 3), (SENDER, 2)]
         .into_iter()
         .flat_map(|(role, connections)| [Change::CreateRole { role: role.to_owned() }, Change::Limit { role: role.to_owned(), connections }]);
@@ -87,12 +88,20 @@ fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use
 ])]
 #[case::schema_behind_the_workers_version(|work: Work| Some(Work { current: false, ..work }), vec![Change::Install { database: DATABASE.to_owned(), mover: MOVER.to_owned() }])]
 #[case::receiver_use_revoked(|work: Work| Some(Work { used: false, ..work }), vec![Change::Use { database: DATABASE.to_owned(), role: DATABASE.to_owned() }])]
-#[case::sender_grant_revoked(|work: Work| Some(Work { senders: BTreeSet::new(), ..work }), vec![Change::Send { database: DATABASE.to_owned(), role: SENDER.to_owned() }])]
+#[case::sender_grant_revoked(|work: Work| Some(Work { senders: BTreeSet::new(), sender_grants: BTreeSet::new(), ..work }), vec![
+    Change::Send { database: DATABASE.to_owned(), role: SENDER.to_owned() }
+])]
+#[case::an_old_sender_keeps_a_grant_while_the_current_sender_loses_its_grant(|work: Work| Some(Work {
+    senders: ["media_legacy".to_owned()].into(), sender_grants: ["media_legacy".to_owned()].into(), ..work
+}), vec![
+    Change::RevokeSend { database: DATABASE.to_owned(), role: "media_legacy".to_owned() },
+    Change::Send { database: DATABASE.to_owned(), role: SENDER.to_owned() }
+])]
 fn work_schema_drift_is_repaired_at_the_affected_row_or_grant(#[case] edit: fn(Work) -> Option<Work>, #[case] expected: Vec<Change>) -> Result<(), Box<dyn Error>> {
     let owner = owner("api")?;
     let (work, sender_replicas) = (rows(), BTreeMap::from([(SENDER.to_owned(), 2)]));
     let wanted = Desired { work: &work, sender_replicas: &sender_replicas, ..requested(&owner, DATABASE) };
-    let held = Work { current: true, rows: work.iter().cloned().collect(), used: true, senders: BTreeSet::from([SENDER.to_owned()]) };
+    let held = Work { current: true, rows: work.iter().cloned().collect(), used: true, senders: BTreeSet::from([SENDER.to_owned()]), sender_grants: BTreeSet::from([SENDER.to_owned()]) };
     let passed = |connections| Role { login: Login::Passed, connections: Some(connections) };
     let observed = Server {
         shares: [
@@ -116,7 +125,7 @@ fn work_schema_drift_is_repaired_at_the_affected_row_or_grant(#[case] edit: fn(W
         .into(),
         ..server(Capacity { max_connections: 18, ..CAPACITY })
     };
-    let got = plan(&[wanted], &observed, None, NonZero::<usize>::MIN).map_err(SharesError::Refused)?;
+    let got = plan(&[wanted], &observed, None, NonZero::<usize>::MIN, &Subject::Local).map_err(ShareFailure::Refused)?;
     assert_eq!(got.steps, expected, "{observed:?}");
     Ok(())
 }
@@ -125,10 +134,7 @@ fn replace_home(work: Work, name: &str, replacement: Home) -> Work {
     let rows = work
         .rows
         .into_iter()
-        .map(|row| match row.name == name {
-            true => Row { home: replacement.clone(), ..row },
-            false => row,
-        })
+        .map(|row| if row.name == name { Row { home: replacement.clone(), ..row } } else { row })
         .collect();
     Work { rows, ..work }
 }

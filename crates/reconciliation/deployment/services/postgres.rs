@@ -1,23 +1,27 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::ExecConfig;
+use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use hmac_sha256::Hash;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use secrecy::SecretString;
 use zirbana_docker::archive::{read, written};
 use zirbana_docker::container::Wanted;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::rollout::{ProjectObservation, same_revision};
 use zirbana_document::catalog::postgres::{USER, VOLUME};
 use zirbana_document::catalog::{Member, Service, Upload, major};
+use zirbana_document::process::Ready;
 use zirbana_shares::postgres::MAINTENANCE;
-use zirbana_shares::postgres::configuration::{Changes, LOADED, OBSERVE, RELOAD};
+use zirbana_shares::postgres::configuration::{Changes, LOADED, OBSERVE, RELOAD, ServerSettings, render};
+use zirbana_shares::postgres::server::Address;
 
-use crate::error::DriverError;
+use crate::DriverError;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -25,13 +29,14 @@ pub(crate) const CONFIG: &str = "/etc/zirbana.conf";
 
 pub(crate) async fn changes(docker: &Docker, id: &str, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<Changes, DriverError> {
     let answer = docker.output(id, command("postgres", OBSERVE)).await?;
-    Ok(Changes::plan(&answer, id, desired, expected)?)
+    Ok(ServerSettings::read(&answer)?.plan(id, desired, expected)?)
 }
 
 pub(crate) struct Reload {
     name: String,
     id: String,
     bytes: Vec<u8>,
+    drain: Option<(NonZero<u16>, SecretString)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,18 +49,30 @@ struct ConfigurationRollback {
 
 impl Reload {
     pub(super) async fn apply(self, docker: &Docker) -> Result<(), DriverError> {
-        let Self { name, id, bytes } = self;
+        let Self { name, id, bytes, drain } = self;
+        let reconnect = async || {
+            OptionFuture::from(drain.as_ref().map(|(port, password)| {
+                crate::shares::with_pooler(docker, *port, password, async |port, password| {
+                    Ok::<_, DriverError>(zirbana_shares::postgres::pooler::reconnect(port, password, None).await?)
+                })
+            })).await.transpose().map(drop)
+        };
         let active = docker.inspect_container(&name, None).await?;
         let current = active.id.ok_or_else(|| io::Error::other(format!("missing PostgreSQL container identity for {name}")))?;
         let previous = read(docker, &current, CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing {CONFIG} for {name}")))?;
         if current != id {
             let loaded = docker.output(&current, command("postgres", LOADED)).await?;
-            return (previous == bytes && loaded.trim_ascii() == b"t")
+            (previous == bytes && loaded.trim_ascii() == b"t")
                 .then_some(())
-                .ok_or_else(|| io::Error::other(format!("replacement PostgreSQL container {current} does not hold the planned configuration of {name}")).into());
+                .ok_or_else(|| io::Error::other(format!("replacement PostgreSQL container {current} does not hold the planned configuration of {name}")))?;
+            return reconnect().await;
         }
         written(docker, &id, CONFIG, USER, &bytes).await?;
-        match reload(docker, &id).await {
+        let applied = async {
+            reload(docker, &id).await?;
+            reconnect().await
+        }.await;
+        match applied {
             result @ Ok(()) => result,
             Err(source) => {
                 let rollback = async {
@@ -96,13 +113,7 @@ pub(super) fn startup(server: &mut Service) {
 
 fn file(settings: &BTreeMap<String, String>) -> Vec<u8> {
     let release = major(Member::Postgres);
-    let parameters = settings.iter().format_with("", |(name, value), output| {
-        let literal = value.replace('\\', "\\\\").replace('\'', "''").replace('\n', "\\n").replace('\r', "\\r");
-        output(&format_args!("{name} = '{literal}'\n"))
-    });
-    let body = format!("include_if_exists = '{VOLUME}/{release}/docker/postgresql.conf'\n{parameters}");
-    let revision = hex::encode(Hash::hash(body.as_bytes()));
-    format!("{body}zirbana.revision = '{revision}'\n").into_bytes()
+    render(&format!("{VOLUME}/{release}/docker/postgresql.conf"), settings)
 }
 
 fn command(database: &str, query: &str) -> ExecConfig {
@@ -119,15 +130,18 @@ pub(super) async fn database_identity(docker: &Docker, unit: &str, database: &st
 
 async fn reload(docker: &Docker, id: &str) -> Result<(), DriverError> {
     docker.output(id, command("postgres", RELOAD)).await?;
-    let mut delays = ExponentialBuilder::default().build();
-    loop {
-        let answer = docker.output(id, command("postgres", LOADED)).await?;
-        match answer.trim_ascii() {
-            b"t" => return Ok(()),
-            b"f" if let Some(delay) = delays.next() => tokio::time::sleep(delay).await,
-            _ => return Err(io::Error::other(format!("PostgreSQL {id} did not load {CONFIG}")).into()),
+    let missing = || DriverError::from(io::Error::other(format!("PostgreSQL {id} did not load {CONFIG}")));
+    tokio::time::timeout(Duration::from(Ready::within()), async {
+        let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
+        loop {
+            let answer = docker.output(id, command("postgres", LOADED)).await?;
+            match answer.trim_ascii() {
+                b"t" => return Ok(()),
+                b"f" if let Some(delay) = delays.next() => tokio::time::sleep(delay).await,
+                _ => return Err(missing()),
+            }
         }
-    }
+    }).await.map_err(|_| missing())?
 }
 
 fn identity(unit: &str, expected: Option<u64>, actual: u64) -> Result<(), DriverError> {
@@ -148,26 +162,29 @@ pub(super) async fn configure(
     docker: &Docker,
     groups: &mut [NEVec<Wanted>],
     observed: &mut ProjectObservation,
-    mut servers: BTreeMap<String, (BTreeMap<String, String>, Option<u64>)>,
+    mut servers: BTreeMap<String, (BTreeMap<String, String>, Option<u64>, Address<'_>)>,
     bound: NonZero<usize>,
 ) -> Result<Vec<Reload>, NEVec<DriverError>> {
     let existing = observed.containers.iter().filter_map(|held| Some((held.name.as_deref()?.trim_start_matches('/'), held))).collect::<BTreeMap<_, _>>();
     let managed = groups.iter_mut().filter_map(|group| {
         let row = group.first_mut();
-        let (desired, expected) = servers.remove(&row.name)?;
+        let (desired, expected, pooler) = servers.remove(&row.name)?;
         let bytes = file(&desired);
         row.uploads.push(upload(bytes.clone()));
         let held = existing.get(row.name.as_str()).filter(|held| expected.is_some() || same_revision(row, held))?;
-        Some((&row.name, held.id.as_ref()?, held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true)), desired, expected, bytes))
+        Some((&row.name, held.id.as_ref()?, held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true)), desired, expected, bytes, pooler))
     });
     let (observations, failures): (Vec<_>, Vec<_>) = stream::iter(managed)
-        .map(async |(name, id, running, desired, expected, bytes)| {
+        .map(async |(name, id, running, desired, expected, bytes, pooler)| {
             if !running {
                 return Ok((Some(id.clone()), None));
             }
             let changes = changes(docker, id, &desired, expected).await?;
             let restart = !changes.restart.is_empty();
-            let reload = (!restart && (!changes.loaded || !changes.reload.is_empty())).then(|| Reload { name: name.clone(), id: id.clone(), bytes });
+            let reload = (!restart && (!changes.loaded || !changes.reload.is_empty())).then(|| {
+                let drain = (!changes.reconnect.is_empty()).then(|| (pooler.pooler, pooler.password.clone()));
+                Reload { name: name.clone(), id: id.clone(), bytes, drain }
+            });
             Ok::<_, DriverError>((restart.then(|| id.clone()), reload))
         })
         .buffered(bound.get())

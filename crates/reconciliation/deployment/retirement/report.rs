@@ -83,7 +83,7 @@ pub enum Stage {
 pub enum Effect {
     Docker(Removal),
     Machine(ProviderImpact),
-    Dns { publication: DnsRetirement, records: BTreeSet<RecordSet> },
+    Dns { publication: Box<DnsRetirement>, records: BTreeSet<RecordSet> },
     Recover(OperationId),
 }
 

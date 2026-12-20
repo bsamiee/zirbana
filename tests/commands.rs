@@ -9,16 +9,17 @@ mod unlock;
 
 use core::time::Duration;
 use std::fs::File;
-use std::io::{self, ErrorKind, Seek};
+use std::io::{self, BufRead, ErrorKind, Read, Seek};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
+use std::time::Instant;
 
 use rustix::process::{Pid, Signal, kill_process_group};
+use serde_json::Value;
 use tempfile::TempDir;
-use tokio::time::Instant;
 
 // --- [PROCESSES] -----------------------------------------------------------------------
 
@@ -42,9 +43,10 @@ impl Process {
 
     fn captured(command: &mut Command) -> io::Result<Output> { Self::start(command, Some(tempfile::tempfile()?))?.output() }
 
-    fn session(command: &mut Command) -> io::Result<Self> { Self::spawn(command, Some(tempfile::tempfile()?), false, true) }
-
-    fn detached(command: &mut Command) -> io::Result<Self> { Self::spawn(command, None, false, false) }
+    fn session(command: &mut Command, stdout: Option<File>) -> io::Result<Self> {
+        let capture_errors = stdout.is_some();
+        Self::spawn(command, stdout, false, capture_errors)
+    }
 
     fn spawn(command: &mut Command, stdout: Option<File>, grouped: bool, capture_errors: bool) -> io::Result<Self> {
         let stderr = capture_errors.then(tempfile::tempfile).transpose()?;
@@ -69,7 +71,7 @@ impl Process {
         let read = |file: &mut File| -> io::Result<Vec<u8>> {
             file.rewind()?;
             let mut bytes = Vec::new();
-            io::copy(file, &mut bytes)?;
+            file.read_to_end(&mut bytes)?;
             Ok(bytes)
         };
         let stdout = self.stdout.as_mut().map(read).transpose()?.unwrap_or_default();
@@ -119,6 +121,7 @@ fn engine(home: &Path) -> Command {
         .env("HOME", home)
         .env("DOCKER_HOST", format!("unix://{}", home.join("docker.sock").display()))
         .env_remove("DOCKER_CONTEXT")
+        .env_remove("ZIRBANA_DIR")
         .env_remove("ZIRBANA_LOG")
         .env_remove("ZIRBANA_STARTED")
         .stdin(Stdio::null());
@@ -132,6 +135,14 @@ fn bounded(connection: UnixStream) -> io::Result<UnixStream> {
     connection.set_read_timeout(Some(DEADLINE))?;
     connection.set_write_timeout(Some(DEADLINE))?;
     Ok(connection)
+}
+
+fn receive(reader: &mut impl BufRead) -> io::Result<Value> {
+    let mut line = String::new();
+    match reader.read_line(&mut line)? {
+        0 => Err(ErrorKind::UnexpectedEof.into()),
+        _ => serde_json::from_str(&line).map_err(io::Error::other),
+    }
 }
 
 fn accepted(listener: &UnixListener) -> io::Result<UnixStream> {

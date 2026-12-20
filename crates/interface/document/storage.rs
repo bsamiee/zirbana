@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::contract::Role;
 use crate::measure::Duration;
@@ -38,6 +39,14 @@ impl Bucket {
     pub const S3_SECRET_KEY: &'static str = "S3_SECRET_ACCESS_KEY";
     pub const S3_SESSION_TOKEN: &'static str = "S3_SESSION_TOKEN";
     pub const S3_CREDENTIAL: &'static [&'static [&'static str]] = &[&[Self::S3_ACCESS_KEY, Self::S3_SECRET_KEY]];
+
+    #[must_use]
+    pub const fn supports_conditional_writes(&self) -> bool {
+        match self {
+            Self::Aws(_) | Self::Cloudflare(_) | Self::Compatible(_) => true,
+            Self::Backblaze(_) => false,
+        }
+    }
 
     #[must_use]
     pub fn name(&self) -> &str {
@@ -89,7 +98,10 @@ impl Bucket {
             && match (self, other) {
                 (Self::Backblaze(_), Self::Backblaze(_)) | (Self::Aws(_), Self::Aws(_)) => true,
                 (Self::Cloudflare(left), Self::Cloudflare(right)) => left.credential == right.credential,
-                (Self::Compatible(left), Self::Compatible(right)) => left.endpoint.trim_end_matches('/') == right.endpoint.trim_end_matches('/'),
+                (Self::Compatible(left), Self::Compatible(right)) =>
+                    left.endpoint.origin() == right.endpoint.origin()
+                        && left.endpoint.path().trim_end_matches('/') == right.endpoint.path().trim_end_matches('/')
+                        && left.endpoint.query() == right.endpoint.query(),
                 _ => false,
             }
     }
@@ -111,7 +123,7 @@ pub struct AwsBucket {
 #[schemars(rename = "S3Compatible")]
 pub struct CompatibleBucket {
     pub bucket: String,
-    pub endpoint: String,
+    pub endpoint: Url,
     pub region: String,
     #[schemars(description = "Prefix for this bucket's S3 credentials.")]
     pub credential: Option<VariableName> = None,

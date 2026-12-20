@@ -1,24 +1,25 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
+use microlp::TerminationReason;
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
 use zirbana_document::application::App;
 use zirbana_document::catalog::{Member, MemberOverride, interface};
 use zirbana_document::category::{Category, Served};
 use zirbana_document::definition::Document;
-use zirbana_document::environment::{Environment, On, Place, Route, Scheduling, Target, answered};
+use zirbana_document::environment::{Environment, On, Place, Route, RouteAddress, Scheduling, Target};
 use zirbana_document::error::{By, Field, Refusal, Row, Subject, grouped, repeated};
 use zirbana_document::host::{Os, Scope};
 use zirbana_document::identity::{Id, Kind, ProcessReference, Thing, ZoneId};
 use zirbana_document::names::{Domain, Name};
 
-use crate::instances::{Hosting, Placed, collisions, instances};
 use crate::keep::kept;
 use crate::network::{PrivatePath, Routes};
-use crate::processes::{Run, processes};
-use crate::resources::{Resources, split, twice};
-use crate::shares::requested;
+use crate::resources::{Resources, Run, processes, twice};
+use crate::scheduling::{Compute, Workload};
+use crate::services::{Placed, collisions, connection_copies, instances, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -26,7 +27,14 @@ use crate::shares::requested;
 pub struct Routed {
     pub zone: ZoneId,
     pub subdomain: Option<Domain>,
+    pub fqdn: Domain,
     pub route: Route,
+}
+
+impl Routed {
+    fn resolve(environment: &Environment, route: Route) -> Result<Option<Self>, Refusal> {
+        environment.route_address(&route).map(|address| address.map(|RouteAddress { zone, subdomain, fqdn }| Self { zone, subdomain, fqdn, route }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,21 +45,24 @@ pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id
     pub ingress: Option<Id<{ Kind::Machine }>>,
     pub(super) private_paths: Routes,
     pub(super) pending_disk: BTreeSet<Name>,
+    pub(super) demands: BTreeMap<Workload, (Compute, u64)>,
+    pub(super) termination: Option<TerminationReason>,
 }
 
-impl<M, P> Placement<M, P> {
+impl<Machines, Processes> Placement<Machines, Processes> {
     #[must_use]
     pub const fn paths(&self) -> &Routes { &self.private_paths }
 
     #[must_use]
-    pub const fn pending_disk(&self) -> &BTreeSet<Name> { &self.pending_disk }
+    pub const fn termination(&self) -> Option<TerminationReason> { self.termination }
 
     #[must_use]
-    pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.private_paths.path(source, destination) }
+    pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.private_paths.between(source, destination).first() }
+    pub fn paths_between(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> core::slice::Iter<'_, PrivatePath> { self.private_paths.between(source, destination).iter() }
 }
 
 impl Placement {
-    pub fn runs_on<'a>(&'a self, machine: &'a Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'a Run, NonZero<usize>)> {
+    pub fn runs_on<'placement>(&'placement self, machine: &'placement Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'placement Run, NonZero<usize>)> {
         self.processes.iter().filter_map(move |run| Some((run, *run.on.get(machine)?)))
     }
 }
@@ -73,7 +84,7 @@ impl Candidates {
     pub fn count(&self) -> usize {
         match self.replicas {
             Replicas::Every => self.machines.len().get(),
-            Replicas::Count(count) => usize::from(count.get()),
+            Replicas::Count(count) => NonZero::<usize>::from(count).get(),
         }
     }
 }
@@ -81,44 +92,54 @@ impl Candidates {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
-    fn routes<'document>(document: &'document Document, environment: &'document Environment) -> (Vec<Routed>, impl Iterator<Item = Refusal>) {
-        let Document { apps, environments, .. } = document;
-        let key = |stated: &Routed| Subject::from(Row::Route { zone: stated.zone.clone(), subdomain: stated.subdomain.clone(), path: None });
-        let address = |of: &Environment, route: Route| match answered(of, &route) {
-            Ok(name) => (name.map(|(zone, subdomain)| Routed { zone, subdomain, route }), Vec::new()),
-            Err(refused) => (None, vec![refused]),
-        };
-        let hosted = |of: &Environment| {
-            let ported = runs(apps, of).into_iter().filter_map(|app| match &app.processes.iter().filter(|(_, process)| process.serving_port().is_some()).collect::<Vec<_>>() {
-                [(process, _)] => Some(Route { target: Target::Process(ProcessReference { app: app.id.clone(), process: (*process).clone() }), .. }),
-                [] | [_, _, ..] => None,
+    fn routes(document: &Document, environment: &Environment) -> (Vec<Routed>, Vec<Refusal>) {
+        let host = |route: &Routed| (route.route.visibility, route.fqdn.clone());
+        let key = |route: &Routed| Subject::from(Row::Route { zone: route.zone.clone(), subdomain: route.subdomain.clone(), path: None });
+        let hosted = |scope: &Environment| {
+            let implicit = runs(&document.apps, scope).into_iter().filter_map(|app| {
+                let (process, _) = app.processes().filter(|(_, process)| app.serving_port(process).is_some()).exactly_one().ok()?;
+                Some(Route { target: Target::Process(ProcessReference { app: app.id.clone(), process: process.clone() }), .. })
             });
-            let (mut stated, mut unstated) = split(of.routes.iter().cloned().map(|route| address(of, route)));
-            let addressed = stated.iter().map(key).collect::<BTreeSet<_>>();
-            let (derived, underived) = split(ported.map(|route| {
-                let (at, refused) = address(of, route);
-                (at.filter(|held| !addressed.contains(&key(held))), refused)
-            }));
-            let duplicates = repeated(derived.iter().filter_map(|routed| match &routed.route.target {
-                Target::Process(reference) => Some((key(routed), Subject::Process(reference.clone()))),
-                Target::Container(_) | Target::Identity => None,
-            }))
-            .into_iter()
-            .map(|(subject, by)| Refusal::Duplicate { subject, by });
-            let held = iter::chain(addressed, derived.iter().map(key)).collect::<BTreeSet<_>>();
-            unstated.extend(underived.into_iter().chain(duplicates));
-            stated.extend(derived);
-            (held, stated, unstated)
+            let resolve = |route| Routed::resolve(scope, route);
+            let (stated, refused): (Vec<_>, Vec<_>) = scope.routes.iter().cloned().map(resolve).partition_result();
+            let stated = stated.into_iter().flatten().collect::<Vec<_>>();
+            let hosts = stated.iter().map(|route| &route.fqdn).collect::<BTreeSet<_>>();
+            let (derived, faults): (Vec<_>, Vec<_>) = implicit.map(resolve).partition_result();
+            let derived = derived.into_iter().flatten().filter(|route| !hosts.contains(&route.fqdn)).collect::<Vec<_>>();
+            (stated, derived, refused.into_iter().chain(faults))
         };
+        let (stated, derived, refused) = hosted(environment);
+        let derived_conflicts = repeated(derived.iter().filter_map(|route| match &route.route.target {
+            Target::Process(reference) => Some((host(route), Subject::Process(reference.clone()))),
+            Target::Container(_) | Target::Identity => None,
+        }));
+        let route_path = |route: &Routed| route.route.path.clone().filter(|path| *path != zirbana_document::process::HttpPath::from_static("/"));
+        let explicit = grouped::<_, _, Vec<_>>(stated.iter().map(|route| ((host(route), route_path(route)), [route])));
+        let explicit_conflicts = explicit.into_iter().filter_map(|((domain, path), routes)| {
+            let [first, _second, ..] = routes.as_slice() else { return None };
+            let mut by = NEBTreeSet::new(Subject::from(Row::Route { zone: first.zone.clone(), subdomain: first.subdomain.clone(), path }));
+            by.extend(routes.into_iter().filter_map(|route| match &route.route.target {
+                Target::Process(process) => Some(Subject::Process(process.clone())),
+                Target::Container(container) => Some(Subject::from(container)),
+                Target::Identity => None,
+            }));
+            Some((domain, by))
+        });
+        let held = stated.iter().chain(&derived).map(|route| (host(route), key(route))).collect::<BTreeMap<_, _>>();
         let within = Subject::from(&environment.id);
-        let (held, routes, refused) = hosted(environment);
-        let elsewhere = environments.iter().filter(|other| other.id != environment.id).flat_map(|other| hosted(other).0.into_iter().map(|at| (at, [Subject::from(&other.id)])));
-        let holders = grouped::<_, _, Vec<_>>(held.into_iter().map(|at| (at, [within.clone()])).chain(elsewhere));
-        let clashes = holders.into_iter().filter(move |(_, holding)| holding.contains(&within)).filter_map(|(subject, holding)| {
-            let by = NEBTreeSet::try_from_set(holding.into_iter().collect()).filter(|owners| owners.len().get() > 1)?;
+        let elsewhere = document.environments.iter().filter(|other| other.id != environment.id).flat_map(|other| {
+            let (configured, inferred, _) = hosted(other);
+            configured.into_iter().chain(inferred).map(move |route| (host(&route), [Subject::from(&other.id)]))
+        });
+        let owners = grouped::<_, _, BTreeSet<_>>(held.keys().map(|domain| (domain.clone(), [within.clone()])).chain(elsewhere));
+        let cross = owners.into_iter().filter_map(|(domain, owners)| {
+            let subject = held.get(&domain)?.clone();
+            let by = NEBTreeSet::try_from_set(owners).filter(|owners| owners.len().get() > 1)?;
             Some(Refusal::Duplicate { subject, by })
         });
-        (routes, iter::chain(refused, clashes))
+        let same = derived_conflicts.into_iter().chain(explicit_conflicts).filter_map(|(domain, by)| Some(Refusal::Duplicate { subject: held.get(&domain)?.clone(), by }));
+        let faults = refused.chain(same).chain(cross).collect();
+        (stated.into_iter().chain(derived).collect(), faults)
     }
     let within = Subject::from(&environment.id);
     let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(zirbana_document::provider::Form::serves));
@@ -128,13 +149,14 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     let rows = grouped::<_, _, Vec<_>>(environment.place.iter().map(|row| (&row.thing, [row])));
     let here = runs(&document.apps, environment);
     let (processes, running) = processes(environment, &rows, &here);
-    let copies = grouped::<_, _, Vec<_>>(processes.iter().map(|run| (&run.process.app, [run.on.count()])));
-    let (shares, requested) = requested(here.iter().copied(), &within, |app| copies.get(&app.id).into_iter().flatten().sum());
+    let copies = grouped::<_, _, Vec<_>>(processes.iter().map(|run| (&run.process.app, [(&run.once, run.on.count())])));
+    let (shares, requested) = requested(here.iter().copied(), &within, |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     match environment.scheduling {
         Scheduling::Cluster => {
-            let (_, _, daemons) = kept(&[], &environment.daemons, Os::Linux, Scope::System, &within, |_, _| Ok(()));
+            let (_, _, runtime) = kept(&environment.containers, &environment.daemons, Os::Linux, Scope::System, &within, |_, _| Ok(()));
             let clustered = Refusal::Unhonored { subject: within.into(), field: Field::Scheduling, by: By::Cluster, within: Subject::Backend.into() };
-            Err(NEVec::from((clustered, doubled.chain(requested).chain(daemons).collect())))
+            let (_, clashes) = routes(document, environment);
+            Err(NEVec::from((clustered, doubled.chain(requested).chain(runtime).chain(running).chain(clashes).collect())))
         }
         Scheduling::Machine => {
             let machine = |thing: &Thing, subject: &Subject| {
@@ -148,24 +170,22 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
             let (containers, daemons, held) = kept(&environment.containers, &environment.daemons, Os::Linux, Scope::System, &within, machine);
             let (instances, placing) = instances(document, environment, shares);
             let (routes, clashes) = routes(document, environment);
-            let names = collisions(&instances, &within, |placed| matches!(placed.form, Hosting::Machine { .. }));
-            let proxy = interface(Category::ReverseProxy).instance.into_iter().filter_map(|(category, _)| {
-                let name = zirbana_document::catalog::instance(category);
-                let fronts =
-                    instances.iter().any(|instance| matches!((interface(instance.category).routing, &instance.placed.form), (zirbana_document::catalog::Routing::Proxied, Hosting::Machine { .. })));
-                let declared = instances.iter().find(|instance| instance.name() == &name)?;
-                let id = declared.declared()?;
-                fronts
-                    .then(|| {
-                        let by = [within.clone(), Subject::from(id)].into_iter().collect();
-                        Some(Refusal::Duplicate { subject: Subject::from(id), by: NEBTreeSet::try_from_set(by)? })
-                    })
-                    .flatten()
-            });
-            let refused = doubled.chain(held).chain(requested).chain(placing).chain(clashes).chain(running).chain(names).chain(proxy).collect();
+            let names = collisions(&instances, &within);
+            let refused = doubled.chain(held).chain(requested).chain(placing).chain(clashes).chain(running).chain(names).collect();
             let ingress = environment.ingress.as_ref().map(|edge| edge.machine.clone());
-            NEVec::try_from_vec(refused)
-                .map_or(Ok(Placement { resources: Resources { containers, daemons, instances }, processes, routes, ingress, private_paths: Routes::default(), pending_disk: BTreeSet::new() }), Err)
+            NEVec::try_from_vec(refused).map_or(
+                Ok(Placement {
+                    resources: Resources { containers, daemons, instances },
+                    processes,
+                    routes,
+                    ingress,
+                    private_paths: Routes::default(),
+                    pending_disk: BTreeSet::new(),
+                    demands: BTreeMap::new(),
+                    termination: None,
+                }),
+                Err,
+            )
         }
     }
 }
@@ -198,12 +218,4 @@ pub(crate) fn runs<'document>(apps: &'document [App], environment: &Environment)
 
 pub(crate) fn serving(members: &[MemberOverride], category: Category) -> Option<(Category, Member)> { overrides(members).find(|(of, _)| *of == category).or_else(|| interface(category).instance) }
 
-pub(crate) fn overrides(members: &[MemberOverride]) -> impl Iterator<Item = (Category, Member)> {
-    members
-        .iter()
-        .flat_map(|stated| match stated {
-            MemberOverride::Rustfs => &[(Category::ObjectStorage, Member::Rustfs)][..],
-            MemberOverride::Redis => &[(Category::Cache, Member::Redis), (Category::KeyValue, Member::Redis)][..],
-        })
-        .copied()
-}
+pub(crate) fn overrides(members: &[MemberOverride]) -> impl Iterator<Item = (Category, Member)> { members.iter().flat_map(|member| member.targets().iter().copied()) }

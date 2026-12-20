@@ -1,0 +1,40 @@
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queue {
+    pub name: String,
+    pub ready: u64,
+    pub delayed: u64,
+    pub leased: u64,
+    pub suspended: u64,
+    pub paused: bool,
+    pub dead: u64,
+    pub oldest_ready: Option<SignedDuration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reader {
+    pub stream: String,
+    pub group: String,
+    pub position: i64,
+    pub lag: u64,
+    pub dropped: u64,
+    pub held: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outbox {
+    pub queue: String,
+    pub pending: u64,
+    pub parked: u64,
+    pub oldest_pending: Option<SignedDuration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub at: Timestamp,
+    pub queues: Vec<Queue>,
+    pub readers: Vec<Reader>,
+    pub outboxes: Vec<Outbox>,
+}

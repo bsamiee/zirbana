@@ -1,9 +1,12 @@
 pub mod endpoint;
-pub mod error;
+mod error;
 pub mod housekeeping;
 pub mod jobs;
 pub mod probe;
 pub mod schedule;
 
 pub mod launchd;
+mod recovery;
 pub mod systemd;
+
+pub use error::{Call, SupervisorError};

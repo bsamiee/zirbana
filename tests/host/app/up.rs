@@ -9,11 +9,13 @@ use std::process::Stdio;
 use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, ListVolumesOptions};
 use oci_spec::image::Digest;
 use reqwest::Url;
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 use zirbana_docker::project::Label;
@@ -21,13 +23,13 @@ use zirbana_docker::project::Label;
 use crate::image::bases::ran;
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::{removed, session, unique};
+use crate::support::{home, removed, session, unique};
 
 #[tokio::test]
 async fn up_serves_a_built_app_exec_reuses_its_database_and_interrupt_releases_the_session() -> Result<(), Box<dyn Error>> {
     let backend = unique("host-up");
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let home = tempfile::TempDir::new_in("/tmp")?;
+    let home = home()?;
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let app = root.path().join("portfolio");
     let sdk = Url::from_file_path(checkout.join("packages/javascript/zirbana/generated/zirbana.ts")).map_err(|()| "cannot form the SDK module URL")?;
@@ -39,8 +41,8 @@ export default backend("{backend}", {{
         needs: {{ db: postgres() }},
         settings: {{ logLevel: setting("notice") }},
         processes: {{
-            web: {{ entry: ["node", "server.js"], port: {port}, memory: "64MiB", cpus: 1, keep: {{ ready: {{ http: "/" }} }} }},
-            work: {{ entry: ["node", "-e", "console.log('once')"], once: true }}
+            web: {{ entry: ["node", "server.js"], port: {port}, memory: "64MiB", cpus: 1, keep: {{ ready: {{ http: "/ready" }} }} }},
+            work: {{ entry: ["node", "--input-type=module", "-e", "import {{ resources }} from './zirbana/resources.ts'; process.exitCode = resources().logLevel === 'notice' ? 0 : 23"], once: true }}
         }}
     }})]
 }});
@@ -53,14 +55,31 @@ export default backend("{backend}", {{
     fs_err::tokio::write(
         app.join("server.js"),
         r#"import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
 import { resources } from './zirbana/resources.ts';
 const { db, logLevel } = resources();
-const body = JSON.stringify({
-    direct: new URL(db.url).hostname,
-    pooled: new URL(db.poolUrl).hostname,
-    log: logLevel
+const direct = new URL(db.url);
+const pooled = new URL(db.poolUrl);
+const dial = ({ hostname, port }) => new Promise((resolve, reject) => {
+    const socket = createConnection({ host: hostname, port: Number(port) });
+    socket.once('connect', () => {
+        socket.destroy();
+        resolve(hostname);
+    });
+    socket.once('error', reject);
+    socket.setTimeout(2_000, () => socket.destroy(new Error(`unreachable: ${hostname}:${port}`)));
 });
-createServer((_, response) => response.end(body)).listen(Number(process.env.PORT), '0.0.0.0');
+createServer(async ({ url }, response) => {
+    try {
+        const [server, pooler] = await Promise.all([dial(direct), dial(pooled)]);
+        return url === '/ready'
+            ? response.writeHead(204).end()
+            : response.writeHead(200, { 'content-type': 'application/json' })
+                .end(JSON.stringify({ direct: server, pooled: pooler, log: logLevel, path: url }));
+    } catch (failure) {
+        response.writeHead(503).end(failure.message);
+    }
+}).listen(Number(process.env.PORT), '0.0.0.0');
 "#,
     )
     .await?;
@@ -103,7 +122,8 @@ createServer((_, response) => response.end(body)).listen(Number(process.env.PORT
     };
 
     let mut session = session(home.path()).await?;
-    let mut up = run(&["up"]).stdout(Stdio::piped()).spawn()?;
+    let diagnostics = home.path().join("up.stderr");
+    let mut up = run(&["up"]).stdout(Stdio::piped()).stderr(std::fs::File::create(&diagnostics)?).spawn()?;
     let outcome = async {
         let mut lines = BufReader::new(up.stdout.take().ok_or("up has no stdout")?).lines();
         let ready = format!("process `web` of `app:portfolio` ready at 127.0.0.1:{port} (");
@@ -112,18 +132,18 @@ createServer((_, response) => response.end(body)).listen(Number(process.env.PORT
         timeout(Duration::from_mins(10), async {
             while reports.len() < 2 {
                 let line = lines.next_line().await?.ok_or_else(|| io::Error::other(format!("up closed before readiness and completion: {reports:?}")))?;
-                [ready.as_str(), completed]
-                    .into_iter()
-                    .find_map(|prefix| line.strip_prefix(prefix).and_then(|text| text.strip_suffix(')')).map(|digest| (prefix, digest.to_owned())))
-                    .into_iter()
-                    .for_each(|(process, digest)| {
-                        reports.insert(process, digest);
-                    });
+                for (process, digest) in
+                    [ready.as_str(), completed].into_iter().filter_map(|prefix| line.strip_prefix(prefix).and_then(|text| text.strip_suffix(')')).map(|digest| (prefix, digest.to_owned())))
+                {
+                    assert!(reports.insert(process, digest).is_none(), "duplicate process outcome: {line}");
+                }
             }
             Ok::<_, io::Error>(())
         })
         .await??;
-        reports.values().try_for_each(|digest| digest.parse::<Digest>().map(drop))?;
+        let image = reports.get(ready.as_str()).ok_or("up reported no serving image")?.parse::<Digest>()?;
+        let work_image = reports.get(completed).ok_or("up reported no completed image")?.parse::<Digest>()?;
+        assert_eq!(image, work_image, "one build supplies both processes of the app");
 
         let server = "main-app-portfolio-db";
         let pooler = "main-app-portfolio-db-pgbouncer";
@@ -132,6 +152,7 @@ createServer((_, response) => response.end(body)).listen(Number(process.env.PORT
         let expected = [format!("zirbana.{project}.{server}"), format!("zirbana.{project}.{pooler}"), web.clone()];
         assert_eq!(held.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from(expected), "the one-shot workload has already been removed");
         let web = docker.inspect_container(held.get(&web).ok_or("the web process is missing")?, None).await?;
+        assert_eq!(web.image.as_deref(), Some(image.as_ref()), "the reported image is the one Docker is serving");
         let limits = web.host_config.as_ref().ok_or("Docker omitted the app's resource limits")?;
         let target = format!("{port}/tcp");
         let published = port.to_string();
@@ -143,8 +164,8 @@ createServer((_, response) => response.end(body)).listen(Number(process.env.PORT
             "Docker holds the process's declared limits and published address"
         );
 
-        let received = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?.get(format!("http://127.0.0.1:{port}/")).send().await?.error_for_status()?.json::<Value>().await?;
-        assert_eq!(received, json!({"direct":server, "pooled":pooler, "log":"notice"}));
+        let received = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?.get(format!("http://127.0.0.1:{port}/portfolio")).send().await?.error_for_status()?.json::<Value>().await?;
+        assert_eq!(received, json!({"direct":server, "pooled":pooler, "log":"notice", "path":"/portfolio"}));
         let output = timeout(
             Duration::from_mins(1),
             run(&[
@@ -181,13 +202,15 @@ process.exitCode = 23;
             let (mut writer, mut pooled, mut read) = tokio::try_join!(PgConnection::connect(&direct), PgConnection::connect(&pool), PgConnection::connect(&reader))?;
             sqlx::raw_sql("CREATE TABLE portfolio_probe (value text NOT NULL); INSERT INTO portfolio_probe VALUES ('indigo')").execute(&mut writer).await?;
             let read_back = async |client: &mut PgConnection| sqlx::query_as::<_, (String, String)>("SELECT current_user::text, value FROM portfolio_probe").fetch_one(client).await;
-            let (direct, pooled, read) = tokio::try_join!(read_back(&mut writer), read_back(&mut pooled), read_back(&mut read))?;
-            let actual = [direct, pooled, read];
+            let (direct_row, pooled_row, reader_row) = tokio::try_join!(read_back(&mut writer), read_back(&mut pooled), read_back(&mut read))?;
+            let actual = [direct_row, pooled_row, reader_row];
             assert_eq!(
                 actual.each_ref().map(|(role, value)| (role.as_str(), value.as_str())),
                 [("portfolio_db", "indigo"), ("portfolio_db", "indigo"), ("portfolio_db_read", "indigo")],
                 "all issued URLs reach the application's data with the appropriate role"
             );
+            let refused = sqlx::query("UPDATE portfolio_probe SET value = 'wrong'").execute(&mut read).await;
+            assert!(matches!(&refused, Err(sqlx::Error::Database(refusal)) if refusal.code().as_deref() == Some("42501")), "the generated read endpoint's write outcome: {refused:?}");
             Ok::<_, sqlx::Error>(())
         })
         .await??;
@@ -197,11 +220,23 @@ process.exitCode = 23;
     .await;
 
     let interrupted = async {
-        up.id().and_then(|id| Pid::from_raw(id.cast_signed())).map(|pid| kill_process(pid, Signal::INT)).transpose()?;
-        let ended = timeout(Duration::from_secs(30), up.wait()).await??;
-        Ok::<_, Box<dyn Error>>(ended)
+        match up.try_wait()? {
+            Some(ended) => Ok(ended),
+            None => {
+                let pid = up.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("up has no process ID")?;
+                match kill_process(pid, Signal::INT) {
+                    Ok(()) | Err(Errno::SRCH) => {}
+                    Err(source) => return Err(source.into()),
+                }
+                Ok::<_, Box<dyn Error>>(timeout(Duration::from_secs(30), up.wait()).await??)
+            }
+        }
     }
     .await;
+    let reaped = match &interrupted {
+        Ok(_) => Ok(()),
+        Err(_) => timeout(Duration::from_secs(10), up.kill()).await.map_err(io::Error::from).flatten(),
+    };
     drop(up);
     let released = async {
         let ids = outcome.as_ref().map(|ids| ids.to_vec()).unwrap_or_default();
@@ -214,12 +249,15 @@ process.exitCode = 23;
     .await;
     drop(session);
     let cleaned = cleanup.closed().await;
-    outcome?;
-    assert!(interrupted?.success(), "up should exit successfully on SIGINT");
+    let diagnostic = || fs_err::read_to_string(&diagnostics).unwrap_or_else(|source| source.to_string());
+    outcome.map_err(|source| format!("{source}\nup termination: {interrupted:?}\nreap: {reaped:?}\nstderr: {}", diagnostic()))?;
+    assert!(interrupted?.success(), "up should exit successfully on SIGINT: {}", diagnostic());
     let (ended, containers, networks, volumes) = released?;
     assert!(ended.success(), "the idle session should terminate successfully");
     assert!(containers.is_empty() && networks.is_empty(), "the session left Docker resources: {containers:?}, {networks:?}");
     assert_eq!(volumes.into_iter().map(|volume| volume.name).collect::<Vec<_>>(), [format!("zirbana.{project}.main-app-portfolio-db")]);
+    let bound = timeout(Duration::from_secs(3), TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await?;
+    assert!(matches!(&bound, Err(source) if source.kind() == io::ErrorKind::ConnectionRefused), "web listener after session release: {bound:?}");
     let socket = home.path().join(format!(".zirbana/session/{}.sock", env!("CARGO_PKG_VERSION")));
     assert!(!fs_err::tokio::try_exists(&socket).await?, "the session left its listener at {}", socket.display());
     cleaned.map_err(Into::into)

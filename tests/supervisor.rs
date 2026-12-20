@@ -1,10 +1,12 @@
 mod launchd;
 mod machine;
+mod recovery;
 mod schedule;
+mod ssh;
 mod systemd;
 
-use core::num::NonZero;
 use core::assert_matches;
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -13,18 +15,19 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::definition::Document;
-use zirbana_document::error::{By, DocumentError, Field, Refusal, Rule, Subject};
+use zirbana_document::definition::DocumentError;
+use zirbana_document::error::{By, Field, Refusal, Rule, Subject};
+use zirbana_document::host::paths::EngineHome;
 use zirbana_document::host::{Os, Scope, Supervisor};
 use zirbana_document::identity::Kind;
 use zirbana_document::local::{CommandLine, Daemon, Program};
 use zirbana_document::measure::Duration;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Probe, Ready, Restart, Start};
-use zirbana_plan::folder::EngineHome;
-use zirbana_plan::resources::{Resources, resolved};
-use zirbana_supervisor::error::SupervisorError;
+use zirbana_plan::resources::resolved;
+use zirbana_supervisor::SupervisorError;
 use zirbana_supervisor::housekeeping::timer;
-use zirbana_supervisor::jobs::{Act, Change, File, JobKey, Observed, Shown, State, Status, files, prefixed, resolve_programs};
+use zirbana_supervisor::jobs::{Act, Activity, Change, File, JobKey, Observed, Plan, Shown, Status, files, plan, prefixed, resolve_programs};
 
 use crate::document::decode;
 
@@ -62,10 +65,7 @@ fn local(daemons: &str) -> Result<Document, DocumentError> { decode(&format!(r#"
 
 fn sync(fields: &str) -> Result<Document, DocumentError> { local(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}"#)) }
 
-fn daemons(document: &Document, os: Os) -> Result<Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>, Failure> {
-    let Resources { containers: _, daemons, instances: _ } = resolved(document, os).map_err(Failure::Resolved)?;
-    Ok(daemons)
-}
+fn daemons(document: &Document, os: Os) -> Result<Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>, Failure> { Ok(resolved(document, os).map_err(Failure::Resolved)?.daemons) }
 
 fn sole(document: &Document, os: Os) -> Result<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, Failure> {
     let [daemon] = <[_; 1]>::try_from(daemons(document, os)?).map_err(|daemons| Failure::Daemons(daemons.len()))?;
@@ -87,19 +87,16 @@ fn bytes(files: &BTreeMap<PathBuf, File>) -> BTreeMap<PathBuf, Vec<u8>> { files.
 
 fn held(paths: &[&str]) -> BTreeMap<PathBuf, Vec<u8>> { paths.iter().map(|path| (PathBuf::from(path), b"<held>".to_vec())).collect() }
 
-const fn shown(status: Status) -> Shown { Shown { status, reload: false, drop_ins: Vec::new() } }
+fn shown(status: Status) -> Shown { Shown { status, ..Shown::default() } }
 
-fn staged(os: Os, wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Vec<Change>>, Failure> {
+fn staged(os: Os, wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>], files: BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Plan, Failure> {
     let listed = loaded.iter().map(|&(name, scope, status)| (JobKey::new(name.to_owned(), scope), shown(status))).collect();
-    let observed = Observed { held: files.clone(), loaded: listed, ..Observed::default() };
-    zirbana_supervisor::jobs::plan(os, &prefix()?, home(os), wanted, &observed, &Subject::Local).map_err(Failure::Planned)
+    plan(os, &prefix()?, home(os), wanted, &Observed { held: files, loaded: listed, ..Observed::default() }, &Subject::Local).map_err(Failure::Planned)
 }
 
-fn plan(os: Os, wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Change>, Failure> {
-    Ok(staged(os, wanted, files, loaded)?.into_iter().flatten().collect())
+fn removal(name: &str, scope: Scope, paths: &[&str]) -> Change {
+    Change { job: JobKey::new(name.to_owned(), scope), act: Act::Remove(paths.iter().map(PathBuf::from).collect()), upload: None, ready: None }
 }
-
-fn removal(name: &str, scope: Scope, paths: &[&str]) -> Change { Change { job: JobKey::new(name.to_owned(), scope), act: Act::Remove(paths.iter().map(PathBuf::from).collect()), upload: None, ready: None } }
 
 fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), PathBuf> { programs.iter().map(|(scope, program, path)| ((*scope, (*program).to_owned()), PathBuf::from(path))).collect() }
 
@@ -118,19 +115,19 @@ fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), PathBuf>
 #[case::unit_exited_two(Os::Linux, 0, "MainPID=0\nExecMainCode=1\nExecMainStatus=2\n", Status::Exited { code: 2 })]
 #[case::unit_dumped_by_abort_in_another_order(Os::Linux, 0, "ExecMainStatus=6\nNeedDaemonReload=no\nExecMainCode=3\nMainPID=0\n", Status::Signalled { signal: const { NonZero::new(6).unwrap() } })]
 #[case::unit_never_loaded(Os::Linux, 0, "MainPID=0\nExecMainCode=0\nExecMainStatus=0\n", Status::Unloaded)]
+#[case::unit_not_found(Os::Linux, 4, "LoadState=not-found\n", Status::Unloaded)]
 fn native_exit_evidence_distinguishes_a_running_exited_signalled_or_unloaded_job(#[case] os: Os, #[case] exit: u32, #[case] output: &str, #[case] want: Status) -> Result<(), SupervisorError> {
     let observed = match os {
         Os::Macos => zirbana_supervisor::launchd::decode_status(SYNC, exit, output),
         Os::Linux => zirbana_supervisor::systemd::decode_status(SYNC, exit, output),
     }?;
     assert_eq!(observed, shown(want), "{os:?} exited {exit} with {output:?}");
-    assert_eq!(State::from(observed.status), match want { Status::Unloaded => State::Unloaded, _ => State::Loaded });
     Ok(())
 }
 
 #[rstest]
-#[case::launchctl_exit_of_neither_list_nor_absence(Os::Macos, 5, "{\n\t\"PID\" = 42;\n};\n", Supervisor::Launchd)]
-#[case::job_stopped_by_a_signal(Os::Macos, 0, "{\n\t\"LastExitStatus\" = 4991;\n};\n", Supervisor::Launchd)]
+#[case::launchctl_exit_of_neither_list_nor_absence(Os::Macos, 5, "{\n\t\"PID\" = 42;\n};", Supervisor::Launchd)]
+#[case::job_stopped_by_a_signal(Os::Macos, 0, "{\n\t\"LastExitStatus\" = 4991;\n};", Supervisor::Launchd)]
 #[case::unit_trapped(Os::Linux, 0, "MainPID=0\nExecMainCode=4\nExecMainStatus=5\n", Supervisor::Systemd)]
 #[case::unit_with_no_code(Os::Linux, 0, "MainPID=0\nExecMainStatus=0\n", Supervisor::Systemd)]
 #[case::unreadable_reload_evidence(Os::Linux, 0, "MainPID=224\nExecMainCode=0\nExecMainStatus=0\nNeedDaemonReload=unknown\n", Supervisor::Systemd)]
@@ -142,12 +139,11 @@ fn unreadable_answer_fails_naming_its_supervisor_label_exit_and_output(#[case] o
     );
 }
 
-#[rstest]
-#[case::disabled("zirbana.tools.local.idler", true)]
-#[case::start_of_a_disabled_label("zirbana.tools.local", false)]
-fn override_database_holds_a_label_disabled_alone(#[case] label: &str, #[case] want: bool) {
+#[test]
+fn override_database_disables_only_the_exact_marked_label() {
     let printed = "\tdisabled services = {\n\t\t\"zirbana.tools.local.idler\" => disabled\n\t\t\"zirbana.tools.local.stray\" => enabled\n\t}\n";
-    assert_eq!(zirbana_supervisor::launchd::disabled(printed, label), want, "`launchctl print-disabled` holding {label}");
+    let labels = ["zirbana.tools.local.idler", "zirbana.tools.local.stray", "zirbana.tools.local.id", "zirbana.tools.local.idler.old"];
+    assert_eq!(labels.map(|label| zirbana_supervisor::launchd::disabled(printed, label)), [true, false, false, false], "{printed}");
 }
 
 #[test]
@@ -184,17 +180,28 @@ fn domain_answer_lists_the_loaded_labels_of_its_services_under_the_prefix_alone(
 
 // --- [PROGRAMS]
 
-#[rstest]
-#[case::found_for_its_own_scope(
-    r#"{"id":"daemon:sync","command":["syncd","600"],"scope":"system"}"#,
-    &[(Scope::User, "syncd", "/usr/bin/syncd"), (Scope::System, "syncd", "/usr/sbin/syncd")],
-    "/usr/sbin/syncd"
-)]
-#[case::stated_from_the_root(r#"{"id":"daemon:sync","command":["/opt/sync/syncd","600"]}"#, &[(Scope::User, "syncd", "/usr/bin/syncd")], "/opt/sync/syncd")]
-fn program_is_written_from_the_root_its_host_answered(#[case] daemon: &str, #[case] programs: &[(Scope, &str, &str)], #[case] want: &str) -> Result<(), Failure> {
-    let written = resolve_programs(daemons(&local(daemon)?, Os::Linux)?, &found(programs), &Subject::Local).map_err(Failure::Resolved)?;
-    let commands = written.into_iter().map(|located| located.command).collect::<Vec<_>>();
-    assert_eq!(commands, [CommandLine { program: want.parse::<Program>()?, arguments: vec!["600".to_owned()] }], "{daemon}, found {programs:?}");
+#[test]
+fn scoped_lookup_changes_only_bare_programs_already_present_on_the_host() -> Result<(), Failure> {
+    let document = local(
+        r#"{"id":"daemon:system-job","command":["syncd","--watch"],"scope":"system"},
+           {"id":"daemon:user-job","command":["syncd","600"]},
+           {"id":"daemon:absolute","command":["/opt/sync/syncd","absolute"]},
+           {"id":"daemon:uploaded","command":["syncd","uploaded"],"binary":{"file":"./bin/syncd"}}"#,
+    )?;
+    let programs = found(&[(Scope::User, "syncd", "/usr/bin/syncd"), (Scope::System, "syncd", "/usr/sbin/syncd")]);
+    let written = resolve_programs(daemons(&document, Os::Linux)?, &programs, &Subject::Local).map_err(Failure::Resolved)?;
+    let commands = written.iter().map(|located| (located.id.name().as_ref(), &located.command)).collect::<BTreeMap<_, _>>();
+    let command = |program: &str, arg: &str| Ok::<_, Refusal>(CommandLine { program: program.parse::<Program>()?, arguments: vec![arg.to_owned()] });
+    assert_eq!(
+        commands,
+        BTreeMap::from([
+            ("system-job", &command("/usr/sbin/syncd", "--watch")?),
+            ("user-job", &command("/usr/bin/syncd", "600")?),
+            ("absolute", &command("/opt/sync/syncd", "absolute")?),
+            ("uploaded", &command("syncd", "uploaded")?),
+        ]),
+        "{programs:?}"
+    );
     Ok(())
 }
 
@@ -238,6 +245,23 @@ fn each_program_its_host_lacks_or_answers_as_no_program_is_refused_naming_the_ho
 #[case::manual_unloaded_beside_its_file(Os::Macos, MANUAL, true, None, None, |_| Act::Unchanged)]
 #[case::manual_started_by_hand_beside_an_edited_file(Os::Macos, MANUAL, false, Some("/Users/dev/.zirbana/daemons/zirbana.tools.local.sync.plist"), Some(shown(RUNNING)), Act::Reload)]
 #[case::running_unit_with_only_environment_drift(Os::Linux, "", true, Some("/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env"), Some(shown(RUNNING)), Act::Reload)]
+#[case::failed_enabled_unit_with_current_files(
+    Os::Linux, "", true, None, Some(Shown { status: Status::Exited { code: 1 }, activity: Some(Activity::Failed), enabled: Some(true), ..Shown::default() }), Act::Load
+)]
+#[case::finished_unit_with_explicitly_disabled_restarts(
+    Os::Linux, r#", "keep":{"restart":"never"}"#, true, None,
+    Some(Shown { status: Status::Exited { code: 0 }, activity: Some(Activity::Inactive), enabled: Some(true), ..Shown::default() }), |_| Act::Unchanged
+)]
+#[case::running_but_disabled_automatic_unit(
+    Os::Linux, "", true, None, Some(Shown { status: RUNNING, activity: Some(Activity::Active), enabled: Some(false), ..Shown::default() }), Act::Load
+)]
+#[case::running_manual_unit_with_a_stale_enablement_link(
+    Os::Linux, MANUAL, true, None, Some(Shown { status: RUNNING, activity: Some(Activity::Active), enabled: Some(true), ..Shown::default() }), Act::Write
+)]
+#[case::running_manual_unit_with_a_stale_enablement_link_and_environment_drift(
+    Os::Linux, MANUAL, true, Some("/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env"),
+    Some(Shown { status: RUNNING, activity: Some(Activity::Active), enabled: Some(true), ..Shown::default() }), Act::Reload
+)]
 fn a_job_reconciles_file_drift_and_manager_state_independently(
     #[case] os: Os,
     #[case] fields: &str,
@@ -252,18 +276,32 @@ fn a_job_reconciles_file_drift_and_manager_state_independently(
     on_disk.extend(held(edited.as_slice()));
     let job = JobKey::new(SYNC.to_owned(), Scope::User);
     let observed = Observed { held: on_disk, loaded: running.map(|state| (job.clone(), state)).into_iter().collect(), ..Observed::default() };
-    let changes = zirbana_supervisor::jobs::plan(os, &prefix()?, home(os), &[daemon], &observed, &Subject::Local).map_err(Failure::Planned)?;
-    assert_eq!(changes, [vec![Change { job, act: want(wanted), upload: None, ready: None }]], "{os:?}, daemon fields {fields:?}, edited path {edited:?}, running {:?}", observed.loaded);
+    let planned = plan(os, &prefix()?, home(os), &[daemon], &observed, &Subject::Local).map_err(Failure::Planned)?;
+    let want = Change { job, act: want(wanted), upload: None, ready: None };
+    assert_eq!(planned.stages().map(Iterator::collect::<Vec<_>>).collect::<Vec<_>>(), [vec![&want]], "{os:?}, daemon fields {fields:?}, edited path {edited:?}, running {:?}", observed.loaded);
     Ok(())
 }
 
 #[rstest]
 #[case::launchd_whose_engine_waits_on_the_probe(Os::Macos, "/Users/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd", true)]
 #[case::systemd_whose_unit_waits_on_the_probe(Os::Linux, "/home/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd", false)]
-fn upload_and_probe_follow_first_load_and_binary_drift_but_never_an_unchanged_job(#[case] os: Os, #[case] copy: &str, #[case] gated: bool) -> Result<(), Failure> {
+fn upload_and_probe_follow_first_load_and_binary_drift_but_never_an_unchanged_job(#[case] os: Os, #[case] copy: &str, #[case] gated: bool) -> Result<(), Box<dyn core::error::Error>> {
     let document = local(r#"{"id":"daemon:sync","command":["syncd","--watch"],"binary":{"file":"./bin/syncd"},"keep":{"ready":{"tcp":9100,"within":"30s"}}}"#)?;
     let daemon = sole(&document, os)?;
     let files = rendered(os, &daemon)?;
+    match os {
+        Os::Macos => {
+            let list = launchd::property_list(&files)?;
+            assert_eq!(list["ProgramArguments"], serde_json::json!([copy, "--watch"]), "launchd runs the installed copy");
+        }
+        Os::Linux => {
+            let unit = files.values().find(|file| file.kind == zirbana_supervisor::jobs::Kind::Service).ok_or("service for the uploaded binary")?;
+            let directives = systemd::sections(str::from_utf8(&unit.bytes)?);
+            let service = directives.get("Service").ok_or("service directives for the uploaded binary")?;
+            let entry = format!("ExecStart=:{copy} --watch");
+            assert_eq!(service.iter().copied().find(|line| line.starts_with("ExecStart=")), Some(entry.as_str()), "systemd runs the installed copy");
+        }
+    }
     let wanted = [daemon];
     let probe = Ready::Probe { probe: Probe::Tcp(const { NonZero::new(9100).unwrap() }), within: "30s".parse::<Duration>()? };
     let upload = (PathBuf::from(copy), PathBuf::from("./bin/syncd"));
@@ -273,21 +311,33 @@ fn upload_and_probe_follow_first_load_and_binary_drift_but_never_an_unchanged_jo
     let change = |act| Change { job: job.clone(), act, upload: Some(upload.clone()), ready: ready.clone() };
     let unchanged = Change { job: job.clone(), act: Act::Unchanged, upload: None, ready: None };
     let prefix = prefix()?;
-    let reconcile = |observed: &Observed| zirbana_supervisor::jobs::plan(os, &prefix, home(os), &wanted, observed, &Subject::Local).map_err(Failure::Planned);
-    assert_eq!(reconcile(&Observed::default())?, [vec![change(Act::Load(files.clone()))]], "{os:?} first load");
+    let reconcile = |observed: &Observed| plan(os, &prefix, home(os), &wanted, observed, &Subject::Local).map_err(Failure::Planned);
+    let first = reconcile(&Observed::default())?;
+    assert_eq!(first.stages().flatten().collect::<Vec<_>>(), [&change(Act::Load(files.clone()))], "{os:?} first load");
     let mut current = Observed { held: bytes(&files), loaded: BTreeMap::from([(job.clone(), shown(RUNNING))]), digests: copied, ..Observed::default() };
-    assert_eq!(reconcile(&current)?, [vec![unchanged]], "{os:?} matching files and executable");
+    assert_eq!(reconcile(&current)?.stages().flatten().collect::<Vec<_>>(), [&unchanged], "{os:?} matching files and executable");
     current.digests.insert(upload.1.clone(), [0xB7; 32]);
-    assert_eq!(reconcile(&current)?, [vec![change(Act::Reload(files.clone()))]], "{os:?} changed source executable with identical job files");
+    assert_eq!(reconcile(&current)?.stages().flatten().collect::<Vec<_>>(), [&change(Act::Reload(files.clone()))], "{os:?} changed source executable with identical job files");
     current.digests.remove(&upload.0);
-    assert_eq!(reconcile(&current)?, [vec![change(Act::Reload(files))]], "{os:?} missing installed executable");
+    assert_eq!(reconcile(&current)?.stages().flatten().collect::<Vec<_>>(), [&change(Act::Reload(files))], "{os:?} missing installed executable");
     Ok(())
 }
 
 #[rstest]
 #[case::unit_and_environment_file_with_its_link(
     Os::Linux,
-    &["/home/dev/.config/systemd/user/zirbana.tools.local.old.service", "/home/dev/.zirbana/daemons/zirbana.tools.local.old.env"],
+    &[
+        "/home/dev/.config/systemd/user/zirbana.tools.local.old.service",
+        "/home/dev/.zirbana/daemons/zirbana.tools.local.old.env",
+        "/home/dev/.config/systemd/user/zirbana.tools.local.export.service",
+        "/home/dev/.config/systemd/user/zirbana.tools.local.export.timer",
+        "/home/dev/.config/systemd/user/zirbana.tools.local.notes.txt",
+    ],
+    &[
+        ("zirbana.tools.local.old", Scope::User, RUNNING),
+        ("zirbana.tools.local.export", Scope::User, Status::Exited { code: 0 }),
+    ],
+    None,
     vec![removal("zirbana.tools.local.old", Scope::User, &[
         "/home/dev/.config/systemd/user/zirbana.tools.local.old.service",
         "/home/dev/.zirbana/daemons/zirbana.tools.local.old.env",
@@ -296,28 +346,44 @@ fn upload_and_probe_follow_first_load_and_binary_drift_but_never_an_unchanged_jo
 )]
 #[case::system_property_list(
     Os::Macos,
-    &["/Library/LaunchDaemons/zirbana.tools.local.old.plist"],
-    vec![removal("zirbana.tools.local.old", Scope::System, &["/Library/LaunchDaemons/zirbana.tools.local.old.plist"])]
-)]
-#[case::environment_whose_name_begins_with_its_own(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.tools.local-two.old.plist"], vec![])]
-#[case::word_that_is_no_name(Os::Macos, &["/Users/dev/Library/LaunchAgents/zirbana.tools.local.Old.plist"], vec![])]
-#[case::file_outside_every_supervisor_and_engine_folder(Os::Macos, &["/Users/dev/Downloads/zirbana.tools.local.old.plist"], vec![])]
-fn held_file_of_its_prefix_no_daemon_wants_is_removed_and_every_other_left(#[case] os: Os, #[case] paths: &[&str], #[case] want: Vec<Change>) -> Result<(), Failure> {
-    assert_eq!(plan(os, &[], &held(paths), &[])?, want, "{os:?}, held {paths:?}");
-    Ok(())
-}
-
-#[test]
-fn stray_files_and_jobs_of_one_name_and_scope_are_one_removal() -> Result<(), Failure> {
-    let (agent, manual, gone) = (
+    &[
+        "/Library/LaunchDaemons/zirbana.tools.local.old.plist",
         "/Users/dev/Library/LaunchAgents/zirbana.tools.local.old.plist",
         "/Users/dev/.zirbana/daemons/zirbana.tools.local.old.plist",
-        "/Users/dev/Library/LaunchAgents/zirbana.tools.local.gone.plist",
-    );
-    let loaded = [("zirbana.tools.local.gone", Scope::User, RUNNING), ("zirbana.tools.local.lost", Scope::System, Status::Exited { code: 0 })];
-    let want =
-        vec![removal("zirbana.tools.local.gone", Scope::User, &[gone]), removal("zirbana.tools.local.lost", Scope::System, &[]), removal("zirbana.tools.local.old", Scope::User, &[manual, agent])];
-    assert_eq!(plan(Os::Macos, &[], &held(&[agent, manual, gone]), &loaded)?, want, "two files of `old`, `gone` held and loaded, `lost` loaded alone");
+        "/Users/dev/Library/LaunchAgents/zirbana.tools.local-two.old.plist",
+        "/Users/dev/Library/LaunchAgents/zirbana.tools.local.Old.plist",
+        "/Users/dev/Downloads/zirbana.tools.local.old.plist",
+    ],
+    &[
+        ("zirbana.tools.local.lost", Scope::System, Status::Exited { code: 0 }),
+        ("zirbana.tools.local.export", Scope::User, Status::Exited { code: 0 }),
+    ],
+    Some("/Users/dev/Library/LaunchAgents/zirbana.tools.local.export.plist"),
+    vec![
+        removal("zirbana.tools.local.lost", Scope::System, &[]),
+        removal("zirbana.tools.local.old", Scope::User, &[
+            "/Users/dev/.zirbana/daemons/zirbana.tools.local.old.plist",
+            "/Users/dev/Library/LaunchAgents/zirbana.tools.local.old.plist",
+        ]),
+        removal("zirbana.tools.local.old", Scope::System, &["/Library/LaunchDaemons/zirbana.tools.local.old.plist"]),
+    ]
+)]
+fn retirement_groups_owned_native_files_and_preserves_scheduled_jobs(
+    #[case] os: Os,
+    #[case] paths: &[&str],
+    #[case] loaded: &[(&str, Scope, Status)],
+    #[case] interval_plist: Option<&str>,
+    #[case] want: Vec<Change>,
+) -> Result<(), Failure> {
+    let mut installed = held(paths);
+    installed.extend(interval_plist.map(|path| (PathBuf::from(path), br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>zirbana.tools.local.export</string><key>StartInterval</key><integer>91</integer></dict></plist>"#.to_vec())));
+    let planned = staged(os, &[], installed, loaded)?;
+    let mut changes = planned.stages().flatten().collect::<Vec<_>>();
+    let mut expected = want.iter().collect::<Vec<_>>();
+    changes.sort_unstable_by(|left, right| left.job.cmp(&right.job));
+    expected.sort_unstable_by(|left, right| left.job.cmp(&right.job));
+    assert_eq!(changes, expected, "{os:?}, held {paths:?}, loaded {loaded:?}");
     Ok(())
 }
 
@@ -340,6 +406,17 @@ fn stray_files_and_jobs_of_one_name_and_scope_are_one_removal() -> Result<(), Fa
     removal(SYNC, Scope::User, &["/Users/dev/Library/LaunchAgents/zirbana.tools.local.sync.plist"]),
     Act::Write
 )]
+#[case::moved_to_user_scope(
+    Os::Linux,
+    "",
+    &["/etc/systemd/system/zirbana.tools.local.sync.service", "/var/lib/zirbana/daemons/zirbana.tools.local.sync.env"],
+    removal(SYNC, Scope::System, &[
+        "/etc/systemd/system/zirbana.tools.local.sync.service",
+        "/var/lib/zirbana/daemons/zirbana.tools.local.sync.env",
+        "/etc/systemd/system/multi-user.target.wants/zirbana.tools.local.sync.service",
+    ]),
+    Act::Load
+)]
 fn daemon_leaves_the_files_it_no_longer_wants_before_its_own_change(
     #[case] os: Os,
     #[case] fields: &str,
@@ -349,28 +426,48 @@ fn daemon_leaves_the_files_it_no_longer_wants_before_its_own_change(
 ) -> Result<(), Failure> {
     let daemon = sole(&sync(fields)?, os)?;
     let (scope, wanted) = (daemon.scope, rendered(os, &daemon)?);
-    let want = vec![removed, Change { job: JobKey::new(SYNC.to_owned(), scope), act: act(wanted), upload: None, ready: None }];
-    let stages = staged(os, &[daemon], &held(paths), &[(SYNC, Scope::User, RUNNING)])?;
-    assert_eq!(stages, want.into_iter().map(|change| vec![change]).collect::<Vec<_>>(), "{os:?}, fields `{fields}`, held {paths:?}, running under user scope");
+    let old_scope = removed.job.scope;
+    let want = [removed, Change { job: JobKey::new(SYNC.to_owned(), scope), act: act(wanted), upload: None, ready: None }];
+    let planned = staged(os, &[daemon], held(paths), &[(SYNC, old_scope, RUNNING)])?;
+    assert_eq!(planned.stages().map(Iterator::collect::<Vec<_>>).collect::<Vec<_>>(), [want.iter().collect::<Vec<_>>()], "{os:?}, fields `{fields}`, held {paths:?}, running under {old_scope:?}");
     Ok(())
 }
 
 #[test]
-fn an_override_blocks_its_unit_while_an_offline_manager_allows_only_file_writes() -> Result<(), Failure> {
+fn an_override_only_blocks_the_affected_unit_while_other_scopes_converge() -> Result<(), Failure> {
     let document = local(
         r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"scope":"system"},
            {"id":"daemon:scan","command":["/opt/scan/scan"],"scope":"system"},
-           {"id":"daemon:report","command":["/opt/report/report"]}"#,
+           {"id":"daemon:report","command":["/opt/report/report"]},
+           {"id":"daemon:mask","command":["/opt/mask/mask"],"scope":"system"},
+           {"id":"daemon:packaged","command":["/opt/packaged/run"],"scope":"system"}"#,
     )?;
     let overrides = ["/etc/systemd/system/zirbana.tools.local.sync.service.d/20-operator.conf", "/run/systemd/system/zirbana.tools.local.sync.service.d/30-incident.conf"];
-    let native = format!("MainPID=4242\nExecMainCode=0\nExecMainStatus=0\nNeedDaemonReload=yes\nDropInPaths=/usr/lib/systemd/system/service.d/10-all.conf {}\n", overrides.join(" "));
+    let native = format!(
+        concat!(
+            "MainPID=4242\nExecMainCode=1\nExecMainStatus=17\nNeedDaemonReload=yes\nActiveState=active\nUnitFileState=enabled\nNRestarts=3\n",
+            "FragmentPath=/etc/systemd/system/zirbana.tools.local.sync.service\nDropInPaths=/usr/lib/systemd/system/service.d/10-all.conf {}\n",
+        ),
+        overrides.join(" ")
+    );
     let observed = zirbana_supervisor::systemd::decode_status(SYNC, 0, &native)?;
-    assert_eq!(observed, Shown {
-        status: RUNNING,
-        reload: true,
-        drop_ins: ["/usr/lib/systemd/system/service.d/10-all.conf", overrides[0], overrides[1]].map(PathBuf::from).to_vec(),
-    });
+    assert_eq!(
+        observed,
+        Shown {
+            status: RUNNING,
+            reload: true,
+            drop_ins: ["/usr/lib/systemd/system/service.d/10-all.conf", overrides[0], overrides[1]].map(PathBuf::from).to_vec(),
+            activity: Some(Activity::Active),
+            enabled: Some(true),
+            fragment: Some(PathBuf::from("/etc/systemd/system/zirbana.tools.local.sync.service")),
+            masked: false,
+            restarts: Some(3),
+        }
+    );
     let sync = JobKey::new(SYNC.to_owned(), Scope::System);
+    let masked = JobKey::new("zirbana.tools.local.mask".to_owned(), Scope::System);
+    let packaged = JobKey::new("zirbana.tools.local.packaged".to_owned(), Scope::System);
+    let packaged_fragment = PathBuf::from("/usr/lib/systemd/system/zirbana.tools.local.packaged.service");
     let user_unit = "/home/dev/.config/systemd/user/zirbana.tools.local.sync.service";
     let daemons = daemons(&document, Os::Linux)?;
     let scan_name = "zirbana.tools.local.scan";
@@ -381,6 +478,8 @@ fn an_override_blocks_its_unit_while_an_offline_manager_allows_only_file_writes(
     let observed = Observed {
         loaded: BTreeMap::from([
             (sync.clone(), observed),
+            (masked.clone(), zirbana_supervisor::systemd::decode_status(&masked.name, 4, "LoadState=masked\nUnitFileState=masked\n")?),
+            (packaged.clone(), Shown { fragment: Some(packaged_fragment.clone()), ..shown(RUNNING) }),
             (JobKey::new(SYNC.to_owned(), Scope::User), shown(RUNNING)),
             (JobKey::new(scan_name.to_owned(), Scope::System), Shown { reload: true, ..shown(RUNNING) }),
         ]),
@@ -388,16 +487,17 @@ fn an_override_blocks_its_unit_while_an_offline_manager_allows_only_file_writes(
         offline: BTreeSet::from([Scope::User]),
         ..Observed::default()
     };
-    let planned = zirbana_supervisor::jobs::plan(Os::Linux, &prefix()?, home(Os::Linux), &daemons, &observed, &Subject::Local)
-        .map_err(Failure::Planned)?;
-    let [stage] = planned.as_slice() else { panic!("expected a single stage with no retirements, got {planned:?}") };
-    let [report, scan, blocked] = stage.as_slice() else { panic!("expected report, scan and sync, got {stage:?}") };
-    assert_eq!(blocked, &Change {
-        job: sync,
-        act: Act::Blocked(NEVec::from((PathBuf::from(overrides[0]), vec![PathBuf::from(overrides[1])]))),
-        upload: None,
-        ready: None,
-    });
+    let planned = plan(Os::Linux, &prefix()?, home(Os::Linux), &daemons, &observed, &Subject::Local).map_err(Failure::Planned)?;
+    let stages = planned.stages().map(Iterator::collect::<Vec<_>>).collect::<Vec<_>>();
+    let [stage] = stages.as_slice() else { panic!("expected a single stage with no retirements, got {planned:?}") };
+    let changes = stage.iter().map(|change| (&change.job, *change)).collect::<BTreeMap<_, _>>();
+    assert_eq!(stage.len(), 5, "{stage:?}");
+    let blocked = |job, paths| Change { job, act: Act::Blocked(paths), upload: None, ready: None };
+    assert_eq!(changes.get(&sync).copied(), Some(&blocked(sync.clone(), NEVec::from((PathBuf::from(overrides[0]), vec![PathBuf::from(overrides[1])])))));
+    assert_eq!(changes.get(&masked).copied(), Some(&blocked(masked.clone(), NEVec::new(PathBuf::from("/etc/systemd/system/zirbana.tools.local.mask.service")))));
+    assert_eq!(changes.get(&packaged).copied(), Some(&blocked(packaged.clone(), NEVec::new(packaged_fragment))));
+    let report = changes.get(&JobKey::new("zirbana.tools.local.report".to_owned(), Scope::User)).ok_or(Failure::Daemons(changes.len()))?;
+    let scan = changes.get(&JobKey::new(scan_name.to_owned(), Scope::System)).ok_or(Failure::Daemons(changes.len()))?;
     assert_matches!(&report.act, Act::Write(files) if report.job == JobKey::new("zirbana.tools.local.report".to_owned(), Scope::User)
         && files.keys().map(PathBuf::as_path).eq([
             Path::new("/home/dev/.config/systemd/user/zirbana.tools.local.report.service"),
@@ -420,10 +520,18 @@ fn removals_come_first_then_each_daemon_after_those_it_starts_after() -> Result<
            {"id":"daemon:web","command":["/opt/web/web"]}"#,
     )?;
     let stray = held(&["/home/dev/.config/systemd/user/zirbana.tools.local.old.service"]);
-    let stages = staged(Os::Linux, &daemons(&document, Os::Linux)?, &stray, &[])?;
-    let order = stages.into_iter().map(|stage| stage.into_iter().map(|change| change.job.name).collect::<Vec<_>>()).collect::<Vec<_>>();
-    let named = |names: &[&str]| names.iter().map(|name| format!("zirbana.tools.local.{name}")).collect::<Vec<_>>();
-    assert_eq!(order, [named(&["old"]), named(&["db", "web"]), named(&["api"]), named(&["cache"])], "the stray `old`, then db and web, api after db, cache after api");
+    let planned = staged(Os::Linux, &daemons(&document, Os::Linux)?, stray, &[])?;
+    let order = planned.stages().map(|stage| stage.map(|change| change.job.name.as_str()).collect::<BTreeSet<_>>()).collect::<Vec<_>>();
+    assert_eq!(
+        order,
+        [
+            BTreeSet::from(["zirbana.tools.local.old"]),
+            BTreeSet::from(["zirbana.tools.local.db", "zirbana.tools.local.web"]),
+            BTreeSet::from(["zirbana.tools.local.api"]),
+            BTreeSet::from(["zirbana.tools.local.cache"]),
+        ],
+        "the stray `old`, then db and web, api after db, cache after api"
+    );
     Ok(())
 }
 
@@ -445,7 +553,7 @@ fn each_user_daemon_past_its_manager_s_open_files_limit_is_refused() -> Result<(
     };
     let want = [refused("net")?, refused("sync")?];
     let observed = Observed { nofile: Some(524_288), ..Observed::default() };
-    let got = zirbana_supervisor::jobs::plan(Os::Linux, &prefix()?, home(Os::Linux), &daemons(&document, Os::Linux)?, &observed, &Subject::Local);
+    let got = plan(Os::Linux, &prefix()?, home(Os::Linux), &daemons(&document, Os::Linux)?, &observed, &Subject::Local);
     assert_matches!(
         &got, Err(failures) if matches!(failures.split_first(), (SupervisorError::Refused(refusals), []) if refusals.iter().eq(&want)),
         "a user manager whose hard limit is 524288 open files"
@@ -459,7 +567,7 @@ fn each_user_daemon_past_its_manager_s_open_files_limit_is_refused() -> Result<(
 #[case::downloads_itself("/Users/dev/Downloads")]
 fn cwd_under_a_folder_tcc_guards_is_refused_on_a_mac(#[case] cwd: &str) -> Result<(), Failure> {
     let daemon = sole(&sync(&format!(r#","cwd":"{cwd}""#))?, Os::Macos)?;
-    let got = zirbana_supervisor::jobs::plan(Os::Macos, &prefix()?, home(Os::Macos), &[daemon], &Observed::default(), &Subject::Local);
+    let got = plan(Os::Macos, &prefix()?, home(Os::Macos), &[daemon], &Observed::default(), &Subject::Local);
     let want = Refusal::Value { rule: Rule::WorkingDirectory, found: cwd.to_owned() };
     assert_matches!(&got, Err(failures) if matches!(failures.split_first(), (SupervisorError::Refused(refusals), []) if refusals.iter().eq([&want])), "`cwd: '{cwd}'` under home `/Users/dev`");
     Ok(())
@@ -472,8 +580,9 @@ fn cwd_under_a_folder_tcc_guards_is_refused_on_a_mac(#[case] cwd: &str) -> Resul
 #[case::linux_documents(Os::Linux, "/home/dev/Documents/sync")]
 fn cwd_outside_the_folders_tcc_guards_on_a_mac_is_planned(#[case] os: Os, #[case] cwd: &str) -> Result<(), Failure> {
     let daemon = sole(&sync(&format!(r#","cwd":"{cwd}""#))?, os)?;
-    let got = zirbana_supervisor::jobs::plan(os, &prefix()?, home(os), &[daemon], &Observed::default(), &Subject::Local);
-    assert_matches!(got, Ok(_), "{os:?}, `cwd: '{cwd}'` under home {}", home(os).display());
+    let want = Change { job: JobKey::new(SYNC.to_owned(), Scope::User), act: Act::Load(rendered(os, &daemon)?), upload: None, ready: None };
+    let planned = plan(os, &prefix()?, home(os), &[daemon], &Observed::default(), &Subject::Local).map_err(Failure::Planned)?;
+    assert_eq!(planned.stages().flatten().collect::<Vec<_>>(), [&want], "{os:?}, `cwd: '{cwd}'` under home {}", home(os).display());
     Ok(())
 }
 

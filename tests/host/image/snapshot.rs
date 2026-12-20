@@ -2,6 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use core::net::Ipv4Addr;
 use core::ops::RangeInclusive;
+use core::time::Duration;
 use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -13,17 +14,18 @@ use futures::future::Either;
 use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::Command;
 use tokio::task::JoinSet;
-use zirbana_docker::error::At;
-use zirbana_image::error::{ImageError, SnapshotRefusal};
-use zirbana_image::repository::{RepositoryServer, serve_repository};
-use zirbana_image::snapshot::{ChangedPath, snapshot};
+use tokio::time::timeout;
+use zirbana_docker::At;
+use zirbana_image::{ImageError, SnapshotRefusal};
+use zirbana_image::repository::{Server, serve};
+use zirbana_image::snapshot::{ChangedPath, WorkingTree, snapshot};
 
 use crate::image::bases::Trial;
-use crate::image::{git, git_command, git_tree};
+use crate::image::{commit, git, git_command, git_tree};
 
 const SNAPSHOT_REFS: &str = "refs/zirbana/snapshots/";
 
@@ -47,10 +49,6 @@ async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
 }
 
 async fn committed(folder: &Path) -> io::Result<()> {
-    fs_err::tokio::create_dir_all(folder).await?;
-    git(folder, &["init", "-q", "-b", "main"]).await?;
-    git(folder, &["config", "user.name", "Trial"]).await?;
-    git(folder, &["config", "user.email", "trial@example.com"]).await?;
     stream::iter([
         ("apps/web/index.js", "console.log('web')\n"),
         ("apps/web/package.json", "{\"name\":\"web\"}\n"),
@@ -62,8 +60,7 @@ async fn committed(folder: &Path) -> io::Result<()> {
     .then(|(path, bytes)| wrote(folder, path, bytes.as_bytes()))
     .try_collect::<()>()
     .await?;
-    git(folder, &["add", "-A"]).await?;
-    git(folder, &["commit", "-q", "-m", "base"]).await.map(drop)
+    commit(folder).await
 }
 
 async fn repository() -> io::Result<(TempDir, PathBuf)> {
@@ -145,9 +142,9 @@ async fn link_without_symlinks(folder: &Path) -> io::Result<()> {
     wrote(folder, "apps/web/root", b"../../libs/x/lib.js").await
 }
 
-async fn reachable(origin: &Path) -> io::Result<(String, RepositoryServer)> {
+async fn reachable(origin: &Path) -> io::Result<(String, Server)> {
     let taken = snapshot(&origin.join(".zirbana/snapshots"), origin, Vec::new()).await.map_err(Trial::from).map_err(io::Error::other)?;
-    let held = serve_repository(&taken).await.map_err(io::Error::other)?;
+    let held = serve(&taken).await.map_err(io::Error::other)?;
     Ok((format!("git://127.0.0.1:{}/{}", held.address.port(), held.path), held))
 }
 
@@ -170,7 +167,7 @@ async fn challenging() -> io::Result<(String, JoinSet<io::Result<()>>)> {
     Ok((format!("http://127.0.0.1:{port}/origin.git"), server))
 }
 
-async fn submodule_from(folder: &Path, url: Option<&str>) -> io::Result<Option<RepositoryServer>> {
+async fn submodule_from(folder: &Path, url: Option<&str>) -> io::Result<Option<Server>> {
     let origin = folder.join("../origin");
     committed(&origin).await?;
     let first = git(&origin, &["rev-parse", "HEAD"]).await?;
@@ -187,34 +184,34 @@ async fn submodule_from(folder: &Path, url: Option<&str>) -> io::Result<Option<R
     git(&folder.join("apps/sub"), &["checkout", "-q", "main"]).await.map(|_| server)
 }
 
-async fn submodule_moved(folder: &Path) -> io::Result<Option<RepositoryServer>> { submodule_from(folder, None).await }
+async fn submodule_moved(folder: &Path) -> io::Result<Option<Server>> { submodule_from(folder, None).await }
 
-async fn submodule_staged(folder: &Path) -> io::Result<Option<RepositoryServer>> {
+async fn submodule_staged(folder: &Path) -> io::Result<Option<Server>> {
     let server = submodule_moved(folder).await?;
     git(folder, &["add", "apps/sub"]).await.map(|_| server)
 }
 
-async fn submodule_moved_under_diff_ignore(folder: &Path) -> io::Result<Option<RepositoryServer>> {
+async fn submodule_moved_under_diff_ignore(folder: &Path) -> io::Result<Option<Server>> {
     let server = submodule_moved(folder).await?;
     git(folder, &["config", "diff.ignoreSubmodules", "all"]).await.map(|_| server)
 }
 
-async fn submodule_ignored_in_gitmodules(folder: &Path) -> io::Result<Option<RepositoryServer>> {
+async fn submodule_ignored_in_gitmodules(folder: &Path) -> io::Result<Option<Server>> {
     let server = submodule_moved(folder).await?;
     git(folder, &["config", "-f", ".gitmodules", "submodule.apps/sub.ignore", "all"]).await.map(|_| server)
 }
 
-async fn submodule_dirty(folder: &Path) -> io::Result<Option<RepositoryServer>> {
+async fn submodule_dirty(folder: &Path) -> io::Result<Option<Server>> {
     let server = submodule_moved(folder).await?;
     wrote(folder, "apps/sub/root.txt", b"uncommitted\n").await.map(|()| server)
 }
 
-async fn submodule_untracked(folder: &Path) -> io::Result<Option<RepositoryServer>> {
+async fn submodule_untracked(folder: &Path) -> io::Result<Option<Server>> {
     let server = submodule_moved(folder).await?;
     wrote(folder, "apps/sub/new.txt", b"untracked\n").await.map(|()| server)
 }
 
-async fn submodule_nested(folder: &Path) -> io::Result<RepositoryServer> {
+async fn submodule_nested(folder: &Path) -> io::Result<Server> {
     let (inner, origin) = (folder.join("../inner"), folder.join("../origin"));
     tokio::try_join!(committed(&inner), committed(&origin))?;
     let (url, server) = reachable(&origin).await?;
@@ -242,7 +239,9 @@ async fn conflicted(folder: &Path, path: &str) -> io::Result<()> {
     wrote(folder, path, b"main\n").await?;
     git(folder, &["commit", "-q", "-am", "main"]).await?;
     let merged = git_command(folder).args(["merge", "-q", "other"]).stdout(Stdio::null()).status().await?;
-    (merged.code() == Some(1)).ok_or_else(|| io::Error::other(format!("the merge of `{path}` ended with {merged}, where a conflict ends it with 1")))
+    let unmerged = git(folder, &["diff", "--name-only", "--diff-filter=U"]).await?;
+    assert_eq!((merged.code(), unmerged.as_str()), (Some(1), path), "Git must report the fixture's conflict on {path}");
+    Ok(())
 }
 
 async fn large_file_outside(folder: &Path) -> io::Result<()> {
@@ -262,8 +261,6 @@ async fn large_file_outside(folder: &Path) -> io::Result<()> {
 #[case::executable(executable, &["apps"])]
 #[case::executable_without_file_mode(executable_without_file_mode, &["apps"])]
 #[case::link_without_symlinks(link_without_symlinks, &["apps"])]
-#[case::submodule_moved(submodule_moved, &["apps"])]
-#[case::submodule_staged(submodule_staged, &["apps"])]
 #[case::submodule_moved_under_diff_ignore(submodule_moved_under_diff_ignore, &["apps"])]
 #[case::submodule_ignored_in_gitmodules(submodule_ignored_in_gitmodules, &[])]
 #[case::conflict_inside(async |folder: &Path| conflicted(folder, "apps/web/index.js").await, &["apps"])]
@@ -288,7 +285,7 @@ async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index<T>(#[case] c
 #[case::dirty_and_staged(staged_and_on_disk, &["apps/web/index.js", "apps/web/new.js", "apps/web/package.json", "root.txt"])]
 #[case::normalized_line_endings(crlf_under_autocrlf, &["apps/web/index.js", "apps/web/new.js"])]
 #[tokio::test]
-async fn the_source_report_uses_selected_git_blobs_and_the_original_revision(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] files: &[&str]) -> Result<(), Box<dyn Error>> {
+async fn the_source_report_lists_staged_changes_and_selected_working_tree_blobs(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] files: &[&str]) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
     changed(home.path()).await?;
@@ -314,32 +311,34 @@ async fn the_source_report_uses_selected_git_blobs_and_the_original_revision(#[c
 #[case::staged(submodule_staged)]
 #[case::on_disk(submodule_moved)]
 #[tokio::test]
-async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] moved: impl AsyncFn(&Path) -> io::Result<Option<RepositoryServer>>) -> Result<(), Box<dyn Error>> {
+async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] moved: impl AsyncFn(&Path) -> io::Result<Option<Server>>) -> Result<(), Box<dyn Error>> {
     let (home, folder) = repository().await?;
-    let _server = moved(&folder).await?;
-    let taken = snapshot(&home.path().join(".zirbana/snapshots"), &folder, vec!["apps".to_owned()]).await.map_err(Trial::from)?;
+    let server = moved(&folder).await?.ok_or_else(|| io::Error::other("the submodule's Git origin is absent"))?;
+    let before = index(&folder).await?;
+    let expected = oracle(&folder, &["apps"]).await?;
+    let original = git(&folder, &["rev-parse", "HEAD:apps/sub"]).await?;
     let checked_out = git(&folder.join("apps/sub"), &["rev-parse", "HEAD"]).await?;
+    let taken = snapshot(&home.path().join(".zirbana/snapshots"), &folder, vec!["apps".to_owned()]).await;
+    server.close().await?;
+    let taken = taken.map_err(Trial::from)?;
+    assert_ne!(checked_out, original, "the submodule fixture moves the gitlink");
     assert_eq!(
-        taken.entered.iter().map(|(path, &entered)| (path.to_string(), entered)).collect::<Vec<_>>(),
-        [("apps/sub".to_owned(), ChangedPath::Commit { id: checked_out.parse()? })],
-        "`plan` states a submodule a build takes at another commit by that commit, whose object the superproject does not hold"
+        (taken.tree.to_string(), taken.submodules, taken.entered.iter().map(|(path, &entered)| (path.to_string(), entered)).collect::<Vec<_>>()),
+        (expected, true, vec![("apps/sub".to_owned(), ChangedPath::Commit { id: checked_out.parse()? })]),
+        "the snapshot reports the moved commit and takes the same gitlink as native Git"
     );
+    assert_eq!(index(&folder).await?, before, "taking a moved gitlink preserves the checkout index");
     Ok(())
 }
 
-#[rstest]
-#[case::inside(&["apps"], None, true)]
-#[case::outside_of_no_reachable_remote(&["libs"], Some("../origin"), false)]
 #[tokio::test]
-async fn a_snapshot_states_whether_its_paths_hold_a_submodule(#[case] pathspecs: &[&str], #[case] url: Option<&str>, #[case] held: bool) -> Result<(), Box<dyn Error>> {
+async fn a_snapshot_takes_paths_outside_a_submodule_with_no_reachable_origin() -> Result<(), Box<dyn Error>> {
     let (home, folder) = repository().await?;
-    let _server = submodule_from(&folder, url).await?;
-    let taken = snapshot(&home.path().join(".zirbana/snapshots"), &folder, pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await;
-    assert_matches!(
-     taken,
-     Ok(taken) if taken.submodules == held,
-     "a submodule at `apps/sub` of {url:?}, the case's served origin where none, lies inside {pathspecs:?}: {held}, and one outside them is refused by no snapshot"
-    );
+    submodule_from(&folder, Some("../origin")).await?;
+    wrote(&folder, "libs/x/lib.js", b"export const x = 83\n").await?;
+    let expected = oracle(&folder, &["libs"]).await?;
+    let taken = snapshot(&home.path().join(".zirbana/snapshots"), &folder, vec!["libs".to_owned()]).await.map_err(Trial::from)?;
+    assert_eq!((taken.tree.to_string(), taken.submodules), (expected, false), "the selected library is captured without requiring the sibling submodule's origin");
     Ok(())
 }
 
@@ -482,7 +481,7 @@ async fn a_builder_can_fetch_an_earlier_commit_after_the_same_tree_acquires_a_ne
     let builder = home.path().join("builder");
     fs_err::tokio::create_dir_all(&builder).await?;
     git(&builder, &["init", "-q", "--bare"]).await?;
-    let held = serve_repository(&replacement).await?;
+    let held = serve(&replacement).await?;
     assert_eq!(held.address.ip(), Ipv4Addr::LOCALHOST, "the repository is exposed on loopback");
     let url = format!("git://127.0.0.1:{}/{}", held.address.port(), held.path);
     let fetched = stream::iter([(original.commit, parent), (replacement.commit, next)])
@@ -508,25 +507,47 @@ async fn a_builder_can_fetch_an_earlier_commit_after_the_same_tree_acquires_a_ne
 }
 
 #[tokio::test]
-async fn the_repository_reuses_a_released_port_and_serves_concurrent_commands_separately() -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    committed(home.path()).await?;
-    let taken = snapshot(&home.path().join(".zirbana/snapshots"), home.path(), Vec::new()).await.map_err(Trial::from)?;
-    let original = serve_repository(&taken).await?;
+async fn repository_listeners_serve_their_own_refs_and_close_an_active_upload() -> Result<(), Box<dyn Error>> {
+    let (home, folder) = repository().await?;
+    let other = home.path().join("other");
+    committed(&other).await?;
+    wrote(&other, "root.txt", b"another repository\n").await?;
+    git(&other, &["commit", "-qam", "another repository"]).await?;
+    let cache = home.path().join("snapshots");
+    let (taken, elsewhere) = tokio::try_join!(snapshot(&cache, &folder, Vec::new()), snapshot(&cache, &other, Vec::new())).map_err(Trial::from)?;
+    let original = serve(&taken).await?;
     let first = original.address.port();
     original.close().await?;
-    let (again, beside) = (serve_repository(&taken).await?, serve_repository(&taken).await?);
-    let query = async |server: &RepositoryServer| {
+    let (again, beside) = (serve(&taken).await?, serve(&elsewhere).await?);
+    let query = async |server: &Server| {
         let url = format!("git://{}/{}", server.address, server.path);
         git(home.path(), &["ls-remote", &url, "HEAD"]).await
     };
-    let (one, other) = tokio::try_join!(query(&again), query(&beside))?;
-    let head = format!("{}\tHEAD", git(home.path(), &["rev-parse", "HEAD"]).await?);
+    let heads = async {
+        let (one, two) = tokio::try_join!(query(&again), query(&beside))?;
+        Ok::<_, io::Error>([one, two])
+    };
+    let observed = timeout(Duration::from_secs(10), heads).await??;
+    let first_head = git(&folder, &["rev-parse", "HEAD"]).await?;
+    let second_head = git(&other, &["rev-parse", "HEAD"]).await?;
     let ports = ephemeral_ports().await?;
-    assert_eq!((again.address.port(), one.as_str(), other.as_str()), (first, head.as_str(), head.as_str()));
+    assert_eq!(observed, [first_head, second_head].map(|head| format!("{head}\tHEAD")), "each active listener serves its own repository");
+    assert_eq!(again.address.port(), first, "the same repository reuses its released port");
     assert_ne!(beside.address.port(), first, "two active listeners own distinct ports");
     assert!(ports.contains(&again.address.port()) && ports.contains(&beside.address.port()));
-    tokio::try_join!(again.close(), beside.close())?;
+
+    let pending = async {
+        let mut connection = TcpStream::connect(again.address).await?;
+        let payload = format!("git-upload-pack /{}\0host={}\0\0version=2\0", again.path, again.address);
+        connection.write_all(format!("{:04x}{payload}", payload.len() + 4).as_bytes()).await?;
+        let mut line = [0; b"000eversion 2\n".len()];
+        connection.read_exact(&mut line).await?;
+        assert_eq!(&line, b"000eversion 2\n", "Git has started an upload and is awaiting negotiation");
+        again.close().await?;
+        tokio::io::copy(&mut connection, &mut tokio::io::sink()).await.map(drop)
+    };
+    timeout(Duration::from_secs(10), pending).await??;
+    beside.close().await?;
     Ok(())
 }
 
@@ -565,12 +586,49 @@ async fn a_folder_below_a_repository_s_root_takes_its_paths_inside_that_reposito
     let (home, folder) = repository().await?;
     staged_and_on_disk(&folder).await?;
     let want = oracle(&folder, inside).await?;
-    let taken = snapshot(&home.path().join(".zirbana/snapshots"), &folder.join("apps"), pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await.map_err(Trial::from)?;
+    let cache = home.path().join("snapshots");
+    let project = folder.join("apps");
+    let taken = snapshot(&cache, &project, pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await.map_err(Trial::from)?;
     assert_eq!(
         (taken.tree.to_string(), taken.revision.map(|revision| revision.to_string()), taken.prefix.display().to_string()),
         (want, Some(git(&folder, &["rev-parse", "HEAD"]).await?), "apps".to_owned()),
         "the folder `apps` of a repository takes {pathspecs:?} as {inside:?} of that repository's tree at its HEAD, never walked as a folder outside Git"
     );
+
+    let scoped_tree = git_tree(&folder, &home.path().join("selected-index"), inside.iter().copied()).await?;
+    let before = index(&folder).await?;
+    let refs = git(&folder, &["for-each-ref", "--format=%(objectname) %(refname)"]).await?;
+    let working = WorkingTree::capture(&cache, &project).await.map_err(Trial::from)?;
+    wrote(&project, "web/index.js", b"console.log('edit after capture')\n").await?;
+    wrote(&project, "web/package.json", b"{\"name\":\"edit-after-capture\"}\n").await?;
+    let captured_manifest = working.closure_files().await?.get("web/package.json").map(Vec::as_slice);
+    assert_eq!(captured_manifest, Some(b"{\"name\":\"web\",\"staged\":false}\n".as_slice()), "closure resolution reads the captured working-tree manifest relative to the project");
+    let inputs = match pathspecs {
+        [] => [""].as_slice(),
+        paths => paths,
+    };
+    let build = working.scoped(inputs.iter().map(PathBuf::from).collect()).await.map_err(Trial::from)?;
+    let server = serve(&build).await?;
+    let reference = format!("{SNAPSHOT_REFS}commits/{}", build.commit);
+    let storage = build.repository.clone();
+    assert_eq!(build.prefix, Path::new("apps"), "the build context is rooted at the project folder");
+    drop((working, build));
+
+    let builder = home.path().join("builder");
+    fs_err::tokio::create_dir(&builder).await?;
+    git(&builder, &["init", "-q", "--bare"]).await?;
+    let url = format!("git://{}/{}", server.address, server.path);
+    let fetched = timeout(Duration::from_secs(10), git(&builder, &["fetch", "-q", "--depth=1", "--no-tags", &url, &reference])).await;
+    let stopped = server.close().await;
+    fetched??;
+    stopped?;
+    let commit = git(&builder, &["cat-file", "commit", "FETCH_HEAD"]).await?;
+    let ancestry = commit.lines().take_while(|line| !line.is_empty()).filter(|line| line.starts_with("tree ") || line.starts_with("parent ")).collect::<Vec<_>>();
+    let expected = format!("tree {scoped_tree}");
+    assert_eq!(ancestry, [expected.as_str()], "the shallow client fetches a parentless private build commit with the captured inputs");
+    assert_eq!(index(&folder).await?, before, "the checkout's index survives the build capture and fetch");
+    assert_eq!(git(&folder, &["for-each-ref", "--format=%(objectname) %(refname)"]).await?, refs, "the build commit leaves no ref in the checkout");
+    assert!(!fs_err::tokio::try_exists(storage).await?, "closing the last listener releases the build's temporary object store");
     Ok(())
 }
 
@@ -583,14 +641,14 @@ async fn a_repository_does_not_share_a_port_with_a_socket_using_reuseport(#[case
     let home = TempDir::new()?;
     committed(home.path()).await?;
     let taken = snapshot(&home.path().join(".zirbana/snapshots"), home.path(), Vec::new()).await.map_err(Trial::from)?;
-    let original = serve_repository(&taken).await?;
+    let original = serve(&taken).await?;
     let drawn = original.address.port();
     original.close().await?;
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseport(true)?;
     socket.bind((address, drawn).into())?;
     let holder = if listening { Either::Left(socket.listen(16)?) } else { Either::Right(socket) };
-    let moved = serve_repository(&taken).await?;
+    let moved = serve(&taken).await?;
     let url = format!("git://127.0.0.1:{}/{}", moved.address.port(), moved.path);
     let listed = git(home.path(), &["ls-remote", &url, "HEAD"]).await?;
     assert_ne!(moved.address.port(), drawn, "socket on {address}:{drawn}, listening {listening}");

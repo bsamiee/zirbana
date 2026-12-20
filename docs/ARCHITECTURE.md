@@ -9,7 +9,7 @@ One Rust engine interprets the definition. A declaration package runs ordinary l
 | `zirbana-cli` | Arguments, declaration host invocation, diagnostics, process lifetime and exit status |
 | `zirbana-document` | Decoding, names, typed references, catalog, supported inputs, semantic refusals and schema description |
 | `zirbana-codegen` | Language builders and app interfaces derived from the description, including language-specific project layout |
-| `zirbana-session` | Local session protocol, connected holders, fixture leases and last-holder cleanup |
+| `zirbana-session` | Local session protocol, socket ownership, connected and timed holds, fixture handles and cleanup after release |
 | `zirbana-plan` | Pure resolution of requests, placement, budgets, addressing, connection values and state units |
 | `zirbana-deployment` | Selection and ordering of effects, observations, executable actions, deployment records and reports |
 | `zirbana-state` | Ownership, credentials, port assignments, environment claims and file or object persistence |
@@ -21,14 +21,14 @@ One Rust engine interprets the definition. A declaration package runs ordinary l
 | `zirbana-supervisor` | launchd and systemd services, timers, files, observed state and process control |
 | `zirbana-terminal` | Terminal modes and cancellable interactive input and output |
 | `zirbana-vendors` | Cloud API clients, offer evidence, resource identity, DNS, network peers, hosted catalogs and secret inputs |
-| `zirbana-metrics` | Docker and PostgreSQL observations, units, timestamps and OpenTelemetry export |
+| `zirbana-metrics` | Container, PostgreSQL, pooler and Redis observations, availability, history, Prometheus ingestion and OpenTelemetry transport |
 | `zirbana-worker` | In-memory and PostgreSQL work stores, deliveries, leases, settlement, retry, scheduling and durable steps |
 
 An SDK owns a domain operation, the types its consumer needs and the reason that operation can fail. Keep wire types at the client boundary. Use the underlying client directly when that is already the right interface. The command layer chooses work. It should not decide how PostgreSQL quotes identifiers, a cloud interprets quota or a supervisor retains a job.
 
 ## From request to process
 
-1. The CLI selects one declaration entry. TypeScript and Python hosts emit the same document format. Decode once into identities and requests. Keep an app's request key, a declared reference and the name of a physical resource distinct. Aggregate independent faults with paths to the corresponding inputs.
+1. The CLI selects one declaration entry. TypeScript and Python hosts emit the same document format. Decode once into identities and requests. Keep an app's request key, a declared reference and the name of a physical resource distinct. Aggregate independent faults with paths to the corresponding inputs. A compiled project owns its document and lookup indexes. The document's source map locates the primary and related sites for both declaration and runtime refusals.
 2. Resolve each request to a share on an instance. A share identifies what one consumer owns within a service. An instance chooses the implementation and where it runs. Explicit sharing joins compatible requests. Independent requests retain separate ownership. A sender, receiver, database owner and reader can refer to the same system with different privileges.
 3. Collect account, registry, state, machine, Docker and service evidence. Reading a plan must not create infrastructure. Retain unknown values and failures. A current machine observation is stronger evidence than a provider offer. Eligible process placements must fit resources, image architectures and requested copy counts. A failed assignment has no effective placement.
 4. Bind the request to the observed service and the process to its execution context. A CLI client on the developer machine needs a forwarded or loopback address. A peer container needs the service endpoint on its network. Generate each app's settings and connection properties from that binding.

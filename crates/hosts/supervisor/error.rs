@@ -14,7 +14,7 @@ use nonempty_collections::NEVec;
 use sysexits::ExitCode;
 use zirbana_document::error::Refusal;
 use zirbana_document::host::{Os, Supervisor};
-use zirbana_ssh::error::SshError;
+use zirbana_ssh::SshError;
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Call {
@@ -32,12 +32,14 @@ pub enum Call {
 pub enum SupervisorError {
     #[error("daemon `{name}` passed no probe within {}", duration(.within))]
     Missed { name: String, within: Duration, source: Box<Self> },
+    #[error("daemon `{name}` exited before passing its readiness probe")]
+    ProcessEnded { name: String },
     #[error("`{command}` could not run")]
     Unrun { command: String, source: io::Error },
     #[error("`{command}` exited {status}{}", detail(.said))]
     Exited { command: String, status: i32, said: String },
-    #[error("`{command}` ended by the signal {signal}")]
-    Signalled { command: String, signal: String },
+    #[error("`{command}` ended by the signal {signal}{}", detail(.said))]
+    Signalled { command: String, signal: String, said: String },
     #[error("`{command}` on `{host}` printed no SHA-256 digest")]
     Undigested { host: String, command: String, source: hex::FromHexError },
     #[error("{supervisor} answered exit {exit} and no status of job `{label}`: {output}")]
@@ -60,16 +62,28 @@ pub enum SupervisorError {
     Journal { path: PathBuf, source: serde_json::Error },
     #[error("could not encode launchd job `{name}`")]
     PropertyList { name: String, source: plist::Error },
-    #[error("{platform:?} cannot schedule a daily job at {time}")]
-    Schedule { platform: Os, time: jiff::civil::Time },
+    #[error("could not encode readiness probe of `{name}`")]
+    ProbeEncoding { name: String, source: serde_json::Error },
+    #[error("{platform:?} cannot schedule a job at {}", .patterns.iter().format_with(", ", |pattern, emit| emit(&format_args!("`{pattern}`"))))]
+    Schedule { platform: Os, patterns: NEVec<String> },
+    #[error("{platform:?} cannot schedule a job in the explicit time zone {zone}")]
+    ScheduleTimeZone { platform: Os, zone: String },
     #[error("{platform:?} cannot schedule a recurring job every {}", duration(.every))]
     Interval { platform: Os, every: Duration },
     #[error("external overrides apply to `{name}` in {scope} scope: {}", .paths.iter().map(|path| path.display()).format(", "))]
     Overrides { name: String, scope: zirbana_document::host::Scope, paths: NEVec<PathBuf> },
     #[error("a dependency cycle prevents scheduling {}", .jobs.iter().format(", "))]
     Dependencies { jobs: NEVec<zirbana_document::names::Name> },
+    #[error("`{name}` was declared more than once for this supervisor")]
+    DuplicateJob { name: String },
+    #[error("could not reconcile `{name}` after failed dependencies {}", .dependencies.iter().format(", "))]
+    BlockedBy { name: String, dependencies: NEVec<String> },
+    #[error("the remote user manager could not persist `{name}` after logout")]
+    UserManager { name: String },
     #[error("recover `{}` before planning another reconciliation", path.display())]
     Pending { path: PathBuf },
+    #[error("reconciliation could not settle: {}", .failures.iter().format("; "))]
+    Settlement { failures: Vec<Self> },
     #[error("`{}` is outside the reconciled unit's receipt", path.display())]
     ForeignReceipt { path: PathBuf },
     #[error(
@@ -90,7 +104,7 @@ impl SupervisorError {
     pub(crate) fn ended(command: String, status: ExitStatus, said: &[u8]) -> Self {
         match status.code() {
             Some(status) => Self::Exited { command, status, said: String::from_utf8_lossy(said).into_owned() },
-            None => Self::Signalled { command, signal: status.signal().as_ref().map_or_else(|| status.to_string(), ToString::to_string) },
+            None => Self::Signalled { command, signal: status.signal().as_ref().map_or_else(|| status.to_string(), ToString::to_string), said: String::from_utf8_lossy(said).into_owned() },
         }
     }
 }
@@ -102,26 +116,34 @@ impl From<SupervisorError> for NEVec<SupervisorError> {
 impl From<&SupervisorError> for ExitCode {
     fn from(value: &SupervisorError) -> Self {
         match value {
-            SupervisorError::Pending { .. } => Self::TempFail,
+            SupervisorError::Pending { .. } | SupervisorError::Settlement { .. } => Self::TempFail,
             SupervisorError::ForeignReceipt { .. }
             | SupervisorError::Schedule { .. }
+            | SupervisorError::ScheduleTimeZone { .. }
             | SupervisorError::Interval { .. }
             | SupervisorError::Overrides { .. }
             | SupervisorError::Dependencies { .. }
+            | SupervisorError::DuplicateJob { .. }
             | SupervisorError::NonUtf8Path { path: _ }
             | SupervisorError::Broken { value: _ }
             | SupervisorError::Refused(_)
             | SupervisorError::Request { call: Call::Probe { port: _ }, source: _ } => Self::DataErr,
             SupervisorError::Missed { name: _, within: _, source: _ }
+            | SupervisorError::ProcessEnded { .. }
+            | SupervisorError::BlockedBy { .. }
+            | SupervisorError::UserManager { .. }
             | SupervisorError::Exited { command: _, status: _, said: _ }
-            | SupervisorError::Signalled { command: _, signal: _ }
+            | SupervisorError::Signalled { .. }
             | SupervisorError::Exchange { call: _, source: _ }
             | SupervisorError::Answered { call: _, status: _, body: _ }
             | SupervisorError::Stalled { call: _, within: _ } => Self::Unavailable,
             SupervisorError::Status { supervisor: _, label: _, exit: _, output: _ }
             | SupervisorError::Undecoded { call: _, source: _ }
             | SupervisorError::Undigested { host: _, command: _, source: _ } => Self::Protocol,
-            SupervisorError::Request { call: Call::Command { .. } | Call::Receipt { .. }, .. } | SupervisorError::Journal { .. } | SupervisorError::PropertyList { .. } => Self::Software,
+            SupervisorError::Request { call: Call::Command { .. } | Call::Receipt { .. }, .. }
+            | SupervisorError::Journal { .. }
+            | SupervisorError::PropertyList { .. }
+            | SupervisorError::ProbeEncoding { .. } => Self::Software,
             SupervisorError::Connect { call: _, source } | SupervisorError::Unrun { command: _, source } | SupervisorError::Io(source) => source.kind().into(),
             SupervisorError::Ssh(source) => source.into(),
         }

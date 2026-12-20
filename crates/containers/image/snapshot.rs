@@ -9,8 +9,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::{Output, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use futures::{StreamExt, future, stream};
+use futures::{StreamExt, stream};
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::tree::Core;
 use gix::date::parse::TimeBuf;
@@ -35,16 +36,17 @@ use hmac_sha256::Hash;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
+use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::task;
 
-use crate::closure;
 use crate::error::{ImageError, SnapshotRefusal};
+use crate::{closure, file};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const SNAPSHOTS: &str = "refs/zirbana/snapshots/";
+const SNAPSHOTS: &str = "refs/zirbana/snapshots/";
 
 pub(crate) fn build_ref(commit: ObjectId) -> String { format!("{SNAPSHOTS}commits/{commit}") }
 
@@ -60,16 +62,20 @@ pub struct Snapshot {
     pub submodules: bool,
     pub prefix: PathBuf,
     pub repository: PathBuf,
+    pub(crate) storage: Option<Arc<TempDir>>,
 }
 
 #[derive(Debug)]
 pub struct WorkingTree {
     tree: ObjectId,
     project: ObjectId,
+    revision: Option<ObjectId>,
     prefix: PathBuf,
     checkout: PathBuf,
-    repository: PathBuf,
+    repository: Arc<TempDir>,
     refused: Vec<(BString, SnapshotRefusal)>,
+    closure_files: tokio::sync::OnceCell<BTreeMap<String, Vec<u8>>>,
+    references: Arc<Mutex<()>>,
 }
 
 struct Captured {
@@ -83,9 +89,9 @@ struct Captured {
     patterns: Vec<BString>,
 }
 
-struct TreeEntries<F> {
-    paths: Recorder,
-    observe: F,
+pub(crate) struct TreeEntries<F> {
+    pub(crate) paths: Recorder,
+    pub(crate) observe: F,
 }
 
 impl<F> Visit for TreeEntries<F>
@@ -110,43 +116,46 @@ impl WorkingTree {
     #[must_use]
     pub fn identity(&self) -> (ObjectId, &Path) { (self.project, &self.prefix) }
 
+    #[must_use]
+    pub const fn revision(&self) -> Option<ObjectId> { self.revision }
+
     pub async fn capture(cache: &Path, folder: &Path) -> Result<Self, NEVec<ImageError>> {
-        capture(cache, folder, Vec::new(), |repo, Captured { tree, prefix, refused, .. }, _| {
-            let project = match prefix.as_os_str().is_empty() {
-                true => tree,
-                false =>
-                    repo.find_tree(tree)?.lookup_entry_by_path(&prefix)?.filter(|entry| entry.mode().is_tree()).map_or_else(|| ObjectId::empty_tree(repo.object_hash()), |entry| entry.object_id()),
+        capture(cache, folder, Vec::new(), overlay, |repo, Captured { tree, prefix, refused, revision, .. }, repository, _| {
+            let project = if prefix.as_os_str().is_empty() {
+                tree
+            } else {
+                repo.find_tree(tree)?.lookup_entry_by_path(&prefix)?.filter(|entry| entry.mode().is_tree()).map_or_else(|| ObjectId::empty_tree(repo.object_hash()), |entry| entry.object_id())
             };
-            Ok(Ok(Self { tree, project, prefix, checkout: repo.git_dir().to_owned(), repository: repo.common_dir().to_owned(), refused }))
+            Ok(Ok(Self { tree, project, revision, prefix, checkout: repo.git_dir().to_owned(), repository, refused, closure_files: tokio::sync::OnceCell::new(), references: Arc::default() }))
         })
         .await
     }
 
-    pub async fn closure_files(&self) -> Result<BTreeMap<String, Vec<u8>>, ImageError> {
-        let (location, project) = (self.checkout.clone(), self.project);
+    pub async fn closure_files(&self) -> Result<&BTreeMap<String, Vec<u8>>, ImageError> { self.closure_files.get_or_try_init(|| self.read_closure_files()).await }
+
+    async fn read_closure_files(&self) -> Result<BTreeMap<String, Vec<u8>>, ImageError> {
+        let (location, project) = (self.repository.clone(), self.project);
         task::spawn_blocking(move || -> Result<_, ImageError> {
-            let repository = gix::open(location)?;
+            let repository = gix::open(location.path())?;
             let mut inputs = BTreeMap::new();
             let mut failure = None;
             let observe = |path: &BStr, entry: &EntryRef<'_>| {
                 let directory = entry.mode.is_tree();
-                match (directory || entry.mode.is_blob()) && closure::reads(Path::new(OsStr::from_bytes(path)), directory) {
-                    true => {
-                        let decoded = path.to_str().map_err(|source| ImageError::Io(io::Error::new(io::ErrorKind::InvalidData, source)));
-                        let input = decoded.and_then(|text| {
-                            let bytes = (!directory).then(|| repository.find_blob(entry.oid.to_owned()).map(|mut contents| contents.take_data())).transpose()?.unwrap_or_default();
-                            inputs.insert(text.to_owned(), bytes);
-                            Ok(())
-                        });
+                match path.to_str().ok().filter(|text| (directory || entry.mode.is_blob()) && closure::reads(Path::new(text), directory)) {
+                    Some(text) => {
+                        let input = (!directory).then(|| repository.find_blob(entry.oid.to_owned()).map(|mut contents| contents.take_data())).transpose();
                         match input {
-                            Ok(()) => ControlFlow::Continue(true),
+                            Ok(bytes) => {
+                                inputs.insert(text.to_owned(), bytes.unwrap_or_default());
+                                ControlFlow::Continue(true)
+                            }
                             Err(error) => {
-                                failure = Some(error);
+                                failure = Some(ImageError::from(error));
                                 ControlFlow::Break(())
                             }
                         }
                     }
-                    false => ControlFlow::Continue(true),
+                    None => ControlFlow::Continue(true),
                 }
             };
             repository.find_tree(project)?.traverse().depthfirst(&mut TreeEntries { paths: Recorder::default(), observe })?;
@@ -182,16 +191,19 @@ impl WorkingTree {
             .collect();
         NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(ImageError::Unsnapped { refused }))?;
         let checkout = self.checkout.clone();
+        let references = self.references.clone();
         let runtime = Handle::current();
         let scoped = task::spawn_blocking(move || -> Result<Result<Snapshot, NEVec<ImageError>>, ImageError> {
-            let repository = gix::open(&checkout)?;
+            let mut repository = gix::open(&checkout)?;
+            let publish = gix::open(directory.path())?;
+            repository.objects = publish.objects.clone();
             let source = repository.find_tree(tree)?;
             let selected_tree = if whole && prefix.as_os_str().is_empty() {
                 tree
             } else {
                 let mut selected = repository.edit_tree(ObjectId::empty_tree(repository.object_hash()))?;
                 for path in paths {
-                    let entry = source.lookup_entry_by_path(&path)?.ok_or_else(|| ImageError::Unanswered { subject: path.display().to_string() })?;
+                    let entry = source.lookup_entry_by_path(&path)?.ok_or_else(|| ImageError::MissingInput { path: path.clone() })?;
                     selected.upsert(path.as_os_str().as_bytes().as_bstr(), entry.mode().kind(), entry.object_id())?;
                 }
                 selected.write()?.detach()
@@ -219,12 +231,25 @@ impl WorkingTree {
             let signature = gix::actor::Signature { name: env!("CARGO_PKG_NAME").into(), email: "build@zirbana.invalid".into(), time: gix::date::Time::default() };
             let mut date = TimeBuf::default();
             let signer = signature.to_ref(&mut date);
-            let commit = repository.new_commit_as(signer, signer, "Application build inputs", tree, iter::empty::<ObjectId>())?.id;
+            let commit = publish.new_commit_as(signer, signer, "Application build inputs", tree, iter::empty::<ObjectId>())?.id;
             let reference = build_ref(commit);
-            if repository.try_find_reference(&reference)?.is_none() {
-                repository.reference(reference.as_str(), commit, PreviousValue::Any, "application build inputs")?;
+            {
+                let _held = references.lock().unwrap_or_else(PoisonError::into_inner);
+                if publish.try_find_reference(&reference)?.is_none() {
+                    publish.reference(reference.as_str(), commit, PreviousValue::Any, "application build inputs")?;
+                }
             }
-            Ok(Ok(Snapshot { tree, commit, revision: None, epoch: Timestamp::UNIX_EPOCH, entered: BTreeMap::new(), submodules, prefix, repository: directory }))
+            Ok(Ok(Snapshot {
+                tree,
+                commit,
+                revision: None,
+                epoch: Timestamp::UNIX_EPOCH,
+                entered: BTreeMap::new(),
+                submodules,
+                prefix,
+                repository: directory.path().to_owned(),
+                storage: Some(directory),
+            }))
         })
         .await
         .map_err(io::Error::from)
@@ -271,28 +296,35 @@ impl Entry {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn snapshot(cache: &Path, folder: &Path, pathspecs: Vec<String>) -> Result<Snapshot, NEVec<ImageError>> {
-    capture(cache, folder, pathspecs, |mut repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }, handle| {
-        let (submodules, failures) = {
-            let index = repo.index_or_empty()?;
-            let mut pathspec = repo.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
-            reachable_submodules(&repo, tree, |path| pathspec.is_included(path, Some(true)), handle, refused)?
-        };
-        if let Some(failures) = NEVec::try_from_vec(failures) {
-            return Ok(Err(failures));
-        }
-        let commit = name_snapshot(&mut repo, tree, head, revision, working)?;
-        let dated = revision.unwrap_or(commit);
-        let epoch = Timestamp::from_second(repo.find_commit(dated)?.time()?.seconds).map_err(|source| ImageError::Dated { commit: dated, source })?;
-        Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix, repository: repo.common_dir().to_owned() }))
-    })
+    capture(
+        cache,
+        folder,
+        pathspecs,
+        |_| Ok(()),
+        |mut repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }, (), handle| {
+            let (submodules, failures) = {
+                let index = repo.index_or_empty()?;
+                let mut pathspec = repo.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
+                reachable_submodules(&repo, tree, |path| pathspec.is_included(path, Some(true)), handle, refused)?
+            };
+            if let Some(failures) = NEVec::try_from_vec(failures) {
+                return Ok(Err(failures));
+            }
+            let commit = name_snapshot(&mut repo, tree, head, revision, working)?;
+            let dated = revision.unwrap_or(commit);
+            let epoch = Timestamp::from_second(repo.find_commit(dated)?.time()?.seconds).map_err(|source| ImageError::Dated { commit: dated, source })?;
+            Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix, repository: repo.common_dir().to_owned(), storage: None }))
+        },
+    )
     .await
 }
 
-async fn capture<T: Send + 'static>(
+async fn capture<T: Send + 'static, S>(
     cache: &Path,
     folder: &Path,
     pathspecs: Vec<String>,
-    finish: impl FnOnce(Repository, Captured, &Handle) -> Result<Result<T, NEVec<ImageError>>, ImageError> + Send + 'static,
+    prepare: impl FnOnce(&mut Repository) -> Result<S, ImageError> + Send + 'static,
+    finish: impl FnOnce(Repository, Captured, S, &Handle) -> Result<Result<T, NEVec<ImageError>>, ImageError> + Send + 'static,
 ) -> Result<T, NEVec<ImageError>> {
     fn read_change(repo: &Repository, kind: EntryKind, id: ObjectId) -> Result<ChangedPath, gix::Error> {
         match kind {
@@ -334,7 +366,7 @@ async fn capture<T: Send + 'static>(
                 let mut config = gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)?;
                 config.set_raw_value(Core::BARE, "false")?;
                 config.set_raw_value(Core::WORKTREE, folder.as_os_str().as_bytes().as_bstr())?;
-                zirbana_docker::download::staged(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
+                file::replace(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
                 match fs_err::rename(&staged, keeping) {
                     Err(error) if matches!(error.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists) => Ok(()),
                     renamed => Ok(renamed?),
@@ -460,7 +492,7 @@ async fn capture<T: Send + 'static>(
         let recorded = entered.map(|(location, kind, id)| Ok((location, read_change(repo, kind, id)?)));
         Ok((tree, recorded.collect::<Result<_, gix::Error>>()?))
     }
-    fn take(folder: &Path, keeping: &Path, pathspecs: &[String], handle: &Handle) -> Result<(Repository, Captured), ImageError> {
+    fn take<S>(folder: &Path, keeping: &Path, pathspecs: &[String], handle: &Handle, prepare: impl FnOnce(&mut Repository) -> Result<S, ImageError>) -> Result<(Repository, Captured, S), ImageError> {
         let workspace = folder.ancestors().find_map(|root| match (fs_err::metadata(root.join(".jj")), folder.strip_prefix(root)) {
             (Ok(found), Ok(within)) if found.is_dir() => Some(Ok((root, within))),
             (Err(absent), _) if absent.kind() == io::ErrorKind::NotFound => None,
@@ -468,10 +500,11 @@ async fn capture<T: Send + 'static>(
             (Ok(_), Ok(_) | Err(StripPrefixError { .. })) => None,
         });
         let said = workspace.transpose()?.map(|(root, within)| handle.block_on(ask_jujutsu(root)).map(|answer| (within, answer))).transpose()?;
-        let (repo, prefix, working, conflicted) = match said {
+        let (mut repo, prefix, working, conflicted) = match said {
             Some((within, (working, conflicted, store))) => (gix::open(store)?, within.to_owned(), Some(working), conflicted),
             None => discover(folder, keeping).map(|(repo, within)| (repo, within, None, Vec::new()))?,
         };
+        let storage = prepare(&mut repo)?;
         let revision = match working {
             Some(working) => repo.find_commit(working)?.parent_ids().next().map(gix::Id::detach),
             None => repo.head()?.try_peel_to_id()?.map(gix::Id::detach),
@@ -489,19 +522,31 @@ async fn capture<T: Send + 'static>(
                 write_worktree(&repo, &index, &mut pathspec, patterns.clone(), head, &modules)?
             }
         };
-        Ok((repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }))
+        Ok((repo, Captured { tree, head, revision, working, entered, refused, prefix, patterns }, storage))
     }
     let folder = fs_err::tokio::canonicalize(folder).await.map_err(ImageError::from)?;
     let keeping = cache.join(hex::encode(Hash::hash(folder.as_os_str().as_bytes())));
     let handle = Handle::current();
     let captured = task::spawn_blocking(move || {
-        let (repo, captured) = take(&folder, &keeping, &pathspecs, &handle)?;
-        finish(repo, captured, &handle)
+        let (repo, captured, storage) = take(&folder, &keeping, &pathspecs, &handle, prepare)?;
+        finish(repo, captured, storage, &handle)
     })
     .await
     .map_err(io::Error::from)
     .map_err(ImageError::from)?;
     captured?
+}
+
+fn overlay(source: &mut Repository) -> Result<Arc<TempDir>, ImageError> {
+    let storage = tempfile::tempdir()?;
+    let options = gix::create::Options { object_hash: Some(source.object_hash()), ..gix::create::Options::default() };
+    let staged = gix::ThreadSafeRepository::init(storage.path(), gix::create::Kind::Bare, options)?;
+    let objects = fs_err::canonicalize(source.common_dir().join("objects"))?;
+    let alternate = gix::quote::ansi_c::quote(objects.as_os_str().as_bytes().as_bstr());
+    let alternates = staged.objects_dir().join("info/alternates");
+    fs_err::write(alternates, [alternate.as_ref().as_bytes(), b"\n"].concat())?;
+    source.objects = gix::open(storage.path())?.objects;
+    Ok(Arc::new(storage))
 }
 
 fn map_submodules(repo: &Repository) -> Result<BTreeMap<BString, gix::Submodule<'_>>, gix::Error> { repo.submodules()?.into_iter().flatten().map(|module| Ok((module.path()?, module))).collect() }
@@ -515,8 +560,10 @@ fn reachable_submodules(
 ) -> Result<(bool, Vec<ImageError>), ImageError> {
     let modules = map_submodules(repo)?;
     let (submodules, unreached, remotes) = link_submodules(repo, tree, includes, &modules)?;
-    let answers = handle.block_on(future::join_all(remotes.keys().map(|remote| ask_remote(remote.as_bstr()))));
-    let (answered, failed) = iter::zip(remotes.into_values(), answers).map(|(paths, answer)| answer.map(|reaches| (paths, reaches))).partition_result::<Vec<_>, Vec<_>, _, _>();
+    let parallelism = std::thread::available_parallelism()?;
+    let answers =
+        handle.block_on(stream::iter(remotes).map(async |(remote, paths)| ask_remote(remote.as_bstr()).await.map(|reaches| (paths, reaches))).buffered(parallelism.get()).collect::<Vec<_>>());
+    let (answered, failed) = answers.into_iter().partition_result::<Vec<_>, Vec<_>, _, _>();
     let unanswered = answered.into_iter().filter(|&(_, reaches)| !reaches).flat_map(|(paths, _)| paths).map(|path| (path, SnapshotRefusal::Unreached));
     let unsnapped = NEVec::try_from_vec(iter::chain(refused, unreached).chain(unanswered).collect()).map(|held| ImageError::Unsnapped { refused: held });
     Ok((submodules, iter::chain(unsnapped, failed).collect()))
@@ -551,11 +598,10 @@ fn link_submodules(
         }
     }
     let top = list_gitlinks(repo, tree, modules)?.into_iter().filter(|(path, _, _, _)| includes(path.as_bstr()));
-    let mut pending = top.map(|(path, address, opened, gitlink)| (path, address, opened, gitlink, None)).collect::<VecDeque<_>>();
+    let mut pending = top.map(|(path, address, opened, gitlink)| (path, address, opened, gitlink, None, HashSet::new())).collect::<VecDeque<_>>();
     let submodules = !pending.is_empty();
-    let mut seen = HashSet::new();
     let mut links = iter::from_fn(|| {
-        let (path, address, opened, gitlink, base) = pending.pop_front()?;
+        let (path, address, opened, gitlink, base, mut parents) = pending.pop_front()?;
         let link: Result<_, gix::Error> = try {
             let relative = address.as_ref().ok().filter(|url| matches!(url.scheme, Scheme::File) && Path::new(OsStr::from_bytes(&url.path)).is_relative());
             let resolved = base.zip(relative).map(|(superproject, url): (gix::Url, _)| {
@@ -568,7 +614,7 @@ fn link_submodules(
                 (Ok(_), Some(Err(source))) => Err(SnapshotRefusal::Unresolved(source)),
                 (Ok(_), None) => Err(SnapshotRefusal::Unreached),
             };
-            let nested = opened.filter(|_| reached.is_ok() && seen.insert(gitlink));
+            let nested = opened.filter(|_| reached.as_ref().is_ok_and(|remote| parents.insert((remote.to_bstring(), gitlink))));
             let object = nested.as_ref().map(|checkout| checkout.try_find_object(gitlink)).transpose()?.flatten();
             let children = match (&reached, nested.as_ref(), object) {
                 (Ok(remote), Some(nested), Some(object)) => {
@@ -581,7 +627,7 @@ fn link_submodules(
             let inner = children.into_iter().flat_map(|(remote, links)| iter::repeat(remote).zip(links));
             pending.extend(inner.map(|(remote, (within, located, checkout, held))| {
                 let joined = BString::from([path.as_slice(), b"/", within.as_slice()].concat());
-                (joined, located, checkout, held, Some(remote.clone()))
+                (joined, located, checkout, held, Some(remote.clone()), parents.clone())
             }));
             (path, reached)
         };

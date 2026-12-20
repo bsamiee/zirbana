@@ -113,7 +113,7 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
     let restarted = restarted.iter().map(|name| row(Resource::Container, name.clone(), Action::Restart)).collect();
     let actions = containers.into().map(|steps| actions(acquisitions, steps));
     let services = services.iter().map(|name| row(Resource::Service, name.to_string(), if *deferred_services { Action::Deferred } else { Action::Reconcile })).collect();
-    let daemons = daemons.iter().flatten().map(|change| row(Resource::Daemon, change.job.name.clone(), action(&change.act))).collect();
+    let daemons = daemons.stages().flatten().map(|change| row(Resource::Daemon, change.job.name.clone(), action(&change.act))).collect();
     Effects { guest, restarted, engine, containers: actions, services, daemons }
 }
 

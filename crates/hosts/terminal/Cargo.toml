@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Cancellable Unix standard streams and scoped terminal modes"
+keywords = ["terminal", "pty", "subprocess"]
+categories = ["command-line-interface", "os::unix-apis"]
 
 [lib]
 path = "lib.rs"
@@ -13,9 +15,10 @@ doctest = false
 bench = false
 
 [dependencies]
-rustix = { workspace = true, features = ["termios"] }
-tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "signal"] }
-tokio-util = { workspace = true, features = ["io"] }
+rustix = { workspace = true, features = ["param", "pty", "termios"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio-util.workspace = true
 tracing.workspace = true
 
 [lints]

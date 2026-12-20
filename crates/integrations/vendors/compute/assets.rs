@@ -3,12 +3,12 @@ use core::num::NonZero;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::machine::{Capacity, ProviderLocation, ProviderScope};
 use zirbana_document::machine::assets::{AddressFamily, DiskPlacement, DiskSlot};
+use zirbana_document::machine::{Capacity, ProviderLocation, ProviderScope};
 use zirbana_document::measure::Size;
 use zirbana_document::names::VariableName;
 
-use super::AllocationError;
+use super::digitalocean;
 use super::lifecycle::{Completion, OwnedInstance};
 use crate::account::{Accounts, Provider};
 use crate::error::{VendorsError, sdk};
@@ -23,6 +23,27 @@ pub enum Object<'resource> {
     Image { machine: Option<OwnedInstance<'resource>> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Disk,
+    Snapshot,
+    Address,
+    Image,
+}
+
+impl Object<'_> {
+    #[must_use]
+    pub const fn kind(self) -> Kind {
+        match self {
+            Self::Disk => Kind::Disk,
+            Self::Snapshot { .. } => Kind::Snapshot,
+            Self::Address => Kind::Address,
+            Self::Image { .. } => Kind::Image,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Lookup<'resource> {
     Native(&'resource str),
@@ -30,7 +51,7 @@ pub enum Lookup<'resource> {
 }
 
 impl<'resource> Lookup<'resource> {
-    async fn observe<T>(
+    pub(super) async fn observe<T>(
         self,
         existing: impl AsyncFnOnce(&'resource str) -> Result<Option<T>, VendorsError>,
         recover: impl AsyncFnOnce(Uuid) -> Result<Option<T>, VendorsError>,
@@ -69,10 +90,17 @@ pub struct Resource {
     pub details: Details,
 }
 
+impl Resource {
+    pub(super) const fn owned(mut self, owner: Option<Uuid>) -> Self {
+        self.owner = owner;
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Details {
-    Disk { bytes: u64, attached: Vec<Attachment> },
+    Disk { bytes: Option<u64>, attached: Vec<Attachment> },
     Snapshot,
     Address { ip: Option<IpAddr>, assigned: Vec<Attachment> },
     Image,
@@ -113,19 +141,19 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    fn identified(id: impl Into<String>) -> Self { Self { id: Some(id.into()), native: None } }
+    pub(super) fn identified(id: impl Into<String>) -> Self { Self { id: Some(id.into()), native: None } }
 }
 
 #[derive(Debug)]
-pub struct Assets<'definition, 'secrets> {
+pub struct Assets<'definition> {
     capacity: &'definition Capacity,
     placement: Option<DiskPlacement>,
-    accounts: Accounts<'secrets>,
+    accounts: Accounts,
 }
 
-impl<'definition, 'secrets> Assets<'definition, 'secrets> {
+impl<'definition> Assets<'definition> {
     #[must_use]
-    pub fn new(capacity: &'definition Capacity, placement: Option<DiskPlacement>, credential: Option<&VariableName>, accounts: &Accounts<'secrets>) -> Self {
+    pub fn new(capacity: &'definition Capacity, placement: Option<DiskPlacement>, credential: Option<&VariableName>, accounts: &Accounts) -> Self {
         Self { capacity, placement, accounts: accounts.scope(credential.or_else(|| capacity.credential_scope())) }
     }
 
@@ -162,27 +190,51 @@ impl<'definition, 'secrets> Assets<'definition, 'secrets> {
 
     pub async fn find(&self, object: Object<'_>, lookup: Lookup<'_>) -> Result<Option<Resource>, VendorsError> {
         match self.capacity {
-            Capacity::Aws(spec) => aws::find(&aws_sdk_ec2::Client::new(&self.accounts.aws(&spec.region, self.capacity).await?), spec, object, lookup).await,
-            Capacity::Azure(spec) => arm::find(self.accounts.azure(self.capacity).await?, spec, self.resource_group()?, object, lookup).await,
-            Capacity::Digitalocean(spec) => ocean::find(self.digitalocean_token()?, spec, object, lookup).await,
-            Capacity::Google(spec) => gcp::find(self.accounts.google(self.capacity).await?, spec, object, lookup).await,
-            Capacity::Incus(spec) => local::find(&self.accounts.incus(spec)?, &spec.project, self.storage_pool(), object, lookup).await,
+            Capacity::Aws(spec) => super::aws::assets::find(&aws_sdk_ec2::Client::new(&self.accounts.aws(&spec.region, self.capacity).await?), spec, object, lookup).await,
+            Capacity::Azure(spec) => super::azure::assets::find(self.accounts.azure(self.capacity).await?, spec, self.resource_group()?, object, lookup).await,
+            Capacity::Digitalocean(spec) => digitalocean::storage::find(&self.accounts.digitalocean(self.capacity)?, spec, object, lookup).await,
+            Capacity::Google(spec) => super::google::assets::find(self.accounts.google(self.capacity).await?, spec, object, lookup).await,
+            Capacity::Incus(spec) => super::incus::assets::find(&self.accounts.incus(spec)?, &spec.project, self.storage_pool(), object, lookup).await,
             Capacity::Hostinger(_) | Capacity::Ssh(_) => Err(self.unsupported("independent provider storage resources")),
         }
     }
 
-    pub async fn change(&self, change: Change<'_>, attempt: Uuid) -> Result<Receipt, AllocationError> {
-        let rejected = AllocationError::Rejected;
+    pub async fn change(&self, change: Change<'_>, attempt: Uuid) -> Result<Receipt, VendorsError> {
         match self.capacity {
             Capacity::Aws(spec) => {
-                let config = self.accounts.aws(&spec.region, self.capacity).await.map_err(rejected)?;
-                aws::change(&aws_sdk_ec2::Client::new(&config), spec, change, attempt).await
+                let config = self.accounts.aws(&spec.region, self.capacity).await?;
+                super::aws::assets::change(&aws_sdk_ec2::Client::new(&config), spec, change, attempt).await
             }
-            Capacity::Azure(spec) => arm::change(self.accounts.azure(self.capacity).await.map_err(rejected)?, spec, self.resource_group().map_err(rejected)?, change, attempt).await,
-            Capacity::Digitalocean(spec) => ocean::change(self.digitalocean_token().map_err(rejected)?, spec, change, attempt).await,
-            Capacity::Google(spec) => gcp::change(self.accounts.google(self.capacity).await.map_err(rejected)?, spec, change, attempt).await,
-            Capacity::Incus(spec) => local::change(&self.accounts.incus(spec).map_err(rejected)?, self.storage_pool(), change, attempt).await,
-            Capacity::Hostinger(_) | Capacity::Ssh(_) => Err(rejected(self.unsupported("independent provider storage resources"))),
+            Capacity::Azure(spec) => super::azure::assets::change(self.accounts.azure(self.capacity).await?, spec, self.resource_group()?, change, attempt).await,
+            Capacity::Digitalocean(spec) => digitalocean::storage::change(&self.accounts.digitalocean(self.capacity)?, spec, change, attempt).await,
+            Capacity::Google(spec) => Box::pin(super::google::assets::change(self.accounts.google(self.capacity).await?, spec, change, attempt)).await,
+            Capacity::Incus(spec) => super::incus::assets::change(&self.accounts.incus(spec)?, self.storage_pool(), change, attempt).await,
+            Capacity::Hostinger(_) | Capacity::Ssh(_) => Err(self.unsupported("independent provider storage resources")),
+        }
+    }
+
+    pub async fn retire(&self, expected: &Resource, source: Object<'_>, attempt: Uuid) -> Result<Receipt, VendorsError> {
+        let identity = &expected.identity;
+        let kind = source.kind();
+        let owner = expected.owner.ok_or_else(|| self.unsupported("retiring an asset requires its recorded allocation"))?;
+        let Some(current) = self.find(source, Lookup::Native(&identity.id)).await? else { return Ok(Receipt::identified(&identity.id)) };
+        let changed = || self.unsupported("the asset has changed identity, ownership, or attachments");
+        let () = (current.owner == Some(owner)
+            && self.same_id(&current.identity.immutable, &identity.immutable)
+            && self.same_id(&current.identity.id, &identity.id)
+            && current.details.attachments().is_none_or(<[Attachment]>::is_empty))
+        .then_some(())
+        .ok_or_else(changed)?;
+        match self.capacity {
+            Capacity::Aws(spec) => {
+                let config = self.accounts.aws(&spec.region, self.capacity).await?;
+                super::aws::assets::retire(&aws_sdk_ec2::Client::new(&config), kind, &current.identity).await
+            }
+            Capacity::Azure(spec) => super::azure::assets::retire(self.accounts.azure(self.capacity).await?, spec, kind, &current.identity, owner, attempt).await,
+            Capacity::Digitalocean(spec) => digitalocean::storage::retire(&self.accounts.digitalocean(self.capacity)?, spec, kind, &current.identity, owner).await,
+            Capacity::Google(spec) => super::google::assets::retire(self.accounts.google(self.capacity).await?, spec, kind, &current.identity, attempt).await,
+            Capacity::Incus(spec) => super::incus::assets::retire(&self.accounts.incus(spec)?, self.storage_pool(), kind, &current.identity, owner).await,
+            Capacity::Hostinger(_) | Capacity::Ssh(_) => Err(self.unsupported("independent provider storage resources")),
         }
     }
 
@@ -207,24 +259,14 @@ impl<'definition, 'secrets> Assets<'definition, 'secrets> {
         }
     }
 
-    fn digitalocean_token(&self) -> Result<&'secrets str, VendorsError> { self.accounts.token(zirbana_document::provider::digitalocean::CREDENTIAL, self.capacity) }
-
     fn unsupported(&self, reason: &str) -> VendorsError { super::mismatch(self.capacity, reason) }
 }
 
-fn gibibytes(provider: Provider, size: Size) -> Result<NonZero<u32>, AllocationError> {
+pub(super) fn gibibytes(provider: Provider, size: Size) -> Result<NonZero<u32>, VendorsError> {
     let size = size.0.get().div_ceil(bytesize::ByteSize::gib(1).as_u64());
-    u32::try_from(size).ok().and_then(NonZero::new).ok_or_else(|| AllocationError::Rejected(sdk(provider, "represent the requested disk size in GiB")(size.to_string())))
+    u32::try_from(size).ok().and_then(NonZero::new).ok_or_else(|| sdk(provider, "represent the requested disk size in GiB")(size.to_string()))
 }
 
-fn resource(id: &str, immutable: &str, ready: bool, details: Details) -> Resource {
+pub(super) fn resource(id: &str, immutable: &str, ready: bool, details: Details) -> Resource {
     Resource { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner: None, ready, details }
 }
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-mod arm;
-mod aws;
-mod gcp;
-mod local;
-mod ocean;

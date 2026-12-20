@@ -1,42 +1,100 @@
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
-use bollard::body_full;
+use bollard::body_try_stream;
+use bollard::container::PathStatResponse;
 use bollard::errors::Error;
 use bollard::models::ExecConfig;
-use bollard::query_parameters::{DownloadFromContainerOptions, UploadToContainerOptions};
-use camino::Utf8Path;
-use futures::{StreamExt, TryStreamExt, stream};
-use smol_tar::{TarEntry, TarReader};
-use tar::{Builder, Header};
-use tokio::io::AsyncReadExt;
-use tokio_util::io::StreamReader;
+use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
+use futures::{StreamExt, TryStreamExt, future, stream};
+use smol_tar::{TarEntry, TarReader, TarRegularFile, TarWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, duplex};
+use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::endpoint::Docker;
 use crate::error::DockerError;
 use crate::rollout::{gone, inspect_container, physical};
-use crate::endpoint::Docker;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Entry<'file> {
+    pub path: &'file str,
+    pub mode: u32 = 0o600,
+    pub uid: u32 = 0,
+    pub gid: u32 = 0,
+    pub content: &'file [u8],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum WriteMode {
+    PreserveOr(u32),
+    Set(u32),
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn archived<'bytes, P>(entries: impl IntoIterator<Item = (P, u32, u32, u32, &'bytes [u8])>) -> io::Result<Vec<u8>>
-where P: AsRef<Path> {
-    let mut archive = Builder::new(Vec::new());
-    for (path, mode, uid, gid, bytes) in entries {
-        let mut header = Header::new_gnu();
-        let block = header.as_bytes().len();
-        header.set_size(u64::try_from(bytes.len()).map_err(io::Error::other)?);
-        header.set_mode(mode);
-        header.set_uid(uid.into());
-        header.set_gid(gid.into());
-        archive.get_mut().try_reserve(bytes.len().next_multiple_of(block) + 3 * block).map_err(io::Error::other)?;
-        archive.append_data(&mut header, path, bytes)?;
-    }
-    archive.into_inner()
+pub async fn stat(docker: &Docker, container: &str, path: &str) -> Result<Option<PathStatResponse>, DockerError> {
+    gone(docker.get_container_archive_info(container, Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await)
 }
 
-pub async fn read(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> {
+pub async fn read(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> { docker.read_file(container, path, 16 * 1024 * 1024).await }
+
+impl Docker {
+    pub async fn read_file(&self, container: &str, path: &str, limit: usize) -> Result<Option<Vec<u8>>, DockerError> {
+        let observed = stat(self, container, path).await?;
+        match observed {
+            Some(held) if plain(&held) && usize::try_from(held.size).is_ok_and(|size| size <= limit) => read_archive(self, container, path, limit).await,
+            Some(held) if plain(&held) => Err(DockerError::OutputLimit { container: format!("{container}:{path}"), limit }),
+            Some(_) => Err(DockerError::Unarchived { container: container.to_owned(), path: path.to_owned() }),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn download_archive(&self, container: &str, path: &str, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, DockerError> {
+        let download = self.download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other);
+        let mut input = StreamReader::new(download);
+        tokio::io::copy(&mut input, output).await.map_err(|source| source.downcast::<Error>().map_or_else(DockerError::from, DockerError::from))
+    }
+
+    pub async fn upload_archive(&self, container: &str, root: &str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {
+        let options = UploadToContainerOptions { path: root.to_owned(), no_overwrite_dir_non_dir: Some("true".to_owned()), ..UploadToContainerOptions::default() };
+        Ok(self.upload_to_container(container, Some(options), body_try_stream(ReaderStream::new(archive))).await?)
+    }
+
+    pub async fn put_files<'file>(&self, container: &str, root: &str, files: impl IntoIterator<Item = Entry<'file>, IntoIter: Send> + Send) -> Result<(), DockerError> {
+        let (reader, writer) = duplex(64 * 1024);
+        let write = async {
+            let mut archive = TarWriter::new(writer);
+            for Entry { path, mode, uid, gid, content } in files {
+                let path = relative(path).ok_or_else(|| DockerError::InvalidContainerPath { path: path.to_owned() })?;
+                let size = u64::try_from(content.len()).map_err(io::Error::other)?;
+                let file = TarRegularFile::new(path, size, content).with_mode(mode).with_uid(uid).with_gid(gid);
+                archive.write(TarEntry::File(file)).await?;
+            }
+            Ok::<_, DockerError>(archive.finish().await?)
+        };
+        let upload = self.upload_archive(container, root, reader);
+        let (written, uploaded) = future::join(write, upload).await;
+        DockerError::cleaned(uploaded, written)
+    }
+
+    pub async fn replace_file(&self, container: &str, entry: Entry<'_>, mode: WriteMode) -> Result<(), DockerError> { replaced(self, container, entry, mode).await }
+}
+
+fn relative(path: &str) -> Option<&str> {
+    let relative = path.trim_start_matches('/');
+    (!relative.is_empty() && !relative.ends_with('/') && Path::new(relative).components().all(|part| matches!(part, Component::Normal(_)))).then_some(relative)
+}
+
+const fn plain(stat: &PathStatResponse) -> bool {
+    const GO_FILE_TYPE: u32 = (1 << 31) | (1 << 27) | (1 << 26) | (1 << 25) | (1 << 24) | (1 << 21) | (1 << 19);
+    stat.link_target.is_empty() && stat.file_mode & GO_FILE_TYPE == 0
+}
+
+const fn posix_mode(mode: u32) -> u32 { (mode & 0o777) | ((mode >> 12) & 0o6000) | ((mode >> 11) & 0o1000) }
+
+async fn read_archive(docker: &Docker, container: &str, path: &str, limit: usize) -> Result<Option<Vec<u8>>, DockerError> {
     let options = DownloadFromContainerOptions { path: path.to_owned() };
     let mut download = docker.download_from_container(container, Some(options));
     let unarchived = || DockerError::Unarchived { container: container.to_owned(), path: path.to_owned() };
@@ -44,36 +102,56 @@ pub async fn read(docker: &Docker, container: &str, path: &str) -> Result<Option
         None => Ok(None),
         Some(None) => Err(unarchived()),
         Some(Some(first)) => {
-            let mut input = StreamReader::new(stream::iter([Ok(first)]).chain(download).map_err(io::Error::other));
+            let mut input = BufReader::new(StreamReader::new(stream::iter([Ok(first)]).chain(download).map_err(io::Error::other)));
             let parsed = async {
                 let mut archive = TarReader::new(&mut input);
                 match archive.try_next().await? {
-                    Some(TarEntry::File(mut file)) => {
+                    Some(TarEntry::File(mut file)) if usize::try_from(file.size()).is_ok_and(|size| size <= limit) => {
                         let mut bytes = Vec::new();
                         file.read_to_end(&mut bytes).await?;
                         drop(file);
                         Ok(archive.try_next().await?.is_none().then_some(bytes))
                     }
+                    Some(TarEntry::File(_)) => Err(io::Error::other(DockerError::OutputLimit { container: format!("{container}:{path}"), limit })),
                     Some(TarEntry::Link(_) | TarEntry::Symlink(_) | TarEntry::Directory(_) | TarEntry::Device(_) | TarEntry::Fifo(_)) | None => Ok(None),
                 }
             }
             .await;
-            let drained = tokio::io::copy(&mut input, &mut tokio::io::sink()).await;
-            match parsed.and_then(|bytes| drained.map(|_| bytes)).map_err(io::Error::downcast::<Error>) {
-                Ok(Some(bytes)) => Ok(Some(bytes)),
+            match parsed {
+                Ok(Some(bytes)) => {
+                    tokio::io::copy(&mut input, &mut tokio::io::sink()).await.map_err(classify)?;
+                    Ok(Some(bytes))
+                }
                 Ok(None) => Err(unarchived()),
-                Err(error) => Err(error.map_or_else(DockerError::from, DockerError::from)),
+                Err(source) => Err(classify(source)),
             }
         }
     }
 }
 
+fn classify(source: io::Error) -> DockerError { source.downcast::<DockerError>().unwrap_or_else(|other| other.downcast::<Error>().map_or_else(DockerError::from, DockerError::from)) }
+
 pub async fn written(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), bytes: &[u8]) -> Result<(), DockerError> {
+    docker.replace_file(container, Entry { path, uid, gid, content: bytes, .. }, WriteMode::PreserveOr(0o600)).await
+}
+
+async fn replaced(docker: &Docker, container: &str, entry: Entry<'_>, mode: WriteMode) -> Result<(), DockerError> {
+    let Entry { path, uid, gid, content, .. } = entry;
+    let destination = format!("/{}", relative(path).ok_or_else(|| DockerError::InvalidContainerPath { path: path.to_owned() })?);
     let held = inspect_container(docker, container).await?.ok_or_else(|| DockerError::Unanswered { subject: container.to_owned() })?;
     let id = physical(&held, container)?.to_owned();
-    let destination = Utf8Path::new("/").join(path);
-    let staged = destination.with_file_name(format!(".{}.staged", Uuid::new_v4().simple()));
-    let archive = archived([(staged.strip_prefix("/").unwrap_or(&staged), 0o600, uid, gid, bytes)])?;
+    let (directory, _) = destination.rsplit_once('/').ok_or_else(|| DockerError::InvalidContainerPath { path: path.to_owned() })?;
+    let staged = format!("{directory}/.{}.staged", Uuid::new_v4().simple());
+    let current = stat(docker, &id, &destination).await?;
+    match current.as_ref() {
+        Some(current) if !plain(current) => return Err(DockerError::Unarchived { container: id, path: destination }),
+        _ => (),
+    }
+    let mode = match mode {
+        WriteMode::Set(mode) => mode,
+        WriteMode::PreserveOr(fallback) => current.map_or(fallback, |current| posix_mode(current.file_mode)),
+    };
+    let content = content.to_vec();
     let docker = docker.clone();
     let canceled = CancellationToken::new();
     let _cancel = canceled.clone().drop_guard();
@@ -81,17 +159,16 @@ pub async fn written(docker: &Docker, container: &str, path: &str, (uid, gid): (
         if canceled.is_cancelled() {
             return Ok(());
         }
-        let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
         let exec = |cmd| ExecConfig { user: Some("0".to_owned()), cmd: Some(cmd), ..ExecConfig::default() };
-        let uploaded = docker.upload_to_container(&id, Some(root), body_full(archive.into())).await;
+        let uploaded = docker.put_files(&id, "/", [Entry { path: &staged, mode, uid, gid, content: &content }]).await;
         let staged = staged.as_str();
         let moved = match uploaded {
             Ok(()) if !canceled.is_cancelled() => {
-                let command = exec(vec!["mv".to_owned(), "-fT".to_owned(), "--".to_owned(), staged.to_owned(), destination.into_string()]);
+                let command = exec(vec!["mv".to_owned(), "-fT".to_owned(), "--".to_owned(), staged.to_owned(), destination]);
                 docker.output(&id, command).await.map(|_| Some(()))
             }
             Ok(()) => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         };
         match moved {
             Ok(Some(())) => Ok(()),
@@ -100,7 +177,7 @@ pub async fn written(docker: &Docker, container: &str, path: &str, (uid, gid): (
                 let cleanup = docker.output(&id, command).await.map(drop).inspect_err(|failure| {
                     tracing::warn!(container = %id, %staged, error = %failure, "could not remove the staged container file");
                 });
-                outcome.map(drop).and(cleanup)
+                DockerError::cleaned(outcome.map(drop), cleanup)
             }
         }
     })

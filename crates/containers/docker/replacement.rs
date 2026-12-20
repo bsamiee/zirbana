@@ -1,25 +1,27 @@
-use std::collections::{BTreeSet, HashMap};
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkConnectRequest,
+    ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkConnectRequest,
     NetworkDisconnectRequest, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{InspectImageOptions, RenameContainerOptions};
 use futures::future;
 use hmac_sha256::Hash;
+use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
+use uuid::Uuid;
 use validated::Validated;
-use zirbana_plan::folder::OWN;
+use zirbana_document::host::paths::RESOURCE_PREFIX;
 
 use crate::container::Wanted;
-use crate::rollout::{begun, container_labels, create, discarded, gone, inspect_container, installed, retired, same_revision, upload};
 use crate::endpoint::Docker;
-use crate::network::conflicting_ports;
-use crate::readiness::{ready_at, recorded_gate, wait_ready};
-use crate::project::{Label, belongs, labelled};
 use crate::error::{DockerError, Held, Holder};
-use crate::project::Project;
+use crate::network::conflicting_ports;
+use crate::project::{Label, Project, belongs, labelled};
+use crate::readiness::{ready_at, ready_existing};
+use crate::rollout::{begun, container_labels, create_with_volumes, discarded, gone, identified, inspect_container, installed, physical, retired, same_revision, upload};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -32,7 +34,7 @@ pub(crate) struct Replacement {
 impl Replacement {
     pub(crate) fn new(name: &str) -> Self {
         let key = hex::encode(Hash::hash(name.as_bytes()));
-        Self { incoming: format!("{OWN}cutover.incoming.{key}"), running: format!("{OWN}cutover.running.{key}"), stopped: format!("{OWN}cutover.stopped.{key}") }
+        Self { incoming: format!("{RESOURCE_PREFIX}cutover.incoming.{key}"), running: format!("{RESOURCE_PREFIX}cutover.running.{key}"), stopped: format!("{RESOURCE_PREFIX}cutover.stopped.{key}") }
     }
 
     pub(crate) fn incoming(&self) -> &str { &self.incoming }
@@ -41,12 +43,33 @@ impl Replacement {
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> { self.previous().chain([self.incoming()]) }
 
+    fn receipt(&self, previous: &str, retained: bool) -> String { format!("{}.{previous}.{retained}", self.incoming) }
+
+    fn retained(&self, receipt: &str, previous: &str) -> Option<bool> {
+        let (physical, retained) = receipt.strip_prefix(&self.incoming)?.strip_prefix('.')?.split_once('.')?;
+        (physical == previous).then_some(())?;
+        retained.parse().ok()
+    }
+
+    fn candidate(&self, previous: &str, observed: &Existing) -> bool {
+        let labels = container_labels(&observed.inspected);
+        match labelled(labels, Label::Cutover) {
+            Some(receipt) => self.retained(receipt, previous).is_some(),
+            None => observed.revision,
+        }
+    }
+
     pub(crate) async fn restored(&self, docker: &Docker, wanted: &Wanted, id: &str, current: Option<Existing>) -> Result<Option<Existing>, NEVec<DockerError>> {
         let (formerly_running, formerly_stopped) = future::join(owned(docker, wanted, &self.running), owned(docker, wanted, &self.stopped)).await;
         let (running, stopped) = Validated::from(formerly_running).map2(Validated::from(formerly_stopped), |left, right| (left, right)).ok()?;
         let Some((prior, was_running)) = self.predecessor(running, stopped)? else { return Ok(current) };
         if prior.id != id {
             return Err(held(&wanted.name, Some(prior.id)).into());
+        }
+        if let Some(active) = &current
+            && !self.candidate(id, active)
+        {
+            return Err(held(&wanted.name, Some(active.id.clone())).into());
         }
         self.restore(docker, wanted, id, current.as_ref().map(|entry| entry.id.as_str()), was_running).await?;
         Ok(Some(Existing { running: was_running, ..prior }))
@@ -69,20 +92,30 @@ impl Replacement {
                 if let Some(staging) = incoming {
                     discarded(docker, &staging.id).await?;
                 }
+                if let Some(active) = &canonical
+                    && !self.candidate(id, active)
+                {
+                    return Err(held(&wanted.name, Some(active.id.clone())).into());
+                }
+                let retained = canonical.as_ref().and_then(|entry| labelled(container_labels(&entry.inspected), Label::Cutover)).and_then(|receipt| self.retained(receipt, id)) == Some(true);
                 if let Some(candidate) = canonical.as_ref().filter(|entry| entry.revision) {
                     let result = begun(docker, wanted, &candidate.id).await;
-                    return match retain {
-                        true => result,
-                        false => self.settled(docker, wanted, (id, was_running), &candidate.id, (result, false)).await,
-                    };
+                    return if retain || retained { result } else { self.settled(docker, wanted, (id, was_running), &candidate.id, (result, false)).await };
                 }
-                if retain && let Some(current) = current_id {
+                if (retain || retained)
+                    && let Some(current) = current_id
+                {
                     return Err(held(&wanted.name, Some(current.to_owned())).into());
                 }
                 self.restore(docker, wanted, id, current_id, was_running).await?;
                 Some((prior, was_running))
             }
             None => {
+                if let Some(candidate) = canonical.as_ref().filter(|entry| entry.id != id && entry.revision && self.candidate(id, entry))
+                    && labelled(container_labels(&candidate.inspected), Label::Cutover).is_some()
+                {
+                    return begun(docker, wanted, &candidate.id).await;
+                }
                 if current_id.is_some_and(|observed| observed != id) {
                     return Err(held(&wanted.name, current_id.map(str::to_owned)).into());
                 }
@@ -96,25 +129,29 @@ impl Replacement {
             }
         };
         let Some((previous, was_running)) = active else {
-            return match !retain && wanted.body.host_config.as_ref().is_some_and(|host| host.auto_remove == Some(true)) && inspect_container(docker, id).await?.is_none() {
-                true => installed(docker, wanted).await,
-                false => Err(DockerError::Unanswered { subject: wanted.name.clone() }.into()),
+            return if !retain && wanted.body.host_config.as_ref().is_some_and(|host| host.auto_remove == Some(true)) && inspect_container(docker, id).await?.is_none() {
+                installed(docker, wanted).await
+            } else {
+                Err(DockerError::Unanswered { subject: wanted.name.clone() }.into())
             };
         };
-        let mut body = replacement_body(docker, wanted, previous.mounts()).await?;
-        let early = wanted.started && can_stage(&body, &previous.inspected);
+        let mut prepared = prepare(docker, wanted, previous.mounts()).await?;
+        prepared.body.labels.get_or_insert_default().insert(Label::Cutover.to_string(), self.receipt(&previous.id, retain));
+        let early = wanted.started && can_stage(&prepared.body, &previous.inspected);
         if retain && previous.running && !early {
             return Err(DockerError::Unretainable { name: wanted.name.clone() }.into());
         }
-        let aliases = early.then(|| private(&mut body));
-        let candidate = create(docker, &self.incoming, *body).await?;
+        let aliases = early.then(|| private(&mut prepared.body));
+        let candidate = prepared.create(docker, &self.incoming).await?;
         let slot = if was_running { &self.running } else { &self.stopped };
         let ready = async {
             upload(docker, &candidate, &wanted.uploads).await?;
             if let Some((networks, _)) = &aliases {
                 begun(docker, wanted, &candidate).await?;
-                exposed(docker, &candidate, networks).await?;
-                ready_at(docker, wanted, &candidate).await?;
+                if !networks.is_empty() {
+                    exposed(docker, &candidate, networks).await?;
+                    ready_at(docker, wanted, &candidate).await?;
+                }
             }
             Ok::<_, NEVec<DockerError>>(())
         }
@@ -125,10 +162,7 @@ impl Replacement {
                 Err(failures)
             }
             Ok(()) => {
-                let departed = match previous.auto_remove() {
-                    true => retired(docker, &previous.id).await,
-                    false => renamed(docker, &previous.id, slot).await,
-                };
+                let departed = if previous.auto_remove() { retired(docker, &previous.id).await } else { renamed(docker, &previous.id, slot).await };
                 if let Err(failure) = departed {
                     let mut failures = nev![failure];
                     failures.extend(discarded(docker, &candidate).await.err());
@@ -193,7 +227,7 @@ impl Replacement {
             retired(docker, candidate).await?;
         }
         if running {
-            resumed(docker, previous, &wanted.name, Some(wanted)).await?;
+            resumed(docker, previous).await?;
         }
         Ok(renamed(docker, previous, &wanted.name).await?)
     }
@@ -206,10 +240,34 @@ pub(crate) struct Existing {
     revision: bool,
 }
 
+pub struct Candidate {
+    pub body: ContainerCreateBody,
+    inherited: Vec<(String, String)>,
+}
+
+impl fmt::Debug for Candidate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Candidate").field("image", &self.body.image).field("inherited", &self.inherited).finish_non_exhaustive()
+    }
+}
+
+impl Candidate {
+    pub async fn create(self, docker: &Docker, name: &str) -> Result<String, NEVec<DockerError>> {
+        let Self { body, inherited } = self;
+        create_with_volumes(docker, name, body, |mount| {
+            mount.volume_options.as_ref().is_some_and(|options| options.no_copy == Some(true))
+                && inherited.iter().any(|(source, target)| mount.source.as_ref() == Some(source) && mount.target.as_ref() == Some(target))
+        })
+        .await
+    }
+}
+
 impl Existing {
     pub(crate) fn auto_remove(&self) -> bool { self.inspected.host_config.as_ref().is_some_and(|host| host.auto_remove == Some(true)) }
 
     pub(crate) fn mounts(&self) -> &[MountPoint] { self.inspected.mounts.as_deref().unwrap_or_default() }
+
+    pub(crate) fn can_stage(&self, body: &ContainerCreateBody) -> bool { can_stage(body, &self.inspected) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -242,20 +300,62 @@ pub(crate) fn same_owner(expected: Option<&HashMap<String, String>>, actual: Opt
 
 fn held(name: &str, id: Option<String>) -> DockerError { DockerError::Held(nev![Held { name: name.to_owned(), holder: Holder::Container(id) }]) }
 
-pub async fn complete_handover(docker: &Docker, project: &Project, name: &str) -> Result<(), DockerError> {
-    let slots = Replacement::new(name);
-    let (running, stopped) = future::try_join(inspect_container(docker, &slots.running), inspect_container(docker, &slots.stopped)).await?;
-    let prior = match (running, stopped) {
-        (Some(prior), None) | (None, Some(prior)) => prior,
-        (None, None) => return Ok(()),
-        (Some(prior), Some(_)) => return Err(held(name, prior.id)),
-    };
-    let Some(active) = inspect_container(docker, name).await? else { return Err(held(name, prior.id)) };
-    let owner = container_labels(&active);
-    let identity = prior.id.clone().filter(|id| Some(id) != active.id.as_ref() && belongs(owner, project) && same_owner(owner, container_labels(&prior)));
-    retired(docker, &identity.ok_or_else(|| held(name, prior.id))?).await
+async fn handover_predecessor(docker: &Docker, slots: &Replacement) -> Result<Option<(ContainerInspectResponse, bool)>, DockerError> {
+    let (running, stopped) = future::join(inspect_container(docker, &slots.running), inspect_container(docker, &slots.stopped)).await;
+    match (running?, stopped?) {
+        (Some(prior), None) => Ok(Some((prior, true))),
+        (None, Some(prior)) => Ok(Some((prior, false))),
+        (None, None) => Ok(None),
+        (Some(prior), Some(_)) => Err(held(&slots.running, prior.id)),
+    }
 }
 
+fn handover_candidate<'observed>(slots: &Replacement, project: &Project, previous: &ContainerInspectResponse, observed: &'observed ContainerInspectResponse, legacy: bool) -> Option<&'observed str> {
+    let previous_id = previous.id.as_deref()?;
+    let observed_id = observed.id.as_deref()?;
+    let owner = container_labels(observed);
+    let retained = labelled(owner, Label::Cutover).map_or(legacy, |receipt| slots.retained(receipt, previous_id) == Some(true));
+    (retained && previous_id != observed_id && belongs(owner, project) && same_owner(owner, container_labels(previous))).then_some(observed_id)
+}
+
+pub async fn complete_handover(docker: &Docker, project: &Project, name: &str) -> Result<(), DockerError> {
+    let slots = Replacement::new(name);
+    let Some((prior, _)) = handover_predecessor(docker, &slots).await? else { return Ok(()) };
+    let active = inspect_container(docker, name).await?;
+    active.as_ref().and_then(|active| handover_candidate(&slots, project, &prior, active, true)).ok_or_else(|| held(name, prior.id.clone()))?;
+    retired(docker, physical(&prior, name)?).await
+}
+
+pub async fn rollback_handover(docker: &Docker, project: &Project, name: &str) -> Result<(), NEVec<DockerError>> {
+    let slots = Replacement::new(name);
+    let (prior, active, pending) = future::join3(handover_predecessor(docker, &slots), inspect_container(docker, name), inspect_container(docker, slots.incoming())).await;
+    let (prior, active, pending) = Validated::from(prior).map3(Validated::from(active), Validated::from(pending), |prior, active, pending| (prior, active, pending)).ok()?;
+    let Some((prior, was_running)) = prior else {
+        let cleanup = active.as_ref().zip(pending.as_ref()).and_then(|(previous, staged)| handover_candidate(&slots, project, previous, staged, false));
+        return match cleanup {
+            Some(candidate) => Ok(retired(docker, candidate).await?),
+            None => Ok(()),
+        };
+    };
+    let (observed, canonical) = match (active, pending) {
+        (Some(active), None) => (active, true),
+        (None, Some(pending)) => (pending, false),
+        (Some(active), Some(_)) => return Err(held(name, active.id).into()),
+        (None, None) => return Err(held(name, prior.id).into()),
+    };
+    let candidate = handover_candidate(&slots, project, &prior, &observed, false).ok_or_else(|| held(name, observed.id.clone()))?;
+    let previous = physical(&prior, name)?;
+    if canonical {
+        renamed(docker, candidate, slots.incoming()).await?;
+    }
+    if was_running {
+        resumed(docker, previous).await?;
+    }
+    renamed(docker, previous, name).await?;
+    Ok(retired(docker, candidate).await?)
+}
+
+#[must_use]
 pub fn can_stage(candidate: &ContainerCreateBody, previous: &ContainerInspectResponse) -> bool {
     let desired = candidate.host_config.as_ref();
     let requested = candidate.networking_config.as_ref().and_then(|config| config.endpoints_config.as_ref());
@@ -267,6 +367,7 @@ pub fn can_stage(candidate: &ContainerCreateBody, previous: &ContainerInspectRes
     })
 }
 
+#[must_use]
 pub fn can_overlap(previous: &ContainerInspectResponse, candidate: &ContainerInspectResponse) -> bool {
     let requested = candidate.network_settings.as_ref().and_then(|config| config.networks.as_ref());
     can_run_with(previous, candidate.host_config.as_ref(), requested, |mounts| {
@@ -297,7 +398,7 @@ fn can_run_with(
     let reserved = requested_networks.iter().flat_map(|networks| networks.iter()).any(|(network, next)| {
         let Some(held) = previous_networks.and_then(|networks| networks.get(network)) else { return false };
         let request = next.ipam_config.as_ref();
-        let matched = |desired: Option<&str>, current: Option<&str>| desired.is_some_and(|need| !need.is_empty() && Some(need) == current);
+        let matched = |requested: Option<&str>, active: Option<&str>| requested.is_some_and(|need| !need.is_empty() && Some(need) == active);
         matched(request.and_then(|config| config.ipv4_address.as_deref()), held.ip_address.as_deref())
             || matched(request.and_then(|config| config.ipv6_address.as_deref()), held.global_ipv6_address.as_deref())
             || matched(next.mac_address.as_deref(), held.mac_address.as_deref())
@@ -321,7 +422,15 @@ fn device_requests_overlap(current: Option<&HostConfig>, desired: Option<&HostCo
         || (mapped(desired) && requests(current))
         || current.device_requests.iter().flatten().any(|left| {
             desired.device_requests.iter().flatten().any(|right| match (left.device_ids.as_deref(), right.device_ids.as_deref()) {
-                (Some(left @ [_, ..]), Some(right @ [_, ..])) => left.iter().any(|device| right.contains(device)),
+                (Some(left @ [_, ..]), Some(right @ [_, ..])) => {
+                    let uuid = |device: &str| {
+                        let device = device.strip_prefix("nvidia.com/gpu=").unwrap_or(device);
+                        Uuid::parse_str(device.strip_prefix("GPU-")?).ok()
+                    };
+                    let left = left.iter().map(|device| uuid(device)).collect::<Option<BTreeSet<_>>>();
+                    let right = right.iter().map(|device| uuid(device)).collect::<Option<BTreeSet<_>>>();
+                    left.zip(right).is_none_or(|(left, right)| !left.is_disjoint(&right))
+                }
                 _ => true,
             })
         })
@@ -336,11 +445,11 @@ fn same_storage(kind: Option<MountType>, source: Option<&str>, held: &MountPoint
     }
 }
 
-fn private(body: &mut ContainerCreateBody) -> (HashMap<String, EndpointSettings>, Option<RestartPolicy>) {
+pub(crate) fn private(body: &mut ContainerCreateBody) -> (BTreeMap<String, EndpointSettings>, Option<RestartPolicy>) {
     let endpoints = body.networking_config.iter_mut().filter_map(|config| config.endpoints_config.as_mut()).flat_map(HashMap::iter_mut);
     let aliases = endpoints
         .filter_map(|(name, endpoint)| {
-            let aliases = endpoint.aliases.take()?;
+            let aliases = endpoint.aliases.take().filter(|aliases| !aliases.is_empty())?;
             let needed = EndpointSettings { aliases: Some(aliases), ..endpoint.clone() };
             Some((name.clone(), needed))
         })
@@ -349,7 +458,7 @@ fn private(body: &mut ContainerCreateBody) -> (HashMap<String, EndpointSettings>
     (aliases, policy)
 }
 
-async fn exposed(docker: &Docker, id: &str, networks: &HashMap<String, EndpointSettings>) -> Result<(), DockerError> {
+pub(crate) async fn exposed(docker: &Docker, id: &str, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
     for (network, endpoint) in networks {
         docker.disconnect_network(network, NetworkDisconnectRequest { container: id.to_owned(), force: None }).await?;
         docker.connect_network(network, NetworkConnectRequest { container: id.to_owned(), endpoint_config: Some(endpoint.clone()) }).await?;
@@ -357,8 +466,9 @@ async fn exposed(docker: &Docker, id: &str, networks: &HashMap<String, EndpointS
     Ok(())
 }
 
-pub async fn replacement_body(docker: &Docker, wanted: &Wanted, previous: &[MountPoint]) -> Result<Box<ContainerCreateBody>, DockerError> {
-    let mut body = Box::new(wanted.body.clone());
+pub async fn prepare(docker: &Docker, wanted: &Wanted, previous: &[MountPoint]) -> Result<Candidate, DockerError> {
+    let mut body = wanted.body.clone();
+    let mut inherited = Vec::new();
     let held = previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| Some((mount.name.as_deref()?, mount.destination.as_deref()?, mount.rw)));
     let held = held.collect::<Vec<_>>();
     if !held.is_empty() {
@@ -369,27 +479,30 @@ pub async fn replacement_body(docker: &Docker, wanted: &Wanted, previous: &[Moun
             .filter(|mount| mount.typ == Some(MountType::VOLUME) && mount.source.as_deref().is_some_and(|source| sources.contains(source)))
             .for_each(|mount| mount.volume_options.get_or_insert_default().no_copy = Some(true));
         let targets = mounts.iter().filter_map(|mount| mount.target.as_deref()).collect::<BTreeSet<_>>();
-        let inherited = held.into_iter().filter(|(_, target, _)| !targets.contains(target)).collect::<Vec<_>>();
-        if !inherited.is_empty() {
-            let image = docker.inspect_image(&wanted.image.name, None::<InspectImageOptions>).await?;
+        let missing = held.into_iter().filter(|(_, target, _)| !targets.contains(target)).collect::<Vec<_>>();
+        if !missing.is_empty() {
+            let image = docker.inspect_image(&wanted.image.name, Some(InspectImageOptions { manifests: true, ..InspectImageOptions::default() })).await?;
             let configured = image.config.and_then(|config| config.volumes).into_iter().flatten().collect::<BTreeSet<_>>();
-            mounts.extend(inherited.into_iter().filter(|(_, target, _)| configured.contains(*target)).map(|(source, target, rw)| Mount {
-                typ: Some(MountType::VOLUME),
-                source: Some(source.to_owned()),
-                target: Some(target.to_owned()),
-                read_only: rw.map(|rw| !rw),
-                volume_options: Some(MountVolumeOptions { no_copy: Some(true), ..MountVolumeOptions::default() }),
-                ..Mount::default()
+            mounts.extend(missing.into_iter().filter(|(_, target, _)| configured.contains(*target)).map(|(source, target, rw)| {
+                inherited.push((source.to_owned(), target.to_owned()));
+                Mount {
+                    typ: Some(MountType::VOLUME),
+                    source: Some(source.to_owned()),
+                    target: Some(target.to_owned()),
+                    read_only: rw.map(|rw| !rw),
+                    volume_options: Some(MountVolumeOptions { no_copy: Some(true), ..MountVolumeOptions::default() }),
+                    ..Mount::default()
+                }
             }));
         }
     }
-    let retained = body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).filter(|next| previous.iter().any(|held| same_storage(next.typ, next.source.as_deref(), held)));
+    let retained = body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).filter(|next| previous.iter().any(|attachment| same_storage(next.typ, next.source.as_deref(), attachment)));
     let targets = retained.filter_map(|mount| mount.target.as_deref()).map(Path::new);
     let overlapping = targets.flat_map(|target| wanted.uploads.iter().filter(move |upload| Path::new(upload.path).starts_with(target))).next().map(|upload| upload.path);
-    overlapping.map_or(Ok(body), |path| Err(DockerError::SharedUpload { name: wanted.name.clone(), path }))
+    overlapping.map_or(Ok(Candidate { body, inherited }), |path| Err(DockerError::SharedUpload { name: wanted.name.clone(), path }))
 }
 
-pub(crate) async fn renamed(docker: &Docker, id: &str, name: &str) -> Result<(), DockerError> {
+pub async fn renamed(docker: &Docker, id: &str, name: &str) -> Result<(), DockerError> {
     match docker.rename_container(id, RenameContainerOptions { name: name.to_owned() }).await {
         Ok(()) => Ok(()),
         Err(source) => match inspect_container(docker, id).await {
@@ -399,14 +512,96 @@ pub(crate) async fn renamed(docker: &Docker, id: &str, name: &str) -> Result<(),
     }
 }
 
-pub(crate) async fn resumed(docker: &Docker, id: &str, name: &str, desired: Option<&Wanted>) -> Result<(), NEVec<DockerError>> {
-    let observed = docker.inspect_container(id, None).await.map_err(DockerError::from)?;
-    let labels = container_labels(&observed);
-    let probe = recorded_gate(name, labels)?
-        .or_else(|| desired.filter(|wanted| labelled(wanted.body.labels.as_ref(), Label::Readiness) == labelled(labels, Label::Readiness)).and_then(|wanted| wanted.gate.clone()));
-    if probe.is_none() && labelled(labels, Label::Readiness).is_some() {
-        return Err(DockerError::Unready { name: name.to_owned(), reason: crate::error::Unready::Unprobed }.into());
-    }
+pub(crate) async fn resumed(docker: &Docker, id: &str) -> Result<(), NEVec<DockerError>> {
     docker.start_container(id, None).await.map_err(DockerError::from)?;
-    wait_ready(docker, name, id, probe.as_ref()).await
+    let observed = docker.inspect_container(id, None).await.map_err(DockerError::from)?;
+    ready_existing(docker, &observed).await
+}
+
+pub async fn recover_project(docker: &Docker, project: &Project) -> Result<(), NEVec<DockerError>> {
+    let containers = docker.project_containers(project).await.map_err(DockerError::from)?;
+    let listed = crate::group::addresses(&containers);
+    let grouped = crate::group::recover_listed(docker, project, &listed);
+    let single = async {
+        let expected = |labels| {
+            let name = labelled(labels, Label::Name)?;
+            if name.starts_with(RESOURCE_PREFIX) { Some(name.to_owned()) } else { project.container_address(labels) }
+        };
+        let mut failures = Vec::new();
+        let candidates = listed
+            .iter()
+            .filter_map(|(&address, held)| {
+                let name = expected(held.labels.as_ref())?;
+                let stage = Replacement::new(&name);
+                stage.names().any(|slot| slot == address).then_some(name)
+            })
+            .unique();
+        for name in candidates {
+            failures.extend(recover_single(docker, &listed, &name).await.err().into_iter().flatten());
+        }
+        NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+    };
+    let (grouped, single) = future::join(Box::pin(grouped), single).await;
+    let failures = grouped.err().into_iter().flatten().chain(single.err().into_iter().flatten()).collect();
+    NEVec::try_from_vec(failures).map_or(Ok(()), Err)
+}
+
+async fn recover_single(docker: &Docker, listed: &BTreeMap<&str, &ContainerSummary>, name: &str) -> Result<(), NEVec<DockerError>> {
+    let stage = Replacement::new(name);
+    let incoming = listed.get(stage.incoming()).copied();
+    let previous = match (listed.get(stage.running.as_str()), listed.get(stage.stopped.as_str())) {
+        (Some(running), Some(_)) => return Err(held(name, running.id.clone()).into()),
+        (Some(running), None) => Some((*running, true)),
+        (None, Some(stopped)) => Some((*stopped, false)),
+        (None, None) => None,
+    };
+    let old = previous.map(|(held, was_running)| identified(held).map(|id| (held, id, was_running))).transpose()?;
+    match (incoming, old) {
+        (Some(incoming), Some((old, ..))) if !same_owner(old.labels.as_ref(), incoming.labels.as_ref()) => return Err(held(name, incoming.id.clone()).into()),
+        (Some(incoming), _) => retired(docker, identified(incoming)?).await?,
+        (None, _) => (),
+    }
+    match old {
+        None => Ok(()),
+        Some((old, prior, was_running)) => {
+            let active = listed.get(name).copied();
+            let candidate = active
+                .map(|active| {
+                    let matches =
+                        same_owner(old.labels.as_ref(), active.labels.as_ref()).then(|| labelled(active.labels.as_ref(), Label::Cutover)).flatten().and_then(|receipt| stage.retained(receipt, prior));
+                    matches.map(|retain| (active, retain)).ok_or_else(|| held(name, active.id.clone()))
+                })
+                .transpose()?;
+            match candidate {
+                Some((_, true)) => Ok(()),
+                Some((running, false)) => {
+                    let id = identified(running)?;
+                    let confirmed = match inspect_container(docker, id).await? {
+                        Some(observed) => ready_existing(docker, &observed).await,
+                        None => Err(DockerError::Unanswered { subject: id.to_owned() }.into()),
+                    };
+                    match confirmed {
+                        Ok(()) => Ok(retired(docker, prior).await?),
+                        Err(mut failures) => {
+                            let restored = async {
+                                retired(docker, id).await?;
+                                renamed(docker, prior, name).await?;
+                                if was_running {
+                                    resumed(docker, prior).await?;
+                                }
+                                Ok::<_, NEVec<DockerError>>(())
+                            }
+                            .await;
+                            failures.extend(restored.err().into_iter().flatten());
+                            Err(failures)
+                        }
+                    }
+                }
+                None => {
+                    renamed(docker, prior, name).await?;
+                    if was_running { resumed(docker, prior).await } else { Ok(()) }
+                }
+            }
+        }
+    }
 }

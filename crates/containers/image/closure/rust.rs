@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cargo_util_schemas::lockfile::{TomlLockfile, TomlLockfilePackageId};
-use cargo_util_schemas::manifest::TomlManifest;
+use cargo_util_schemas::manifest::{TomlManifest, TomlPackageBuild};
 use zirbana_document::error::{Refusal, Rule};
 
-use crate::error::ImageError;
 use crate::closure::{Closure, DEBIAN, Images, Input, find_present, find_root, join, join_within, reach};
+use crate::error::ImageError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -32,7 +32,8 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         }?;
         Some((dependency, release))
     };
-    let edges = zirbana_document::error::grouped(local.map(|package| ((package.name.as_str(), package.version.as_str()), package.dependencies.iter().flatten().filter_map(resolved))));
+    let edges =
+        zirbana_document::error::grouped::<_, _, BTreeSet<_>>(local.map(|package| ((package.name.as_str(), package.version.as_str()), package.dependencies.iter().flatten().filter_map(resolved))));
     let found = snapshot.iter().filter(|(path, _)| Path::new(path).ends_with(MANIFEST));
     let found = found.map(|(path, bytes)| {
         let manifest = toml::from_slice::<TomlManifest>(bytes);
@@ -59,15 +60,17 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     });
     let crates = crates.collect::<Vec<_>>();
     let app = crates.iter().find(|(at, _, _)| *at == folder).map(|(_, name, _)| name);
-    let linked = reach(app.ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(folder), root: PathBuf::from(&root) })?, &edges);
+    let selected = app.ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(folder), root: PathBuf::from(&root) })?;
+    let linked = reach(*selected, |package| Ok::<_, ImageError>(edges.get(package).into_iter().flatten().copied()))?;
     let (sources, outside) = crates.into_iter().partition::<Vec<_>, _>(|(_, name, _)| linked.contains(name));
     let manifests = iter::chain(&sources, &outside).filter(|(at, _, _)| *at != root).map(|(at, _, _)| join(at, MANIFEST)).collect();
     let stubs = outside.into_iter().flat_map(|(at, _, manifest)| {
-        let library = match (manifest.lib, manifest.bin.as_ref().is_none_or(Vec::is_empty)) {
+        let metadata = manifest.package.as_ref();
+        let inferred = match (manifest.lib, manifest.bin.as_ref().is_none_or(Vec::is_empty)) {
             (Some(target), _) => Some(target.path.map_or_else(|| PathBuf::from("src/lib.rs"), |path| path.0)),
-            (None, true) if manifest.package.as_ref().and_then(|package| package.autolib) != Some(false) => Some(PathBuf::from("src/lib.rs")),
-            (None, true) => Some(PathBuf::from("src/main.rs")),
-            (None, false) => None,
+            (None, true) if metadata.and_then(|package| package.autolib) != Some(false) => Some(PathBuf::from("src/lib.rs")),
+            (None, true) if metadata.and_then(|package| package.autobins) != Some(false) => Some(PathBuf::from("src/main.rs")),
+            (None, _) => None,
         };
         let declared = [("src/bin", manifest.bin), ("examples", manifest.example), ("tests", manifest.test), ("benches", manifest.bench)];
         let declared = declared.into_iter().flat_map(|(kind, targets)| targets.into_iter().flatten().map(move |target| (kind, target)));
@@ -76,7 +79,13 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             (_, Some(path)) => Some(path.0),
             (None, None) => None,
         });
-        iter::chain(library, declared).map(move |file| join_within(at, &file.to_string_lossy()))
+        let scripts = match manifest.package.and_then(|package| package.build) {
+            Some(TomlPackageBuild::Auto(false)) | None => Vec::new(),
+            Some(TomlPackageBuild::Auto(true)) => vec!["build.rs".to_owned()],
+            Some(TomlPackageBuild::SingleScript(path)) => vec![path],
+            Some(TomlPackageBuild::MultipleScript(paths)) => paths,
+        };
+        iter::chain(inferred, declared).chain(scripts.into_iter().map(PathBuf::from)).map(move |file| join_within(at, file.to_str().ok_or_else(|| ImageError::NonUtf8Path { path: file.clone() })?))
     });
     let stubs = stubs.collect::<Result<_, _>>()?;
     let tools = Path::new(&root).ancestors().flat_map(|above| find_present(&above.display().to_string(), &ABOVE, snapshot));

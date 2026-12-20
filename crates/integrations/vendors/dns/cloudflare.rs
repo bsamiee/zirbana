@@ -1,17 +1,19 @@
-use std::collections::BTreeSet;
-use std::num::NonZeroU64;
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{TryStreamExt, stream};
+use hickory_resolver::proto::rr::rdata::{MX, SRV};
 use itertools::Itertools;
 use reqwest::{Client, Method, RequestBuilder, Url};
+use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zirbana_document::dns::CloudflareZone;
 
-use crate::dns::records::{Live, exact_rows, failed, presentation, read_set, record_changes, supported};
-use crate::dns::zones::Located;
-use crate::dns::{Authority, ChangeId, Concurrency, Edit, LookupError, Observation, RecordError, RecordKey, RecordType, Ttl, Visibility, observed};
 use crate::account::Provider;
+use crate::dns::records::{Live, caa, caa_text, exact_rows, failed, parse_value, presentation, record_changes, sequence, supported};
+use crate::dns::zones::Located;
+use crate::dns::{Authority, ChangeId, Concurrency, Edit, Observation, RData, RecordKey, RecordSet, RecordType, Ttl, Visibility, absolute, observed};
 use crate::error::{Call, VendorsError, sdk};
 use crate::http::{client, response};
 
@@ -27,9 +29,9 @@ struct Envelope<T> {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Pagination {
+pub(crate) struct Pagination {
     total_pages: Option<u64>,
-    per_page: Option<NonZeroU64>,
+    per_page: Option<NonZero<u64>>,
     total_count: Option<u64>,
 }
 
@@ -52,6 +54,12 @@ struct Zone {
     account: Account,
     status: String,
     name_servers: Vec<String>,
+    plan: Option<Plan>,
+}
+
+#[derive(Deserialize)]
+struct Plan {
+    legacy_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -65,11 +73,61 @@ pub(super) struct Row {
     name: String,
     #[serde(rename = "type")]
     kind: String,
-    content: String,
+    #[serde(flatten)]
+    data: RecordData,
     ttl: u32,
     proxied: Option<bool>,
     comment: Option<String>,
     modified_on: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct RecordData {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<Structured>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Structured {
+    Caa { flags: u8, tag: String, value: String },
+    Srv { priority: u16, weight: u16, port: u16, target: String },
+    Other(serde_json::Value),
+}
+
+impl RecordData {
+    fn decode(&self, key: &RecordKey) -> Result<RData, VendorsError> {
+        let missing = || VendorsError::Missing(key.clone());
+        let target = |name: &str| absolute(name).map_err(|source| failed("decode a Cloudflare record target", source));
+        match (&self.data, key.kind) {
+            (Some(Structured::Caa { flags, tag, value }), RecordType::CAA) => caa(*flags, tag, value),
+            (Some(Structured::Srv { priority, weight, port, target: host }), RecordType::SRV) => Ok(RData::SRV(SRV::new(*priority, *weight, *port, target(host)?))),
+            (_, RecordType::MX) => {
+                let content = self.content.as_deref().ok_or_else(missing)?;
+                match self.priority {
+                    Some(priority) => Ok(RData::MX(MX::new(priority, target(content)?))),
+                    None => parse_value(key, content, true),
+                }
+            }
+            _ => parse_value(key, self.content.as_deref().ok_or_else(missing)?, true),
+        }
+    }
+
+    fn encode(value: &RData) -> Result<Self, VendorsError> {
+        match value {
+            RData::CAA(record) => {
+                let (flags, tag, payload) = caa_text(record)?;
+                Ok(Self { data: Some(Structured::Caa { flags, tag: tag.to_owned(), value: payload.to_owned() }), ..Self::default() })
+            }
+            RData::MX(record) => Ok(Self { content: Some(record.exchange.to_ascii()), priority: Some(record.preference), ..Self::default() }),
+            RData::SRV(record) => Ok(Self { data: Some(Structured::Srv { priority: record.priority, weight: record.weight, port: record.port, target: record.target.to_ascii() }), ..Self::default() }),
+            value => Ok(Self { content: Some(presentation(value)), ..Self::default() }),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,14 +140,15 @@ struct Post<'owner> {
     name: String,
     #[serde(rename = "type")]
     kind: &'static str,
-    content: String,
+    #[serde(flatten)]
+    data: RecordData,
     ttl: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     proxied: Option<bool>,
     comment: &'owner str,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Batch<'owner> {
     deletes: Vec<Identity>,
     posts: Vec<Post<'owner>>,
@@ -103,22 +162,23 @@ struct Results {
     posts: Vec<Identity>,
 }
 
-pub(super) struct Driver<'token> {
+pub(super) struct Driver {
     http: Client,
-    token: &'token str,
+    token: SecretString,
     zone: String,
+    batch_size: usize,
 }
 
 // --- [API] -----------------------------------------------------------------------------
 
-pub(super) fn endpoint(segments: &[&str]) -> Result<Url, VendorsError> {
+pub(crate) fn endpoint(segments: &[&str]) -> Result<Url, VendorsError> {
     let invalid = sdk(Provider::Cloudflare, "address the DNS API");
     let mut url = Url::parse("https://api.cloudflare.com/client/v4/").map_err(invalid)?;
     url.path_segments_mut().map_err(|()| sdk(Provider::Cloudflare, "form the DNS API path")("expected a DNS API URL"))?.pop_if_empty().extend(segments);
     Ok(url)
 }
 
-pub(super) async fn answer<T: DeserializeOwned>(request: RequestBuilder) -> Result<(T, Option<Pagination>), VendorsError> {
+pub(crate) async fn answer<T: DeserializeOwned>(request: RequestBuilder) -> Result<(T, Option<Pagination>), VendorsError> {
     let (client, request) = request.build_split();
     let request = request.map_err(sdk(Provider::Cloudflare, "build the DNS request"))?;
     let call = Call::request(Provider::Cloudflare, request.url());
@@ -142,7 +202,7 @@ pub(super) async fn answer<T: DeserializeOwned>(request: RequestBuilder) -> Resu
     }
 }
 
-pub(super) async fn list<T: DeserializeOwned>(request: impl Fn(u64) -> RequestBuilder) -> Result<Vec<T>, VendorsError> {
+pub(crate) async fn list<T: DeserializeOwned>(request: impl Fn(u64) -> RequestBuilder) -> Result<Vec<T>, VendorsError> {
     stream::try_unfold(Some(1_u64), async |page| match page {
         None => Ok::<_, VendorsError>(None),
         Some(page) => {
@@ -177,14 +237,18 @@ fn observation(zone: &CloudflareZone, found: &Zone) -> Observation {
     observed(&zone.id, authority, Some(Visibility::Public), &found.name_servers)
 }
 
-pub(super) async fn open<'token>(zone: &CloudflareZone, token: &'token str) -> Result<(Observation, Driver<'token>), LookupError> {
+pub(super) async fn open(zone: &CloudflareZone, token: &str) -> Result<(Observation, Driver), VendorsError> {
     let http = client()?;
     let found = zones(&http, zone, token).await?;
-    let [found] = <[_; 1]>::try_from(found).map_err(|zones: Vec<Zone>| LookupError::CloudflareZones { zone: zone.id.clone(), account: zone.account.clone(), count: zones.len() })?;
-    Ok((observation(zone, &found), Driver { http, token, zone: found.id }))
+    let [found] = <[_; 1]>::try_from(found).map_err(|zones: Vec<Zone>| VendorsError::CloudflareZones { zone: zone.id.clone(), account: zone.account.clone(), count: zones.len() })?;
+    let batch_size = match found.plan.as_ref().and_then(|plan| plan.legacy_id.as_deref()) {
+        Some("pro" | "business" | "enterprise") => 3_500,
+        _ => 200,
+    };
+    Ok((observation(zone, &found), Driver { http, token: SecretString::from(token.to_owned()), zone: found.id, batch_size }))
 }
 
-pub(super) async fn locate(zone: &CloudflareZone, token: &str) -> Result<Option<Located>, RecordError> {
+pub(super) async fn locate(zone: &CloudflareZone, token: &str) -> Result<Option<Located>, VendorsError> {
     match zones(&client()?, zone, token).await?.as_slice() {
         [] => Ok(None),
         [found] => {
@@ -192,14 +256,14 @@ pub(super) async fn locate(zone: &CloudflareZone, token: &str) -> Result<Option<
             let zone = zirbana_document::dns::Zone::Cloudflare(CloudflareZone { account: Some(found.account.id.clone()), ..zone.clone() });
             Ok(Some(Located { zone, observation, operation: None }))
         }
-        _ => Err(RecordError::AmbiguousZone(zone.id.clone())),
+        _ => Err(VendorsError::AmbiguousZone(zone.id.clone())),
     }
 }
 
-pub(super) async fn create(zone: &CloudflareZone, token: &str) -> Result<(zirbana_document::dns::Zone, Observation), RecordError> {
+pub(super) async fn create(zone: &CloudflareZone, token: &str) -> Result<(zirbana_document::dns::Zone, Observation), VendorsError> {
     #[derive(Serialize)]
-    struct PublicZone<'a> {
-        name: &'a str,
+    struct PublicZone<'record> {
+        name: &'record str,
         account: Account,
         #[serde(rename = "type")]
         kind: &'static str,
@@ -208,26 +272,28 @@ pub(super) async fn create(zone: &CloudflareZone, token: &str) -> Result<(zirban
     let account = zone.account.as_deref().ok_or_else(|| failed("create a Cloudflare DNS zone", "missing account ID"))?;
     let body = PublicZone { name: zone.id.domain.as_ref(), account: Account { id: account.to_owned() }, kind: "full" };
     let request = client()?.post(endpoint(&["zones"])?).bearer_auth(token).json(&body);
-    let (found, _) = answer::<Zone>(request).await?;
-    super::confirmed(&zone.id, "Cloudflare", &found.name)?;
-    (found.account.id == account).then_some(()).ok_or(RecordError::AuthorityChanged)?;
+    let (found, _) = answer::<Zone>(request).await.map_err(VendorsError::mutation)?;
+    super::confirmed(&zone.id, "Cloudflare", &found.name).map_err(VendorsError::unconfirmed)?;
+    (found.account.id == account).then_some(()).ok_or_else(|| VendorsError::AuthorityChanged.unconfirmed())?;
     Ok((zirbana_document::dns::Zone::Cloudflare(zone.clone()), observation(zone, &found)))
 }
 
 // --- [RECONCILIATION] ------------------------------------------------------------------
 
-impl super::Driver for Driver<'_> {
+impl super::Driver for Driver {
     type Native = Row;
     const CONCURRENCY: Concurrency = Concurrency::ReadBeforeBatch;
 
-    async fn records(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Live<Row>>, RecordError> {
+    async fn records(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<Live<Row>>, VendorsError> {
         let endpoint = endpoint(&["zones", &self.zone, "dns_records"])?;
         let names: BTreeSet<_> = keys.iter().map(|key| &key.name).collect();
-        let rows = futures::future::try_join_all(names.into_iter().map(async |name| {
+        let rows = futures::future::join_all(names.into_iter().map(async |name| {
             let name = name.to_ascii();
-            list::<Row>(|page| self.http.get(endpoint.clone()).bearer_auth(self.token).query(&[("name.exact", name.trim_end_matches('.'))]).query(&[("page", page)])).await
+            list::<Row>(|page| self.http.get(endpoint.clone()).bearer_auth(self.token.expose_secret()).query(&[("name.exact", name.trim_end_matches('.'))]).query(&[("page", page)])).await
         }))
-        .await?;
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
         exact_rows(
             rows.into_iter().flatten(),
             keys,
@@ -237,33 +303,64 @@ impl super::Driver for Driver<'_> {
                     1 => Ttl::Automatic,
                     ttl => Ttl::Seconds(ttl),
                 };
-                let value = supported(key.kind).then(|| read_set(key, ttl, row.proxied.unwrap_or_default(), [row.content.as_str()], true)).transpose()?;
+                let value = (supported(key.kind) && !matches!(key.kind, RecordType::HTTPS | RecordType::SVCB))
+                    .then(|| {
+                        let record = RecordSet::new(key.name.clone(), ttl, [row.data.decode(key)?])?;
+                        match row.proxied {
+                            Some(true) => record.proxied(),
+                            _ => Ok(record),
+                        }
+                    })
+                    .transpose()?;
                 let revision = Some(format!("{}/{}", row.id, row.modified_on.as_deref().unwrap_or_default()));
                 Ok((value, row.comment.clone(), revision))
             },
         )
     }
 
-    async fn change(&self, edits: &[Edit], live: Vec<Live<Row>>, owner: &str) -> Result<Vec<ChangeId>, RecordError> {
+    async fn change(&self, edits: &[Edit], live: Vec<Live<Row>>, owner: &str) -> Result<Vec<ChangeId>, VendorsError> {
         let (deletes, added) = record_changes(edits, live);
-        let deletes = deletes.into_iter().map(|row| Identity { id: row.native.id }).collect();
-        let posts = added
-            .into_iter()
-            .map(|(set, value)| Post {
-                name: set.key().name.to_ascii(),
+        let mut groups = BTreeMap::<String, Batch<'_>>::new();
+        for row in deletes {
+            groups.entry(row.entry.key.name.to_ascii()).or_default().deletes.push(Identity { id: row.native.id });
+        }
+        for (set, value) in added {
+            let name = set.key().name.to_ascii();
+            let row = Post {
+                name: name.clone(),
                 kind: set.key().kind.into(),
-                content: presentation(value),
+                data: RecordData::encode(value)?,
                 ttl: match set.ttl() {
                     Ttl::Automatic => 1,
                     Ttl::Seconds(seconds) => seconds,
                 },
-                proxied: (set.key().kind != RecordType::TXT).then_some(set.is_proxied()),
+                proxied: matches!(set.key().kind, RecordType::A | RecordType::AAAA | RecordType::CNAME).then_some(set.is_proxied()),
                 comment: owner,
-            })
-            .collect();
+            };
+            groups.entry(name).or_default().posts.push(row);
+        }
+        let mut batches = Vec::new();
+        let mut batch = Batch::default();
+        for (name, group) in groups {
+            let size = group.deletes.len() + group.posts.len();
+            if size > self.batch_size {
+                return Err(failed("fit one Cloudflare DNS name in a change batch", format!("{name} needs {size} changes")));
+            }
+            if size + batch.deletes.len() + batch.posts.len() > self.batch_size {
+                batches.push(core::mem::take(&mut batch));
+            }
+            batch.deletes.extend(group.deletes);
+            batch.posts.extend(group.posts);
+        }
+        if !batch.deletes.is_empty() || !batch.posts.is_empty() {
+            batches.push(batch);
+        }
         let endpoint = endpoint(&["zones", &self.zone, "dns_records", "batch"])?;
-        let request = self.http.request(Method::POST, endpoint).bearer_auth(self.token).json(&Batch { deletes, posts });
-        let (result, _) = answer::<Results>(request).await?;
-        Ok(result.deletes.into_iter().chain(result.posts).map(|record| ChangeId::Cloudflare(record.id)).collect())
+        sequence(batches, async |chunk| {
+            let request = self.http.request(Method::POST, endpoint.clone()).bearer_auth(self.token.expose_secret()).json(&chunk);
+            let (result, _) = answer::<Results>(request).await.map_err(VendorsError::mutation)?;
+            Ok(result.deletes.into_iter().chain(result.posts).map(|record| ChangeId::Cloudflare(record.id)))
+        })
+        .await
     }
 }

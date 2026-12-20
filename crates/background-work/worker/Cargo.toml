@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version = "1.100"
 description = "Background jobs, durable steps, schedules and stream consumers for Rust programs"
+keywords = ["jobs", "queues", "workflows", "postgres"]
+categories = ["asynchronous", "database"]
 license.workspace = true
 repository.workspace = true
 
@@ -14,24 +16,28 @@ doctest = false
 bench = false
 
 [features]
-postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:tracing"]
+postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx"]
+bundled-tzdb = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
+backon = { workspace = true, optional = true }
 croner.workspace = true
 derive_more.workspace = true
 futures = { workspace = true, features = ["alloc"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform"] }
 jiff-sqlx = { workspace = true, optional = true }
 md-5.workspace = true
 schemars = { workspace = true, optional = true, features = ["derive", "raw_value", "std"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error.workspace = true
 serde_with.workspace = true
-sqlx = { workspace = true, optional = true, features = ["json", "tls-rustls-aws-lc-rs"] }
+sqlx = { workspace = true, optional = true, features = ["json", "tls-rustls-aws-lc-rs", "uuid"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
-tracing = { workspace = true, optional = true }
-uuid.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+uuid = { workspace = true, features = ["v7"] }
 
 [lints]
 workspace = true

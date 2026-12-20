@@ -1,125 +1,75 @@
-use core::future;
 use core::pin::pin;
 use std::error::Report;
-use std::io::{self, ErrorKind};
-use std::os::fd::AsFd;
-use std::process::ExitCode;
 
 use bollard::container::LogOutput;
 use bollard::errors::Error;
-use bollard::exec::{StartExecOptions, StartExecResults};
 use bollard::models::ExecConfig;
 use bollard::query_parameters::ResizeExecOptions;
 use futures::{Stream, StreamExt};
-use tokio::io::{AsyncWrite, AsyncWriteExt, copy};
+use tokio::io::{AsyncRead, AsyncWrite};
+use zirbana_docker::command::AttachedExec;
+use zirbana_terminal::process::Termination;
 use zirbana_docker::endpoint::Docker;
-use zirbana_docker::error::DockerError;
-use zirbana_terminal::streams::{reader, write_output, writer};
-use zirbana_terminal::terminal::Terminal;
+use zirbana_docker::DockerError;
+use zirbana_terminal::console::{Console, Outputs};
+use zirbana_terminal::tty::Terminal;
 
-use crate::error::{DeploymentError, DriverError};
-use crate::host::Run;
+use crate::{DeploymentError, DriverError};
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, Error>>) -> Result<(), DeploymentError> {
-    let out = writer(io::stdout().as_fd())?;
-    let err = writer(io::stderr().as_fd())?;
-    relay(messages, out, err, |error| match error.kind() {
-        ErrorKind::BrokenPipe => Ok(false),
-        _ => Err(error),
-    })
-    .await
+pub(super) async fn print(
+    messages: impl Stream<Item = Result<LogOutput, Error>>,
+    (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
+) -> Result<(), DeploymentError> {
+    relay(messages, &mut Outputs::new(stdout, stderr), false).await
 }
 
 async fn relay(
     messages: impl Stream<Item = Result<LogOutput, Error>>,
-    output: impl AsyncWrite + Unpin,
-    errors: impl AsyncWrite + Unpin,
-    failed: impl Fn(io::Error) -> io::Result<bool>,
+    output: &mut Outputs<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
+    interactive: bool,
 ) -> Result<(), DeploymentError> {
-    let (mut output, mut errors) = (Some(output), Some(errors));
     let mut messages = pin!(messages);
     while let Some(frame) = messages.next().await {
-        let frame = frame.map_err(DriverError::from)?;
-        let written = match frame {
-            LogOutput::StdErr { .. } => write_output(&mut errors, frame.as_ref()).await,
-            LogOutput::StdOut { .. } | LogOutput::Console { .. } | LogOutput::StdIn { .. } => write_output(&mut output, frame.as_ref()).await,
+        let written = match frame.map_err(DriverError::from)? {
+            LogOutput::StdErr { message } => output.stderr(&message).await,
+            frame => output.stdout(frame.as_ref()).await,
         };
-        if let Err(error) = written
-            && !failed(error)?
-        {
+        match written {
+            Err(error) if interactive => tracing::error!(error = %Report::new(error), "could not write Docker exec output"),
+            outcome => outcome?,
+        }
+        if !interactive && output.any_closed() {
             break;
         }
     }
     Ok(())
 }
 
-pub(super) async fn attached(run: &mut Run, docker: &Docker, container: &str, command: Vec<String>) -> Result<ExitCode, DeploymentError> {
-    let (mut source, out, err) = (reader(io::stdin().as_fd())?, writer(io::stdout().as_fd())?, writer(io::stderr().as_fd())?);
-    let mut terminal = Terminal::open()?;
-    let tty = terminal.is_some();
-    let size = terminal.as_ref().map(Terminal::size).transpose()?;
-    terminal.as_mut().map(Terminal::raw).transpose()?;
+pub(super) async fn attached(
+    docker: &Docker, container: &str, execution: ExecConfig,
+    console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
+) -> Result<Termination, DeploymentError> {
+    let tty = console.terminal().is_some();
+    let size = console.terminal().map(Terminal::size).transpose()?;
     let config = ExecConfig {
-        cmd: Some(command),
         tty: Some(tty),
         attach_stdin: Some(true),
-        attach_stdout: Some(true),
-        attach_stderr: Some(true),
         console_size: size.map(|window| vec![usize::from(window.ws_row), usize::from(window.ws_col)]),
-        ..ExecConfig::default()
+        ..execution
     };
-    let (id, mut input, messages) = run
-        .bounded(async || {
-            let id = docker.create_exec(container, config).await.map_err(DriverError::from)?.id;
-            let options = StartExecOptions { tty, ..StartExecOptions::default() };
-            match docker.start_exec(&id, Some(options)).await.map_err(DriverError::from)? {
-                StartExecResults::Attached { input, output } => Ok::<_, DeploymentError>((id, input, output)),
-                StartExecResults::Detached => Err(DockerError::Unanswered { subject: id }.into()),
+    let AttachedExec { id, input, output } = docker.attach_exec(container, config).await?;
+    console.interact(
+        input,
+        async |streams| relay(output, streams, tty).await,
+        async |window| {
+            let options = ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() };
+            if let Err(error) = docker.resize_exec(&id, options).await {
+                tracing::debug!(error = %Report::new(error), "could not resize the Docker exec terminal");
             }
-        })
-        .await?;
-    let sending = async move {
-        let sent = async {
-            copy(&mut source, &mut input).await?;
-            input.shutdown().await
-        }
-        .await;
-        match sent {
-            Err(error) if matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected) => (),
-            sent => sent?,
-        }
-        drop((source, input));
-        future::pending::<Result<(), DeploymentError>>().await
-    };
-    let draining = relay(messages, out, err, |error| {
-        match error.kind() {
-            ErrorKind::BrokenPipe => {}
-            _ => tracing::error!(error = %Report::new(error), "could not write Docker exec output"),
-        }
-        Ok(true)
-    });
-    run.interruptible(async || {
-        let resizing = async {
-            let Some(terminal) = &mut terminal else { return future::pending().await };
-            loop {
-                let window = terminal.resized().await?;
-                let options = ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() };
-                if let Err(error) = docker.resize_exec(&id, options).await {
-                    tracing::debug!(error = %Report::new(error), "could not resize the Docker exec terminal");
-                }
-            }
-        };
-        tokio::select! {
-            biased;
-            result = draining => result,
-            result = sending => result,
-            result = resizing => result,
-        }?;
-        drop(terminal);
-        let status = docker.exit_status(&id).await.map_err(DriverError::from)?;
-        u8::try_from(status).map(ExitCode::from).map_err(|_| DockerError::Unanswered { subject: id }.into())
-    })
-    .await
+            Ok(())
+        },
+        DeploymentError::from,
+    ).await?;
+    let status = docker.exit_status(&id).await?;
+    u8::try_from(status).map(Termination::Exited).map_err(|_| DockerError::Unanswered { subject: id }.into())
 }

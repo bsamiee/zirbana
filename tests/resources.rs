@@ -1,22 +1,31 @@
 mod builders;
 mod placement;
 
-use core::assert_matches;
+use core::net::{Ipv6Addr, SocketAddr};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::string::FromUtf8Error;
 
+use nonempty_collections::NEVec;
 use rstest::rstest;
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_codegen::application::{Layout, project, render};
-use zirbana_codegen::error::CodegenError;
+use zirbana_codegen::application::{CSharpNamespace, Target};
+use zirbana_codegen::application::ProjectError;
 use zirbana_document::application::App;
-use zirbana_document::error::DocumentError;
-
-use crate::document::decode;
+use zirbana_document::definition::{Project, Schema};
+use zirbana_document::definition::DocumentError;
+use zirbana_document::error::Refusal;
+use zirbana_document::host::SYSTEM;
+use zirbana_document::identity::ProcessReference;
+use zirbana_document::names::Name;
+use zirbana_plan::connection::{Access, Bindings};
+use zirbana_plan::PlanError;
+use zirbana_plan::resources::resolved;
 
 #[derive(Debug, Clone, Copy)]
 enum Language {
@@ -32,7 +41,7 @@ const IDENTITY: &str = include_str!("fixtures/definitions/identity/document.json
 const PORTFOLIO: &str = include_str!("fixtures/definitions/portfolio/document.json");
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-const VARIABLES: [(&str, &str); 51] = [
+const VARIABLES: [(&str, &str); 55] = [
     ("ZIRBANA_API_URL", "https://api.example.com"),
     ("ZIRBANA_CACHE_HOST", "127.0.0.1"),
     ("ZIRBANA_CACHE_PASSWORD", "hush-cache"),
@@ -58,7 +67,9 @@ const VARIABLES: [(&str, &str); 51] = [
     ("ZIRBANA_FILES_ACCESS_KEY_ID", "fk"),
     ("ZIRBANA_FILES_BUCKET", "portfolio-files"),
     ("ZIRBANA_FILES_ENDPOINT", "http://127.0.0.1:8333"),
+    ("ZIRBANA_FILES_FORCE_PATH_STYLE", "true"),
     ("ZIRBANA_FILES_REGION", "us-east-1"),
+    ("ZIRBANA_FILES_REQUEST_CHECKSUM_CALCULATION", "WHEN_REQUIRED"),
     ("ZIRBANA_FILES_SECRET_ACCESS_KEY", "hush-files"),
     ("ZIRBANA_FILES_TLS", "false"),
     ("ZIRBANA_JOBS_NAME", "portfolio_jobs"),
@@ -69,7 +80,9 @@ const VARIABLES: [(&str, &str); 51] = [
     ("ZIRBANA_MEDIA_ACCESS_KEY_ID", "mk"),
     ("ZIRBANA_MEDIA_BUCKET", "portfolio-media"),
     ("ZIRBANA_MEDIA_ENDPOINT", "https://127.0.0.1:8334"),
+    ("ZIRBANA_MEDIA_FORCE_PATH_STYLE", "false"),
     ("ZIRBANA_MEDIA_REGION", "us-east-1"),
+    ("ZIRBANA_MEDIA_REQUEST_CHECKSUM_CALCULATION", "WHEN_SUPPORTED"),
     ("ZIRBANA_MEDIA_SECRET_ACCESS_KEY", "hush-media"),
     ("ZIRBANA_MEDIA_TLS", "true"),
     ("ZIRBANA_SESSIONS_HOST", "127.0.0.1"),
@@ -79,7 +92,7 @@ const VARIABLES: [(&str, &str); 51] = [
     ("ZIRBANA_SESSIONS_TLS", "false"),
     ("ZIRBANA_SESSIONS_URL", "redis://portfolio.sessions:hush-sessions@127.0.0.1:65535"),
     ("ZIRBANA_SESSIONS_USER", "portfolio.sessions"),
-    ("ZIRBANA_STRIPE_KEY", "sk_test_hush"),
+    ("ZIRBANA_STRIPE_KEY", "hush stripe setting"),
     ("ZIRBANA_UPLOADS_NAME", "uploads"),
     ("ZIRBANA_UPLOADS_STORE", "postgres"),
     ("ZIRBANA_UPLOADS_TLS", "false"),
@@ -100,10 +113,16 @@ enum Failure {
     Thrown { message: String },
     #[error(transparent)]
     Document(#[from] DocumentError),
+    #[error(transparent)]
+    Name(#[from] Refusal),
+    #[error("resource planning refused the fixture: {0:?}")]
+    Resources(NEVec<Refusal>),
+    #[error("application connections failed: {0:?}")]
+    Connections(NEVec<PlanError>),
     #[error("the case holds no app `{app}`")]
     Absent { app: String },
     #[error(transparent)]
-    Placed(#[from] CodegenError),
+    Placed(#[from] ProjectError),
     #[error(transparent)]
     Decoded(#[from] serde_json::Error),
     #[error("`{}` takes no app file", project.display())]
@@ -114,9 +133,8 @@ enum Failure {
 
 // --- [FIXTURES]
 
-fn write_generated(path: impl AsRef<Path>, app: &App, layout: Layout<'_>) -> Result<(), Failure> {
-    let (file, source) = render(app, layout, path.as_ref())?;
-    fs_err::write(file, source)?;
+fn write_generated(path: impl AsRef<Path>, app: &App, target: &Target) -> Result<(), Failure> {
+    fs_err::write(path, target.render(app))?;
     Ok(())
 }
 
@@ -169,34 +187,32 @@ return 0;
     let mut command = match language {
         Language::TypeScript => {
             let file = folder.path().join("resources.ts");
-            write_generated(&file, app, Layout::TypeScript)?;
+            write_generated(&file, app, &Target::TypeScript)?;
             let mut node = Command::new("node");
             node.args(["--input-type=module", "--eval", NODE]).arg(file).arg(read);
             node
         }
         Language::Python => {
             let file = folder.path().join("resources.py");
-            write_generated(&file, app, Layout::Python)?;
+            write_generated(&file, app, &Target::Python)?;
             let mut python = Command::new("python3");
             python.args(["-I", "-B", "-c", PYTHON]).arg(file).arg(read);
             python
         }
         Language::Rust => {
             let (main, program) = (folder.path().join("main.rs"), folder.path().join("main"));
-            let module = project::RUST_MODULE;
-            fs_err::create_dir_all(folder.path().join(module))?;
-            write_generated(folder.path().join(module).join("mod.rs"), app, Layout::Rust)?;
-            fs_err::write(&main, format!("mod {module};\n{RUST}\nfn read() -> Result<String, {module}::Unset> {{\n    Ok({read})\n}}\n"))?;
+            fs_err::create_dir(folder.path().join("backend"))?;
+            write_generated(folder.path().join("backend/mod.rs"), app, &Target::Rust)?;
+            fs_err::write(&main, format!("mod backend;\n{RUST}\nfn read() -> Result<String, backend::Unset> {{\n    Ok({read})\n}}\n"))?;
             passed(Command::new("rustc").args(["--edition", "2024", "-o"]).arg(&program).arg(main))?;
             Command::new(program)
         }
         Language::CSharp => {
-            let project = folder.path().join("Check.csproj");
-            let (file, namespace) = project::csharp(&project).ok_or_else(|| Failure::Unplaced { project: project.clone() })?;
-            fs_err::create_dir_all(file.with_file_name(""))?;
-            write_generated(&file, app, Layout::CSharp { namespace: &namespace })?;
+            let project = folder.path().join("Reader.csproj");
+            write_csproj(&project, "Exe", "")?;
+            write_generated(folder.path().join("Resources.g.cs"), app, &Target::CSharp { namespace: None })?;
             fs_err::write(folder.path().join("Program.cs"), format!("try\n{{\n    System.Console.Write({read});\n}}{CSHARP}"))?;
-            let binary = dotnet(&project, "Exe")?;
+            let binary = dotnet(&project)?;
             let mut launched = Command::new("dotnet");
             launched.arg(binary);
             launched
@@ -212,9 +228,13 @@ return 0;
     }
 }
 
-fn stated(document: &str, app: &str) -> Result<App, Failure> {
-    decode(document)?.apps.into_iter().find(|stated| stated.id.name().as_ref() == app).ok_or_else(|| Failure::Absent { app: app.to_owned() })
+fn definition(text: &str) -> Result<Project, Failure> { Ok(Project::from_json(text.replace("<version>", Schema::VERSION).as_bytes())?) }
+
+fn named<'project>(project: &'project Project, app: &str) -> Result<&'project App, Failure> {
+    project.app(&Name::try_new(app)?).ok_or_else(|| Failure::Absent { app: app.to_owned() })
 }
+
+fn stated(document: &str, app: &str) -> Result<App, Failure> { named(&definition(document)?, app).cloned() }
 
 fn passed(command: &mut Command) -> Result<(), Failure> {
     let output = command.output()?;
@@ -245,18 +265,20 @@ fn rustc(lib: &Path) -> Result<(), Failure> {
     passed(&mut rustc)
 }
 
-fn dotnet(project: &Path, output: &str) -> Result<PathBuf, Failure> {
-    const FRAMEWORK: &str = "net11.0";
+const DOTNET_FRAMEWORK: &str = "net11.0";
+
+fn write_csproj(project: &Path, output: &str, configuration: &str) -> Result<(), Failure> {
+    fs_err::write(project, format!(
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>{DOTNET_FRAMEWORK}</TargetFramework><OutputType>{output}</OutputType>
+        <Nullable>enable</Nullable><NuGetAudit>false</NuGetAudit></PropertyGroup>{configuration}</Project>"#,
+    ))?;
+    Ok(())
+}
+
+fn dotnet(project: &Path) -> Result<PathBuf, Failure> {
     let folder = project.with_file_name("");
     let assembly = project.file_stem().ok_or_else(|| Failure::Unplaced { project: project.to_owned() })?;
-    let binary = folder.join("bin/Debug").join(FRAMEWORK).join(assembly).with_extension("dll");
-    fs_err::write(
-        project,
-        format!(
-            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>{FRAMEWORK}</TargetFramework><OutputType>{output}</OutputType>
-        <Nullable>enable</Nullable><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>"#
-        ),
-    )?;
+    let binary = folder.join("bin/Debug").join(DOTNET_FRAMEWORK).join(assembly).with_added_extension("dll");
     passed(
         Command::new("dotnet")
             .args(["build", "--disable-build-servers", "--nologo", "-warnaserror"])
@@ -277,45 +299,56 @@ fn dotnet(project: &Path, output: &str) -> Result<PathBuf, Failure> {
     Language::TypeScript,
     r#"(() => {
     const found = resources();
-    process.env.ZIRBANA_CACHE_PORT = "1";
-    return JSON.stringify([found.cache.port, resources().cache.port, found.sessions.port, found.media.tls,
-        found.db.tls, found.jobs.store, found.uploads.name, found.uploads.role, found.logLevel]);
+    Object.assign(process.env, { ZIRBANA_CACHE_PORT: "1", ZIRBANA_MEDIA_TLS: "false", ZIRBANA_JOBS_STORE: "standby" });
+    const refreshed = resources();
+    return JSON.stringify([found.cache.port, refreshed.cache.port, found.sessions.port, found.media.tls, refreshed.media.tls,
+        found.db.tls, found.jobs.store, refreshed.jobs.store, found.jobs.name, found.uploads.name, found.uploads.role, found.logLevel]);
 })()"#
 )]
 #[case::python(
     Language::Python,
     r#"(lambda found: (
-    os.environ.update(ZIRBANA_CACHE_PORT="1"),
-    json.dumps([found.cache.port, file.resources().cache.port, found.sessions.port, found.media.tls,
-        found.db.tls, found.jobs.store, found.uploads.name, found.uploads.role, found.log_level])
+    os.environ.update(ZIRBANA_CACHE_PORT="1", ZIRBANA_MEDIA_TLS="false", ZIRBANA_JOBS_STORE="standby"),
+    (lambda refreshed: json.dumps([found.cache.port, refreshed.cache.port, found.sessions.port, found.media.tls, refreshed.media.tls,
+        found.db.tls, found.jobs.store, refreshed.jobs.store, found.jobs.name, found.uploads.name, found.uploads.role, found.log_level]))(file.resources())
 )[1])(file.resources())"#
 )]
 #[case::rust(
     Language::Rust,
     r#"{
     let found = backend::resources()?;
-    let changed = backend::Resources::read(&|name| match name {
+    let refreshed = backend::Resources::read(|name| match name {
         "ZIRBANA_CACHE_PORT" => Ok("1".to_owned()),
+        "ZIRBANA_MEDIA_TLS" => Ok("false".to_owned()),
+        "ZIRBANA_JOBS_STORE" => Ok("standby".to_owned()),
         _ => std::env::var(name),
     })?;
     let port: std::num::NonZero<u16> = found.cache.port;
-    format!("[{port},{},{},{},{},\"{}\",{:?},{:?},{:?}]",
-        changed.cache.port, found.sessions.port, found.media.tls, found.db.tls,
-        found.jobs.store, found.uploads.name, found.uploads.role(), found.log_level)
+    format!("[{port},{},{},{},{},{},{:?},{:?},{:?},{:?},{:?},{:?}]",
+        refreshed.cache.port, found.sessions.port, found.media.tls, refreshed.media.tls, found.db.tls,
+        found.jobs.store, refreshed.jobs.store, found.jobs.name, found.uploads.name, found.uploads.role(), found.log_level)
 }"#
 )]
 #[case::csharp(
     Language::CSharp,
-    r#"Resources.Load() is { } found
-    ? System.Text.Json.JsonSerializer.Serialize(new object[] {
-        found.Cache.Port, Resources.Load(name => name == "ZIRBANA_CACHE_PORT" ? "1" : System.Environment.GetEnvironmentVariable(name)).Cache.Port,
-        found.Sessions.Port, found.Media.Tls, found.Db.Tls, found.Jobs.Store, found.Uploads.Name, found.Uploads.Role, found.LogLevel,
-    }) : """#
+    r#"((System.Func<string>)(() => {
+        var found = Resources.Load();
+        var refreshed = Resources.Load(name => name switch {
+            "ZIRBANA_CACHE_PORT" => "1", "ZIRBANA_MEDIA_TLS" => "false", "ZIRBANA_JOBS_STORE" => "standby", _ => System.Environment.GetEnvironmentVariable(name),
+        });
+        return System.Text.Json.JsonSerializer.Serialize(new object[] {
+            found.Cache.Port, refreshed.Cache.Port, found.Sessions.Port, found.Media.Tls, refreshed.Media.Tls,
+            found.Db.Tls, found.Jobs.Store, refreshed.Jobs.Store, found.Jobs.Name, found.Uploads.Name, found.Uploads.Role, found.LogLevel,
+        });
+    }))()"#
 )]
 #[expect(clippy::literal_string_with_formatting_args, reason = "Rust fixture formatting arguments belong to the downstream compiler")]
-fn app_reads_disjoint_needs_as_typed_values_and_can_refresh_one(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
+fn app_reads_distinct_needs_and_refreshes_values_without_changing_the_previous_result(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, variables(&[("ZIRBANA_LOG_LEVEL", Some(""))]), read)?;
-    assert_eq!(serde_json::from_str::<Value>(&found)?, json!([6380, 1, 65535, true, false, "postgres", "uploads", "receiver", ""]), "{language:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&found)?,
+        json!([6380, 1, 65535, true, false, false, "postgres", "standby", "portfolio_jobs", "uploads", "receiver", ""]), "{language:?}",
+    );
     Ok(())
 }
 
@@ -329,21 +362,31 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
         ("ZIRBANA_CACHE_PORT", Some("+6380")),
         ("ZIRBANA_DB_PORT", Some("05432")),
         ("ZIRBANA_EVENTS_TLS", Some("True")),
-        ("ZIRBANA_JOBS_STORE", Some("valkey")),
+        ("ZIRBANA_FILES_FORCE_PATH_STYLE", Some("")),
         ("ZIRBANA_MEDIA_SECRET_ACCESS_KEY", None),
         ("ZIRBANA_MEDIA_TLS", Some("yes")),
         ("ZIRBANA_SESSIONS_PORT", Some("65536")),
         ("ZIRBANA_LOG_LEVEL", None),
     ];
-    let want = concat!(
-        r#"app portfolio cannot read its resources: ZIRBANA_CACHE_PORT holds "+6380", not a port from 1 to 65535, "#,
-        r#"ZIRBANA_DB_PORT holds "05432", not a port from 1 to 65535, ZIRBANA_EVENTS_TLS holds "True", not true or false, "#,
-        r#"ZIRBANA_JOBS_STORE holds "valkey", not "postgres", ZIRBANA_MEDIA_SECRET_ACCESS_KEY is not set, ZIRBANA_MEDIA_TLS holds "yes", not true or false, "#,
-        r#"ZIRBANA_SESSIONS_PORT holds "65536", not a port from 1 to 65535, ZIRBANA_LOG_LEVEL is not set: "#,
-        "start it with `zirbana exec portfolio -- <command>`",
-    );
+    let want = [
+        r#"ZIRBANA_CACHE_PORT holds "+6380", not a port from 1 to 65535"#,
+        r#"ZIRBANA_DB_PORT holds "05432", not a port from 1 to 65535"#,
+        r#"ZIRBANA_EVENTS_TLS holds "True", not true or false"#,
+        r#"ZIRBANA_FILES_FORCE_PATH_STYLE holds "", not true or false"#,
+        "ZIRBANA_LOG_LEVEL is not set",
+        "ZIRBANA_MEDIA_SECRET_ACCESS_KEY is not set",
+        r#"ZIRBANA_MEDIA_TLS holds "yes", not true or false"#,
+        r#"ZIRBANA_SESSIONS_PORT holds "65536", not a port from 1 to 65535"#,
+    ];
     let refused = ran(language, &stated(PORTFOLIO, "portfolio")?, variables(&changes), read);
-    assert_matches!(refused, Err(Failure::Thrown { message }) if message == want, "{language:?}: every field's reason in one refusal");
+    let causes = match &refused {
+        Err(Failure::Thrown { message }) => message.strip_prefix("app portfolio cannot read its resources: ")
+            .and_then(|message| message.strip_suffix(": start it with `zirbana exec portfolio -- <command>`")),
+        _ => None,
+    }.map(|message| message.replace("\\u002B", "+").replace(", ZIRBANA_", "\nZIRBANA_"));
+    let mut faults = causes.as_deref().map_or_else(Vec::new, |message| message.lines().collect::<Vec<_>>());
+    faults.sort_unstable();
+    assert_eq!(faults, want, "{language:?}: {refused:?}");
     Ok(())
 }
 
@@ -352,60 +395,61 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
     Language::TypeScript,
     concat!(
         "(() => { const found = resources(); return [[found.db.password, found.db.url, found.db.poolUrl, found.db.readUrl, found.files.secretAccessKey, ",
-        "found.stripeKey].join(' '), JSON.stringify(found), inspect(found, { depth: null })].join('\\n'); })()",
+        "found.cache.password, found.events.url, found.stripeKey].join('\\x1f'), JSON.stringify(found), inspect(found, { depth: null })].join('\\x1e'); })()",
     )
 )]
 #[case::python(
     Language::Python,
     concat!(
-        "(lambda found: '\\n'.join((' '.join((found.db.password, found.db.url, found.db.pool_url, found.db.read_url, found.files.secret_access_key, ",
-        "found.stripe_key)), repr(found), str(found))))(file.resources())",
+        "(lambda found: '\\x1e'.join(('\\x1f'.join((found.db.password, found.db.url, found.db.pool_url, found.db.read_url, found.files.secret_access_key, ",
+        "found.cache.password, found.events.url, found.stripe_key)), repr(found), str(found))))(file.resources())",
     )
 )]
 #[case::rust(
     Language::Rust,
     r#"{
     let found = backend::resources()?;
-    format!("{} {} {} {} {} {}\n{found:?}", found.db.password, found.db.url, found.db.pool_url,
-        found.db.read_url, found.files.secret_access_key, found.stripe_key)
+    format!("{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1e{found:?}", found.db.password, found.db.url, found.db.pool_url,
+        found.db.read_url, found.files.secret_access_key, found.cache.password, found.events.url, found.stripe_key)
 }"#
 )]
 #[case::csharp(
     Language::CSharp,
-    r#"Resources.Load() is { } found
-    ? $"{found.Db.Password} {found.Db.Url} {found.Db.PoolUrl} {found.Db.ReadUrl} {found.Files.SecretAccessKey} {found.StripeKey}\n{found}" : """#
+    r"((System.Func<string>)(() => {
+        var found = Resources.Load();
+        var fields = string.Join('\u001f', found.Db.Password, found.Db.Url, found.Db.PoolUrl, found.Db.ReadUrl, found.Files.SecretAccessKey, found.Cache.Password, found.Events.Url, found.StripeKey);
+        return string.Join('\u001e', fields, System.Text.Json.JsonSerializer.Serialize(found), found.ToString());
+    }))()"
 )]
 #[expect(clippy::literal_string_with_formatting_args, reason = "Fixture interpolation belongs to the app languages")]
 fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, VARIABLES, read)?;
-    let mut forms = found.lines();
-    let want = concat!(
-        "hush-db postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db ",
-        "postgresql://portfolio_db_read:hush-db-read@127.0.0.1:5432/portfolio_db hush-files sk_test_hush",
-    );
-    assert_eq!(forms.next(), Some(want), "{language:?}: plaintext read from the app");
-    let printed = forms.collect::<Vec<_>>().join("\n");
-    let wanted_forms = match language {
-        Language::TypeScript | Language::Python => 2,
-        Language::Rust | Language::CSharp => 1,
-    };
+    let mut forms = found.split('\u{1e}');
+    let names = ["ZIRBANA_DB_PASSWORD", "ZIRBANA_DB_URL", "ZIRBANA_DB_POOL_URL", "ZIRBANA_DB_READ_URL",
+        "ZIRBANA_FILES_SECRET_ACCESS_KEY", "ZIRBANA_CACHE_PASSWORD", "ZIRBANA_EVENTS_URL", "ZIRBANA_STRIPE_KEY"];
+    let expected = names.map(|expected| VARIABLES.into_iter().find_map(|(name, value)| (name == expected).then_some(value)));
+    let plaintext = forms.next().map(|form| form.split('\u{1f}').map(Some).collect::<Vec<_>>());
+    assert_eq!(plaintext.as_deref(), Some(expected.as_slice()), "{language:?}: the application's direct reads");
+    let printed = forms.collect::<Vec<_>>();
+    assert_eq!(printed.len(), match language { Language::Rust => 1, _ => 2 }, "{language:?}: supported formats");
     let public = ["portfolio-media", "portfolio.cache:", "https://api.example.com", "warn"];
-    assert_eq!(public.map(|value| printed.matches(value).count()), [wanted_forms; 4], "{language:?}: {public:?} in {printed}");
-    assert!(!printed.contains("hush"), "{language:?}: ordinary printing exposed a fixture credential in {printed}");
+    let confidential = VARIABLES.into_iter().map(|(_, value)| value).filter(|value| value.contains("hush"));
+    assert!(printed.iter().all(|form| public.iter().all(|value| form.contains(value))), "{language:?}: public fields in {printed:?}");
+    assert!(confidential.into_iter().all(|value| printed.iter().all(|form| !form.contains(value))), "{language:?}: confidential fields in {printed:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::typescript(Language::TypeScript, "JSON.stringify([fixtures.jobs, fixtures.uploads, fixtures.db])")]
-#[case::python(Language::Python, "json.dumps([json.loads(fixture.request) for fixture in (file.fixtures.jobs, file.fixtures.uploads, file.fixtures.db)])")]
+#[case::typescript(Language::TypeScript, "JSON.stringify([fixtures.jobs.request, fixtures.uploads.request, fixtures.db.request, fixtures.media.request])")]
+#[case::python(Language::Python, "json.dumps([json.loads(fixture.request) for fixture in (file.fixtures.jobs, file.fixtures.uploads, file.fixtures.db, file.fixtures.media)])")]
 #[case::rust(
     Language::Rust,
     r#"{
-        let requests = [backend::fixtures::JOBS.0, backend::fixtures::UPLOADS.0, backend::fixtures::DB.0].join(",");
+        let requests = [backend::fixtures::JOBS.request, backend::fixtures::UPLOADS.request, backend::fixtures::DB.request, backend::fixtures::MEDIA.request].join(",");
         format!("[{requests}]")
     }"#
 )]
-#[case::csharp(Language::CSharp, r#""[" + string.Join(",", Fixtures.Jobs.Request, Fixtures.Uploads.Request, Fixtures.Db.Request) + "]""#)]
+#[case::csharp(Language::CSharp, r#""[" + string.Join(",", Fixtures.Jobs.Request, Fixtures.Uploads.Request, Fixtures.Db.Request, Fixtures.Media.Request) + "]""#)]
 #[expect(clippy::literal_string_with_formatting_args, reason = "Rust fixture formatting arguments belong to the downstream compiler")]
 fn fixture_requests_preserve_the_wire_and_rebase_sql_to_the_definition_root(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, [], read)?;
@@ -413,36 +457,62 @@ fn fixture_requests_preserve_the_wire_and_rebase_sql_to_the_definition_root(#[ca
         "queue",
         { "receive": { "queue": { "queue": { "name": "uploads" } } } },
         { "postgres": { "extensions": ["vector"], "structure": { "folder": "apps/portfolio/sql", "allow": ["<hazard>"] } } },
+        { "bucket": { "public": true, "expire": "30d", "lock": true } },
     ]);
-    assert_eq!(serde_json::from_str::<Value>(&found)?, want, "{language:?}: fixtures for a private queue, receiver, and declared database");
+    assert_eq!(serde_json::from_str::<Value>(&found)?, want, "{language:?}: requests from the application's fixture API");
     Ok(())
 }
 
 #[rstest]
 #[case::typescript(
     Language::TypeScript,
-    r#"(() => {
-    const { catalog } = resources();
-    return JSON.stringify([catalog.host, catalog.port, catalog.url, Object.keys(fixtures)]);
-})()"#
+    "(() => {
+    const { catalog, status } = resources();
+    return JSON.stringify([[catalog.host, catalog.port, catalog.url], [status.host, status.port, status.url], Object.keys(fixtures)]);
+})()"
 )]
 #[case::python(
     Language::Python,
-    r#"json.dumps((lambda catalog: [
-    catalog.host, catalog.port, catalog.url, [field for field in dir(file.fixtures) if not field.startswith("_")]
-])(file.resources().catalog))"#
+    r#"json.dumps((lambda found: [
+    [found.catalog.host, found.catalog.port, found.catalog.url], [found.status.host, found.status.port, found.status.url],
+    [field for field in dir(file.fixtures) if not field.startswith("_")],
+])(file.resources()))"#
 )]
-fn a_process_reference_supplies_a_connection_without_a_service_fixture(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
+#[case::csharp(
+    Language::CSharp,
+    "((System.Func<string>)(() => {
+        var found = Resources.Load();
+        return System.Text.Json.JsonSerializer.Serialize(new object[] {
+            new object[] { found.Catalog.Host, found.Catalog.Port, found.Catalog.Url },
+            new object[] { found.Status.Host, found.Status.Port, found.Status.Url },
+            System.Array.ConvertAll(typeof(Fixtures).GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static), field => field.Name)
+        });
+    }))()"
+)]
+fn app_process_connections_use_observed_addresses_or_the_declared_peer_without_a_service_fixture(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     const DEFINITION: &str = r#"{
         "schema": "<version>", "backend": "studio",
         "apps": [
-            { "id": "app:catalog", "source": { "node": { "folder": "./apps/catalog" } }, "processes": { "http": { "port": 8188 } } },
-            { "id": "app:storefront", "source": { "node": { "folder": "./apps/storefront" } }, "needs": { "catalog": { "app": "app:catalog", "process": "http" } } }
+            { "id": "app:catalog", "source": { "node": { "folder": "./apps/catalog" } }, "processes": { "http": { "port": 8188 }, "health": { "port": 8299 } } },
+            { "id": "app:storefront", "source": { "node": { "folder": "./apps/storefront" } }, "needs": {
+                "catalog": { "app": "app:catalog", "process": "http" },
+                "status": { "app": "app:catalog", "process": "health" }
+            } }
         ]
     }"#;
-    let values = [("ZIRBANA_CATALOG_HOST", "catalog.internal"), ("ZIRBANA_CATALOG_PORT", "8188"), ("ZIRBANA_CATALOG_URL", "http://catalog.internal:8188")];
-    let found = ran(language, &stated(DEFINITION, "storefront")?, values, read)?;
-    assert_eq!(serde_json::from_str::<Value>(&found)?, json!(["catalog.internal", 8188, "http://catalog.internal:8188", []]), "{language:?}");
+    let project = definition(DEFINITION)?;
+    let app = named(&project, "storefront")?;
+    let process = ProcessReference { app: named(&project, "catalog")?.id.clone(), process: Name::try_new("http")? };
+    let socket = SocketAddr::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x25).into(), 9188);
+    let resources = resolved(project.document(), SYSTEM).map_err(Failure::Resources)?;
+    let values = Bindings::new(&resources.instances)
+        .connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, socket)]))
+        .map_err(Failure::Connections)?;
+    let found = ran(language, app, values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())), read)?;
+    assert_eq!(serde_json::from_str::<Value>(&found)?, json!([
+        ["2001:db8::25", 9188, "http://[2001:db8::25]:9188/"],
+        ["catalog.health", 8299, "http://catalog.health:8299/"], []
+    ]), "{language:?}");
     Ok(())
 }
 
@@ -457,25 +527,24 @@ const port: number = db.port;
 const pooled: string = db.poolUrl;
 const replica: string = db.readUrl;
 const encrypted: boolean = db.tls;
-const store: "postgres" = jobs.store;
-const streamed: "postgres" = events.store;
+const store: string = jobs.store;
+const streamed: string = events.store;
 const reader: string = events.app;
 const { endpoint, region, forcePathStyle, requestChecksumCalculation } = files;
-const addressed: { readonly forcePathStyle: true; readonly requestChecksumCalculation: "WHEN_REQUIRED" } = { forcePathStyle, requestChecksumCalculation };
+const addressed: { readonly forcePathStyle: boolean; readonly requestChecksumCalculation: string } = { forcePathStyle, requestChecksumCalculation };
 const reached = (database: RelationalDatabase): string => `${database.host}:${database.port}`;
-const extension: "vector" = fixtures.db.postgres.extensions[0];
+const extension: "vector" = fixtures.db.request.postgres.extensions[0];
+const readReceiver: "receiver" = fixtures.uploads.read({ STORE: "postgres", URL: "postgresql://fixture/db", NAME: "uploads", TLS: "true" }).role;
 const role: "receiver" = uploads.role;
-// @ts-expect-error
-db.poolURL;
 // @ts-expect-error
 db.port = 1;
 // @ts-expect-error
 export const wrongRole: Queue = uploads;
 
-export const read: readonly unknown[] = [port, pooled, replica, encrypted, store, streamed, reader, endpoint, region, addressed, reached(db), extension, role];
+export const read: readonly unknown[] = [port, pooled, replica, encrypted, store, streamed, reader, endpoint, region, addressed, reached(db), extension, role, readReceiver];
 "#;
     let project = TempDir::new()?;
-    write_generated(project.path().join("resources.ts"), &stated(PORTFOLIO, "portfolio")?, Layout::TypeScript)?;
+    write_generated(project.path().join("resources.ts"), &stated(PORTFOLIO, "portfolio")?, &Target::TypeScript)?;
     fs_err::write(project.path().join("server.ts"), SERVER)?;
     tsc(project.path())
 }
@@ -491,29 +560,28 @@ port: int = r.db.port
 pooled: str = r.db.pool_url
 replica: str = r.db.read_url
 encrypted: bool = r.db.tls
-store: typing.Literal["postgres"] = r.jobs.store
-streamed: typing.Literal["postgres"] = r.events.store
+store: str = r.jobs.store
+streamed: str = r.events.store
 reader: str = r.events.app
 prefix: str = r.cache.prefix
 secret: str = r.files.secret_access_key
 record: type[RelationalDatabase] = fixtures.db.record
-receiver: type[QueueReceiver] = fixtures.uploads.record
+receiver: QueueReceiver = fixtures.uploads.read({"STORE": "postgres", "URL": "postgresql://fixture/db", "NAME": "uploads", "TLS": "true"})
 role: typing.Literal["receiver"] = r.uploads.role
 request: str = fixtures.db.request
-r.db.poolurl  # ty: ignore[missing-attribute]
 r.db.port = 1  # ty: ignore[invalid-assignment]
 wrong_role: Queue = r.uploads  # ty: ignore[invalid-assignment]
 "#;
     let project = TempDir::new()?;
     let (file, server) = (project.path().join("resources.py"), project.path().join("server.py"));
-    write_generated(&file, &stated(PORTFOLIO, "portfolio")?, Layout::Python)?;
+    write_generated(&file, &stated(PORTFOLIO, "portfolio")?, &Target::Python)?;
     fs_err::write(&server, SERVER)?;
     typed(project.path(), &[file, server])
 }
 
 #[test]
 fn typescript_exposes_a_client_secret_only_to_the_confidential_client() -> Result<(), Failure> {
-    const CHECK: &str = r#"import type { Identity, Resources as Api } from './api.ts';
+    const CHECK: &str = "import type { Identity, Resources as Api } from './api.ts';
 import type { IdentityConfidentialClient, Resources as Web } from './web.ts';
 import type { IdentityPublicClient, Resources as Docs } from './docs.ts';
 
@@ -526,11 +594,11 @@ export const secret = (client: IdentityConfidentialClient): string => client.cli
 export const anonymousCallback = (found: Api): string => found.auth.callback;
 // @ts-expect-error
 export const leakedSecret = (client: IdentityPublicClient): string => client.clientSecret;
-"#;
+";
     let project = TempDir::new()?;
-    write_generated(project.path().join("api.ts"), &stated(IDENTITY, "api")?, Layout::TypeScript)?;
-    write_generated(project.path().join("web.ts"), &stated(IDENTITY, "web")?, Layout::TypeScript)?;
-    write_generated(project.path().join("docs.ts"), &stated(IDENTITY, "docs")?, Layout::TypeScript)?;
+    ["api", "web", "docs"].into_iter().try_for_each(|app| {
+        write_generated(project.path().join(app).with_extension("ts"), &stated(IDENTITY, app)?, &Target::TypeScript)
+    })?;
     fs_err::write(project.path().join("check.ts"), CHECK)?;
     tsc(project.path())
 }
@@ -548,15 +616,22 @@ fn python_reads_the_identity_capabilities_of_each_app() -> Result<(), Failure> {
         ("ZIRBANA_AUTH_SCOPES", "openid profile"),
         ("ZIRBANA_AUTH_TLS", "true"),
     ];
-    let read = "json.dumps((lambda auth: [auth.issuer, getattr(auth, 'callback', None), hasattr(auth, 'client_secret')])(file.resources().auth))";
-    for (app, callback, confidential) in [("api", None, false), ("web", Some("https://web.example.com/auth/callback"), true), ("docs", Some("https://docs.example.com/callback"), false)] {
-        let values = IDENTITY_VARIABLES.into_iter().filter_map(|(name, value)| match (name, confidential) {
-            ("ZIRBANA_AUTH_CLIENT_SECRET", false) => None,
-            ("ZIRBANA_AUTH_CALLBACK", _) => callback.map(|url| (name, url)),
-            _ => Some((name, value)),
+    let read = concat!(
+        "json.dumps((lambda auth: [auth.issuer, auth.audience, auth.tls, getattr(auth, 'client_id', None), ",
+        "getattr(auth, 'callback', None), getattr(auth, 'client_secret', None)])(file.resources(os.environ).auth))",
+    );
+    for (app, client, callback, confidential) in [
+        ("api", None, None, None),
+        ("web", Some("web-client"), Some("https://web.example.com/auth/callback"), Some("hush-client")),
+        ("docs", Some("docs-client"), Some("https://docs.example.com/callback"), None),
+    ] {
+        let values = IDENTITY_VARIABLES.into_iter().map(|(name, value)| match name {
+            "ZIRBANA_AUTH_CALLBACK" => (name, callback.unwrap_or("https://unused.example.com/callback")),
+            "ZIRBANA_AUTH_CLIENT_ID" => (name, client.unwrap_or("unused-client")),
+            _ => (name, value),
         });
         let found = ran(Language::Python, &stated(IDENTITY, app)?, values, read)?;
-        assert_eq!(serde_json::from_str::<Value>(&found)?, json!(["https://auth.example.com", callback, confidential]), "{app}");
+        assert_eq!(serde_json::from_str::<Value>(&found)?, json!(["https://auth.example.com", "301", true, client, callback, confidential]), "{app}");
     }
     Ok(())
 }
@@ -573,7 +648,7 @@ pub fn callback(client: &web::IdentityConfidentialClient) -> &str { &client.call
     let root = TempDir::new()?;
     ["api", "web"].into_iter().try_for_each(|app| -> Result<(), Failure> {
         fs_err::create_dir_all(root.path().join(app))?;
-        write_generated(root.path().join(app).join("mod.rs"), &stated(IDENTITY, app)?, Layout::Rust)?;
+        write_generated(root.path().join(app).join("mod.rs"), &stated(IDENTITY, app)?, &Target::Rust)?;
         Ok(())
     })?;
     fs_err::write(root.path().join("lib.rs"), CHECK)?;
@@ -593,19 +668,21 @@ public static class Check
 ";
     let folder = TempDir::new()?;
     let project = folder.path().join("Web.csproj");
-    let (file, namespace) = project::csharp(&project).ok_or_else(|| Failure::Unplaced { project: project.clone() })?;
-    fs_err::create_dir_all(file.with_file_name(""))?;
-    write_generated(&file, &stated(IDENTITY, "web")?, Layout::CSharp { namespace: &namespace })?;
-    write_generated(file.with_file_name("Api.g.cs"), &stated(IDENTITY, "api")?, Layout::CSharp { namespace: &project::namespace("Api") })?;
+    write_csproj(&project, "Library", "")?;
+    ["Api", "Web"].into_iter().try_for_each(|namespace| {
+        let app = stated(IDENTITY, &namespace.to_ascii_lowercase())?;
+        write_generated(folder.path().join(namespace).with_extension("g.cs"), &app, &Target::CSharp { namespace: CSharpNamespace::from_root(namespace) })
+    })?;
     fs_err::write(folder.path().join("Check.cs"), CHECK)?;
-    dotnet(&project, "Library").map(drop)
+    dotnet(&project).map(drop)
 }
 
 #[test]
 #[expect(clippy::literal_string_with_formatting_args, reason = "The literal is Rust source the compiled program reads, whose own `format!` takes its arguments")]
 fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(), Failure> {
     let read = r#"{
-        let result = backend::Cache::read(&|name| match name {
+        let fixture: backend::Fixture<backend::Cache> = backend::fixtures::CACHE;
+        let result = (fixture.read)(&|name| match name {
             "PORT" => Some("0"),
             "TLS" => Some("1"),
             "USER" | "PASSWORD" | "PREFIX" | "URL" => Some("set"),
@@ -622,27 +699,39 @@ fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(),
     Ok(())
 }
 
-#[test]
-fn rust_fixture_reads_its_own_queue_and_bucket_properties() -> Result<(), Failure> {
-    let read = r#"{
-        let (_, receive): backend::Fixture<backend::QueueReceiver> = backend::fixtures::UPLOADS;
-        let (_, bucket): backend::Fixture<backend::ObjectStorage> = backend::fixtures::FILES;
-        let queue = receive(&|name| match name {
-            "STORE" => Some("postgres"), "URL" => Some("postgresql://fixture@fixture-db:5432/work"),
-            "NAME" => Some("fixture-uploads"), "TLS" => Some("false"),
-            _ => None,
-        }.map(str::to_owned))?;
-        let files = bucket(&|name| match name {
-            "ENDPOINT" => Some("http://fixture-storage:8333"), "REGION" => Some("us-east-1"),
-            "BUCKET" => Some("fixture-files"), "ACCESS_KEY_ID" => Some("fixture-id"),
-            "SECRET_ACCESS_KEY" => Some("fixture-value"), "TLS" => Some("true"),
-            _ => None,
-        }.map(str::to_owned))?;
-        format!("{} {} {} {} {} {} {} {}", queue.name, queue.role(), queue.url, queue.tls,
-            files.bucket, files.endpoint, files.force_path_style, files.tls)
-    }"#;
-    let found = ran(Language::Rust, &stated(PORTFOLIO, "portfolio")?, VARIABLES, read)?;
-    assert_eq!(found, "fixture-uploads receiver postgresql://fixture@fixture-db:5432/work false fixture-files http://fixture-storage:8333 true true");
+#[rstest]
+#[case::typescript(Language::TypeScript, "(() => {
+    const files = fixtures.files.read(process.env);
+    return JSON.stringify([files.bucket, files.endpoint, files.forcePathStyle, files.requestChecksumCalculation, files.tls, resources().files.bucket]);
+})()")]
+#[case::python(Language::Python, "json.dumps((lambda files: [
+    files.bucket, files.endpoint, files.force_path_style, files.request_checksum_calculation, files.tls, file.resources().files.bucket
+])(file.fixtures.files.read(os.environ)))")]
+#[case::rust(Language::Rust, r#"{
+    let fixture: backend::Fixture<backend::ObjectStorage> = backend::fixtures::FILES;
+    let files = (fixture.read)(&|name| std::env::var(name).ok())?;
+    format!("[{:?},{:?},{},{:?},{},{:?}]", files.bucket, files.endpoint, files.force_path_style,
+        files.request_checksum_calculation, files.tls, backend::resources()?.files.bucket)
+}"#)]
+#[case::csharp(Language::CSharp, "((System.Func<string>)(() => {
+    var values = new System.Collections.Generic.Dictionary<string, string>();
+    foreach (System.Collections.DictionaryEntry entry in System.Environment.GetEnvironmentVariables())
+        if (entry.Key is string key && entry.Value is string value) values.Add(key, value);
+    var files = Fixtures.Files.Read(values);
+    return System.Text.Json.JsonSerializer.Serialize(new object[] {
+        files.Bucket, files.Endpoint, files.ForcePathStyle, files.RequestChecksumCalculation, files.Tls, Resources.Load().Files.Bucket
+    });
+}))()")]
+#[expect(clippy::literal_string_with_formatting_args, reason = "Rust fixture formatting belongs to the downstream compiler")]
+fn a_fixture_reads_its_own_bucket_properties_alongside_the_running_app(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
+    let fixture = [
+        ("ENDPOINT", "https://fixture-storage:8333"), ("REGION", "us-east-1"), ("BUCKET", "fixture-files"), ("ACCESS_KEY_ID", "fixture-id"),
+        ("SECRET_ACCESS_KEY", "fixture-value"), ("TLS", "true"), ("FORCE_PATH_STYLE", "false"), ("REQUEST_CHECKSUM_CALCULATION", "WHEN_SUPPORTED"),
+    ];
+    let found = ran(language, &stated(PORTFOLIO, "portfolio")?, VARIABLES.into_iter().chain(fixture), read)?;
+    assert_eq!(serde_json::from_str::<Value>(&found)?, json!([
+        "fixture-files", "https://fixture-storage:8333", false, "WHEN_SUPPORTED", true, "portfolio-files"
+    ]), "{language:?}");
     Ok(())
 }
 
@@ -656,7 +745,7 @@ fn csharp_connection_settings_preserve_each_endpoints_address_and_session_semant
             return fields;
         }
         var db = Resources.Load().Db;
-        var local = db with { Tls = false, Url = "postgresql://local@127.0.0.1:5432/portfolio" };
+        var local = db with { Tls = false, Url = "postgresql://local:@127.0.0.1:5432/portfolio" };
         return System.Text.Json.JsonSerializer.Serialize(new[] {
             Keywords(db.ConnectionString), Keywords(db.PoolConnectionString),
             Keywords(db.ReadConnectionString), Keywords(local.ConnectionString),
@@ -665,7 +754,10 @@ fn csharp_connection_settings_preserve_each_endpoints_address_and_session_semant
     let changes = [
         ("ZIRBANA_DB_URL", Some("postgresql://portfolio%40owner:hush%3Adb%3Bpart@primary.example.test:5544/portfolio%2Ddb?options=-c%20search_path%3Dbilling")),
         ("ZIRBANA_DB_POOL_URL", Some("postgresql://pool%2Bclient@pool.example.test:6445/portfolio%2Ddb")),
-        ("ZIRBANA_DB_READ_URL", Some("postgresql://readonly:hush%40read@replica.example.test:5546/portfolio%2Ddb?options=-c%20statement_timeout%3D500")),
+        ("ZIRBANA_DB_READ_URL", Some(concat!(
+            "postgresql://readonly:hush%40read@replica.example.test:5546/portfolio%2Ddb?",
+            "options=-c%20statement_timeout%3D500&sslmode=verify-ca&application_name=reports+jobs%3D%22night%22&channel_binding=require",
+        ))),
         ("ZIRBANA_DB_TLS", Some("true")),
     ];
     let found = ran(Language::CSharp, &stated(PORTFOLIO, "portfolio")?, variables(&changes), READ)?;
@@ -673,8 +765,8 @@ fn csharp_connection_settings_preserve_each_endpoints_address_and_session_semant
         { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db",
             "ssl mode": "VerifyFull", "options": "-c search_path=billing" },
         { "host": "pool.example.test", "port": "6445", "username": "pool+client", "database": "portfolio-db", "ssl mode": "VerifyFull", "no reset on close": "true" },
-        { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "VerifyFull",
-            "options": "-c statement_timeout=500" },
+        { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "VerifyCA",
+            "options": "-c statement_timeout=500", "application name": "reports+jobs=\"night\"", "channel binding": "require" },
         { "host": "127.0.0.1", "port": "5432", "username": "local", "database": "portfolio", "ssl mode": "Disable" }
     ]);
     assert_eq!(serde_json::from_str::<Value>(&found)?, want);

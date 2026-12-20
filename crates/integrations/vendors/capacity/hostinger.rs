@@ -4,29 +4,29 @@ use std::collections::BTreeSet;
 use bytesize::MIB;
 use futures::future;
 use itertools::Itertools;
-use reqwest::{Client, RequestBuilder};
+use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_with::{DefaultOnError, serde_as};
 use zirbana_document::provider::hostinger::Vps;
 
-use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, PriceScope, Storage};
 use crate::account::Provider;
+use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, PriceScope, Storage};
+use crate::compute::hostinger::VpsClient;
 use crate::error::VendorsError;
-use crate::http::{client, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct Plan {
-    id: Option<String>,
-    name: Option<String>,
+#[derive(Debug, Deserialize)]
+pub(crate) struct Plan {
+    pub(crate) id: Option<String>,
+    pub(crate) name: Option<String>,
     metadata: Option<serde_json::Map<String, serde_json::Value>>,
     prices: Option<Vec<CatalogPrice>>,
 }
 
 #[serde_as]
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct CatalogPrice {
     id: Option<String>,
     currency: Option<String>,
@@ -39,7 +39,7 @@ struct CatalogPrice {
 }
 
 #[derive(Deserialize)]
-struct DataCenter {
+pub(crate) struct DataCenter {
     id: NonZero<u64>,
     location: Option<String>,
 }
@@ -65,23 +65,6 @@ impl CatalogPrice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn catalog(http: &Client, token: &str) -> Result<Vec<Plan>, VendorsError> {
-    requested(Provider::Hostinger, http.get("https://developers.hostinger.com/api/billing/v1/catalog").query(&[("category", "VPS")]).bearer_auth(token)).await
-}
-
-pub(crate) async fn identify_plan(request: RequestBuilder, observed: &str) -> Result<String, VendorsError> {
-    requested::<Vec<Plan>>(Provider::Hostinger, request)
-        .await?
-        .into_iter()
-        .filter_map(|plan| {
-            let id = plan.id?;
-            (id == observed || plan.name.as_deref() == Some(observed)).then_some(id)
-        })
-        .unique()
-        .exactly_one()
-        .map_err(|_| VendorsError::MissingOffering { provider: Provider::Hostinger, sku: observed.to_owned(), location: "the VPS billing catalog".to_owned() })
-}
-
 fn plan(items: Vec<Plan>, vps: &Vps) -> Result<Plan, VendorsError> {
     items.into_iter().filter(|plan| plan.id.as_deref() == Some(vps.plan.as_str())).exactly_one().map_err(|_| VendorsError::MissingOffering {
         provider: Provider::Hostinger,
@@ -90,8 +73,8 @@ fn plan(items: Vec<Plan>, vps: &Vps) -> Result<Plan, VendorsError> {
     })
 }
 
-pub(crate) async fn purchase_price(vps: &Vps, price: &str, token: &str) -> Result<Price, VendorsError> {
-    plan(catalog(&client()?, token).await?, vps)?
+pub(crate) async fn purchase_price(vps: &Vps, price: &str, client: &VpsClient) -> Result<Price, VendorsError> {
+    plan(client.catalog().await?, vps)?
         .prices
         .into_iter()
         .flatten()
@@ -102,11 +85,9 @@ pub(crate) async fn purchase_price(vps: &Vps, price: &str, token: &str) -> Resul
         .ok_or_else(|| VendorsError::MissingOffering { provider: Provider::Hostinger, sku: price.to_owned(), location: vps.plan.clone() })
 }
 
-pub async fn observe(vps: &Vps, token: &str) -> Result<Offering, VendorsError> {
+pub(super) async fn observe(vps: &Vps, client: &VpsClient) -> Result<Offering, VendorsError> {
     let provider = Provider::Hostinger;
-    let client = client()?;
-    let centers = requested::<Vec<DataCenter>>(provider, client.get("https://developers.hostinger.com/api/vps/v1/data-centers").bearer_auth(token));
-    let (items, centers) = future::join(catalog(&client, token), centers).await;
+    let (items, centers) = future::join(client.catalog(), client.data_centers()).await;
     let plan = plan(items?, vps)?;
     let place = |id: NonZero<u64>, country, availability| Place { location: Location::DataCenter { country }, id: id.to_string(), availability };
     let listed = |center: &DataCenter| place(center.id, center.location.clone(), Availability::Listed);
@@ -131,11 +112,12 @@ pub async fn observe(vps: &Vps, token: &str) -> Result<Offering, VendorsError> {
     };
     let vcpus = spec("cpus").and_then(|cpus| cpus.try_into().ok());
     let memory_bytes = spec("memory").and_then(|mib| mib.checked_mul(MIB));
+    let architectures = vec![plan.metadata.as_ref().and_then(|metadata| metadata.get("architecture")).and_then(serde_json::Value::as_str).map_or(Arch::Amd64, super::architecture)];
     let storage = spec("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included);
     let unresolved = centers.err().map(|error| error.to_string()).into_iter().collect();
     pricing_unresolved.extend((prices.is_empty() && pricing_unresolved.is_empty()).then(|| "The Hostinger billing catalog did not report a price for this plan".to_owned()));
     Ok(Offering {
-        hardware: Hardware { vcpus, memory_bytes, ..Hardware::default() },
+        hardware: Hardware { vcpus, memory_bytes, architectures, ..Hardware::default() },
         unresolved,
         storage,
         places,

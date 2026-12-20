@@ -11,29 +11,18 @@ use rustix::process::{Gid, getegid, getgroups, getuid};
 use semver::Version;
 use tokio::net::UnixStream;
 use tokio::process::Command;
+use zirbana_document::host::paths::{EngineHome, Location};
 use zirbana_document::local::UserName;
-use zirbana_plan::folder::{EngineHome, Own, kept};
-use zirbana_ssh::connection::Connection;
-use zirbana_ssh::exec::Privilege;
 
 use crate::download::{Packed, fetched, installed};
 use crate::endpoint::SOCKET;
 use crate::error::{DockerError, GroupRefusal};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provision {
-    Install,
-    Start,
-    Join,
-}
-
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const SCRIPT: &str = "https://raw.githubusercontent.com/docker/docker-install/8ad27bd3ac871feabe62f1d926c4067800c1732f/install.sh";
+pub(crate) const SCRIPT: &str = "https://raw.githubusercontent.com/docker/docker-install/8ad27bd3ac871feabe62f1d926c4067800c1732f/install.sh";
 
-pub const SCRIPT_SHA256: [u8; 32] = hex_literal::hex!("77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d");
+pub(crate) const SCRIPT_SHA256: [u8; 32] = hex_literal::hex!("77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d");
 
 pub const RELEASE: Version = Version::new(29, 10, 2);
 
@@ -50,12 +39,15 @@ pub struct Account {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn login(passwd: &str, uid: u32) -> Option<Account> {
-    passwd
-        .lines()
-        .filter_map(|line| line.split(':').next_chunk().ok())
-        .filter(|[_, _, id]| id.parse() == Ok(uid))
-        .find_map(|[name, _, _]| name.parse::<UserName>().ok().map(|name| Account { name, uid }))
+pub fn login(passwd: &str, uid: u32) -> Option<Account> { account(passwd, uid).map(|(user, _)| user) }
+
+fn account(passwd: &str, uid: u32) -> Option<(Account, Option<u32>)> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let [name, _, id] = fields.next_chunk().ok()?;
+        (id.parse() == Ok(uid)).then_some(())?;
+        Some((Account { name: name.parse::<UserName>().ok()?, uid }, fields.next().and_then(|gid| gid.parse().ok())))
+    })
 }
 
 #[must_use]
@@ -67,9 +59,16 @@ pub fn installing(script: &Path, user: &Account, terminal: bool) -> NEVec<NEVec<
 }
 
 pub fn regrouped(groups: &str, user: &Account, held: &[u32], path: Option<&OsStr>, invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<process::Command, GroupRefusal> {
+    group_command(groups, user, None, held, path, invocation)
+}
+
+fn group_command(groups: &str, user: &Account, primary: Option<u32>, held: &[u32], path: Option<&OsStr>, invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<process::Command, GroupRefusal> {
     const RERUN: &str = "ZIRBANA_RERUN";
     let listed = groups.lines().find_map(|line| match line.split(':').next_chunk().ok()? {
-        [GROUP, _, id, members] if members.split(',').any(|member| member == user.name.as_ref()) => Some(id.parse::<u32>()),
+        [GROUP, _, id, members] => {
+            let id = id.parse::<u32>();
+            (id.as_ref().ok() == primary.as_ref() && primary.is_some() || members.split(',').any(|member| member == user.name.as_ref())).then_some(id)
+        }
         [_, _, _, _] => None,
     });
     match listed.transpose()? {
@@ -92,8 +91,8 @@ pub fn regrouped(groups: &str, user: &Account, held: &[u32], path: Option<&OsStr
 pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Command>, DockerError> {
     let user = async || {
         let uid = getuid().as_raw();
-        let passwd = fs_err::tokio::read_to_string("/etc/passwd").await?;
-        login(&passwd, uid).ok_or(DockerError::Nameless { uid })
+        let passwd = identity("passwd", &uid.to_string()).await?;
+        account(&String::from_utf8_lossy(&passwd), uid).ok_or(DockerError::Nameless { uid })
     };
     let unit = async || -> Result<bool, DockerError> {
         let mut show = Command::new("systemctl");
@@ -114,12 +113,12 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
             let terminal = io::stdin().is_terminal();
             let steps = match unit().await? {
                 true => {
-                    let [enable, now, unit] = ["enable", "--now", "docker.socket"].map(OsString::from);
-                    let action = nev![OsString::from("systemctl"), enable, now, unit];
+                    let [enable, now, socket_unit] = ["enable", "--now", "docker.socket"].map(OsString::from);
+                    let action = nev![OsString::from("systemctl"), enable, now, socket_unit];
                     nev![raised(action, getuid().as_raw(), terminal)]
                 }
                 false if absent.kind() == ErrorKind::NotFound => {
-                    let (script, account) = (kept(EngineHome::User(home), Own::Install), user().await?);
+                    let (script, account) = (EngineHome::User(home).path(Location::Install), user().await?.0);
                     installed(SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() }).await?;
                     installing(&script, &account, terminal)
                 }
@@ -133,11 +132,13 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
     match connected {
         Ok(_) => Ok(None),
         Err(refused) if refused.kind() == ErrorKind::PermissionDenied => {
-            let (account, groups) = (user().await?, fs_err::tokio::read_to_string("/etc/group").await?);
+            let (login, groups) = futures::join!(user(), identity("group", GROUP));
+            let ((account, primary), groups) = (login?, groups?);
             let held = iter::chain([getegid()], getgroups().map_err(io::Error::from)?).map(Gid::as_raw).collect::<Vec<_>>();
             #[expect(clippy::disallowed_methods, reason = "A run again under `sg` takes every argument and the `PATH` this process was given, which no parser writes back")]
             let (invocation, path) = (iter::chain([env::current_exe()?.into_os_string()], env::args_os().skip(1)), env::var_os("PATH"));
-            let again = regrouped(&groups, &account, &held, path.as_deref(), invocation).map_err(|source| DockerError::Denied { socket: socket.to_owned(), source })?;
+            let again =
+                group_command(&String::from_utf8_lossy(&groups), &account, primary, &held, path.as_deref(), invocation).map_err(|source| DockerError::Denied { socket: socket.to_owned(), source })?;
             Ok(Some(again))
         }
         Err(stopped) if matches!(stopped.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => Err(DockerError::Stopped { socket: socket.to_owned() }),
@@ -157,20 +158,19 @@ async fn run(step: NEVec<OsString>) -> Result<(), DockerError> {
     let mut run = Command::new(program);
     run.args(words).kill_on_drop(true);
     let command = format!("{:?}", run.as_std());
-    let status = run.status().await.map_err(|source| DockerError::Unrun { command: command.clone(), source })?;
-    status.success().ok_or_else(|| DockerError::ended(command, status, &[]))
+    let output = run.output().await.map_err(|source| DockerError::Unrun { command: command.clone(), source })?;
+    output.status.success().ok_or_else(|| DockerError::ended(command, output.status, &output.stderr))
 }
 
-pub async fn provisioned(machine: Connection, provision: Provision) -> Result<Connection, DockerError> {
-    let release = RELEASE.to_string();
-    let (words, script): (&[&str], _) = match provision {
-        Provision::Install => (&["sh", "-s", "--", "--version", release.as_str()], fetched(SCRIPT, SCRIPT_SHA256).await?),
-        Provision::Start => (&["systemctl", "enable", "--now", "docker.service"], Vec::new()),
-        Provision::Join => (&["usermod", "-aG", GROUP, machine.user()], Vec::new()),
-    };
-    machine.exec(words.iter().copied(), &script, Privilege::Root).await?;
-    match provision {
-        Provision::Join => Ok(machine.reconnect().await?),
-        Provision::Install | Provision::Start => Ok(machine),
+async fn identity(database: &str, key: &str) -> Result<Vec<u8>, DockerError> {
+    let mut lookup = Command::new("getent");
+    lookup.args([database, key]).kill_on_drop(true);
+    let command = format!("{:?}", lookup.as_std());
+    let output = lookup.output().await.map_err(|source| DockerError::Unrun { command: command.clone(), source })?;
+    match output.status.code() {
+        Some(0 | 2) => Ok(output.stdout),
+        _ => Err(DockerError::ended(command, output.status, &output.stderr)),
     }
 }
+
+pub async fn installer_script() -> Result<Vec<u8>, DockerError> { fetched(SCRIPT, SCRIPT_SHA256).await }

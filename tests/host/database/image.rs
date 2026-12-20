@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana_docker::container::{Gate, Wanted};
 use zirbana_docker::endpoint::Docker;
@@ -42,7 +41,7 @@ async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queri
     let cleanup = Cleanup::containers(&docker, vec![server.clone()]);
     let trial = Project::Fixture { label: server.parse().map_err(io::Error::other)?, home: None, scope: None };
     let seen = async {
-        acquire(&docker, &wanted).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|first, _| first)))?;
+        acquire(&docker, &wanted).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
         let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
         let member = form(Category::RelationalDatabase, Member::Postgres).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
         let mut laid = member.services(&instance, ServiceMode::Deployed, &secrets).map_err(|missing| io::Error::other(format!("the form lacks {missing:?}")))?;
@@ -63,33 +62,39 @@ async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queri
             Ready::Notify => None,
         };
         let made = Wanted { name: server.clone(), body, started: true, gate, image: wanted.selector(), uploads: database.uploads.clone() };
-        Box::pin(changed(&docker, Change::Create(Box::new(made)))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|first, _| first)))?;
-        let offered = psql(&docker, &server, "postgres", &["SELECT name FROM pg_available_extensions ORDER BY name"]).await?;
-        let statements = offered.lines().map(|name| format!("CREATE EXTENSION IF NOT EXISTS \"{}\" CASCADE", name.replace('"', "\"\""))).collect::<Vec<_>>();
+        Box::pin(changed(&docker, Change::Create(Box::new(made)))).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
+        let offered = psql(&docker, &server, "postgres", &["SELECT name, default_version FROM pg_available_extensions ORDER BY name"]).await?;
+        let names = offered
+            .lines()
+            .map(|row| row.split_once('|').map(|(name, _)| name.to_owned()).ok_or_else(|| io::Error::other(format!("no extension version in {row:?}"))))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let statements = names.iter().map(|name| format!("CREATE EXTENSION IF NOT EXISTS \"{}\" CASCADE", name.replace('"', "\"\""))).collect::<Vec<_>>();
         psql(&docker, &server, "postgres", &["CREATE DATABASE extensions TEMPLATE template0"]).await?;
         psql(&docker, &server, "extensions", &statements.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        let created = psql(&docker, &server, "extensions", &["SELECT extname FROM pg_extension ORDER BY extname"]).await?;
+        let created = psql(&docker, &server, "extensions", &["SELECT extname, extversion FROM pg_extension ORDER BY extname"]).await?;
+        let isolated = psql(&docker, &server, "postgres", &["SELECT extname FROM pg_extension ORDER BY extname"]).await?;
         let evidence = psql(
             &docker,
             &server,
             "extensions",
             &[
-                "SELECT current_setting('server_version_num')::int / 10000, ST_Distance(ST_MakePoint(1,2), ST_MakePoint(4,6)), '[2,3]'::vector <-> '[2,8]'::vector",
+                "SELECT current_setting('server_version_num')::int / 10000, ST_Distance(ST_MakePoint(1,2), ST_MakePoint(4,6)), '[2,3]'::vector <-> '[2,10]'::vector",
                 "SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%ST_Distance%'",
             ],
         )
         .await?;
-        Ok::<_, Box<dyn Error>>((offered, created, evidence))
+        Ok::<_, Box<dyn Error>>((names, offered, created, isolated, evidence))
     }
     .await;
     let cleaned = cleanup.closed().await;
-    let (offered, created, evidence) = seen?;
+    let (names, offered, created, isolated, evidence) = seen?;
     cleaned?;
-    let bundled = BTreeSet::from(["h3", "pg_jsonschema", "hypopg", "pg_cron", "pg_hint_plan", "pg_ivm", "pg_partman", "pg_repack", "pg_textsearch", "pgaudit", "pgmq", "pgtap", "postgis", "vector"]);
-    let offered = offered.lines().collect::<BTreeSet<_>>();
-    assert_eq!(offered.len(), 99);
-    assert!(bundled.is_subset(&offered), "the PostgreSQL image offers its bundled extensions");
-    assert_eq!(created.lines().collect::<BTreeSet<_>>(), offered, "one database loads every offered extension together");
-    assert_eq!(evidence.lines().collect::<Vec<_>>(), ["19|5|5", "1"]);
+    let spatial = ["h3", "h3_postgis", "pointcloud", "pointcloud_postgis", "postgis", "postgis_raster", "postgis_sfcgal", "postgis_topology", "pgrouting"];
+    let common = ["pg_jsonschema", "hypopg", "pg_cron", "pg_hint_plan", "pg_ivm", "pg_partman", "pg_repack", "pg_textsearch", "pgaudit", "pgmq", "pgtap", "vector"];
+    assert_eq!(names.len(), 99);
+    assert!(spatial.into_iter().chain(common).all(|name| names.contains(name)), "the image offers all nine spatial extensions alongside the shared packages");
+    assert_eq!(created, offered, "one database loads every offered extension at its advertised default version");
+    assert_eq!(isolated.lines().collect::<Vec<_>>(), ["plpgsql"], "installing the extensions leaves the neighboring database's catalog at its image default");
+    assert_eq!(evidence.lines().collect::<Vec<_>>(), ["19|5|7", "1"]);
     Ok(())
 }

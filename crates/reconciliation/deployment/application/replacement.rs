@@ -11,14 +11,14 @@ use futures::{StreamExt, stream};
 use nonempty_collections::{NEVec, nev};
 use zirbana_docker::container::Wanted;
 use zirbana_docker::endpoint::Docker;
-use zirbana_docker::error::{DockerError, Held, Holder};
+use zirbana_docker::{DockerError, Held, Holder};
 use zirbana_docker::project::{Label, Project, belongs, labelled, labels};
 use zirbana_docker::readiness::ready_existing;
-use zirbana_docker::replacement::{can_overlap, can_stage, replacement_body};
-use zirbana_docker::rollout::{create, discarded, gone, inspect_container};
-use zirbana_plan::folder::OWN;
+use zirbana_docker::replacement::{can_overlap, can_stage, renamed};
+use zirbana_docker::rollout::{discarded, gone, inspect_container, retired};
+use zirbana_document::host::paths::RESOURCE_PREFIX;
 
-use crate::error::DeploymentError;
+use crate::DeploymentError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -30,7 +30,7 @@ pub(super) struct Stored {
 impl Stored {
     pub(super) fn mounted(project: &Project, application: &str, container: &str, target: &str) -> Result<(Self, Mount), DeploymentError> {
         let id = super::fingerprint(&(container, target, Option::<&str>::None))?;
-        let name = format!("{OWN}{id}");
+        let name = format!("{RESOURCE_PREFIX}{id}");
         let mut ownership = labels(project);
         ownership.extend([(Label::Application.to_string(), application.to_owned()), (Label::Name.to_string(), container.to_owned())]);
         let storage = Self { name, labels: ownership };
@@ -70,7 +70,7 @@ const RETAINED: &str = "release.";
 impl Replacement {
     pub(super) fn new(name: &str) -> Result<Self, DeploymentError> { Ok(Self::at(&super::fingerprint(&name)?)) }
 
-    fn at(key: &str) -> Self { Self { incoming: format!("{OWN}{INCOMING}{key}"), previous: format!("{OWN}{PREVIOUS}{key}") } }
+    fn at(key: &str) -> Self { Self { incoming: format!("{RESOURCE_PREFIX}{INCOMING}{key}"), previous: format!("{RESOURCE_PREFIX}{PREVIOUS}{key}") } }
 
     pub(super) async fn current(&self, docker: &Docker, desired: &Wanted, reusable: impl Fn(&ContainerInspectResponse) -> bool) -> Result<Option<ContainerInspectResponse>, DockerError> {
         let observed = self.owned(docker, &desired.name, desired).await?;
@@ -112,14 +112,14 @@ impl Replacement {
         let live = previous.as_ref().is_some_and(running);
         let mounts = previous.as_ref().and_then(|container| container.mounts.as_deref()).unwrap_or_default();
         let same_process = previous.as_ref().is_some_and(|container| canonical(container.config.as_ref().and_then(|config| config.labels.as_ref())).as_deref() == Some(desired.name.as_str()));
-        let mut staged = replacement_body(docker, desired, if same_process { mounts } else { &[] }).await?;
-        let overlap = previous.as_ref().is_some_and(|held| can_stage(&staged, held));
+        let mut staged = zirbana_docker::replacement::prepare(docker, desired, if same_process { mounts } else { &[] }).await?;
+        let overlap = previous.as_ref().is_some_and(|held| can_stage(&staged.body, held));
         let old = previous.map(|container| identified(container, &desired.name)).transpose()?;
-        staged.host_config.iter_mut().for_each(|config| config.restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }));
-        for endpoint in staged.networking_config.iter_mut().flat_map(|net| net.endpoints_config.iter_mut()).flat_map(HashMap::values_mut) {
+        staged.body.host_config.iter_mut().for_each(|config| config.restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }));
+        for endpoint in staged.body.networking_config.iter_mut().flat_map(|net| net.endpoints_config.iter_mut()).flat_map(HashMap::values_mut) {
             endpoint.aliases = None;
         }
-        let candidate = create(docker, &self.incoming, *staged).await?;
+        let candidate = staged.create(docker, &self.incoming).await?;
         prepare(&candidate).await?;
         if let Some(id) = old.as_deref().filter(|_| !overlap) {
             if live {
@@ -167,10 +167,7 @@ impl Replacement {
             && session_scope(actual, expected)
             && application(expected).is_some_and(|app| application(actual) == Some(app))
             && canonical(actual).is_some();
-        match owned {
-            true => identified(previous, &self.previous).map(Some),
-            false => Err(DockerError::Held(nev![Held { name: self.previous.clone(), holder: Holder::Container(previous.id) }])),
-        }
+        if owned { identified(previous, &self.previous).map(Some) } else { Err(DockerError::Held(nev![Held { name: self.previous.clone(), holder: Holder::Container(previous.id) }])) }
     }
 
     pub(super) async fn reversed(&self, docker: &Docker, desired: &Wanted, activated: Option<&str>, once: bool) -> Result<(), DockerError> {
@@ -299,10 +296,10 @@ pub(crate) async fn restage(docker: &Docker, current: Option<&ContainerInspectRe
     }
 }
 
-fn retained_name(id: &str) -> String { format!("{OWN}{RETAINED}{id}") }
+fn retained_name(id: &str) -> String { format!("{RESOURCE_PREFIX}{RETAINED}{id}") }
 
 pub(super) fn retained(container: &ContainerSummary) -> bool {
-    container.names.iter().flatten().any(|name| name.trim_start_matches('/').strip_prefix(OWN).is_some_and(|name| name.starts_with(RETAINED)))
+    container.names.iter().flatten().any(|name| name.trim_start_matches('/').strip_prefix(RESOURCE_PREFIX).is_some_and(|name| name.starts_with(RETAINED)))
 }
 
 pub(super) async fn listed(docker: &Docker, project: &Project, scope: Option<&HashMap<String, String>>) -> Result<Vec<ContainerSummary>, DockerError> {
@@ -324,7 +321,7 @@ pub(super) async fn recovering(docker: &Docker, project: &Project, scope: Option
     let slots = physical
         .keys()
         .filter_map(|name| {
-            let stage = name.strip_prefix(OWN)?;
+            let stage = name.strip_prefix(RESOURCE_PREFIX)?;
             stage.strip_prefix(INCOMING).or_else(|| stage.strip_prefix(PREVIOUS))
         })
         .collect::<BTreeSet<_>>();
@@ -417,10 +414,10 @@ fn application(labels: Option<&HashMap<String, String>>) -> Option<&str> { label
 
 fn canonical(labels: Option<&HashMap<String, String>>) -> Option<Cow<'_, str>> {
     let name = labelled(labels, Label::Name)?;
-    if labelled(labels, Label::Session).is_some() && !name.starts_with(OWN) {
+    if labelled(labels, Label::Session).is_some() && !name.starts_with(RESOURCE_PREFIX) {
         let project = labelled(labels, Label::Project)?;
         let process = labelled(labels, Label::Application)?;
-        Some(Cow::Owned(format!("{OWN}{project}.app.{process}")))
+        Some(Cow::Owned(format!("{RESOURCE_PREFIX}{project}.app.{process}")))
     } else {
         Some(Cow::Borrowed(name))
     }
@@ -444,20 +441,3 @@ fn successful_task(container: &ContainerInspectResponse) -> bool {
 }
 
 fn identified(container: ContainerInspectResponse, name: &str) -> Result<String, DockerError> { container.id.ok_or_else(|| DockerError::Unanswered { subject: name.to_owned() }) }
-
-pub(crate) async fn renamed(docker: &Docker, id: &str, name: &str) -> Result<(), DockerError> {
-    match docker.rename_container(id, bollard::query_parameters::RenameContainerOptions { name: name.to_owned() }).await {
-        Ok(()) => Ok(()),
-        Err(_)
-            if inspect_container(docker, id)
-                .await
-                .is_ok_and(|held| held.is_some_and(|held| held.id.as_deref() == Some(id) && held.name.as_deref().is_some_and(|actual| actual.trim_start_matches('/') == name))) =>
-            Ok(()),
-        Err(source) => Err(source.into()),
-    }
-}
-
-pub(super) async fn retired(docker: &Docker, id: &str) -> Result<(), DockerError> {
-    gone(docker.stop_container(id, None).await)?;
-    discarded(docker, id).await
-}

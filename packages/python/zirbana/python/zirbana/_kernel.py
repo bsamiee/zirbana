@@ -6,7 +6,7 @@ from functools import reduce
 import os
 from pathlib import Path, PurePath
 import traceback
-from typing import Any, cast, Protocol
+from typing import Any, cast, Protocol, TypeIs
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -122,7 +122,10 @@ def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], 
 
 
 def project[Wire](values: Mapping[str, Wire | Row[Wire]], /) -> Mapping[str, Wire]:
-    return frozendict((key, value.reference if isinstance(value, Row) else value) for key, value in values.items())
+    def attached(value: Wire | Row[Wire]) -> TypeIs[Row[Wire]]:
+        return isinstance(value, Row)
+
+    return frozendict((key, value.reference if attached(value) else value) for key, value in values.items())
 
 
 def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> object:

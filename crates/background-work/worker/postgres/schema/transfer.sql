@@ -16,16 +16,23 @@ declare
 begin
     if exists (select from zirbana.outbox o where o.queue in (select json_array_elements_text(take.homed->'queues')) and o.accepted > (take.homed->>'accepted')::bigint
                and o.parked_at is null) then
-        return envelope;
+        return json_build_object('origin', envelope->'origin', 'until', until, 'regressed', true, 'rows', '[]'::json);
     end if;
-    for sent in with ready as (
-                    select o.position, o.id, o.queue, q.stream, o.message, o.headers, o.key, o.event, o.delay, o.sent_at, o.digest,
-                           row_number() over (partition by o.queue order by o.position) as turn,
-                           dense_rank() over (order by o.queue) - 1 as route
-                    from zirbana.outbox o join zirbana.queue q on q.name = o.queue
-                    where o.acked_at is null and o.parked_at is null and o.queue in (select json_array_elements_text(take.homed->'queues'))
-                ), ranked as (select r.*, max(r.route) over () + 1 as routes from ready r)
-                select r.* from ranked r
+    for sent in with routes as (
+                    select q.name, q.stream, row_number() over (order by q.name) - 1 as route, count(*) over () as routes
+                    from zirbana.queue q
+                    where q.name in (select json_array_elements_text(take.homed->'queues'))
+                      and exists (select from zirbana.outbox o where o.queue = q.name and o.acked_at is null and o.parked_at is null)
+                ), ready as (
+                    select o.*, q.stream, q.route, q.routes, row_number() over (partition by q.name order by o.position) as turn
+                    from routes q
+                    cross join lateral (
+                        select o.position, o.id, o.queue, o.message, o.headers, o.key, o.event, o.delay, o.sent_at, o.digest
+                        from zirbana.outbox o where o.queue = q.name and o.acked_at is null and o.parked_at is null
+                        order by o.position limit greatest(1, budget / q.routes / pg_column_size('00000000-0000-0000-0000-000000000000'::uuid))
+                    ) o
+                )
+                select r.* from ready r
                 order by r.turn, (r.route + r.routes - (take.homed->>'accepted')::bigint % r.routes) % r.routes loop
         built := json_build_object('id', sent.id, 'queue', sent.queue, 'stream', sent.stream, 'message', sent.message, 'headers', sent.headers::jsonb, 'key', sent.key,
                                    'event', sent.event, 'delay', sent.delay, 'sent_at', sent.sent_at, 'digest', encode(sent.digest, 'hex'), 'sequence', sent.position);

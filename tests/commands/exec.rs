@@ -82,36 +82,36 @@ async fn exec_forwards_an_interrupt_sent_only_to_the_controller() -> io::Result<
 // --- [OUTPUT] --------------------------------------------------------------------------
 
 #[test]
-fn exec_preserves_each_terminal_stream_and_the_controllers_process_group() -> io::Result<()> {
+fn exec_preserves_terminal_bytes_and_the_controllers_process_group() -> io::Result<()> {
     let root = Project::new(DEFINITION)?;
-    let script = "test -t 1 && test -t 2 || exit 15; printf 'stdout\\n'; printf 'stderr\\n' >&2; ps -o pgid= -p $$; ps -o pgid= -p \"$PPID\"";
-    let output = Process::captured(&mut shell(&root, script))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut command_groups = stdout.split_inclusive('\n').skip(1).map(|line| line.trim().parse::<i32>());
-    let group = command_groups.next().transpose().map_err(io::Error::other)?.ok_or(ErrorKind::UnexpectedEof)?;
-    let parent_group = command_groups.next().transpose().map_err(io::Error::other)?;
+    let script = "test -t 1 && test -t 2 || exit 15; printf 'stdout\\377\\n'; printf 'stderr\\001\\n' >&2; ps -o pgid= -p $$; ps -o pgid= -p \"$PPID\"";
+    let mut controller = Process::start(&mut shell(&root, script), Some(tempfile::tempfile()?))?;
+    let group = controller.child.id();
+    let output = controller.output()?;
+    let (stdout, groups) = output.stdout.split_at(output.stdout.iter().position(|&byte| byte == b'\n').ok_or(ErrorKind::InvalidData)? + 1);
+    let groups = str::from_utf8(groups).map_err(io::Error::other)?.split_ascii_whitespace().map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
     assert_eq!(
-        (output.status.code(), stdout.split_inclusive('\n').next(), output.stderr.as_slice(), parent_group, command_groups.next().is_none()),
-        (Some(0), Some("stdout\n"), b"stderr\n".as_slice(), Some(group), true),
-        "exact stream boundaries, raw newlines, and positive process group: {stdout}"
+        (output.status.code(), stdout, output.stderr.as_slice(), groups.as_slice()),
+        (Some(0), b"stdout\xff\n".as_slice(), b"stderr\x01\n".as_slice(), &[group, group][..]),
+        "each stream retains its bytes and both programs belong to the group started by the test"
     );
-    assert!(group > 0, "{stdout}");
     Ok(())
 }
 
 #[test]
-fn exec_drains_the_foreground_output_even_while_a_descendant_writes_to_its_terminal() -> io::Result<()> {
+fn exec_drains_foreground_output_before_a_descendant_closes_its_terminal() -> io::Result<()> {
     let root = Project::new(DEFINITION)?;
     let script = concat!(
-        "mkfifo ready || exit 16; yes stdout | head -n 140003; yes stderr | head -n 110007 >&2; ",
-        "(printf 'background\\n'; printf 'ready\\n' > ready; while :; do printf 'background\\n' || exit; done) & ",
+        "mkfifo ready release || exit 16; yes stdout | head -n 140003; yes stderr | head -n 110007 >&2; ",
+        "(printf 'background\\n'; printf 'ready\\n' > ready; read -r done < release) & ",
         "read -r started < ready; exit 5"
     );
     let output = Process::captured(&mut shell(&root, script))?;
     assert_eq!(output.status.code(), Some(5), "the foreground exit reaches the caller");
-    let expected = b"stdout\n".repeat(140_003);
+    let mut expected = b"stdout\n".repeat(140_003);
+    expected.extend_from_slice(b"background\n");
     assert!(
-        output.stdout.strip_prefix(expected.as_slice()).is_some_and(|tail| tail.starts_with(b"background\n")) && output.stderr == b"stderr\n".repeat(110_007),
+        output.stdout == expected && output.stderr == b"stderr\n".repeat(110_007),
         "the two exact streams survive the foreground exit, received {} stdout / {} stderr bytes",
         output.stdout.len(),
         output.stderr.len()
@@ -148,7 +148,9 @@ fn exec_keeps_the_childs_status_and_reports_a_non_pipe_write_failure() -> io::Re
     let output = Process::start(capped.stdout(file.try_clone()?), None)?.output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(3), "{stderr}");
-    assert!(file.metadata()?.len() > 0 && stderr.contains("drained\n") && stderr.contains("relay the command's output to the caller") && stderr.contains("File too large"), "{stderr}");
+    let retained = file.metadata()?.len();
+    assert!(retained > 0 && retained < 300_000 * 5, "the process crossed the shell's file size limit at {retained} bytes");
+    assert!(stderr.contains("drained\n") && stderr.contains("could not drain pseudoterminal output") && stderr.contains("File too large"), "{stderr}");
     Ok(())
 }
 

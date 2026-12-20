@@ -4,7 +4,10 @@ declare
 begin
     select * into met from zirbana.op o where o.job = got.id and o.ordinal = got.replayed + 1;
     if found and (met.kind <> recorded.kind or met.name <> recorded.name) then
-        raise exception 'job % meets % %, where its run recorded % %', got.id, recorded.kind, recorded.name, met.kind, met.name using errcode = 'ZW004';
+        raise exception 'job % meets % %, where its run recorded % %', got.id, recorded.kind, recorded.name, met.kind, met.name
+            using errcode = 'ZW004',
+                  detail = jsonb_build_object('recorded', jsonb_build_object('kind', met.kind, 'name', met.name),
+                                              'met', jsonb_build_object('kind', recorded.kind, 'name', recorded.name))::text;
     end if;
     return met;
 end $$;
@@ -58,7 +61,8 @@ end $$;
 
 create or replace function zirbana.wait(id uuid, delivery uuid, name text, timeout interval) returns jsonb language plpgsql as $$
 declare
-    got zirbana.job := zirbana.hold(wait.id, wait.delivery);
+    owning text := (select j.queue from zirbana.job j where j.id = wait.id);
+    got zirbana.job;
     met zirbana.op;
     due timestamptz;
     emitted zirbana.event;
@@ -67,13 +71,14 @@ begin
     if wait.timeout is null then
         raise exception 'wait % of job % states no timeout', wait.name, wait.id using errcode = 'null_value_not_allowed';
     end if;
+    perform pg_advisory_xact_lock(hashtextextended(jsonb_build_array(owning, wait.name)::text, 0));
+    got := zirbana.hold(wait.id, wait.delivery);
     met := zirbana.recorded(got, 'wait', wait.name);
     perform zirbana.mark(wait.id, got.replayed + 1);
     if met.phase = 'completed' then
         update zirbana.job j set replayed = got.replayed + 1 where j.id = wait.id;
         return met.outcome;
     end if;
-    perform pg_advisory_xact_lock(hashtextextended(jsonb_build_array(got.queue, wait.name)::text, 0));
     due := coalesce(met.deadline, clock_timestamp() + wait.timeout);
     select * into emitted from zirbana.event e where e.queue = got.queue and e.name = wait.name;
     outcome := case when emitted.name is not null and emitted.at <= due then jsonb_build_object('event', emitted.payload)
@@ -98,6 +103,9 @@ begin
         where o.job = j.id and o.kind = 'wait' and o.phase = 'pending' and o.name = emitted.name
           and j.queue = emitted.queue and j.state = 'waiting' and j.delivery is null;
     get diagnostics woken = row_count;
+    if woken > 0 then
+        perform zirbana.notify();
+    end if;
     return woken;
 end $$;
 

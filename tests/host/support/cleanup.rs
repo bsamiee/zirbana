@@ -7,10 +7,10 @@ use std::io::{self, Write};
 use bollard::errors::Error;
 use bollard::query_parameters::{ListContainersOptions, ListImagesOptions, ListNetworksOptions, ListVolumesOptions, RemoveImageOptions, RemoveVolumeOptions};
 use tokio::time::timeout;
-use zirbana_docker::endpoint::{Docker, Reach, dialed, reached};
-use zirbana_docker::error::DockerError;
+use zirbana_docker::endpoint::{Docker, Reach};
+use zirbana_docker::DockerError;
 use zirbana_docker::project::{Label, labelled};
-use zirbana_docker::rollout::{discarded, gone};
+use zirbana_docker::rollout::{discarded, gone, warned};
 
 use super::{Failure, completed, failures};
 
@@ -19,24 +19,32 @@ use super::{Failure, completed, failures};
 pub(crate) struct Cleanup(DropGuard<(Docker, Scope), fn((Docker, Scope))>);
 
 enum Scope {
-    Named { containers: Vec<String>, networks: Vec<String>, volumes: Vec<String>, images: Vec<String> },
+    Named(Objects),
     Labelled { label: Label, value: String, images: Option<String> },
+}
+
+#[derive(Default)]
+struct Objects {
+    containers: Vec<String>,
+    networks: Vec<String>,
+    volumes: Vec<String>,
+    images: Vec<String>,
 }
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
 impl Cleanup {
-    pub(crate) fn containers(docker: &Docker, containers: Vec<String>) -> Self { Self::objects(docker, containers, Vec::new()) }
+    pub(crate) fn containers(docker: &Docker, containers: Vec<String>) -> Self { Self::named(docker, containers, Vec::new(), Vec::new(), Vec::new()) }
 
-    pub(crate) fn images(docker: &Docker, images: Vec<String>) -> Self { Self::objects(docker, Vec::new(), images) }
-
-    pub(crate) fn objects(docker: &Docker, containers: Vec<String>, images: Vec<String>) -> Self { Self::named(docker, containers, Vec::new(), Vec::new(), images) }
+    pub(crate) fn images(docker: &Docker, images: Vec<String>) -> Self { Self::named(docker, Vec::new(), Vec::new(), Vec::new(), images) }
 
     pub(crate) fn named(docker: &Docker, containers: Vec<String>, networks: Vec<String>, volumes: Vec<String>, images: Vec<String>) -> Self {
-        Self(DropGuard::new((docker.clone(), Scope::Named { containers, networks, volumes, images }), reconcile))
+        Self(DropGuard::new((docker.clone(), Scope::Named(Objects { containers, networks, volumes, images })), reconcile))
     }
 
     pub(crate) fn labelled(docker: &Docker, label: Label, value: String, images: Option<String>) -> Self { Self(DropGuard::new((docker.clone(), Scope::Labelled { label, value, images }), reconcile)) }
+
+    pub(super) fn acquired_container(&mut self, id: String) { self.0.1 = Scope::Named(Objects { containers: vec![id], ..Objects::default() }); }
 
     pub(crate) async fn closed(self) -> io::Result<()> {
         let (docker, scope) = &*self.0;
@@ -51,10 +59,11 @@ fn reconcile((docker, scope): (Docker, Scope)) {
         .spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
                 let connect = async {
-                    match docker.reach() {
-                        Reach::Socket(socket) | Reach::Guest { socket, .. } => reached(socket),
-                        Reach::Machine(original) => dialed(&original.reconnect().await?),
-                    }
+                    let reach = match docker.reach() {
+                        Reach::Machine(original) => Reach::Machine(original.reconnect().await?),
+                        local => local.clone(),
+                    };
+                    Docker::connect(reach)
                 };
                 let docker = timeout(DEADLINE, connect).await?.map_err(io::Error::other)?;
                 released(&docker, &scope).await
@@ -72,25 +81,28 @@ fn reconcile((docker, scope): (Docker, Scope)) {
 // --- [RELEASE] -------------------------------------------------------------------------
 
 async fn released(docker: &Docker, scope: &Scope) -> io::Result<()> {
-    let containers = async |names| remove("container", names, async |id| discarded(docker, id).await).await;
+    let remove_containers = async |names| remove("container", names, async |id| discarded(docker, id).await).await;
     let (containers, networks, volumes, images) = match scope {
-        Scope::Named { containers: ids, networks, volumes, images } => {
-            let [ids, networks, volumes, images] = [ids, networks, volumes, images].map(|names| Ok(Cow::Borrowed(names.as_slice())));
-            (containers(ids).await, networks, volumes, images)
+        Scope::Named(Objects { containers, networks, volumes, images }) => {
+            let [containers, networks, volumes, images] = [containers, networks, volumes, images].map(|names| Ok(Cow::Borrowed(names.as_slice())));
+            (remove_containers(containers).await, networks, volumes, images)
         }
         Scope::Labelled { label, value, images } => {
-            let filters = || Some([("label".to_owned(), vec![format!("{label}={value}")])].into());
+            let filters = Some(HashMap::from([("label".to_owned(), vec![format!("{label}={value}")])]));
             let owns = |held: Option<&HashMap<String, String>>| labelled(held, *label) == Some(value.as_str());
-            let ids = listed(docker.list_containers(Some(ListContainersOptions { all: true, filters: filters(), ..ListContainersOptions::default() })), |containers| {
-                containers.into_iter().filter(|container| owns(container.labels.as_ref())).filter_map(|container| container.id).collect()
-            })
-            .await;
-            let containers = containers(ids).await;
-            let (networks, volumes, images) = tokio::join!(
-                listed(docker.list_networks(Some(ListNetworksOptions { filters: filters() })), |networks| {
+            tokio::join!(
+                async {
+                    let ids = listed(docker.list_containers(Some(ListContainersOptions { all: true, filters: filters.clone(), ..ListContainersOptions::default() })), |containers| {
+                        containers.into_iter().filter(|container| owns(container.labels.as_ref())).filter_map(|container| container.id).collect()
+                    })
+                    .await;
+                    remove_containers(ids).await
+                },
+                listed(docker.list_networks(Some(ListNetworksOptions { filters: filters.clone() })), |networks| {
                     networks.into_iter().filter(|network| owns(network.labels.as_ref())).filter_map(|network| network.id).collect()
                 }),
-                listed(docker.list_volumes(Some(ListVolumesOptions { filters: filters() })), |volumes| {
+                listed(docker.list_volumes(Some(ListVolumesOptions { filters: filters.clone() })), |volumes| {
+                    warned("fixture volumes", volumes.warnings.into_iter().flatten());
                     volumes.volumes.into_iter().flatten().filter(|volume| owns(Some(&volume.labels))).map(|volume| volume.name).collect()
                 }),
                 async {
@@ -105,14 +117,24 @@ async fn released(docker: &Docker, scope: &Scope) -> io::Result<()> {
                         None => Ok(Cow::Borrowed(&[][..])),
                     }
                 }
-            );
-            (containers, networks, volumes, images)
+            )
         }
     };
+    let remove_volume = async |name: &str| {
+        let owned = match scope {
+            Scope::Labelled { label, value, .. } => gone(docker.inspect_volume(name).await)?.is_some_and(|volume| labelled(Some(&volume.labels), *label) == Some(value.as_str())),
+            Scope::Named(_) => true,
+        };
+        match owned {
+            true => gone(docker.remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop),
+            false => Ok(()),
+        }
+    };
+    let image_options = RemoveImageOptions { noprune: true, ..RemoveImageOptions::default() };
     let (networks, volumes, images) = tokio::join!(
         remove("network", networks, async |id| gone(docker.remove_network(id).await).map(drop)),
-        remove("volume", volumes, async |name| gone(docker.remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop)),
-        remove("image", images, async |tag| gone(docker.remove_image(tag, None::<RemoveImageOptions>, None).await).map(drop))
+        remove("volume", volumes, remove_volume),
+        remove("image", images, async |tag| gone(docker.remove_image(tag, Some(image_options.clone()), None).await).map(drop))
     );
     completed(containers.into_iter().chain(networks).chain(volumes).chain(images))
 }

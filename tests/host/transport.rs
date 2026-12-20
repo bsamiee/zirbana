@@ -2,18 +2,18 @@ use core::assert_matches;
 use core::time::Duration;
 use std::io::{self, ErrorKind};
 
-use bollard::container::LogOutput;
-use bollard::exec::{StartExecOptions, StartExecResults};
+use bollard::models::ExecConfig;
 use bollard::query_parameters::InspectContainerOptions;
 use futures::{TryStreamExt, stream};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::time;
 use zirbana_docker::access::accessed;
+use zirbana_docker::command::ExecLimits;
 use zirbana_docker::endpoint::reached;
-use zirbana_docker::error::DockerError;
+use zirbana_docker::DockerError;
 
 mod answered;
 mod lima;
@@ -33,73 +33,95 @@ fn headers<'a>(head: &'a [String], name: &str) -> Vec<&'a str> {
     head.iter().filter_map(|line| line.split_once(':')).filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim()).collect()
 }
 
+async fn docker_request(listener: &UnixListener, expected: &str) -> io::Result<(BufReader<UnixStream>, Vec<String>)> {
+    let mut peer = BufReader::new(listener.accept().await?.0);
+    let head = request_head(&mut peer).await?;
+    assert_eq!(head.first().map(String::as_str), Some(expected));
+    assert_eq!(headers(&head, "host"), ["api.moby.localhost"]);
+    Ok((peer, head))
+}
+
+async fn json_body(peer: &mut BufReader<UnixStream>, head: &[String]) -> io::Result<Value> {
+    let [length] = <[_; 1]>::try_from(headers(head, "content-length")).map_err(|lengths| io::Error::other(format!("one Content-Length required, received {lengths:?}")))?;
+    let mut body = vec![0; length.parse().map_err(io::Error::other)?];
+    peer.read_exact(&mut body).await?;
+    serde_json::from_slice(&body).map_err(io::Error::other)
+}
+
+async fn json_reply(peer: &mut UnixStream, status: &str, body: &str) -> io::Result<()> {
+    let answer = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    peer.write_all(answer.as_bytes()).await?;
+    peer.shutdown().await
+}
+
 #[tokio::test]
-async fn docker_requests_use_versioned_origin_paths_on_separate_connections() -> Result<(), Box<dyn core::error::Error>> {
+async fn docker_requests_keep_their_origin_and_version_after_timeout_and_daemon_close() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let socket = home.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
     let docker = reached(&socket)?;
     let serving = async {
-        let mut first = BufReader::new(listener.accept().await?.0);
-        let ping = request_head(&mut first).await?;
-        first.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK").await?;
-        let mut second = BufReader::new(listener.accept().await?.0);
-        let inspect = request_head(&mut second).await?;
-        let body = r#"{"Id":"container-from-peer","SizeRw":19}"#;
-        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        second.get_mut().write_all(answer.as_bytes()).await?;
-        drop(first);
-        io::Result::Ok([ping, inspect])
+        let (mut stalled, _) = docker_request(&listener, "GET /v1.57/containers/slow-inspection/json HTTP/1.1").await?;
+        assert_eq!(stalled.read(&mut [0]).await?, 0, "the request deadline closes the unanswered connection");
+        let (mut first, _) = docker_request(&listener, "GET /v1.57/_ping HTTP/1.1").await?;
+        first.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK").await?;
+        first.get_mut().shutdown().await?;
+        let (mut second, _) = docker_request(&listener, "GET /v1.57/containers/trial-transport/json?size=true HTTP/1.1").await?;
+        json_reply(second.get_mut(), "200 OK", r#"{"Id":"container-from-peer","SizeRw":19}"#).await
     };
     let calling = async {
+        let deadline = docker.clone().with_request_timeout(Duration::from_secs(1));
+        let stalled = deadline.inspect_container("slow-inspection", None).await.map_err(DockerError::from);
+        assert_matches!(stalled, Err(DockerError::TimedOut { subject, .. }) if subject == "/v1.57/containers/slow-inspection/json");
         docker.ping().await.map_err(io::Error::other)?;
         docker.inspect_container("trial-transport", Some(InspectContainerOptions { size: true })).await.map_err(io::Error::other)
     };
-    let (heads, container) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, calling) }).await??;
+    let ((), container) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, calling) }).await??;
     assert_eq!((container.id.as_deref(), container.size_rw), (Some("container-from-peer"), Some(19)));
-    assert_eq!(heads.each_ref().map(|head| head.first().map(String::as_str)), [Some("GET /v1.57/_ping HTTP/1.1"), Some("GET /v1.57/containers/trial-transport/json?size=true HTTP/1.1")]);
-    assert_eq!(heads.each_ref().map(|head| headers(head, "host")), [vec!["api.moby.localhost"], vec!["api.moby.localhost"]]);
     Ok(())
 }
 
 #[tokio::test]
-async fn docker_exec_keeps_stdin_and_both_output_streams_after_upgrade() -> Result<(), Box<dyn core::error::Error>> {
+async fn docker_exec_captures_both_streams_after_stdin_eof_and_waits_for_the_exit() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let socket = home.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
     let docker = reached(&socket)?;
     const INPUT: &[u8; 6] = b"feed\0\n";
+    let words = ["/usr/bin/processor", "one two", ""];
     let serving = async {
-        let mut peer = BufReader::new(listener.accept().await?.0);
-        let head = request_head(&mut peer).await?;
-        let [length] = <[_; 1]>::try_from(headers(&head, "content-length")).map_err(|lengths| io::Error::other(format!("one Content-Length required, received {lengths:?}")))?;
-        let mut body = vec![0; length.parse().map_err(io::Error::other)?];
-        peer.read_exact(&mut body).await?;
-        let config = serde_json::from_slice::<Value>(&body).map_err(io::Error::other)?;
+        let (mut create, head) = docker_request(&listener, "POST /v1.57/containers/trial-container/exec HTTP/1.1").await?;
+        let create_config = json_body(&mut create, &head).await?;
+        assert_eq!(create_config.get("Cmd"), Some(&json!(words)));
+        for field in ["AttachStdin", "AttachStdout", "AttachStderr"] {
+            assert_eq!(create_config.get(field), Some(&json!(true)), "{field}");
+        }
+        json_reply(create.get_mut(), "201 Created", r#"{"Id":"from-daemon"}"#).await?;
+        let (mut peer, head) = docker_request(&listener, "POST /v1.57/exec/from-daemon/start HTTP/1.1").await?;
+        assert_eq!(headers(&head, "upgrade"), ["tcp"]);
+        let start_config = json_body(&mut peer, &head).await?;
+        assert_eq!(start_config.get("Detach"), Some(&json!(false)));
+        assert_eq!(start_config.get("Tty"), Some(&json!(false)));
         peer.get_mut().write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\r\n").await?;
         let mut received = [0; INPUT.len()];
         peer.read_exact(&mut received).await?;
+        assert_eq!(&received, INPUT);
+        assert_eq!(peer.read(&mut [0]).await?, 0, "closing exec stdin leaves the daemon's output open");
         peer.get_mut().write_all(b"\x02\0\0\0\0\0\0\x04err\n\x01\0\0\0\0\0\0\x07result\n").await?;
         peer.get_mut().shutdown().await?;
-        io::Result::Ok((head, config, received))
-    };
-    let attaching = async {
-        match docker.start_exec("trial-exec", Some(StartExecOptions::default())).await.map_err(io::Error::other)? {
-            StartExecResults::Attached { output, mut input } => {
-                input.write_all(INPUT).await?;
-                input.flush().await?;
-                output.try_collect::<Vec<_>>().await.map_err(io::Error::other)
-            }
-            StartExecResults::Detached => Err(io::Error::other("Docker detached an interactive request")),
+        for answer in [r#"{"Running":true,"ExitCode":0}"#, r#"{"Running":false,"ExitCode":37}"#] {
+            let (mut inspect, _) = docker_request(&listener, "GET /v1.57/exec/from-daemon/json HTTP/1.1").await?;
+            json_reply(inspect.get_mut(), "200 OK", answer).await?;
         }
+        io::Result::Ok(())
     };
-    let ((head, config, received), output) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, attaching) }).await??;
-    assert_eq!(head.first().map(String::as_str), Some("POST /v1.57/exec/trial-exec/start HTTP/1.1"));
-    assert_eq!(headers(&head, "upgrade"), ["tcp"]);
-    assert_eq!(config.get("Detach"), Some(&json!(false)));
-    assert_eq!(config.get("Tty"), Some(&json!(false)));
-    assert_eq!(&received, INPUT);
-    assert_matches!(output.as_slice(), [LogOutput::StdErr { message: stderr }, LogOutput::StdOut { message: stdout }] if stderr.as_ref() == b"err\n" && stdout.as_ref() == b"result\n");
+    let capturing = async {
+        let config = ExecConfig { cmd: Some(words.map(str::to_owned).into()), ..ExecConfig::default() };
+        let limits = ExecLimits { within: Duration::from_secs(5), .. };
+        docker.capture("trial-container", config, Some(INPUT), limits).await.map_err(io::Error::other)
+    };
+    let ((), result) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, capturing) }).await??;
+    assert_eq!((result.stdout.as_slice(), result.stderr.as_slice(), result.status), (b"result\n".as_slice(), b"err\n".as_slice(), 37));
     Ok(())
 }
 

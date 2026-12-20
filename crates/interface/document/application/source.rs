@@ -1,18 +1,19 @@
+use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
-use schemars::JsonSchema;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, DigestAlgorithm};
+use schemars::JsonSchema;
 use serde::de::{Error, MapAccess};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::{DeserializeAs, MapPreventDuplicates, TryFromInto, serde_as};
 
 use crate::contract::Role;
-use crate::names::{Folder, Key, VariableName};
 use crate::error::{Refusal, Rule};
 use crate::local::referenced;
+use crate::names::{Folder, Key, VariableName};
 use crate::wire::{ExternallyTagged, Tagged, Text};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -23,7 +24,7 @@ pub const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A project folder on a named base, which the engine builds by its package manager's own recipe.")]
 #[serde(rename_all = "lowercase")]
 pub enum Base {
@@ -42,6 +43,15 @@ pub enum Base {
 }
 
 impl Base {
+    #[must_use]
+    pub fn default_entry(&self) -> Option<NEVec<String>> {
+        match self {
+            Self::Node(_) => Some(NEVec::from(("npm".to_owned(), vec!["start".to_owned()]))),
+            Self::Rust(source) => source.bin.as_ref().map(|binary| NEVec::new(binary.clone())),
+            Self::Python(_) | Self::Dotnet(_) => None,
+        }
+    }
+
     #[must_use]
     pub const fn environment(&self) -> &BTreeMap<VariableName, Key> {
         match self {
@@ -63,7 +73,7 @@ impl Base {
 }
 
 #[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A package or project folder of a Node or Python workspace, and how its build departs from its base's own.")]
 #[serde(deny_unknown_fields)]
 pub struct Package {
@@ -87,7 +97,7 @@ pub struct Package {
 }
 
 #[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A .NET project file, and how its build departs from `dotnet publish`.")]
 #[serde(deny_unknown_fields)]
 pub struct Dotnet {
@@ -111,7 +121,7 @@ pub struct Dotnet {
 }
 
 #[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A crate folder and the binary its image runs, and how its build departs from building that binary.")]
 #[serde(deny_unknown_fields)]
 pub struct Crate {
@@ -138,7 +148,7 @@ pub struct Crate {
 }
 
 #[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A folder of files a file server serves: one that needs no build, or the output folder of a base's build.")]
 #[serde(deny_unknown_fields)]
 pub struct Files {
@@ -162,9 +172,9 @@ enum SourceTag {
 
 // --- [SOURCES]
 
-#[derive(Debug, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[schemars(description = "What an app's image is built from: a project folder on a named base, a folder of files, or an image by digest.")]
-#[schemars(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum Source {
     #[schemars(description = "A folder served as it is.")]
     #[schemars(transform = Role::Builder { name: "files", module: "zirbana", positional: vec!["folder", "from"] })]
@@ -173,7 +183,7 @@ pub enum Source {
     #[schemars(transform = Role::Builder { name: "image", module: "zirbana", positional: vec!["reference"] })]
     Image(Image),
     #[schemars(description = "A project folder the engine builds on its base.")]
-    #[schemars(untagged)]
+    #[serde(untagged)]
     Base(Base),
 }
 
@@ -199,6 +209,14 @@ impl<'de> Deserialize<'de> for Source {
 
 impl Source {
     #[must_use]
+    pub const fn default_port(&self) -> Option<NonZero<u16>> {
+        match self {
+            Self::Files(_) => NonZero::new(8787),
+            Self::Base(_) | Self::Image(_) => None,
+        }
+    }
+
+    #[must_use]
     pub const fn base(&self) -> Option<&Base> {
         match self {
             Self::Base(base) | Self::Files(Files { from: Some(base), .. }) => Some(base),
@@ -216,15 +234,23 @@ impl Source {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "An image a consumer builds by its own means, the one escape from the bases.")]
 #[serde(deny_unknown_fields)]
 pub struct Image {
     #[schemars(description = "The image, named by digest.")]
     #[schemars(with = "String")]
-    #[serde(deserialize_with = "pinned")]
+    #[serde(deserialize_with = "pinned", serialize_with = "reference_text")]
     reference: Reference,
 }
+
+impl core::str::FromStr for Image {
+    type Err = Refusal;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> { referenced(text).and_then(Self::try_from) }
+}
+
+fn reference_text<S: Serializer>(reference: &Reference, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(reference) }
 
 impl Image {
     #[must_use]

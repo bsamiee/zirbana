@@ -11,9 +11,14 @@ pub const SECRET_KEY: &str = "AWS_SECRET_ACCESS_KEY";
 pub const SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
 pub const CREDENTIAL: &[&[&str]] = &[&[ACCESS_KEY, SECRET_KEY]];
 
+pub(crate) fn reserves_bucket_name(name: &str) -> bool {
+    ["xn--", "sthree-", "amzn-s3-demo-"].into_iter().any(|prefix| name.starts_with(prefix))
+        || ["-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3", "-an"].into_iter().any(|suffix| name.ends_with(suffix))
+}
+
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AwsEc2", description = "An EC2 instance type in an AWS region.")]
 pub struct Ec2 {
@@ -27,7 +32,7 @@ pub struct Ec2 {
     pub credential: Option<VariableName>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AwsLaunch", description = "Provision an EC2 instance in the selected subnet from the specified AMI.")]
 pub struct Launch {

@@ -2,28 +2,23 @@ use core::fmt;
 use core::net::Ipv4Addr;
 use std::collections::HashSet;
 
-use bollard::auth::DockerCredentials;
+use bollard::models::{Identity, ImageConfig, ImageInspect, ImageManifestSummaryKindEnum, OciPlatform};
 use bollard::query_parameters::{CreateImageOptions, InspectImageOptions};
-use bollard_stubs::models::{ImageConfig, ImageInspect, OciPlatform};
 use futures::TryStreamExt;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use oci_spec::OciSpecError;
-use oci_spec::distribution::{ParseError, Reference};
+use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Digest, Os, Platform};
-use secrecy::ExposeSecret;
 use zirbana_docker::container::ImageSelector;
-use zirbana_docker::endpoint::{Daemon, Docker, Store};
+use zirbana_docker::endpoint::{Daemon, Docker};
 use zirbana_docker::readiness::{DIGEST, PIN};
 use zirbana_docker::rollout::{Change, Steps, gone};
 use zirbana_document::catalog::Pin;
-
-use crate::registry::Digests;
 use zirbana_document::names::Name;
 use zirbana_document::registry::Registry;
 
-use crate::error::ImageError;
-use crate::registry::Credential;
+use crate::error::{Call, ImageError};
+use crate::registry::{Credential, Digests};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -38,7 +33,7 @@ impl Image {
     #[must_use]
     pub fn resolve(image: impl Into<Pin>) -> Self {
         let Pin { reference, digest } = image.into();
-        Self::from_reference(reference, digest)
+        Self::pinned(&reference, digest, None)
     }
 
     #[must_use]
@@ -49,12 +44,14 @@ impl Image {
     }
 
     pub fn from_tunnel(backend: &Name, app: &Name, port: u16, digests: &Digests, daemon: &Daemon) -> Result<Self, ImageError> {
-        let held = match daemon.store {
-            Store::Containerd => &digests.manifest,
-            Store::Graph => &digests.config,
-        };
-        let reference = format!("{}:{port}/{backend}/{app}@{}", Ipv4Addr::LOCALHOST, digests.manifest);
-        daemon.loopback.ok_or(ImageError::Untunnelled).map(|()| Self { name: held.to_string(), digest: held.clone(), source: ImageSource { reference, signer: None } })
+        daemon
+            .loopback
+            .then(|| {
+                let held = digests.native_id(daemon.store);
+                let reference = format!("{}:{port}/{backend}/{app}@{}", Ipv4Addr::LOCALHOST, digests.manifest);
+                Self { name: held.to_string(), digest: held.clone(), source: ImageSource { reference, signer: None } }
+            })
+            .ok_or(ImageError::Untunnelled)
     }
 
     #[must_use]
@@ -91,12 +88,16 @@ pub struct Observation {
     pub id: Digest,
     pub manifest: Option<Digest>,
     pub config: Option<ImageConfig>,
+    pub identity: Option<Identity>,
     repository_digests: Vec<Digest>,
 }
 
 impl Observation {
     #[must_use]
     pub fn carries(&self, digest: &Digest) -> bool { &self.id == digest || self.manifest.as_ref() == Some(digest) || self.repository_digests.contains(digest) }
+
+    #[must_use]
+    pub fn selector(&self) -> ImageSelector { ImageSelector { name: self.id.to_string(), digest: self.id.clone() } }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -117,18 +118,6 @@ impl fmt::Debug for RegistryAuth {
 pub struct ImageSource {
     pub reference: String,
     pub signer: Option<RegistryAuth>,
-}
-
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum Undigest {
-    #[error(transparent)]
-    Reference(#[from] ParseError),
-    #[error("it names no digest")]
-    Absent,
-    #[error(transparent)]
-    Digest(#[from] OciSpecError),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -152,38 +141,40 @@ pub fn select_acquisitions<'image>(steps: &Steps, images: impl IntoIterator<Item
 
 pub async fn acquire(docker: &Docker, image: &Image) -> Result<(), NEVec<ImageError>> { image.acquire(docker, None).await.map(drop).map_err(NEVec::new) }
 
-fn repository_digests(held: &ImageInspect, image: &str) -> Result<Vec<Digest>, ImageError> {
-    let refused = |found: &str, source: Undigest| ImageError::Undigested { image: image.to_owned(), found: found.to_owned(), source };
-    held.repo_digests
-        .iter()
-        .flatten()
-        .map(|entry| {
-            let reference = entry.parse::<Reference>().map_err(|source| refused(entry, source.into()))?;
-            reference.digest().ok_or_else(|| refused(entry, Undigest::Absent))?.parse().map_err(|source: OciSpecError| refused(entry, source.into()))
-        })
-        .collect()
-}
-
 pub async fn observe_image(docker: &Docker, image: &str, platform: Option<&Platform>) -> Result<Option<Observation>, ImageError> {
     let options = platform.map(|_| InspectImageOptions { manifests: true, platform: None });
     let Some(held) = gone(docker.inspect_image(image, options).await)? else { return Ok(None) };
-    let repository_digests = repository_digests(&held, image)?;
-    let read_digest = |found: &str| found.parse::<Digest>().map_err(|source| ImageError::Undigested { image: image.to_owned(), found: found.to_owned(), source: source.into() });
-    let id = read_digest(held.id.as_deref().ok_or_else(|| ImageError::Unanswered { subject: image.to_owned() })?)?;
-    let (manifest, config) = match (platform, &held.manifests) {
+    let call = Call::Inspect { image: image.to_owned() };
+    let repository_digests = held
+        .repo_digests
+        .iter()
+        .flatten()
+        .map(|name| {
+            let reference = name.parse::<Reference>().map_err(|source| ImageError::Reference { image: name.clone(), source })?;
+            call.digest(reference.digest().ok_or_else(|| ImageError::Unanswered { subject: name.clone() })?.to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    let missing = || ImageError::Unanswered { subject: image.to_owned() };
+    let id = call.digest(held.id.clone().ok_or_else(missing)?)?;
+    let (manifest, config, identity) = match (platform, &held.manifests) {
         (Some(platform), Some(manifests)) => {
-            let options = InspectImageOptions { manifests: false, platform: Some(platform_json(platform)) };
-            let Some(selected) = gone(docker.inspect_image(id.as_ref(), Some(options)).await)? else { return Ok(None) };
-            let child = selected.id.as_deref().ok_or_else(|| ImageError::Unanswered { subject: image.to_owned() })?;
-            match manifests.iter().any(|entry| entry.available && entry.image_data.is_some() && entry.id == child) {
-                true => (Some(read_digest(child)?), selected.config),
-                false => return Ok(None),
+            let inspection = InspectImageOptions { manifests: false, platform: Some(platform_json(platform)) };
+            let Some(selected) = gone(docker.inspect_image(id.as_ref(), Some(inspection)).await)? else { return Ok(None) };
+            let child = selected.id.ok_or_else(missing)?;
+            let available = manifests
+                .iter()
+                .filter(|entry| entry.available && entry.id == child && matches!(entry.kind, None | Some(ImageManifestSummaryKindEnum::IMAGE)))
+                .filter_map(|entry| entry.image_data.as_ref());
+            let matched = available.into_iter().find(|data| decode_platform(&data.platform).is_some_and(|variant| matches_platform(&variant, platform)));
+            match matched {
+                Some(data) => (Some(call.digest(child)?), selected.config, selected.identity.or_else(|| data.identity.clone())),
+                None => return Ok(None),
             }
         }
         (Some(wanted), None) if !on_platform(&held, wanted) => return Ok(None),
-        (None, _) | (Some(_), None) => (None, held.config),
+        (None, _) | (Some(_), None) => (None, held.config, held.identity),
     };
-    Ok(Some(Observation { id, manifest, config, repository_digests }))
+    Ok(Some(Observation { id, manifest, config, identity, repository_digests }))
 }
 
 #[expect(clippy::expect_used, reason = "OCI platform serializes only strings and string arrays")]
@@ -198,7 +189,8 @@ pub(crate) fn platform_json(platform: &Platform) -> String {
     serde_json::to_string(&platform).expect("serializable OCI platform")
 }
 
-pub(crate) fn spell_platform(platform: &Platform) -> String {
+#[must_use]
+pub fn spell_platform(platform: &Platform) -> String {
     let (os, arch) = (platform.os(), platform.architecture());
     match platform.variant() {
         Some(variant) => format!("{os}/{arch}/{variant}"),
@@ -206,20 +198,60 @@ pub(crate) fn spell_platform(platform: &Platform) -> String {
     }
 }
 
+#[must_use]
+pub fn parse_platform(written: &str) -> Option<Platform> {
+    let mut parts = written.split('/');
+    let (os, arch, variant) = (Os::from(parts.next()?), Arch::from(parts.next()?), parts.next());
+    match (os, arch, variant, parts.next()) {
+        (Os::Other(_), _, _, _) | (_, Arch::Other(_), _, _) | (_, _, Some(""), _) | (_, _, _, Some(_)) => None,
+        (os, arch, variant, None) => {
+            let mut platform = Platform::default();
+            platform.set_os(os).set_architecture(arch).set_variant(variant.map(str::to_owned));
+            Some(platform)
+        }
+    }
+}
+
+#[must_use]
+pub fn matches_platform(available: &Platform, wanted: &Platform) -> bool {
+    fn variant(platform: &Platform) -> Option<&str> {
+        platform.variant().as_deref().or(match platform.architecture() {
+            Arch::Amd64 => Some("v1"),
+            Arch::ARM64 => Some("v8"),
+            Arch::ARM => Some("v7"),
+            _ => None,
+        })
+    }
+    available.os() == wanted.os()
+        && available.architecture() == wanted.architecture()
+        && variant(available) == variant(wanted)
+        && wanted.os_version().as_ref().is_none_or(|version| available.os_version().as_ref() == Some(version))
+        && wanted.os_features().iter().flatten().all(|feature| available.os_features().as_ref().is_some_and(|features| features.contains(feature)))
+}
+
+pub(crate) fn runnable_platform(platform: &Platform) -> bool {
+    !matches!(platform.os(), Os::Other(os) if os == "unknown") && !matches!(platform.architecture(), Arch::Other(arch) if arch == "unknown")
+}
+
 fn on_platform(image: &ImageInspect, wanted: &Platform) -> bool {
-    image.os.as_deref().is_some_and(|os| Os::from(os) == *wanted.os())
-        && image.architecture.as_deref().is_some_and(|arch| Arch::from(arch) == *wanted.architecture())
-        && wanted.variant().as_ref().is_none_or(|variant| image.variant.as_ref() == Some(variant))
-        && wanted.os_version().as_ref().is_none_or(|version| image.os_version.as_ref() == Some(version))
+    decode_platform(&OciPlatform { os: image.os.clone(), architecture: image.architecture.clone(), variant: image.variant.clone(), os_version: image.os_version.clone(), os_features: None })
+        .is_some_and(|available| matches_platform(&available, wanted))
+}
+
+fn decode_platform(platform: &OciPlatform) -> Option<Platform> {
+    let mut decoded = Platform::default();
+    decoded
+        .set_os(Os::from(platform.os.as_deref()?))
+        .set_architecture(Arch::from(platform.architecture.as_deref()?))
+        .set_variant(platform.variant.clone())
+        .set_os_version(platform.os_version.clone())
+        .set_os_features(platform.os_features.clone());
+    Some(decoded)
 }
 
 pub(crate) async fn pull(docker: &Docker, reference: &str, platform: Option<&Platform>, signer: Option<&RegistryAuth>) -> Result<(), ImageError> {
     let options = CreateImageOptions { from_image: Some(reference.to_owned()), platform: platform.map_or_default(spell_platform), ..CreateImageOptions::default() };
-    let credentials = signer.map(|RegistryAuth { host: _, credential }| DockerCredentials {
-        username: Some(credential.user().to_owned()),
-        password: Some(credential.token().expose_secret().to_owned()),
-        ..DockerCredentials::default()
-    });
+    let credentials = signer.map(|RegistryAuth { host: _, credential }| credential.docker());
     let pulling = docker.create_image(Some(options), None, credentials);
     pulling.try_for_each(async |_| Ok(())).await.map_err(|source| ImageError::from_registry(reference.to_owned(), source))
 }

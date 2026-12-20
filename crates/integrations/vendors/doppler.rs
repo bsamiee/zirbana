@@ -1,11 +1,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_with::{As, BorrowCow};
-use tokio::sync::OnceCell;
 use zirbana_document::names::Name;
 use zirbana_document::registry::DOCKER_AUTH_CONFIG;
 use zirbana_document::wire::read;
@@ -31,14 +30,13 @@ pub struct Config {
 
 impl Config {
     pub async fn download(&self, token: &SecretString) -> Result<Secrets, VendorsError> {
-        let Self { project, name: config } = self;
         #[derive(Deserialize)]
         struct Reasons<'body> {
             #[serde(borrow, with = "As::<Vec<BorrowCow>>")]
             messages: Vec<Cow<'body, str>>,
         }
-        static CLIENT: OnceCell<Client> = OnceCell::const_new();
-        let request = CLIENT.get_or_try_init(async || client()).await?
+        let Self { project, name: config } = self;
+        let request = client()?
             .get("https://api.doppler.com/v3/configs/config/secrets/download")
             .query(&[("project", project.as_ref()), ("config", config.as_ref()), ("format", "json")])
             .bearer_auth(token.expose_secret());

@@ -6,29 +6,27 @@ use std::path::Path;
 use bytesize::ByteSize;
 use image::Source;
 use itertools::Itertools;
-use oci_spec::image::Arch;
 use reqwest::header::{ETAG, HeaderValue, IF_MATCH};
-use reqwest::redirect::Policy;
-use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
+use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{AllocationError, Instance, PowerState};
+use super::{Instance, PowerState};
 use crate::account::Provider;
-use crate::capacity::Hardware;
-use crate::error::{Call, Exchange, VendorsError, sdk};
+use crate::capacity::{Hardware, architecture};
+use crate::error::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub struct IncusClient {
-    http: Client,
+pub struct Client {
+    http: reqwest::Client,
     endpoint: Url,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IncusOperation {
+pub struct OperationId {
     pub id: Uuid,
 }
 
@@ -51,12 +49,24 @@ pub struct Limits {
 pub struct Resources {
     pub cpu: CpuResources,
     pub memory: MemoryResources,
+    pub gpu: Option<GpuResources>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ProjectResource {
+    pub(crate) limit: i64,
+    pub(crate) usage: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CpuResources {
     pub architecture: String,
     pub total: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GpuResources {
+    pub total: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,7 +154,8 @@ struct Interface {
 
 #[derive(Deserialize)]
 struct Address {
-    address: IpAddr,
+    #[serde(rename = "address")]
+    ip: IpAddr,
     scope: Scope,
 }
 
@@ -174,24 +185,20 @@ const MEMORY_LIMIT: &str = "limits.memory";
 
 // --- [TRANSPORT] -----------------------------------------------------------------------
 
-impl IncusClient {
-    pub fn new(http: Client, mut endpoint: Url, project: String) -> Result<Self, VendorsError> {
+impl Client {
+    pub fn new(http: reqwest::Client, mut endpoint: Url, project: &str) -> Result<Self, VendorsError> {
         (!endpoint.cannot_be_a_base() && endpoint.host().is_some())
             .then_some(())
             .ok_or_else(|| sdk(Provider::Incus, "bind API endpoint")("the endpoint must have a host and support path segments"))?;
         endpoint.set_path("/1.0");
         endpoint.set_fragment(None);
         endpoint.set_query(None);
-        endpoint.query_pairs_mut().append_pair("project", &project);
+        endpoint.query_pairs_mut().append_pair("project", project);
         Ok(Self { http, endpoint })
     }
 
-    pub fn unix(socket: &Path, project: String) -> Result<Self, VendorsError> {
-        Self::new(
-            Client::builder().unix_socket(socket).redirect(Policy::none()).build().map_err(VendorsError::Client)?,
-            Url::parse("http://localhost").map_err(sdk(Provider::Incus, "bind the Unix socket URL"))?,
-            project,
-        )
+    pub fn unix(socket: &Path, project: &str) -> Result<Self, VendorsError> {
+        Self::new(crate::http::builder().unix_socket(socket).build().map_err(VendorsError::Client)?, Url::parse("http://localhost").map_err(sdk(Provider::Incus, "bind the Unix socket URL"))?, project)
     }
 
     fn request(&self, method: Method, segments: &[&str]) -> Result<RequestBuilder, VendorsError> {
@@ -206,11 +213,10 @@ impl IncusClient {
     }
 
     async fn read<T: DeserializeOwned>(&self, segments: &[&str]) -> Result<Option<(T, Option<HeaderValue>)>, VendorsError> {
-        let (call, response) = send(self.request(Method::GET, segments)?).await?;
-        let etag = response.headers().get(ETAG).cloned();
-        match response.status() {
+        let (call, status, headers, body) = crate::http::request(Provider::Incus, self.request(Method::GET, segments)?).await?;
+        match status {
             StatusCode::NOT_FOUND => Ok(None),
-            _ => metadata(call, response).await.map(|model| Some((model, etag))),
+            _ => crate::http::decode::<Envelope<T>>(call, status, &body).map(|answer| Some((answer.metadata, headers.get(ETAG).cloned()))),
         }
     }
 
@@ -224,61 +230,38 @@ impl IncusClient {
         }
     }
 
-    async fn modify(&self, builder: RequestBuilder) -> Result<IncusOperation, AllocationError> {
-        self.submit(builder).await?.ok_or_else(|| AllocationError::Unconfirmed(sdk(Provider::Incus, "read the operation receipt")("the response omitted an operation UUID")))
+    async fn modify(&self, builder: RequestBuilder) -> Result<OperationId, VendorsError> {
+        self.submit(builder).await?.ok_or_else(|| VendorsError::unconfirmed(sdk(Provider::Incus, "read the operation receipt")("the response omitted an operation UUID")))
     }
 
-    async fn submit(&self, builder: RequestBuilder) -> Result<Option<IncusOperation>, AllocationError> {
-        let (call, response) = send(builder).await.map_err(outcome)?;
-        match response.status() {
+    async fn submit(&self, builder: RequestBuilder) -> Result<Option<OperationId>, VendorsError> {
+        let (call, status, _, body) = crate::http::request(Provider::Incus, builder).await.map_err(VendorsError::mutation)?;
+        match status {
             StatusCode::OK => Ok(None),
-            _ => metadata::<Operation>(call, response).await.map(|operation| Some(IncusOperation { id: operation.id })),
+            _ => crate::http::decode::<Envelope<Operation>>(call, status, &body).map(|answer| Some(OperationId { id: answer.metadata.id })),
         }
-        .map_err(outcome)
-    }
-}
-
-async fn send(builder: RequestBuilder) -> Result<(Call, Response), VendorsError> {
-    let (http, built) = builder.build_split();
-    let request = built.map_err(sdk(Provider::Incus, "build an Incus request"))?;
-    let call = Call::request(Provider::Incus, request.url());
-    let response = http.execute(request).await.map_err(|source| VendorsError::Exchange { call: call.clone(), failed: Exchange::Answer, source })?;
-    Ok((call, response))
-}
-
-async fn metadata<T: DeserializeOwned>(call: Call, response: Response) -> Result<T, VendorsError> {
-    let status = response.status();
-    let body = response.bytes().await.map_err(|source| VendorsError::Exchange { call: call.clone(), failed: Exchange::Answer, source })?;
-    match status {
-        status if status.is_success() => zirbana_document::wire::read::<Envelope<T>>(&body).map(|answer| answer.metadata).map_err(|source| VendorsError::Undecoded { call, source }),
-        status => Err(VendorsError::Answered { call, status, body: String::from_utf8_lossy(&body).into_owned() }),
-    }
-}
-
-fn outcome(error: VendorsError) -> AllocationError {
-    match error {
-        VendorsError::Answered {
-            status:
-                StatusCode::BAD_REQUEST
-                | StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND
-                | StatusCode::CONFLICT
-                | StatusCode::PRECONDITION_FAILED
-                | StatusCode::UNPROCESSABLE_ENTITY
-                | StatusCode::TOO_MANY_REQUESTS,
-            ..
-        }
-        | VendorsError::Sdk { operation: "build an Incus request", .. } => AllocationError::Rejected(error),
-        _ => AllocationError::Unconfirmed(error),
+        .map_err(VendorsError::mutation)
     }
 }
 
 // --- [INSTANCES] -----------------------------------------------------------------------
 
-impl IncusClient {
+impl Client {
     async fn instance(&self, name: &str) -> Result<Option<(ObservedInstance, Option<HeaderValue>)>, VendorsError> {
         self.named(&["instances", name], name, |instance: &ObservedInstance| &instance.name).await
+    }
+
+    pub(crate) async fn project_resources(&self) -> Result<Option<BTreeMap<String, ProjectResource>>, VendorsError> {
+        #[derive(Deserialize)]
+        struct State {
+            resources: BTreeMap<String, ProjectResource>,
+        }
+        let project = self
+            .endpoint
+            .query_pairs()
+            .find_map(|(name, value)| (name == "project").then_some(value))
+            .ok_or_else(|| sdk(Provider::Incus, "identify the selected project")("the client has no project selector"))?;
+        self.read::<State>(&["projects", &project, "state"]).await.map(|found| found.map(|(state, _)| state.resources))
     }
 
     pub async fn resources(&self, member: Option<&str>) -> Result<Resources, VendorsError> {
@@ -287,8 +270,7 @@ impl IncusClient {
             Some(member) => request.query(&[("target", member)]),
             None => request,
         };
-        let (call, response) = send(request).await?;
-        metadata(call, response).await
+        crate::http::requested::<Envelope<Resources>>(Provider::Incus, request).await.map(|answer| answer.metadata)
     }
 
     pub async fn contains_instance(&self, name: &str) -> Result<bool, VendorsError> { self.instance(name).await.map(|held| held.is_some()) }
@@ -312,14 +294,10 @@ impl IncusClient {
             .into_iter()
             .flat_map(BTreeMap::into_values)
             .flat_map(|interface| interface.addresses)
-            .filter_map(|entry| matches!(entry.scope, Scope::Global).then_some(entry.address))
+            .filter_map(|entry| matches!(entry.scope, Scope::Global).then_some(entry.ip))
             .unique()
             .collect();
-        let arch = match instance.settings.architecture.as_str() {
-            "x86_64" => Some(Arch::Amd64),
-            "aarch64" => Some(Arch::ARM64),
-            _ => None,
-        };
+        let arch = architecture(&instance.settings.architecture);
         let id = instance
             .settings
             .config
@@ -336,7 +314,7 @@ impl IncusClient {
             hardware: Hardware {
                 vcpus: instance.expanded_config.get(CPU_LIMIT).and_then(|count| count.parse::<NonZero<u32>>().ok()).map(NonZero::get),
                 memory_bytes: memory.or_else(|| instance.expanded_config.get(MEMORY_LIMIT).and_then(|amount| amount.parse::<ByteSize>().ok()).map(|size| size.as_u64())),
-                architectures: arch.into_iter().collect(),
+                architectures: vec![arch],
                 ..Hardware::default()
             },
             public: Vec::new(),
@@ -359,7 +337,7 @@ impl IncusClient {
         }
     }
 
-    pub async fn create(&self, input: &InstanceCreate<'_>) -> Result<IncusOperation, AllocationError> {
+    pub async fn create(&self, input: &InstanceCreate<'_>) -> Result<OperationId, VendorsError> {
         #[derive(Serialize)]
         struct Create<'input> {
             name: &'input str,
@@ -373,21 +351,21 @@ impl IncusClient {
         }
 
         let InstanceCreate { name, ownership, image, profiles, resources, cloud_init, .. } = input;
-        let local = self.launch_image(*image).await.map_err(AllocationError::Rejected)?;
+        let local = self.launch_image(*image).await?;
         let source = local.as_ref().map_or(*image, |image| ImageSource::Fingerprint(&image.fingerprint));
         let default = [String::from("default")];
-        let profiles = profiles.or_else(|| local.as_ref().and_then(|image| image.profiles.as_deref())).unwrap_or(&default);
+        let profiles = profiles.or_else(|| local.as_ref().and_then(|base| base.profiles.as_deref())).unwrap_or(&default);
         let config = [Some((OWNERSHIP.to_owned(), ownership.to_string())), cloud_init.map(|data| ("cloud-init.user-data".to_owned(), data.to_owned()))]
             .into_iter()
             .flatten()
             .chain(resources.config())
             .collect();
-        let devices = self.launch_devices(profiles, input).await.map_err(AllocationError::Rejected)?;
+        let devices = self.launch_devices(profiles, input).await?;
         let body = Create { name, kind: "virtual-machine", source: source.into(), config, devices, profiles, start: true };
-        self.modify(self.request(Method::POST, &["instances"]).map_err(AllocationError::Rejected)?.json(&body)).await
+        self.modify(self.request(Method::POST, &["instances"])?.json(&body)).await
     }
 
-    pub async fn operation(&self, receipt: IncusOperation) -> Result<OperationState, VendorsError> {
+    pub async fn operation(&self, receipt: OperationId) -> Result<OperationState, VendorsError> {
         let id = receipt.id;
         match self.read::<Operation>(&["operations", &id.to_string()]).await? {
             None => Ok(OperationState::Expired),
@@ -401,23 +379,36 @@ impl IncusClient {
         }
     }
 
-    pub async fn power(&self, name: &str, action: Power) -> Result<IncusOperation, AllocationError> {
+    pub async fn power(&self, target: super::lifecycle::OwnedInstance<'_>, action: Power) -> Result<Option<OperationId>, VendorsError> {
         #[derive(Serialize)]
         struct Transition {
             action: Power,
         }
 
-        self.modify(self.request(Method::PUT, &["instances", name, "state"]).map_err(AllocationError::Rejected)?.json(&Transition { action })).await
+        let name = target.id;
+        let (current, _) = self.instance(name).await?.ok_or_else(|| VendorsError::MissingInstance { provider: Provider::Incus, id: name.to_owned() })?;
+        let owner = target.allocation.ok_or_else(|| sdk(Provider::Incus, "identify the instance allocation")("the instance has no recorded allocation"))?;
+        owns(&current, owner)?;
+        let () = current
+            .settings
+            .config
+            .get("volatile.uuid")
+            .is_some_and(|id| id == target.immutable_id)
+            .then_some(())
+            .ok_or_else(|| sdk(Provider::Incus, "identify the instance")(format!("{name} no longer matches its recorded UUID")))?;
+        match (action, current.status_code) {
+            (Power::Start | Power::Unfreeze, 103 | 113) | (Power::Stop, 102) | (Power::Freeze, 110) => Ok(None),
+            _ => self.modify(self.request(Method::PUT, &["instances", name, "state"])?.json(&Transition { action })).await.map(Some),
+        }
     }
 
-    pub async fn change(&self, name: &str, ownership: Uuid, action: InstanceChange<'_>) -> Result<Option<IncusOperation>, AllocationError> {
-        let (instance, etag) =
-            self.instance(name).await.map_err(AllocationError::Rejected)?.ok_or_else(|| AllocationError::Rejected(sdk(Provider::Incus, "find the instance")(format!("{name} does not exist"))))?;
+    pub async fn change(&self, name: &str, ownership: Uuid, action: InstanceChange<'_>) -> Result<Option<OperationId>, VendorsError> {
+        let (instance, etag) = self.instance(name).await?.ok_or_else(|| sdk(Provider::Incus, "find the instance")(format!("{name} does not exist")))?;
         let mut settings = match (action, instance.settings.config.get(OWNERSHIP)) {
             (InstanceChange::Adopt, None) => instance.settings,
-            (InstanceChange::Adopt, Some(_)) => return owns(&instance, ownership).map(|()| None).map_err(AllocationError::Rejected),
+            (InstanceChange::Adopt, Some(_)) => return owns(&instance, ownership).map(|()| None),
             _ => {
-                owns(&instance, ownership).map_err(AllocationError::Rejected)?;
+                owns(&instance, ownership)?;
                 instance.settings
             }
         };
@@ -425,17 +416,17 @@ impl IncusClient {
             InstanceChange::Adopt => settings.config.insert(OWNERSHIP.to_owned(), ownership.to_string()).is_none(),
             InstanceChange::Resize(resources) => {
                 let changes = resources.config().filter(|(key, value)| settings.config.get(key) != Some(value)).collect::<BTreeMap<_, _>>();
-                let changed = !changes.is_empty();
+                let resized = !changes.is_empty();
                 settings.config.extend(changes);
-                changed
+                resized
             }
-            InstanceChange::Attach { name, device } => {
+            InstanceChange::Attach { name: label, device } => {
                 let config = device.config();
-                match instance.expanded_devices.get(name).or_else(|| settings.devices.get(name)) {
+                match instance.expanded_devices.get(label).or_else(|| settings.devices.get(label)) {
                     Some(existing) if existing == &config => false,
-                    Some(_) => return Err(AllocationError::Rejected(sdk(Provider::Incus, "attach the instance device")(format!("device label {name} is already in use")))),
+                    Some(_) => return Err(sdk(Provider::Incus, "attach the instance device")(format!("device label {label} is already in use"))),
                     None => {
-                        settings.devices.insert(name.to_owned(), config);
+                        settings.devices.insert(label.to_owned(), config);
                         true
                     }
                 }
@@ -443,40 +434,36 @@ impl IncusClient {
             InstanceChange::DetachVolume { label, pool, volume } => match (settings.devices.get(label), instance.expanded_devices.get(label)) {
                 (Some(held), _) if device::volume_device(held, pool, volume) => settings.devices.remove(label).is_some(),
                 (None, None) => false,
-                _ => return Err(AllocationError::Rejected(sdk(Provider::Incus, "detach the instance volume")(format!("{label} is inherited or no longer refers to {pool}/{volume}")))),
+                _ => return Err(sdk(Provider::Incus, "detach the instance volume")(format!("{label} is inherited or no longer refers to {pool}/{volume}"))),
             },
             InstanceChange::Restore { snapshot } => {
                 settings.restore = Some(snapshot.to_owned());
                 true
             }
         };
-        match changed {
-            true => {
-                let etag = etag.ok_or_else(|| AllocationError::Rejected(sdk(Provider::Incus, "compare the instance before update")("the provider omitted the instance ETag")))?;
-                self.modify(self.request(Method::PUT, &["instances", name]).map_err(AllocationError::Rejected)?.header(IF_MATCH, etag).json(&settings)).await.map(Some)
-            }
-            false => Ok(None),
+        if changed {
+            let etag = etag.ok_or_else(|| sdk(Provider::Incus, "compare the instance before update")("the provider omitted the instance ETag"))?;
+            self.modify(self.request(Method::PUT, &["instances", name])?.header(IF_MATCH, etag).json(&settings)).await.map(Some)
+        } else {
+            Ok(None)
         }
     }
 
-    pub async fn remove(&self, name: &str, ownership: Uuid) -> Result<Option<IncusOperation>, AllocationError> {
-        match self.recover(name, ownership).await.map_err(AllocationError::Rejected)? {
-            Some(_) => self.modify(self.request(Method::DELETE, &["instances", name]).map_err(AllocationError::Rejected)?).await.map(Some),
+    pub async fn remove(&self, name: &str, ownership: Uuid) -> Result<Option<OperationId>, VendorsError> {
+        match self.recover(name, ownership).await? {
+            Some(_) => self.modify(self.request(Method::DELETE, &["instances", name])?).await.map(Some),
             None => Ok(None),
         }
     }
 
-    pub async fn rebuild(&self, name: &str, ownership: Uuid, source: ImageSource<'_>) -> Result<IncusOperation, AllocationError> {
+    pub async fn rebuild(&self, name: &str, ownership: Uuid, source: ImageSource<'_>) -> Result<OperationId, VendorsError> {
         #[derive(Serialize)]
         struct Rebuild<'image> {
             source: Source<'image>,
         }
 
-        self.recover(name, ownership)
-            .await
-            .map_err(AllocationError::Rejected)?
-            .ok_or_else(|| AllocationError::Rejected(sdk(Provider::Incus, "find the instance to rebuild")(format!("{name} does not exist"))))?;
-        self.modify(self.request(Method::POST, &["instances", name, "rebuild"]).map_err(AllocationError::Rejected)?.json(&Rebuild { source: source.into() })).await
+        self.recover(name, ownership).await?.ok_or_else(|| sdk(Provider::Incus, "find the instance to rebuild")(format!("{name} does not exist")))?;
+        self.modify(self.request(Method::POST, &["instances", name, "rebuild"])?.json(&Rebuild { source: source.into() })).await
     }
 }
 
@@ -496,6 +483,7 @@ impl Limits {
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
+pub(super) mod assets;
 mod device;
 mod image;
 mod storage;

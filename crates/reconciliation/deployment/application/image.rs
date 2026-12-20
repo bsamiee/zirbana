@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
-use tokio::sync::OnceCell;
 use zirbana_docker::container::ImageSelector;
 use zirbana_docker::endpoint::{Daemon, Docker, Reach};
 use zirbana_docker::project::{Label, labelled};
@@ -13,16 +12,15 @@ use zirbana_document::application::source::Source;
 use zirbana_document::application::source::{Base, Crate, Dotnet, Files, Package};
 use zirbana_document::names::{Key, Name};
 use zirbana_image::acquisition::{Image, Observation, observe_image};
-use zirbana_image::closure::{evaluate, read_closure};
-use zirbana_image::error::ImageError;
+use zirbana_image::closure::{self, Evaluator};
+use zirbana_image::ImageError;
 use zirbana_image::recipe::{Build, Dockerfile};
-use zirbana_image::repository::serve_repository;
 use zirbana_image::snapshot::WorkingTree;
 use zirbana_image::solve::build;
-use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
+use zirbana_document::host::paths::{EngineHome, Location, Directory};
 
-use crate::error::DeploymentError;
-use crate::bindings::generated;
+use crate::{DeploymentError, DriverError};
+use crate::bindings::workspace;
 use crate::host::Host;
 use crate::plan::pulls;
 
@@ -31,7 +29,7 @@ use crate::plan::pulls;
 pub(crate) struct BuildInput {
     folder: PathBuf,
     working: WorkingTree,
-    files: OnceCell<BTreeMap<String, Vec<u8>>>,
+    evaluator: Evaluator,
 }
 
 impl BuildInput {
@@ -51,8 +49,9 @@ pub(crate) struct Runnable {
 
 pub(crate) async fn input(home: &Path, folder: &Path) -> Result<BuildInput, DeploymentError> {
     let folder = fs_err::tokio::canonicalize(folder).await?;
-    let working = WorkingTree::capture(&kept(EngineHome::User(home), Own::In(Subfolder::Snapshots)), &folder).await?;
-    Ok(BuildInput { folder, working, files: OnceCell::new() })
+    let working = WorkingTree::capture(&EngineHome::User(home).path(Location::Directory(Directory::Snapshots)), &folder).await?;
+    let evaluator = Evaluator::new(EngineHome::User(home).path(Location::Directory(Directory::Readings)));
+    Ok(BuildInput { folder, working, evaluator })
 }
 
 pub(crate) fn selected(held: Observation) -> Runnable {
@@ -91,30 +90,23 @@ pub(crate) async fn image(
         Source::Base(base) => (Some(base), None),
         Source::Files(Files { folder, from }) => (from.as_ref(), Some(folder.as_path())),
     };
-    let BuildInput { folder, working, files } = input.ok_or_else(|| ImageError::Unanswered { subject: app.id.to_string() })?;
+    let BuildInput { folder, working, evaluator } = input.ok_or_else(|| ImageError::Unanswered { subject: app.id.to_string() })?;
     let platform = &daemon.platform;
     let closure = match base {
         Some(base) => {
-            let cache = kept(EngineHome::User(&host.home), Own::In(Subfolder::Readings));
-            let files = files.get_or_try_init(|| working.closure_files()).await?;
-            Some(read_closure(base, files, async |evaluation| evaluate(docker, &cache, platform, evaluation).await.map_err(DeploymentError::from)).await?)
+            let files = working.closure_files().await?;
+            Some(closure::read(base, files, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?)
         }
         None => None,
     };
-    let generated = base.map(|_| generated(app, folder)).transpose()?.flatten();
-    let file = generated
-        .as_ref()
-        .map(|(path, text)| {
-            let relative = match path.is_absolute() {
-                true => path.strip_prefix(folder).map_err(|_| ImageError::Escapes { path: path.clone() })?,
-                false => path.as_path(),
-            };
-            Ok::<_, ImageError>((relative.components().filter(|&part| part != std::path::Component::CurDir).collect::<PathBuf>().display().to_string(), text.as_str()))
-        })
-        .transpose()?;
+    let generated = workspace(folder, host).generate(app).await.map_err(|error| DeploymentError::Resources(nonempty_collections::NEVec::new((app.id.name().clone(), error))))?;
+    let file = generated.as_ref().map(|artifact| {
+        let path = artifact.path.to_str().ok_or_else(|| ImageError::NonUtf8Path { path: artifact.path.clone() })?;
+        Ok::<_, ImageError>((path, artifact.source.as_str()))
+    }).transpose()?;
     let recipe = match (base.zip(closure.as_ref()), served) {
-        (Some((base, closure)), served) => Build::Base { base, closure, file: file.as_ref().map(|(path, text)| (path.as_str(), *text)), served },
-        (None, Some(folder)) => Build::Files { folder },
+        (Some((base, closure)), served) => Build::Base { base, closure, file, served },
+        (None, Some(folder)) => Build::Files { folder, file },
         (None, None) => return Err(ImageError::Unanswered { subject: app.id.to_string() }.into()),
     };
     let env = base
@@ -130,7 +122,7 @@ pub(crate) async fn image(
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let snapshot = working.scoped(recipe.inputs()).await?;
-    let dockerfile = Dockerfile::from(&recipe);
+    let dockerfile = Dockerfile::try_from(&recipe)?;
     let identity = dockerfile.identity(&env, &snapshot, platform, platform);
     let rebuild = identity.digest();
     let tag = format!("zirbana/{backend}/{}:{rebuild}", app.id.name());
@@ -142,12 +134,9 @@ pub(crate) async fn image(
         return Ok(held);
     }
     if let Reach::Machine(machine) = docker.reach() {
-        zirbana_machine::baseline::install_git(machine).await?;
+        zirbana_machine::access::ensure_program(machine, "git", "git").await.map_err(DriverError::from)?;
     }
-    let solved = {
-        let served = serve_repository(&snapshot).await?;
-        build(docker, &zirbana_image::solve::App { dockerfile: &dockerfile, builder: platform, platform, snapshot: &snapshot, served: &served, env: &env, name: &tag }).await
-    };
+    let solved = build(docker, &zirbana_image::solve::App { dockerfile: &dockerfile, builder: platform, platform, snapshot: &snapshot, env: &env, name: &tag }).await;
     match observe().await {
         Ok(Some(held)) => Ok(held),
         observed => {

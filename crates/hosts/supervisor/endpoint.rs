@@ -4,33 +4,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{Metadata, Permissions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::{env, path};
 
 use atomic_write_file::{AtomicWriteFile, unix};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt, future, stream};
+use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use hex::FromHex;
 use hmac_sha256::Hash;
+use hyper::body::Bytes;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rustix::fs::Access;
 use rustix::io::Errno;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::task;
+use tokio_util::io::ReaderStream;
 use validated::Validated;
+use zirbana_document::host::paths::{EngineHome, Location};
 use zirbana_document::host::{Os, Scope};
 use zirbana_document::local::{Binary, Daemon};
-use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::{CommandOutput, Privilege};
-use zirbana_ssh::file::install_command;
+use zirbana_ssh::file::WriteOptions;
 
-use crate::jobs::{Change, File, JobKey, Kind};
 use crate::error::SupervisorError;
+use crate::jobs::{Change, File, JobKey, Kind};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Endpoint<'machine> {
@@ -38,10 +42,56 @@ pub enum Endpoint<'machine> {
     Machine(&'machine Connection),
 }
 
+#[derive(Debug)]
+pub(crate) struct Invocation {
+    scope: Scope,
+    program: OsString,
+    arguments: Vec<OsString>,
+}
+
+impl Invocation {
+    pub(crate) fn arg(&mut self, argument: impl AsRef<OsStr>) -> &mut Self { self.args([argument]) }
+
+    pub(crate) fn args(&mut self, arguments: impl IntoIterator<Item = impl AsRef<OsStr>>) -> &mut Self {
+        self.arguments.extend(arguments.into_iter().map(|word| word.as_ref().to_owned()));
+        self
+    }
+
+    pub(crate) fn describe(&self) -> String { format!("{} {:?}", self.program.display(), self.arguments) }
+
+    fn local(&self) -> Command {
+        let Self { scope, program, arguments } = self;
+        let mut command = match scope {
+            Scope::System if !rustix::process::geteuid().is_root() => {
+                let mut sudo = Command::new("sudo");
+                sudo.args((!io::stdin().is_terminal()).then_some("-n")).arg(program);
+                sudo
+            }
+            Scope::User | Scope::System => Command::new(program),
+        };
+        command.args(arguments).kill_on_drop(true);
+        command
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn discover_programs<K>(on: Endpoint<'_>, folders: &str, daemons: &[Daemon<K, Scope>], bound: NonZero<usize>) -> Result<BTreeMap<(Scope, String), PathBuf>, NEVec<SupervisorError>> {
-    const SEARCH: &str = r#"program=$1; shift; for folder do test -f "$folder/$program" && test -x "$folder/$program" && { printf %s "$folder/$program"; exit 0; }; done; exit 3"#;
+    const SEARCH: &str = r#"
+        folders=$1; shift
+        for program do
+            remaining=$folders
+            while :; do
+                folder=${remaining%%:*}
+                candidate=${folder:-.}/$program
+                if test -f "$candidate" && test -x "$candidate"; then
+                    case $candidate in /*) ;; *) candidate=$PWD/$candidate;; esac
+                    printf '%s\0%s\0' "$program" "$candidate"
+                    break
+                fi
+                case $remaining in *:*) remaining=${remaining#*:};; *) break;; esac
+            done
+        done"#;
     let bare = daemons.iter().filter(|daemon| matches!(daemon.binary, Binary::Present)).filter_map(|daemon| Some((daemon.scope, daemon.command.program.bare()?.to_owned())));
     let bare = bare.collect::<BTreeSet<_>>();
     let runs = |scope: Scope, file: &Path| match (scope, fs_err::metadata(file), rustix::fs::access(file, Access::EXEC_OK)) {
@@ -54,7 +104,9 @@ pub async fn discover_programs<K>(on: Endpoint<'_>, folders: &str, daemons: &[Da
         (Scope::User | Scope::System, Err(failed), _) => Err(failed),
     };
     let paths = env::split_paths(folders).collect::<Vec<_>>();
-    let first = move |scope: Scope, program: &str| paths.iter().map(|folder| folder.join(program)).find_map(|file| runs(scope, &file).map(|runnable| runnable.then_some(file)).transpose());
+    let first = move |scope: Scope, program: &str| {
+        paths.iter().map(|folder| folder.join(program)).find_map(|file| runs(scope, &file).and_then(|runnable| runnable.then(|| path::absolute(file)).transpose()).transpose())
+    };
     let locate = move |(scope, program): (Scope, String)| first(scope, &program).map(|located| located.map(|file| ((scope, program), file)));
     match on {
         Endpoint::Here(_) => {
@@ -62,70 +114,139 @@ pub async fn discover_programs<K>(on: Endpoint<'_>, folders: &str, daemons: &[Da
             searched.await.map_err(io::Error::from).map_err(SupervisorError::from)?.ok().map_err(|failed| failed.into_nonempty_iter().map(SupervisorError::from).collect())
         }
         Endpoint::Machine(_) => {
-            let searched = stream::iter(bare).map(async |(scope, program): (Scope, String)| -> Result<Option<((Scope, String), PathBuf)>, SupervisorError> {
+            let grouped = zirbana_document::error::grouped::<_, _, Vec<_>>(bare.into_iter().map(|(scope, name)| (scope, [name])));
+            let searched = stream::iter(grouped).map(async |(scope, names): (Scope, Vec<String>)| {
                 let mut search = command(on, scope, "sh");
-                search.args(["-c", SEARCH, "sh", &program]).args(env::split_paths(folders));
-                match ran(on, &mut search, &[]).await? {
-                    (_, CommandOutput { stdout: _, stderr: _, status: 3 }) => Ok(None),
-                    answer => Ok(Some(((scope, program), PathBuf::from(OsString::from_vec(succeeded(on, answer)?.stdout))))),
-                }
+                search.args(["-c", SEARCH, "sh", folders]).args(names);
+                let answer = succeeded(on, ran(on, &search, &[]).await?)?;
+                let mut fields = answer.stdout.split_inclusive(|&byte| byte == 0);
+                iter::from_fn(|| {
+                    fields.next().map(|name| {
+                        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid executable discovery response");
+                        let name = name.strip_suffix(&[0]).and_then(|name| core::str::from_utf8(name).ok()).ok_or_else(invalid)?;
+                        let file = fields.next().and_then(|file| file.strip_suffix(&[0])).ok_or_else(invalid)?;
+                        Ok(((scope, name.to_owned()), PathBuf::from(OsStr::from_bytes(file))))
+                    })
+                })
+                .collect::<Result<Vec<_>, SupervisorError>>()
             });
-            let searched = searched.buffer_unordered(bound.get()).collect::<Vec<_>>().await;
-            searched.into_iter().filter_map(Result::transpose).collect::<Validated<BTreeMap<_, _>, _>>().ok()
+            searched.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().map(|results| results.into_iter().flatten().collect()).ok()
         }
     }
 }
 
 pub async fn install_executable(on: Endpoint<'_>, scope: Scope, source: &Path, copy: &Path) -> Result<(), SupervisorError> {
-    let bytes = fs_err::tokio::read(source).await?;
-    wrote(on, scope, copy, Permissions::from_mode(0o755), bytes).await
-}
-
-pub(crate) async fn digested(on: Endpoint<'_>, path: &Path) -> Result<Option<[u8; 32]>, SupervisorError> {
-    const HASHED: &str = r#"test -e "$1" || exit 3; exec sha256sum < "$1""#;
+    let options = WriteOptions { mode: 0o755, privilege: privilege(scope), create_new: false };
     match on {
         Endpoint::Machine(machine) => {
-            let mut hashing = command(on, Scope::System, "sh");
-            hashing.args([OsStr::new("-c"), OsStr::new(HASHED), OsStr::new("sh"), path.as_os_str()]);
-            match ran(on, &mut hashing, &[]).await? {
-                (_, CommandOutput { stdout: _, stderr: _, status: 3 }) => Ok(None),
-                (line, answer) => {
-                    let answer = succeeded(on, (line.clone(), answer))?;
-                    let undigested = |source| SupervisorError::Undigested { host: machine.host().to_owned(), command: line, source };
-                    let printed = answer.stdout.get(..64).unwrap_or(&answer.stdout);
-                    <[u8; 32]>::from_hex(printed).map(Some).map_err(undigested)
-                }
-            }
+            let opened = fs_err::tokio::File::open(source).await?;
+            let size = usize::try_from(opened.metadata().await?.len()).map_err(io::Error::other)?;
+            machine.write_stream(copy, size, opened, options).await.map_err(SupervisorError::from)
         }
-        Endpoint::Here(_) => hashed(path).await,
+        Endpoint::Here(_) => write(on, copy, options, fs_err::tokio::read(source).await?).await,
     }
 }
 
-pub async fn contents(on: Endpoint<'_>, paths: impl IntoIterator<Item = &Path>) -> Result<BTreeMap<PathBuf, Vec<u8>>, SupervisorError> {
-    async fn catted(on: Endpoint<'_>, path: &Path) -> Result<Option<Vec<u8>>, SupervisorError> {
-        const CAT: &str = r#"test -e "$1" || exit 3; exec cat "$1""#;
-        match ran(on, command(on, Scope::System, "sh").args([OsStr::new("-c"), OsStr::new(CAT), OsStr::new("sh"), path.as_os_str()]), &[]).await? {
+pub(crate) async fn digested(on: Endpoint<'_>, scope: Scope, path: &Path) -> Result<Option<[u8; 32]>, SupervisorError> {
+    async fn native(on: Endpoint<'_>, scope: Scope, path: &Path) -> Result<Option<[u8; 32]>, SupervisorError> {
+        let script = match os(on) {
+            Os::Linux => r#"test -e "$1" || exit 3; test -r "$1" || exit 77; exec sha256sum < "$1""#,
+            Os::Macos => r#"test -e "$1" || exit 3; test -r "$1" || exit 77; exec shasum -a 256 < "$1""#,
+        };
+        let arguments = [OsStr::new("-c"), OsStr::new(script), OsStr::new("sh"), path.as_os_str()];
+        let hash = async |job_scope| ran(on, command(on, job_scope, "sh").args(arguments), &[]).await;
+        let answer = match hash(Scope::User).await? {
+            (_, CommandOutput { status: 77, .. }) if scope == Scope::System => hash(scope).await?,
+            answer => answer,
+        };
+        match answer {
             (_, CommandOutput { stdout: _, stderr: _, status: 3 }) => Ok(None),
-            answer => Ok(Some(succeeded(on, answer)?.stdout)),
+            (line, answer) => {
+                let answer = succeeded(on, (line.clone(), answer))?;
+                let host = match on {
+                    Endpoint::Here(_) => "localhost",
+                    Endpoint::Machine(machine) => machine.host(),
+                };
+                let undigested = |source| SupervisorError::Undigested { host: host.to_owned(), command: line, source };
+                let printed = answer.stdout.get(..64).unwrap_or(&answer.stdout);
+                <[u8; 32]>::from_hex(printed).map(Some).map_err(undigested)
+            }
         }
     }
-    stream::iter(paths)
-        .then(async |path| {
-            let read = match on {
-                Endpoint::Here(_) => Some(fs_err::tokio::read(path).await),
-                Endpoint::Machine(_) => None,
-            };
-            let answer = match read {
-                Some(Ok(bytes)) => Ok(Some(bytes)),
-                Some(Err(absent)) if absent.kind() == io::ErrorKind::NotFound => Ok(None),
-                Some(Err(failed)) if failed.kind() != io::ErrorKind::PermissionDenied => Err(failed.into()),
-                Some(Err(_)) | None => catted(on, path).await,
-            }?;
-            Ok::<_, SupervisorError>(answer.map(|bytes| (path.to_owned(), bytes)))
+    match on {
+        Endpoint::Machine(_) => native(on, scope, path).await,
+        Endpoint::Here(_) => match hashed(path).await {
+            Err(SupervisorError::Io(failure)) if scope == Scope::System && failure.kind() == io::ErrorKind::PermissionDenied => native(on, scope, path).await,
+            result => result,
+        },
+    }
+}
+
+pub async fn contents(on: Endpoint<'_>, scope: Scope, paths: impl IntoIterator<Item = &Path>) -> Result<BTreeMap<PathBuf, Vec<u8>>, SupervisorError> {
+    let paths = paths.into_iter().collect::<Vec<_>>();
+    match (on, paths.as_slice()) {
+        (_, []) => Ok(BTreeMap::new()),
+        (Endpoint::Machine(_), paths) => read_batch(on, scope, "files", paths.iter().copied().map(Path::as_os_str)).await,
+        (Endpoint::Here(_), paths) => {
+            let read = stream::iter(paths.iter().copied())
+                .then(async |path| match fs_err::tokio::read(path).await {
+                    Ok(bytes) => Ok(Some((path.to_owned(), bytes))),
+                    Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(failed) => Err(failed),
+                })
+                .try_filter_map(|entry| core::future::ready(Ok(entry)))
+                .try_collect()
+                .await;
+            match read {
+                Err(failed) if scope == Scope::System && failed.kind() == io::ErrorKind::PermissionDenied => read_batch(on, scope, "files", paths.iter().copied().map(Path::as_os_str)).await,
+                result => result.map_err(SupervisorError::from),
+            }
+        }
+    }
+}
+
+async fn read_batch(on: Endpoint<'_>, scope: Scope, selection: &str, arguments: impl IntoIterator<Item = &OsStr>) -> Result<BTreeMap<PathBuf, Vec<u8>>, SupervisorError> {
+    const READ: &str = r#"
+        set -e
+        emit() {
+            test -r "$1" || { printf 'cannot read %s\n' "$1" >&2; exit 77; }
+            printf '%s\0' "$1"
+            base64 < "$1"
+            printf '\0'
+        }
+        case "$1" in
+            files) shift; for path do test ! -e "$path" || emit "$path"; done;;
+            directory)
+                directory=$2 prefix=$3
+                test -d "$directory" || exit 0
+                test -r "$directory" && test -x "$directory" || exit 77
+                for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
+                    case ${path##*/} in "$prefix"*) test ! -f "$path" || test -L "$path" || emit "$path";; esac
+                done;;
+        esac"#;
+    let arguments = arguments.into_iter().collect::<Vec<_>>();
+    let read = |read_scope| {
+        let mut invocation = command(on, read_scope, "sh");
+        invocation.args(["-c", READ, "sh", selection]).args(&arguments);
+        async move { ran(on, &invocation, &[]).await }
+    };
+    let answer = match read(Scope::User).await? {
+        (_, CommandOutput { status: 77, .. }) if scope == Scope::System => read(scope).await?,
+        answer => answer,
+    };
+    let bytes = succeeded(on, answer)?.stdout;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid supervisor file response");
+    let mut fields = bytes.split_inclusive(|&byte| byte == 0);
+    iter::from_fn(|| {
+        fields.next().map(|path| {
+            let path = path.strip_suffix(&[0]).ok_or_else(invalid)?;
+            let raw = fields.next().and_then(|raw| raw.strip_suffix(&[0])).ok_or_else(invalid)?;
+            let contents = STANDARD.decode(raw.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>()).map_err(io::Error::other)?;
+            Ok((PathBuf::from(OsStr::from_bytes(path)), contents))
         })
-        .try_filter_map(|entry| core::future::ready(Ok(entry)))
-        .try_collect()
-        .await
+    })
+    .collect::<io::Result<_>>()
+    .map_err(SupervisorError::from)
 }
 
 pub(crate) const fn os(on: Endpoint<'_>) -> Os {
@@ -159,20 +280,19 @@ async fn hashed(path: &Path) -> Result<Option<[u8; 32]>, SupervisorError> {
     Ok(read.await.map_err(io::Error::from)??)
 }
 
-pub(crate) async fn named(on: Endpoint<'_>, place: &Path, prefix: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, SupervisorError> {
-    const FIND: &str = r#"test ! -d "$1" || exec find "$1" -mindepth 1 -maxdepth 1 -type f -name "$2*" -print0"#;
-    let paths = match on {
-        Endpoint::Here(_) => {
-            let filed = entries(place).await?.into_iter().filter(|(path, metadata)| metadata.is_file() && path.file_name().is_some_and(|file| file.as_bytes().starts_with(prefix.as_bytes())));
-            filed.map(|(path, _)| path).collect::<Vec<_>>()
-        }
-        Endpoint::Machine(_) => {
-            let arguments = [OsStr::new("-c"), OsStr::new(FIND), OsStr::new("sh"), place.as_os_str(), OsStr::new(prefix)];
-            let listed = succeeded(on, ran(on, command(on, Scope::System, "sh").args(arguments), &[]).await?)?;
-            listed.stdout.split(|&byte| byte == 0).filter(|path| !path.is_empty()).map(|path| PathBuf::from(OsStr::from_bytes(path))).collect()
-        }
-    };
-    contents(on, paths.iter().map(PathBuf::as_path)).await
+pub(crate) async fn named(on: Endpoint<'_>, scope: Scope, place: &Path, prefix: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, SupervisorError> {
+    match on {
+        Endpoint::Here(_) => match entries(place).await {
+            Ok(entries) => {
+                let paths = entries.iter().filter(|(path, metadata)| metadata.is_file() && path.file_name().is_some_and(|file| file.as_bytes().starts_with(prefix.as_bytes())));
+                contents(on, scope, paths.map(|(path, _)| path.as_path())).await
+            }
+            Err(SupervisorError::Io(failed)) if scope == Scope::System && failed.kind() == io::ErrorKind::PermissionDenied =>
+                read_batch(on, scope, "directory", [place.as_os_str(), OsStr::new(prefix)]).await,
+            Err(failed) => Err(failed),
+        },
+        Endpoint::Machine(_) => read_batch(on, scope, "directory", [place.as_os_str(), OsStr::new(prefix)]).await,
+    }
 }
 
 pub(crate) async fn entries(place: &Path) -> Result<Vec<(PathBuf, Metadata)>, SupervisorError> {
@@ -198,67 +318,59 @@ pub(crate) async fn laid(on: Endpoint<'_>, home: &Path, change: &Change, files: 
                 Kind::Service | Kind::Timer => 0o644,
                 Kind::List | Kind::Environment => 0o600,
             };
-            wrote(on, *scope, path, Permissions::from_mode(mode), bytes.clone()).await
+            write(on, path, WriteOptions { mode, privilege: privilege(*scope), create_new: false }, bytes.clone()).await
         })
         .await?;
     match upload {
         Some(_) => Ok(()),
-        None => removed(on, *scope, [kept(EngineHome::new(*scope, home), Own::Uploads { name })]).await,
+        None => removed(on, *scope, [EngineHome::new(*scope, home).path(Location::Uploads { name })]).await,
     }
 }
 
-pub(crate) async fn wrote(on: Endpoint<'_>, scope: Scope, path: &Path, mode: Permissions, bytes: Vec<u8>) -> Result<(), SupervisorError> {
-    let raised = || !rustix::process::geteuid().is_root();
-    match (on, scope) {
-        (Endpoint::Machine(machine), Scope::User | Scope::System) => {
-            let privilege = match scope {
-                Scope::User => Privilege::Login,
-                Scope::System => Privilege::Root,
-            };
-            machine.write_file(path, &mode, privilege, &bytes).await.map_err(SupervisorError::from)
+pub(crate) async fn write(on: Endpoint<'_>, path: &Path, options: WriteOptions, bytes: Vec<u8>) -> Result<(), SupervisorError> {
+    let scope = match options.privilege {
+        Privilege::Login => Scope::User,
+        Privilege::Root => Scope::System,
+    };
+    match on {
+        Endpoint::Machine(machine) => machine.write_file(path, &bytes, options).await.map_err(SupervisorError::from),
+        Endpoint::Here(_) if options.create_new || (scope == Scope::System && !rustix::process::geteuid().is_root()) => {
+            let [program, arguments @ ..] = options.command(path, bytes.len());
+            let result = ran(on, command(on, scope, &program).args(arguments), &bytes).await?;
+            match result.1.status {
+                status if options.create_new && WriteOptions::is_conflict(status) => Err(io::Error::new(io::ErrorKind::AlreadyExists, path.display().to_string()).into()),
+                _ => succeeded(on, result).map(drop),
+            }
         }
-        (Endpoint::Here(_), Scope::System) if raised() => {
-            let [program, arguments @ ..] = install_command(path, &mode, bytes.len());
-            succeeded(on, ran(on, command(on, scope, &program).args(arguments), &bytes).await?).map(drop)
-        }
-        (Endpoint::Here(_), Scope::User | Scope::System) => {
+        Endpoint::Here(_) => {
             let path = path.to_owned();
-            Ok(task::spawn_blocking(move || staged(&path, mode.mode(), bytes.as_slice())).await.map_err(io::Error::from)??)
+            Ok(task::spawn_blocking(move || staged(&path, options.mode, bytes.as_slice())).await.map_err(io::Error::from)??)
         }
+    }
+}
+
+pub(crate) const fn privilege(scope: Scope) -> Privilege {
+    match scope {
+        Scope::User => Privilege::Login,
+        Scope::System => Privilege::Root,
     }
 }
 
 pub(crate) async fn removed(on: Endpoint<'_>, scope: Scope, paths: impl IntoIterator<Item = PathBuf>) -> Result<(), SupervisorError> {
-    succeeded(on, ran(on, command(on, scope, "rm").arg("-rf").args(paths), &[]).await?).map(drop)
+    let mut paths = paths.into_iter().peekable();
+    OptionFuture::from(paths.peek().is_some().then(async move || succeeded(on, ran(on, command(on, scope, "rm").args(["-rf", "--"]).args(paths), &[]).await?).map(drop))).await.transpose().map(drop)
 }
 
-pub(crate) fn command(on: Endpoint<'_>, scope: Scope, program: impl AsRef<OsStr>) -> Command {
-    match (on, scope) {
-        (Endpoint::Here(_), Scope::System) if !rustix::process::geteuid().is_root() => {
-            let mut sudo = Command::new("sudo");
-            sudo.args((!io::stdin().is_terminal()).then_some("-n")).arg(program);
-            sudo
-        }
-        (Endpoint::Machine(_), Scope::System) => {
-            let mut arguments = Privilege::Root.arguments([program]);
-            let mut raised = Command::new(arguments.next().expect("a privileged command has a program"));
-            raised.args(arguments);
-            raised
-        }
-        (Endpoint::Here(_) | Endpoint::Machine(_), Scope::User) | (Endpoint::Here(_), Scope::System) => Command::new(program),
-    }
-}
+pub(crate) fn command(_on: Endpoint<'_>, scope: Scope, program: impl AsRef<OsStr>) -> Invocation { Invocation { scope, program: program.as_ref().to_owned(), arguments: Vec::new() } }
 
-pub(crate) async fn ran(on: Endpoint<'_>, command: &mut Command, input: &[u8]) -> Result<(String, CommandOutput), SupervisorError> {
-    let text = format!("{:?}", command.as_std());
+pub(crate) async fn ran(on: Endpoint<'_>, invocation: &Invocation, input: &[u8]) -> Result<(String, CommandOutput), SupervisorError> {
+    let Invocation { scope, program, arguments } = invocation;
+    let text = invocation.describe();
     match on {
-        Endpoint::Machine(machine) => {
-            let std = command.as_std();
-            Ok((text, machine.run(iter::chain([std.get_program()], std.get_args()), input, Privilege::Login).await?))
-        }
+        Endpoint::Machine(machine) => Ok((text, machine.run(iter::chain([program], arguments), input, privilege(*scope)).await?)),
         Endpoint::Here(_) => {
             let unrun = |source| SupervisorError::Unrun { command: text.clone(), source };
-            let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(unrun)?;
+            let mut child = invocation.local().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(unrun)?;
             let feeding = OptionFuture::from(child.stdin.take().map(async move |mut pipe| pipe.write_all(input).await));
             let (fed, output) = future::join(feeding, child.wait_with_output()).await;
             let output = output.map_err(unrun)?;
@@ -274,15 +386,41 @@ pub(crate) async fn ran(on: Endpoint<'_>, command: &mut Command, input: &[u8]) -
     }
 }
 
-pub(crate) fn succeeded(on: Endpoint<'_>, read: (String, CommandOutput)) -> Result<CommandOutput, SupervisorError> { if read.1.status == 0 { Ok(read.1) } else { Err(failed(on, read)) } }
+pub(crate) async fn output(on: Endpoint<'_>, invocation: Invocation) -> Result<impl Stream<Item = Result<Bytes, SupervisorError>> + use<>, SupervisorError> {
+    match on {
+        Endpoint::Machine(machine) => {
+            let Invocation { scope, program, arguments } = invocation;
+            let remote = machine.process(iter::chain([program], arguments), privilege(scope)).await?;
+            Ok(future::Either::Left(ReaderStream::new(remote.checked_eof()).map_err(SupervisorError::from)))
+        }
+        Endpoint::Here(_) => {
+            let text = invocation.describe();
+            let mut child = invocation.local().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|source| SupervisorError::Unrun { command: text.clone(), source })?;
+            let reading = child.stdout.take().ok_or_else(|| io::Error::other("supervisor command has no output stream"))?;
+            let errors = stream::once(async move {
+                match child.wait_with_output().await {
+                    Ok(output) if output.status.success() => None,
+                    Ok(output) => Some(Err(SupervisorError::ended(text, output.status, &output.stderr))),
+                    Err(source) => Some(Err(SupervisorError::Unrun { command: text, source })),
+                }
+            })
+            .filter_map(core::future::ready);
+            Ok(future::Either::Right(stream::select(ReaderStream::new(reading).map_err(SupervisorError::from), errors)))
+        }
+    }
+}
+
+pub(crate) fn succeeded(on: Endpoint<'_>, read: (String, CommandOutput)) -> Result<CommandOutput, SupervisorError> {
+    match read {
+        (_, output @ CommandOutput { status: 0, .. }) => Ok(output),
+        answer => Err(failed(on, answer)),
+    }
+}
 
 pub(crate) fn failed(on: Endpoint<'_>, (command, CommandOutput { stdout: _, stderr, status }): (String, CommandOutput)) -> SupervisorError {
     match on {
         Endpoint::Here(_) => SupervisorError::Exited { command, status: status.cast_signed(), said: String::from_utf8_lossy_owned(stderr) },
-        Endpoint::Machine(machine) => match (CommandOutput { stdout: Vec::new(), stderr, status }).require_success(machine.host(), || command) {
-            Ok(_) => unreachable!("failure requires a nonzero status"),
-            Err(error) => error.into(),
-        },
+        Endpoint::Machine(machine) => zirbana_ssh::SshError::Exited { host: machine.host().to_owned(), command, status, said: String::from_utf8_lossy_owned(stderr) }.into(),
     }
 }
 

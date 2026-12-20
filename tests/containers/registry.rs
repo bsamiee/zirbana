@@ -7,15 +7,7 @@ use zirbana_document::error::{Refusal, Rule};
 use zirbana_document::registry::Registry;
 use zirbana_image::registry::{AuthConfig, AuthConfigError, Unpaired};
 
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error(transparent)]
-    Refused(#[from] Refusal),
-    #[error(transparent)]
-    Auth(#[from] AuthConfigError),
-}
+use super::Failure;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -23,17 +15,18 @@ enum Failure {
 
 #[test]
 fn docker_s_own_form_gives_each_host_its_user_and_token() -> Result<(), Failure> {
-    let text = r#"{"auths":{"https://index.docker.io/v1/":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuOnNlc2FtZQ=="}}}"#;
+    let text = r#"{"auths":{"https://index.docker.io/v1/":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"ghcr.io":{"auth":"U2luYmFkOnNldmVuOnZveWFnZXM="}}}"#;
     let (held, hub, ghcr) = (text.parse::<AuthConfig>()?, Registry::try_new("docker.io")?, Registry::try_new("ghcr.io")?);
     let read = held.auths.iter().map(|(host, credential)| (host, credential.user(), credential.token().expose_secret())).collect::<Vec<_>>();
-    assert_eq!(read, [(&hub, "Aladdin", "open sesame"), (&ghcr, "Aladdin", "open:sesame")], "Docker Hub under its v1 URL, and a token holding a `:` split at the first: {text}");
+    assert_eq!(read, [(&hub, Some("Aladdin"), "open sesame"), (&ghcr, Some("Sinbad"), "seven:voyages")]);
     Ok(())
 }
 
 #[rstest]
 #[case::creds_store_beside_auths(r#"{"auths":{},"credsStore":"desktop"}"#, "credsStore")]
+#[case::credential_helper_beside_auths(r#"{"auths":{},"credHelpers":{"ghcr.io":"desktop"}}"#, "credHelpers")]
 #[case::two_keys_of_one_host(r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuOnNlc2FtZQ=="}}}"#, "auths")]
-fn a_form_docker_holds_beside_auths_is_refused_at_its_path(#[case] text: &str, #[case] path: &str) {
+fn unsupported_credential_sources_and_duplicate_hosts_report_their_wire_paths(#[case] text: &str, #[case] path: &str) {
     assert_matches!(text.parse::<AuthConfig>(), Err(AuthConfigError::Unread { path: at, category: Category::Data }) if at.to_string() == path, "{text}");
 }
 

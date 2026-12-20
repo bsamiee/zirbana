@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_with::serde_as;
 use zirbana_document::wire::Text;
 
-use crate::error::ImageError;
 use crate::closure::{Closure, DEBIAN, Evaluation, Images, Input, find_present, find_root, join, join_within};
+use crate::error::ImageError;
 use crate::recipe::in_repo;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -45,7 +45,7 @@ struct Located {
 
 const MANIFEST: &str = "pyproject.toml";
 const LOCK: &str = "uv.lock";
-pub(super) const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
+const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
 pub(super) const FILES: [&str; 5] = [MANIFEST, LOCK, VERSIONS[0], VERSIONS[1], "uv.toml"];
 
 pub(crate) async fn read<E>(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
@@ -55,9 +55,13 @@ where E: From<ImageError> {
     let unlisted = || ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) };
     let pyproject = join(&folder, MANIFEST);
     let stated = snapshot.get(&pyproject).ok_or_else(unlisted)?;
-    let ancestors = Path::new(&folder).ancestors().take_while(|above| above.starts_with(&root)).map(|above| above.display().to_string());
-    let version = ancestors.flat_map(|above| VERSIONS.map(|name| join(&above, name))).find(|path| snapshot.contains_key(path));
-    let files = iter::chain(find_present(&root, &FILES, snapshot), version).collect::<BTreeSet<_>>();
+    let version = Path::new(&folder)
+        .ancestors()
+        .take_while(|above| above.starts_with(&root))
+        .flat_map(|above| VERSIONS.map(|name| above.join(name)))
+        .find_map(|path| path.to_str().filter(|&path| snapshot.contains_key(path)).map(str::to_owned));
+    let configuration = [MANIFEST, LOCK, "uv.toml"];
+    let files = iter::chain(find_present(&root, &configuration, snapshot), version).collect::<BTreeSet<_>>();
     let manifest = |path: &Path| path.starts_with(&root) && path.ends_with(MANIFEST);
     let read = snapshot.iter().filter(|(path, _)| files.contains(*path) || manifest(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
     let evaluate = |inputs, command: &[&str]| Evaluation { image: PIN.build, files: inputs, workdir: in_repo(&root), command: command.iter().copied().map(str::to_owned).collect() };

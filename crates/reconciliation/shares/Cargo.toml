@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Reconcile PostgreSQL, Redis, Valkey, SeaweedFS and Traefik resources"
+keywords = ["postgres", "redis", "valkey", "storage"]
+categories = ["database", "asynchronous"]
 
 [lib]
 path    = "lib.rs"
@@ -25,13 +27,15 @@ hmac-sha256.workspace = true
 ignore.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
+jiff-sqlx.workspace = true
 nonempty-collections.workspace = true
+petgraph = { workspace = true, features = ["graphmap"] }
 redis.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["json", "tls-rustls-aws-lc-rs"] }
 strum.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true

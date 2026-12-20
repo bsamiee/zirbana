@@ -71,7 +71,15 @@ with recursive share as (
     join pg_roles r on r.oid = m.roleid
     union all
     select 1, format('ALTER %s %s OWNER TO %I', o.kind, o.name, pg_get_userbyid(s.owner))
-    from share s cross join objects o where o.owner = s.reader and o.transfer
+    from share s cross join objects o
+    where o.transfer and (o.owner = s.reader or pg_get_userbyid(o.owner)::text = any($5))
+    union all
+    select 1, format('ALTER %s %I.%I OWNER TO %I', case when t.typtype = 'd' then 'DOMAIN' else 'TYPE' end,
+                     n.nspname, t.typname, pg_get_userbyid(s.owner))
+    from share s cross join namespaces n join pg_type t on t.typnamespace = n.oid
+    where pg_get_userbyid(t.typowner)::text = any($5)
+      and (t.typtype in ('d', 'e', 'r') or (t.typtype = 'c' and exists (select from pg_class c where c.oid = t.typrelid and c.relkind = 'c')))
+      and not exists (select from extension_members m where m.classid = 'pg_type'::regclass and m.objid = t.oid)
     union all
     select case when a.grantor = o.owner then 2 else 3 end,
         format('REVOKE %s%s ON %s %s FROM %s GRANTED BY %I CASCADE', case when a.privilege_type = any(r.allowed) then 'GRANT OPTION FOR ' else '' end,

@@ -1,11 +1,12 @@
 use core::time::Duration;
+use core::num::NonZero;
 use std::io;
-use std::net::Ipv4Addr;
+use core::net::{Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
 use bollard::body_try_stream;
 use bollard::models::ExecConfig;
-use bollard::query_parameters::{CreateImageOptions, DownloadFromContainerOptions, InspectImageOptions, UploadToContainerOptions};
+use bollard::query_parameters::{DownloadFromContainerOptions, InspectImageOptions, UploadToContainerOptions};
 use futures::TryStreamExt;
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -18,21 +19,23 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncWriteExt, copy};
 use tokio_util::io::{ReaderStream, StreamReader};
 use zirbana_docker::archive::written;
-use zirbana_docker::endpoint::Docker;
+use zirbana_docker::endpoint::{Docker, observe_daemon};
 use zirbana_docker::project::Project;
-use zirbana_docker::rollout::gone;
 use zirbana_document::secret::Generated;
 use zirbana_document::catalog::postgres::{PORT, USER};
-use zirbana_plan::error::PlanError;
+use zirbana_image::acquisition::observe_image;
+use zirbana_image::ImageError;
+use zirbana_plan::PlanError;
 use zirbana_shares::postgres::MAINTENANCE;
 use zirbana_shares::postgres::recovery::{INVENTORY, Restored, Snapshot};
 use zirbana_ssh::connection::Connection;
+use zirbana_ssh::forward::Forward;
 use zirbana_state::record::{Instance, draw};
 
 use super::{BackupError, Database, remaining};
 use crate::shares::{container, postgres_admin, postgres_port};
 use crate::structure::{HelperMode, with_helper, with_restoration};
-use crate::error::{DeploymentError, DriverError};
+use crate::{DeploymentError, DriverError};
 use crate::continuity::Recovery;
 
 const DIRECTORY: &str = "/tmp/zirbana-postgres-snapshot";
@@ -63,8 +66,8 @@ pub(crate) async fn capture(
     deadline: Option<Instant>,
 ) -> Result<(Metadata, NamedTempFile), DeploymentError> {
     let port = postgres_port(record, &database.instance, PORT)?;
-    let forward = futures::future::OptionFuture::from(remote.map(|connection| connection.listen((Ipv4Addr::LOCALHOST, port.get()).into()))).await.transpose()?;
-    let port = forward.as_ref().map(zirbana_ssh::forward::LocalForward::port).unwrap_or(port);
+    let forward = futures::future::OptionFuture::from(remote.map(|connection| connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, port.get())).into()))).await.transpose()?;
+    let port = forward.as_ref().map_or(port, Forward::port);
     let file = NamedTempFile::new()?;
     let expected = record.system_identifier.ok_or_else(|| PlanError::Unrecorded { instance: database.instance.clone() })?;
     let administrator = postgres_admin(record, &database.instance)?;
@@ -78,7 +81,7 @@ pub(crate) async fn capture(
         client.run(name, ["mkdir", "-m", "700", DIRECTORY]).await?;
         written(docker, helper, QUERY, USER, INVENTORY.as_bytes()).await?;
         let captured = Snapshot::read(port, administrator, name, async |snapshot| {
-            (snapshot.system == expected).then_some(()).ok_or_else(|| io::Error::other(format!("{} belongs to PostgreSQL cluster {}, expected {expected}", database, snapshot.system)))?;
+            (snapshot.system == expected).then_some(()).ok_or_else(|| io::Error::other(format!("{database} belongs to PostgreSQL cluster {}, expected {expected}", snapshot.system)))?;
             client.run(name, ["pg_dump", "--format=custom", "--snapshot", snapshot.identity, "--file", DUMP]).await?;
             client.psql(name, ["-v", &format!("snapshot={}", snapshot.identity), "-o", EVIDENCE, "-f", QUERY]).await?;
             client
@@ -106,24 +109,35 @@ pub(crate) async fn capture(
         Ok(captured)
     })
     .await;
-    let closed = futures::future::OptionFuture::from(forward.map(|forward| forward.close())).await.transpose();
+    let closed = futures::future::OptionFuture::from(forward.map(Forward::close)).await.transpose();
     let captured = captured?;
     closed?;
     Ok((Metadata { captured, source_system: expected, image }, file))
 }
 
-pub(crate) async fn restore(docker: &Docker, database: &Database, metadata: &Metadata, file: &NamedTempFile, lifespan: Duration) -> Result<Recovery, DriverError> {
+pub(crate) async fn restore(
+    docker: &Docker,
+    database: &Database,
+    metadata: &Metadata,
+    file: &NamedTempFile,
+    lifespan: Duration,
+    auth: Option<&SecretString>,
+) -> Result<Recovery, DeploymentError> {
     let image = &metadata.image;
-    match gone(docker.inspect_image(image, None::<InspectImageOptions>).await)? {
-        Some(_) => (),
+    let platform = observe_daemon(docker).await?.platform;
+    let restored = match observe_image(docker, image, Some(&platform)).await? {
+        Some(found) => found,
         None => {
-            metadata.portable().map_err(io::Error::other)?;
-            let request = CreateImageOptions { from_image: Some(image.clone()), ..CreateImageOptions::default() };
-            docker.create_image(Some(request), None, None).try_for_each(async |_| Ok(())).await?;
+            let reference = image.parse::<Reference>().ok().filter(|parsed| parsed.digest().is_some()).ok_or_else(|| BackupError::Image(image.clone()))?;
+            let resolved = crate::plan::pulls([&reference], auth, NonZero::<usize>::MIN)
+                .await?
+                .remove(&reference)
+                .ok_or_else(|| ImageError::Unanswered { subject: image.clone() })?;
+            resolved.acquire_for(docker, &platform).await?
         }
-    }
+    };
     let password = draw(Generated::Password, &mut UnwrapErr(SysRng));
-    with_restoration(docker, image, &password, lifespan, async |helper| {
+    with_restoration(docker, restored.id.as_ref(), &password, lifespan, async |helper| {
         let file = tokio::fs::File::from_std(file.reopen()?);
         let target = UploadToContainerOptions { path: "/tmp".to_owned(), no_overwrite_dir_non_dir: Some("true".to_owned()), ..UploadToContainerOptions::default() };
         docker.upload_to_container(helper, Some(target), body_try_stream(ReaderStream::new(file))).await?;
@@ -133,18 +147,19 @@ pub(crate) async fn restore(docker: &Docker, database: &Database, metadata: &Met
         written(docker, helper, QUERY, USER, INVENTORY.as_bytes()).await?;
         client.psql("postgres", ["-f", ROLES]).await?;
         client.run("postgres", ["pg_restore", "--dbname=postgres", "--create", "--no-owner", "--no-privileges", "--no-tablespaces", "--exit-on-error", DUMP]).await?;
-        client.run(name, ["pg_amcheck", "--database", name, "--install-missing", "--heapallindexed", "--checkunique"]).await?;
         let restored = client.psql(name, ["-f", QUERY]).await?;
+        client.run(name, ["pg_amcheck", "--database", name, "--install-missing", "--heapallindexed", "--checkunique"]).await?;
         let evidence = zirbana_docker::archive::read(docker, helper, EVIDENCE).await?.ok_or_else(|| io::Error::other("the PostgreSQL archive has no snapshot inventory"))?;
-        Ok(Recovery {
+        Ok(Restored::compare(&evidence, &restored).map(|restored| Recovery {
             instance: database.instance.clone(),
             database: database.name.clone(),
             captured: metadata.captured,
             source_system: metadata.source_system,
-            restored: Restored::compare(&evidence, &restored).map_err(io::Error::other)?,
-        })
+            restored,
+        }))
     })
-    .await
+    .await?
+    .map_err(DeploymentError::from)
 }
 
 struct Client<'helper> {

@@ -1,27 +1,68 @@
-use jsonrpsee_types::{ErrorObjectOwned, Id};
-use tokio_util::codec::LinesCodecError;
-use zirbana_document::session::Label;
+use core::num::NonZero;
+use core::time::Duration;
+use std::io;
+use std::path::PathBuf;
+
+use crate::Label;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct Refusal {
+    pub code: i32,
+    pub message: String,
+    pub data: Option<String>,
+}
 
 #[derive(Debug, thiserror::Error)]
-pub enum LeaseError {
-    #[error("the session process closed before answering")]
+pub enum SessionError {
+    #[error("session label {value:?} is empty or contains a control character")]
+    InvalidLabel { value: String },
+    #[error("a timed lease cannot use a lifetime of {ttl:?}")]
+    InvalidLifetime { ttl: Duration },
+    #[error("the session stream closed before completing the exchange")]
     Closed,
-    #[error("the session process sent an unsolicited response")]
+    #[error("the session peer sent an unsolicited response")]
     Unexpected,
-    #[error("the session process refused the request: {}", .0.message())]
-    Refused(ErrorObjectOwned),
-    #[error("the session process answered for {received:?}, expected {expected:?}")]
-    Identity { expected: Id<'static>, received: Id<'static> },
-    #[error("the session socket belongs to process {actual:?}, expected {started}")]
-    Peer { started: u32, actual: Option<u32> },
-    #[error("the session process answered for label `{received}`, expected `{expected}`")]
+    #[error("the session peer refused the request")]
+    Refused(#[source] Refusal),
+    #[error("the session peer answered for {received}, expected {expected}")]
+    Identity { expected: String, received: String },
+    #[error("the session peer admitted label `{received}`, expected `{expected}`")]
     Mismatch { expected: Label, received: Label },
-    #[error("the session process omitted the response protocol version")]
+    #[error("the session peer omitted the response protocol version")]
     Version,
-    #[error("could not decode the session process's response")]
-    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("could not write a session request as JSON")]
+    #[error("the session frame exceeded {limit} bytes")]
+    Oversized { limit: NonZero<usize> },
+    #[error("the session peer sent an invalid UTF-8 frame")]
+    InvalidUtf8,
+    #[error("the session peer sent an unterminated frame")]
+    Unterminated,
+    #[error("could not decode the session message at {path}")]
+    Decode { path: String, source: serde_json::Error },
+    #[error("could not encode the session message")]
     Encode(#[from] serde_json::Error),
-    #[error("the session process's stream could not be read")]
-    Line(#[from] LinesCodecError),
+    #[error("the fixture session lost its lease")]
+    LeaseLost(#[source] Box<Self>),
+    #[error("the session startup timed out after {timeout:?}")]
+    StartupTimeout { timeout: Duration },
+    #[error("the session connection timed out after {timeout:?}")]
+    ConnectionTimeout { timeout: Duration },
+    #[error("a session frame could not be written within {timeout:?}")]
+    WriteTimeout { timeout: Duration },
+    #[error("the session cleanup drain timed out after {timeout:?}")]
+    DrainTimeout { timeout: Duration },
+    #[error("the session endpoint belongs to process {actual:?}, expected {started}")]
+    Peer { started: u32, actual: Option<u32> },
+    #[error("another session process holds `{}`", path.display())]
+    Locked { path: PathBuf },
+    #[error("`{}` exists and is not a Unix socket", path.display())]
+    NotSocket { path: PathBuf },
+    #[error("could not use session endpoint `{}`", path.display())]
+    Endpoint { path: PathBuf, source: io::Error },
+    #[error("could not detach the session process")]
+    Detach(#[source] io::Error),
+    #[error("could not raise the session process's open-file limit")]
+    FileLimit(#[source] io::Error),
+    #[error("the session stream failed")]
+    Io(#[from] io::Error),
 }

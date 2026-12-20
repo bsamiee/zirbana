@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
-use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, Network, Volume};
+use bollard::models::{ContainerStateStatusEnum, ContainerSummary, ContainerSummaryStateEnum, Network, Volume};
 use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, RemoveVolumeOptions};
 use futures::{StreamExt, future, stream};
 use itertools::Itertools;
@@ -17,21 +17,21 @@ use serde::de::value;
 use serde::de::value::StrDeserializer;
 use tokio::task;
 use validated::Validated;
+use zirbana_document::host::HOUSEKEEPING_MINUTES;
+use zirbana_document::host::paths::{Directory, EngineHome, Location};
 use zirbana_document::process::{LifetimeDiscriminants, Renew};
-use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
-use zirbana_plan::keep::HOUSEKEEPING_MINUTES;
 
-use crate::rollout::{container_labels, filters, gone, identified, inspect_container, listed_volumes, retired};
 use crate::deadline::{Expiry, Record, due, held, stored};
 use crate::endpoint::Docker;
-use crate::project::{HELPER, Label, Project, SessionHome, labelled};
-use crate::network;
 use crate::error::DockerError;
+use crate::network;
+use crate::project::{HELPER, Label, Project, SessionHome, labelled};
+use crate::rollout::{container_labels, filters, gone, identified, inspect_container, listed_volumes, retired};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-pub struct SweepObservation {
+pub struct Observation {
     pub containers: Vec<ContainerSummary>,
     pub networks: Vec<Network>,
     pub volumes: Vec<Volume>,
@@ -59,7 +59,7 @@ pub struct SessionObjects {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(SweepObservation, Vec<DockerError>), NEVec<DockerError>> {
+pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(Observation, Vec<DockerError>), NEVec<DockerError>> {
     fn taken(lock: &Path) -> Result<bool, DockerError> {
         match fs_err::File::open(lock) {
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -114,7 +114,7 @@ pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZer
     let networks = docker.list_networks(Some(ListNetworksOptions { filters: Some(filters("label", vec![scope()])) }));
     let volumes = listed_volumes(docker, filters("label", vec![scope()]));
     let deadlines = async {
-        let found = entries(kept(home, Own::In(Subfolder::Deadlines))).await?;
+        let found = entries(home.path(Location::Directory(Directory::Deadlines))).await?;
         let regular = found.into_iter().filter(|(file, kind)| kind.is_file() && file.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")));
         let ids = regular.filter_map(|(file, _)| Some((file.file_name()?.to_str()?.to_owned(), file)));
         let outcomes = stream::iter(ids)
@@ -130,7 +130,7 @@ pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZer
         Ok::<_, DockerError>((records.into_iter().flatten().collect::<BTreeMap<_, _>>(), unread_ids, errors))
     };
     let answered = async {
-        let found = entries(kept(home, Own::In(Subfolder::Session))).await?;
+        let found = entries(home.path(Location::Directory(Directory::Session))).await?;
         let sessions = found
             .iter()
             .filter_map(|(file, _)| {
@@ -146,7 +146,7 @@ pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZer
         let sessions = sessions
             .into_iter()
             .map(|version| {
-                let locks = [Own::SocketLock { version: &version }, Own::SessionLock { version: &version }].map(|own| kept(home, own));
+                let locks = [Location::SocketLock { version: &version }, Location::SessionLock { version: &version }].map(|own| home.path(own));
                 (version, locks)
             })
             .collect::<Vec<_>>();
@@ -160,17 +160,17 @@ pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZer
     let read = Validated::from(deadlines).map2(Validated::from(answered), |(records, unread_ids, errors), live| (records, unread_ids, errors, live));
     let networks = Validated::from(networks.map_err(DockerError::from));
     let observed = Validated::from(containers).map4(networks, Validated::from(volumes), read, |containers, networks, volumes, (records, unread_ids, errors, (live, sockets))| {
-        (SweepObservation { containers, networks, volumes, deadlines: records, unread_deadlines: unread_ids, answered: live, home: Some(owner), sockets }, errors)
+        (Observation { containers, networks, volumes, deadlines: records, unread_deadlines: unread_ids, answered: live, home: Some(owner), sockets }, errors)
     });
     observed.ok()
 }
 
-pub async fn cleared(docker: &Docker, home: EngineHome<'_>, sweep: Sweep, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
+pub async fn cleared(docker: &Docker, home: EngineHome<'_>, sweep: Sweep, now: Timestamp, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
     let Sweep { containers, deadlines, sessions, expirations } = sweep;
     let owner = SessionHome::new(home)?;
     let session = stream::iter(sessions)
         .then(async |(version, objects)| -> Result<(), NEVec<DockerError>> {
-            let locks = [Own::SocketLock { version: &version }, Own::SessionLock { version: &version }].map(|own| kept(home, own));
+            let locks = [Location::SocketLock { version: &version }, Location::SessionLock { version: &version }].map(|own| home.path(own));
             let locked = task::spawn_blocking(move || -> io::Result<_> {
                 locks[0].parent().map(fs_err::create_dir_all).transpose()?;
                 let lock = |path: &Path| -> io::Result<Option<fs_err::File>> {
@@ -197,7 +197,7 @@ pub async fn cleared(docker: &Docker, home: EngineHome<'_>, sweep: Sweep, bound:
             .map_err(DockerError::from)?;
             match locked {
                 Some(_locked) => {
-                    let socket = unlink_socket(&kept(home, Own::Socket { version: &version })).await;
+                    let socket = unlink_socket(&home.path(Location::Socket { version: &version })).await;
                     let owns_volume = |labels: &HashMap<String, String>| session_owner(Some(labels)).is_some_and(|(scope, engine, _)| owner.as_str() == scope && version.as_str() == engine);
                     let cleaned = emptied(docker, objects.containers.into_iter().map(Ok), objects.networks.into_iter().map(Ok), objects.volumes.into_iter().map(Ok), owns_volume, bound).await;
                     cleaned.map2(Validated::from(socket), |(), ()| ()).ok()
@@ -209,25 +209,40 @@ pub async fn cleared(docker: &Docker, home: EngineHome<'_>, sweep: Sweep, bound:
     let failed = stream::iter(containers)
         .map(async |id| {
             let cleared = async {
-                if let Some((expiry, deadline)) = expirations.get(&id) {
-                    let Some(existing) = inspect_container(docker, &id).await? else { return Ok(()) };
-                    let labels = container_labels(&existing);
-                    let scoped = labelled(labels, Label::Session).is_none() || labelled(labels, Label::Home) == Some(owner.as_str());
-                    if existing.id.as_deref() != Some(id.as_str()) || !scoped || ending(labels) != Some(LifetimeDiscriminants::Expiring)
-                        || Expiry::observed(labels).as_ref() != Some(expiry)
-                    {
-                        return Err(DockerError::Unanswered { subject: id.clone() });
+                let Some(existing) = inspect_container(docker, &id).await? else { return Ok(()) };
+                let labels = container_labels(&existing);
+                let scoped = labelled(labels, Label::Session).is_none() || labelled(labels, Label::Home) == Some(owner.as_str());
+                let unanswered = || DockerError::Unanswered { subject: id.clone() };
+                (existing.id.as_deref() == Some(id.as_str()) && scoped).then_some(()).ok_or_else(unanswered)?;
+                let expiry = expirations.get(&id);
+                match (expiry, ending(labels), labelled(labels, Label::Project)) {
+                    (expected, Some(LifetimeDiscriminants::Expiring), _) => {
+                        let matching = match expected {
+                            Some((deadline, _)) => Expiry::observed(labels).as_ref() == Some(deadline),
+                            None => labelled(labels, Label::Expiry).is_none(),
+                        };
+                        matching.then_some(()).ok_or_else(unanswered)?;
+                        let current = held(&home.path(Location::Deadline { id: &id })).await?;
+                        let deadline = due(current.as_ref(), labels).ok_or_else(unanswered)?;
+                        let elapsed = expected.map_or_else(|| deadline < now, |(_, planned)| deadline <= *planned);
+                        elapsed.then_some(()).ok_or_else(|| DockerError::DeadlineMoved { subject: id.clone(), deadline })?;
                     }
-                    let current = held(&kept(home, Own::Deadline { id: &id })).await?;
-                    match due(current.as_ref(), labels) {
-                        Some(current) if current <= *deadline => {}
-                        Some(deadline) => return Err(DockerError::DeadlineMoved { subject: id.clone(), deadline }),
-                        None => return Err(DockerError::Unanswered { subject: id.clone() }),
+                    (None, _, Some(HELPER)) => {
+                        let state = existing.state.as_ref().and_then(|state| state.status);
+                        let expired = due(None, labels).is_some_and(|deadline| deadline < now);
+                        if !expired && !matches!(state, Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD))
+                        {
+                            return Ok(());
+                        }
                     }
-                    let record = Record { deadline: *deadline, accepted: 0 };
-                    stored(expiry.record(home), &record).await?;
+                    _ => return Err(unanswered()),
                 }
-                retired(docker, &id).await
+                retired(docker, &id).await?;
+                inspect_container(docker, &id).await?.is_none().then_some(()).ok_or_else(|| DockerError::Present { subject: id.clone() })?;
+                match expiry {
+                    Some((expiry, deadline)) => stored(expiry.record(home), &Record { deadline: *deadline, accepted: 0 }).await,
+                    None => Ok(()),
+                }
             };
             cleared.await.err().map(|failure| (id, failure))
         })
@@ -235,7 +250,7 @@ pub async fn cleared(docker: &Docker, home: EngineHome<'_>, sweep: Sweep, bound:
         .filter_map(async |failed| failed)
         .collect::<BTreeMap<_, _>>()
         .await;
-    let files = each(deadlines.into_iter().filter(|id| !failed.contains_key(id)).map(Ok), bound, async |id| match fs_err::tokio::remove_file(kept(home, Own::Deadline { id: &id })).await {
+    let files = each(deadlines.into_iter().filter(|id| !failed.contains_key(id)).map(Ok), bound, async |id| match fs_err::tokio::remove_file(home.path(Location::Deadline { id: &id })).await {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
         removal => Ok(removal?),
     })
@@ -271,13 +286,11 @@ async fn clear_scope(docker: &Docker, home: &SessionHome, label: Option<&str>, p
     let (containers, networks, volumes) = Validated::from(containers.map_err(DockerError::from))
         .map3(Validated::from(networks.map_err(DockerError::from)), Validated::from(volumes), |containers, networks, volumes| (containers, networks, volumes))
         .ok()?;
-    let (applications, containers): (Vec<_>, Vec<_>) = containers.into_iter()
-        .filter(|held| scoped(held.labels.as_ref()))
-        .partition(|held| labelled(held.labels.as_ref(), Label::Application).is_some());
-    let ids = |held: Vec<ContainerSummary>| held.into_iter()
-        .map(|held| identified(&held).map(str::to_owned))
-        .collect::<Result<Vec<_>, _>>();
-    let networks = networks.into_iter()
+    let (applications, containers): (Vec<_>, Vec<_>) =
+        containers.into_iter().filter(|held| scoped(held.labels.as_ref())).partition(|held| labelled(held.labels.as_ref(), Label::Application).is_some());
+    let ids = |held: Vec<ContainerSummary>| held.into_iter().map(|held| identified(&held).map(str::to_owned)).collect::<Result<Vec<_>, _>>();
+    let networks = networks
+        .into_iter()
         .filter(|network| scoped(network.labels.as_ref()))
         .map(|network| network.id.ok_or_else(|| DockerError::Unanswered { subject: network.name.unwrap_or_else(|| home.to_string()) }))
         .collect::<Result<Vec<_>, _>>()?;
@@ -322,31 +335,29 @@ async fn emptied(
     }
 }
 
-async fn each<F: Future<Output = Result<(), DockerError>>>(items: impl IntoIterator<Item = Result<String, DockerError>>, bound: NonZero<usize>, removal: impl Fn(String) -> F) -> Validated<(), DockerError> {
+async fn each<F: Future<Output = Result<(), DockerError>>>(
+    items: impl IntoIterator<Item = Result<String, DockerError>>,
+    bound: NonZero<usize>,
+    removal: impl Fn(String) -> F,
+) -> Validated<(), DockerError> {
     let outcomes = stream::iter(items).map(async |item| removal(item?).await).buffer_unordered(bound.get()).collect::<Vec<_>>().await;
     outcomes.into_iter().collect()
 }
 
-#[must_use]
-pub fn expiring_labels() -> [String; 2] { [format!("{}={}", Label::Lifetime, LifetimeDiscriminants::Expiring), format!("{}={HELPER}", Label::Project)] }
+fn expiring_labels() -> [String; 2] { [format!("{}={}", Label::Lifetime, LifetimeDiscriminants::Expiring), format!("{}={HELPER}", Label::Project)] }
 
 pub fn renewing(containers: &[ContainerSummary]) -> impl Iterator<Item = (&ContainerSummary, &str)> {
     containers.iter().filter_map(|container| {
         let labels = container.labels.as_ref();
-        let renew = Renew::deserialize(StrDeserializer::<value::Error>::new(labelled(labels, Label::Renew)?));
-        match (container.id.as_deref(), ending(labels), renew, labelled(labels, Label::Time)) {
-            (Some(id), Some(LifetimeDiscriminants::Expiring), Ok(Renew::Activity), Some(_)) => Some((container, id)),
-            (None, None | Some(LifetimeDiscriminants::Ephemeral | LifetimeDiscriminants::Expiring | LifetimeDiscriminants::Stable), Ok(Renew::Activity), _)
-            | (_, None | Some(LifetimeDiscriminants::Ephemeral | LifetimeDiscriminants::Stable), Ok(Renew::Activity), _)
-            | (_, Some(LifetimeDiscriminants::Expiring), Ok(Renew::Activity), None)
-            | (_, None | Some(LifetimeDiscriminants::Ephemeral | LifetimeDiscriminants::Expiring | LifetimeDiscriminants::Stable), Err(value::Error { .. }), _) => None,
-        }
+        let renew = Renew::deserialize(StrDeserializer::<value::Error>::new(labelled(labels, Label::Renew)?)).ok()?;
+        let expires = ending(labels) == Some(LifetimeDiscriminants::Expiring);
+        (expires && matches!(renew, Renew::Activity) && labelled(labels, Label::Time).is_some()).then_some((container, container.id.as_deref()?))
     })
 }
 
 #[must_use]
-pub fn swept(observed: &SweepObservation, now: Timestamp) -> Sweep {
-    let SweepObservation { containers, networks, volumes, deadlines, unread_deadlines, answered, home, sockets } = observed;
+pub fn swept(observed: &Observation, now: Timestamp) -> Sweep {
+    let Observation { containers, networks, volumes, deadlines, unread_deadlines, answered, home, sockets } = observed;
     let dead = |labels| {
         let (scope, version, _) = session_owner(labels)?;
         home.as_ref().filter(|home| home.as_str() == scope)?;
@@ -370,7 +381,7 @@ pub fn swept(observed: &SweepObservation, now: Timestamp) -> Sweep {
         let deadline = (expiring && !unread_deadlines.contains(id)).then(|| due(deadlines.get(id), labels)).flatten().filter(|&instant| instant < now);
         let helper = labelled(labels, Label::Project) == Some(HELPER);
         let ended = matches!(container.state, Some(ContainerSummaryStateEnum::CREATED | ContainerSummaryStateEnum::STOPPED | ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD));
-        let stale = helper && ended && container.created.is_some_and(|created| created < previous);
+        let stale = helper && (due(None, labels).is_some_and(|expires| expires < now) || ended && container.created.is_some_and(|created| created < previous));
         Some((id, expiring, deadline, Expiry::observed(labels), stale))
     });
     let (removed, staying): (Vec<_>, Vec<_>) = judged.partition(|(_, _, deadline, _, stale)| deadline.is_some() || *stale);

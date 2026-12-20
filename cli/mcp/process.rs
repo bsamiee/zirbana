@@ -1,35 +1,31 @@
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use std::collections::VecDeque;
-use std::error::Report;
 use std::io;
-use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::Stdio;
 
-use rmcp::ErrorData;
-use rmcp::model::CallToolResult;
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
-use rustix::io::Errno;
-use rustix::process::{Pid, Signal, kill_process_group};
 use schemars::JsonSchema;
 use serde::Serialize;
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
-use tokio::time::{sleep, timeout};
+use serde_json::{Value, json};
+use tokio::io::AsyncWrite;
+use tokio::process::Command;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
+use zirbana_deployment::Cancel;
+use zirbana_deployment::host::{Host, STARTED};
 use zirbana_document::process::Stop;
+use zirbana_document::wire::read;
+use zirbana_terminal::process::{CapturedExit, Group};
 
-use super::arguments::Invocation;
-
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct Output {
+pub(super) struct Output {
     value: Value,
     omitted_bytes: usize,
     error: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Execution {
     exit_code: Option<i32>,
@@ -43,160 +39,117 @@ pub(super) struct Execution {
 
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum Interrupted { Cancelled, Deadline }
+pub(super) enum Interrupted {
+    Cancelled,
+    Deadline,
+    Signal,
+}
+
+impl From<Cancel> for Interrupted {
+    fn from(cancel: Cancel) -> Self {
+        match cancel {
+            Cancel::Requested => Self::Cancelled,
+            Cancel::Timeout(_) => Self::Deadline,
+            Cancel::Signal(_) => Self::Signal,
+        }
+    }
+}
 
 impl Execution {
-    pub(super) fn tool_result(self) -> Result<CallToolResult, ErrorData> {
-        let success = self.exit_code == Some(0) && self.interruption.is_none() && self.wait_error.is_none()
-            && self.input_error.is_none() && self.stdout.error.is_none() && self.stderr.error.is_none();
-        let value = serde_json::to_value(self).map_err(internal)?;
-        Ok(match success {
-            true => CallToolResult::structured(value),
-            false => CallToolResult::structured_error(value),
-        })
+    pub(super) fn captured<I: Into<Interrupted>>(exit: CapturedExit<I>, stdout: Capture, stderr: Capture, structured: bool) -> Self {
+        let error = |source: io::Error| source.to_string();
+        Self {
+            exit_code: exit.code,
+            signal: exit.signal,
+            stdout: stdout.finish(structured, exit.stdout_error.map(error)),
+            stderr: stderr.finish(false, exit.stderr_error.map(error)),
+            input_error: exit.input_error.map(error),
+            wait_error: exit.wait_error.map(error),
+            interruption: exit.interruption.map(Into::into),
+        }
+    }
+
+    pub(super) const fn cancelled(&self) -> bool { matches!(self.interruption, Some(Interrupted::Cancelled)) }
+
+    pub(super) fn partial(&self) -> bool {
+        self.exit_code != Some(0) || self.interruption.is_some() || self.wait_error.is_some() || self.input_error.is_some() || self.stdout.error.is_some() || self.stderr.error.is_some()
     }
 }
 
-async fn output(reader: impl AsyncRead + Unpin, exited: &CancellationToken, group: Pid, structured: bool) -> Output {
-    let mut reader = BufReader::new(reader);
-    let mut first = Vec::new();
-    let mut tail = VecDeque::new();
-    let mut omitted = 0usize;
-    let escaped = r"\u0000".len() + r"\\u0000".len();
-    let limit = DEFAULT_MAX_LINE_LENGTH / (4 * escaped).next_power_of_two();
-    let mut end = core::pin::pin!(async {
-        exited.cancelled().await;
-        sleep(Stop::within().into()).await;
-    });
-    let error = loop {
-        let next = tokio::select! {
-            biased;
-            () = &mut end => {
-                let error = kill(group, Signal::KILL).err();
-                break Some(error.map_or_else(
-                    || "output stayed open after the command exited".to_owned(),
-                    |error| format!("output stayed open and the process group could not be stopped: {error}"),
-                ));
-            },
-            chunk = reader.fill_buf() => chunk,
-        };
-        match next {
-            Ok([]) => break None,
-            Err(error) => break Some(Report::new(error).to_string()),
-            Ok(bytes) => {
-                let size = bytes.len();
-                let (prefix, rest) = bytes.split_at(size.min(limit - first.len()));
-                first.extend_from_slice(prefix);
-                tail.extend(rest);
-                let discard = tail.len().saturating_sub(limit);
-                omitted = omitted.saturating_add(discard);
-                drop(tail.drain(..discard));
-                reader.consume(size);
-            }
-        }
-    };
-    let value = match omitted {
-        0 => {
-            first.extend(tail);
-            let documents = structured
-                .then(|| serde_json::Deserializer::from_slice(&first).into_iter::<Value>().collect::<Result<Vec<_>, _>>().ok())
-                .flatten().unwrap_or_default();
-            match documents.len() {
-                0 => Value::String(String::from_utf8_lossy(&first).into_owned()),
-                1 => documents.into_iter().next().unwrap_or_default(),
-                _ => Value::Array(documents),
-            }
-        }
-        _ => serde_json::json!({
-            "first": String::from_utf8_lossy(&first),
-            "last": String::from_utf8_lossy(tail.make_contiguous()),
-        }),
-    };
-    Output { value, omitted_bytes: omitted, error }
+#[derive(Default)]
+pub(super) struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: usize,
 }
 
-pub(super) async fn run(executable: &Path, directory: &Path, invocation: Invocation, cancelled: CancellationToken, stopped: CancellationToken) -> Result<Execution, ErrorData> {
-    let Invocation { argv, input, within, structured } = invocation;
-    let due = async { match within {
-        Some(within) => sleep(within).await,
-        None => core::future::pending().await,
-    } };
-    let interrupt = async {
+impl Capture {
+    fn push(&mut self, bytes: &[u8]) {
+        const ESCAPED: usize = r"\u0000".len() + r"\\u0000".len();
+        const LIMIT: usize = DEFAULT_MAX_LINE_LENGTH / (4 * ESCAPED).next_power_of_two();
+        let (prefix, rest) = bytes.split_at(bytes.len().min(LIMIT - self.head.len()));
+        self.head.extend_from_slice(prefix);
+        let discard = (self.tail.len() + rest.len()).saturating_sub(LIMIT);
+        let dropped = discard.min(self.tail.len());
+        self.omitted = self.omitted.saturating_add(discard);
+        drop(self.tail.drain(..dropped));
+        self.tail.extend(rest.iter().skip(discard - dropped));
+    }
+
+    pub(super) fn finish(mut self, structured: bool, error: Option<String>) -> Output {
+        let value = match self.omitted {
+            0 => {
+                self.head.extend(self.tail);
+                match structured.then(|| self.head.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).map(read::<Value>).collect::<Result<Vec<_>, _>>().ok()).flatten() {
+                    Some(mut documents) if documents.len() == 1 => documents.pop().unwrap_or_default(),
+                    Some(documents) if !documents.is_empty() => Value::Array(documents),
+                    _ => Value::String(String::from_utf8_lossy(&self.head).into_owned()),
+                }
+            }
+            _ => {
+                let clipped = self.head.utf8_chunks().last().map_or(0, |chunk| match core::str::from_utf8(chunk.invalid()) {
+                    Err(error) if error.error_len().is_none() => chunk.invalid().len(),
+                    _ => 0,
+                });
+                self.omitted = self.omitted.saturating_add(clipped);
+                let first = self.head.get(..self.head.len() - clipped).unwrap_or_default();
+                let last = self.tail.make_contiguous();
+                let start = last.iter().take(3).take_while(|&&byte| byte & 0xC0 == 0x80).count();
+                self.omitted = self.omitted.saturating_add(start);
+                json!({ "first": String::from_utf8_lossy(first), "last": String::from_utf8_lossy(last.get(start..).unwrap_or_default()) })
+            }
+        };
+        Output { value, omitted_bytes: self.omitted, error }
+    }
+}
+
+impl AsyncWrite for Capture {
+    fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.push(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+}
+
+pub(super) async fn attach(host: &Host, input: Option<String>, within: Option<core::time::Duration>, cancelled: CancellationToken) -> io::Result<Execution> {
+    let stop = async {
         tokio::select! {
             () = cancelled.cancelled() => Interrupted::Cancelled,
-            () = stopped.cancelled() => Interrupted::Cancelled,
-            () = due => Interrupted::Deadline,
+            () = async { match within { Some(within) => sleep(within).await, None => core::future::pending().await } } => Interrupted::Deadline,
         }
     };
-    let mut interrupt = core::pin::pin!(interrupt);
-    let mut child = tokio::select! {
-        biased;
-        interruption = &mut interrupt => return Ok(Execution { interruption: Some(interruption), ..Execution::default() }),
-        started = async {
-            let stdin = input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped());
-            Command::new(executable).current_dir(directory).args(argv).process_group(0).kill_on_drop(true)
-                .stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-        } => started.map_err(internal)?,
-    };
-    let group = child.id().and_then(|pid| pid.try_into().ok()).and_then(Pid::from_raw)
-        .ok_or_else(|| internal("the command has no process group"))?;
-    let stdout = child.stdout.take().ok_or_else(|| internal("stdout was not piped"))?;
-    let stderr = child.stderr.take().ok_or_else(|| internal("stderr was not piped"))?;
-    let stdin = child.stdin.take();
-    let exited = CancellationToken::new();
-    let mut completion = core::pin::pin!(async {
-        tokio::join!(
-            async {
-                let _exited = exited.drop_guard_ref();
-                child.wait().await
-            },
-            output(stdout, &exited, group, structured),
-            output(stderr, &exited, group, false),
-            feed(stdin.zip(input), &exited),
-        )
-    });
-    let ((status, stdout, stderr, input), interruption, stop_error) = tokio::select! {
-        biased;
-        completed = &mut completion => (completed, None, None),
-        reason = &mut interrupt => {
-            let term = kill(group, Signal::TERM);
-            let completed = match timeout(Stop::within().into(), &mut completion).await {
-                Ok(completed) => completed,
-                Err(_) => {
-                    kill(group, Signal::KILL).map_err(internal)?;
-                    completion.await
-                }
-            };
-            (completed, Some(reason), term.err())
-        }
-    };
-    let (exit_code, signal, wait_error) = match status {
-        Ok(status) => (status.code(), status.signal(), None),
-        Err(error) => (None, None, Some(Report::new(error).to_string())),
-    };
-    let wait_error = wait_error.or_else(|| stop_error.map(|error| Report::new(error).to_string()));
-    let input_error = input.err().map(|error| Report::new(error).to_string());
-    Ok(Execution { exit_code, signal, stdout, stderr, input_error, wait_error, interruption })
+    let (mut stdout, mut stderr) = (Capture::default(), Capture::default());
+    let command = &mut Command::new(&host.engine);
+    command
+        .current_dir(&host.root)
+        .env("ZIRBANA_DIR", &host.root)
+        .env("HOME", &host.home)
+        .env("PATH", &host.path)
+        .env(STARTED, host.started.to_string())
+        .env_remove("ZIRBANA_LOG")
+        .args(["session", "attach"]);
+    let outcome = Group::capture(command, input.as_deref().map(str::as_bytes), (&mut stdout, &mut stderr), Stop::within().into(), stop).await?;
+    Ok(Execution::captured(outcome, stdout, stderr, true))
 }
-
-async fn feed(input: Option<(ChildStdin, String)>, exited: &CancellationToken) -> io::Result<()> {
-    let Some((mut pipe, input)) = input else { return Ok(()) };
-    let mut pending = input.as_bytes();
-    tokio::select! {
-        biased;
-        status = async { pipe.write_all_buf(&mut pending).await?; pipe.shutdown().await } => status,
-        () = exited.cancelled() => match pending {
-            [] => Ok(()),
-            _ => Err(io::Error::new(io::ErrorKind::BrokenPipe, format!("{} input bytes remained after the command exited", pending.len()))),
-        },
-    }
-}
-
-fn kill(group: Pid, signal: Signal) -> io::Result<()> {
-    match kill_process_group(group, signal) {
-        Ok(()) | Err(Errno::SRCH) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-pub(super) fn internal(error: impl core::fmt::Display) -> ErrorData { ErrorData::internal_error(error.to_string(), None) }

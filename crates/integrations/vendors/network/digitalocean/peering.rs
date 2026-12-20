@@ -1,16 +1,10 @@
-use rsdo::types::{
-    VpcPeeringsCreateBody, VpcPeeringsCreateResponseVpcPeering, VpcPeeringsCreateResponseVpcPeeringStatus, VpcPeeringsGetResponseVpcPeering, VpcPeeringsGetResponseVpcPeeringStatus,
-    VpcPeeringsListResponseVpcPeeringsItem, VpcPeeringsListResponseVpcPeeringsItemStatus,
-};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_document::names::Name;
 
 use super::{Account, missing, refuse};
-use crate::account::Provider;
-use crate::digitalocean::catalog;
-use crate::error::sdk;
-use crate::network::Error;
+use crate::error::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -27,6 +21,29 @@ pub enum PeeringState {
     Provisioning,
     Active,
     Deleting,
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct Native {
+    id: Uuid,
+    name: String,
+    vpc_ids: [Uuid; 2],
+    status: String,
+}
+
+impl From<Native> for Peering {
+    fn from(native: Native) -> Self {
+        let mut members = native.vpc_ids;
+        members.sort_unstable();
+        let state = match native.status.as_str() {
+            "PROVISIONING" => PeeringState::Provisioning,
+            "ACTIVE" => PeeringState::Active,
+            "DELETING" => PeeringState::Deleting,
+            _ => PeeringState::Unknown,
+        };
+        Self { id: native.id, name: native.name, members, state }
+    }
 }
 
 impl Peering {
@@ -39,76 +56,32 @@ impl Peering {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Account<'_> {
-    pub async fn peering(&self, id: Uuid) -> Result<Option<Peering>, Error> {
-        match self.native()?.vpc_peerings_get(&id).await {
-            Ok(response) => response.into_inner().vpc_peering.map(Peering::try_from).transpose()?.filter(|held| held.id == id).map(Some).ok_or_else(|| missing(id)),
-            Err(rsdo::Error::UnexpectedResponse(response)) if response.status().as_u16() == 404 => Ok(None),
-            Err(error) => Err(sdk(Provider::Digitalocean, "observe the VPC peering")(error).into()),
-        }
+const PATH: &str = "vpc_peerings";
+
+impl Account {
+    pub async fn peering(&self, id: Uuid) -> Result<Option<Peering>, VendorsError> {
+        self.read::<Native>([PATH, &id.to_string()]).await?.map(|found| (found.id == id).then(|| found.into()).ok_or_else(|| missing(id))).transpose()
     }
 
-    pub async fn peerings(&self) -> Result<Vec<Peering>, Error> {
-        let api = self.native()?;
-        let peers = catalog(async |page, per_page| {
-            let page = api.vpc_peerings_list(Some(page), Some(per_page), None).await.map_err(sdk(Provider::Digitalocean, "list VPC peerings"))?.into_inner();
-            let next = page.links.and_then(|links| links.pages).and_then(|pages| pages.subtype_0).and_then(|pages| pages.next);
-            Ok((page.vpc_peerings, next))
-        })
-        .await?;
-        peers.into_iter().map(Peering::try_from).collect()
-    }
+    pub async fn peerings(&self) -> Result<Vec<Peering>, VendorsError> { Ok(self.list::<Native>([PATH]).await?.into_iter().map(Peering::from).collect()) }
 
-    pub async fn create_peering(&self, name: &Name, mut members: [Uuid; 2]) -> Result<Peering, Error> {
+    pub async fn create_peering(&self, name: &Name, mut members: [Uuid; 2]) -> Result<Peering, VendorsError> {
         let [first, second] = members;
         (first != second).ok_or_else(|| refuse(name.as_ref(), "a peering requires two distinct VPCs"))?;
         members.sort_unstable();
-        let body = VpcPeeringsCreateBody { name: name.as_ref().parse().map_err(sdk(Provider::Digitalocean, "encode peering name"))?, vpc_ids: members };
-        let created = self.native()?.vpc_peerings_create(&body).await.map_err(sdk(Provider::Digitalocean, "submit the peering"))?.into_inner();
-        created.vpc_peering.ok_or_else(|| missing(name))?.try_into()
+        let body = serde_json::json!({ "name": name, "vpc_ids": members });
+        let created = Peering::from(self.write::<Native>(Method::POST, [PATH], &body).await?);
+        (created.members == members && created.name == name.as_ref()).then_some(created).ok_or_else(|| missing(name).unconfirmed())
     }
 
-    pub async fn retire_peering(&self, known: &Peering) -> Result<(), Error> {
+    pub async fn retire_peering(&self, known: &Peering) -> Result<(), VendorsError> {
         match self.peering(known.id).await? {
             None => Ok(()),
             Some(current) if current.name == known.name && current.members == known.members => match current.state {
                 PeeringState::Deleting => Ok(()),
-                _ => match self.native()?.vpc_peerings_delete(&current.id).await {
-                    Ok(_) => Ok(()),
-                    Err(rsdo::Error::UnexpectedResponse(response)) if response.status().as_u16() == 404 => Ok(()),
-                    Err(error) => Err(sdk(Provider::Digitalocean, "retire the VPC peering")(error).into()),
-                },
+                _ => self.remove([PATH, &current.id.to_string()]).await,
             },
             Some(_) => Err(refuse(&known.name, "the peering changed after it was observed")),
         }
     }
 }
-
-// --- [CONVERSION] ----------------------------------------------------------------------
-
-macro_rules! peering {
-    ($($row:ident => $status:ident),+ $(,)?) => {$(
-        impl TryFrom<$row> for Peering {
-            type Error = Error;
-
-            fn try_from(row: $row) -> Result<Self, Self::Error> {
-                let id = row.id.ok_or_else(|| missing("VPC peering"))?;
-                let name = row.name.ok_or_else(|| missing(id))?.into();
-                let mut members = row.vpc_ids.ok_or_else(|| missing(id))?;
-                members.sort_unstable();
-                let state = match row.status.ok_or_else(|| missing(id))? {
-                    $status::Active => PeeringState::Active,
-                    $status::Provisioning => PeeringState::Provisioning,
-                    $status::Deleting => PeeringState::Deleting,
-                };
-                Ok(Self { id, name, members, state })
-            }
-        }
-    )+};
-}
-
-peering!(
-    VpcPeeringsGetResponseVpcPeering => VpcPeeringsGetResponseVpcPeeringStatus,
-    VpcPeeringsListResponseVpcPeeringsItem => VpcPeeringsListResponseVpcPeeringsItemStatus,
-    VpcPeeringsCreateResponseVpcPeering => VpcPeeringsCreateResponseVpcPeeringStatus,
-);

@@ -1,25 +1,26 @@
-use std::env;
 use std::ffi::OsString;
-use std::io;
 use std::path::PathBuf;
+use std::{env, io};
 
 use clap::{Args, ValueHint};
 use jiff::Timestamp;
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use secrecy::SecretString;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{SignalKind, signal};
-use zirbana_deployment::error::DeploymentError;
 use zirbana_deployment::host::{Host, Run, STARTED};
 use zirbana_document::definition::Document;
+use zirbana_document::measure::Duration;
+use zirbana_document::process::Stop;
 
-use crate::definition::{Written, emitted};
+use crate::definition::{Declaration, evaluate};
 use crate::error::{CliError, Operation};
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub(crate) struct Project {
     #[arg(short = 'C', long, env = "ZIRBANA_DIR", global = true, value_hint = ValueHint::DirPath, help = "Project directory containing the backend definition")]
     directory: Option<PathBuf>,
+    #[arg(long = "timeout", env = "ZIRBANA_TIMEOUT", global = true, help = "Maximum time for a project operation")]
+    within: Option<Duration>,
     #[arg(long, env = "HOME", global = true, hide = true)]
     home: Option<PathBuf>,
     #[arg(long, env = "PATH", global = true, hide = true, default_value = "")]
@@ -29,18 +30,18 @@ pub(crate) struct Project {
 }
 
 impl Project {
-    pub(crate) fn home(&self) -> Result<PathBuf, CliError> {
-        self.home.as_ref().map(|path| path.components().collect()).ok_or(CliError::MissingHome)
+    pub(crate) fn home(&self) -> Result<PathBuf, CliError> { self.home.as_ref().map(|path| path.components().collect()).ok_or(CliError::MissingHome) }
+
+    pub(crate) fn directory(&self) -> Result<PathBuf, CliError> {
+        self.directory.as_deref().map_or_else(|| fs_err::canonicalize("."), fs_err::canonicalize).map_err(|source| Operation::Directory.failure(source))
     }
 
-    pub(crate) fn directory(&self) -> io::Result<PathBuf> {
-        self.directory.as_deref().map_or_else(|| fs_err::canonicalize("."), |path| fs_err::canonicalize(path))
-    }
+    pub(crate) const fn within(&self) -> Option<Duration> { self.within }
 
     pub(crate) fn controller(&self, root: PathBuf) -> Result<Host, CliError> {
         let credential = |name| env::var(name).ok().filter(|value| !value.is_empty()).map(SecretString::from);
         Ok(Host {
-            engine: env::current_exe()?,
+            engine: env::current_exe().map_err(|source| Operation::Engine.failure(source))?,
             root,
             home: self.home()?,
             path: self.path.clone(),
@@ -50,12 +51,12 @@ impl Project {
         })
     }
 
-    pub(crate) fn run<T>(&self, command: &'static str, operation: impl AsyncFnOnce(&mut Run, &Written, &Document, &Host) -> Result<T, CliError>) -> Result<T, CliError> {
+    pub(crate) fn run<T>(&self, command: &'static str, operation: impl AsyncFnOnce(&mut Run, &Declaration, &Document, &Host) -> Result<T, CliError>) -> Result<T, CliError> {
         let controller = self.controller(self.directory()?)?;
         blocked(async {
             let mut run = Run::new(command, controller.started).with_signals()?;
-            let (written, document) = load(&mut run, &controller).await?;
-            operation(&mut run, &written, &document, &controller).await.map_err(|error| written.attach(&document, error))
+            let written = load(&mut run, &controller, self.within).await?;
+            operation(&mut run, &written, written.document(), &controller).await.map_err(|error| written.attach(error))
         })
     }
 }
@@ -67,30 +68,31 @@ pub(crate) fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Res
     ended
 }
 
-pub(crate) async fn load(run: &mut Run, host: &Host) -> Result<(Written, Document), CliError> {
-    let (written, document) = run.bounded(async || emitted(&host.root, &host.path).await).await?;
-    run.bound(document.timeout);
-    Ok((written, document))
+pub(crate) fn service<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> {
+    let runtime = Builder::new_multi_thread().enable_all().build().map_err(|source| Operation::Runtime.failure(source))?;
+    let ended = runtime.block_on(work);
+    runtime.shutdown_timeout(Stop::within().into());
+    ended
 }
 
-pub(crate) fn shutdown() -> io::Result<impl Future<Output = ()> + Send + 'static> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
+pub(crate) async fn load(run: &mut Run, host: &Host, within: Option<Duration>) -> Result<Declaration, CliError> {
+    run.bound(within);
+    let written = run.bounded(async || evaluate(&host.root, &host.path).await).await?;
+    let timeout = written.document().timeout;
+    run.bound(within.into_iter().chain(timeout).min());
+    Ok(written)
+}
+
+pub(crate) fn shutdown() -> Result<impl Future<Output = ()> + Send + 'static, CliError> {
+    signals(SignalKind::interrupt(), SignalKind::terminate()).map_err(|source| Operation::Signal.failure(source))
+}
+
+pub(crate) fn signals(first: SignalKind, second: SignalKind) -> io::Result<impl Future<Output = ()> + Send + 'static> {
+    let (mut first, mut second) = (signal(first)?, signal(second)?);
     Ok(async move {
         tokio::select! {
-            _ = interrupt.recv() => (),
-            _ = terminate.recv() => (),
+            _ = first.recv() => (),
+            _ = second.recv() => (),
         }
     })
-}
-
-impl Written {
-    pub(crate) fn attach(&self, document: &Document, error: CliError) -> CliError {
-        match error {
-            CliError::Deployment(DeploymentError::Refused { refusals, environment }) =>
-                self.refused(document, environment.as_ref().and_then(|name| document.environment(name)), refusals),
-            CliError::Multiple(errors) => CliError::Multiple(Box::new((*errors).into_nonempty_iter().map(|error| self.attach(document, error)).collect())),
-            other => other,
-        }
-    }
 }

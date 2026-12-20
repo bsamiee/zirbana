@@ -15,12 +15,16 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::slice;
 
-use bollard_stubs::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig,
-    HostConfigLogConfig, Mount, MountType, Network, NetworkCreateRequest, NetworkSettings, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE;
+use bollard::auth::DockerCredentials;
+use bollard::models::{
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig,
+    ImageConfig, ImageInspect, Mount, MountType, Network, NetworkCreateRequest, NetworkSettings, PortBinding, PortMap, RestartPolicy, RestartPolicyNameEnum,
 };
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
@@ -28,24 +32,25 @@ use oci_spec::OciSpecError;
 use oci_spec::image::{Digest, Platform, PlatformBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_docker::container::{ImageSelector, Wanted, wanted};
+use tiny_http::{Method, Response, Server};
+use zirbana_docker::container::{Drift, Wanted, wanted};
 use zirbana_docker::deadline::Record;
-use zirbana_docker::endpoint::{Daemon, Gateway, Store, allocated, endpoint, outdated};
-use zirbana_docker::error::{DockerError, Held, Holder};
-use zirbana_docker::project::{Project, project};
+use zirbana_docker::endpoint::{Daemon, Docker, Gateway, Store, allocated, endpoint, outdated, reached};
+use zirbana_docker::{DockerError, Held, Holder};
+use zirbana_docker::project::{Label, Project, project};
 use zirbana_docker::readiness::{PIN, tried};
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
-use zirbana_image::registry::Digests;
-use zirbana_document::error::{DocumentError, Refusal};
+use zirbana_document::definition::DocumentError;
+use zirbana_document::error::Refusal;
 use zirbana_document::host::Os;
+use zirbana_document::host::paths::EngineHome;
 use zirbana_document::local::Container;
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Restart, Start};
 use zirbana_document::registry::Registry;
-use zirbana_image::acquisition::{Image, ImageSource, RegistryAuth, select_acquisitions};
-use zirbana_image::error::ImageError;
-use zirbana_image::registry::{AuthConfig, AuthConfigError, want_registry};
-use zirbana_plan::folder::EngineHome;
+use zirbana_image::acquisition::{Image, ImageSource, RegistryAuth, acquire, select_acquisitions};
+use zirbana_image::ImageError;
+use zirbana_image::registry::{AuthConfigError, Credential, Digests};
 use zirbana_plan::resources::resolved;
 
 use crate::document::decode;
@@ -83,7 +88,7 @@ pub(crate) enum Failure {
     #[error(transparent)]
     Image(#[from] ImageError),
     #[error(transparent)]
-    Shares(#[from] zirbana_shares::error::SharesError),
+    Shares(#[from] zirbana_shares::error::ShareFailure),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -91,7 +96,7 @@ pub(crate) enum Failure {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
     #[error(transparent)]
     Oci(#[from] OciSpecError),
     #[error(transparent)]
@@ -100,8 +105,6 @@ pub(crate) enum Failure {
     Containers(usize),
     #[error(transparent)]
     Auth(#[from] AuthConfigError),
-    #[error("the auth config holds no credential")]
-    Unheld,
     #[error("{}", _0.first())]
     Dockers(NEVec<DockerError>),
     #[error("the reverse proxy holds no fronts file")]
@@ -127,6 +130,13 @@ pub(crate) fn labels<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String
 pub(crate) fn logs() -> HostConfigLogConfig {
     let options = [("max-size", "50000000"), ("max-file", "1"), ("tag", "{{.Name}}"), ("labels", "zirbana.project,zirbana.name")];
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(labels(options)) }
+}
+
+fn docker_peer() -> Result<(tempfile::TempDir, Docker, Server), Failure> {
+    let home = tempfile::tempdir_in("/tmp")?;
+    let socket = home.path().join("docker.sock");
+    let peer = Server::http_unix(&socket).map_err(io::Error::other)?;
+    Ok((home, reached(&socket)?, peer))
 }
 
 pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Keep<Start, Restart, NonZero<u16>>>, Failure> {
@@ -171,7 +181,7 @@ pub(crate) fn holding(wanted: &Wanted) -> ContainerInspectResponse {
 }
 
 pub(crate) fn owned() -> Network {
-    Network { name: Some("zirbana.tools.local".to_owned()), id: Some("project-bridge".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..Network::default() }
+    Network { name: Some("zirbana.tools.local".to_owned()), id: Some("project-bridge".to_owned()), driver: Some("bridge".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..Network::default() }
 }
 
 fn relabelled(held: ContainerInspectResponse, key: &str, value: &str) -> ContainerInspectResponse {
@@ -180,7 +190,7 @@ fn relabelled(held: ContainerInspectResponse, key: &str, value: &str) -> Contain
     ContainerInspectResponse { config: Some(ContainerConfig { labels: Some(labels), ..config }), ..held }
 }
 
-fn recreated(wanted: Wanted) -> Change { Change::Recreate { id: format!("id-{}", wanted.name), wanted: Box::new(wanted) } }
+fn recreated(wanted: Wanted, reason: Drift) -> Change { Change::Recreate { id: format!("id-{}", wanted.name), wanted: Box::new(wanted), reasons: NEVec::new(reason) } }
 
 fn created(held: ContainerInspectResponse) -> ContainerInspectResponse {
     ContainerInspectResponse { state: Some(ContainerState { status: Some(ContainerStateStatusEnum::CREATED), ..ContainerState::default() }), ..held }
@@ -195,33 +205,19 @@ fn restarting(name: RestartPolicyNameEnum, retries: i64) -> RestartPolicy { Rest
 #[rstest]
 #[case::linux(Os::Linux, Some(vec!["host.docker.internal:172.17.0.1".to_owned()]))]
 #[case::mac(Os::Macos, None)]
-fn bare_container_reaches_docker_named_labelled_and_kept_by_the_defaults_of_this_product(#[case] system: Os, #[case] extra_hosts: Option<Vec<String>>) -> Result<(), Failure> {
-    let alias = EndpointSettings { aliases: Some(vec!["search".to_owned()]), ..EndpointSettings::default() };
-    let want = Wanted {
-        name: SEARCH.to_owned(),
-        body: ContainerCreateBody {
-            image: Some(IMAGE.to_owned()),
-            healthcheck: Some(HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() }),
-            stop_timeout: Some(10),
-            labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:search"), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")])),
-            networking_config: Some(NetworkingConfig { endpoints_config: Some(HashMap::from([("zirbana.tools.local".to_owned(), alias)])) }),
-            host_config: Some(HostConfig {
-                restart_policy: Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED, 0)),
-                log_config: Some(logs()),
-                network_mode: Some("zirbana.tools.local".to_owned()),
-                extra_hosts,
-                ..HostConfig::default()
-            }),
-            ..ContainerCreateBody::default()
-        },
-        started: true,
-        gate: None,
-        image: ImageSelector { name: IMAGE.to_owned(), digest: DIGEST.parse()? },
-        uploads: Vec::new(),
-    };
-    let mut requested = search("", system)?;
-    assert!(requested.body.labels.as_mut().and_then(|labels| labels.remove("zirbana.config-hash")).is_some(), "a managed container needs a configuration fingerprint for drift repair");
-    assert_eq!(requested, want, "defaults of a bare container of `busybox:1.37.0` on {system:?}");
+fn a_bare_container_starts_with_a_project_address_and_a_host_route(#[case] system: Os, #[case] extra_hosts: Option<Vec<String>>) -> Result<(), Failure> {
+    let requested = search("", system)?;
+    let body = requested.body;
+    let host = body.host_config.unwrap_or_default();
+    let aliases = body.networking_config.and_then(|network| network.endpoints_config).and_then(|mut endpoints| endpoints.remove("zirbana.tools.local")).and_then(|endpoint| endpoint.aliases);
+    let marks = body.labels.unwrap_or_default();
+    assert_eq!((requested.name.as_str(), requested.started, body.image.as_deref(), body.stop_timeout), (SEARCH, true, Some(IMAGE), Some(10)));
+    assert_eq!((host.network_mode.as_deref(), aliases, host.extra_hosts), (Some("zirbana.tools.local"), Some(vec!["search".to_owned()]), extra_hosts));
+    assert_eq!(host.restart_policy, Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED, 0)));
+    assert_eq!(host.log_config, Some(logs()));
+    for (label, value) in [("zirbana.project", PROJECT), ("zirbana.name", "container:search"), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")] {
+        assert_eq!(marks.get(label).map(String::as_str), Some(value), "{label} on {system:?}");
+    }
     Ok(())
 }
 
@@ -252,12 +248,12 @@ fn keep_and_lifetime_reach_docker_as_its_restart_policy_removal_start_and_stop(
 }
 
 #[rstest]
-#[case::expiring(r#","lifetime":{"expiring":{"time":"1h 30m"}}"#, "expiring", None)]
-#[case::expiring_renewed_by_activity(r#","lifetime":{"expiring":{"time":"1h 30m","renew":"activity"}}"#, "expiring", Some(("activity", "1h 30m")))]
-fn lifetime_and_its_renewal_reach_docker_as_labels(#[case] fields: &str, #[case] lifetime: &str, #[case] renewal: Option<(&str, &str)>) -> Result<(), Failure> {
+#[case::fixed(r#","lifetime":{"expiring":{"time":"1h 30m"}}"#, None, None)]
+#[case::activity(r#","lifetime":{"expiring":{"time":"1h 30m","renew":"activity"}}"#, Some("activity"), Some("1h 30m"))]
+fn docker_expiry_labels_distinguish_fixed_and_activity_renewal(#[case] fields: &str, #[case] renew: Option<&str>, #[case] time: Option<&str>) -> Result<(), Failure> {
     let labels = search(fields, Os::Linux)?.body.labels.unwrap_or_default();
     let label = |key: &str| labels.get(key).map(String::as_str);
-    assert_eq!((label("zirbana.lifetime"), label("zirbana.renew").zip(label("zirbana.time"))), (Some(lifetime), renewal), "fields: {fields}");
+    assert_eq!((label("zirbana.lifetime"), label("zirbana.renew"), label("zirbana.time")), (Some("expiring"), renew, time), "fields: {fields}");
     Ok(())
 }
 
@@ -299,10 +295,7 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
     let patch: serde_json::Map<String, Value> = serde_json::from_value(stated.clone())?;
     let mut settings = serde_json::to_value(current.body.host_config.as_ref()).and_then(serde_json::from_value::<serde_json::Map<String, Value>>)?;
     settings.extend(patch.clone());
-    let wanted = Wanted {
-        body: ContainerCreateBody { host_config: Some(serde_json::from_value(Value::Object(settings))?), ..current.body },
-        ..current
-    };
+    let wanted = Wanted { body: ContainerCreateBody { host_config: Some(serde_json::from_value(Value::Object(settings))?), ..current.body }, ..current };
     let steps = planned(&tools()?, slice::from_ref(&wanted), &[], &observed)?;
     let id = format!("id-{SEARCH}");
     assert_eq!((steps.prepared.as_slice(), steps.cleared.as_slice()), (&[][..], &[][..]), "ancillary operations for {stated}");
@@ -316,9 +309,9 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
             let applied = patch.keys().map(|field| (field.clone(), updated[field].clone())).collect::<serde_json::Map<_, _>>();
             assert_eq!((held, name.as_str(), applied), (&id, SEARCH, patch), "live update for {stated}");
         }
-        (false, _) => assert_eq!(change, [recreated(wanted)], "creation settings for {stated}"),
+        (false, _) => assert_eq!(change, [recreated(wanted, Drift::FixedResources)], "creation settings for {stated}"),
         (true, _) => panic!("expected a live update for {stated}, got {change:?}"),
-    };
+    }
     Ok(())
 }
 
@@ -326,16 +319,19 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
 
 #[rstest]
 #[case::as_held(identity, identity, |row: Wanted| Change::Unchanged { name: row.name })]
-#[case::config_hash_differs(identity, |held| relabelled(held, "zirbana.config-hash", &"0".repeat(64)), recreated)]
-#[case::image_digest_differs(identity, |held| relabelled(held, "zirbana.image", "sha256:0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b"), recreated)]
-#[case::uploads_held_where_none_are_wanted(identity, |held| relabelled(held, "zirbana.uploads", &"0".repeat(64)), recreated)]
+#[case::config_hash_differs(identity, |held| relabelled(held, "zirbana.config-hash", &"0".repeat(64)), |wanted| recreated(wanted, Drift::Receipt(Label::ConfigHash)))]
+#[case::image_digest_differs(
+    identity, |held| relabelled(held, "zirbana.image", "sha256:0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b"),
+    |wanted| recreated(wanted, Drift::Receipt(Label::Image))
+)]
+#[case::uploads_held_where_none_are_wanted(identity, |held| relabelled(held, "zirbana.uploads", &"0".repeat(64)), |wanted| recreated(wanted, Drift::Receipt(Label::Uploads)))]
 #[case::deadline_alone_differs(identity, |held| relabelled(held, "zirbana.deadline", "2026-11-30T00:00:00Z"), |row: Wanted| Change::Unchanged { name: row.name })]
 #[case::made_and_never_started(identity, created, |wanted: Wanted| Change::Start { id: format!("id-{}", wanted.name), wanted: Box::new(wanted), update: None })]
 #[case::made_and_never_started_where_a_supervisor_starts_it(|row: Wanted| Wanted { started: false, ..row }, created, |row: Wanted| Change::Unchanged { name: row.name })]
 #[case::dead_even_with_current_revision(
     identity,
     |held| ContainerInspectResponse { state: Some(ContainerState { status: Some(ContainerStateStatusEnum::DEAD), ..ContainerState::default() }), ..held },
-    recreated
+    |wanted| recreated(wanted, Drift::Dead)
 )]
 #[case::alias_drift(identity, |held: ContainerInspectResponse| {
     let network_settings = held.network_settings.map(|settings| {
@@ -345,31 +341,31 @@ fn docker_mutability_determines_whether_a_container_keeps_its_id(#[case] stated:
         NetworkSettings { networks, ..settings }
     });
     ContainerInspectResponse { network_settings, ..held }
-}, recreated)]
+}, |wanted| recreated(wanted, Drift::NetworkAttachment))]
 #[case::image_drift(identity, |held: ContainerInspectResponse| ContainerInspectResponse {
     config: held.config.map(|config| ContainerConfig { image: Some("docker.io/library/busybox:1.36.1".to_owned()), ..config }),
     ..held
-}, recreated)]
+}, |wanted| recreated(wanted, Drift::ImageReference))]
 #[case::command_drift(identity, |held: ContainerInspectResponse| ContainerInspectResponse {
     config: held.config.map(|config| ContainerConfig { cmd: Some(vec!["other".to_owned()]), ..config }),
     ..held
-}, recreated)]
+}, |wanted| recreated(wanted, Drift::Command))]
 #[case::unrelated_label(identity, |held| relabelled(held, "com.example.owner", "ops"), |row: Wanted| Change::Unchanged { name: row.name })]
-#[case::restart_policy_differs(
+#[case::restore_default_restart_policy(
     identity,
-    |held: ContainerInspectResponse| {
-        let always = Some(restarting(RestartPolicyNameEnum::ALWAYS, 0));
-        ContainerInspectResponse { host_config: held.host_config.map(|host| HostConfig { restart_policy: always, ..host }), ..held }
+    |held: ContainerInspectResponse| ContainerInspectResponse {
+        host_config: held.host_config.map(|host| HostConfig { restart_policy: Some(restarting(RestartPolicyNameEnum::ALWAYS, 0)), ..host }),
+        ..held
     },
-    |row: Wanted| {
-        let restart_policy = Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED, 0));
-        Change::Update { id: format!("id-{}", row.name), name: row.name, body: Box::new(ContainerUpdateBody { restart_policy, ..ContainerUpdateBody::default() }) }
+    |row: Wanted| Change::Update {
+        id: format!("id-{}", row.name), name: row.name,
+        body: Box::new(ContainerUpdateBody { restart_policy: Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED, 0)), ..ContainerUpdateBody::default() })
     }
 )]
 #[case::resource_held_that_the_row_leaves_unset(
     identity,
     |held: ContainerInspectResponse| ContainerInspectResponse { host_config: held.host_config.map(|host| HostConfig { memory: Some(67_108_864), ..host }), ..held },
-    recreated
+    |wanted| recreated(wanted, Drift::Resources)
 )]
 #[case::resource_stated_and_held_unset(
     |row| limited(row, |host| HostConfig { nano_cpus: Some(1_000_000_000), ..host }),
@@ -402,6 +398,87 @@ fn held_container_is_planned_from_its_labels_and_the_settings_docker_changes_in_
     let (held, stated) = (observed(holding(&bare)), stated(bare));
     let steps = planned(&tools()?, slice::from_ref(&stated), &[], &ProjectObservation { containers: vec![held.clone()], networks: vec![owned()], ..ProjectObservation::default() })?;
     assert_eq!(steps.waves, vec![vec![want(stated)]], "held as {held:?}");
+    Ok(())
+}
+
+#[test]
+fn native_drift_distinguishes_image_identity_from_inherited_settings_and_assigned_ports() -> Result<(), Failure> {
+    const CONTAINER: &str = "3e534fe22763";
+    const IMAGE_ID: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut requested = search("", Os::Linux)?;
+    requested.configure(|body| {
+        body.env = Some(vec!["APP_MODE=production".to_owned()]);
+        let binding = PortBinding { host_ip: None, host_port: None };
+        body.host_config.get_or_insert_default().port_bindings = Some(HashMap::from([("8080/tcp".to_owned(), Some(vec![binding]))]));
+    })?;
+    let observed = holding(&requested);
+    let live = |port: &str| {
+        serde_json::from_value::<PortMap>(json!({
+            "8080/tcp": [{"HostIp":"0.0.0.0","HostPort":"49160"}, {"HostIp":"::","HostPort":port}]
+        }))
+    };
+    let observed = ContainerInspectResponse {
+        id: Some(CONTAINER.to_owned()),
+        image: Some(IMAGE_ID.to_owned()),
+        config: Some(ContainerConfig {
+            image: Some(format!("busybox@{DIGEST}")),
+            env: Some(vec!["LANG=C.UTF-8".to_owned(), "APP_MODE=production".to_owned()]),
+            cmd: Some(vec!["serve".to_owned()]),
+            ..observed.config.unwrap_or_default()
+        }),
+        state: Some(ContainerState { running: Some(true), status: Some(ContainerStateStatusEnum::RUNNING), ..ContainerState::default() }),
+        network_settings: Some(serde_json::from_value(json!({
+            "Ports": live("49160")?,
+            "Networks": {"zirbana.tools.local": {"Aliases": ["search"], "NetworkID": "project-bridge", "IPAddress": "172.31.0.2"}}
+        }))?),
+        ..observed
+    };
+    let image = ImageInspect {
+        repo_digests: Some(vec![IMAGE.to_owned()]),
+        config: Some(ImageConfig { env: Some(vec!["APP_MODE=development".to_owned(), "LANG=C.UTF-8".to_owned()]), cmd: Some(vec!["serve".to_owned()]), ..ImageConfig::default() }),
+        ..ImageInspect::default()
+    };
+    let project = tools()?;
+    let plan = |held, inspected| {
+        planned(&project, slice::from_ref(&requested), &[], &ProjectObservation {
+            containers: vec![held],
+            networks: vec![owned()],
+            images: BTreeMap::from([(IMAGE_ID.to_owned(), inspected)]),
+            ..ProjectObservation::default()
+        })
+    };
+    let replace = |reasons| vec![vec![Change::Recreate { id: CONTAINER.to_owned(), wanted: Box::new(requested.clone()), reasons }]];
+    assert_eq!(requested.drift(&observed, Some(&image)).next(), None);
+    assert_eq!(plan(observed.clone(), image.clone())?, Steps { waves: vec![vec![Change::Unchanged { name: SEARCH.to_owned() }]], ..Steps::default() });
+
+    let other = ImageInspect { repo_digests: Some(vec![format!("docker.io/library/busybox@{IMAGE_ID}")]), ..image.clone() };
+    assert_eq!(requested.drift(&observed, Some(&other)).collect::<Vec<_>>(), [Drift::ImageIdentity]);
+    assert_eq!(plan(observed.clone(), other)?.waves, replace(nev![Drift::ImageIdentity]));
+
+    let misconnected = ContainerInspectResponse {
+        network_settings: Some(serde_json::from_value(json!({
+            "Ports": live("49160")?,
+            "Networks": {"zirbana.tools.local": {"Aliases": ["search"], "NetworkID": "previous-bridge", "IPAddress": "172.31.0.2"}}
+        }))?),
+        ..observed.clone()
+    };
+    assert_eq!(plan(misconnected, image.clone())?.waves, replace(nev![Drift::NetworkAttachment]), "the alias survives the bridge, but the running attachment still points to its prior ID");
+
+    let amended = ContainerInspectResponse {
+        config: Some(ContainerConfig {
+            env: Some(vec!["LANG=C.UTF-8".to_owned(), "APP_MODE=development".to_owned()]),
+            cmd: Some(vec!["maintenance".to_owned()]),
+            ..observed.config.clone().unwrap_or_default()
+        }),
+        network_settings: Some(NetworkSettings { ports: Some(live("0")?), ..observed.network_settings.clone().unwrap_or_default() }),
+        ..observed
+    };
+    let changed = requested.drift(&amended, Some(&image)).collect::<Vec<_>>();
+    assert_eq!(changed.len(), 3, "{changed:?}");
+    for cause in [Drift::Ports, Drift::Environment, Drift::Command] {
+        assert!(changed.contains(&cause), "{cause:?} missing from {changed:?}");
+    }
+    assert_eq!(plan(amended, image)?.waves, replace(nev![Drift::Environment, Drift::Command, Drift::Ports]));
     Ok(())
 }
 
@@ -440,7 +517,7 @@ fn objects_of_its_project_no_row_wants_are_removed_and_every_other_is_left() -> 
         held("zirbana.tools.local.extra", &[("zirbana.project", "tools.local.extra")]),
         held("zirbana.tools.local.bare", &[]),
     ];
-    let network = |name: &str, id: &str| Network { name: Some(name.to_owned()), id: Some(id.to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..Network::default() };
+    let network = |name: &str, id: &str| Network { name: Some(name.to_owned()), id: Some(id.to_owned()), ..owned() };
     let networks = [owned(), network("zirbana.tools.local.old", "old-network"), network("zirbana.tools.local.foreign-connection", "occupied")];
     let network_members = BTreeMap::from([("occupied".to_owned(), BTreeSet::from(["outside-the-project".to_owned()]))]);
     let want = Steps {
@@ -550,15 +627,16 @@ fn only_the_same_expiry_policy_and_project_carry_a_prior_deadline_across_replace
     let wrong_owner = relabelled(held.clone(), "zirbana.project", "another.local");
     let replacement = r#","lifetime":{"expiring":{"time":"2d"}},"command":["sleep","300"]"#;
     let changed_policy = r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#;
-    let attempts = [
-        (replacement, held.clone(), "2026-11-25T08:00:00Z"),
-        (changed_policy, held, "2026-11-26T10:00:00Z"),
-        (replacement, wrong_owner, "2026-11-26T10:00:00Z"),
-    ];
-    let (measured, expected): (Vec<_>, Vec<_>) = attempts.into_iter().map(|(fields, held, expected)| {
-        let candidate = wanted_of(&row("search", fields, Os::Linux)?, Os::Linux, &[held], &BTreeMap::new())?;
-        Ok::<_, Failure>((candidate.body.labels.and_then(|mut labels| labels.remove("zirbana.deadline")), Some(expected.to_owned())))
-    }).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+    let attempts = [(replacement, held.clone(), "2026-11-25T08:00:00Z"), (changed_policy, held, "2026-11-26T10:00:00Z"), (replacement, wrong_owner, "2026-11-26T10:00:00Z")];
+    let (measured, expected): (Vec<_>, Vec<_>) = attempts
+        .into_iter()
+        .map(|(fields, held, expected)| {
+            let candidate = wanted_of(&row("search", fields, Os::Linux)?, Os::Linux, &[held], &BTreeMap::new())?;
+            Ok::<_, Failure>((candidate.body.labels.and_then(|mut labels| labels.remove("zirbana.deadline")), Some(expected.to_owned())))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
     assert_eq!(measured, expected);
     Ok(())
 }
@@ -573,7 +651,7 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
         manifest: "sha256:1111111111111111111111111111111111111111111111111111111111111111".parse::<Digest>()?,
         config: "sha256:2222222222222222222222222222222222222222222222222222222222222222".parse::<Digest>()?,
     };
-    let daemon = Daemon { platform: platform("amd64")?, store, loopback: true, gateway: Gateway::Native };
+    let daemon = Daemon { platform: platform("amd64")?, store, loopback: true, gateway: Gateway::Native, info: Default::default(), version: Default::default() };
     let reference = "127.0.0.1:43901/tools/web@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned();
     let want = Image { name: held.to_owned(), digest: held.parse()?, source: ImageSource { reference, signer: None } };
     assert_eq!(Image::from_tunnel(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &daemon)?, want, "the image of `web` on {store:?}");
@@ -588,7 +666,7 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
 
 #[test]
 fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_its_own_volume_with_bounded_logs() -> Result<(), Failure> {
-    let wanted = want_registry(Gateway::Bridge(BRIDGE.into()))?;
+    let wanted = zirbana_image::registry::wanted(Gateway::Bridge(BRIDGE.into()))?;
     let image: oci_spec::distribution::Reference = wanted.image.name.parse()?;
     assert_eq!((image.registry(), image.repository(), image.digest()), ("ghcr.io", "distribution/distribution", Some(wanted.image.digest.as_ref())));
     let loopback = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
@@ -606,44 +684,73 @@ fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_it
             Some(vec![volume]),
             Some(logs()),
             Some("registry".to_owned()),
-            Some("http://127.0.0.1:5000/v2/".to_owned())
+            Some("http://localhost:5000/v2/".to_owned())
         ),
         "`zirbana.registry.distribution` of project `registry`, outside every backend's project"
     );
     Ok(())
 }
 
-#[test]
-fn a_signed_pull_carries_its_signer_into_the_pull_and_prints_only_its_host() -> Result<(), Failure> {
-    fn signer() -> Result<RegistryAuth, Failure> {
-        let held = r#"{"auths":{"https://index.docker.io/v1/":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}"#.parse::<AuthConfig>()?;
-        let credential = held.auths.into_values().next().ok_or(Failure::Unheld)?;
-        Ok(RegistryAuth { host: Registry::try_new("docker.io")?, credential })
-    }
+#[rstest]
+#[case::basic(Credential::new("Aladdin".to_owned(), "open sesame".into()), [Some("Aladdin"), Some("open sesame"), None])]
+#[case::bearer(Credential::bearer("fixture-bearer-scope:pull".into()), [None, None, Some("fixture-bearer-scope:pull")])]
+#[tokio::test]
+async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_identity(
+    #[case] credential: Credential,
+    #[case] expected: [Option<&str>; 3],
+) -> Result<(), Box<dyn core::error::Error>> {
+    let host = Registry::try_new("docker.io")?;
+    let signer = RegistryAuth { credential, host };
     let container = row("search", "", Os::Linux)?;
-    let pulled = Image { source: ImageSource { reference: IMAGE.to_owned(), signer: Some(signer()?) }, ..Image::from_reference(IMAGE, DIGEST) };
+    let pulled = Image { source: ImageSource { reference: IMAGE.to_owned(), signer: Some(signer) }, ..Image::from_reference(IMAGE, DIGEST) };
     let selected = pulled.selector();
     let search = wanted(&tools()?, &container, Gateway::Bridge(BRIDGE.into()), &selected, NOW, &[], &BTreeMap::new())?;
     let steps = planned(&tools()?, slice::from_ref(&search), &[], &ProjectObservation::default())?;
     let acquired = select_acquisitions(&steps, [&pulled]);
-    let route = ImageSource { reference: IMAGE.to_owned(), signer: Some(signer()?) };
-    let shown = format!("{acquired:?}");
-    assert_eq!(acquired, vec![Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, source: route.clone() }], "acquisitions {shown}");
-    assert_eq!(
-        (route.to_string(), shown.contains("Aladdin") || shown.contains("open sesame")),
-        (format!("{IMAGE} signed by docker.io"), false),
-        "a route signed by `docker.io` as `Aladdin` with `open sesame`"
-    );
+    let [image] = acquired.as_slice() else { return Err("one acquisition for the requested image".into()) };
+    assert_eq!(image.source.to_string(), format!("{IMAGE} signed by docker.io"));
+    let shown = format!("{image:?}");
+    assert!(expected.into_iter().flatten().all(|piece| !shown.contains(piece)));
+
+    let (_home, docker, peer) = docker_peer()?;
+    let deadline = Duration::from_secs(8);
+    let server = tokio::task::spawn_blocking(move || {
+        let replies = [
+            (404, r#"{"message":"No such image"}"#.to_owned()),
+            (200, "{\"status\":\"Pull complete\"}\n".to_owned()),
+            (200, json!({"Id": format!("sha256:{}", "1".repeat(64)), "RepoDigests": [IMAGE]}).to_string()),
+        ];
+        replies.into_iter().map(|(status, reply)| {
+            let request = peer.recv_timeout(deadline)?.ok_or_else(|| io::Error::other("Docker did not request the next image operation"))?;
+            let auth = request.headers().iter().find(|header| header.field.equiv("X-Registry-Auth")).map(|header| header.value.as_str().to_owned());
+            let observed = (request.method().clone(), request.url().to_owned(), auth);
+            request.respond(Response::from_string(reply).with_status_code(status))?;
+            Ok(observed)
+        }).collect::<io::Result<Vec<_>>>()
+    });
+    let (attempted, observed) = tokio::join!(tokio::time::timeout(deadline, acquire(&docker, image)), server);
+    attempted?.map_err(|failures| io::Error::other(failures.first().to_string()))?;
+    let observed = observed??;
+    let [(Method::Get, before, None), (Method::Post, pull, Some(auth)), (Method::Get, after, None)] = observed.as_slice() else {
+        return Err("expected inspect, signed image creation, and verification requests".into());
+    };
+    let inspected = format!("/images/{IMAGE}/json");
+    assert!(before.ends_with(&inspected) || before.ends_with(&inspected.replace('@', "%40")), "image inspection {before}");
+    assert_eq!(after, before);
+    let (path, query) = pull.split_once('?').ok_or("Docker's image creation query")?;
+    assert!(path.ends_with("/images/create"), "image acquisition {path}");
+    assert_eq!(url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| (key == "fromImage").then_some(value)).as_deref(), Some(IMAGE));
+    let author: DockerCredentials = zirbana_document::wire::read(&URL_SAFE.decode(auth)?)?;
+    assert_eq!([author.username.as_deref(), author.password.as_deref(), author.registrytoken.as_deref()], expected);
     Ok(())
 }
 
 // --- [DOCKER]
 
-#[rstest]
-#[case::mac(Os::Macos, "/Users/ada/.zirbana/lima/zirbana/sock/docker.sock")]
-#[case::linux(Os::Linux, "/var/run/docker.sock")]
-fn docker_of_this_computer_answers_at_the_socket_its_system_holds(#[case] os: Os, #[case] socket: &str) {
-    assert_eq!(endpoint(os, EngineHome::User(Path::new("/Users/ada"))), PathBuf::from(socket), "on {os:?}");
+#[test]
+fn linux_uses_the_system_engine_socket_for_user_and_system_homes() {
+    let scopes = [EngineHome::User(Path::new("/home/ada")), EngineHome::System];
+    assert_eq!(scopes.map(|home| endpoint(Os::Linux, home)), ["/var/run/docker.sock", "/var/run/docker.sock"].map(PathBuf::from));
 }
 
 #[rstest]

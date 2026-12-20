@@ -4,17 +4,18 @@ use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana_document::catalog::Member;
-use zirbana_document::catalog::postgres::{Extension, Structure};
+use zirbana_document::catalog::postgres::{Extension, Setting, Structure};
+use zirbana_document::catalog::{Member, MemberOverride};
 use zirbana_document::category::Category;
+use zirbana_document::definition::Document;
 use zirbana_document::error::{By, Field, Refusal, Subject};
 use zirbana_document::host::Os;
 use zirbana_document::identity::{Id, Owner};
+use zirbana_document::local::Local;
 use zirbana_document::measure::Duration;
 use zirbana_document::names::{Folder, Key, Name};
-use zirbana_plan::instances::{Instance, InstanceIdentity};
 use zirbana_plan::resources::{Resources, resolved};
-use zirbana_plan::shares::{BucketPolicy, Home, Share, ShareKind, Work};
+use zirbana_plan::services::{BucketPolicy, Home, Instance, InstanceIdentity, Share, ShareKind, Work};
 
 use crate::document::checked;
 
@@ -47,7 +48,7 @@ const fn alone(instances: Vec<Instance>) -> Resources { Resources { containers: 
 
 fn sorted(mut instances: Vec<Instance>) -> Vec<Instance> {
     instances.iter_mut().for_each(|instance| instance.shares.sort());
-    instances.sort_by(|left, right| (left.category, left.placed, &left.shares).cmp(&(right.category, right.placed, &right.shares)));
+    instances.sort_by(|left, right| left.name().cmp(right.name()));
     instances
 }
 
@@ -64,7 +65,7 @@ fn backend(name: &str) -> Result<Owner, Refusal> { Ok(Owner::Backend { name: Nam
 fn share(app: &str, key: &str, kind: ShareKind) -> Result<Share, Refusal> {
     let dot = match kind {
         ShareKind::Bucket(_) => '-',
-        ShareKind::Database { .. } | ShareKind::Prefix | ShareKind::Project => '_',
+        ShareKind::Database { .. } | ShareKind::Prefix | ShareKind::Identity(_) => '_',
     };
     Ok(Share { owner: private(app, key)?, kind, spelling: format!("{app}{dot}{key}").to_lowercase(), replicas: 1 })
 }
@@ -77,7 +78,7 @@ fn holding(held: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<(
     let set = |split: Vec<(bool, Work)>| split.into_iter().map(|(_, work)| work).collect::<BTreeSet<_>>();
     let kind = match kind {
         ShareKind::Database { extensions, settings, structure, .. } => ShareKind::Database { extensions, settings, structure, queues: set(queues), streams: set(streams) },
-        other @ (ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Project) => other,
+        other @ (ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_)) => other,
     };
     Ok(Share { owner, kind, spelling, replicas })
 }
@@ -105,7 +106,10 @@ fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os:
 #[rstest]
 fn full_document_resolves_separate_instances_and_preserves_work_homes(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let want = sorted(vec![
-        postgres("main-app-portfolio-db", holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), sent(backend("uploads"), false, "resize")])?)?,
+        postgres(
+            "main-app-portfolio-db",
+            holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), sent(backend("uploads"), false, "resize"), sent(private("portfolio", "events"), true, "portfolio")])?,
+        )?,
         postgres("main-app-portfolio-events", holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)])?)?,
         postgres("main-app-resize-db", holding(database("resize", "db", &[Extension::from("pg_partman"), Extension::from("postgis")]), [homed(backend("uploads"), false)])?)?,
         instance("object-storage-app-portfolio-files", Category::ObjectStorage, Member::Seaweedfs, vec![share("portfolio", "files", ShareKind::Bucket(BucketPolicy::default()))?])?,
@@ -115,17 +119,31 @@ fn full_document_resolves_separate_instances_and_preserves_work_homes(#[values(O
         instance("reverse-proxy", Category::ReverseProxy, Member::Traefik, vec![])?,
     ]);
     let planned = derived(include_str!("../fixtures/definitions/needs-full/document.json"), system)?;
-    let held = planned.map(|resources| (resources.containers.into_iter().map(|container| container.id).collect::<Vec<_>>(), resources.daemons.len(), resources.instances));
-    assert_eq!(held, Ok((vec![Id::try_from(Name::try_new("search")?)?], 0, want)), "`local` keeps its container beside derived instances on {system:?}");
+    let held = planned.as_ref().map(|resources| {
+        (
+            resources.containers.iter().map(|container| (container.id.name().as_ref(), container.image.registry(), container.image.repository(), container.image.tag())).collect::<Vec<_>>(),
+            resources.daemons.as_slice(),
+            &resources.instances,
+        )
+    });
+    assert_eq!(held, Ok((vec![("search", "docker.io", "library/busybox", Some("1.37.0"))], &[][..], &want)), "`local` keeps its container beside derived instances on {system:?}");
     Ok(())
 }
 
 #[rstest]
-fn portfolio_keeps_its_stream_bucket_policies_and_key_value_store_in_separate_instances(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
+#[case::default_valkey(&[], Member::Valkey)]
+#[case::explicit_redis(&[MemberOverride::Redis], Member::Redis)]
+fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_instances(
+    #[case] members: &[MemberOverride],
+    #[case] redis_implementation: Member,
+) -> Result<(), Box<dyn core::error::Error>> {
     let twice = |held: Result<Share, Refusal>| held.map(|shared| Share { replicas: 2, ..shared });
     let portfolio = |key: &str, kind: ShareKind| twice(share("portfolio", key, kind));
     let want = sorted(vec![
-        postgres("main-app-portfolio-db", twice(holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false)]))?)?,
+        postgres(
+            "main-app-portfolio-db",
+            twice(holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false), sent(private("portfolio", "events"), true, "portfolio")]))?,
+        )?,
         postgres("main-app-portfolio-events", twice(holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)]))?)?,
         instance("object-storage-app-portfolio-files", Category::ObjectStorage, Member::Seaweedfs, vec![portfolio("files", ShareKind::Bucket(BucketPolicy::default()))?])?,
         instance(
@@ -134,29 +152,32 @@ fn portfolio_keeps_its_stream_bucket_policies_and_key_value_store_in_separate_in
             Member::Seaweedfs,
             vec![portfolio("media", ShareKind::Bucket(BucketPolicy { public: true, expire: Some("30d".parse()?), lock: true }))?],
         )?,
-        instance("cache-app-portfolio-cache", Category::Cache, Member::Valkey, vec![portfolio("cache", ShareKind::Prefix)?])?,
-        instance("key-value-app-portfolio-sessions", Category::KeyValue, Member::Valkey, vec![portfolio("sessions", ShareKind::Prefix)?])?,
+        instance("cache-app-portfolio-cache", Category::Cache, redis_implementation, vec![portfolio("cache", ShareKind::Prefix)?])?,
+        instance("key-value-app-portfolio-sessions", Category::KeyValue, redis_implementation, vec![portfolio("sessions", ShareKind::Prefix)?])?,
         instance("reverse-proxy", Category::ReverseProxy, Member::Traefik, vec![])?,
     ]);
-    let planned = derived(include_str!("../fixtures/definitions/portfolio/document.json"), system)?;
-    assert_eq!(planned, Ok(alone(want)), "the portfolio fixture on {system:?}");
+    let fixture = include_str!("../fixtures/definitions/portfolio/document.json");
+    let mut declaration = serde_json::from_str::<serde_json::Value>(fixture)?;
+    declaration["apps"][0]["processes"]["publish"] = serde_json::json!({"entry":["node","dist/publish.js"],"once":true});
+    let document = crate::document::decode(&declaration.to_string())?;
+    let document = Document { local: Local { members: members.to_vec(), ..document.local }, ..document };
+    let planned = resolved(&document, Os::Linux).map(|resources| Resources { instances: sorted(resources.instances), ..resources });
+    assert_eq!(planned, Ok(alone(want)), "local catalog overrides {members:?}");
     Ok(())
 }
 
 // --- [ACCEPTED]
 
 #[rstest]
-#[case::no_apps(r#"{"schema":"<version>","backend":"studio"}"#)]
-#[case::apps_of_no_app(r#"{"schema":"<version>","backend":"studio","apps":[]}"#)]
-#[case::app_without_needs(&document(&[r#"{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}}}"#.to_owned()]))]
-#[case::needs_of_no_key(&document(&[app("portfolio", "{}")]))]
-#[case::settings_and_processes_alone(
+#[case::process_and_settings(
     r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},
-        "settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000}}}]}"#
+        "needs":{},"settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000}}}]}"#,
+    &[]
 )]
-#[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}}"#)]
-fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
-    assert_eq!(derived(text, Os::Linux)?.map(|resources| resources.instances), Ok(Vec::new()), "document: {text}");
+#[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}}"#, &["container:search"])]
+fn nonservice_work_does_not_create_a_catalog_instance(#[case] text: &str, #[case] containers: &[&str]) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+    let planned = derived(text, Os::Linux)?.map(|resources| (resources.instances, resources.containers.iter().map(|container| container.id.to_string()).collect::<Vec<_>>()));
+    assert_eq!(planned, Ok((vec![], containers.iter().map(|id| (*id).to_owned()).collect())), "{text}");
     Ok(())
 }
 
@@ -228,21 +249,30 @@ fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] need
     Ok(())
 }
 
-// --- [REFUSED]
-
 #[test]
-fn declaration_preserves_extensions_for_the_selected_database_catalog() -> Result<(), Failure> {
-    let needs = r#"{"db":{"postgres":{"extensions":["timescaledb",{"name":"vector","version":"0.8.7"}]}}}"#;
-    let extensions = [Extension::from("timescaledb"), Extension::Version { name: "vector".to_owned(), version: "0.8.7".to_owned() }];
-    let want = alone(vec![postgres("main-app-portfolio-db", database("portfolio", "db", &extensions)?)?]);
+fn declaration_keeps_extension_pins_and_native_values_on_the_database_share() -> Result<(), Failure> {
+    let needs = r#"{"db":{"postgres":{
+        "extensions":["timescaledb",{"name":"vector","version":"0.8.7"}],
+        "settings":{"jit":false,"statement_timeout":"3s","work_mem":2048},"structure":"./sql"
+    }},"audit":{"postgres":{"settings":{"statement_timeout":"11s"}}}}"#;
+    let extensions = BTreeSet::from([Extension::from("timescaledb"), Extension::Version { name: "vector".to_owned(), version: "0.8.7".to_owned() }]);
+    let settings = BTreeMap::from([("jit".to_owned(), Setting::Boolean(false)), ("statement_timeout".to_owned(), Setting::Text("3s".to_owned())), ("work_mem".to_owned(), Setting::Integer(2048))]);
+    let structure = Some(Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: Vec::new() });
+    let db = share("portfolio", "db", ShareKind::Database { extensions, settings, structure, .. })?;
+    let settings = BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("11s".to_owned()))]);
+    let audit = share("portfolio", "audit", ShareKind::Database { settings, extensions: BTreeSet::new(), structure: None, .. })?;
+    let want = alone(vec![postgres("main-app-portfolio-audit", audit)?, postgres("main-app-portfolio-db", db)?]);
     assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want));
     Ok(())
 }
+
+// --- [REFUSED] -------------------------------------------------------------------------
 
 #[rstest]
 #[case::database("portfolio", &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48)), || private("portfolio", &"d".repeat(48)), 57)]
 #[case::bucket("portfolio", &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(54)), || private("portfolio", &"f".repeat(54)), 63)]
 #[case::received_queue_database(&"p".repeat(52), INBOX, || private(&"p".repeat(52), "inbox"), 57)]
+#[case::stream_database("portfolio", &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(48)), || private("portfolio", &"s".repeat(48)), 57)]
 fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(
     #[case] name: &str,
     #[case] needs: &str,

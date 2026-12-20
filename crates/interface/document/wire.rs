@@ -88,10 +88,7 @@ impl<'de> DeserializeAs<'de, String> for Text {
     fn deserialize_as<D>(deserializer: D) -> Result<String, D::Error>
     where D: Deserializer<'de> {
         let text = String::deserialize(deserializer)?;
-        match text.contains('\0') {
-            true => Err(D::Error::custom(Refusal::Value { rule: Rule::Text, found: text })),
-            false => Ok(text),
-        }
+        if text.contains('\0') { Err(D::Error::custom(Refusal::Value { rule: Rule::Text, found: text })) } else { Ok(text) }
     }
 }
 
@@ -100,6 +97,19 @@ impl<'de> DeserializeAs<'de, NEVec<String>> for Text {
     where D: Deserializer<'de> {
         let words = <Vec<Self> as DeserializeAs<'de, Vec<String>>>::deserialize_as(deserializer)?;
         NEVec::try_from_vec(words).ok_or_else(|| D::Error::invalid_length(0, &"a command of one word at least"))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Distinct;
+
+impl<'de, T> DeserializeAs<'de, NEVec<T>> for Distinct
+where T: Deserialize<'de> + Ord
+{
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<NEVec<T>, D::Error> {
+        let ordered = NEVec::<T>::deserialize(deserializer)?;
+        let unique = ordered.iter().collect::<std::collections::BTreeSet<_>>();
+        (unique.len() == ordered.len().get()).then_some(ordered).ok_or_else(|| D::Error::custom("invalid entry: found duplicate value"))
     }
 }
 
@@ -285,6 +295,14 @@ where A: de::VariantAccess<'de>
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn read<'de, T>(bytes: &'de [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
+where T: Deserialize<'de> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_path_to_error::deserialize(&mut json)?;
+    json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
+    Ok(value)
+}
+
+pub(crate) fn decode<'de, T>(bytes: &'de [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'de> {
     let (mut json, mut track) = (serde_json::Deserializer::from_slice(bytes), Track::new());
     let decoded = T::deserialize(serde_path_to_error::Deserializer::new(Strict(&mut json), &mut track)).and_then(|value| json.end().map(|()| value));

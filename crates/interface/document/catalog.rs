@@ -1,29 +1,32 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use nonempty_collections::NEVec;
+use oci_spec::distribution::Reference;
+use oci_spec::image::Digest;
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use serde::{Deserialize, Serialize};
+use serde_with::DeserializeFromStr;
 
 use self::postgres::{ENGINE_ROLE_SUFFIX, MAX_IDENTIFIER_LENGTH};
 use crate::category::Category;
 use crate::contract::Role;
 use crate::names::Name;
 use crate::process::{Ready, Stop};
+use crate::provider::aws;
 use crate::secret::Generated;
 
-static_toml::static_toml! {
-    #[static_toml(auto_doc = false)]
-    pub(crate) const IMAGES = include_toml!("images.toml");
-}
+#[expect(clippy::expect_used, reason = "The bundled TOML inventory lists concrete OCI image pins")]
+static IMAGES: LazyLock<BTreeMap<String, Pin>> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("a pinned OCI image inventory"));
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, core::marker::ConstParamTy, Deserialize, Serialize, derive_more::Display, strum::IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum Member {
     Postgres,
     Valkey,
@@ -35,7 +38,7 @@ pub enum Member {
     Cloudflared,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(rename = "Member", description = "A member of the catalog that serves its category in place of the category's default.")]
 #[serde(rename_all = "lowercase")]
 pub enum MemberOverride {
@@ -45,6 +48,16 @@ pub enum MemberOverride {
     #[schemars(description = "The member `rustfs`, for object storage.")]
     #[schemars(transform = Role::Builder { name: "rustfs", module: "zirbana", positional: vec![] })]
     Rustfs,
+}
+
+impl MemberOverride {
+    #[must_use]
+    pub const fn targets(self) -> &'static [(Category, Member)] {
+        match self {
+            Self::Redis => &[(Category::Cache, Member::Redis), (Category::KeyValue, Member::Redis)],
+            Self::Rustfs => &[(Category::ObjectStorage, Member::Rustfs)],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display, derive_more::FromStr)]
@@ -63,6 +76,8 @@ pub enum Property {
     Bucket,
     AccessKeyId,
     SecretAccessKey,
+    ForcePathStyle,
+    RequestChecksumCalculation,
     Prefix,
     Store,
     Name,
@@ -112,33 +127,52 @@ pub enum Routing {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("port {port} of `{instance}`")]
+pub struct InstancePort {
+    pub instance: Name,
+    pub port: NonZero<u16>,
+}
+
 #[derive(Debug)]
 pub struct Interface {
     pub instance: Option<(Category, Member)>,
     pub limit: Option<usize> = None,
     pub dot: char = '_',
-    pub endings: &'static [&'static str] = &[],
+    reserved: Option<fn(&str) -> bool> = None,
     pub routing: Routing = Routing::Direct,
     pub properties: &'static [Property],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl Interface {
+    #[must_use]
+    pub fn reserves_name(&self, name: &str) -> bool { self.reserved.is_some_and(|reserved| reserved(name)) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr)]
 pub struct Pin {
-    pub reference: &'static str,
-    pub digest: &'static str,
+    pub reference: Reference,
+    pub digest: Digest,
 }
 
 impl Pin {
-    const fn published(reference: &'static str) -> Option<Self> {
-        match digest(reference) {
-            Some(digest) => Some(Self { reference, digest }),
-            None => None,
-        }
+    #[expect(clippy::expect_used, reason = "The bundled catalog declares every release image")]
+    fn published(name: &str) -> &'static Self { IMAGES.get(name).expect("a published OCI image") }
+}
+
+impl core::str::FromStr for Pin {
+    type Err = crate::error::Refusal;
+
+    fn from_str(image: &str) -> Result<Self, Self::Err> {
+        use crate::error::{Refusal, Rule};
+        let reference = crate::local::referenced(image)?;
+        let digest = reference.digest().and_then(|digest| digest.parse().ok()).ok_or_else(|| Refusal::Value { rule: Rule::Reference, found: image.to_owned() })?;
+        Ok(Self { reference, digest })
     }
 }
 
 impl From<Member> for Pin {
-    fn from(member: Member) -> Self { member.release().0 }
+    fn from(member: Member) -> Self { member.pin().clone() }
 }
 
 #[derive(Debug)]
@@ -214,6 +248,8 @@ pub const fn secret(property: Property) -> bool {
         | Property::Region
         | Property::Bucket
         | Property::AccessKeyId
+        | Property::ForcePathStyle
+        | Property::RequestChecksumCalculation
         | Property::Prefix
         | Property::Store
         | Property::Name
@@ -233,16 +269,17 @@ pub const fn secret(property: Property) -> bool {
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
     use Property::{
-        AccessKeyId, App, Audience, Bucket, Database, DiscoveryUrl, Endpoint, From, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port, Prefix, ReadUrl, Region, SecretAccessKey, Store, Tls, Url,
-        User,
+        AccessKeyId, App, Audience, Bucket, Database, DiscoveryUrl, Endpoint, ForcePathStyle, From, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port, Prefix, ReadUrl, Region,
+        RequestChecksumCalculation, SecretAccessKey, Store, Tls, Url, User,
     };
     const DATABASE: &[Property] = &[Host, Port, User, Password, Database, Url, PoolUrl, ReadUrl, Tls];
-    const BUCKET: &[Property] = &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey, Tls];
+    const BUCKET: &[Property] = &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey, Tls, ForcePathStyle, RequestChecksumCalculation];
     const CACHE: &[Property] = &[Host, Port, User, Password, Prefix, Url, Tls];
     let relational = Some((Category::RelationalDatabase, Member::Postgres));
     match category {
         Category::RelationalDatabase => Interface { instance: relational, limit: Some(MAX_IDENTIFIER_LENGTH - ENGINE_ROLE_SUFFIX), properties: DATABASE, .. },
-        Category::ObjectStorage => Interface { instance: Some((category, Member::Seaweedfs)), limit: Some(63), dot: '-', endings: &["-s3alias"], routing: Routing::Proxied, properties: BUCKET },
+        Category::ObjectStorage =>
+            Interface { instance: Some((category, Member::Seaweedfs)), limit: Some(63), dot: '-', reserved: Some(aws::reserves_bucket_name), routing: Routing::Proxied, properties: BUCKET },
         Category::Cache | Category::KeyValue => Interface { instance: Some((category, Member::Valkey)), properties: CACHE, .. },
         Category::Queue => Interface { instance: relational, properties: &[Store, Url, Name, Tls], .. },
         Category::Stream => Interface { instance: relational, properties: &[Store, Url, Name, App, Tls], .. },
@@ -287,34 +324,15 @@ pub const fn digest(reference: &str) -> Option<&str> {
 }
 
 #[must_use]
-pub const fn major(member: Member) -> NonZero<u16> { member.release().1 }
-
-impl Member {
-    const fn release(self) -> (Pin, NonZero<u16>) {
-        const fn published(reference: &'static str) -> (Pin, NonZero<u16>) { (Pin::published(reference).unwrap(), majored(reference.as_bytes(), 0, false).unwrap()) }
-
-        match self {
-            Self::Postgres => const { published(IMAGES.postgres) },
-            Self::Valkey => const { published(IMAGES.valkey) },
-            Self::Redis => const { published(IMAGES.redis) },
-            Self::Seaweedfs => const { published(IMAGES.seaweedfs) },
-            Self::Rustfs => const { published(IMAGES.rustfs) },
-            Self::Traefik => const { published(IMAGES.traefik) },
-            Self::Zitadel => const { published(IMAGES.zitadel) },
-            Self::Cloudflared => const { published(IMAGES.cloudflared) },
-        }
-    }
+#[expect(clippy::expect_used, reason = "Each release image is pinned to a tag beginning with a nonzero release major")]
+pub fn major(member: Member) -> NonZero<u16> {
+    let reference = &member.pin().reference;
+    reference.tag().and_then(|tag| tag.trim_start_matches('v').split(|letter: char| !letter.is_ascii_digit()).next()).and_then(|major| major.parse().ok()).expect("a published release major")
 }
 
-const fn majored(bytes: &[u8], major: u16, reading: bool) -> Option<NonZero<u16>> {
-    match bytes {
-        [] | [b'@', ..] => NonZero::new(major),
-        [b':', rest @ ..] => majored(rest, 0, true),
-        [b'/', rest @ ..] => majored(rest, 0, false),
-        [b'v', rest @ ..] if reading && major == 0 => majored(rest, major, true),
-        [digit @ b'0'..=b'9', rest @ ..] if reading => majored(rest, major * 10 + (*digit - b'0') as u16, true),
-        [_, rest @ ..] => majored(rest, major, false),
-    }
+impl Member {
+    #[must_use]
+    pub fn pin(self) -> &'static Pin { Pin::published(self.into_str()) }
 }
 
 #[must_use]
@@ -344,7 +362,7 @@ pub const fn form(category: Category, member: Member) -> Option<MachineForm> {
             ready: seaweedfs::ready,
             built: seaweedfs::services,
         }),
-        (ReverseProxy, Traefik) => Some(MachineForm { secrets: &[], volume: None, probe_ports: &[traefik::PING], ready: traefik::ready, built: traefik::services }),
+        (ReverseProxy, Traefik) => Some(MachineForm { secrets: &[], volume: None, probe_ports: &[traefik::ADMIN_PORT], ready: traefik::ready, built: traefik::services }),
         _ => None,
     }
 }

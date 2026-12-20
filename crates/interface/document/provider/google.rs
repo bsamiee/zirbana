@@ -12,7 +12,7 @@ pub const CREDENTIAL: &[&[&str]] = &[&[SERVICE_ACCOUNT], &[EXTERNAL_ACCOUNT]];
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "GoogleCompute", description = "A Compute Engine machine type in a Google Cloud project and zone.")]
 pub struct Compute {
@@ -26,7 +26,7 @@ pub struct Compute {
     pub credential: Option<VariableName>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "GoogleLaunch", description = "Provision a Compute Engine instance and boot disk on a selected network.")]
 pub struct Launch {

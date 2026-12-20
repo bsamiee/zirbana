@@ -11,8 +11,8 @@ use zirbana_document::definition::Document;
 use zirbana_document::environment::{Environment, Visibility};
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::names::{Domain, Name};
-use zirbana_state::bucket::Revision;
-use zirbana_state::environment::EnvironmentState;
+use zirbana_state::unit::Revision;
+use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget};
 use zirbana_vendors::account::Accounts;
 use zirbana_vendors::dns::{Edit, Plan};
@@ -20,12 +20,12 @@ use zirbana_vendors::doppler::Secrets;
 
 use super::observation::{Desired, observed, protected};
 use super::report::{Effect, Location, Outcome, Retained, Stage};
-use super::{RetirementError, Selection, provider, unavailable};
+use super::{RemovalError, Selection, provider, unavailable};
 use crate::host::Host;
 use crate::ingress::dns;
 use crate::inventory::access_inputs;
 use crate::remote::server;
-use crate::error::{DeploymentError, DriverError};
+use crate::{DeploymentError, DriverError};
 
 pub(super) struct Inputs<'definition> {
     pub(super) named: &'definition Environment,
@@ -39,19 +39,19 @@ impl<'definition> Inputs<'definition> {
         let named = crate::plan::environment(document, environment)?;
         let desired = match (selection, named.machines.as_slice()) {
             (Selection::Obsolete, []) if named.routes.is_empty() && named.daemons.is_empty() => Desired::default(),
-            (Selection::Obsolete, []) => return Err(RetirementError::Routed.into()),
-            (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RetirementError::WorkloadsOnly.into()),
+            (Selection::Obsolete, []) => return Err(RemovalError::Routed.into()),
+            (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::WorkloadsOnly.into()),
             (Selection::Obsolete | Selection::Workloads, _) => {
                 let placed = zirbana_plan::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) })?;
                 match selection {
-                    Selection::Workloads if !placed.routes.is_empty() || !placed.resources.daemons.is_empty() => return Err(RetirementError::Routed.into()),
+                    Selection::Workloads if !placed.routes.is_empty() || !placed.resources.daemons.is_empty() => return Err(RemovalError::Routed.into()),
                     Selection::Obsolete | Selection::Workloads => (),
                 }
                 Desired {
                     applications: placed.processes.into_iter().map(|run| run.process).collect(),
                     containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
                     instances: placed.resources.instances.into_iter().map(|instance| instance.name().clone()).collect(),
-                    public_domains: placed.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(crate::ingress::domain).collect::<Result<_, _>>()?,
+                    public_domains: placed.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| route.fqdn.clone()).collect(),
                 }
             }
         };
@@ -75,7 +75,7 @@ pub(super) struct Discovery {
 }
 
 impl Inputs<'_> {
-    pub(super) async fn discover(&self, project: &Project, accounts: &Accounts<'_>, state: &EnvironmentState, selection: Selection, revision: Revision, bound: NonZero<usize>) -> Discovery {
+    pub(super) async fn discover(&self, project: &Project, accounts: &Accounts, state: &Snapshot, selection: Selection, revision: Revision, bound: NonZero<usize>) -> Discovery {
         let named = self.named;
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
@@ -83,7 +83,7 @@ impl Inputs<'_> {
                     let access = server::observe(project, machine, accounts, &self.held.names, state).await?;
                     let docker = dialed(&access.connected(machine.id.name())?)?;
                     let (identity, view, live) = tokio::join!(docker.info(), observe_project(&docker, project, bound), crate::ingress::live_backends(&docker, project));
-                    let engine = identity.map_err(DriverError::from)?.id.filter(|id| !id.is_empty()).ok_or(RetirementError::UnknownEngine)?;
+                    let engine = identity.map_err(DriverError::from)?.id.filter(|id| !id.is_empty()).ok_or(RemovalError::UnknownEngine)?;
                     Ok::<_, DeploymentError>(Runtime { docker, engine, view: view?, upstreams: live?.into_iter().map(|address| address.ip()).collect() })
                 }
                 .await;
@@ -98,7 +98,7 @@ impl Inputs<'_> {
             .map(|(machine, runtime)| {
                 let runtime = runtime.and_then(|runtime| match counts.get(&runtime.engine) {
                     Some(1) => Ok(runtime),
-                    _ => Err(RetirementError::RepeatedEngine(runtime.engine).into()),
+                    _ => Err(RemovalError::RepeatedEngine(runtime.engine).into()),
                 });
                 runtime.map_err(|error| unavailable(Location::Machine(machine.name().clone()), error)).map(|runtime| (machine, runtime))
             })
@@ -108,7 +108,7 @@ impl Inputs<'_> {
                 .map(async |(domain, retirement)| {
                     let proposal = async {
                         let Some(publication) = retirement? else { return Ok(None) };
-                        let docker = &machines.get(&publication.owner).ok_or(RetirementError::UnknownIngress)?.docker;
+                        let docker = &machines.get(&publication.owner).ok_or(RemovalError::UnknownIngress)?.docker;
                         let proposal = publication.proposal(named, docker, project, accounts).await?;
                         let records = proposal
                             .edits()
@@ -118,7 +118,7 @@ impl Inputs<'_> {
                                 _ => None,
                             })
                             .collect();
-                        Ok::<_, DeploymentError>(Some((Effect::Dns { publication, records }, proposal)))
+                        Ok::<_, DeploymentError>(Some((Effect::Dns { publication: Box::new(publication), records }, proposal)))
                     }
                     .await;
                     (domain.clone(), proposal)
@@ -127,10 +127,7 @@ impl Inputs<'_> {
                 .collect::<Vec<_>>(),
             stream::iter(&named.retire_machines)
                 .map(async |request| {
-                    let probe = match named.machines.iter().any(|machine| machine.id == request.machine) {
-                        true => Err(RetirementError::Assigned.into()),
-                        false => provider::observe(request, accounts, state).await,
-                    };
+                    let probe = if named.machines.iter().any(|machine| machine.id == request.machine) { Err(RemovalError::Assigned.into()) } else { provider::observe(request, accounts, state).await };
                     (request.machine.clone(), probe)
                 })
                 .buffered(bound.get())
@@ -175,7 +172,7 @@ impl Inputs<'_> {
             prior
                 .difference(&declared)
                 .filter(|machine| named.retire_machines.iter().all(|request| request.machine.name() != **machine))
-                .map(|machine| unavailable(Location::Machine((*machine).clone()), RetirementError::UndeclaredMachine)),
+                .map(|machine| unavailable(Location::Machine((*machine).clone()), RemovalError::UndeclaredMachine)),
         );
         outcomes.extend(declared.union(&prior).filter(|machine| !retiring.contains(**machine)).map(|machine| Outcome::Retained { machine: (*machine).clone(), resource: Retained::Machine }));
         Discovery { machines, actions, outcomes, proposals }
@@ -189,7 +186,7 @@ fn target(machine: &Id<{ Kind::Machine }>, engine: &str, id: &str, stage: Stage)
     }
 }
 
-pub(super) fn operation(state: &EnvironmentState, target: &OperationTarget, revision: Revision) -> OperationId {
+pub(super) fn operation(state: &Snapshot, target: &OperationTarget, revision: Revision) -> OperationId {
     state
         .journal()
         .iter()

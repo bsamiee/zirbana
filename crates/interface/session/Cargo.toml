@@ -5,26 +5,35 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Connection-scoped leases and resource cleanup for local sessions"
+keywords = ["rpc", "leases", "sessions"]
+categories = ["asynchronous", "network-programming"]
 
 [lib]
 path    = "lib.rs"
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
+test    = false
+doctest = false
+bench   = false
 
 [dependencies]
+bytes.workspace = true
+fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
-hex.workspace = true
+const-hex.workspace = true
+backon.workspace = true
 hmac-sha256.workspace = true
 jsonrpsee-types.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "sync", "time"]  }
+tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
-zirbana-document.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sysctl.workspace = true
 
 [lints]
 workspace = true

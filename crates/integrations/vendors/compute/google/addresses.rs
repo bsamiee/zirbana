@@ -1,16 +1,17 @@
 use google_cloud_compute_v1::client::{Addresses, Instances};
-use google_cloud_compute_v1::model::{AccessConfig, Address, Operation, access_config};
+use google_cloud_compute_v1::model::{AccessConfig, Address, Instance, Operation, access_config};
+use google_cloud_gax::options::RequestOptionsBuilder;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_document::provider::google::Compute;
 
 use super::storage::{owned_name, recovered};
-use super::{Receipt, existing, receipt};
+use super::{GoogleReceipt, receipt};
 use crate::account::Provider;
 use crate::compute::ALLOCATION_LABEL;
 use crate::error::{VendorsError, sdk};
 
-pub async fn reserve(client: &Addresses, project: &str, region: &str, mut address: Address, identity: Uuid) -> Result<(String, Operation), VendorsError> {
+pub(super) async fn reserve(client: &Addresses, project: &str, region: &str, mut address: Address, identity: Uuid) -> Result<(String, Operation), VendorsError> {
     let name = owned_name(identity);
     address.labels.insert(ALLOCATION_LABEL.to_owned(), identity.to_string());
     client
@@ -18,20 +19,22 @@ pub async fn reserve(client: &Addresses, project: &str, region: &str, mut addres
         .set_project(project)
         .set_region(region)
         .set_request_id(identity.to_string())
+        .with_idempotency(true)
         .set_body(address.set_name(&name))
         .send()
         .await
         .map(|operation| (name, operation))
         .map_err(sdk(Provider::Google, "reserve the Compute Engine address"))
+        .map_err(VendorsError::mutation)
 }
 
-pub async fn recover(client: &Addresses, project: &str, region: &str, identity: Uuid) -> Result<Option<Address>, VendorsError> {
+pub(super) async fn recover(client: &Addresses, project: &str, region: &str, identity: Uuid) -> Result<Option<Address>, VendorsError> {
     let name = owned_name(identity);
     let found = client.get().set_project(project).set_region(region).set_address(&name).send().await;
     recovered(found, identity, "recover the Compute Engine address", |address| address.name.as_deref() == Some(&name) && address.labels.get(ALLOCATION_LABEL) == Some(&identity.to_string()))
 }
 
-pub async fn associate(client: &Instances, spec: &Compute, id: &str, instance: u64, interface: &str, address: &Address, identity: Uuid) -> Result<Option<Receipt>, VendorsError> {
+pub(super) async fn associate(client: &Instances, spec: &Compute, id: &str, current: &Instance, interface: &str, address: &Address, identity: Uuid) -> Result<Option<GoogleReceipt>, VendorsError> {
     let provider = Provider::Google;
     let address_ip = address
         .address
@@ -39,7 +42,6 @@ pub async fn associate(client: &Instances, spec: &Compute, id: &str, instance: u
         .and_then(|ip| ip.parse::<core::net::Ipv4Addr>().ok())
         .ok_or_else(|| sdk(provider, "read the reserved Compute Engine IPv4 address")(format!("{:?}", address.name)))?
         .to_string();
-    let current = existing(spec, id, instance, client).await?;
     let interface_state =
         current.network_interfaces.iter().find(|nic| nic.name.as_deref() == Some(interface)).ok_or_else(|| sdk(provider, "read the Compute Engine network interface")(format!("{id}/{interface}")))?;
     match interface_state.access_configs.as_slice() {
@@ -56,20 +58,29 @@ pub async fn associate(client: &Instances, spec: &Compute, id: &str, instance: u
                 .set_instance(id)
                 .set_network_interface(interface)
                 .set_request_id(identity.to_string())
+                .with_idempotency(true)
                 .set_body(config)
                 .send()
                 .await
                 .map_err(sdk(provider, "associate the reserved Compute Engine address"))
-                .and_then(|operation| receipt(id.to_owned(), operation, Some(instance), identity).map(Some))
+                .map_err(VendorsError::mutation)
+                .and_then(|operation| receipt(id.to_owned(), &operation, current.id, identity).map(Some).map_err(VendorsError::unconfirmed))
         }
         _ => Err(sdk(provider, "associate the reserved Compute Engine address")(format!("{id}/{interface} or {address_ip} already has a different association"))),
     }
 }
 
-pub async fn disassociate(client: &Instances, spec: &Compute, (id, instance): (&str, u64), interface: Option<&str>, address: &Address, identity: Uuid) -> Result<Option<Receipt>, VendorsError> {
+pub(super) async fn disassociate(
+    client: &Instances,
+    spec: &Compute,
+    id: &str,
+    current: &Instance,
+    interface: Option<&str>,
+    address: &Address,
+    identity: Uuid,
+) -> Result<Option<GoogleReceipt>, VendorsError> {
     let provider = Provider::Google;
     let ip = address.address.as_deref().ok_or_else(|| sdk(provider, "read the reserved Compute Engine address")("the address has no observed IP"))?;
-    let current = existing(spec, id, instance, client).await?;
     let selected = current
         .network_interfaces
         .iter()
@@ -78,7 +89,7 @@ pub async fn disassociate(client: &Instances, spec: &Compute, (id, instance): (&
         .at_most_one()
         .map_err(|_| sdk(provider, "disassociate the Compute Engine address")(format!("{ip} appears at multiple interfaces of {id}")))?;
     let Some((nic, configuration)) = selected else { return Ok(None) };
-    let (interface, name) = nic
+    let (network_interface, name) = nic
         .name
         .as_deref()
         .zip(configuration.name.as_deref())
@@ -88,11 +99,13 @@ pub async fn disassociate(client: &Instances, spec: &Compute, (id, instance): (&
         .set_project(&spec.project)
         .set_zone(&spec.zone)
         .set_instance(id)
-        .set_network_interface(interface)
+        .set_network_interface(network_interface)
         .set_access_config(name)
         .set_request_id(identity.to_string())
+        .with_idempotency(true)
         .send()
         .await
         .map_err(sdk(provider, "disassociate the Compute Engine address"))
-        .and_then(|operation| receipt(id.to_owned(), operation, Some(instance), identity).map(Some))
+        .map_err(VendorsError::mutation)
+        .and_then(|operation| receipt(id.to_owned(), &operation, current.id, identity).map(Some).map_err(VendorsError::unconfirmed))
 }

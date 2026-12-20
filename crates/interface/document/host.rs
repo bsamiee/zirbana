@@ -45,3 +45,7 @@ pub const SYSTEM: Os = cfg_select! {
     target_os = "macos" => Os::Macos,
     _ => Os::Linux,
 };
+
+pub const HOUSEKEEPING_MINUTES: u8 = 15;
+
+pub mod paths;

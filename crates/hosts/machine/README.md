@@ -1,9 +1,9 @@
 # Linux machine observation and setup
 
-`zirbana-machine` observes Linux resources and prepares SSH hosts for Docker workloads. Use the nightly toolchain selected by the repository.
+This crate observes Linux hosts over SSH and prepares them for Docker workloads. Use the repository's nightly Rust toolchain.
 
-Observe a connected host with `baseline::Baseline::observe(&connection)`. Use `baseline.preparation()` to compute the ordered changes and `preparation.changes()` to inspect them. Call `preparation.apply(connection)` and use the returned connection for subsequent work. Docker group changes renew the SSH login so later operations run with the updated membership. A preparation error identifies the failed change and the changes that completed before it.
+Use `access::DockerState::observe` to read the installed daemon release and login access. Compute changes against the required version and pass them to `access::prepare_docker` with the installer supplied by the Docker driver. The operation renews the SSH connection after group changes and reports completed actions on failure. Use `access::ensure_program` for a package needed by a particular operation, such as Git for a source build.
 
-Use `host::Host::observe` for a combined host report, or observe platform, CPU, memory, boot identity or pressure independently. Pass the workload storage path to `host::Filesystem::observe`. Read network interfaces independently with `interfaces::Interface::observe`.
+Use `host::Host::observe` for the host capacity and pressure report. Pass the workload storage path to `storage::Filesystem::observe` to read block capacity, inode counts and mount options. Use `network::Interface::observe` for interface and address evidence, or `network::Route::to` for the kernel's selected path to an address. Kernel settings reconciliation applies values before publishing the caller's persistent profile.
 
-`devices::Accelerators` joins Docker CDI assignments with Linux GPU and process evidence. Availability and claims use the same observed devices. A complete claim reserves its devices in the snapshot and returns the native Docker request.
+`devices::Accelerators` reconciles Docker CDI discovery with GPU assignments and Linux process evidence. Claims return native Docker device requests.

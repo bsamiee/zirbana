@@ -12,7 +12,7 @@ pub const CLIENT_IDENTITY: &str = "INCUS_CLIENT_IDENTITY";
 pub const SERVER_CA: &str = "INCUS_SERVER_CA";
 pub const CREDENTIAL: &[&[&str]] = &[&[CLIENT_IDENTITY]];
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "IncusMachine", description = "Capacity borrowed from an Incus project.")]
 pub struct Machine {
@@ -24,7 +24,7 @@ pub struct Machine {
     pub credential: Option<VariableName>,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "IncusEndpoint")]
 pub enum Endpoint {
@@ -32,7 +32,7 @@ pub enum Endpoint {
     Https(#[schemars(with = "String")] Url),
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "IncusLaunch", description = "Provision a virtual machine from an Incus image.")]
 pub struct Launch {

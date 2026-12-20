@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytesize::{GIB, MIB};
 use futures::{TryStreamExt, future};
-use google_cloud_auth::credentials::Credentials;
-use google_cloud_compute_v1::client::{MachineTypes, Projects, Regions, Reservations, Zones};
 use google_cloud_compute_v1::model::deprecation_status::State;
 use google_cloud_compute_v1::model::machine_type::Architecture;
 use google_cloud_compute_v1::model::quota::Metric;
 use google_cloud_compute_v1::model::zone::Status;
 use google_cloud_compute_v1::model::{MachineType, reservation};
 use google_cloud_gax::paginator::ItemPaginator;
-use google_cloud_monitoring_v3::client::MetricService;
 use google_cloud_monitoring_v3::model::TimeInterval;
 use google_cloud_monitoring_v3::model::list_time_series_request::TimeSeriesView;
 use google_cloud_wkt::Timestamp;
@@ -21,9 +19,10 @@ use reqwest::StatusCode;
 use rust_decimal::prelude::ToPrimitive;
 use zirbana_document::provider::google::Compute;
 
-use crate::capacity::{Availability, Hardware, Location, Offering, Place, Quota, QuotaScope, ReservedStock, Storage};
 use crate::account::Provider;
+use crate::capacity::{Availability, Hardware, Location, Offering, Place, Quota, QuotaScope, ReservedStock, Storage};
 use crate::error::{VendorsError, sdk};
+use crate::google::Session;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -95,14 +94,13 @@ fn recorded(rows: &[google_cloud_compute_v1::model::Quota], metric: &Metric, sco
     })
 }
 
-async fn family_quota(credential: Credentials, project: &str, region: &str, family: Family, required: u64) -> Result<Quota, VendorsError> {
+async fn family_quota(credential: Arc<Session>, project: &str, region: &str, family: Family, required: u64, at: jiff::Timestamp) -> Result<Quota, VendorsError> {
     let Family { metric, dimension, name } = family;
     let provider = Provider::Google;
-    let client = MetricService::builder().with_credentials(credential).build().await.map_err(sdk(provider, "open the Cloud Monitoring client"))?;
-    let now = jiff::Timestamp::now();
-    let start = now - SignedDuration::from_secs(60 * 2 + 150);
+    let client = credential.monitoring().await?;
+    let start = at - SignedDuration::from_secs(60 * 20);
     let timestamp = |time: jiff::Timestamp| Timestamp::new(time.as_second(), time.subsec_nanosecond()).map_err(sdk(provider, "convert the quota sample time"));
-    let interval = TimeInterval::new().set_start_time(timestamp(start)?).set_end_time(timestamp(now)?);
+    let interval = TimeInterval::new().set_start_time(timestamp(start)?).set_end_time(timestamp(at)?);
     let resource = format!("projects/{project}");
     let scope = QuotaScope { account: project.to_owned(), region: Some(region.to_owned()) };
     let read = async |measurement: &str| {
@@ -159,13 +157,22 @@ async fn family_quota(credential: Credentials, project: &str, region: &str, fami
     Err(sdk(provider, "match the Compute Engine family quota")(format!("{scope} {metric}/{name}, limit {}, usage {}", describe(limits), describe(usage))))
 }
 
-pub(crate) async fn specification(credential: Credentials, project: &str, zone: &str, name: &str) -> Result<Option<MachineType>, VendorsError> {
+pub(crate) async fn specification(credential: Arc<Session>, project: &str, zone: &str, name: &str) -> Result<Option<MachineType>, VendorsError> {
     let provider = Provider::Google;
-    let types = MachineTypes::builder().with_credentials(credential).build().await.map_err(sdk(provider, "open the Machine Types client"))?;
+    let types = credential.machine_types().await?;
     match types.get().set_project(project).set_zone(zone).set_machine_type(name).send().await {
         Err(error) if error.http_status_code() == Some(StatusCode::NOT_FOUND.as_u16()) => Ok(None),
         response => response.map(Some).map_err(sdk(provider, "read the Compute Engine machine type")),
     }
+}
+
+pub(crate) fn custom_shape(name: &str) -> Option<MachineType> {
+    let (family, shape) = name.split_once("custom-")?;
+    (family.is_empty() || family.strip_suffix('-').is_some_and(|family| !family.is_empty())).then_some(())?;
+    let shape = shape.strip_suffix("-ext").unwrap_or(shape);
+    let (cpus, memory) = shape.split_once('-')?;
+    let (cpus, memory) = (cpus.parse::<i32>().ok()?, memory.parse::<i32>().ok()?);
+    (cpus > 0 && memory > 0).then(|| MachineType::new().set_name(name).set_guest_cpus(cpus).set_memory_mb(memory))
 }
 
 pub(crate) fn hardware(found: &MachineType) -> Hardware {
@@ -187,11 +194,10 @@ pub(crate) fn hardware(found: &MachineType) -> Hardware {
     }
 }
 
-async fn reserved(credential: Credentials, project: &str, zone: &str, sku: &str) -> Result<Vec<ReservedStock>, VendorsError> {
+async fn reserved(credential: Arc<Session>, project: &str, zone: &str, sku: &str, observed: jiff::Timestamp) -> Result<Vec<ReservedStock>, VendorsError> {
     let provider = Provider::Google;
-    let client = Reservations::builder().with_credentials(credential).build().await.map_err(sdk(provider, "open the Compute Engine reservations client"))?;
+    let client = credential.reservations().await?;
     let rows = client.list().set_project(project).set_zone(zone).by_item().into_stream().try_collect::<Vec<_>>().await.map_err(sdk(provider, "observe available Compute Engine reservation slots"))?;
-    let observed = jiff::Timestamp::now();
     Ok(rows
         .into_iter()
         .filter_map(|row| {
@@ -222,15 +228,15 @@ async fn reserved(credential: Credentials, project: &str, zone: &str, sku: &str)
         .collect())
 }
 
-pub async fn observe(machine: &Compute, credential: Credentials) -> Result<Offering, VendorsError> {
+pub(super) async fn observe(machine: &Compute, credential: Arc<Session>, at: jiff::Timestamp) -> Result<Offering, VendorsError> {
     let provider = Provider::Google;
     let machine_type = specification(credential.clone(), &machine.project, &machine.zone, &machine.machine_type);
     let zone = async {
-        let zones = Zones::builder().with_credentials(credential.clone()).build().await.map_err(sdk(provider, "open the Zones client"))?;
+        let zones = credential.zones().await?;
         zones.get().set_project(&machine.project).set_zone(&machine.zone).send().await.map_err(sdk(provider, "read the Compute Engine zone"))
     };
     let project = async {
-        let projects = Projects::builder().with_credentials(credential.clone()).build().await.map_err(sdk(provider, "open the Projects client"))?;
+        let projects = credential.projects().await?;
         projects.get().set_project(&machine.project).send().await.map_err(sdk(provider, "read project-wide quotas"))
     };
     let (machine_type, zone, project) = future::join3(machine_type, zone, project).await;
@@ -240,10 +246,7 @@ pub async fn observe(machine: &Compute, credential: Credentials) -> Result<Offer
     let id = zone.as_ref().ok().and_then(|zone| zone.name.clone()).unwrap_or_else(|| machine.zone.clone());
     let Some(found) = machine_type? else {
         zone?;
-        return Ok(Offering {
-            places: [Place { location, id, availability: Availability::Unavailable }].into(),
-            ..Offering::new(provider, machine.machine_type.clone())
-        });
+        return Ok(Offering { places: [Place { location, id, availability: Availability::Unavailable }].into(), ..Offering::new(provider, machine.machine_type.clone()) });
     };
     let sku = found.name.as_deref().unwrap_or(&machine.machine_type);
     let series = sku.split_once('-').map_or(sku, |(series, _)| series);
@@ -282,7 +285,7 @@ pub async fn observe(machine: &Compute, credential: Credentials) -> Result<Offer
     let regional = async {
         let project_name = project_name.ok_or_else(|| sdk(provider, "identify the Compute Engine quota project")("the provider did not confirm the canonical project ID"))?;
         let region = region.ok_or_else(|| sdk(provider, "identify the Compute Engine zone's region")("the provider did not report a region"))?;
-        let client = Regions::builder().with_credentials(credential.clone()).build().await.map_err(sdk(provider, "open the Regions client"))?;
+        let client = credential.regions().await?;
         let response = client.get().set_project(project_name).set_region(region).send().await.map_err(sdk(provider, "read regional quotas"))?;
         let scope = QuotaScope { account: project_name.to_owned(), region: Some(region.to_owned()) };
         let legacy = |metric: &Metric, required| {
@@ -301,7 +304,7 @@ pub async fn observe(machine: &Compute, credential: Credentials) -> Result<Offer
             let required = u64::from(required);
             match pool {
                 Pool::Legacy(metric) => legacy(&metric, required).map(Some),
-                Pool::Family(family) => family_quota(credential.clone(), project_name, region, family, required).await.map(Some),
+                Pool::Family(family) => family_quota(credential.clone(), project_name, region, family, required, at).await.map(Some),
             }
         }))
         .await;
@@ -309,7 +312,7 @@ pub async fn observe(machine: &Compute, credential: Credentials) -> Result<Offer
     };
     let (regional, stock) = match (availability, project_name) {
         (Availability::Unavailable, _) => (Ok(Vec::new()), Ok(Vec::new())),
-        (_, Some(project)) => future::join(regional, reserved(credential.clone(), project, &machine.zone, sku)).await,
+        (_, Some(billing_project)) => future::join(regional, reserved(credential.clone(), billing_project, &machine.zone, sku, at)).await,
         (_, None) => (regional.await, Ok(Vec::new())),
     };
     let (quotas, failures): (Vec<_>, Vec<_>) = global.chain(regional.unwrap_or_else(|error| vec![Err(error)])).partition_result();

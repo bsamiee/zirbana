@@ -8,26 +8,28 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use petgraph::algo::{kosaraju_scc, toposort};
+use petgraph::graphmap::DiGraphMap;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tokio::{runtime, time};
 use zirbana_docker::archive::written;
-use zirbana_docker::endpoint::{Docker, Reach};
-use zirbana_docker::error::DockerError;
+use zirbana_docker::endpoint::Docker;
+use zirbana_docker::DockerError;
 use zirbana_docker::project::{Project, labels, network};
 use zirbana_docker::rollout::discarded;
 use zirbana_document::catalog::postgres::{EngineRole, PASSWORD, USER, engine_role};
 use zirbana_document::catalog::Upload;
 use zirbana_document::names::Name;
 use zirbana_document::secret::Generated;
-use zirbana_shares::error::SharesError;
+use zirbana_shares::error::ShareFailure;
 use zirbana_shares::postgres::structure::{SchemaPlan, SchemaRisk};
 use zirbana_shares::postgres::MAINTENANCE;
 use zirbana_state::record::draw;
 
-use crate::error::DriverError;
+use crate::DriverError;
 use crate::services::postgres;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -171,10 +173,7 @@ pub(crate) async fn prepare(
             }
         }
         let denied = prepared.values().flat_map(SchemaPlan::hazards).filter(|risk| !approved.contains(&risk.kind)).cloned().collect();
-        match NEVec::try_from_vec(denied) {
-            Some(hazards) => return Err(SharesError::SchemaHazards { database: database.to_owned(), hazards }.into()),
-            None => (),
-        }
+        if let Some(hazards) = NEVec::try_from_vec(denied) { return Err(ShareFailure::SchemaHazards { database: database.to_owned(), hazards }.into()) }
         let desired = desired.edges.into_iter().collect::<BTreeSet<_>>();
         let prior = prior.edges.into_iter().collect::<BTreeSet<_>>();
         let edges = desired
@@ -196,10 +195,7 @@ pub(crate) async fn prepare(
                             None => edge.prerequisite == wanted.prerequisite && edge.object == wanted.object && (object.is_some() || edge.column == wanted.column),
                         }
                 });
-                Some(match retained || !prepared.contains_key(edge.dependent.as_str()) {
-                    true => Err(io::Error::other(format!("database {database} cannot remove {name} while schema {} depends on it", edge.dependent))),
-                    false => Ok((edge.dependent.as_str(), edge.prerequisite.as_str())),
-                })
+                Some(if retained || !prepared.contains_key(edge.dependent.as_str()) { Err(io::Error::other(format!("database {database} cannot remove {name} while schema {} depends on it", edge.dependent))) } else { Ok((edge.dependent.as_str(), edge.prerequisite.as_str())) })
             })
             .collect::<Result<Vec<_>, _>>()?;
         ordered(database, prepared, edges.into_iter().chain(removals))
@@ -225,28 +221,19 @@ pub(crate) async fn apply(docker: &Docker, project: &Project, instance: &Name, d
 }
 
 fn ordered<'schema>(database: &str, mut plans: BTreeMap<&'schema str, SchemaPlan>, edges: impl IntoIterator<Item = (&'schema str, &'schema str)>) -> Result<Vec<SchemaPlan>, DriverError> {
-    let mut incoming = plans.keys().map(|&name| (name, BTreeSet::new())).collect::<BTreeMap<_, _>>();
-    let mut outward = BTreeMap::<_, BTreeSet<_>>::new();
-    for (prerequisite, dependent) in edges {
-        incoming.entry(dependent).or_default().insert(prerequisite);
-        outward.entry(prerequisite).or_default().insert(dependent);
-    }
-    let mut available = incoming.iter().filter_map(|(&name, prerequisites)| prerequisites.is_empty().then_some(name)).collect::<BTreeSet<_>>();
-    let mut ordered = Vec::with_capacity(plans.len());
-    while let Some(schema) = available.pop_first() {
-        ordered.extend(plans.remove(schema));
-        for dependent in outward.remove(schema).into_iter().flatten() {
-            let prerequisites = incoming.entry(dependent).or_default();
-            prerequisites.remove(schema);
-            if prerequisites.is_empty() {
-                available.insert(dependent);
-            }
-        }
-    }
-    match plans.is_empty() {
-        true => Ok(ordered),
-        false => Err(io::Error::other(format!("database {database} changes mutually dependent schemas: {}", plans.keys().join(", "))).into()),
-    }
+    let mut graph = DiGraphMap::<_, ()>::new();
+    plans.keys().rev().for_each(|&schema| { graph.add_node(schema); });
+    graph.extend(edges);
+    let ordered = toposort(&graph, None).map_err(|_| {
+        let cycles = kosaraju_scc(&graph)
+            .into_iter()
+            .filter(|component| component.len() > 1 || component.first().is_some_and(|&node| graph.contains_edge(node, node)))
+            .flatten()
+            .sorted()
+            .join(", ");
+        io::Error::other(format!("database {database} changes mutually dependent schemas: {cycles}"))
+    })?;
+    Ok(ordered.into_iter().filter_map(|node| plans.remove(node)).collect())
 }
 
 const SESSION_SETTINGS: &str = "
@@ -284,20 +271,17 @@ pub(super) async fn with_helper<T>(
     lifespan: Duration,
     run: impl AsyncFnOnce(&str) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
-    let container = zirbana_docker::project::unit(project, instance, None).map_err(|refusal| zirbana_plan::error::PlanError::Refused(NEVec::new(refusal)))?;
+    let container = zirbana_docker::project::unit(project, instance, None).map_err(|refusal| zirbana_plan::PlanError::Refused(NEVec::new(refusal)))?;
     let target = docker.inspect_container(&container, None).await?;
     let image = target.image.ok_or_else(|| io::Error::other(format!("missing PostgreSQL image for {container}")))?;
     let endpoint = network(project).name;
     match mode {
         HelperMode::Shadow { password, database } => {
             let command = target.config.and_then(|config| config.cmd).ok_or_else(|| io::Error::other(format!("missing PostgreSQL server command for {container}")))?;
-            let uploads = match command.contains(&postgres::argument()) {
-                true => {
-                    let config = zirbana_docker::archive::read(docker, &container, postgres::CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing PostgreSQL configuration for {container}")))?;
-                    vec![postgres::upload(config), postgres::access()]
-                }
-                false => Vec::new(),
-            };
+            let uploads = if command.contains(&postgres::argument()) {
+                let config = zirbana_docker::archive::read(docker, &container, postgres::CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing PostgreSQL configuration for {container}")))?;
+                vec![postgres::upload(config), postgres::access()]
+            } else { Vec::new() };
             helper(docker, server(image, endpoint, password, database, lifespan, command), &uploads, true, lifespan, run).await
         }
         HelperMode::Client => {
@@ -314,7 +298,7 @@ pub(super) async fn with_restoration<T>(docker: &Docker, image: &str, password: 
 }
 
 fn server(image: String, network: String, password: &SecretString, database: &str, lifespan: Duration, command: Vec<String>) -> ContainerCreateBody {
-    let host = format!("listen_addresses={}", std::net::Ipv4Addr::LOCALHOST);
+    let host = format!("listen_addresses={}", core::net::Ipv4Addr::LOCALHOST);
     ContainerCreateBody {
         entrypoint: Some(vec!["timeout".to_owned(), "--signal=TERM".to_owned(), lifespan.as_secs_f64().to_string(), "docker-entrypoint.sh".to_owned()]),
         cmd: Some(command.into_iter().chain(["-c", &host, "-c", "archive_mode=off"].map(str::to_owned)).collect()),
@@ -343,7 +327,15 @@ async fn helper<T>(
 ) -> Result<T, DriverError> {
     let docker = &docker.clone().with_request_timeout(lifespan);
     let id = docker.create_container(None, body).await?.id;
-    let helper = DropGuard::new(id, |id| discard_abandoned(docker, id));
+    let runtime = runtime::Handle::current();
+    let helper = DropGuard::new(id, |id| {
+        let docker = docker.clone();
+        drop(runtime.spawn(async move {
+            if let Err(source) = discarded(&docker, &id).await {
+                tracing::error!(%source, "could not remove the abandoned PostgreSQL helper");
+            }
+        }));
+    });
     let started = time::timeout(lifespan, async {
         let id = helper.as_str();
         futures::future::OptionFuture::from((!uploads.is_empty()).then(|| zirbana_docker::rollout::upload(docker, id, uploads))).await.transpose()?;
@@ -363,26 +355,6 @@ async fn helper<T>(
                 tracing::error!(%source, "could not remove the PostgreSQL schema helper");
             }
             Err(failure)
-        }
-    }
-}
-
-fn discard_abandoned(docker: &Docker, id: String) {
-    let report = |source: io::Error| tracing::error!(%source, "could not remove the PostgreSQL helper");
-    match docker.reach() {
-        Reach::Machine(_) => {
-            if let Ok(runtime) = runtime::Handle::try_current() {
-                let docker = docker.clone();
-                drop(runtime.spawn(async move { discarded(&docker, &id).await.map_err(io::Error::other).unwrap_or_else(report) }));
-            }
-        }
-        Reach::Socket(_) | Reach::Guest { .. } => {
-            let outcome = std::thread::scope(|scope| {
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, move || runtime::Builder::new_current_thread().enable_all().build()?.block_on(async { discarded(docker, &id).await.map_err(io::Error::other) }))
-                    .and_then(|thread| thread.join().map_err(|_| io::Error::other("PostgreSQL helper cleanup stopped")))
-            });
-            outcome.flatten().unwrap_or_else(report);
         }
     }
 }

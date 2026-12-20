@@ -1,3 +1,4 @@
+#[cfg(any(feature = "docker", feature = "postgres"))]
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
@@ -5,6 +6,7 @@ use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, Gauge, Metric, NumberDataPoint, Sum};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 
+#[cfg(any(feature = "docker", feature = "postgres"))]
 use crate::otlp::unix_nanos;
 
 #[derive(Clone, Copy)]
@@ -16,6 +18,7 @@ pub(crate) struct Series {
 }
 
 impl Series {
+    #[cfg(any(feature = "docker", feature = "postgres"))]
     pub(crate) fn since(self, start: Option<Timestamp>) -> Self { Self { start: start.and_then(unix_nanos).filter(|at| *at < self.time).unwrap_or_default(), ..self } }
 
     pub(crate) fn metric(self, data_points: Vec<NumberDataPoint>, monotonic: Option<bool>) -> Option<Metric> {

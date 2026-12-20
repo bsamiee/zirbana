@@ -1,32 +1,36 @@
 use core::str::FromStr;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, NEVec};
+use nonempty_collections::{IntoNonEmptyIterator, NEBTreeSet, NEVec, NonEmptyIterator};
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::{DiGraphMap, NodeTrait};
 use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_with::DeserializeFromStr;
+use serde::{Deserialize, Serialize};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::{application, environment};
 use crate::application::App;
 use crate::contract::{Fill, Role};
-use crate::delivery::{Delivery, GitHubDelivery};
+use crate::delivery::{Delivery, GitHub};
 use crate::environment::Environment;
-use crate::error::{By, DocumentError, Field, Refusal, Rule, Subject};
+use crate::error::{By, Field, Refusal, Rule, Subject, grouped};
+use crate::identity::{Id, Kind};
 use crate::local::Local;
 use crate::measure::Duration;
 use crate::names::Name;
 use crate::network::Network;
 use crate::provider::Form;
+use crate::source::{Diagnostic, Index};
 use crate::storage::Bucket;
 use crate::telemetry::Telemetry;
-use crate::wire::read;
+use crate::wire::decode;
+use crate::{application, environment};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq, DeserializeFromStr)]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
+#[display("{}", Self::VERSION)]
 pub struct Schema;
 
 impl Schema {
@@ -39,7 +43,7 @@ impl FromStr for Schema {
     fn from_str(s: &str) -> Result<Self, Self::Err> { (s == Self::VERSION).then_some(Self).ok_or_else(|| Refusal::Value { rule: Rule::Schema, found: s.to_owned() }) }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "One backend as its definition printed it, holding what its writer stated and nothing else.")]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Role::Builder { name: "backend", module: "zirbana", positional: vec!["backend"] })]
@@ -80,10 +84,27 @@ impl Document {
     pub const fn new(backend: Name) -> Self { Self { schema: Schema, backend, .. } }
 
     #[must_use]
-    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().find(|held| held.id.name() == name) }
+    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().filter(|held| held.id.name() == name).at_most_one().ok().flatten() }
 
-    pub fn analyze(&self) -> impl Iterator<Item = Refusal> {
-        let unsupported = matches!(self.state, Some(Bucket::Backblaze(_))).then(|| unhonored(Subject::Backend, Field::State, By::Conditional, &Subject::Backend));
+    pub fn compile(self) -> Result<Project, DocumentError> {
+        let apps = Occurrences::new(self.apps.iter().map(|app| (&app.id, app)));
+        let environments = Occurrences::new(self.environments.iter().map(|environment| (&environment.id, environment)));
+        match NEVec::try_from_vec(self.violations(&apps, &environments)) {
+            Some(refusals) => {
+                let source = Index::new(&self);
+                let diagnostics = refusals.into_nonempty_iter().map(|refusal| source.locate(None, refusal)).collect();
+                Err(DocumentError::Rules { document: Box::new(self), diagnostics })
+            }
+            None => {
+                let indexed_apps = self.apps.iter().enumerate().map(|(slot, app)| (app.id.name().clone(), slot)).collect();
+                let indexed_environments = self.environments.iter().enumerate().map(|(slot, environment)| (environment.id.name().clone(), slot)).collect();
+                Ok(Project { document: self, apps: indexed_apps, environments: indexed_environments, source: OnceLock::new() })
+            }
+        }
+    }
+
+    fn violations(&self, apps: &Occurrences<'_, Id<{ Kind::App }>, App>, environments: &Occurrences<'_, Id<{ Kind::Environment }>, Environment>) -> Vec<Refusal> {
+        let unsupported = self.state.as_ref().is_some_and(|bucket| !bucket.supports_conditional_writes()).then(|| unhonored(Subject::Backend, Field::State, By::Conditional, &Subject::Backend));
         let shared = self.state.iter().flat_map(|state| {
             self.environments
                 .iter()
@@ -96,35 +117,106 @@ impl Document {
             .iter()
             .filter(|environment| environment.backup_policy.is_some() && environment.backup.is_none())
             .map(|environment| unhonored(Subject::from(&environment.id), Field::BackupPolicy, By::BackupDestination, &Subject::Backend));
-        let delivery =
-            self.delivery.iter().flat_map(|Delivery::GitHub(GitHubDelivery { production, preview, .. })| core::iter::once(production).chain(preview.as_ref().map(|policy| &policy.environment)));
-        let unstated = delivery.filter(|target| self.environment(target.name()).is_none()).map(|target| Refusal::Unresolved {
+        let postgres = |subject: Subject, settings: &BTreeMap<String, crate::catalog::postgres::Setting>, within: &Subject| {
+            let (_, problems) = crate::catalog::postgres::installation::configuration(settings);
+            problems.into_iter().map(move |problem| unhonored(subject.clone(), Field::Postgres, By::Postgres(Box::new(problem)), within)).collect::<Vec<_>>()
+        };
+        let configs = postgres(Subject::Local, &self.local.postgres, &Subject::Local)
+            .into_iter()
+            .chain(self.environments.iter().flat_map(|environment| {
+                let within = Subject::from(&environment.id);
+                postgres(within.clone(), &environment.postgres, &within)
+            }))
+            .chain(self.apps.iter().flat_map(|app| {
+                app.needs.iter().flat_map(|(key, request)| match request {
+                    crate::service::Request::Postgres(database) =>
+                        postgres(Subject::Owner(crate::identity::Owner::App { app: app.id.clone(), key: key.clone() }), &database.settings, &Subject::Backend),
+                    _ => Vec::new(),
+                })
+            }));
+        let delivery = self.delivery.iter().flat_map(|Delivery::GitHub(GitHub { production, preview, .. })| core::iter::once(production).chain(preview.as_ref().map(|policy| &policy.environment)));
+        let unstated = delivery.filter(|target| matches!(environments.get(target), Lookup::Missing)).map(|target| Refusal::Unresolved {
             subject: Subject::Backend,
             names: Subject::from(target),
             within: Box::new(Subject::Backend),
         });
         local
             .chain(application::broken(&self.apps))
-            .chain(application::process_refusals(&self.apps, &self.environments))
+            .chain(application::process_refusals(&self.apps, &self.environments, apps))
             .chain(unsupported)
             .chain(shared)
             .chain(destination)
+            .chain(configs)
             .chain(unstated)
             .chain(self.environments.iter().flat_map(|environment| environment.machine_assets.refusals(environment)))
-            .chain(environment::broken(self))
+            .chain(environment::broken(self, apps))
+            .collect()
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> {
-        read(bytes)
-    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> { decode(bytes) }
 
+    pub fn write_json(&self, destination: impl std::io::Write) -> serde_json::Result<()> { serde_json::to_writer(destination, self) }
+
+    #[must_use]
     pub fn schema() -> schemars::Schema { schemars::schema_for!(Self) }
+}
 
-    pub fn validated(bytes: &[u8]) -> Result<Self, DocumentError> {
-        let document = Self::decode(bytes)?;
-        match NEVec::try_from_vec(document.analyze().collect()) {
-            Some(refusals) => Err(DocumentError::Rules { document: Box::new(document), refusals }),
-            None => Ok(document),
+#[derive(Debug)]
+pub struct Project {
+    document: Document,
+    apps: BTreeMap<Name, usize>,
+    environments: BTreeMap<Name, usize>,
+    source: OnceLock<Index>,
+}
+
+impl Project {
+    pub fn from_json(bytes: &[u8]) -> Result<Self, DocumentError> { Document::decode(bytes)?.compile() }
+
+    #[must_use]
+    pub const fn document(&self) -> &Document { &self.document }
+
+    #[must_use]
+    pub fn into_document(self) -> Document { self.document }
+
+    #[must_use]
+    pub fn app(&self, name: &Name) -> Option<&App> { self.apps.get(name).and_then(|&slot| self.document.apps.get(slot)) }
+
+    #[must_use]
+    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.get(name).and_then(|&slot| self.document.environments.get(slot)) }
+
+    #[must_use]
+    pub fn diagnostic(&self, environment: Option<&Environment>, refusal: Refusal) -> Diagnostic { self.source.get_or_init(|| Index::new(&self.document)).locate(environment, refusal) }
+}
+
+// --- [REFERENCES] ----------------------------------------------------------------------
+
+#[derive(Debug)]
+pub(crate) enum Lookup<'document, T> {
+    Missing,
+    Ambiguous,
+    Found(&'document T),
+}
+
+impl<'document, T> Lookup<'document, T> {
+    pub(crate) const fn unique(self) -> Option<&'document T> {
+        match self {
+            Self::Found(value) => Some(value),
+            Self::Missing | Self::Ambiguous => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Occurrences<'document, K, T>(BTreeMap<&'document K, Vec<&'document T>>);
+
+impl<'document, K: Ord, T> Occurrences<'document, K, T> {
+    pub(crate) fn new(rows: impl IntoIterator<Item = (&'document K, &'document T)>) -> Self { Self(grouped(rows.into_iter().map(|(key, value)| (key, [value])))) }
+
+    pub(crate) fn get(&self, key: &K) -> Lookup<'document, T> {
+        match self.0.get(key).map_or_default(Vec::as_slice) {
+            [] => Lookup::Missing,
+            [value] => Lookup::Found(*value),
+            [_, _, ..] => Lookup::Ambiguous,
         }
     }
 }
@@ -163,3 +255,11 @@ macro_rules! described {
 }
 
 pub(crate) use described;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DocumentError {
+    #[error(transparent)]
+    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error("{}", diagnostics.iter().map(|diagnostic| &diagnostic.refusal).format("\n"))]
+    Rules { document: Box<Document>, diagnostics: NEVec<Diagnostic> },
+}

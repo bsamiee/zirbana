@@ -1,36 +1,34 @@
 use core::hash::BuildHasher;
-use core::pin::pin;
+use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use bollard::container::{AttachContainerResults, LogOutput};
-use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig};
-use bollard::query_parameters::{AttachContainerOptions, CreateImageOptions, InspectImageOptions};
+use bollard::models::{ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig};
+use bollard::query_parameters::{CreateImageOptions, InspectImageOptions};
 use futures::future::OptionFuture;
 use futures::{TryStreamExt, future};
 use hmac_sha256::Hash;
 use ipnet::IpNet;
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use serde::de::IgnoredAny;
 use tokio::task;
 use validated::Validated;
+use zirbana_document::host::paths::{EngineHome, Location};
 use zirbana_document::identity::{Id, Kind};
 use zirbana_document::local::Logs;
-use zirbana_document::measure::Duration;
 use zirbana_document::process::Lifetime;
 use zirbana_document::wire::read;
-use zirbana_plan::folder::{EngineHome, Own, kept};
 
+use crate::command::{ExecLimits, Temporary};
 use crate::container::{log_config, unchecked};
-use crate::rollout::{discarded, gone, identified, inspect_container, warned};
 use crate::download::staged;
 use crate::endpoint::Docker;
+use crate::error::DockerError;
 use crate::project::{Label, Project, labelled, labels};
-use crate::error::{At, DockerError};
+use crate::rollout::{gone, identified, inspect_container};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -47,13 +45,13 @@ impl Expiry {
     #[must_use]
     pub fn declared(project: &Project, id: &Id<{ Kind::Container }>, lifetime: Lifetime) -> Option<Self> {
         let Lifetime::Expiring { time, renew } = lifetime else { return None };
-        let renewal = renew.map(|renew| renew.to_string()).unwrap_or_default();
+        let renewal = renew.map_or_default(|renew| renew.to_string());
         let identity = format!("{project}\n{id}\n{time}\n{renewal}");
         Some(Self(hex::encode(Hash::hash(identity.as_bytes()))))
     }
 
     #[must_use]
-    pub fn record(&self, home: EngineHome<'_>) -> PathBuf { kept(home, Own::Deadline { id: &format!(".expiry.{self}") }) }
+    pub fn record(&self, home: EngineHome<'_>) -> PathBuf { home.path(Location::Deadline { id: &format!(".expiry.{self}") }) }
 
     pub(crate) fn observed(labels: Option<&HashMap<String, String>>) -> Option<Self> {
         let identity = labelled(labels, Label::Expiry)?;
@@ -65,17 +63,14 @@ impl Expiry {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn due<S>(record: Option<&Record>, labels: Option<&HashMap<String, String, S>>) -> Option<Timestamp>
+pub(crate) fn due<S>(record: Option<&Record>, labels: Option<&HashMap<String, String, S>>) -> Option<Timestamp>
 where S: BuildHasher {
-    match (record.map(|held| held.deadline), labelled(labels, Label::Deadline).map(str::parse::<Timestamp>)) {
-        (Some(deadline), _) | (None, Some(Ok(deadline))) => Some(deadline),
-        (None, Some(Err(jiff::Error { .. })) | None) => None,
-    }
+    record.map(|held| held.deadline).or_else(|| labelled(labels, Label::Deadline)?.parse().ok())
 }
 
-pub fn timed<S>(labels: Option<&HashMap<String, String, S>>) -> Result<Option<Duration>, DockerError>
+fn timed<S>(labels: Option<&HashMap<String, String, S>>) -> Result<Option<zirbana_document::measure::Duration>, DockerError>
 where S: BuildHasher {
-    let time = labelled(labels, Label::Time).map(str::parse::<Duration>);
+    let time = labelled(labels, Label::Time).map(str::parse::<zirbana_document::measure::Duration>);
     time.transpose().map_err(|refusal| DockerError::Time(Box::new(refusal)))
 }
 
@@ -88,7 +83,7 @@ pub fn renewal(record: Option<&Record>, container: &ContainerSummary, accepted: 
         (Some((_, accepted)), Some(held)) if accepted == held.accepted => Ok(None),
         (Some((time, accepted)), Some(held)) => {
             let later = now.checked_add(*time.as_ref())?;
-            Ok((later > held.deadline).then_some(Record { deadline: later, accepted }))
+            Ok(Some(Record { deadline: later.max(held.deadline), accepted }))
         }
     }
 }
@@ -138,11 +133,12 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             let stated = |text: Option<&String>| text.filter(|held| !held.is_empty()).map(String::to_owned);
             let held = networks.values().flat_map(|endpoint| {
                 [
-                    (stated(endpoint.ip_address.as_ref()), endpoint.ip_prefix_len.unwrap_or_default(), stated(endpoint.gateway.as_ref()), 32),
-                    (stated(endpoint.global_ipv6_address.as_ref()), endpoint.global_ipv6_prefix_len.unwrap_or_default(), stated(endpoint.ipv6_gateway.as_ref()), 128),
+                    (stated(endpoint.ip_address.as_ref()), endpoint.ip_prefix_len, stated(endpoint.gateway.as_ref()), 32),
+                    (stated(endpoint.global_ipv6_address.as_ref()), endpoint.global_ipv6_prefix_len, stated(endpoint.ipv6_gateway.as_ref()), 128),
                 ]
             });
-            let (subnets, gateways): (Vec<_>, Vec<_>) = held.map(|(address, length, gateway, host)| (address.map(|at| parsed(&at, length)), gateway.map(|at| parsed(&at, host)))).unzip();
+            let (subnets, gateways): (Vec<_>, Vec<_>) =
+                held.map(|(address, length, gateway, host)| (address.zip(length).map(|(at, length)| parsed(&at, length)), gateway.map(|at| parsed(&at, host)))).unzip();
             let subnets = subnets.into_iter().flatten().map_ok(|subnet| subnet.trunc()).collect::<Result<BTreeSet<_>, _>>()?;
             let gateways = gateways.into_iter().flatten().collect::<Result<BTreeSet<_>, _>>()?;
             let family = |net: &IpNet| match net {
@@ -154,16 +150,32 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             let counted = "tcp flags & (syn | ack) == syn | ack counter name accepted";
             Ok(to.chain(inside).sorted().map(|(at, not, set)| format!("add rule netdev zirbana egress {at} daddr {not}{{ {set} }} {counted}")).join("\n"))
         }
-        let missing = gone(docker.inspect_image(COUNTER, None::<InspectImageOptions>).await)?.is_none();
-        let pull = missing.then(|| docker.create_image(Some(CreateImageOptions { from_image: Some(COUNTER.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())));
+        let target = inspect_container(docker, id).await?.ok_or_else(|| DockerError::Unanswered { subject: id.to_owned() })?;
+        let network = target.host_config.as_ref().and_then(|host| host.network_mode.as_deref());
+        if network.is_some_and(|mode| mode == "host" || mode.starts_with("container:")) {
+            return Err(DockerError::ActivityScope { container: id.to_owned() });
+        }
+        let version = docker.version().await?;
+        let platform = version.os.zip(version.arch).map(|(os, arch)| format!("{os}/{arch}")).ok_or(DockerError::Platformless)?;
+        let inspect = InspectImageOptions { platform: Some(platform.clone()), manifests: true };
+        let missing = gone(docker.inspect_image(COUNTER, Some(inspect)).await)?.is_none();
+        let pull = missing.then(|| {
+            docker
+                .create_image(Some(CreateImageOptions { from_image: Some(COUNTER.to_owned()), platform: platform.clone(), ..CreateImageOptions::default() }), None, None)
+                .try_for_each(async |_| Ok(()))
+        });
         OptionFuture::from(pull).await.transpose()?;
-        let networks = inspect_container(docker, id).await?.and_then(|held| held.network_settings?.networks).unwrap_or_default();
+        let networks = target.network_settings.and_then(|settings| settings.networks).unwrap_or_default();
+        let limits = ExecLimits { within: Duration::from_secs(30), bytes: 64 * 1024 };
+        let deadline = Timestamp::now().checked_add(jiff::SignedDuration::try_from(limits.within)?)?;
+        let mut marks = labels(&Project::Helper);
+        marks.insert(Label::Deadline.to_string(), deadline.to_string());
         let body = ContainerCreateBody {
             image: Some(COUNTER.to_owned()),
             env: Some(vec![format!("RULES={}", ruled(id, &networks)?)]),
             entrypoint: Some(["sh", "-c", COUNTED].map(str::to_owned).to_vec()),
             healthcheck: Some(unchecked()),
-            labels: Some(labels(&Project::Helper)),
+            labels: Some(marks),
             host_config: Some(HostConfig {
                 network_mode: Some(format!("container:{id}")),
                 cap_add: Some(vec!["NET_ADMIN".to_owned()]),
@@ -172,45 +184,22 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             }),
             ..ContainerCreateBody::default()
         };
-        let ContainerCreateResponse { id: helper, warnings } = docker.create_container(None, body).await?;
-        warned(&helper, warnings);
-        let read = async {
-            let attached = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
-            let AttachContainerResults { output, input: _ } = docker.attach_container(&helper, Some(attached)).await?;
-            docker.start_container(&helper, None).await?;
-            let (printed, stderr) = output
-                .try_fold((Vec::new(), Vec::new()), async |(mut stdout, mut stderr), frame| {
-                    match frame {
-                        LogOutput::StdErr { message } => stderr.extend(message),
-                        other => stdout.extend(other.into_bytes()),
-                    }
-                    Ok((stdout, stderr))
-                })
-                .await?;
-            let status = pin!(docker.wait_container(&helper, None)).try_next().await;
-            match status {
-                Ok(Some(finished)) if finished.status_code == 0 => Ok(()),
-                Ok(Some(finished)) =>
-                    Err(DockerError::Exited { at: At::Container(helper.clone()), command: "nft".to_owned(), status: finished.status_code, said: String::from_utf8_lossy(&stderr).into_owned() }),
-                Err(Error::DockerContainerWaitError { error, code }) => {
-                    let said = [&error, String::from_utf8_lossy(&stderr).trim()].into_iter().filter(|line| !line.is_empty()).join("\n");
-                    Err(DockerError::Exited { at: At::Container(helper.clone()), command: "nft".to_owned(), status: code, said })
-                }
-                Ok(None) => Err(DockerError::Unanswered { subject: helper.clone() }),
-                Err(source) => Err(source.into()),
-            }?;
+        let container = Temporary::create(docker, body, Some(platform)).await?;
+        let helper = container.id();
+        let counted = async {
+            let printed = container.run(limits).await?.success(helper, "nft --json --file -".to_owned())?;
             let listing = read::<Listing>(&printed).map_err(|source| DockerError::Counted { container: id.to_owned(), said: String::from_utf8_lossy(&printed).trim_end().to_owned(), source })?;
-            Ok::<_, DockerError>(listing.nftables.1.counter.packets)
-        };
-        let counted = read.await;
-        let removed = discarded(docker, &helper).await;
-        Validated::from(counted).map2(Validated::from(removed), |count, ()| count).ok().map_err(|failures| failures.into_nonempty_iter().next().0)
+            Ok(listing.nftables.1.counter.packets)
+        }
+        .await;
+        DockerError::cleaned(counted, container.close().await)
     }
     let id = identified(container)?;
     let sampling = (container.state == Some(ContainerSummaryStateEnum::RUNNING)).then(|| accepted(docker, id));
     let (sampled, record) = future::join(OptionFuture::from(sampling), held(file)).await;
     let (accepted, record) = Validated::from(sampled.transpose()).map2(Validated::from(record), |count, kept| (count, kept)).ok()?;
-    if let Some(next) = renewal(record.as_ref(), container, accepted, now)? {
+    let next = renewal(record.as_ref(), container, accepted, now)?;
+    if let Some(next) = next {
         stored(file.to_owned(), &next).await?;
         Ok(Some(next))
     } else {

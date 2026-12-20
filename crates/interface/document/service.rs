@@ -9,18 +9,16 @@ use serde_json::{Value, json};
 use serde_with::{DeserializeAs, DeserializeFromStr, SerializeDisplay};
 use url::{Host, Url};
 
-use crate::definition::{described, unhonored};
-use crate::identity::ProcessField;
 use crate::catalog::postgres::Postgres;
-use crate::wire::ExternallyTagged;
 use crate::category::Category;
 use crate::contract::Role;
+use crate::definition::{described, unhonored};
 use crate::error::{By, Field, Refusal, Rule, Subject};
-use crate::identity::{Owner, ProcessReference};
+use crate::identity::{Owner, ProcessField, ProcessReference};
 use crate::measure::{Days, Duration};
 use crate::names::{Key, Name};
-use crate::process::HttpPath;
-use crate::wire::Tagged;
+use crate::process::{HttpPath, optional_route_path};
+use crate::wire::{ExternallyTagged, Tagged};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -125,7 +123,7 @@ impl<'de> Tagged<'de> for Request {
     fn entries<A>(mut map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
         match map.next_key::<RequestField>()?.ok_or_else(|| A::Error::invalid_length(0, &Self::EXPECTED))? {
-            RequestField::Process(field) => ProcessReference::remaining(field, map).map(Self::Process),
+            RequestField::Process(field) => ProcessReference::remaining(&field, map).map(Self::Process),
             RequestField::Tag(RequestTag::Postgres) => map.next_value().map(Self::Postgres),
             RequestField::Tag(RequestTag::Queue) => map.next_value().map(Self::Queue),
             RequestField::Tag(RequestTag::Bucket) => map.next_value().map(Self::Bucket),
@@ -196,12 +194,16 @@ pub struct Objects {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "How long a stream keeps an entry no group read, each send trimming by it.")]
+#[schemars(description = "A stream with separate retained history and an optional transactional publishing database.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Stream {
     #[schemars(description = "How long an entry no group read is kept: 7 days unless stated.")]
     #[serde(skip_serializing_if = "retained")]
     pub retention: Duration = RETENTION,
+    #[schemars(description = "The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted.")]
+    #[schemars(with = "Key", transform = database_reference())]
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
+    pub from: Option<Key> = None,
 }
 
 pub(crate) const fn database_reference() -> Role<'static> {
@@ -228,7 +230,7 @@ impl JsonSchema for Queue {
 impl Serialize for Queue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let fields = match self {
-            Self::Private { retention, database } => Stated { name: None, retention: Some(*retention), database: database.as_ref(), from: None },
+            Self::Private { retention, database } => Stated { name: None, retention: Some(*retention).filter(|duration| !retained(duration)), database: database.as_ref(), from: None },
             Self::Named { queue, from } => queue.fields(from.as_ref()),
         };
         fields.serialize(serializer)
@@ -270,7 +272,12 @@ pub struct Named {
 }
 
 impl Named {
-    fn fields<'queue>(&'queue self, from: Option<&'queue Key>) -> Stated<&'queue Name, &'queue Key> { Stated { name: Some(&self.name), retention: Some(self.retention), database: None, from } }
+    #[must_use]
+    pub const fn new(name: Name) -> Self { Self { name, retention: RETENTION } }
+
+    fn fields<'queue>(&'queue self, from: Option<&'queue Key>) -> Stated<&'queue Name, &'queue Key> {
+        Stated { name: Some(&self.name), retention: Some(self.retention).filter(|duration| !retained(duration)), database: None, from }
+    }
 }
 
 impl JsonSchema for Named {
@@ -316,7 +323,7 @@ impl Serialize for Named {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "The roles an app holds at its environment's directory beside a resource server's, each stated by its field.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Identity {
@@ -324,6 +331,7 @@ pub struct Identity {
         public with PKCE on a `files` app.")]
     #[schemars(with = "Option<String>")]
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "optional_route_path")]
     pub callback: Option<HttpPath> = None,
     #[schemars(description = "Redirects of a native client, given a client of its own where it lists one: none unless stated.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -332,7 +340,7 @@ pub struct Identity {
 
 #[nutype(
     validate(with = redirected, error = Refusal),
-    derive(Debug, Clone, PartialEq, Eq, AsRef, Display, FromStr),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr),
     derive_unchecked(DeserializeFromStr, SerializeDisplay)
 )]
 pub struct Redirect(String);
@@ -353,7 +361,7 @@ struct Stated<N, K> {
     #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     name: Option<N>,
     #[schemars(description = "How long finished and dead work is kept: 7 days unless stated.", with = "Duration")]
-    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "default_retention")]
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     retention: Option<Duration>,
     #[schemars(description = "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that \
         request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own.")]
@@ -388,8 +396,6 @@ fn worded(schema: &mut Schema) {
 }
 
 fn retained(retention: &Duration) -> bool { *retention == RETENTION }
-
-fn default_retention(retention: &Option<Duration>) -> bool { retention.as_ref().is_none_or(retained) }
 
 fn homed_elsewhere(name: Name) -> Refusal { unhonored(Subject::Owner(Owner::Backend { name }), Field::Database, By::Homed, &Subject::Backend) }
 

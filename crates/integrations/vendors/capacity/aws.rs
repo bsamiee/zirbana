@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aws_sdk_cloudwatch::primitives::DateTime;
-use aws_sdk_cloudwatch::types::{Datapoint, Dimension, Statistic};
+use aws_sdk_cloudwatch::types::{Dimension, Metric, MetricDataQuery, MetricStat, ScanBy, StatusCode};
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::operation::describe_availability_zones::DescribeAvailabilityZonesOutput;
 use aws_sdk_ec2::types::{
@@ -23,9 +23,9 @@ use serde::de::DeserializeOwned;
 use zirbana_document::provider::aws::Ec2;
 use zirbana_document::wire::read;
 
-use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, ReservedStock, Storage};
 use crate::account::Provider;
-use crate::error::{VendorsError, sdk};
+use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, ReservedStock, Storage};
+use crate::error::{VendorsError, aws_error, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -119,7 +119,7 @@ fn quota_code(sku: &str) -> Option<&'static str> {
     })
 }
 
-async fn quota(client: &Client, config: &SdkConfig, kind: &InstanceType, vcpus: Option<u32>) -> Result<Quota, VendorsError> {
+async fn quota(client: &Client, config: &SdkConfig, kind: &InstanceType, vcpus: Option<u32>, at: Timestamp) -> Result<Quota, VendorsError> {
     let provider = Provider::Aws;
     let code = quota_code(kind.as_str()).ok_or_else(|| sdk(provider, "identify the EC2 On-Demand quota")(format!("no vCPU quota mapping for {}", kind.as_str())))?;
     let quotas = aws_sdk_servicequotas::Client::new(config);
@@ -142,70 +142,99 @@ async fn quota(client: &Client, config: &SdkConfig, kind: &InstanceType, vcpus: 
         let metric_name = metric.metric_name().ok_or_else(|| missing("the metric name"))?;
         let dimensions =
             metric.metric_dimensions().ok_or_else(|| missing("the metric dimensions"))?.iter().map(|(dimension, value)| Dimension::builder().name(dimension).value(value).build()).collect();
-        let (statistic, value_of): (_, fn(&Datapoint) -> _) = match metric.metric_statistic_recommendation() {
-            Some("Maximum") => (Statistic::Maximum, Datapoint::maximum),
-            Some("Sum") => (Statistic::Sum, Datapoint::sum),
-            _ => return Err(missing("a supported usage statistic")),
-        };
-        let period = 60;
-        let end = Timestamp::now().as_second();
-        let start = end - i64::from(period) * 5;
+        let stat = metric.metric_statistic_recommendation().filter(|stat| matches!(*stat, "Maximum" | "Sum")).ok_or_else(|| missing("a supported usage statistic"))?;
+        let measurement = Metric::builder().namespace(namespace).metric_name(metric_name).set_dimensions(Some(dimensions)).build();
+        let query_metric = MetricStat::builder().metric(measurement).period(60).stat(stat).build();
+        let query = MetricDataQuery::builder().id("usage").metric_stat(query_metric).return_data(true).build();
+        let end = at.as_second();
+        let window_start = end - 60 * 10;
         let usage = aws_sdk_cloudwatch::Client::new(config)
-            .get_metric_statistics()
-            .namespace(namespace)
-            .metric_name(metric_name)
-            .set_dimensions(Some(dimensions))
-            .statistics(statistic)
-            .period(period)
-            .start_time(DateTime::from_secs(start))
+            .get_metric_data()
+            .metric_data_queries(query)
+            .scan_by(ScanBy::TimestampDescending)
+            .start_time(DateTime::from_secs(window_start))
             .end_time(DateTime::from_secs(end))
+            .into_paginator()
             .send()
+            .try_collect()
             .await
-            .map_err(sdk(provider, "read EC2 On-Demand vCPU usage"))?;
-        Ok(usage.datapoints().iter().filter_map(|point| Some((point.timestamp()?, value_of(point)?.ceil().to_u64()?))).max_by_key(|(time, _)| *time).map(|(_, used)| used))
+            .map_err(aws_error("read EC2 On-Demand vCPU usage"))?;
+        Ok(usage
+            .iter()
+            .flat_map(aws_sdk_cloudwatch::operation::get_metric_data::GetMetricDataOutput::metric_data_results)
+            .filter(|row| row.id() == Some("usage") && row.status_code().is_some_and(|status| matches!(status, StatusCode::Complete | StatusCode::PartialData)))
+            .flat_map(|row| row.timestamps().iter().zip(row.values()))
+            .filter_map(|(timestamp, count)| Some((timestamp, count.ceil().to_u64()?)))
+            .max_by_key(|(timestamp, _)| *timestamp)
+            .map(|(_, used)| used))
     };
     let used = match sample.await {
-        Ok(Some(used)) => Ok(used),
-        absent => {
-            let possible = |sku: Option<&str>| sku.and_then(quota_code).is_none_or(|family| family == code);
-            let instances = async {
-                let running = Filter::builder().name("instance-state-name").values(InstanceStateName::Running.as_str()).build();
-                let mut instances = client.describe_instances().filters(running).into_paginator().items().send();
-                while let Some(reservation) = instances.try_next().await? {
-                    if reservation.instances().iter().any(|instance| {
-                        !matches!(instance.instance_lifecycle(), Some(InstanceLifecycleType::Spot | InstanceLifecycleType::CapacityBlock))
-                            && possible(instance.instance_type().map(InstanceType::as_str))
-                    }) {
-                        return Ok(true);
-                    }
-                }
-                Ok::<_, aws_sdk_ec2::error::SdkError<aws_sdk_ec2::operation::describe_instances::DescribeInstancesError>>(false)
-            };
-            let reservations = async {
-                let states =
-                    [CapacityReservationState::Assessing, CapacityReservationState::Scheduled, CapacityReservationState::Pending, CapacityReservationState::Active, CapacityReservationState::Delayed];
-                let active = Filter::builder().name("state").set_values(Some(states.into_iter().map(|state| state.as_str().to_owned()).collect())).build();
-                let mut reservations = client.describe_capacity_reservations().filters(active).into_paginator().items().send();
-                while let Some(reservation) = reservations.try_next().await? {
-                    if reservation.reservation_type() != Some(&CapacityReservationType::CapacityBlock) && possible(reservation.instance_type()) {
-                        return Ok(true);
-                    }
-                }
-                Ok::<_, aws_sdk_ec2::error::SdkError<aws_sdk_ec2::operation::describe_capacity_reservations::DescribeCapacityReservationsError>>(false)
-            };
-            match future::join(instances, reservations).await {
-                (Ok(false), Ok(false)) => Ok(0),
-                (instances, reservations) => {
-                    let metric = absent.err().map_or_else(|| "no recent usage datapoint".to_owned(), |error| error.to_string());
-                    let failures =
-                        [instances.err().map(|error| sdk(provider, "list running instances")(error)), reservations.err().map(|error| sdk(provider, "list current capacity reservations")(error))];
-                    let inventory = failures.into_iter().flatten().map(|error| error.to_string()).collect::<Vec<_>>().join(", ");
-                    Err(sdk(provider, "read EC2 On-Demand vCPU usage")(format!("{name} has an applied limit of {limit}, {metric} {inventory}")))
-                }
-            }
-        }
-    }?;
+        Ok(Some(used)) => used,
+        other => inventory_usage(client, code, &scope.account).await.map_err(|error| {
+            let metric = other.err().map_or_else(|| "no recent usage datapoint".to_owned(), |failure: VendorsError| failure.to_string());
+            sdk(provider, "read EC2 On-Demand vCPU usage")(format!("{name} has an applied limit of {limit}, {metric}: {error}"))
+        })?,
+    };
     Ok(Quota { scope, name: name.to_owned(), used, limit, required })
+}
+
+async fn inventory_usage(client: &Client, quota: &str, account: &str) -> Result<u64, VendorsError> {
+    let missing = sdk(Provider::Aws, "calculate EC2 quota usage from inventory");
+    let states = Filter::builder().name("instance-state-name").values(InstanceStateName::Pending.as_str()).values(InstanceStateName::Running.as_str()).build();
+    let reservations = Filter::builder()
+        .name("state")
+        .set_values(Some(
+            [CapacityReservationState::Assessing, CapacityReservationState::Scheduled, CapacityReservationState::Pending, CapacityReservationState::Active, CapacityReservationState::Delayed]
+                .into_iter()
+                .map(|state| state.as_str().to_owned())
+                .collect(),
+        ))
+        .build();
+    let instances = async { client.describe_instances().filters(states).into_paginator().items().send().try_collect().await.map_err(aws_error("list running EC2 instances")) };
+    let reservations = async { client.describe_capacity_reservations().filters(reservations).into_paginator().items().send().try_collect().await.map_err(aws_error("list EC2 capacity reservations")) };
+    let (instances, reservations) = future::join(instances, reservations).await;
+    let class = |name: &str| match quota_code(name) {
+        Some(class) => Ok(class == quota),
+        None if name.starts_with("mac") => Ok(false),
+        None => Err(missing(format!("{name} has no known On-Demand quota class"))),
+    };
+    let mut counts = BTreeMap::<String, u64>::new();
+    for instance in instances?.iter().flat_map(aws_sdk_ec2::types::Reservation::instances) {
+        if matches!(instance.instance_lifecycle(), Some(InstanceLifecycleType::Spot | InstanceLifecycleType::CapacityBlock)) {
+            continue;
+        }
+        let name = instance.instance_type().map(InstanceType::as_str).ok_or_else(|| missing("an active instance omitted its type".to_owned()))?;
+        if class(name)? {
+            *counts.entry(name.to_owned()).or_default() += 1;
+        }
+    }
+    for reservation in reservations?.iter().filter(|reservation| reservation.reservation_type() != Some(&CapacityReservationType::CapacityBlock) && reservation.owner_id() == Some(account)) {
+        let name = reservation.instance_type().ok_or_else(|| missing("a capacity reservation omitted its instance type".to_owned()))?;
+        if class(name)? {
+            let slots = match reservation.state() {
+                Some(CapacityReservationState::Active) => reservation.available_instance_count(),
+                _ => reservation.total_instance_count(),
+            }
+            .and_then(|count| u64::try_from(count).ok())
+            .ok_or_else(|| missing(format!("reservation for {name} omitted its instance count")))?;
+            *counts.entry(name.to_owned()).or_default() += slots;
+        }
+    }
+    if counts.is_empty() {
+        return Ok(0);
+    }
+    let names = counts.keys().map(|name| InstanceType::from(name.as_str())).collect::<Vec<_>>();
+    let offerings = future::join_all(names.chunks(100).map(async |batch| {
+        client.describe_instance_types().set_instance_types(Some(batch.to_vec())).into_paginator().items().send().try_collect().await.map_err(aws_error("read instance types for quota usage"))
+    }))
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
+    let cores = offerings.iter().flatten().filter_map(|sku| Some((sku.instance_type()?.as_str(), u64::try_from(sku.v_cpu_info()?.default_v_cpus()?).ok()?))).collect::<BTreeMap<_, _>>();
+    counts.into_iter().try_fold(0_u64, |total, (name, count)| {
+        let used = cores.get(name.as_str()).and_then(|cores| cores.checked_mul(count)).and_then(|used| used.checked_add(total));
+        used.ok_or_else(|| missing(format!("{name} omitted its vCPU count or exceeds the representable quota")))
+    })
 }
 
 fn availability(zone: &AvailabilityZone) -> Availability {
@@ -216,7 +245,7 @@ fn availability(zone: &AvailabilityZone) -> Availability {
     }
 }
 
-async fn reserved(client: &Client, machine: &Ec2) -> Result<Vec<ReservedStock>, VendorsError> {
+async fn reserved(client: &Client, machine: &Ec2, observed: Timestamp) -> Result<Vec<ReservedStock>, VendorsError> {
     let rows = client
         .describe_capacity_reservations()
         .filters(Filter::builder().name("state").values(CapacityReservationState::Active.as_str()).build())
@@ -227,7 +256,6 @@ async fn reserved(client: &Client, machine: &Ec2) -> Result<Vec<ReservedStock>, 
         .try_collect()
         .await
         .map_err(sdk(Provider::Aws, "observe available EC2 capacity reservation slots"))?;
-    let observed = Timestamp::now();
     Ok(rows
         .into_iter()
         .filter_map(|row| {
@@ -285,7 +313,7 @@ pub(crate) fn hardware(spec: &InstanceTypeInfo) -> Hardware {
     }
 }
 
-pub async fn observe(instance: &Ec2, config: SdkConfig) -> Result<Offering, VendorsError> {
+pub(super) async fn observe(instance: &Ec2, config: SdkConfig, at: Timestamp) -> Result<Offering, VendorsError> {
     let provider = Provider::Aws;
     let client = Client::new(&config);
     let kind = InstanceType::from(instance.instance_type.as_str());
@@ -337,8 +365,8 @@ pub async fn observe(instance: &Ec2, config: SdkConfig) -> Result<Offering, Vend
         }
     };
     let hardware = hardware(&spec);
-    let applied = async { if on_demand { quota(&client, &config, &kind, hardware.vcpus).await.map(Some) } else { Ok(None) } };
-    let stock = async { if on_demand { reserved(&client, instance).await } else { Ok(Vec::new()) } };
+    let applied = async { if on_demand { quota(&client, &config, &kind, hardware.vcpus, at).await.map(Some) } else { Ok(None) } };
+    let stock = async { if on_demand { reserved(&client, instance, at).await } else { Ok(Vec::new()) } };
     let (quota, prices, stock) = future::join3(applied, price, stock).await;
     let unresolved = [offered.as_ref().err(), zones.as_ref().err(), quota.as_ref().err(), stock.as_ref().err()]
         .into_iter()

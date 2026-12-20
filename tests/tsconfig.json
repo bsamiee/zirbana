@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "allowImportingTsExtensions": true,
+    "checkJs": true,
+    "exactOptionalPropertyTypes": true,
+    "lib": ["esnext"],
+    "noEmit": true,
+    "module": "nodenext",
+    "types": ["node"]
+  },
+  "include": ["commands/*.ts", "host/fixtures"]
+}

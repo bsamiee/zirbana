@@ -11,7 +11,6 @@ use crate::secret::Generated;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-
 pub(crate) const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
 
 pub(crate) const VOLUME: &str = "/data";

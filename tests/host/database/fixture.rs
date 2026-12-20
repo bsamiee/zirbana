@@ -2,6 +2,7 @@ use core::error::Error;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -18,8 +19,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::{Label, SessionHome, labelled};
-use zirbana_plan::folder::{EngineHome, Own, kept};
-use zirbana_session::client::Lease;
+use zirbana_document::catalog::postgres::POOLER;
+use zirbana_document::host::paths::{EngineHome, Location};
+use zirbana_session::Client;
 
 use super::server::sqlstate;
 use crate::support::cleanup::Cleanup;
@@ -75,7 +77,7 @@ struct Attached {
 }
 
 impl Attached {
-    async fn start(home: &Path, folder: &Path, group: i32) -> Result<(Self, zirbana_document::session::Label), Box<dyn Error>> {
+    async fn start(home: &Path, folder: &Path, group: i32) -> Result<(Self, zirbana_session::Label), Box<dyn Error>> {
         let mut child = Command::new(ENGINE)
             .args(["session", "attach"])
             .env("HOME", home)
@@ -154,14 +156,15 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     let mut session = session(home.path()).await?;
     let app = tempfile::tempdir()?;
     fs_err::tokio::create_dir_all(app.path().join("sql")).await?;
-    fs_err::tokio::write(app.path().join("sql/notes.sql"), "CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL, embedding vector(3));").await?;
+    fs_err::tokio::write(app.path().join("sql/notes.sql"), "CREATE TABLE notes (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text NOT NULL, embedding vector(3));").await?;
     let request = json!({ "postgres": { "extensions": ["vector"], "structure": "./sql", "settings": { "statement_timeout": "1137ms" } } });
     let (mut first, label) = Attached::start(home.path(), app.path(), 0).await?;
     let group = i32::try_from(first.child.id().ok_or_else(|| io::Error::other("no process group for session attach"))?)?;
     let (mut second, joined) = Attached::start(home.path(), app.path(), group).await?;
     assert_eq!(joined, label);
-    let socket = kept(EngineHome::User(home.path()), Own::Socket { version: env!("CARGO_PKG_VERSION") });
-    let holder = timeout(DEADLINE, Lease::hold(UnixStream::connect(socket).await?, &label)).await??;
+    let socket = EngineHome::User(home.path()).path(Location::Socket { version: env!("CARGO_PKG_VERSION") });
+    let mut holder = Client::new(UnixStream::connect(socket).await?);
+    timeout(DEADLINE, holder.hold(&label)).await??;
     let (one, two) = tokio::try_join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"))?;
     let (one_names, two_names) = (&one.values, &two.values);
     assert_ne!(one_names.database, two_names.database);
@@ -181,19 +184,21 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
         assert_eq!(identity(&data.url).await?, expected);
         assert_eq!(identity(&data.pool_url).await?, expected);
     }
-    let vector = sqlx::query_scalar::<_, f64>("INSERT INTO notes VALUES (7, 'private', '[1,2,3]') RETURNING embedding <-> '[1,2,7]'::vector").fetch_one(&mut mine).await?;
-    assert_eq!(vector, 4.0);
-    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notes").fetch_one(&mut other).await?, 0);
+    let insert = "INSERT INTO notes (body, embedding) VALUES ($1, '[1,2,3]') RETURNING id, embedding <-> '[1,2,7]'::vector";
+    let own = sqlx::query_as::<_, (i64, f64)>(insert).bind("private").fetch_one(&mut mine).await?;
+    let sibling = sqlx::query_as::<_, (i64, f64)>(insert).bind("sibling").fetch_one(&mut other).await?;
+    assert_eq!((own, sibling), ((1, 4.0), (1, 4.0)), "both copies have independent identity sequences and the extension operator");
+    sqlx::query("ALTER TABLE notes ADD COLUMN archived boolean DEFAULT true").execute(&mut mine).await?;
+    let column = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attname = 'archived')";
+    assert!(!sqlx::query_scalar::<_, bool>(column).fetch_one(&mut other).await?);
     let mut reader = PgConnection::connect(&one_names.read_url).await?;
-    assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM notes WHERE id = 7").fetch_one(&mut reader).await?, "private");
+    assert_eq!(sqlx::query_as::<_, (String, bool)>("SELECT body, archived FROM notes").fetch_one(&mut reader).await?, ("private".to_owned(), true));
     let denied = sqlstate(sqlx::query("UPDATE notes SET body = 'rewritten'").execute(&mut reader).await)?;
     assert_eq!(denied.as_deref(), Some("25006"));
     reader.close().await?;
-    let template = sqlx::query_as::<_, (bool, bool)>("SELECT datistemplate, datallowconn FROM pg_database WHERE datname = $1")
-        .bind(one_names.database.rsplit_once('_').map(|(template, _)| template))
-        .fetch_one(&mut other)
-        .await?;
-    assert_eq!(template, (true, false));
+    let templates =
+        sqlx::query_as::<_, (bool, bool)>("SELECT datistemplate, datallowconn FROM pg_database WHERE datistemplate AND datname NOT IN ('template0', 'template1')").fetch_all(&mut other).await?;
+    assert_eq!(templates, [(true, false)], "both allocations use the same template and the template itself refuses connections");
 
     let own = first.fixture(&json!({ "postgres": {} }), "own").await?;
     let dedicated = listed(&docker, &scope, label.as_ref()).await?;
@@ -213,7 +218,7 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
 
     assert_eq!(identity(&two_names.pool_url).await?.1, two_names.database);
     kill_process_group(Pid::from_raw(group).ok_or_else(|| io::Error::other("invalid session process group"))?, Signal::KILL).map_err(io::Error::from)?;
-    assert_eq!(timeout(DEADLINE, second.child.wait()).await??.code(), None);
+    assert_eq!(timeout(DEADLINE, second.child.wait()).await??.signal(), Some(Signal::KILL.as_raw()));
     assert_eq!(sqlx::query_scalar::<_, String>("SELECT current_database()::text").fetch_one(&mut other).await?, two_names.database);
     other.close().await?;
     drop(holder);
@@ -300,13 +305,18 @@ await lines.next();
     let mut scoped = PgConnection::connect(&given.pool_url).await?;
     let mut survivor = PgConnection::connect(&control.url).await?;
     let vector = "SELECT current_database()::text, '[2,3]'::vector <-> '[2,8]'::vector";
+    sqlx::query("BEGIN").execute(&mut scoped).await?;
+    let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut scoped).await?;
     assert_eq!(sqlx::query_as::<_, (String, f64)>(vector).fetch_one(&mut scoped).await?, (given.database.clone(), 5.0));
     let exists = "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)";
+    let active = "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1 AND datname = $2)";
     assert!(sqlx::query_scalar::<_, bool>(exists).bind(&given.database).fetch_one(&mut survivor).await?);
-    scoped.close().await?;
+    assert!(sqlx::query_scalar::<_, bool>(active).bind(pid).bind(&given.database).fetch_one(&mut survivor).await?);
     console.input.write_all(b"\n").await?;
     assert_eq!(console.answer::<String>().await?, "released");
     assert!(!sqlx::query_scalar::<_, bool>(exists).bind(&given.database).fetch_one(&mut survivor).await?);
+    assert!(!sqlx::query_scalar::<_, bool>(active).bind(pid).bind(&given.database).fetch_one(&mut survivor).await?);
+    drop(scoped);
     assert_eq!(sqlx::query_as::<_, (String, f64)>(vector).fetch_one(&mut survivor).await?, (control.database, 5.0));
     survivor.close().await?;
     console.input.write_all(b"\n").await?;
@@ -317,7 +327,7 @@ await lines.next();
 }
 
 #[tokio::test]
-async fn a_shared_server_with_a_missing_pooler_replaces_both_members() -> Result<(), Box<dyn Error>> {
+async fn a_shared_fixture_replaces_its_missing_pooler_while_the_database_stays_live() -> Result<(), Box<dyn Error>> {
     let home = home()?;
     let docker = local_docker().await?;
     let scope = SessionHome::new(EngineHome::User(home.path()))?;
@@ -328,21 +338,37 @@ async fn a_shared_server_with_a_missing_pooler_replaces_both_members() -> Result
     let request = json!({ "postgres": { "settings": { "statement_timeout": "249ms" } } });
     let first = attached.fixture(&request, "shared").await?;
     assert_eq!(identity(&first.values.pool_url).await?.2, "249ms");
-    attached.release(first.handle).await?;
+    let mut previous = PgConnection::connect(&first.values.url).await?;
+    sqlx::query("CREATE TABLE marker (value int)").execute(&mut previous).await?;
+    sqlx::query("INSERT INTO marker VALUES (73)").execute(&mut previous).await?;
+    let live = "SELECT pg_backend_pid(), oid::bigint, (SELECT value FROM marker) FROM pg_database WHERE datname = current_database()";
+    let original = sqlx::query_as::<_, (i32, i64, i32)>(live).fetch_one(&mut previous).await?;
     let before = listed(&docker, &scope, label.as_ref()).await?;
-    let pooler = before.iter().find_map(|(name, id)| name.ends_with("-pgbouncer").then_some(id)).ok_or_else(|| io::Error::other("no pooler to remove"))?;
-    docker.remove_container(pooler, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
-    assert_eq!(listed(&docker, &scope, label.as_ref()).await?.len(), 1);
+    let suffix = format!("-{POOLER}");
+    let (pooler, removed_id) = before.iter().find(|(name, _)| name.ends_with(&suffix)).ok_or_else(|| io::Error::other("no pooler to remove"))?;
+    docker.remove_container(removed_id, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
+    let database = listed(&docker, &scope, label.as_ref()).await?;
+    assert_eq!(database.len(), 1);
+    assert_eq!(sqlx::query_as::<_, (i32, i64, i32)>(live).fetch_one(&mut previous).await?, original);
 
     let second = attached.fixture(&request, "shared").await?;
     let after = listed(&docker, &scope, label.as_ref()).await?;
     assert_eq!(before.keys().collect::<Vec<_>>(), after.keys().collect::<Vec<_>>());
     assert_eq!(after.len(), 2);
-    assert!(after.values().all(|id| !before.values().any(|old| old == id)), "both containers belong to the replacement");
+    assert!(database.iter().all(|(name, id)| after.get(name) == Some(id)));
+    assert!(after.get(pooler).is_some_and(|id| id != removed_id));
     let expected = (second.values.user.clone(), second.values.database.clone(), "249ms".to_owned());
     assert_eq!(identity(&second.values.url).await?, expected);
     assert_eq!(identity(&second.values.pool_url).await?, expected);
+    let mut peer = PgConnection::connect(&second.values.pool_url).await?;
+    assert_eq!(sqlx::query_as::<_, (i32, i64, i32)>(live).fetch_one(&mut previous).await?, original);
+    assert_eq!(original.2, 73);
+    assert_eq!(first.values.port, second.values.port);
+    assert!(sqlx::query_scalar::<_, bool>("SELECT to_regclass('marker') IS NULL").fetch_one(&mut peer).await?);
+    previous.close().await?;
+    peer.close().await?;
     attached.release(second.handle).await?;
+    attached.release(first.handle).await?;
     attached.close().await?;
     removed(&docker, after.into_values().collect()).await?;
     timeout(DEADLINE, session.wait()).await??.exit_ok()?;

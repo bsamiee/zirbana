@@ -8,16 +8,17 @@ use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use secrecy::SecretString;
 use validated::Validated;
 use zirbana_docker::access::accessed;
-use zirbana_docker::container::{PartLifetime, Wanted, wanted};
+use zirbana_docker::container::{Wanted, wanted};
+use crate::services::assembly::PartLifetime;
 use zirbana_docker::deadline::Expiry;
 use zirbana_docker::endpoint::{Daemon, Docker, Reach, configured, endpoint, observe_daemon};
-use zirbana_docker::error::DockerError;
-use zirbana_docker::guest::{Guest, observe_guest, running};
+use zirbana_docker::DockerError;
+use zirbana_docker::guest::{Guest, listing, running};
 use zirbana_docker::project::{Project, SessionHome, project, session_labels};
 use zirbana_docker::rollout::{ProjectObservation, Steps, observe_project, planned};
 use zirbana_document::literal;
@@ -31,15 +32,14 @@ use zirbana_document::local::{Container, DockerStart};
 use zirbana_document::names::Name;
 use zirbana_document::process::{Keep, Lifetime, Restart, Start};
 use zirbana_image::acquisition::{Image, select_acquisitions};
-use zirbana_image::registry::manifest::inspect_images;
-use zirbana_plan::folder::{EngineHome, OWN, Own, Subfolder, kept};
+use zirbana_image::registry::Client;
+use zirbana_document::host::paths::{EngineHome, RESOURCE_PREFIX, Location, Directory};
 use zirbana_plan::resources::{Resources, resolved};
 use zirbana_state::environment::StateBasis;
-use zirbana_state::file::read_file;
 use zirbana_state::record::Record;
-use zirbana_supervisor::jobs::{Change, JobKey, Status, job_path, own, resolve_programs};
+use zirbana_supervisor::jobs::{JobKey, Status, job_path, own, resolve_programs};
 use zirbana_supervisor::endpoint::Endpoint;
-use zirbana_supervisor::error::SupervisorError;
+use zirbana_supervisor::SupervisorError;
 use zirbana_supervisor::housekeeping::{Install, install};
 use zirbana_supervisor::endpoint::contents;
 
@@ -50,7 +50,7 @@ use crate::housekeeping::tended;
 use crate::inventory::{inputs, inventory};
 use crate::report::{Local, Plan};
 use crate::services::{Operations, SchemaInputs, Services};
-use crate::error::{DeploymentError, DriverError};
+use crate::{DeploymentError, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,10 +62,22 @@ pub(crate) enum Mode {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Target {
+    #[default]
     Local,
     Named(Name),
+}
+
+impl core::str::FromStr for Target {
+    type Err = zirbana_document::error::Refusal;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            LOCAL => Ok(Self::Local),
+            name => Name::try_new(name).map(Self::Named),
+        }
+    }
 }
 
 impl Target {
@@ -134,9 +146,9 @@ pub(crate) async fn local(document: &Document, host: &Host, resources: &Resource
     let home = &host.home;
     let needs = !resources.containers.is_empty() || !resources.instances.is_empty();
     let external = configured(SYSTEM, EngineHome::User(home))?.is_some();
-    let (install, mut daemons, lock, guest) = match mode {
+    let (install, daemons, lock, guest) = match mode {
         Mode::Plan => {
-            let (units, guest) = tokio::join!(local_daemons(document, host, resources, bound), needed(document, host, needs));
+            let (units, guest) = tokio::join!(local_daemons(document, host, resources, bound, Mode::Plan), needed(document, host, needs));
             match (units, guest) {
                 (Ok((install, daemons)), Ok(guest)) => (install, daemons, None, guest),
                 (Err(DeploymentError::Driver(mut errors)), Err(error)) => {
@@ -148,16 +160,8 @@ pub(crate) async fn local(document: &Document, host: &Host, resources: &Resource
             }
         }
         Mode::Apply => {
-            let (install, daemons) = local_daemons(document, host, resources, bound).await?;
-            tended(home, bound).await;
-            let lock = OptionFuture::from((!external && SYSTEM == Os::Macos).then(|| locked(kept(EngineHome::User(home), Own::GuestLock), fs_err::File::lock))).await.transpose()?;
-            let guest = match needed(document, host, needs).await {
-                Err(DriverError::Docker(DockerError::GuestRunner { .. })) if needs => {
-                    zirbana_docker::guest::prepared(home).await?;
-                    needed(document, host, needs).await?
-                }
-                outcome => outcome?,
-            };
+            let (install, daemons) = local_daemons(document, host, resources, bound, Mode::Apply).await?;
+            let (guest, lock) = prepare_guest(document, host, needs, bound).await?;
             (install, daemons, lock, guest)
         }
     };
@@ -168,7 +172,7 @@ pub(crate) async fn local(document: &Document, host: &Host, resources: &Resource
         None => Vec::new(),
     };
     let opening = Local { guest, restarted, install, ..Local::default() };
-    OptionFuture::from(matches!(mode, Mode::Apply).then(async || start_guest(document, host, opening.guest.as_ref()).await)).await.transpose()?;
+    OptionFuture::from(matches!(mode, Mode::Apply).then(async || start_guest(document, host, opening.guest.as_ref(), bound).await)).await.transpose()?;
     drop(lock);
     let reach = external
         || match (SYSTEM, mode) {
@@ -182,12 +186,17 @@ pub(crate) async fn local(document: &Document, host: &Host, resources: &Resource
         (Mode::Plan | Mode::Apply, _) if reach => observe_docker(EngineHome::User(home)).await?,
         (Mode::Plan | Mode::Apply, _) => None,
     };
-    daemons.extend(agent(host, document.local.docker.start).await?);
+    let daemons = daemons.then(agent(host, document.local.docker.start).await?);
     Ok((Local { daemons, ..opening }, reached))
 }
 
-pub(crate) async fn local_daemons(document: &Document, host: &Host, resources: &Resources, bound: NonZero<usize>) -> Result<(Vec<Install>, Vec<Vec<Change>>), DeploymentError> {
+pub(crate) async fn local_daemons(document: &Document, host: &Host, resources: &Resources, bound: NonZero<usize>, mode: Mode) -> Result<(Vec<Install>, zirbana_supervisor::jobs::Plan), DeploymentError> {
     let environment = literal!(Name, LOCAL);
+    let prefix = zirbana_supervisor::jobs::prefixed(&document.backend, &environment);
+    let on = Endpoint::Here(SYSTEM);
+    if matches!(mode, Mode::Apply) {
+        zirbana_supervisor::jobs::recover(on, &host.home, &prefix, bound).await?;
+    }
     let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
     let stated = &resources.daemons;
     let found = zirbana_supervisor::endpoint::discover_programs(Endpoint::Here(SYSTEM), host.path.to_str().unwrap_or_else(|| SYSTEM.default_path()), stated, bound).await?;
@@ -195,17 +204,15 @@ pub(crate) async fn local_daemons(document: &Document, host: &Host, resources: &
     let scheduled = resources.containers.iter().any(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).then_some(Scope::User);
     let scopes = supervised.iter().map(|daemon| daemon.scope).chain(scheduled);
     let (install, proposed) = tokio::join!(install(&host.home, &host.engine, scopes), async {
-        let seen = zirbana_supervisor::jobs::observe(Endpoint::Here(SYSTEM), &host.home, &document.backend, &environment, &supervised, bound).await?;
-        zirbana_supervisor::jobs::plan(SYSTEM, &zirbana_supervisor::jobs::prefixed(&document.backend, &environment), &host.home, &supervised, &seen, &Subject::Local)
+        let seen = zirbana_supervisor::jobs::observe(on, &host.home, &prefix, &supervised, bound).await?;
+        zirbana_supervisor::jobs::plan(SYSTEM, &prefix, &host.home, &supervised, &seen, &Subject::Local)
     });
-    let daemons = match proposed {
-        Ok(daemons) => Validated::Good(daemons),
-        Err(errors) => match errors.first() {
-            SupervisorError::Refused(refusals) => return Err(refused(refusals.clone())),
-            _ => Validated::Fail(errors.into_nonempty_iter().map(DriverError::from).collect()),
-        },
-    };
-    Ok(Validated::from(install.map_err(DriverError::from)).map2(daemons, |install, changes| (install, changes)).ok()?)
+    let install = install.map_or_else(Validated::Fail, Validated::Good);
+    let daemons = proposed.map_or_else(Validated::Fail, Validated::Good);
+    install.map2(daemons, |install, changes| (install, changes)).ok().map_err(|failures| match failures.as_ref().as_slice() {
+        [SupervisorError::Refused(refusals)] => refused(refusals.clone()),
+        _ => failures.into(),
+    })
 }
 
 async fn observe<'project>(document: &'project Document, named: &'project Environment, host: &'project Host, bound: NonZero<usize>, deadline: Option<std::time::Instant>) -> Result<Proposal<'project>, DeploymentError> {
@@ -224,18 +231,16 @@ async fn observe<'project>(document: &'project Document, named: &'project Enviro
         })
         .collect::<BTreeMap<_, _>>();
     let references = iter::chain(placement.resources.containers.iter().map(|container| &container.image), apps.values().copied());
+    let registry = Client::new(held.docker_auth_config.as_ref())?;
     let (mut inventory, discovered, reached, (schemas, schema_failures)) = tokio::join!(
         inventory(document, named, &placement, &accounts, bound, missing),
-        inspect_images(references, held.docker_auth_config.as_ref(), bound),
+        registry.inspect_all(references, bound),
         crate::remote::access(document, named, host, &held, &accounts, &named.machines, bound),
         SchemaInputs::capture(&host.root, &placement.resources.instances, bound)
     );
     inventory.failures.extend(schema_failures.into_iter().map(|error| std::error::Report::new(error).to_string()));
     inventory.failures.extend(named.machines.iter().filter(|machine| !machine.uses_ssh()).map(|machine| format!("{} requires an existing server or an explicit provisioning request", machine.id)));
-    inventory.failures.extend(placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
-        zirbana_plan::instances::Hosting::Vendor(form) => Some(format!("{} requires hosted provisioning for {form}", instance.name())),
-        zirbana_plan::instances::Hosting::Machine { .. } => None,
-    }));
+    inventory.failures.extend(placement.resources.instances.iter().filter_map(crate::hosted::unsupported));
     if named.scheduling == zirbana_document::environment::Scheduling::Cluster {
         inventory.failures.push("K3s deployment is unavailable".into());
     }
@@ -306,9 +311,9 @@ async fn observe<'project>(document: &'project Document, named: &'project Enviro
         Some(placement) => Plan::named(document, named, placement, observed, inventory),
         None => Plan::unplaced(document, named, &placement, observed, inventory),
     };
-    let basis = state.as_ref().map(zirbana_state::environment::EnvironmentState::basis).transpose()?;
+    let basis = state.as_ref().map(zirbana_state::environment::Snapshot::basis).transpose()?;
     plan.record_inputs(basis, input.as_ref(), &schemas);
-    let deployment = assigned.zip(basis).filter(|_| !plan.partial()).map(|(placement, basis)| Deployment { document, named, host, bound, placement, basis, images, held, machines, native, input, schemas });
+    let deployment = assigned.zip(basis).filter(|_| !plan.partial()).map(|(placement, basis)| Deployment { document, named, host, bound, input, schemas, native, basis, images, placement, held, machines });
     Ok(Proposal { plan, deployment })
 }
 
@@ -331,8 +336,8 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
                             let record = if resources.instances.is_empty() {
                                 Record::default()
                             } else {
-                                let store = kept(home, Own::In(Subfolder::Store));
-                                services.credentials(read_file(&store, &document.backend).await?.place(resources.instances.iter().map(crate::services::state_placement))?, &observed)?
+                                let store = home.path(Location::Directory(Directory::Store));
+                                services.credentials(zirbana_state::file::read(&store, &document.backend).await?.place(resources.instances.iter().map(crate::services::state_placement))?, &observed)?
                             };
                             let missing = services.ports().any(|(name, port)| record.instances.get(name).is_none_or(|instance| !instance.ports.contains_key(&port)));
                             let (images, steps) = if missing {
@@ -366,11 +371,26 @@ pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, h
     }
 }
 
-pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Result<Option<Guest>, DriverError> {
+pub(crate) async fn prepare_guest(document: &Document, host: &Host, needs: bool, bound: NonZero<usize>) -> Result<(Option<Guest>, Option<fs_err::File>), DeploymentError> {
+    tended(&host.home, bound).await;
+    let home = EngineHome::User(&host.home);
+    let managed = SYSTEM == Os::Macos && configured(SYSTEM, home)?.is_none();
+    let guarding = OptionFuture::from(managed.then(|| locked(home.path(Location::GuestLock), fs_err::File::lock))).await.transpose()?;
+    let guest = match needed(document, host, needs).await {
+        Err(DriverError::Docker(DockerError::GuestRunner { .. })) if needs => {
+            zirbana_docker::guest::prepared(&host.home).await?;
+            needed(document, host, needs).await?
+        }
+        outcome => outcome?,
+    };
+    Ok((guest, guarding))
+}
+
+async fn needed(document: &Document, host: &Host, needs: bool) -> Result<Option<Guest>, DriverError> {
     match SYSTEM {
         Os::Macos if configured(SYSTEM, EngineHome::User(&host.home))?.is_none() => {
             let home = fs_err::tokio::canonicalize(&host.home).await?;
-            let listed = observe_guest(&host.home, &host.path).await?;
+            let listed = listing(&host.home, &host.path).await?;
             Ok(zirbana_docker::guest::guest(&document.local.docker, &home, listed.as_deref(), needs)?)
         }
         Os::Linux | Os::Macos => Ok(None),
@@ -423,18 +443,18 @@ pub(crate) async fn steps(
     let ids = held.iter().filter(|container| container.name.as_deref().is_some_and(|name| expiring.contains(name.trim_start_matches('/')))).filter_map(|container| container.id.as_deref());
     let home = match docker.reach() {
         Reach::Machine(_) => EngineHome::System,
-        Reach::Socket(_) | Reach::Guest { .. } => EngineHome::User(&host.home),
+        Reach::Socket(_) | Reach::Lima(_) => EngineHome::User(&host.home),
     };
-    let current = ids.map(|id| (kept(home, Own::Deadline { id }), id)).collect::<BTreeMap<_, _>>();
+    let current = ids.map(|id| (home.path(Location::Deadline { id }), id)).collect::<BTreeMap<_, _>>();
     let declarations = containers.iter().map(|container| (container, Expiry::declared(project, &container.id, container.lifetime).map(|expiry| expiry.record(home)))).collect::<Vec<_>>();
     let files = current.keys().chain(declarations.iter().filter_map(|(_, record)| record.as_ref())).collect::<BTreeSet<_>>();
     let read = match docker.reach() {
-        Reach::Machine(connection) => contents(Endpoint::Machine(connection), files.into_iter().map(std::path::PathBuf::as_path))
+        Reach::Machine(connection) => contents(Endpoint::Machine(connection), Scope::System, files.into_iter().map(std::path::PathBuf::as_path))
             .await?
             .into_iter()
             .map(|(file, bytes)| zirbana_document::wire::read(&bytes).map(|record| (file.clone(), record)).map_err(|source| DockerError::Unread { file, source }))
             .collect::<Result<BTreeMap<_, _>, _>>()?,
-        Reach::Socket(_) | Reach::Guest { .. } => {
+        Reach::Socket(_) | Reach::Lima(_) => {
             let (records, unread): (Vec<_>, Vec<_>) = stream::iter(files)
                 .map(async |file| zirbana_docker::deadline::held(file).await.map(|stored| stored.map(|record| (file.clone(), record))))
                 .buffer_unordered(bound.get())
@@ -454,20 +474,20 @@ pub(crate) async fn steps(
         .iter()
         .map(|container| {
             let image = resolved.and_then(|images| images.get(&container.image)).or_else(|| answers.as_ref()?.get(&container.image))
-                .ok_or_else(|| zirbana_image::error::ImageError::Unanswered { subject: container.image.whole() })?;
+                .ok_or_else(|| zirbana_image::ImageError::Unanswered { subject: container.image.whole() })?;
             let mut row = wanted(project, container, daemon.gateway, &image.selector(), now, held, &records)?;
             if let Some((address, _)) = ingress.filter(|(_, routed)| routed.contains(&container.id))
                 && let Some(port) = container.port
             {
                 let port = format!("{port}/tcp");
-                let exposed = row.body.exposed_ports.get_or_insert_default();
-                if !exposed.contains(&port) {
-                    exposed.push(port.clone());
-                }
-                let binding = PortBinding { host_ip: Some(address.to_string()), host_port: None };
-                row.body.host_config.get_or_insert_default().port_bindings.get_or_insert_default().entry(port).or_default().get_or_insert_default().push(binding);
-                let fingerprint = zirbana_docker::project::config_hash(&row.body)?;
-                row.body.labels.get_or_insert_default().insert(zirbana_docker::project::Label::ConfigHash.to_string(), fingerprint);
+                row.configure(|body| {
+                    let exposed = body.exposed_ports.get_or_insert_default();
+                    if !exposed.contains(&port) {
+                        exposed.push(port.clone());
+                    }
+                    let binding = PortBinding { host_ip: Some(address.to_string()), host_port: None };
+                    body.host_config.get_or_insert_default().port_bindings.get_or_insert_default().entry(port).or_default().get_or_insert_default().push(binding);
+                })?;
             }
             let marks = session.as_ref().filter(|_| matches!(container.lifetime, Lifetime::Ephemeral));
             row.body.labels.get_or_insert_default().extend(marks.into_iter().flat_map(Clone::clone));
@@ -481,7 +501,7 @@ pub(crate) async fn steps(
 pub(crate) async fn pulls<'read, I>(references: I, held: Option<&SecretString>, bound: NonZero<usize>) -> Result<HashMap<&'read Reference, Image>, DeploymentError>
 where I: IntoIterator<Item = &'read Reference> {
     let (images, failures) =
-        inspect_images(references, held, bound).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map::<HashMap<_, _>, Vec<_>, _, _, _>(|(reference, result)| {
+        Client::new(held)?.inspect_all(references, bound).await.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map::<HashMap<_, _>, Vec<_>, _, _, _>(|(reference, result)| {
             match result {
                 Ok(found) => Either::Left((reference, found.image)),
                 Err(error) => Either::Right(error),
@@ -490,13 +510,13 @@ where I: IntoIterator<Item = &'read Reference> {
     NEVec::try_from_vec(failures).map_or(Ok(images), |errors| Err(errors.into()))
 }
 
-pub(crate) async fn agent(host: &Host, start: Option<DockerStart>) -> Result<Vec<Vec<Change>>, DeploymentError> {
+pub(crate) async fn agent(host: &Host, start: Option<DockerStart>) -> Result<zirbana_supervisor::jobs::Plan, DeploymentError> {
     match SYSTEM {
         Os::Macos if configured(SYSTEM, EngineHome::User(&host.home))?.is_none() => {
             let home = &host.home;
             let daemon = zirbana_docker::guest::agent(home)?;
             let name = own(daemon.id.name().as_ref());
-            let held = contents(Endpoint::Here(SYSTEM), [job_path(SYSTEM, EngineHome::User(home), &name, daemon.keep.start).as_path()]).await?;
+            let held = contents(Endpoint::Here(SYSTEM), Scope::User, [job_path(SYSTEM, EngineHome::User(home), &name, daemon.keep.start).as_path()]).await?;
             let shown = zirbana_supervisor::jobs::status(Endpoint::Here(SYSTEM), Scope::User, &name).await?;
             let loaded = match shown.status {
                 Status::Unloaded => BTreeMap::new(),
@@ -504,8 +524,8 @@ pub(crate) async fn agent(host: &Host, start: Option<DockerStart>) -> Result<Vec
             };
             let wanted = matches!(start, Some(DockerStart::Login)).then_some(daemon);
             let observed = zirbana_supervisor::jobs::Observed { held, loaded, ..Default::default() };
-            Ok(zirbana_supervisor::jobs::plan(SYSTEM, OWN, home, wanted.as_slice(), &observed, &Subject::Local)?)
+            Ok(zirbana_supervisor::jobs::plan(SYSTEM, RESOURCE_PREFIX, home, wanted.as_slice(), &observed, &Subject::Local)?)
         }
-        Os::Linux | Os::Macos => Ok(Vec::new()),
+        Os::Linux | Os::Macos => Ok(zirbana_supervisor::jobs::Plan::default()),
     }
 }

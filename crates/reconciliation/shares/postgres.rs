@@ -9,7 +9,7 @@ use nonempty_collections::NEVec;
 use zirbana_document::catalog::postgres::{EngineRole, Extension, Setting, engine_role};
 use zirbana_document::error::{By, Field, Refusal, Subject};
 use zirbana_document::identity::Owner;
-use zirbana_worker::postgres::POSTGRES_POOL_CONNECTIONS;
+use zirbana_worker::postgres::Postgres;
 
 use self::extensions::ExtensionChange;
 use self::server::SUPERUSER;
@@ -84,7 +84,7 @@ pub struct Capacity {
 
 #[derive(Debug, Clone)]
 pub struct Server {
-    pub free: u64,
+    pub free: Option<u64>,
     pub capacity: Capacity,
     pub extension_changes: BTreeMap<String, Vec<ExtensionChange>>,
     pub shares: BTreeMap<String, Observed>,
@@ -108,6 +108,7 @@ pub struct Database {
     pub structure: DatabaseStructure,
     pub claimed: bool,
     pub settings_drift: bool,
+    pub extension_path: Option<String>,
     pub granted: bool,
     pub temp: Option<i32>,
     pub work: Option<Work>,
@@ -140,6 +141,7 @@ pub struct Work {
     pub rows: BTreeSet<Row>,
     pub used: bool,
     pub senders: BTreeSet<String>,
+    pub sender_grants: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,11 +156,13 @@ pub enum Change {
     Grant { database: String, structured: bool },
     Bound { database: String, temp: i32 },
     Extensions { database: String, extensions: BTreeSet<Extension> },
+    ExtensionPath { database: String, setting: Option<String> },
     Configure { database: String, settings: BTreeMap<String, Setting> },
     Install { database: String, mover: String },
     Queue { database: String, row: Row },
     Use { database: String, role: String },
     Send { database: String, role: String },
+    RevokeSend { database: String, role: String },
     Apply { database: String, structure: Structure, hash: String },
 }
 
@@ -178,11 +182,13 @@ impl Change {
             | Self::Grant { database, .. }
             | Self::Bound { database, .. }
             | Self::Extensions { database, .. }
+            | Self::ExtensionPath { database, .. }
             | Self::Configure { database, .. }
             | Self::Install { database, .. }
             | Self::Queue { database, .. }
             | Self::Use { database, .. }
             | Self::Send { database, .. }
+            | Self::RevokeSend { database, .. }
             | Self::Apply { database, .. } => Target::Database(database),
         }
     }
@@ -191,7 +197,7 @@ impl Change {
 #[derive(Debug)]
 pub enum Interruption<'step> {
     Blocked { role: String },
-    Failed { operation: &'step Change, error: NEVec<crate::error::SharesError> },
+    Failed { operation: &'step Change, error: NEVec<crate::error::ShareFailure> },
 }
 
 #[derive(Debug, Default)]
@@ -237,7 +243,7 @@ pub fn pooler_nofile(limits: &[u8]) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("PgBouncer's open-file limit of {nofile} leaves no room for a client and server connection")))
 }
 
-pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, bound: NonZero<usize>) -> Result<Plan, NEVec<Refusal>> {
+pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, bound: NonZero<usize>, within: &Subject) -> Result<Plan, NEVec<Refusal>> {
     struct Sessions {
         pool: u64,
         pooled: u64,
@@ -262,7 +268,7 @@ pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, b
         .flat_map(|share| {
             senders(share.work).into_iter().map(move |role| {
                 let replicas = share.sender_replicas.get(role).copied().unwrap_or_default() as u64;
-                let clients = replicas.saturating_mul(u64::from(POSTGRES_POOL_CONNECTIONS)).min(sockets);
+                let clients = replicas.saturating_mul(u64::from(Postgres::DEFAULT_POOL_CONNECTIONS)).min(sockets);
                 (role, clients.saturating_sub(1))
             })
         })
@@ -309,12 +315,12 @@ pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, b
     let pooled = engine_pooled + runtime.iter().map(|(_, slots)| slots.pooled).sum::<u64>();
     let clients = sockets.saturating_sub(pooled);
     let waiting = clients.saturating_sub(pooled);
-    let temp = (free.saturating_sub(1) / 2048).checked_div(summed).and_then(u64::checked_ilog2).map_or(0, |power| 1 << power.min(30));
+    let temp = free.map(|bytes| (bytes.saturating_sub(1) / 2048).checked_div(summed).and_then(u64::checked_ilog2).map_or(0, |power| 1 << power.min(30)));
     let starved = runtime.iter().filter(|(_, slots)| slots.pooled == 0).map(|(share, _)| Refusal::Unhonored {
         subject: Subject::Owner(share.owner.clone()).into(),
         field: Field::Replicas,
         by: By::Capacity(backends(rest)),
-        within: Subject::Local.into(),
+        within: within.clone().into(),
     });
     let sender_waiting = waiting.min(sender_waiting_demand);
     let sender_admissions = producers
@@ -350,11 +356,11 @@ pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, b
     });
     let reconciled = wanted.iter().map(|&Desired { owner, spelling, extensions, settings, folder, work, .. }| {
         let found = shares.get(spelling).and_then(|seen| seen.database.as_ref());
-        let refusal = move |field: Field, by: By| Refusal::Unhonored { subject: Subject::Owner(owner.clone()).into(), field, by, within: Subject::Local.into() };
+        let refusal = move |field: Field, by: By| Refusal::Unhonored { subject: Subject::Owner(owner.clone()).into(), field, by, within: within.clone().into() };
         let (applied, mut unrun): (Vec<_>, Vec<_>) = folder
             .into_iter()
             .flat_map(Declaration::ordered)
-            .map(|file| file.map(|(path, bytes)| (path.clone(), bytes.clone())).map_err(|(path, cause)| refusal(Field::StructureFile(path.clone()), cause)))
+            .map(|entry| entry.map(|(path, bytes)| (path.clone(), bytes.clone())).map_err(|(path, cause)| refusal(Field::StructureFile(path.clone()), cause)))
             .partition_result();
         let hash = folder.map(Declaration::digest);
         let migrating = folder.map(|_| engine_role(spelling, EngineRole::Migrator));
@@ -374,22 +380,44 @@ pub fn plan(wanted: &[Desired<'_>], observed: &Server, current: Option<&[u8]>, b
         let configured = found.map_or(!settings.is_empty(), |held| held.settings_drift).then(move || Change::Configure { database: spelling.to_owned(), settings: settings.clone() });
         let extending = !extensions.is_empty() && (different || configured.is_some());
         let extended = extending.then(move || Change::Extensions { database: spelling.to_owned(), extensions: extensions.clone() });
+        let setting = extensions::requested_path(settings);
+        let path = (extending && found.and_then(|held| held.extension_path.as_ref()) != setting.as_ref()).then(|| Change::ExtensionPath { database: spelling.to_owned(), setting });
         let granted = (ownership || extending || found.is_none_or(|held| !held.granted || !held.claimed)).then(move || Change::Grant { database: spelling.to_owned(), structured: folder.is_some() });
-        let bounded = (found.and_then(|held| held.temp) != Some(temp)).then(move || Change::Bound { database: spelling.to_owned(), temp });
+        let automatic = !settings.keys().any(|name| name.eq_ignore_ascii_case("temp_file_limit"));
+        let bounded = temp.filter(|&temp| automatic && found.and_then(|held| held.temp) != Some(temp)).map(move |temp| Change::Bound { database: spelling.to_owned(), temp });
         let worked = !work.is_empty();
         let schema = found.and_then(|held| held.work.as_ref()).filter(move |_| worked);
         let installed = (worked && schema.is_none_or(|kept| !kept.current)).then(move || Change::Install { database: spelling.to_owned(), mover: engine_role(spelling, EngineRole::Mover) });
         let unqueued = work.iter().filter(move |&row| schema.is_none_or(move |kept| !kept.rows.contains(row)));
         let queued = unqueued.map(move |row| Change::Queue { database: spelling.to_owned(), row: row.clone() });
         let used = (worked && schema.is_none_or(|kept| !kept.used)).then(move || Change::Use { database: spelling.to_owned(), role: spelling.to_owned() });
-        let unsent = senders(work).into_iter().filter(move |&role| schema.is_none_or(move |kept| !kept.senders.contains(role)));
+        let wanted_senders = senders(work);
+        let revoked = found
+            .and_then(|held| held.work.as_ref())
+            .into_iter()
+            .flat_map(|held| &held.sender_grants)
+            .filter(|role| !wanted_senders.contains(role.as_str()))
+            .map(|role| Change::RevokeSend { database: spelling.to_owned(), role: role.clone() })
+            .collect::<Vec<_>>();
+        let unsent = wanted_senders.into_iter().filter(move |&role| schema.is_none_or(move |kept| !kept.senders.contains(role)));
         let sending = unsent.map(move |role| Change::Send { database: spelling.to_owned(), role: role.to_owned() });
         let apply = applying.zip(folder).map(move |(digest, declaration)| Change::Apply {
             database: spelling.to_owned(),
             structure: Structure::Declared { files: applied, allow: declaration.allow.to_vec() },
             hash: digest,
         });
-        let steps = iter::chain(created, owned).chain(configured).chain(extended).chain(granted).chain(bounded).chain(installed).chain(queued).chain(used).chain(sending).chain(apply);
+        let steps = iter::chain(created, owned)
+            .chain(path)
+            .chain(extended)
+            .chain(configured)
+            .chain(granted)
+            .chain(bounded)
+            .chain(installed)
+            .chain(queued)
+            .chain(used)
+            .chain(revoked)
+            .chain(sending)
+            .chain(apply);
         unrun.extend(changed);
         (steps.collect::<Vec<_>>(), unrun)
     });

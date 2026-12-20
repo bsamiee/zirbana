@@ -8,19 +8,19 @@ use serde::Serialize;
 use zirbana_document::application::ROOT_KEY;
 use zirbana_document::definition::Document;
 use zirbana_document::names::Name;
-use zirbana_state::address::StateUnit;
-use zirbana_state::bucket::{Holder, Revision};
+use zirbana_state::unit::{Holder, Revision, Scope};
 use zirbana_state::bucket::legacy::ImportStatus;
-use zirbana_state::environment::{Allocation, DeploymentIdentity, EnvironmentObservation, EnvironmentState, StateBasis};
-use zirbana_state::error::StateError;
+use zirbana_state::environment::{Allocation, DeploymentIdentity, Snapshot, StateBasis};
+use zirbana_state::error::StateFailure;
 use zirbana_state::journal::{Journal, OperationOutcome};
 use zirbana_state::record::Ownership;
 use zirbana_vendors::doppler::{Config, Secrets};
 
 use crate::inventory::access_inputs;
 use crate::host::store;
-use crate::remote::Storage;
-use crate::error::DeploymentError;
+use zirbana_state::environment::ClaimStore;
+use crate::remote::environment_store;
+use crate::DeploymentError;
 use crate::host::{Host, Run};
 
 mod receipts;
@@ -69,10 +69,11 @@ pub struct Instance {
 }
 
 impl Recorded {
-    fn from_state(state: EnvironmentState, revisions: Vec<Revision>, holder: Option<Holder>) -> Result<Self, StateError> {
+    fn from_state(state: Snapshot, revisions: Vec<Revision>, holder: Option<Holder>) -> Result<Self, StateFailure> {
         let basis = state.basis()?;
         let journal = state.journal().clone();
-        let EnvironmentState { servers, hosts, volumes, record, pending, applied, .. } = state;
+        let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
+        let Snapshot { servers, hosts, volumes, record, .. } = state;
         let instances = record
             .instances
             .into_iter()
@@ -123,10 +124,10 @@ impl fmt::Display for Inspection {
 pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
         let storage = stored(document, host, environment).await?;
-        let state = match storage.at(&document.backend).inspect(environment).await {
-            Ok(EnvironmentObservation { state: Some(state), revisions, holder }) => State::Recorded(Box::new(Recorded::from_state(state, revisions, holder)?)),
-            Ok(EnvironmentObservation { state: None, holder, .. }) => State::Absent { holder },
-            Err(StateError::Occupied { bucket, object }) => State::OtherLayout { bucket, object },
+        let state = match storage.inspect(environment).await {
+            Ok(zirbana_state::environment::Inspection { state: Some(state), revisions, holder }) => State::Recorded(Box::new(Recorded::from_state(state, revisions, holder)?)),
+            Ok(zirbana_state::environment::Inspection { state: None, holder, .. }) => State::Absent { holder },
+            Err(StateFailure::Occupied { bucket, object }) => State::OtherLayout { bucket, object },
             Err(error) => return Err(error.into()),
         };
         Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), state })
@@ -136,14 +137,18 @@ pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environmen
 
 pub async fn import(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<ImportStatus, DeploymentError> {
     let storage = run.bounded(async || stored(document, host, environment).await).await?;
-    let Storage::Bucket(bucket) = storage else { return Err(DeploymentError::FileState { backend: document.backend.clone() }) };
+    let ClaimStore::Bucket { store, root } = storage else { return Err(DeploymentError::FileState { backend: document.backend.clone() }) };
     let owner = host.claimant(format_args!("state import {environment}"))?;
-    Ok(bucket.0.import_legacy(&StateUnit::Environment(environment.clone()), &bucket.1, &owner).await?)
+    Ok(store.import_legacy(&Scope::Environment(environment.clone()), &root, &owner).await?)
 }
 
-async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<Storage, DeploymentError> {
+async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
+    environment_store(document, host, &state_inputs(document, host, environment).await?).await
+}
+
+async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
     let empty = || Secrets { names: BTreeMap::new(), docker_auth_config: None };
-    let held = match (document.state.as_ref(), document.environment(environment)) {
+    Ok(match (document.state.as_ref(), document.environment(environment)) {
         (None, _) => empty(),
         (Some(_), Some(named)) => access_inputs(document, named, host).await.0,
         (Some(_), None) => match (std::env::var(ROOT_KEY).ok(), host.doppler_token.as_ref()) {
@@ -151,11 +156,16 @@ async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<
             (None, Some(token)) => (Config { project: document.backend.clone(), name: environment.clone() }).download(token).await?,
             (None, None) => empty(),
         },
-    };
-    Storage::load(document, host, &held).await
+    })
 }
 
-pub async fn unlock(run: &mut Run, document: &Document, unit: &StateUnit) -> Result<Option<Holder>, DeploymentError> {
+pub async fn unlock(run: &mut Run, document: &Document, host: &Host, unit: &Scope) -> Result<Option<Holder>, DeploymentError> {
     let state = document.state.as_ref().ok_or_else(|| DeploymentError::FileState { backend: document.backend.clone() })?;
-    run.bounded(async || Ok(store(&document.backend, state).await?.unlock(unit.clone()).await?)).await
+    run.bounded(async || {
+        let names = match unit {
+            Scope::Environment(environment) => state_inputs(document, host, environment).await?.names,
+            Scope::Account | Scope::App(_) | Scope::Machine(_) => BTreeMap::new(),
+        };
+        Ok(store(&document.backend, state, &names).await?.unlock(unit.clone()).await?)
+    }).await
 }

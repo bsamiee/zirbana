@@ -1,88 +1,100 @@
-use azure_core::http::headers::HeaderName;
-use azure_core::http::{Method, Request, StatusCode, Url};
-use azure_mgmt_network::models::{AddressSpace, ProvisioningState, Resource, Subnet, SubnetPropertiesFormat, VirtualNetwork, VirtualNetworkPropertiesFormat};
+use azure_core::http::poller::PollerStatus;
+use azure_core::http::{Method, Url};
 use ipnet::IpNet;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::{Error, Instance};
-use crate::azure::{Operation, ResourceManager, resource};
+use super::{Instance, Outcome, Receipt};
 use crate::account::{Accounts, Provider};
+use crate::azure::network::{Subnet, VirtualNetwork};
+use crate::azure::{AzureOperation, NETWORK_API, Resource, ResourceManager, Revision, resource};
 use crate::error::{VendorsError, sdk};
 
 // --- [NETWORKS] ------------------------------------------------------------------------
 
-pub(super) async fn observe(accounts: &Accounts<'_>, subscription: &str, group: &str, region: &str, owner: &str, existing: Option<&str>) -> Result<Option<Instance>, Error> {
+pub(super) async fn observe(accounts: &Accounts, subscription: &str, group: &str, region: &str, owner: &str, existing: Option<&str>) -> Result<Option<Instance>, VendorsError> {
     let manager = accounts.azure(owner).await?;
     let url = target(subscription, group, existing.unwrap_or(owner), None)?;
     network(manager, url, region, owner, existing.is_some()).await
 }
 
-pub(super) async fn create(accounts: &Accounts<'_>, subscription: &str, group: &str, region: &str, owner: &str, blocks: impl IntoIterator<Item = IpNet>) -> Result<Instance, Error> {
+pub(super) async fn create(
+    accounts: &Accounts,
+    subscription: &str,
+    group: &str,
+    region: &str,
+    owner: &str,
+    blocks: impl IntoIterator<Item = IpNet>,
+    attempt: Uuid,
+) -> Result<Outcome<Instance>, VendorsError> {
     let manager = accounts.azure(owner).await?;
     let url = target(subscription, group, owner, None)?;
-    let address_space = AddressSpace { address_prefixes: blocks.into_iter().map(|block| block.to_string()).collect() };
-    let body = VirtualNetwork {
-        resource: Resource {
-            location: Some(region.to_owned()),
-            tags: Some(serde_json::to_value([(env!("CARGO_PKG_NAME"), owner)].into_iter().collect::<std::collections::BTreeMap<_, _>>()).map_err(sdk(Provider::Azure, "encode network tags"))?),
-            ..Resource::default()
-        },
-        properties: Some(VirtualNetworkPropertiesFormat { address_space: Some(address_space), ..VirtualNetworkPropertiesFormat::default() }),
-        ..VirtualNetwork::default()
-    };
-    let submitted = submit(manager, url.clone(), &body).await?;
-    network(manager, url, region, owner, false).await?.ok_or_else(|| submitted.map_or_else(|| missing(owner), |operation| pending(owner, operation)))
+    let body = json!({
+        "location": region,
+        "tags": { "owner": owner, "attempt": attempt },
+        "properties": { "addressSpace": { "addressPrefixes": blocks.into_iter().map(|block| block.to_string()).collect::<Vec<_>>() } }
+    });
+    let submitted = submit(manager, url.clone(), &body, attempt).await?;
+    match submitted {
+        Some(operation) => Ok(pending(owner, operation)),
+        None => network(manager, url, region, owner, false).await?.map(Outcome::Ready).ok_or_else(|| missing(owner).unconfirmed()),
+    }
 }
 
-async fn network(manager: &ResourceManager, url: Url, region: &str, owner: &str, adopted: bool) -> Result<Option<Instance>, Error> {
+async fn network(manager: &ResourceManager, url: Url, region: &str, owner: &str, adopted: bool) -> Result<Option<Instance>, VendorsError> {
     let expected = url.path().to_owned();
-    read::<VirtualNetwork>(manager, url)
+    manager
+        .find::<Resource<VirtualNetwork>>(&url)
         .await?
         .map(|network| {
-            let id = network.resource.id.filter(|id| id.eq_ignore_ascii_case(&expected)).ok_or_else(|| missing(owner))?;
-            let properties = network.properties.ok_or_else(|| missing(owner))?;
-            let tags = network.resource.tags;
-            let current_owner = tags.as_ref().and_then(|tags| tags.get(env!("CARGO_PKG_NAME"))).and_then(serde_json::Value::as_str);
+            let id = network.id.clone().filter(|id| id.eq_ignore_ascii_case(&expected)).ok_or_else(|| missing(owner))?;
+            let properties = network.properties.as_ref().ok_or_else(|| missing(owner))?;
+            let current_owner = owned_by(&network);
             (adopted || current_owner == Some(owner)).ok_or_else(|| refuse(owner, "the matching name belongs to a different owner"))?;
-            network.resource.location.is_some_and(|current| current.eq_ignore_ascii_case(region)).ok_or_else(|| refuse(owner, "the virtual network belongs to another region"))?;
-            let ready = ready(owner, properties.provisioning_state)?;
-            let identity = properties.resource_guid.ok_or_else(|| missing(owner))?;
+            network.location.is_some_and(|current| current.eq_ignore_ascii_case(region)).ok_or_else(|| refuse(owner, "the virtual network belongs to another region"))?;
+            let ready = ready(owner, properties.provisioning_state.clone())?;
+            let identity = properties.resource_guid.clone().ok_or_else(|| missing(owner))?;
             let prefixes = properties
                 .address_space
+                .as_ref()
                 .ok_or_else(|| missing(owner))?
                 .address_prefixes
                 .iter()
                 .map(|range| range.parse())
                 .collect::<Result<_, _>>()
                 .map_err(sdk(Provider::Azure, "decode virtual network prefixes"))?;
-            Ok(Instance { id, identity, prefixes, ready })
+            Ok(Instance { id, identity, revision: network.etag, prefixes, ready })
         })
         .transpose()
 }
 
 // --- [SUBNETS] -------------------------------------------------------------------------
 
-pub(super) async fn subnet(accounts: &Accounts<'_>, subscription: &str, group: &str, parent: &str, owner: &str, existing: Option<&str>) -> Result<Option<Instance>, Error> {
+pub(super) async fn subnet(accounts: &Accounts, subscription: &str, group: &str, parent: &str, owner: &str, existing: Option<&str>) -> Result<Option<Instance>, VendorsError> {
     let manager = accounts.azure(owner).await?;
     let url = target(subscription, group, parent, Some(existing.unwrap_or(owner)))?;
     segment(manager, url, owner).await
 }
 
-pub(super) async fn create_subnet(accounts: &Accounts<'_>, subscription: &str, group: &str, parent: &str, owner: &str, block: IpNet) -> Result<Instance, Error> {
+pub(super) async fn create_subnet(accounts: &Accounts, subscription: &str, group: &str, parent: &str, owner: &str, block: IpNet, attempt: Uuid) -> Result<Outcome<Instance>, VendorsError> {
     let manager = accounts.azure(owner).await?;
     let url = target(subscription, group, parent, Some(owner))?;
-    let body = Subnet { properties: Some(SubnetPropertiesFormat { address_prefix: Some(block.to_string()), ..SubnetPropertiesFormat::default() }), ..Subnet::default() };
-    let submitted = submit(manager, url.clone(), &body).await?;
-    segment(manager, url, owner).await?.ok_or_else(|| submitted.map_or_else(|| missing(owner), |operation| pending(owner, operation)))
+    let body = json!({ "properties": { "addressPrefix": block.to_string() } });
+    let submitted = submit(manager, url.clone(), &body, attempt).await?;
+    match submitted {
+        Some(operation) => Ok(pending(owner, operation)),
+        None => segment(manager, url, owner).await?.map(Outcome::Ready).ok_or_else(|| missing(owner).unconfirmed()),
+    }
 }
 
-async fn segment(manager: &ResourceManager, url: Url, owner: &str) -> Result<Option<Instance>, Error> {
+async fn segment(manager: &ResourceManager, url: Url, owner: &str) -> Result<Option<Instance>, VendorsError> {
     let expected = url.path().to_owned();
-    read::<Subnet>(manager, url)
+    manager
+        .find::<Resource<Subnet>>(&url)
         .await?
         .map(|subnet| {
-            let id = subnet.sub_resource.id.filter(|id| id.eq_ignore_ascii_case(&expected)).ok_or_else(|| missing(owner))?;
+            let id = subnet.id.filter(|id| id.eq_ignore_ascii_case(&expected)).ok_or_else(|| missing(owner))?;
             let properties = subnet.properties.ok_or_else(|| missing(owner))?;
             let prefixes = properties
                 .address_prefix
@@ -91,19 +103,27 @@ async fn segment(manager: &ResourceManager, url: Url, owner: &str) -> Result<Opt
                 .map(|range| range.parse())
                 .collect::<Result<_, _>>()
                 .map_err(sdk(Provider::Azure, "decode subnet prefixes"))?;
-            Ok(Instance { identity: id.clone(), id, prefixes, ready: ready(owner, properties.provisioning_state)? })
+            Ok(Instance { id: id.clone(), identity: id, revision: subnet.etag, prefixes, ready: ready(owner, properties.provisioning_state)? })
         })
         .transpose()
 }
 
+pub(super) async fn retire(accounts: &Accounts, subscription: &str, group: &str, current: &Instance, parent: &str, subnet: bool, attempt: Uuid) -> Result<Option<Receipt>, VendorsError> {
+    let manager = accounts.azure(&current.id).await?;
+    let url = target(subscription, group, parent, subnet.then_some(current.id.as_str()))?;
+    let etag = current.revision.as_deref().ok_or_else(|| missing(&current.id))?;
+    let response = manager.mutate("retire the owned virtual network", Method::Delete, &url, Some(Revision::Match(etag)), Some(attempt), None::<&Value>).await?;
+    AzureOperation::from_response(&url, &response).map(|operation| operation.map(Receipt::Azure)).map_err(VendorsError::unconfirmed)
+}
+
 // --- [TRANSPORT] -----------------------------------------------------------------------
 
-fn target(subscription: &str, group: &str, network: &str, subnet: Option<&str>) -> Result<Url, Error> {
+fn target(subscription: &str, group: &str, network: &str, subnet: Option<&str>) -> Result<Url, VendorsError> {
     let network_name = name(network);
     let subnet_name = subnet.map(name);
     let mut path = vec!["resourceGroups", group, "providers", "Microsoft.Network", "virtualNetworks", network_name];
     path.extend(subnet_name.into_iter().flat_map(|name| ["subnets", name]));
-    let url = resource(subscription, &path, "2026-03-01")?;
+    let url = resource(subscription, &path, NETWORK_API)?;
     let scope = url.path();
     let parent = subnet_name.map_or(scope, |_| scope.rsplitn(3, '/').nth(2).unwrap_or(scope));
     let valid = |id: &str, expected: &str| match id {
@@ -118,45 +138,28 @@ fn target(subscription: &str, group: &str, network: &str, subnet: Option<&str>) 
 
 fn name(resource: &str) -> &str { resource.rsplit('/').next().unwrap_or(resource) }
 
-async fn submit(manager: &ResourceManager, url: Url, body: &impl Serialize) -> Result<Option<Operation>, Error> {
-    let mut request = Request::new(url.clone(), Method::Put);
-    request.set_json(body).map_err(sdk(Provider::Azure, "encode network operation"))?;
-    request.insert_header(HeaderName::from_static("if-none-match"), "*");
-    let response = manager.send(request).await.map_err(sdk(Provider::Azure, "submit the network operation"))?;
-    Operation::from_response(&url, &response).map_err(Error::from)
+async fn submit(manager: &ResourceManager, url: Url, body: &impl Serialize, attempt: Uuid) -> Result<Option<AzureOperation>, VendorsError> {
+    let response = manager.mutate("submit the network operation", Method::Put, &url, Some(Revision::New), Some(attempt), Some(body)).await?;
+    AzureOperation::from_response(&url, &response).map_err(VendorsError::unconfirmed)
 }
 
-async fn read<T: DeserializeOwned>(manager: &ResourceManager, url: Url) -> Result<Option<T>, Error> {
-    match manager.get(url).await {
-        Ok(value) => Ok(Some(value)),
-        Err(VendorsError::Sdk { source, .. }) if source.downcast_ref::<azure_core::Error>().and_then(azure_core::Error::http_status) == Some(StatusCode::NotFound) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn ready(owner: &str, state: Option<ProvisioningState>) -> Result<bool, Error> {
+fn ready(owner: &str, state: Option<PollerStatus>) -> Result<bool, VendorsError> {
     match state {
-        Some(ProvisioningState::Succeeded) => Ok(true),
-        Some(ProvisioningState::Updating) => Ok(false),
-        Some(ProvisioningState::UnknownValue(state)) if state == "Creating" => Ok(false),
+        Some(PollerStatus::Succeeded) => Ok(true),
+        Some(PollerStatus::InProgress) => Ok(false),
+        Some(PollerStatus::UnknownValue(state)) if matches!(state.as_str(), "Creating" | "Updating" | "Deleting") => Ok(false),
         Some(_) => Err(refuse(owner, "the provider reported an unhealthy provisioning state")),
         None => Err(missing(owner)),
     }
 }
 
-fn missing(resource: &str) -> Error { Error::Incomplete { provider: Provider::Azure, resource: resource.to_owned() } }
+fn owned_by<P>(resource: &Resource<P>) -> Option<&str> { resource.tag("owner").or_else(|| resource.tag("zirbana-vendors")) }
 
-fn refuse(resource: &str, reason: &'static str) -> Error { Error::Configuration { provider: Provider::Azure, resource: resource.to_owned(), reason } }
+fn missing(resource: &str) -> VendorsError { VendorsError::Incomplete { provider: Provider::Azure, resource: resource.to_owned() } }
 
-fn pending(resource: &str, operation: Operation) -> Error {
-    Error::Submitted {
-        resource: resource.to_owned(),
-        provider: Provider::Azure,
-        receipt: match operation {
-            Operation::Location(url) | Operation::Status(url) | Operation::Resource(url) => url,
-        },
-    }
-}
+fn refuse(resource: &str, reason: &'static str) -> VendorsError { VendorsError::Configuration { provider: Provider::Azure, resource: resource.to_owned(), reason } }
+
+fn pending<T>(resource: &str, operation: AzureOperation) -> Outcome<T> { Receipt::Azure(operation).pending(resource) }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 

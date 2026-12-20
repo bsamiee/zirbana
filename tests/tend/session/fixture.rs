@@ -1,0 +1,138 @@
+use core::future::pending;
+use core::num::NonZero;
+use core::time::Duration;
+use core::assert_matches;
+use std::collections::BTreeSet;
+use std::io::{self, ErrorKind};
+
+use serde_json::json;
+use tokio::io::{BufReader, duplex};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use zirbana_session::fixture::{Binding, Client, Isolation, Relay, Acquisition};
+use zirbana_session::{Label, SessionError};
+
+use super::{DEADLINE, Failure, TICK, response, send};
+
+// --- [PIPELINE] ------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn fixture_pipeline_preserves_input_order_and_releases_each_binding_on_its_own_lifetime() -> Result<(), Failure> {
+    let label = Label::try_new("catalog")?;
+    let (transport, server) = duplex(4096);
+    let fast_finished = Notify::new();
+    let (finished, mut acquired) = mpsc::unbounded_channel();
+    let (release, mut released) = mpsc::unbounded_channel();
+    let expiry = NonZero::<u64>::MIN.saturating_add(24);
+    let relay = Relay { concurrency: NonZero::<usize>::MIN.saturating_add(1), .. };
+    let drive = relay.run(server, &label, pending(), async |request: Acquisition<String>| {
+        let Acquisition { request, instance, .. } = request;
+        match request.as_str() {
+            "slow" => {
+                fast_finished.notified().await;
+                finished.send((request.clone(), instance)).map_err(io::Error::other)?;
+            }
+            "fast" => {
+                finished.send((request.clone(), instance)).map_err(io::Error::other)?;
+                fast_finished.notify_one();
+            }
+            "unavailable" => return Err(io::Error::new(ErrorKind::ResourceBusy, "catalog is restoring")),
+            _ => (),
+        }
+        Ok((request.clone(), format!("{request}.example")))
+    }, async move |resource: &mut String| release.send(resource.clone()).map_err(io::Error::other));
+
+    let consume = async {
+        let mut client = Client::attach(transport).await?;
+        assert_eq!(client.label(), &label);
+        let results = client.acquire_all::<_, String>([
+            Acquisition { ttl_ms: Some(expiry), ..Acquisition::own("slow") },
+            Acquisition::shared("unavailable"),
+            Acquisition::shared("fast"),
+            Acquisition::shared("retained"),
+        ]).await;
+        let [Ok(slow), Err(SessionError::Refused(unavailable)), Ok(fast), Ok(retained)] = results.as_slice() else {
+            return Err(io::Error::other(format!("fixture results are out of order: {results:?}")).into());
+        };
+        assert_eq!((slow.values.as_str(), unavailable.code, unavailable.message.as_str(), fast.values.as_str(), retained.values.as_str()),
+            ("slow.example", -32603, "catalog is restoring", "fast.example", "retained.example"));
+        assert_eq!(BTreeSet::from([slow.handle, fast.handle, retained.handle]).len(), 3);
+        assert_eq!([acquired.recv().await, acquired.recv().await],
+            [Some(("fast".to_owned(), Isolation::Shared)), Some(("slow".to_owned(), Isolation::Own))]);
+
+        client.release(fast.handle).await?;
+        assert_eq!(released.recv().await.as_deref(), Some("fast"));
+        assert_matches!(timeout(Duration::from_millis(expiry.get()) - TICK, released.recv()).await, Err(_));
+        assert_eq!(released.recv().await.as_deref(), Some("slow"), "the timed binding expires while the connection stays open");
+        assert_matches!(client.release(slow.handle).await, Err(SessionError::Refused(error)) if error.code == -32602 && error.data.as_deref() == Some(r#""handle""#));
+        drop(client);
+        assert_eq!(released.recv().await.as_deref(), Some("retained"));
+        Ok::<_, Failure>(())
+    };
+
+    let (outcome, ()) = timeout(DEADLINE, async { tokio::try_join!(async { Ok(drive.await) }, consume) }).await??;
+    outcome.result?;
+    assert!(outcome.unreleased.is_empty());
+    assert_matches!(released.try_recv(), Err(mpsc::error::TryRecvError::Disconnected), "each successful binding was released once");
+    Ok(())
+}
+
+// --- [CANCELLATION] --------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_recovers_a_late_allocation_and_returns_the_failed_final_release() -> Result<(), Failure> {
+    let label = Label::try_new("catalog")?;
+    let (transport, server) = duplex(4096);
+    let (started, mut allocating) = mpsc::unbounded_channel();
+    let (release, mut released) = mpsc::unbounded_channel();
+    let (lost, owner) = oneshot::channel();
+    let mut peer = BufReader::new(transport);
+    let relay = Relay { concurrency: NonZero::<usize>::MIN, .. };
+    let drive = relay.run_cancellable(server, &label, async {
+        drop(owner.await);
+        SessionError::Closed
+    }, |bytes| serde_json::from_slice::<Acquisition<String>>(bytes).map_err(|error| error.to_string()), async move |request, token: CancellationToken| {
+        if request.request.as_str() == "ledger" {
+            started.send(()).map_err(io::Error::other)?;
+            token.cancelled().await;
+        }
+        Ok((request.request.clone(), format!("{}.example", request.request)))
+    }, async move |resource: &mut String| {
+        release.send(resource.clone()).map_err(io::Error::other)?;
+        match resource.as_str() {
+            "ledger" => Err(io::Error::new(ErrorKind::ResourceBusy, "ledger database is still busy")),
+            _ => Ok(()),
+        }
+    });
+
+    let consume = async {
+        assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":0, "result":"catalog"}));
+        send(&mut peer, &json!({"jsonrpc":"2.0", "id":"allocate", "method":"fixture", "params":{"request":"ledger"}})).await?;
+        assert_eq!(allocating.recv().await, Some(()), "the request reached its driver before cancellation");
+        send(&mut peer, &json!({"jsonrpc":"2.0", "method":"$/cancel", "params":{"id":"allocate"}})).await?;
+        assert_eq!(response(&mut peer).await?, json!({"jsonrpc":"2.0", "id":"allocate", "error":{"code":-32800, "message":"Request cancelled"}}));
+        assert_eq!(released.recv().await.as_deref(), Some("ledger"), "a late successful allocation still receives compensating release");
+
+        send(&mut peer, &json!({"jsonrpc":"2.0", "id":22, "method":"fixture", "params":{"request":"dashboard"}})).await?;
+        let frame = response(&mut peer).await?;
+        assert_eq!((&frame["jsonrpc"], &frame["id"]), (&json!("2.0"), &json!(22)));
+        let Binding { handle, values }: Binding<String> = serde_json::from_value(frame["result"].clone())?;
+        assert_eq!(values, "dashboard.example");
+        lost.send(()).map_err(|()| io::Error::other("the relay stopped before the owner closed"))?;
+        Ok::<_, Failure>(handle)
+    };
+
+    let (outcome, dashboard) = timeout(DEADLINE, async { tokio::try_join!(async { Ok(drive.await) }, consume) }).await??;
+    assert_matches!(outcome.result, Err(SessionError::LeaseLost(cause)) if matches!(*cause, SessionError::Closed));
+    let attempts = [released.try_recv().map_err(io::Error::other)?, released.try_recv().map_err(io::Error::other)?];
+    assert_eq!(BTreeSet::from(attempts), BTreeSet::from(["ledger".to_owned(), "dashboard".to_owned()]));
+    assert_matches!(released.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+    let [(handle, resource, reason)] = outcome.unreleased.as_slice() else {
+        return Err(io::Error::other(format!("one allocation requires final recovery: {:?}", outcome.unreleased)).into());
+    };
+    assert_ne!(*handle, dashboard);
+    assert_eq!((resource.as_str(), reason.kind(), reason.to_string()),
+        ("ledger", ErrorKind::ResourceBusy, "ledger database is still busy".to_owned()));
+    Ok(())
+}

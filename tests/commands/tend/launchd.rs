@@ -98,27 +98,27 @@ fn tend_reports_independent_failures_and_still_retires_an_obsolete_copy() -> io:
     let log = logs.join(format!("{label}.log"));
     let third = log.with_added_extension("3");
     let blocked = log.with_added_extension("4");
+    let healthy_label = "zirbana.tools.local.healthy";
+    let healthy = logs.join(format!("{healthy_label}.log"));
     [agents.as_path(), blocked.as_path(), stale.as_path()].into_iter().try_for_each(fs_err::create_dir_all)?;
     job(&agents.join(format!("{label}.plist")), label, Some((8, Some(5))), &["/bin/cat"])?;
+    job(&agents.join(format!("{healthy_label}.plist")), healthy_label, Some((8, Some(2))), &["/bin/cat"])?;
     fs_err::write(&log, "0123456789\n")?;
     fs_err::write(&third, "third\n")?;
+    fs_err::write(&healthy, "different daemon\n")?;
     fs_err::os::unix::fs::symlink(&socket, &socket)?;
     let output = tended(home.path())?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut failures = stderr.lines();
-    let (trim, unreachable) = (failures.next().unwrap_or_default(), failures.next().unwrap_or_default());
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice(), failures.next()), (Ok(ExitCode::IoErr), b"".as_slice(), None), "{stderr}");
-    assert!(
-        trim.contains(&blocked.display().to_string())
-            && trim.contains("Is a directory")
-            && unreachable.contains(&socket.display().to_string())
-            && unreachable.contains("Too many levels of symbolic links"),
-        "{stderr}"
-    );
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::IoErr), b"".as_slice()), "{stderr}");
+    let failures = stderr.lines().collect::<Vec<_>>();
+    assert_eq!(failures.len(), 2, "{stderr}");
+    [(&blocked, "Is a directory"), (&socket, "Too many levels of symbolic links")].into_iter().for_each(|(subject, cause)| {
+        assert!(failures.iter().any(|line| line.contains(&subject.display().to_string()) && line.contains(cause)), "{stderr}");
+    });
     assert_eq!(
-        (fs_err::read_to_string(log)?, fs_err::read_to_string(third)?, fs_err::exists(stale)?),
-        ("0123456789\n".to_owned(), "third\n".to_owned(), false),
-        "failed rotation preserves both files and does not prevent independent cleanup"
+        (fs_err::read(log)?, fs_err::read(third)?, fs_err::read(&healthy)?, fs_err::read(healthy.with_added_extension("1"))?, fs_err::exists(stale)?),
+        (b"0123456789\n".to_vec(), b"third\n".to_vec(), Vec::new(), b"different daemon\n".to_vec(), false),
+        "failed rotation preserves both files while the other log rotates and the stale engine is removed"
     );
     Ok(())
 }

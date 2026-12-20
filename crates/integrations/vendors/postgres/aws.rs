@@ -9,9 +9,9 @@ use itertools::Itertools;
 use serde::Deserialize;
 
 use super::Catalog;
-use crate::capacity::aws::products;
 use crate::account::Provider;
-use crate::error::{VendorsError, sdk};
+use crate::capacity::aws::products;
+use crate::error::{VendorsError, aws_error};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -40,7 +40,7 @@ async fn hardware(region: &str, class: &str, config: &SdkConfig) -> Result<(Opti
     Ok((cpus, memory))
 }
 
-pub async fn read(region: &str, class: &str, major: Option<NonZero<u16>>, config: &SdkConfig) -> Result<Catalog, VendorsError> {
+pub(super) async fn read(region: &str, class: &str, major: Option<NonZero<u16>>, config: &SdkConfig) -> Result<Catalog, VendorsError> {
     let provider = Provider::Aws;
     let client = Client::new(config);
     let options = async {
@@ -51,7 +51,7 @@ pub async fn read(region: &str, class: &str, major: Option<NonZero<u16>>, config
                 Ok(Some(row)) if row.engine() == Some("postgres") && row.db_instance_class() == Some(class) => rows.push(row),
                 Ok(Some(_)) => {}
                 Ok(None) => break (rows, None),
-                Err(error) => break (rows, Some(sdk(provider, "list orderable PostgreSQL instances")(error))),
+                Err(error) => break (rows, Some(aws_error("list orderable PostgreSQL instances")(error))),
             }
         }
     };
@@ -85,5 +85,40 @@ pub async fn read(region: &str, class: &str, major: Option<NonZero<u16>>, config
             .map(str::to_owned),
         )
         .collect();
-    Ok(Catalog { versions, zones, storage, high_availability, replicas, memory_bytes, vcpus, unresolved })
+    Ok(Catalog { versions, zones, storage, high_availability, replicas, memory_bytes, vcpus, unresolved, ..Catalog::default() })
+}
+
+pub(super) async fn instance(region: &str, id: &str, config: &SdkConfig) -> Result<Option<super::Instance>, VendorsError> {
+    use aws_sdk_rds::error::ProvideErrorMetadata;
+
+    let client = Client::new(config);
+    let response = match client.describe_db_instances().db_instance_identifier(id).send().await {
+        Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code).is_some_and(|code| matches!(code, "DBInstanceNotFound" | "DBInstanceNotFoundFault")) => return Ok(None),
+        response => response.map_err(aws_error("observe the RDS PostgreSQL instance"))?,
+    };
+    let found = response
+        .db_instances()
+        .iter()
+        .filter(|instance| instance.db_instance_identifier() == Some(id) && instance.engine() == Some("postgres"))
+        .exactly_one()
+        .map_err(|_| super::mismatch(Provider::Aws, id, region))?;
+    let endpoints = found
+        .endpoint()
+        .and_then(|endpoint| Some(super::Endpoint { host: endpoint.address()?.to_owned(), port: u16::try_from(endpoint.port()?).ok()?, private: found.publicly_accessible().map(|public| !public) }))
+        .into_iter()
+        .collect();
+    Ok(Some(super::Instance {
+        provider: Provider::Aws,
+        resource: found.db_instance_arn().unwrap_or(id).to_owned(),
+        immutable: found.dbi_resource_id().map(str::to_owned),
+        version: found.engine_version().map(str::to_owned),
+        size: found.db_instance_class().map(str::to_owned),
+        region: region.to_owned(),
+        zone: found.availability_zone().map(str::to_owned),
+        state: found.db_instance_status().map(str::to_owned),
+        role: if found.read_replica_source_db_instance_identifier().is_some() { super::Role::Replica } else { super::Role::Primary },
+        high_availability: found.multi_az(),
+        endpoints,
+        connector: None,
+    }))
 }

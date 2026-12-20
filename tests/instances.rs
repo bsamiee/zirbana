@@ -8,8 +8,8 @@ mod variables;
 
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeSet;
 
+use itertools::Itertools;
 use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
 use zirbana_document::catalog::Member;
@@ -17,13 +17,14 @@ use zirbana_document::category::Category;
 use zirbana_document::definition::Document;
 use zirbana_document::environment::{Environment, Move};
 use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::identity::{Id, Kind, Owner};
+use zirbana_document::identity::{Id, Kind, Owner, ProcessReference};
 use zirbana_document::names::Name;
 use zirbana_document::provider::{Form, aws};
-use zirbana_plan::error::ScheduleError;
-use zirbana_plan::instances::Hosting;
+use zirbana_plan::connection::{Binding, Bindings};
+use zirbana_plan::PlanError;
 use zirbana_plan::placement::{Candidates, Placement, placed};
 use zirbana_plan::scheduling::{Evidence, Limits};
+use zirbana_plan::services::Hosting;
 
 use crate::document::{assert_refusals, checked, decode, thing};
 
@@ -36,13 +37,17 @@ enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
-    Document(#[from] zirbana_document::error::DocumentError),
+    Document(#[from] zirbana_document::definition::DocumentError),
     #[error("placement refused: {0:?}")]
     Declaration(NEVec<Refusal>),
     #[error(transparent)]
-    Schedule(#[from] ScheduleError),
+    Plan(#[from] PlanError),
+    #[error("app connections refused: {0:?}")]
+    Bindings(NEVec<PlanError>),
     #[error("the fixture requires an environment")]
     Environment,
+    #[error("the fixture requires an app")]
+    App,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -57,6 +62,8 @@ fn document(apps: &[String], fields: &str) -> String {
 
 fn app(name: &str, fields: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}}{fields}}}"#) }
 
+fn process(app: &str, name: &str) -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: format!("app:{app}").parse()?, process: name.parse()? }) }
+
 fn planned(text: &str) -> Result<Result<Vec<Placement<Candidates, Candidates>>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
     checked(text).map(|checked| checked.and_then(|document| document.environments.iter().map(|environment| placed(&document, environment)).collect()))
 }
@@ -68,7 +75,7 @@ fn observed(environment: &Environment) -> Evidence {
 
 fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, Failure> {
     let intent = placed(document, environment).map_err(Failure::Declaration)?;
-    intent.schedule(document, environment, evidence)?.solve(None).map_err(Failure::Schedule)
+    Ok(intent.schedule(document, environment, evidence)?.solve(Default::default())?)
 }
 
 fn realized(text: &str) -> Result<Placement, Failure> {
@@ -92,20 +99,35 @@ fn realized(text: &str) -> Result<Placement, Failure> {
 fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated: &str, #[case] want: &[(Option<&str>, &[&str])]) -> Result<(), Failure> {
     let needs = r#","needs":{"db":{"postgres":{}}}"#;
     let text = document(&[app("portfolio", needs), app("resize", needs)], &format!("{ONE}{stated}"));
-    let placement = realized(&text)?;
-    let got = placement
-        .resources
-        .instances
+    let definition = decode(&text)?;
+    let environment = definition.environments.first().ok_or(Failure::Environment)?;
+    let placement = solved(&definition, environment, observed(environment))?;
+    let instances = &placement.resources.instances;
+    let bindings = Bindings::new(instances);
+    let got = instances
         .iter()
         .map(|instance| {
-            let mut owners = instance.shares.iter().map(|share| share.owner.to_string()).collect::<Vec<_>>();
-            owners.sort();
-            (instance.declared().map(|id| id.name().to_string()), owners)
+            let owners = instance.shares.iter().map(|share| share.owner.to_string()).sorted_unstable().collect::<Vec<_>>();
+            (instance.declared().map(|id| id.name().as_ref()), owners)
         })
+        .sorted_unstable()
         .collect::<Vec<_>>();
-    let want = want.iter().map(|&(id, owners)| (id.map(str::to_owned), owners.iter().map(|&owner| owner.to_owned()).collect::<Vec<_>>())).collect::<Vec<_>>();
-    assert_eq!(got.iter().collect::<BTreeSet<_>>(), want.iter().collect::<BTreeSet<_>>(), "instances: {stated}");
-    assert_eq!(got.len(), want.len(), "each instance owns its serving budget");
+    let expected = want.iter().map(|&(id, owners)| (id, owners.iter().map(|&owner| owner.to_owned()).collect::<Vec<_>>())).sorted_unstable().collect::<Vec<_>>();
+    assert_eq!(got, expected, "instances: {stated}");
+
+    let bound = definition
+        .apps
+        .iter()
+        .flat_map(|app| {
+            bindings.resolve(app).map(move |(key, _, binding)| {
+                let binding = binding?;
+                let Binding::Service(service) = binding else { panic!("expected a database for {}.{key}, found {binding:?}", app.id) };
+                Ok::<_, PlanError>((format!("{}.{key}", app.id.name()), service.share.owner.to_string(), service.instance.declared().map(|id| id.name().as_ref())))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected = want.iter().flat_map(|&(id, owners)| owners.iter().map(move |&owner| (owner.to_owned(), owner.to_owned(), id))).counts();
+    assert_eq!(bound.into_iter().counts(), expected, "database consumers: {stated}");
     Ok(())
 }
 
