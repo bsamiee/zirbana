@@ -69,7 +69,7 @@ Walk the ten companies through their actual growth events. Preserve the one-defi
 
 ## Reading order
 
-Start with [product scope](BRIEF.md), [what a user writes](SHAPE.md) and [engine ownership](ARCHITECTURE.md). [Engineering decisions](STANDARD.md) and [functional Rust](functional/Rust.md) govern implementation. The subject designs distinguish current behavior from the work still required.
+Start with [product scope](BRIEF.md), [what a user writes](SHAPE.md) and [engine ownership](ARCHITECTURE.md). [Engineering decisions](STANDARD.md), [functional Rust](quality/functional-code.md) and [the Rust language reference](quality/Rust.md) govern implementation. The subject designs distinguish current behavior from the work still required.
 
 | Work | Read together |
 | --- | --- |
