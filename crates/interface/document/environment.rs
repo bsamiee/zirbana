@@ -612,15 +612,16 @@ pub(crate) fn broken<'document>(document: &'document Document, declared: &'docum
             });
             let zoneless = (!zoneless_routes.is_empty()).then(|| unhonored(within.clone(), Field::Routes, By::NoZone, &Subject::Backend));
             let (misnamed_routes, misnamed): (Vec<_>, Vec<_>) = misnamed.into_iter().unzip();
-            let zoned = addressed
+            let routes = addressed
                 .iter()
                 .map(|routed| (routed.0, address(routed)))
                 .chain(misnamed_routes.into_iter().filter_map(|route| {
                     let zone = route.zone.as_ref().or(environment.zone.as_ref())?;
                     Some((route, Subject::from(Row::Route { zone: zone.id().clone(), subdomain: route.subdomain.clone(), path: route.path.clone().filter(|path| *path != root) })))
                 }))
+                .chain(zoneless_routes.into_iter().map(|route| (route, within.clone())))
                 .collect::<Vec<_>>();
-            let edge = zoned.iter().filter_map(|(route, at)| {
+            let edge = routes.iter().filter_map(|(route, at)| {
                 let zone = route.zone.as_ref().or(environment.zone.as_ref());
                 (route.edge.is_some() && !(route.visibility == Visibility::Public && matches!(zone, Some(Zone::Cloudflare(_)))))
                     .then(|| unhonored(at.clone(), Field::Edge, By::TunnelAuthority, &within))
@@ -634,31 +635,28 @@ pub(crate) fn broken<'document>(document: &'document Document, declared: &'docum
                 },
                 Target::Identity => Ok(Some(true)),
             };
-            let unported = zoned
-                .iter()
-                .filter_map(|(route, at)| match target_port(at.clone(), &route.target) {
-                    Ok(Some(true) | None) => None,
-                    Ok(Some(false)) => Some(unhonored(at.clone(), Field::Target, By::Port, &within)),
-                    Err(refused) => Some(refused),
-                })
-                .chain(zoneless_routes.into_iter().filter_map(|route| target_port(within.clone(), &route.target).err()));
-            let directories =
-                addressed.iter().filter(|(route, _)| matches!(route.target, Target::Identity)).map(|(route, target)| ((route.visibility, &target.fqdn), target)).collect::<BTreeMap<_, _>>();
-            let hosts = repeated(addressed.iter().map(|routed| ((routed.0.visibility, &routed.1.fqdn), address(routed))));
-            let claimed = hosts.into_iter().filter_map(|(host, by)| {
-                directories.get(&host).map(|target| {
-                    let subject = Row::Route { zone: target.zone.clone(), subdomain: target.subdomain.clone(), path: None };
-                    Refusal::Duplicate { subject: subject.into(), by }
-                })
+            let unported = routes.iter().filter_map(|(route, at)| match target_port(at.clone(), &route.target) {
+                Ok(Some(true) | None) => None,
+                Ok(Some(false)) => Some(unhonored(at.clone(), Field::Target, By::Port, &within)),
+                Err(refused) => Some(refused),
             });
-            let paths = zoned.iter().filter(|(route, _)| route.path.as_ref().is_some_and(HttpPath::has_query)).map(|(_, at)| unhonored(at.clone(), Field::RoutePath, By::RouteQuery, &within));
+            let directories = addressed
+                .iter()
+                .filter(|(route, _)| matches!(route.target, Target::Identity))
+                .rev()
+                .map(|routed| ((routed.0.visibility, &routed.1.fqdn), routed))
+                .collect::<BTreeMap<_, _>>();
+            let hosts = repeated(addressed.iter().map(|routed| ((routed.0.visibility, &routed.1.fqdn), address(routed))));
+            let claimed = hosts.into_iter().filter_map(|(host, by)| directories.get(&host).map(|routed| Refusal::Duplicate { subject: address(routed), by }));
+            let paths = routes.iter().filter(|(route, _)| route.path.as_ref().is_some_and(HttpPath::has_query)).map(|(_, at)| unhonored(at.clone(), Field::RoutePath, By::RouteQuery, &within));
             let route_faults = zoneless.into_iter().chain(misnamed).chain(edge).chain(unported).chain(claimed).chain(paths).collect::<Vec<_>>();
             let overlapping_routes =
                 grouped::<_, _, Vec<_>>(addressed.iter().map(|routed| ((routed.0.visibility, &routed.1.fqdn, routed.0.path.as_ref().filter(|path| **path != root)), [address(routed)])))
-                    .into_values()
-                    .filter_map(|subjects| match subjects.as_slice() {
-                        [subject, _, ..] => Some(Refusal::Duplicate { subject: subject.clone(), by: NEBTreeSet::new(within.clone()) }),
+                    .into_iter()
+                    .filter_map(|((visibility, fqdn, _), subjects)| match subjects.as_slice() {
                         [] | [_] => None,
+                        _ if directories.contains_key(&(visibility, fqdn)) => duplicates(subjects, within.clone()).next(),
+                        [subject, ..] => Some(Refusal::Duplicate { subject: subject.clone(), by: NEBTreeSet::new(within.clone()) }),
                     });
             let rows = duplicates(environment.instances.iter().map(|instance| &instance.id), within.clone())
                 .chain(duplicates(environment.place.iter().map(|row| Subject::from(Row::Place { thing: row.thing.clone() })), within.clone()))
