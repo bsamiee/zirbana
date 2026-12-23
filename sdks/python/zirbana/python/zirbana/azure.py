@@ -15,8 +15,8 @@ def flexible_server(*, credential: str | None | EllipsisType = ..., region: str,
 def virtual_network(subscription: str, resource_group: str, region: str, /, *, credential: str | None | EllipsisType = ..., existing: str | None | EllipsisType = ...) -> zirbana.NetworkProviderAzureVirtualNetwork:
     return zirbana.values.written({"azure.virtualNetwork": {"subscription": subscription, "resourceGroup": resource_group, "region": region, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {})}})
 
-def vm(resource_group: str, image: zirbana.AzureVmImage, network_interface: str, user: zirbana.UserName, /, *, private: bool | None = None) -> zirbana.ServerAzureVm:
-    return zirbana.values.written({"azure.vm": {"resourceGroup": resource_group, "image": image, "networkInterface": network_interface, "user": user, **({"private": private} if not (private is None) else {})}})
+def vm(resource_group: str, image: zirbana.AzureVmImage, user: zirbana.UserName, /, *, network_interface: str | None | EllipsisType = ..., private: bool | None = None) -> zirbana.ServerAzureVm:
+    return zirbana.values.written({"azure.vm": {"resourceGroup": resource_group, "image": image, "user": user, **({"networkInterface": network_interface} if not (isinstance(network_interface, EllipsisType)) else {}), **({"private": private} if not (private is None) else {})}})
 
 def dns(domain: str, /, *, credential: str | None | EllipsisType = ..., resource_group: str, subscription: str) -> zirbana.ZoneAzureDns:
     """A public Azure DNS zone in its subscription and resource group.

@@ -22,6 +22,8 @@ use crate::{addresses, disks};
 
 pub(crate) const OWNER_TAG: &str = "owner";
 
+const INTERFACE_API: &str = "2022-11-01";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MACHINES]
@@ -119,7 +121,7 @@ impl Machines {
     pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Receipt, ProviderError> {
         let &CreateRequest { name, owner, network, .. } = request;
         let url = self.owned_url(launch, owner)?;
-        self.check_interface(&launch.network_interface, network).await?;
+        let interfaces = self.interfaces(launch, owner, network).await?;
         let image = match &launch.image {
             Image::Id(id) => json!({ "id": id }),
             Image::Marketplace { publisher, offer, sku, version } => json!({ "publisher": publisher, "offer": offer, "sku": sku, "version": version }),
@@ -129,9 +131,7 @@ impl Machines {
             "tags": { (OWNER_TAG): owner, "Name": name },
             "properties": {
                 "hardwareProfile": { "vmSize": self.size },
-                "networkProfile": {
-                    "networkInterfaces": [{ "id": launch.network_interface, "properties": { "primary": true, "deleteOption": "Detach" } }]
-                },
+                "networkProfile": interfaces,
                 "storageProfile": { "imageReference": image, "osDisk": { "name": format!("boot-{}", owner.simple()), "createOption": "FromImage", "deleteOption": "Detach" } },
                 "osProfile": {
                     "computerName": machine_name(owner),
@@ -299,14 +299,18 @@ impl Machines {
         require_owner(&url, owner, &found)?;
         let storage = self.check_disks(machine, retention, &found).await?;
         let properties = found.properties.as_ref();
-        let keeps_interfaces = properties
-            .and_then(|properties| properties.network_profile.as_ref())
-            .is_some_and(|profile| profile.network_interfaces.iter().all(|interface| interface.properties.as_ref().and_then(|settings| settings.delete_option.as_deref()) == Some("Detach")));
-        (properties.and_then(VirtualMachine::power_state) == Some("deallocated") && has_retention(storage, retention) && keeps_interfaces).ok_or_else(|| {
-            ProviderError::sdk(Provider::Azure, "delete the virtual machine")(format!(
-                "{id} must be deallocated with its disks configured for {retention:?} and its network interfaces detached on deletion"
-            ))
-        })?;
+        (properties.and_then(VirtualMachine::power_state) == Some("deallocated") && has_retention(storage, retention))
+            .ok_or_else(|| ProviderError::sdk(Provider::Azure, "delete the virtual machine")(format!("{id} must be deallocated with its disks configured for {retention:?}")))?;
+        let attached = properties.and_then(|properties| properties.network_profile.as_ref()).map_or(&[][..], |profile| &profile.network_interfaces);
+        let deleted = attached.iter().filter(|interface| interface.properties.as_ref().and_then(|settings| settings.delete_option.as_deref()) == Some("Delete"));
+        related(
+            "read the network interfaces deleted with the virtual machine",
+            deleted.map(async |interface| {
+                let held = self.interface(interface.id.as_deref().unwrap_or_default()).await?;
+                (tagged_owner(&held) == Some(owner)).ok_or_else(|| ProviderError::configuration(Provider::Azure, id, "deleting it would delete a network interface of another owner"))
+            }),
+        )
+        .await?;
         let response = self.client.mutate("delete the deallocated virtual machine", Method::Delete, &url, found.etag.as_deref().map(Revision::Match), Some(request), None::<&Value>).await?;
         submitted(id, &url, &url, &response, false)
     }
@@ -333,6 +337,37 @@ impl Machines {
 
     async fn interface(&self, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> {
         self.client.get(identified_url(&self.location.subscription, id, "Microsoft.Network", "networkInterfaces", NETWORK_API)?).await
+    }
+
+    async fn interfaces(&self, launch: &Launch, owner: Uuid, network: Option<&NetworkAttachment>) -> Result<Value, ProviderError> {
+        match (&launch.network_interface, network) {
+            (Some(id), network) => {
+                self.check_interface(id, network).await?;
+                Ok(json!({ "networkInterfaces": [{ "id": id, "properties": { "primary": true, "deleteOption": "Detach" } }] }))
+            }
+            (None, Some(network)) => {
+                let tags = json!({ (OWNER_TAG): owner });
+                let mut address = json!({ "name": "primary", "properties": { "primary": true, "subnet": { "id": network.subnet } } });
+                if let (false, Some(settings)) = (launch.private, address.pointer_mut("/properties").and_then(Value::as_object_mut)) {
+                    let public = json!({
+                        "name": format!("address-{}", owner.simple()),
+                        "tags": tags,
+                        "sku": { "name": "Standard", "tier": "Regional" },
+                        "properties": { "deleteOption": "Delete", "publicIPAllocationMethod": "Static" }
+                    });
+                    settings.insert("publicIPAddressConfiguration".to_owned(), public);
+                }
+                Ok(json!({
+                    "networkApiVersion": INTERFACE_API,
+                    "networkInterfaceConfigurations": [{
+                        "name": format!("interface-{}", owner.simple()),
+                        "tags": tags,
+                        "properties": { "primary": true, "deleteOption": "Delete", "enableIPForwarding": network.ip_forwarding, "ipConfigurations": [address] }
+                    }]
+                }))
+            }
+            (None, None) => Err(ProviderError::configuration(Provider::Azure, machine_name(owner), "a virtual machine needs a network, or the ID of a network interface")),
+        }
     }
 
     async fn check_interface(&self, id: &str, network: Option<&NetworkAttachment>) -> Result<(), ProviderError> {
@@ -398,7 +433,8 @@ impl Machines {
 pub struct Launch {
     pub resource_group: String,
     pub image: Image,
-    pub network_interface: String,
+    pub network_interface: Option<String>,
+    pub private: bool,
     pub user: String,
 }
 

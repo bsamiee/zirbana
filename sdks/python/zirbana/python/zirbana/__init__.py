@@ -146,11 +146,11 @@ class AzureFlexibleServer(TypedDict):
     """The Flexible Server SKU tier."""
 
 class AzureLaunch(TypedDict):
-    """Provision a virtual machine with a caller-selected image and network interface."""
+    """Provision a virtual machine with a caller-selected image."""
 
     image: AzureVmImage
-    networkInterface: str
-    """The ARM resource ID of an existing network interface."""
+    networkInterface: NotRequired[str | None]
+    """The ARM resource ID of an existing network interface. Omit it to create one in the machine's network."""
     private: NotRequired[bool]
     resourceGroup: str
     user: UserName

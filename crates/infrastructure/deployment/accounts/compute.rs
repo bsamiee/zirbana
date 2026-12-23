@@ -222,6 +222,7 @@ pub(crate) fn launch(server: &Server) -> Option<Launch> {
                 Image::Marketplace { publisher, offer, sku, version } => azure::Image::Marketplace { publisher: publisher.clone(), offer: offer.clone(), sku: sku.clone(), version: version.clone() },
             },
             network_interface: spec.network_interface.clone(),
+            private: spec.private,
             user: spec.user.to_string(),
         })),
         Server::Compute(spec) => Some(Launch::Google(google::Launch {
