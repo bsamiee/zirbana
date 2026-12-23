@@ -101,10 +101,11 @@ jobs:
               if: ${{ github.ref == 'refs/heads/main' }}
               uses: Mic92/niks3-action@v1.12.0
               timeout-minutes: *net
+              env:
+                  NODE_OPTIONS: --network-family-autoselection-attempt-timeout=10000
               with:
                   server-url: ${{ steps.nix.outputs.upload-url }}
                   skip-push: "true"
-                  cache-config-retries: "6"
             - name: Log in to GHCR
               timeout-minutes: *net
               env: &ghcr
