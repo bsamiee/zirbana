@@ -28,7 +28,7 @@ use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::checkout;
 use crate::plan::{Mode, local_daemons, local_resources};
 use crate::record::Record;
-use crate::rollout::{LocalApply, applied_services, holding_project};
+use crate::rollout::{applied_services, holding_project};
 use crate::services::Services;
 use crate::worker::{Maintenance, routes};
 use crate::{DeploymentError, Exchange};
@@ -141,7 +141,7 @@ pub(crate) async fn started(
         let label = LeaseKey::try_new(&project.name).expect("a project's text");
         let session = held(&host.home, &host.engine, &label).await?;
         let holding = holding_project(home, &project).await?;
-        let (record, replaced) = Box::pin(applied_services((&docker, &daemon), (document, host), (containers, instances), &services, LocalApply::Session, bound)).await?;
+        let (record, replaced) = Box::pin(applied_services((&docker, &daemon), (document, host), (containers, instances), &services, None, bound)).await?;
         Ok::<_, DeploymentError>(((docker, daemon, holding), session, record, replaced))
     }))
     .await

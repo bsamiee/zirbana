@@ -1,4 +1,3 @@
-use core::error::Error;
 use core::fmt;
 use core::num::NonZero;
 use core::ops::Range;
@@ -10,8 +9,8 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use jiff::civil::Date;
-use serde::{Serialize, Serializer};
-use serde_with::{SerializeAs, serde_as};
+use serde::Serialize;
+use serde_with::serde_as;
 use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
@@ -24,6 +23,7 @@ use crate::accounts::{AccountError, Accounts, BillingScope};
 use crate::host::Host;
 use crate::inventory::access_inputs;
 use crate::plan::Target;
+use crate::report::outcomes::Outcome;
 
 #[derive(Debug, Serialize)]
 pub struct Report<'document> {
@@ -35,18 +35,12 @@ pub struct Report<'document> {
     pub billing: Option<Billing<'document>>,
 }
 
-struct ErrorReport;
-
-impl<E: Error> SerializeAs<E> for ErrorReport {
-    fn serialize_as<S: Serializer>(error: &E, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&std::error::Report::new(error)) }
-}
-
 #[serde_as]
 #[derive(Debug, Serialize)]
 pub struct Quote<'document> {
     pub machines: Vec<&'document Name>,
     pub account: Option<&'document VariableName>,
-    #[serde_as(serialize_as = "Result<_, ErrorReport>")]
+    #[serde_as(serialize_as = "Outcome")]
     pub evidence: Result<Option<Offer>, AccountError>,
 }
 
@@ -62,7 +56,7 @@ pub struct Billing<'document> {
 pub struct Account<'document> {
     pub scope: BillingScope<'document>,
     pub environment_machines: Vec<&'document Name>,
-    #[serde_as(serialize_as = "Result<_, ErrorReport>")]
+    #[serde_as(serialize_as = "Outcome")]
     pub evidence: Result<Statement, AccountError>,
 }
 

@@ -22,7 +22,7 @@ use zirbana_machine::facts::storage::Filesystem;
 use zirbana_placement::resources::Run;
 use zirbana_placement::scheduling::Limits;
 
-use crate::application::process::process_name;
+use crate::application::container::process_name;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::{DeploymentError, DriverError};
 

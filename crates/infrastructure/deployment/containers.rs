@@ -1,7 +1,9 @@
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, Supervision};
@@ -13,15 +15,15 @@ use zirbana_docker::containers::health::{Check, unchecked};
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::images::ImageReference;
 use zirbana_docker::networks::HOST_ALIAS;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Gateway, Label, Project};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Gateway, Host, Label, Project};
 use zirbana_registry::PinnedImage;
+use zirbana_ssh::forwarding::Forward;
 
 use crate::DeploymentError;
 use crate::ownership::NAMESPACE;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
 pub fn pinned(image: &ImageDigest) -> PinnedImage { PinnedImage::new(&image.reference, image.digest.clone(), None) }
 
 pub fn declared(
@@ -40,7 +42,7 @@ pub fn declared(
     spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])
 }
 
-pub fn spec<I>(
+pub(crate) fn spec<I>(
     project: &Project,
     container: &Container<Supervision<Start, Restart, NonZero<u16>>, (), I>,
     base: ContainerCreateBody,
@@ -51,7 +53,11 @@ pub fn spec<I>(
     let Container { id, image: _, command, env, lifetime, keep, port: _, logs, on: () } = container;
     let Supervision { start, restart, attempts, ready, stop: Stop { signal, within: stop } } = keep;
     let name = project.container_name(id.name());
-    let probe = ready.as_ref().map_or_else(|| Ok(Default::default()), |ready| readiness(ready).ok_or_else(|| unsupported_readiness(id.name())))?;
+    let probe = match ready {
+        None => Default::default(),
+        Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into() },
+        Some(Ready::Notify) => return Err(DeploymentError::Unsupported { target: id.name().clone(), reason: "a container cannot announce readiness through `notify`".to_owned() }),
+    };
     let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();
     let mut host = base.host_config.unwrap_or_default();
     let gateway = match gateway {
@@ -91,19 +97,10 @@ pub fn spec<I>(
     Ok(ContainerSpec { project: project.clone(), name, identity: id.to_string(), image: image.clone(), body, started: matches!(start, Start::Boot), probe, .. })
 }
 
-#[must_use]
 pub fn expiry(lifetime: Lifetime) -> Option<zirbana_docker::expiry::Lifetime> {
     match lifetime {
         Lifetime::Expiring { time, renew } => Some(zirbana_docker::expiry::Lifetime { time: *time.as_ref(), renews_on_activity: renew.is_some() }),
         Lifetime::Ephemeral | Lifetime::Stable => None,
-    }
-}
-
-#[must_use]
-pub fn readiness(ready: &Ready<NonZero<u16>>) -> Option<zirbana_docker::containers::health::Probe> {
-    match ready {
-        Ready::Notify => None,
-        Ready::Probe { probe, within } => Some(zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into() }),
     }
 }
 
@@ -127,6 +124,20 @@ pub(crate) async fn write_file(docker: &Docker, container: &str, path: &str, (ui
     docker.replace_file(container, File { path, uid, gid, content, .. }).await
 }
 
-fn unsupported_readiness(name: &zirbana::names::Name) -> DeploymentError {
-    DeploymentError::Unsupported { target: name.clone(), reason: "a container cannot announce readiness through `notify`".to_owned() }
+pub(crate) async fn with_loopback<T, E>(docker: &Docker, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E>
+where E: From<DockerError> {
+    let forward = match docker.host() {
+        Host::Ssh(connection) => Some(connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, port.get())).into()).await.map_err(DockerError::from)?),
+        _ => None,
+    };
+    let result = run(forward.as_ref().map_or(port, Forward::port)).await;
+    let closed = OptionFuture::from(forward.map(Forward::close)).await.transpose().map_err(DockerError::from);
+    match (result, closed) {
+        (result, Ok(_)) => result,
+        (Ok(_), Err(error)) => Err(error.into()),
+        (Err(error), Err(close)) => {
+            tracing::warn!(%close, "could not close the forwarded port");
+            Err(error)
+        }
+    }
 }

@@ -29,12 +29,12 @@ use zirbana_state::environment::StateBasis;
 
 use self::local::{Effects, effects, observed};
 use crate::accounts::credentials::app_variable;
+use crate::application::container::ProcessSettings;
 use crate::application::image::BuildInput;
-use crate::application::process::{ProcessSettings, settings};
 use crate::inventory::Inventory;
-use crate::services::SchemaInputs;
-use crate::services::definitions::readiness;
-use crate::services::queues::{queue_definitions, roles};
+use crate::services::postgres::queues::{queue_definitions, roles};
+use crate::services::postgres::schemas::SchemaInputs;
+use crate::services::readiness;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -289,7 +289,7 @@ impl Plan {
         if let Scope::Named { basis, source_tree, schemas, .. } = &mut self.scope {
             *basis = state;
             *source_tree = input.map(|source| source.identity().0);
-            *schemas = definitions.digests().map(|(instance, owner, digest)| Schema { instance: instance.clone(), owner: owner.clone(), digest: digest.to_owned() }).collect();
+            *schemas = definitions.digests().map(|(instance, owner, digest)| Schema { instance: instance.clone(), owner: owner.clone(), digest }).collect();
         }
     }
 
@@ -301,7 +301,7 @@ impl Plan {
         }
     }
 
-    pub(crate) fn execute_local(&mut self, operations: &crate::services::Operations) {
+    pub(crate) fn execute_local(&mut self, operations: &crate::services::ports::Operations) {
         if let Scope::Local { apply, .. } = &mut self.scope {
             apply.executing(operations);
         }
@@ -317,7 +317,7 @@ impl Plan {
                 let processes = app
                     .processes()
                     .map(|(name, process)| {
-                        let (ProcessSettings { port, published, ready, entry }, unavailable) = match settings(app, (name, process)) {
+                        let (ProcessSettings { port, published, ready, entry }, unavailable) = match ProcessSettings::new(app, (name, process)) {
                             Ok(settings) => (settings, None),
                             Err(error) => (ProcessSettings { port: app.serving_port(process), published: None, entry: None, ready: None }, Some(error.to_string())),
                         };
@@ -621,3 +621,4 @@ fn owned(share: &Share, postgres: bool) -> Owned {
 
 mod display;
 pub mod local;
+pub(crate) mod outcomes;

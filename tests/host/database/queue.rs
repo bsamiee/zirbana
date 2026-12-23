@@ -1,7 +1,5 @@
 use core::error::Error;
-use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use serde_json::json;
@@ -11,26 +9,20 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::service::ServiceKind;
-use zirbana_deployment::host::SYSTEM;
-use zirbana_deployment::record::CredentialKind;
-use zirbana_deployment::services::postgres::DatabaseRequest;
-use zirbana_deployment::services::queues::{QueueRequest, queue_definitions, roles};
-use zirbana_deployment::shares::{self, DatabasePlan, SharePlan, ShareRequests};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{InitialPosition, Outcome, Poll, Postgres, WorkerEvent};
-use zirbana_placement::connection::Bindings;
+use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_placement::resources::resolved;
-use zirbana_placement::services::{ShareKind, spelled};
 use zirbana_postgres::Endpoints;
 
-use super::server::{begun, login, options, sqlstate};
+use super::server::{login, options, sqlstate};
 use super::worker::relay;
+use crate::support::services::{LocalServices, credential, endpoints};
 
 #[tokio::test]
 async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_destination() -> Result<(), Box<dyn Error>> {
-    let document = json!({
+    let mut document = json!({
         "schema": env!("CARGO_PKG_VERSION"), "backend": "upload-receipts",
         "apps": [
             {
@@ -41,44 +33,19 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
             {"id":"app:notify", "source":{"node":{"folder":"./apps/notify"}}, "needs":{"uploads":{"queue":{"name":"uploads", "retention":"3d"}}}}
         ]
     });
-    let resources = resolved(&zirbana::project::Project::from_json(document.to_string().as_bytes())?.into_document(), SYSTEM).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-    let transfers = Bindings::new(&resources.instances).transfer_counts();
-    let databases = resources
-        .instances
-        .iter()
-        .flat_map(|instance| &instance.shares)
-        .filter_map(|share| match &share.kind {
-            ShareKind::Database { queues, streams, .. } => {
-                let (rows, replicas) = queue_definitions(queues, streams);
-                Some((&share.owner, spelled(&share.owner, ServiceKind::RelationalDatabase), rows, replicas))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let asks = databases.iter().flat_map(|(_, name, rows, _)| [name.clone(), engine_role(name, EngineRole::Reader)].into_iter().chain(roles(name, rows))).map(|role| (role, CredentialKind::Login));
-    let case = begun("host-queue", [], asks.collect()).await?;
-    let address = case.address()?;
-    let wanted = databases
-        .iter()
-        .map(|(owner, spelling, definitions, producers)| {
-            let queues = QueueRequest { definitions, relay_targets: transfers.get(owner).copied().unwrap_or_default(), producers };
-            DatabaseRequest { queues, ..DatabaseRequest::new(owner, spelling, const { &BTreeSet::new() }, const { &BTreeMap::new() }, None, 1) }
-        })
-        .collect::<Vec<_>>();
-    let plan = async |wanted| {
-        shares::plan(ShareRequests::Postgres(wanted), &case.docker, &case.project, &case.instance, &case.held, NonZero::<usize>::MIN).await.map_err(|errors| io::Error::other(format!("{errors:?}")))
-    };
-    let first = plan(wanted.clone()).await?;
-    let created = shares::apply(&case.docker, &case.project, &case.instance, &case.held, &first).await.map_err(|errors| io::Error::other(format!("{errors:?}")))?;
-    assert_eq!(created, ["api_db", "api_events", "media_inbox"].map(str::to_owned).into());
-    assert_eq!(plan(wanted).await?, SharePlan::Databases(DatabasePlan::default()));
+    let case = LocalServices::new("host-queue").await?;
+    document["backend"] = json!(case.backend);
+    case.apply_document(&document).await?;
+    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let address = endpoints(&held)?;
+    let password = |role: &str| credential(&held, role, Generated::Password);
 
-    let open = async |role, database| -> Result<sqlx::PgConnection, Box<dyn Error>> { Ok(login(address.server, role, case.credential(role)?, database).await?) };
+    let open = async |role, database| -> Result<sqlx::PgConnection, Box<dyn Error>> { Ok(login(address.server, role, password(role)?, database).await?) };
     let work = async |database, connections| -> Result<(OutboxRelay, Postgres), Box<dyn Error>> {
         let role = engine_role(database, EngineRole::Mover);
-        let password = case.credential(&role)?;
-        let pool = PgPoolOptions::new().max_connections(connections).connect_with(options(address.server, &role, password, database)).await?;
-        Ok((OutboxRelay::new(Endpoints { administrator: &role, superuser: false, password, ..address }.options(database)?, Schema::default()), Postgres::new(pool, Schema::default())))
+        let secret = password(&role)?;
+        let pool = PgPoolOptions::new().max_connections(connections).connect_with(options(address.server, &role, secret, database)).await?;
+        Ok((OutboxRelay::new(Endpoints { administrator: &role, superuser: false, password: secret, ..address }.options(database)?, Schema::default()), Postgres::new(pool, Schema::default())))
     };
     let ((source_relay, source), (destination_relay, home), (stream_relay, log)) = (work("api_db", 1).await?, work("media_inbox", 2).await?, work("api_events", 1).await?);
     let mut api = open("api_db", "api_db").await?;
@@ -150,7 +117,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     assert_eq!(messages, [(admitted, 31), (committed, 17)]);
     let senders = sqlx::query_scalar::<_, Vec<String>>("SELECT senders FROM jobs.queue WHERE name = 'uploads'").fetch_one(&mut media).await?;
     assert_eq!(senders, ["notify_uploads"]);
-    let events = PgPoolOptions::new().max_connections(1).connect_with(options(address.server, "api_events", case.credential("api_events")?, "api_events")).await?;
+    let events = PgPoolOptions::new().max_connections(1).connect_with(options(address.server, "api_events", password("api_events")?, "api_events")).await?;
     let reader = Postgres::new(events.clone(), Schema::default()).stream("api_events".to_owned(), "api/notifications".to_owned(), InitialPosition::Start, Default::default());
     let WorkerEvent::Work(entry) = timeout(Duration::from_secs(5), reader.poll(Poll { slots: 1 })).await?? else {
         return Err(io::Error::other("the event stream supplied no entry").into());
@@ -167,5 +134,5 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     api.close().await?;
     media.close().await?;
     tokio::join!(source.pool().close(), home.pool().close(), log.pool().close(), events.close());
-    Ok(case.cleanup.closed().await?)
+    Ok(case.closed().await?)
 }

@@ -15,7 +15,7 @@ use zirbana_machine::Machine;
 use zirbana_placement::services::Instance;
 use zirbana_service_manager::{Schedule, ScheduledService, Scope, ServiceId};
 
-use super::{Backups, Database, databases, postgres, repository, saved, unrecorded};
+use super::{Backups, Database, databases, postgres, repository, saved};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
@@ -26,6 +26,7 @@ use crate::machines::bootstrap::{destination, engine_path};
 use crate::machines::daemons::{manager, service_name};
 use crate::ownership::project;
 use crate::record::Record;
+use crate::services::ServiceTarget;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -112,12 +113,12 @@ pub async fn run(lifetime: &mut Run, encoded: &str) -> Result<Backups, Deploymen
             let storage = repository((&backend, &environment), &bucket, &accounts).await?;
             let project = project(&backend, &environment);
             let archived = saved(databases, &storage, Some(policy), async |database| {
-                let stored = record.instances.get(&database.instance).ok_or_else(|| unrecorded(database))?;
+                let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
                 let subject = database.subject();
                 let newest = storage.list(Some(&subject)).await?.first().map(|archive| archive.id);
                 let next = Hash::hash(&serde_json::to_vec(&(&subject, newest))?);
                 let id = Builder::from_custom_bytes(*next.first_chunk().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?).into_uuid();
-                let (captured, file) = Box::pin(postgres::capture(&docker, &project, database, stored, None, deadline)).await?;
+                let (captured, file) = Box::pin(postgres::capture(target, &database.name, deadline)).await?;
                 captured.portable()?;
                 storage.discard_unfinished(&subject, id).await?;
                 Ok(storage.save(&subject, id, &captured, file.path(), file.as_file().metadata()?.len()).await?)

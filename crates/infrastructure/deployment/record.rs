@@ -22,6 +22,7 @@ use zirbana::reference::{Id, Kind, Owner};
 use zirbana::route::Route;
 use zirbana::service::ServiceKind;
 use zirbana_compute::machines::Receipt;
+use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Member, requirements};
 use zirbana_placement::postgres::Installation;
 use zirbana_state::environment::Exposed;
@@ -91,6 +92,10 @@ pub struct Record {
 }
 
 impl Record {
+    pub(crate) fn stored<'record>(&'record self, name: &'record Name) -> Result<InstanceRecord<'record>, PlanError> {
+        self.instances.get(name).map(|instance| InstanceRecord { name, instance }).ok_or_else(|| PlanError::unrecorded(name))
+    }
+
     pub(crate) fn place<'part>(mut self, placed: impl IntoIterator<Item = &'part zirbana_placement::services::Instance>) -> Result<Self, RecordError> {
         let placed = placed.into_iter().collect::<Vec<_>>();
         let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref()?))).collect::<BTreeMap<_, _>>();
@@ -170,6 +175,24 @@ impl Instance {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InstanceRecord<'record> {
+    pub(crate) name: &'record Name,
+    pub(crate) instance: &'record Instance,
+}
+
+impl<'record> InstanceRecord<'record> {
+    pub(crate) fn port(self, port: NonZero<u16>) -> Result<NonZero<u16>, RecordError> { self.instance.ports.get(&port).copied().ok_or_else(|| self.missing(format!("loopback port for port {port}"))) }
+
+    pub(crate) fn secret(self, word: Generated) -> Result<&'record SecretString, RecordError> { self.instance.secrets.get(&word).ok_or_else(|| self.missing(word.to_string())) }
+
+    pub(crate) fn credential(self, share: &str, word: Generated) -> Result<&'record SecretString, RecordError> {
+        self.instance.share_secret(share, word).ok_or_else(|| self.missing(format!("{word} of `{share}`")))
+    }
+
+    fn missing(self, field: String) -> RecordError { RecordError::Missing { instance: self.name.clone(), field } }
 }
 
 #[serde_as]

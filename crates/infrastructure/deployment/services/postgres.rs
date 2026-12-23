@@ -1,49 +1,50 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
 
 use bollard::models::ExecConfig;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, NonEmptyIterator};
+use procfs_core::FromBufRead;
+use procfs_core::process::{LimitValue, Limits as ProcessLimits};
 use secrecy::SecretString;
+use strum::VariantArray;
 use zirbana::app::process::Ready;
-use zirbana::reference::Owner;
-use zirbana::resource::postgres::{Limits, SchemaRisk, Setting};
+use zirbana::errors::{Site, Subject};
+use zirbana::names::Name;
+use zirbana::reference::{Kind, Owner};
+use zirbana::resource::postgres::{Extension, InvalidSettings, Limits, Setting};
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::projects::Observation;
-use zirbana_docker::{ContainerSpec, Docker};
-use zirbana_placement::catalog::{Member, major};
-use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_postgres::configuration::{SettingChanges, SettingsFile};
-use zirbana_postgres::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
+use zirbana_placement::PlanError;
+use zirbana_placement::catalog::Generated;
+use zirbana_placement::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
+use zirbana_postgres::connection::MAINTENANCE_SETTINGS;
+use zirbana_postgres::databases::{ApplyError, ChangeOutcome, ChangeTarget, DatabaseChange, DatabaseRefusal, ServerPlan, ServerSpec};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::schema::definition::DeclaredSchema;
-use zirbana_postgres::schema::hazards::HazardKind;
-use zirbana_postgres::tools::ToolSession;
-use zirbana_postgres::{DatabaseSpec, Endpoints};
+use zirbana_postgres::schema::Comparison;
+use zirbana_postgres::server::LiveState;
+use zirbana_postgres::{DatabaseSpec, Endpoints, Server, pgbouncer};
 
-use self::tools::PostgresTools;
-use super::queues::QueueRequest;
-use crate::DriverError;
-use crate::containers::{read_file, write_file};
-use crate::services::definitions::ServiceDefinition;
-use crate::services::definitions::postgres::{USER, VOLUME};
+use self::definition::{LIMITS, USER};
+use self::queues::{QueueChange, QueueRequest, SCHEMA};
+use self::schemas::SchemaInput;
+use super::containers::ServiceContainer;
+use super::{ContainerRequest, Service, ServiceShares, ServiceTarget, ShareRequest, raised};
+use crate::containers::write_file;
+use crate::record::{Instance, InstanceRecord};
+use crate::{DeploymentError, DriverError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub(crate) mod configuration;
+pub(crate) mod definition;
+pub(crate) mod queues;
+pub(crate) mod schemas;
 pub(crate) mod tools;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const CONFIG: &str = "/etc/zirbana.conf";
-
-const SETTINGS_FILE: SettingsFile<'static> = SettingsFile { revision_setting: "zirbana.revision" };
-
-const SOCKETS: &str = "/var/run/postgresql";
 
 const SERVER_SETTINGS: [(&str, &str); MAINTENANCE_SETTINGS.len() + 1] = {
     let mut settings = [("session_preload_libraries", ""); MAINTENANCE_SETTINGS.len() + 1];
@@ -54,112 +55,55 @@ const SERVER_SETTINGS: [(&str, &str); MAINTENANCE_SETTINGS.len() + 1] = {
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct DatabaseRequest<'request> {
-    pub owner: &'request Owner,
-    pub spelling: &'request str,
-    pub roles: RoleNames,
-    pub extensions: BTreeMap<String, Option<String>>,
-    pub settings: BTreeMap<String, String>,
-    pub files: Option<&'request BTreeMap<PathBuf, Vec<u8>>>,
-    pub allowed_hazards: BTreeSet<HazardKind>,
-    pub lock_timeout: Option<Duration>,
-    pub replicas: usize,
-    pub limits: Limits,
-    pub queues: QueueRequest<'request>,
+#[derive(Debug)]
+pub(crate) struct DatabaseRequest<'request> {
+    pub(crate) owner: &'request Owner,
+    pub(crate) spelling: &'request str,
+    pub(crate) roles: RoleNames,
+    pub(crate) extensions: BTreeMap<String, Option<String>>,
+    pub(crate) settings: BTreeMap<String, String>,
+    pub(crate) limits: Limits,
+    pub(crate) replicas: usize,
+    pub(crate) schema: Option<&'request SchemaInput>,
+    pub(crate) queues: &'request QueueRequest,
 }
 
 impl<'request> DatabaseRequest<'request> {
-    #[must_use]
-    pub fn new(
-        owner: &'request Owner,
-        spelling: &'request str,
-        declared_extensions: &BTreeSet<zirbana::resource::postgres::Extension>,
-        declared_settings: &BTreeMap<String, Setting>,
-        schema: Option<(&'request BTreeMap<PathBuf, Vec<u8>>, &BTreeSet<SchemaRisk>)>,
-        replicas: usize,
-    ) -> Self {
-        let allowed_hazards = schema.iter().flat_map(|(_, allowed)| *allowed).copied().map(hazard_kind).collect();
-        Self {
-            owner,
-            spelling,
-            roles: role_names(spelling),
-            extensions: extensions(declared_extensions),
-            settings: settings(declared_settings),
-            files: schema.map(|(files, _)| files),
-            allowed_hazards,
-            lock_timeout: None,
-            replicas,
-            limits: Limits { .. },
-            queues: QueueRequest::NONE,
-        }
+    pub(crate) fn new((owner, spelling): (&'request Owner, &'request str), (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits, replicas: usize) -> Self {
+        const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), relay_targets: 0, producers: BTreeMap::new() };
+        let (extensions, settings) = (requested_extensions(extensions), written(settings));
+        Self { owner, spelling, roles: role_names(spelling), extensions, settings, limits, replicas, schema: None, queues: NO_QUEUES }
     }
 
     pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
-        let Limits { reserved_connections, temp_file_percent } = self.limits;
-        let schema = self.files.map(|files| DeclaredSchema { files, allowed_hazards: &self.allowed_hazards, .. });
-        let schema = schema.map(|declared| DeclaredSchema { lock_timeout: self.lock_timeout.unwrap_or(declared.lock_timeout), ..declared });
-        DatabaseSpec { name: self.spelling, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema, replicas: self.replicas, reserved_connections, temp_file_percent }
+        let Self { spelling, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, schema, .. } = self;
+        DatabaseSpec {
+            name: spelling,
+            roles,
+            extensions,
+            settings,
+            schema: schema.map(SchemaInput::declared),
+            replicas: *replicas,
+            reserved_connections: *reserved_connections,
+            temp_file_percent: *temp_file_percent,
+        }
     }
 }
 
-pub(crate) struct Reload {
-    name: String,
-    id: String,
-    bytes: Vec<u8>,
-    was_loaded: bool,
-    password: SecretString,
-    drain: Option<NonZero<u16>>,
-}
+pub(super) struct Postgres;
 
-#[derive(Debug, thiserror::Error)]
-#[error("could not restore the PostgreSQL configuration for `{unit}`: {rollback}")]
-struct ConfigurationRollback {
-    unit: String,
-    source: DriverError,
-    rollback: DriverError,
-}
+impl Service for Postgres {
+    fn containers(&self, request: ContainerRequest<'_>) -> NEVec<ServiceContainer> { definition::containers(request) }
 
-impl Reload {
-    pub(super) async fn apply(self, docker: &Docker) -> Result<(), DriverError> {
-        let Self { name, id, bytes, was_loaded, password, drain } = self;
-        let reconnect = async || {
-            OptionFuture::from(drain.map(|port| {
-                crate::shares::with_pooler(docker, port, &password, async |local, credential| Ok::<_, DriverError>(zirbana_postgres::pgbouncer::reconnect(local, credential, None).await?))
-            }))
-            .await
-            .transpose()
-            .map(drop)
-        };
-        let active = docker.api().inspect_container(&name, None).await?;
-        let current = active.id.ok_or_else(|| io::Error::other(format!("missing PostgreSQL container identity for {name}")))?;
-        let previous = read_file(docker, &current, CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing {CONFIG} for {name}")))?;
-        if current != id {
-            let loaded = SETTINGS_FILE.is_loaded(session(&PostgresTools::running(docker, &current), &password)).await?;
-            (previous == bytes && loaded).then_some(()).ok_or_else(|| io::Error::other(format!("replacement PostgreSQL container {current} does not hold the planned configuration of {name}")))?;
-            return reconnect().await;
-        }
-        write_file(docker, &id, CONFIG, USER, &bytes).await?;
-        let source = match reload(docker, &id, &password).await {
-            Ok(()) => match reconnect().await {
-                result @ Ok(()) => return result,
-                Err(source) if !was_loaded => return Err(source),
-                Err(source) => source,
-            },
-            Err(source) => source,
-        };
-        if previous == bytes {
-            return Err(source);
-        }
-        let rollback = async {
-            write_file(docker, &id, CONFIG, USER, &previous).await?;
-            reload(docker, &id, &password).await
-        }
-        .await;
-        match rollback {
-            Ok(()) => Err(source),
-            Err(rollback) => Err(io::Error::other(ConfigurationRollback { unit: name, source, rollback }).into()),
-        }
+    fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { [PORT, POOLER_PORT].map(|port| (port, definition::ready(port))).into() }
+
+    async fn reconcile(
+        &self,
+        target: ServiceTarget<'_>,
+        shares: ServiceShares<'_>,
+        before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
+    ) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+        reconcile(target, &shares.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>(), before).await
     }
 }
 
@@ -172,137 +116,207 @@ pub(crate) fn role_names(database: &str) -> RoleNames {
     RoleNames { writer: database.to_owned(), reader, owner, additional: vec![relay] }
 }
 
-pub(crate) fn extensions(declared: &BTreeSet<zirbana::resource::postgres::Extension>) -> BTreeMap<String, Option<String>> {
+pub(crate) fn requested_extensions(declared: &BTreeSet<Extension>) -> BTreeMap<String, Option<String>> {
     declared.iter().map(|extension| (extension.name().to_owned(), extension.version().map(str::to_owned))).collect()
 }
 
-pub(crate) fn settings(declared: &BTreeMap<String, Setting>) -> BTreeMap<String, String> { declared.iter().map(|(name, value)| (name.clone(), value.to_string())).collect() }
+pub(crate) fn written(settings: &BTreeMap<String, Setting>) -> BTreeMap<String, String> { settings.iter().map(|(name, value)| (name.clone(), value.to_string())).collect() }
 
-pub(crate) const fn hazard_kind(risk: SchemaRisk) -> HazardKind {
-    match risk {
-        SchemaRisk::DropSchema => HazardKind::DropSchema,
-        SchemaRisk::DropTable => HazardKind::DropTable,
-        SchemaRisk::DropColumn => HazardKind::DropColumn,
-        SchemaRisk::DropSequence => HazardKind::DropSequence,
-        SchemaRisk::DropType => HazardKind::DropType,
-        SchemaRisk::AlterColumnType => HazardKind::AlterColumnType,
-        SchemaRisk::RestartSequence => HazardKind::RestartSequence,
-    }
-}
+pub(crate) fn invalid(instance: &Name) -> impl Fn(InvalidSettings) -> DeploymentError { move |source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() } }
 
-// --- [CONFIGURATION]
-
-const fn session<'session>(tools: &'session PostgresTools<'session>, password: &'session SecretString) -> ToolSession<'session, PostgresTools<'session>> {
-    ToolSession { settings: &SERVER_SETTINGS, ..tools.administrator(SOCKETS, ADMINISTRATOR, password) }
-}
-
-pub(crate) async fn changes(docker: &Docker, id: &str, password: &SecretString, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<SettingChanges, DriverError> {
-    SETTINGS_FILE.plan(session(&PostgresTools::running(docker, id), password), desired, expected).await
-}
-
-async fn reload(docker: &Docker, id: &str, password: &SecretString) -> Result<(), DriverError> {
-    SETTINGS_FILE.reload(session(&PostgresTools::running(docker, id), password), Duration::from(Ready::within())).await
-}
-
-pub(crate) fn argument() -> String { format!("config_file={CONFIG}") }
-
-pub(crate) fn access() -> Upload {
+fn upload(path: &str, bytes: Vec<u8>) -> Upload {
     let (uid, gid) = USER;
-    let release = major(Member::Postgres);
-    let rules = format!("include {VOLUME}/{release}/docker/pg_hba.conf\nhost all all all scram-sha-256\n");
-    Upload { path: "/etc/zirbana_hba.conf".to_owned(), uid, gid, bytes: rules.into_bytes().into(), .. }
+    Upload { path: path.to_owned(), uid, gid, bytes: bytes.into(), .. }
 }
 
-pub(crate) fn upload(bytes: Vec<u8>) -> Upload {
-    let (uid, gid) = USER;
-    Upload { path: CONFIG.to_owned(), uid, gid, bytes: bytes.into(), .. }
+// --- [SERVERS]
+
+pub(crate) const fn server(endpoints: Endpoints<'_>, concurrency: NonZero<usize>) -> Server<'_> { Server { endpoints, owner: "zirbana", reserved_schemas: &[SCHEMA], concurrency } }
+
+pub(crate) fn endpoints(stored: InstanceRecord<'_>) -> Result<Endpoints<'_>, RecordError> {
+    Ok(Endpoints { server: stored.port(PORT)?, pooler: Some(stored.port(POOLER_PORT)?), password: stored.secret(Generated::Password)?, .. })
 }
 
-pub(super) fn startup(server: &mut ServiceDefinition) {
-    let hba = access();
-    server.command.extend(["-c".to_owned(), argument(), "-c".to_owned(), format!("hba_file={}", hba.path)]);
-    server.uploads.push(hba);
+pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> BTreeMap<String, RoleNames> {
+    let names = desired.iter().map(|request| request.spelling).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
+    let generated = names.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
+    names.into_iter().filter(|name| !generated.contains(*name)).map(|name| (name.to_owned(), role_names(name))).collect()
 }
 
-fn file(settings: &BTreeMap<String, String>) -> Vec<u8> {
-    let release = major(Member::Postgres);
-    SETTINGS_FILE.render(&format!("{VOLUME}/{release}/docker/postgresql.conf"), settings)
+pub(crate) fn passwords(record: &Instance) -> BTreeMap<String, &SecretString> {
+    record.shares.keys().filter_map(|role| Some((role.clone(), record.share_secret(role, Generated::Password)?))).collect()
 }
 
-fn command(database: &str, query: &str) -> ExecConfig {
-    let words = ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", query];
-    let options = SERVER_SETTINGS.iter().format_with(" ", |(name, value), out| out(&format_args!("-c {name}={value}")));
-    ExecConfig { cmd: Some(words.map(str::to_owned).into()), env: Some(vec![format!("PGOPTIONS={options}")]), ..ExecConfig::default() }
-}
-
-pub(super) async fn database_identity(docker: &Docker, unit: &str, database: &str) -> Result<zirbana_state::journal::DatabaseIdentity, DriverError> {
-    let query = "SELECT json_build_object('cluster', (pg_control_system()).system_identifier, 'oid', oid::bigint) FROM pg_database WHERE datname = current_database()";
-    let result = docker.output(unit, command(database, query)).await?;
-    Ok(zirbana::decoding::read(&result).map_err(io::Error::other)?)
-}
-
-fn identity(unit: &str, expected: Option<u64>, actual: u64) -> Result<(), DriverError> {
-    match expected {
-        Some(previous) if previous != actual => Err(io::Error::other(format!("PostgreSQL {unit} holds cluster {actual}, expected {previous}")).into()),
-        _ => Ok(()),
-    }
-}
-
-pub(super) async fn system(docker: &Docker, unit: &str, expected: Option<u64>) -> Result<u64, DriverError> {
-    let bytes = docker.output(unit, command("postgres", "SELECT (pg_control_system()).system_identifier")).await?;
-    let actual = zirbana::decoding::read(&bytes).map_err(io::Error::other)?;
-    identity(unit, expected, actual)?;
-    Ok(actual)
-}
-
-pub(super) async fn configure(
-    docker: &Docker,
-    groups: &mut [NEVec<ContainerSpec>],
-    observed: &mut Observation,
-    mut servers: BTreeMap<String, (BTreeMap<String, String>, Option<u64>, Endpoints<'_>)>,
-    bound: NonZero<usize>,
-) -> Result<Vec<Reload>, NEVec<DriverError>> {
-    let existing = observed.containers.iter().filter_map(|held| Some((held.name.as_deref()?.trim_start_matches('/'), held))).collect::<BTreeMap<_, _>>();
-    let managed = groups.iter_mut().filter_map(|group| {
-        let row = group.first_mut();
-        let (desired, expected, pooler) = servers.remove(&row.name)?;
-        let bytes = file(&desired);
-        row.uploads.push(upload(bytes.clone()));
-        let held = existing.get(row.name.as_str()).filter(|held| expected.is_some() || row.differences(held).is_ok_and(|differences| differences.is_empty()))?;
-        Some((
-            &row.name,
-            held.id.as_ref()?,
-            held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true)),
-            desired,
-            expected,
-            bytes,
-            pooler,
-        ))
+pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desired: &[DatabaseRequest<'_>]) -> PlanError {
+    let refusals = refusals.nonempty_iter().map(|refusal| {
+        let (database, field, reason) = match refusal {
+            DatabaseRefusal::Connections { database, available } => (database, "limits", format!("`{instance}` leaves {available} connections to every replica of it")),
+            DatabaseRefusal::SchemaManagement { database } => (database, "structure", "the database already took another folder".to_owned()),
+            DatabaseRefusal::SchemaFile { database, path } => (database, "structure", format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())),
+        };
+        let owner = desired.iter().find(|request| request.spelling == database).map(|request| Subject::Owner(request.owner.clone()));
+        Site::from(owner.unwrap_or_else(|| Subject::Thing { kind: Kind::Instance, name: instance.clone() })).keys(&["postgres", field]).refuse(reason)
     });
-    let (observations, failures): (Vec<_>, Vec<_>) = stream::iter(managed)
-        .map(async |(name, id, running, desired, expected, bytes, pooler)| {
-            if !running {
-                return Ok((Some(id.clone()), None));
+    PlanError::Refused(refusals.collect())
+}
+
+pub(crate) fn failures(applied: BTreeMap<ChangeTarget<'_>, ChangeOutcome<'_>>) -> impl Iterator<Item = DriverError> {
+    applied.into_values().filter_map(|outcome| match outcome.failure {
+        Some(ApplyError::Failed(error)) => Some(DriverError::from(error)),
+        Some(ApplyError::Blocked { .. }) | None => None,
+    })
+}
+
+fn created<'change>(changes: impl IntoIterator<Item = &'change DatabaseChange>) -> BTreeSet<String> {
+    let databases = changes.into_iter().filter_map(|change| match change {
+        DatabaseChange::CreateDatabase { database, .. } => Some(database.clone()),
+        _ => None,
+    });
+    databases.collect()
+}
+
+// --- [RECONCILIATION]
+
+pub(crate) async fn reconcile(
+    target: ServiceTarget<'_>,
+    desired: &[DatabaseRequest<'_>],
+    before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
+) -> Result<(BTreeSet<String>, Vec<DriverError>), DeploymentError> {
+    let (plan, work, mut refused) = match review(target, desired).await {
+        Ok(reviewed) => reviewed,
+        Err(failures) => return Ok((BTreeSet::new(), failures.into_iter().collect())),
+    };
+    before(&created(&plan.changes)).await?;
+    let (created, failed) = apply(target, &plan, &work).await?;
+    refused.extend(failed);
+    Ok((created, refused))
+}
+
+async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> Result<(ServerPlan, Vec<QueueChange>, Vec<DriverError>), NEVec<DriverError>> {
+    let ServiceTarget { stored, bound, .. } = target;
+    let server = server(endpoints(stored).map_err(DriverError::from)?, bound);
+    let (open_files, free_bytes) = tokio::join!(open_files(target), free_bytes(target));
+    let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
+    let logins = queues::logins(desired);
+    let recorded = recorded_roles(desired, stored.instance);
+    let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded, open_files: Some(open_files?), free_bytes };
+    let observed = server.observe(&spec, &passwords(stored.instance)).await.map_err(raised)?;
+    let mut planned = spec.plan(&observed, bound).map_err(|refusals| DriverError::from(refused(&refusals, stored.name, desired)))?;
+    let changing = planned
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            DatabaseChange::GrantPrivileges { database, .. }
+            | DatabaseChange::AlterOwner { database, .. }
+            | DatabaseChange::UpdateExtensions { database, .. }
+            | DatabaseChange::Configure { database, .. } => Some(database.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let comparing = stream::iter(core::mem::take(&mut planned.changes)).map(|change| compared(target, &server, (&observed, &changing), change)).buffered(bound.get()).collect::<Vec<_>>();
+    let (changes, mut errors): (Vec<_>, Vec<_>) = comparing.await.into_iter().partition_result();
+    let queueing = stream::iter(desired)
+        .map(async |request| queues::plan(&server, request, observed.databases.contains_key(request.spelling)).await.map_err(|source| (request.spelling.to_owned(), source)))
+        .buffered(bound.get())
+        .collect::<Vec<_>>();
+    let (work, unread): (Vec<_>, Vec<_>) = queueing.await.into_iter().partition_result();
+    errors.extend(unread);
+    let rejected = errors.iter().map(|(database, _)| database.as_str()).collect::<BTreeSet<_>>();
+    let excluded = rejected.iter().flat_map(|&database| role_names(database).iter().map(str::to_owned).collect::<Vec<_>>()).collect::<BTreeSet<_>>();
+    planned.changes.extend(changes.into_iter().flatten().filter(|change| match change.target() {
+        ChangeTarget::Database(database) => !rejected.contains(database),
+        ChangeTarget::Role(role) => !excluded.contains(role),
+    }));
+    planned.pooler_limits = planned.pooler_limits.filter(|_| rejected.is_empty());
+    let work = work.into_iter().flatten().filter(|change| !rejected.contains(change.database())).collect();
+    Ok((planned, work, errors.into_iter().map(|(_, source)| source).collect()))
+}
+
+async fn open_files(target: ServiceTarget<'_>) -> Result<u64, DriverError> {
+    let command = r#"for executable in /proc/[0-9]*/exe; do
+case "$(readlink "$executable")" in
+    */pgbouncer|*/pgbouncer\ \(deleted\)) exec cat "${executable%/*}/limits";;
+esac
+done
+printf '%s\n' 'PgBouncer is not running' >&2
+exit 1"#;
+    let config = ExecConfig { cmd: Some(["sh", "-c", command].map(str::to_owned).into()), ..ExecConfig::default() };
+    let limits = target.docker.output(&target.container(Some(POOLER))?, config).await?;
+    let limits = ProcessLimits::from_buf_read(limits.as_slice()).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(match limits.max_open_files.soft_limit {
+        LimitValue::Value(limit) => limit,
+        LimitValue::Unlimited => u64::MAX,
+    })
+}
+
+async fn free_bytes(target: ServiceTarget<'_>) -> Option<u64> {
+    let command = ["sh", "-c", r#"stat -f -c '%a %S' "$PGDATA""#].map(str::to_owned);
+    let config = ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() };
+    let measured = target.docker.output(&target.container(None).ok()?, config).await.ok()?;
+    let (available, block) = core::str::from_utf8(&measured).ok()?.split_ascii_whitespace().next_tuple()?;
+    available.parse::<u64>().ok()?.checked_mul(block.parse().ok()?)
+}
+
+async fn compared(
+    target: ServiceTarget<'_>,
+    server: &Server<'_>,
+    (observed, changing): (&LiveState, &BTreeSet<String>),
+    change: DatabaseChange,
+) -> Result<Option<DatabaseChange>, (String, DriverError)> {
+    let DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout } = change else { return Ok(Some(change)) };
+    let Some(found) = observed.databases.get(&database).filter(|_| !changing.contains(&database)) else {
+        return Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout }));
+    };
+    match schemas::plan(target, (&database, &roles.owner), server.endpoints.password, (&files, &allowed_hazards)).await {
+        Ok(plans) if plans.is_empty() && found.schema.digest() == Some(&digest) => Ok(None),
+        Ok(plans) => Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Planned(plans), digest, lock_timeout })),
+        Err(source) => Err((database, source)),
+    }
+}
+
+async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }: &ServerPlan, work: &[QueueChange]) -> Result<(BTreeSet<String>, Vec<DriverError>), DriverError> {
+    let ServiceTarget { docker, stored, bound, .. } = target;
+    let server = server(endpoints(stored)?, bound);
+    let applied = server.apply(changes, &|role| stored.instance.share_secret(role, Generated::Password)).await;
+    let is_ready = |target: ChangeTarget<'_>| applied.get(&target).is_none_or(|outcome| outcome.failure.is_none());
+    let ready_work = work.iter().filter(|change| is_ready(ChangeTarget::Database(change.database())) && change.required_role().is_none_or(|role| is_ready(ChangeTarget::Role(role))));
+    let queued = stream::iter(zirbana::errors::grouped::<_, _, Vec<_>>(ready_work.map(|change| (change.database(), [change]))))
+        .map(async |(_, group)| {
+            for change in group {
+                queues::apply(&server, change, |role| stored.credential(role, Generated::Password)).await?;
             }
-            let changes = changes(docker, id, pooler.password, &desired, expected).await?;
-            let restart = !changes.restart.is_empty();
-            let reload = (!restart && (!changes.loaded || !changes.reload.is_empty())).then(|| {
-                let drain = pooler.pooler.filter(|_| !changes.reconnect.is_empty());
-                Reload { name: name.clone(), id: id.clone(), bytes, was_loaded: changes.loaded, password: pooler.password.clone(), drain }
-            });
-            Ok::<_, DriverError>((restart.then(|| id.clone()), reload))
+            Ok::<_, DriverError>(())
         })
         .buffered(bound.get())
         .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .partition_result();
-    NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
-    Ok(observations
-        .into_iter()
-        .filter_map(|(restart, reload)| {
-            observed.pending_restart.extend(restart);
-            reload
+        .await;
+    let declared = changes.iter().filter_map(|change| match change {
+        DatabaseChange::ApplySchema { database, roles, schema, digest, lock_timeout } if is_ready(ChangeTarget::Database(database)) => Some((database, roles, schema, digest, *lock_timeout)),
+        _ => None,
+    });
+    let structured = stream::iter(declared)
+        .map(async |(database, roles, wanted, digest, lock_timeout)| {
+            let password = stored.credential(&roles.owner, Generated::Password)?;
+            let compared;
+            let plans = match wanted {
+                Comparison::Planned(plans) => plans,
+                Comparison::Deferred { files, allowed_hazards } => {
+                    compared = schemas::plan(target, (database, &roles.owner), server.endpoints.password, (files, allowed_hazards)).await?;
+                    &compared
+                }
+            };
+            schemas::apply(target, database, (&roles.owner, password), plans, lock_timeout).await?;
+            Ok::<_, DriverError>(server.record_schema_digest(database, roles, digest).await?)
         })
-        .collect())
+        .buffered(bound.get())
+        .collect::<Vec<_>>()
+        .await;
+    let pooled = OptionFuture::from(pooler_limits.as_ref().map(async |limits| {
+        write_file(docker, &target.container(Some(POOLER))?, LIMITS, USER, limits.to_string().as_bytes()).await?;
+        Ok(pgbouncer::reload(stored.port(POOLER_PORT)?, server.endpoints.password, limits).await?)
+    }))
+    .await;
+    let created = created(applied.values().flat_map(|outcome| outcome.completed.iter().copied()));
+    let settled = queued.into_iter().chain(structured).chain(pooled).filter_map(Result::err);
+    Ok((created, failures(applied).chain(settled).collect()))
 }

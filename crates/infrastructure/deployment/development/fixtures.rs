@@ -1,7 +1,8 @@
-use core::num::{NonZero, ParseIntError};
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{io, slice};
 
 use futures::future::OptionFuture;
@@ -18,35 +19,42 @@ use zirbana::reference::Owner;
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
 use zirbana::service::ServiceKind;
-use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::name_of;
+use zirbana_docker::containers::ports::{bindings, published};
 use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::projects::removal::Scope;
+use zirbana_docker::projects::{self, removal};
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::Access;
-use zirbana_leases::Isolation;
+use zirbana_leases::{Isolation, LeaseRequest};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, Member, Requirements, instance, ports, requirements};
+use zirbana_placement::catalog::{Generated, Member, instance, ports, requirements};
 use zirbana_placement::connection::{Connection, outputs};
 use zirbana_placement::postgres::{EngineRole, Installation, POOLER, engine_role};
+use zirbana_postgres::Server;
 use zirbana_postgres::schema::definition::read;
 use zirbana_postgres::template_databases::{CloneSpec, TemplateState, template_name};
 
+use crate::containers::pinned;
 use crate::host::lock;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
-use crate::record::{CredentialKind, Instance, Record, ShareCredentials, assign_ports, draw, draw_credentials};
-use crate::services::assembly::{Formed, PartLifetime, parts};
-use crate::services::definitions::postgres::{PASSWORD, configure};
-use crate::services::definitions::{ServiceMode, services};
-use crate::services::postgres::{DatabaseRequest, role_names, settings};
-use crate::services::{Operations, apply_with_ports};
-use crate::shares::{postgres_address, postgres_server, reconcile_databases, review_databases};
-use crate::{DeploymentError, containers, ownership};
+use crate::record::{self, CredentialKind, InstanceRecord, Record, assign_ports, draw, draw_credentials};
+use crate::services::containers::{ServiceInstance, ServiceLifetime, specs};
+use crate::services::ports::{Operations, apply_with_ports};
+use crate::services::postgres::definition::PASSWORD;
+use crate::services::postgres::schemas::SchemaInput;
+use crate::services::postgres::{self, DatabaseRequest, endpoints, role_names, written};
+use crate::services::{ServiceMode, ServiceTarget, service_containers};
+use crate::{DeploymentError, ownership};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const SERVICE: (ServiceKind, Member) = (ServiceKind::RelationalDatabase, Member::Postgres);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct Lease {
+pub(crate) struct Lease {
     allocation: Option<Allocation>,
     docker: Docker,
     runtime: Handle,
@@ -56,36 +64,29 @@ pub struct Lease {
 #[derive(Debug)]
 enum Allocation {
     Server(Project),
-    Database { copy: String, instance: Name, server: Instance },
+    Database { copy: String, instance: Name, server: record::Instance },
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Lease {
-    pub async fn acquire(
+    pub(crate) async fn acquire(
         docker: &Docker,
         home: EngineHome<'_>,
-        owner: &zirbana_docker::projects::Owner,
+        owner: &projects::Owner,
         root: &Path,
-        asked: zirbana_leases::LeaseRequest<Request>,
+        asked: LeaseRequest<Request>,
         bound: NonZero<usize>,
     ) -> Result<(Self, Vec<(Property, SecretString)>), DeploymentError> {
         let runtime = Handle::try_current().map_err(io::Error::other)?;
         let postgres = match &asked.request {
-            Request::Postgres(postgres) => Ok(postgres),
-            other => Err(DeploymentError::Unfixed { category: ServiceKind::from(other) }),
-        }?;
-        let (category, member) = (ServiceKind::RelationalDatabase, Member::Postgres);
-        let (instance, machine) = (instance(category), requirements(category, member).ok_or(DeploymentError::Formless { category, member })?);
-        let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| {
-            let folder = root.join(&*structure.folder);
-            read(&folder).await.map_err(DeploymentError::from)
-        }))
-        .await
-        .transpose()?;
-        let database = template_name(&serde_jcs::to_vec(&asked.request)?, files.as_ref());
-        let installation =
-            Installation::requested([(database.as_str(), &postgres.extensions)]).map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
+            Request::Postgres(postgres) => postgres,
+            other => return Err(DeploymentError::Unfixed { category: ServiceKind::from(other) }),
+        };
+        let (category, member) = SERVICE;
+        let instance = instance(category);
+        let schema = OptionFuture::from(postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| (Arc::new(files), structure)))).await.transpose()?;
+        let database = template_name(&serde_jcs::to_vec(&asked.request)?, schema.as_ref().map(|(files, _)| &**files));
+        let schema = schema.map(|(files, structure)| SchemaInput::new(files, structure));
+        let installation = Installation::requested([(database.as_str(), &postgres.extensions)]).map_err(postgres::invalid(&instance))?;
         let dedicated = matches!(asked.instance, Isolation::Exclusive) || installation.dedicated();
         let scope = match dedicated {
             true => Some(format!("{:032x}", UnwrapErr(SysRng).random::<u128>())),
@@ -94,71 +95,55 @@ impl Lease {
         };
         let project = ownership::fixture(owner.clone(), scope.as_deref());
         let guarding = OptionFuture::from((!dedicated).then(|| lock(home.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
-        let unrecorded = || PlanError::unrecorded(&instance);
         let reader = engine_role(&database, EngineRole::Reader);
         let provisioned = async |server| {
             let owner = Owner::Backend { name: literal!(Name, "fixture") };
-            let migrator = files.as_ref().map(|_| engine_role(&database, EngineRole::Migrator));
+            let migrator = schema.as_ref().map(|_| engine_role(&database, EngineRole::Migrator));
             let logins = [database.as_str(), reader.as_str()].into_iter().chain(migrator.as_deref()).map(|role| (role, CredentialKind::Login));
             let mut record = draw_credentials(Record { instances: BTreeMap::from([(instance.clone(), server)]) }, &instance, logins, UnwrapErr(SysRng));
-            let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
-            let schema = files.as_ref().zip(postgres.structure.as_ref()).map(|(files, structure)| (files, &structure.allow));
-            let request = DatabaseRequest { limits: postgres.limits, ..DatabaseRequest::new(&owner, &database, &postgres.extensions, &postgres.settings, schema, 1) };
-            let (changes, failures) = review_databases(docker, &project, &instance, stored, &[request], bound).await?;
-            NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
-            let (_, rejected) = reconcile_databases(docker, &project, &instance, stored, &changes, bound).await?;
-            NEVec::try_from_vec(rejected).map_or(Ok(()), Err)?;
-            record.instances.remove(&instance).ok_or_else(|| DeploymentError::from(unrecorded()))
+            let request = DatabaseRequest { schema: schema.as_ref(), ..DatabaseRequest::new((&owner, &database), (&postgres.extensions, &postgres.settings), postgres.limits, 1) };
+            let target = ServiceTarget { docker, project: &project, stored: record.stored(&instance)?, bound };
+            let (_, failures) = postgres::reconcile(target, &[request], async |_| Ok(())).await?;
+            NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
+            record.instances.remove(&instance).ok_or_else(|| DeploymentError::from(PlanError::unrecorded(&instance)))
         };
         let mut lease = Self { allocation: None, docker: docker.clone(), runtime, bound };
         let prepared = async {
-            let server = Box::pin(fixture_server(docker, (&project, owner, &instance), (category, member, machine), &installation, bound, dedicated.then_some(&mut lease.allocation))).await?;
+            let server = Box::pin(fixture_server(docker, (&project, owner, &instance), &installation, bound, dedicated.then_some(&mut lease.allocation))).await?;
             if dedicated {
                 let server = provisioned(server).await?;
-                let login = |role| match server.shares.get(role) {
-                    Some(ShareCredentials::Login { password }) => Ok(password),
-                    _ => Err(unrecorded()),
-                };
-                let connection = Connection::Database { spelling: &database, password: login(database.as_str())?, reader: login(reader.as_str())? };
-                Ok(outputs(connection, category, &instance, member, &server.ports)?)
-            } else {
-                let origin = postgres_server(postgres_address(&instance, &server)?, bound);
-                let template = origin.template_state(&database).await?;
-                let server = match template {
-                    TemplateState::Ready => server,
-                    TemplateState::Absent | TemplateState::Incomplete => {
-                        OptionFuture::from((template == TemplateState::Incomplete).then(|| origin.drop_incomplete_template(&database))).await.transpose()?;
-                        let server = provisioned(server).await?;
-                        postgres_server(postgres_address(&instance, &server)?, bound).mark_template(&database).await?;
-                        server
-                    }
-                };
-                drop(guarding);
-                let clones = postgres_server(postgres_address(&instance, &server)?, bound);
-                let copy = format!("{database}_{}", clones.next_clone_number().await?);
-                let mut random = UnwrapErr(SysRng);
-                let (password, reader_password) = (draw(Generated::Password, &mut random), draw(Generated::Password, &mut random));
-                let connection = Connection::Database { spelling: &copy, password: &password, reader: &reader_password };
-                let values = outputs(connection, category, &instance, member, &server.ports)?;
-                lease.allocation = Some(Allocation::Database { copy: copy.clone(), instance: instance.clone(), server: server.clone() });
-                let clone = CloneSpec {
-                    database: &copy,
-                    roles: &role_names(&copy),
-                    writer_password: &password,
-                    reader_password: &reader_password,
-                    template: &database,
-                    template_roles: &role_names(&database),
-                    settings: &settings(&postgres.settings),
-                };
-                let result = clones.clone_database(clone).await;
-                match result {
-                    Ok(()) => Ok(values),
-                    Err(failure) => {
-                        lease.allocation = None;
-                        Err(failure.into())
-                    }
-                }
+                let stored = InstanceRecord { name: &instance, instance: &server };
+                let connection = Connection::Database { spelling: &database, password: stored.credential(&database, Generated::Password)?, reader: stored.credential(&reader, Generated::Password)? };
+                return Ok(outputs(connection, category, &instance, member, &server.ports)?);
             }
+            let server = match connect(&instance, &server, bound)?.template_state(&database).await? {
+                TemplateState::Ready => server,
+                incomplete @ (TemplateState::Absent | TemplateState::Incomplete) => {
+                    if incomplete == TemplateState::Incomplete {
+                        connect(&instance, &server, bound)?.drop_incomplete_template(&database).await?;
+                    }
+                    let server = provisioned(server).await?;
+                    connect(&instance, &server, bound)?.mark_template(&database).await?;
+                    server
+                }
+            };
+            drop(guarding);
+            let clones = connect(&instance, &server, bound)?;
+            let copy = format!("{database}_{}", clones.next_clone_number().await?);
+            let [password, reader_password] = [(); 2].map(|()| draw(Generated::Password, &mut UnwrapErr(SysRng)));
+            let values = outputs(Connection::Database { spelling: &copy, password: &password, reader: &reader_password }, category, &instance, member, &server.ports)?;
+            lease.allocation = Some(Allocation::Database { copy: copy.clone(), instance: instance.clone(), server: server.clone() });
+            let clone = CloneSpec {
+                database: &copy,
+                roles: &role_names(&copy),
+                writer_password: &password,
+                reader_password: &reader_password,
+                template: &database,
+                template_roles: &role_names(&database),
+                settings: &written(&postgres.settings),
+            };
+            clones.clone_database(clone).await.inspect_err(|_| lease.allocation = None)?;
+            Ok(values)
         }
         .await;
         match prepared {
@@ -167,7 +152,7 @@ impl Lease {
         }
     }
 
-    pub async fn release(&mut self) -> Result<(), DeploymentError> {
+    pub(crate) async fn release(&mut self) -> Result<(), DeploymentError> {
         if let Some(allocation) = self.allocation.as_ref() {
             release(&self.docker, allocation, self.bound).await?;
             self.allocation = None;
@@ -187,12 +172,18 @@ impl Drop for Lease {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn connect<'record>(name: &'record Name, instance: &'record record::Instance, bound: NonZero<usize>) -> Result<Server<'record>, DeploymentError> {
+    Ok(postgres::server(endpoints(InstanceRecord { name, instance })?, bound))
+}
+
 async fn release(docker: &Docker, allocation: &Allocation, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     match allocation {
-        Allocation::Database { copy, instance, server } => Ok(postgres_server(postgres_address(instance, server)?, bound).drop_clone(copy, &role_names(copy)).await?),
+        Allocation::Database { copy, instance, server } => Ok(connect(instance, server, bound)?.drop_clone(copy, &role_names(copy)).await?),
         Allocation::Server(project) => {
-            let zirbana_docker::projects::Owner { home, session, engine } = project.owner.as_ref().ok_or_else(|| DockerError::Missing { subject: project.to_string() })?;
-            Ok(docker.remove_scope(Scope { namespace: &project.namespace, home, engine, session: Some(session), project: Some(&project.name) }, bound).await?)
+            let projects::Owner { home, session, engine } = project.owner.as_ref().ok_or_else(|| DockerError::Missing { subject: project.to_string() })?;
+            Ok(docker.remove_scope(removal::Scope { namespace: &project.namespace, home, engine, session: Some(session), project: Some(&project.name) }, bound).await?)
         }
     }
 }
@@ -214,68 +205,51 @@ pub(crate) async fn source_root(home: &Path) -> io::Result<PathBuf> {
 
 async fn fixture_server(
     docker: &Docker,
-    (project, owner, instance): (&Project, &zirbana_docker::projects::Owner, &Name),
-    (category, member, machine): (ServiceKind, Member, Requirements),
+    (project, owner, instance): (&Project, &projects::Owner, &Name),
     installation: &Installation,
     bound: NonZero<usize>,
     mut allocation: Option<&mut Option<Allocation>>,
-) -> Result<Instance, DeploymentError> {
+) -> Result<record::Instance, DeploymentError> {
+    let (category, member) = SERVICE;
     let (daemon, observed) = tokio::join!(docker.daemon(), docker.observe_project(project, bound));
     let (daemon, observed) = Validated::from(daemon).map2(observed.map_or_else(Validated::Fail, Validated::Good), |daemon, observed| (daemon, observed)).ok()?;
-    let primary = project.container_name(instance);
-    let pooler = ownership::unit(project, instance, Some(POOLER)).map_err(PlanError::from)?;
-    let found = |name: &str| observed.containers.iter().find(|held| held.name.as_deref().is_some_and(|held| held.trim_start_matches('/') == name));
-    let previous = found(&primary);
-    let secrets = match previous {
+    let units = [None, Some(POOLER)].map(|unit| ownership::unit(project, instance, unit)).into_iter().collect::<Result<Vec<_>, _>>().map_err(PlanError::from)?;
+    let [primary, pooler] = units.iter().map(|unit| observed.containers.iter().find(|held| name_of(held) == Some(unit))).collect::<Vec<_>>()[..] else {
+        return Err(PlanError::unrecorded(instance).into());
+    };
+    let secrets = match primary {
         Some(held) => {
-            let password = held
-                .config
-                .iter()
-                .flat_map(|config| config.env.iter().flatten())
-                .filter_map(|setting| setting.split_once('='))
-                .find_map(|(variable, value)| (variable == PASSWORD).then_some(value))
-                .ok_or_else(|| DeploymentError::Unexposed { instance: instance.clone(), secret: Generated::Password })?;
+            let environment = held.config.iter().flat_map(|config| config.env.iter().flatten()).filter_map(|setting| setting.split_once('='));
+            let password = { environment }.find_map(|(variable, value)| (variable == PASSWORD).then_some(value));
+            let password = password.ok_or_else(|| DeploymentError::Unexposed { instance: instance.clone(), secret: Generated::Password })?;
             BTreeMap::from([(Generated::Password, SecretString::from(password))])
         }
         None => {
-            let mut random = UnwrapErr(SysRng);
-            machine.secrets.iter().map(|&secret| (secret, draw(secret, &mut random))).collect()
+            let required = requirements(category, member).ok_or(DeploymentError::Formless { category, member })?;
+            required.secrets.iter().map(|&secret| (secret, draw(secret, &mut UnwrapErr(SysRng)))).collect()
         }
     };
-    let port_map = [(&primary, previous), (&pooler, found(&pooler))]
-        .into_iter()
-        .flat_map(|(name, held)| {
-            held.into_iter().flat_map(|held| held.host_config.iter()).flat_map(|host| host.port_bindings.iter().flatten()).filter_map(move |(exposed, host)| {
-                let exposed = exposed.strip_suffix("/tcp")?;
-                let host = host.iter().flatten().find_map(|binding| binding.host_port.as_deref())?;
-                let unported = |_: ParseIntError| DockerError::Missing { subject: format!("published port of container {name}") };
-                Some(exposed.parse().map_err(unported).and_then(|exposed| host.parse().map_err(unported).map(|host| (exposed, host))))
-            })
-        })
-        .collect::<Result<_, DockerError>>()?;
-    let fresh = Record { instances: BTreeMap::from([(instance.clone(), Instance { secrets, ports: port_map, ..Instance::default() })]) };
-    let pinned = containers::pinned(&installation.image());
-    let unrecorded = || PlanError::unrecorded(instance);
+    let bound_ports = [primary, pooler].into_iter().flatten().flat_map(|held| bindings(held.host_config.as_ref().and_then(|host| host.port_bindings.as_ref())));
+    let kept = bound_ports.filter_map(|(inside, _, outside)| Some((inside.strip_suffix("/tcp")?.parse().ok()?, outside?))).collect();
+    let fresh = Record { instances: BTreeMap::from([(instance.clone(), record::Instance { secrets, ports: kept, ..record::Instance::default() })]) };
+    let image = pinned(&installation.image());
     let mut first = Some(observed);
-    let mut applied = apply_with_ports((docker, &daemon, project), slice::from_ref(instance), bound, BTreeSet::new(), fresh, async |client, engine, refusing: &BTreeSet<NonZero<u16>>, prior| {
+    let applying = apply_with_ports((docker, &daemon, project), slice::from_ref(instance), bound, BTreeSet::new(), fresh, async |client, engine, refusing: &BTreeSet<NonZero<u16>>, prior| {
         let live = match first.take() {
             Some(seen) => seen,
             None => client.observe_project(project, bound).await?,
         };
         let (record, _) = assign_ports(prior, ports(member).iter().map(|&port| (instance, port)), &published(&live.containers), refusing)?;
-        let stored = record.instances.get(instance).ok_or_else(unrecorded)?;
-        let mut services = services((category, member), instance, ServiceMode::Fixture, &stored.secrets)
-            .map_err(|missing| DeploymentError::Undrawn { instance: instance.clone(), secrets: missing })?
-            .ok_or(DeploymentError::Formless { category, member })?;
-        configure(services.first_mut(), installation, &BTreeMap::new()).map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
-        let held = vec![Formed { instance: instance.clone(), image: ImageReference::from(&pinned), category, member, services, ports: &stored.ports }];
-        let (flags, upload) = crate::services::fronted(&held)?;
-        let staged = parts(project, held, &[], engine, &flags, &upload, PartLifetime::Session(owner))?;
-        let plan = Plan::new(project, &[], &staged, &live)?;
+        let stored = record.stored(instance)?.instance;
+        let mut containers = service_containers(SERVICE, instance, ServiceMode::Fixture, &stored.secrets)?;
+        let parameters = installation.parameters(&BTreeMap::new()).map_err(postgres::invalid(instance))?;
+        containers.first_mut().command.extend(parameters.into_iter().flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")]));
+        let service = ServiceInstance { name: instance.clone(), image: ImageReference::from(&image), category, member, containers, ports: &stored.ports };
+        let plan = Plan::new(project, &[], &specs(project, vec![service], &[], engine, ServiceLifetime::Session(owner))?, &live)?;
         allocation.take().into_iter().for_each(|slot| *slot = Some(Allocation::Server(project.clone())));
-        Ok((record, Operations { images: plan.images([&pinned])?, plan, reloads: Vec::new(), volumes: Vec::new(), handovers: BTreeSet::new() }))
-    })
-    .await?;
-    applied.effects?;
-    applied.record.instances.remove(instance).ok_or_else(|| unrecorded().into())
+        Ok((record, Operations { images: plan.images([&image])?, plan, ..Operations::default() }))
+    });
+    let (mut record, failed) = applying.await?;
+    NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+    record.instances.remove(instance).ok_or_else(|| PlanError::unrecorded(instance).into())
 }

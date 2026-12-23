@@ -40,7 +40,6 @@ use crate::record::Deployed;
 pub(crate) mod dns;
 pub(crate) mod edge;
 mod gateway;
-pub mod proxies;
 mod publication;
 mod repair;
 mod rollback;

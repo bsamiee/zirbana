@@ -38,6 +38,7 @@ use zirbana_service_manager::{ProcessState, ServiceManager};
 pub(crate) mod cleanup;
 pub(crate) mod container;
 pub(crate) mod endpoint;
+pub(crate) mod services;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

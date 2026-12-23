@@ -1,11 +1,12 @@
 use core::fmt;
 use core::net::SocketAddr;
 use core::num::NonZero;
-use std::collections::BTreeMap;
-use std::error::Report;
+use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::OptionFuture;
 use nonempty_collections::NEVec;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
+use serde_with::serde_as;
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::Container;
 use zirbana::literal;
@@ -13,16 +14,18 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::{Daemon, Docker, Label, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_placement::services::Instance;
 use zirbana_state::environment::{DeploymentIdentity, StateBasis};
 use zirbana_state::file::update;
-use zirbana_state::journal::ReleaseSource;
+use zirbana_state::journal::{ReleaseSource, Revision};
 
 use crate::DeploymentError;
 use crate::application::process::Launch;
+use crate::application::seeds;
 use crate::development::guest;
 use crate::host::paths::{EngineHome, Location};
 use crate::host::{Host, Run, lock, processors};
@@ -31,19 +34,22 @@ use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::{Mode, Target, local, local_resources};
 use crate::record::{Record, Replaced, assign_ports};
+use crate::report::outcomes::ErrorReport;
 use crate::report::{Local, Plan};
-use crate::services::assembly::PartLifetime;
-use crate::services::{Services, apply_with_ports};
+use crate::services::Services;
+use crate::services::containers::ServiceLifetime;
+use crate::services::ports::apply_with_ports;
 
-// --- [RESULT] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
+#[serde_as]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Applied {
     pub plan: Plan,
     pub release: Option<DeploymentIdentity>,
     pub machines: BTreeMap<Name, MachineApplied>,
-    #[serde(serialize_with = "failures")]
+    #[serde_as(serialize_as = "Vec<(_, ErrorReport)>")]
     pub failures: Vec<(Name, DeploymentError)>,
 }
 
@@ -121,16 +127,7 @@ impl fmt::Display for Applied {
     }
 }
 
-fn failures<S: Serializer>(failed: &[(Name, DeploymentError)], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(failed.iter().map(|(target, error)| (target, Report::new(error).to_string())))
-}
-
-// --- [SERVICES] ------------------------------------------------------------------------
-
-pub(crate) enum LocalApply<'plan> {
-    Durable(&'plan mut Plan),
-    Session,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn holding_project(home: EngineHome<'_>, project: &Project) -> Result<Lock, DeploymentError> {
     lock(home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await
@@ -141,21 +138,18 @@ pub(crate) async fn applied_services(
     (document, host): (&Document, &Host),
     (containers, instances): (&[Container<Supervision<Start, Restart, NonZero<u16>>>], &[Instance]),
     services: &Services<'_>,
-    mut mode: LocalApply<'_>,
+    mut plan: Option<&mut Plan>,
     bound: NonZero<usize>,
 ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>), DeploymentError> {
-    let home = EngineHome::User(&host.home);
     let (backend, project) = (&document.backend, services.project);
     let store = host.records(project);
     let names = services.names().cloned().collect::<Vec<_>>();
-    let owner = session(home, &host.engine.version, &project.name)?;
+    let owner = session(EngineHome::User(&host.home), &host.engine.version, &project.name)?;
     let mut replaced = BTreeMap::new();
-    let applied = apply_with_ports((docker, daemon, project), &names, bound, services.reserved_ports(), Record::default(), async |engine, host_daemon, refused, previous| {
+    let (record, failed) = apply_with_ports((docker, daemon, project), &names, bound, services.reserved_ports(), Record::default(), async |engine, host_daemon, refused, previous| {
         let mut observed = engine.observe_project(project, bound).await?;
         observed.home = Some(owner.home.clone());
-        if let LocalApply::Durable(plan) = &mut mode {
-            plan.observe_local(&observed);
-        }
+        plan.iter_mut().for_each(|plan| plan.observe_local(&observed));
         let publishing = published(&observed.containers);
         let record = match names.as_slice() {
             [] => previous,
@@ -171,47 +165,35 @@ pub(crate) async fn applied_services(
                 saved
             }
         };
-        let durable = observed
-            .containers
-            .iter()
-            .filter_map(|container| {
-                let labels = container.config.as_ref()?.labels.as_ref();
-                (labelled(labels, WorkloadLabel::Member).is_some() && labelled(labels, Label::Session).is_none()).then_some(())?;
-                Some(container.name.as_deref()?.trim_start_matches('/').to_owned())
-            })
-            .collect();
-        let lifetime = match &mode {
-            LocalApply::Durable(_) => PartLifetime::Durable,
-            LocalApply::Session => {
-                observed.retain_others = true;
-                PartLifetime::Development { owner: &owner, durable: &durable }
-            }
+        let durable = observed.containers.iter().filter_map(|container| {
+            let labels = labels(container);
+            (labelled(labels, WorkloadLabel::Member).is_some() && labelled(labels, Label::Session).is_none()).then(|| name_of(container).map(str::to_owned)).flatten()
+        });
+        let durable = durable.collect();
+        let lifetime = match plan {
+            Some(_) => ServiceLifetime::Durable,
+            None => ServiceLifetime::Development { owner: &owner, durable: &durable },
         };
+        observed.retain_others = plan.is_none();
         let operations = services.changes(&record, (host, engine, host_daemon), (containers, None, None), observed, lifetime, None).await?;
-        if let LocalApply::Durable(plan) = &mut mode {
-            plan.execute_local(&operations);
-        }
+        plan.iter_mut().for_each(|plan| plan.execute_local(&operations));
         Ok((record, operations))
     })
     .await?;
-    if !names.is_empty() {
-        update(&store, backend, |_: Record| Ok::<_, DeploymentError>((applied.record.clone(), ()))).await?;
-    }
-    applied.effects?;
-    if !names.is_empty() {
-        crate::application::seeds::claimed((document, project), host, async |claim| {
-            let revision = zirbana_state::journal::Revision::new(host.started);
+    let kept = OptionFuture::from((!names.is_empty()).then(|| update(&store, backend, |_: Record| Ok::<_, DeploymentError>((record.clone(), ()))))).await.transpose()?;
+    NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
+    if kept.is_some() {
+        seeds::claimed((document, project), host, async |claim| {
+            let revision = Revision::new(host.started);
             let claim = tokio::sync::Mutex::new(claim);
-            let effects = services
-                .reconcile(docker, &applied.record, async |instance, plan| crate::application::seeds::intend(document, instances, instance, plan, revision, None, *claim.lock().await).await)
-                .await?;
-            let acknowledged = crate::application::seeds::acknowledge((docker, project), document, instances, (&effects.created, effects.failures.is_none()), None, claim.into_inner()).await;
-            let failures = effects.failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).collect::<Vec<_>>();
-            NEVec::try_from_vec(failures).map_or(Ok(()), |errors| Err(DeploymentError::observations(errors)))
+            let recording = async |instance: &Name, created: &BTreeSet<String>| seeds::intend(document, instances, instance, created, revision, None, *claim.lock().await).await;
+            let (created, failures) = services.reconcile(docker, &record, recording).await?;
+            let acknowledged = seeds::acknowledge((docker, project), document, instances, (&created, failures.is_none()), None, claim.into_inner()).await;
+            DeploymentError::all(failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()))
         })
         .await?;
     }
-    Ok((applied.record, replaced))
+    Ok((record, replaced))
 }
 
 pub async fn apply(run: &mut Run, document: &Document, environment: &Target, parallel: Option<NonZero<usize>>, host: &Host) -> Result<Applied, DeploymentError> {
@@ -236,8 +218,7 @@ pub async fn apply(run: &mut Run, document: &Document, environment: &Target, par
         install_local(host, install, &resources.daemons, &service_prefix(&project)).await?;
         let services = async {
             match reached {
-                Some((docker, daemon)) =>
-                    applied_services((&docker, &daemon), (document, host), (&resources.containers, &resources.instances), &services, LocalApply::Durable(&mut plan), bound).await.map(drop),
+                Some((docker, daemon)) => applied_services((&docker, &daemon), (document, host), (&resources.containers, &resources.instances), &services, Some(&mut plan), bound).await.map(drop),
                 None => Ok(()),
             }
         };

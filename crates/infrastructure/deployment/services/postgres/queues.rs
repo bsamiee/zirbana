@@ -14,8 +14,8 @@ use zirbana_postgres::roles::privileges::SchemaGrant;
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
 use zirbana_postgres::schema::comparison::SchemaObjects;
 
-use super::postgres::DatabaseRequest;
-use crate::DriverError;
+use super::DatabaseRequest;
+use crate::{DriverError, RecordError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -25,27 +25,23 @@ static DECLARED: LazyLock<Definition> = LazyLock::new(|| Schema::default().defin
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub struct QueueRequest<'request> {
-    pub definitions: &'request [QueueDefinition],
-    pub relay_targets: usize,
-    pub producers: &'request BTreeMap<String, usize>,
+#[derive(Debug, Default)]
+pub(crate) struct QueueRequest {
+    pub(crate) definitions: Vec<QueueDefinition>,
+    pub(crate) relay_targets: usize,
+    pub(crate) producers: BTreeMap<String, usize>,
 }
 
-impl QueueRequest<'_> {
-    pub const NONE: QueueRequest<'static> = QueueRequest { definitions: &[], relay_targets: 0, producers: const { &BTreeMap::new() } };
+#[derive(Default)]
+struct Observed {
+    queues: Vec<QueueDefinition>,
+    workers: Vec<String>,
+    producers: Vec<String>,
+    grantees: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct QueueState {
-    pub queues: Vec<QueueDefinition>,
-    pub workers: Vec<String>,
-    pub producers: Vec<String>,
-    pub grantees: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QueueChange {
+#[derive(Debug)]
+pub(super) enum QueueChange {
     ReconcileSchema { database: String, relay: String },
     Define { database: String, queue: QueueDefinition },
     GrantWorker { database: String, role: String },
@@ -54,8 +50,7 @@ pub enum QueueChange {
 }
 
 impl QueueChange {
-    #[must_use]
-    pub fn database(&self) -> &str {
+    pub(super) fn database(&self) -> &str {
         match self {
             Self::ReconcileSchema { database, .. }
             | Self::Define { database, .. }
@@ -65,7 +60,7 @@ impl QueueChange {
         }
     }
 
-    pub(crate) fn required_role(&self) -> Option<&str> {
+    pub(super) fn required_role(&self) -> Option<&str> {
         match self {
             Self::ReconcileSchema { relay: role, .. } | Self::GrantWorker { role, .. } | Self::GrantProducer { role, .. } => Some(role),
             Self::Define { .. } | Self::RevokeProducer { .. } => None,
@@ -77,8 +72,7 @@ impl QueueChange {
 
 // --- [DECLARATION]
 
-#[must_use]
-pub fn queue_definitions(queues: &BTreeSet<Work>, streams: &BTreeSet<Work>) -> (Vec<QueueDefinition>, BTreeMap<String, usize>) {
+pub(crate) fn queue_definitions(queues: &BTreeSet<Work>, streams: &BTreeSet<Work>) -> (Vec<QueueDefinition>, BTreeMap<String, usize>) {
     let (queues, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
         .into_iter()
         .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
@@ -107,20 +101,19 @@ fn producers(definitions: &[QueueDefinition]) -> BTreeSet<&str> {
     local.flatten().map(String::as_str).collect()
 }
 
-pub fn roles(database: &str, definitions: &[QueueDefinition]) -> impl Iterator<Item = String> {
+pub(crate) fn roles(database: &str, definitions: &[QueueDefinition]) -> impl Iterator<Item = String> {
     let relay = (!definitions.is_empty()).then(|| engine_role(database, EngineRole::Mover));
     relay.into_iter().chain(producers(definitions).into_iter().map(str::to_owned))
 }
 
-#[must_use]
-pub fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {
+pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {
     let databases = requests.iter().map(|request| request.spelling).collect::<BTreeSet<_>>();
     let relays = requests.iter().filter(|request| !request.queues.definitions.is_empty()).flat_map(|request| {
         let direct_connections = 2 + request.queues.relay_targets.max(1) as u64;
         request.roles.additional.iter().map(move |role| LoginSpec { role, direct_connections, pooled_clients: BTreeMap::from([(request.spelling, 1)]) })
     });
     let destinations = requests.iter().flat_map(|request| {
-        producers(request.queues.definitions).into_iter().map(move |role| {
+        producers(&request.queues.definitions).into_iter().map(move |role| {
             let replicas = request.queues.producers.get(role).copied().unwrap_or_default() as u64;
             (role, (request.spelling, replicas.saturating_mul(u64::from(Postgres::DEFAULT_POOL_CONNECTIONS))))
         })
@@ -142,7 +135,7 @@ const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);
 
 // --- [PLANNING]
 
-pub(crate) async fn plan(server: &Server<'_>, request: &DatabaseRequest<'_>, exists: bool) -> Result<Vec<QueueChange>, DriverError> {
+pub(super) async fn plan(server: &Server<'_>, request: &DatabaseRequest<'_>, exists: bool) -> Result<Vec<QueueChange>, DriverError> {
     let database = request.spelling;
     if request.queues.definitions.is_empty() {
         return Ok(Vec::new());
@@ -156,20 +149,19 @@ pub(crate) async fn plan(server: &Server<'_>, request: &DatabaseRequest<'_>, exi
                 let workers = WORKER.holders(&mut *connection).await?;
                 let producers = PRODUCER.holders(&mut *connection).await?;
                 let grantees = PRODUCER.grantees(&mut *connection, server.owner).await?;
-                Ok((queues, QueueState { queues: Vec::new(), workers, producers, grantees }))
+                Ok((queues, Observed { queues: Vec::new(), workers, producers, grantees }))
             })
             .await?;
-        Some(QueueState { queues: queues.map_err(|source| DriverError::Queues { database: database.to_owned(), source })?, ..state })
+        Some(Observed { queues: queues.map_err(|source| DriverError::Queues { database: database.to_owned(), source })?, ..state })
     } else {
         None
     };
-    Ok(changes(&request.roles, request.queues.definitions, observed.as_ref()))
+    Ok(changes(&request.roles, &request.queues.definitions, observed.as_ref()))
 }
 
-#[must_use]
-pub fn changes(names: &RoleNames, wanted: &[QueueDefinition], observed: Option<&QueueState>) -> Vec<QueueChange> {
+fn changes(names: &RoleNames, wanted: &[QueueDefinition], observed: Option<&Observed>) -> Vec<QueueChange> {
     let database = || names.writer.clone();
-    let absent = QueueState::default();
+    let absent = Observed::default();
     let held = observed.unwrap_or(&absent);
     let expected = producers(wanted);
     let own = names.iter().collect::<BTreeSet<_>>();
@@ -184,9 +176,9 @@ pub fn changes(names: &RoleNames, wanted: &[QueueDefinition], observed: Option<&
 
 // --- [EXECUTION]
 
-pub(crate) async fn apply(server: &Server<'_>, change: &QueueChange, relay_password: impl Fn(&str) -> Result<SecretString, DriverError>) -> Result<(), DriverError> {
+pub(super) async fn apply<'record>(server: &Server<'_>, change: &QueueChange, relay_password: impl Fn(&str) -> Result<&'record SecretString, RecordError>) -> Result<(), DriverError> {
     match change {
-        QueueChange::ReconcileSchema { database, relay } => Ok(server.reconcile_schema(database, relay, &relay_password(relay)?, &declared()).await?),
+        QueueChange::ReconcileSchema { database, relay } => Ok(server.reconcile_schema(database, relay, relay_password(relay)?, &declared()).await?),
         QueueChange::Define { database, queue } => {
             let defined = server.endpoints.with_session(database, async |connection| Ok(Schema::default().define(connection, queue).await)).await?;
             defined.map_err(|source| DriverError::Queues { database: database.clone(), source })

@@ -41,8 +41,9 @@ use crate::host::Host;
 use crate::host::paths::EngineHome;
 use crate::inventory::{demand, overlay_addresses, ssh};
 use crate::record::{Deployed, Record};
-use crate::services::assembly::PartLifetime;
-use crate::services::{Services, apply_with_ports};
+use crate::services::Services;
+use crate::services::containers::ServiceLifetime;
+use crate::services::ports::apply_with_ports;
 use crate::{DeploymentError, DriverError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -235,20 +236,20 @@ impl Target {
                         Ok::<_, DeploymentError>(())
                     })
                     .await?;
-                let changes = services.changes(&record, (host, engine, machine), (containers, Some(ingress), private), observed, PartLifetime::Durable, Some(images)).await?;
+                let changes = services.changes(&record, (host, engine, machine), (containers, Some(ingress), private), observed, ServiceLifetime::Durable, Some(images)).await?;
                 Ok((record, changes))
             }
             .await;
             after_close(prepared, reservations, bound).await
         };
-        let applied = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
+        let (record, failed) = apply_with_ports((&docker, &daemon, project), &parts, bound, services.reserved_ports(), preserved, drawing).await?;
         claim
             .update(|state| {
-                state.contents.record = applied.record;
+                state.contents.record = record;
                 Ok::<_, DeploymentError>(())
             })
             .await?;
-        applied.effects?;
+        NEVec::try_from_vec(failed).map_or(Ok(()), |errors| Err(DeploymentError::Driver(errors)))?;
         let mut tunnels = Vec::new();
         let reconciled = async {
             let mut managed = Record::default();
@@ -262,23 +263,21 @@ impl Target {
                 managed.instances.insert(name.clone(), stored);
             }
             let held = tokio::sync::Mutex::new(&mut *claim);
-            let effects = services
-                .reconcile(&docker, &managed, async |instance, plan| {
-                    crate::application::seeds::intend(work.document, &self.instances, instance, plan, revision, Some((&hosted, id)), *held.lock().await).await
+            let (created, failures) = services
+                .reconcile(&docker, &managed, async |instance, created| {
+                    crate::application::seeds::intend(work.document, &self.instances, instance, created, revision, Some((&hosted, id)), *held.lock().await).await
                 })
                 .await?;
-            let acknowledged =
-                crate::application::seeds::acknowledge((&docker, project), work.document, &self.instances, (&effects.created, effects.failures.is_none()), Some((&hosted, id)), held.into_inner())
-                    .await;
-            Ok::<_, DeploymentError>((effects, acknowledged))
+            let acknowledged = crate::application::seeds::acknowledge((&docker, project), work.document, &self.instances, (&created, failures.is_none()), Some((&hosted, id)), held.into_inner()).await;
+            Ok::<_, DeploymentError>((failures, acknowledged))
         }
         .await;
-        let (effects, acknowledged) = match reconciled {
+        let (failures, acknowledged) = match reconciled {
             Ok(outcome) => outcome,
             Err(error) => return after_close(Err(error), tunnels, bound).await,
         };
         let closed = after_close(Ok(()), tunnels, bound).await;
-        let failures = effects.failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).chain(closed.err()).collect();
+        let failures = failures.into_iter().map(DeploymentError::Driver).chain(acknowledged.err()).chain(closed.err()).collect();
         Ok(Outcome { connection: reached, docker, daemon, values: BTreeMap::new(), devices, blocked: BTreeSet::new(), failures })
     }
 }

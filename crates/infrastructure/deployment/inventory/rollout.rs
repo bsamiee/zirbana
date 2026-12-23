@@ -1,5 +1,4 @@
 use core::fmt;
-use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -10,10 +9,10 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
 use zirbana::names::Name;
-use zirbana::resource::postgres::{InvalidSettings, Setting};
+use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Host, Project};
-use zirbana_placement::catalog::{Member, requirements};
+use zirbana_placement::catalog::{Generated, Member, requirements};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::{Installation, PORT};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
@@ -23,10 +22,10 @@ use zirbana_postgres::extensions::{ExtensionChange, ExtensionRequest};
 use zirbana_state::environment::Snapshot;
 
 use super::{Inventory, ssh};
-use crate::containers::pinned;
-use crate::record::Deployed;
-use crate::services::postgres::{argument, changes};
-use crate::shares::{postgres_admin, postgres_port, postgres_server};
+use crate::containers::{pinned, with_loopback};
+use crate::record::{Deployed, InstanceRecord};
+use crate::services::postgres::configuration::{ARGUMENT, changes};
+use crate::services::postgres::{invalid, requested_extensions, server, written};
 use crate::{DeploymentError, RecordError};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -84,7 +83,6 @@ impl fmt::Display for Service {
 
 struct Machine<'host> {
     project: &'host Project,
-    connection: &'host zirbana_ssh::Client,
     state: &'host Snapshot<Deployed>,
     settings: &'host BTreeMap<String, Setting>,
     docker: Docker,
@@ -103,10 +101,10 @@ impl Machine<'_> {
     async fn service(&self, instance: &Instance<InstancePlacement>, member: Member) -> Result<Service, DeploymentError> {
         let target = instance.name();
         let unit = self.project.container_name(target);
-        let stored = self.state.contents.record.instances.get(target);
+        let stored = self.state.contents.record.stored(target).ok();
         let volume = self.observed.volumes.iter().find(|volume| volume.name == unit);
         if let Some(record) = stored
-            && let Some(reason) = record.volume_conflict(&unit, volume)
+            && let Some(reason) = record.instance.volume_conflict(&unit, volume)
         {
             return Err(RecordError::Retained(NEVec::new(reason)).into());
         }
@@ -118,24 +116,23 @@ impl Machine<'_> {
             .shares
             .iter()
             .filter_map(|share| match &share.kind {
-                ShareKind::Database { extensions, settings, .. } =>
-                    Some((share.spelling.as_str(), extensions, (crate::services::postgres::extensions(extensions), crate::services::postgres::settings(settings)))),
+                ShareKind::Database { extensions, settings, .. } => Some((share.spelling.as_str(), extensions, (requested_extensions(extensions), written(settings)))),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let unsupported = |source: InvalidSettings| DeploymentError::Unsupported { target: target.clone(), reason: source.to_string() };
+        let unsupported = invalid(target);
         let (image, desired) = match member {
             Member::Postgres => {
-                let requested = Installation::requested(databases.iter().map(|&(database, extensions, _)| (database, extensions))).map_err(unsupported)?;
+                let requested = Installation::requested(databases.iter().map(|&(database, extensions, _)| (database, extensions))).map_err(&unsupported)?;
                 let installation = match &volume {
-                    Some(_) => requested.preserving(stored.and_then(|record| record.postgres.as_deref())).map_err(unsupported)?,
+                    Some(_) => requested.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
                     None => requested,
                 };
-                (pinned(&installation.image()), Some(installation.parameters(self.settings).map_err(unsupported)?))
+                (pinned(&installation.image()), Some(installation.parameters(self.settings).map_err(&unsupported)?))
             }
             _ => (pinned(member.image()), None),
         };
-        let identity = running.and_then(|held| held.id.as_deref()).filter(|_| config.and_then(|body| body.cmd.as_ref()).is_some_and(|args| args.contains(&argument())));
+        let identity = running.and_then(|held| held.id.as_deref()).filter(|_| config.and_then(|body| body.cmd.as_ref()).is_some_and(|args| args.iter().any(|word| word == ARGUMENT)));
         let digest = image.digest.to_string();
         let running_manifest = running.and_then(|held| held.image_manifest_descriptor.as_ref()?.digest.as_deref());
         let native = async {
@@ -150,13 +147,10 @@ impl Machine<'_> {
         let known = stored.filter(|_| answer(compatible.map(Some), &mut unavailable) == Some(true));
         let requests = databases.iter().map(|(database, _, (extensions, settings))| (*database, ExtensionRequest { extensions, settings })).collect();
         let (parameters, proposed) = tokio::join!(
-            OptionFuture::from(
-                identity
-                    .zip(desired.as_ref())
-                    .zip(stored)
-                    .map(async |((id, settings), record)| { Ok::<_, DeploymentError>(changes(&self.docker, id, postgres_admin(record, target)?, settings, record.system_identifier).await?) })
-            ),
-            OptionFuture::from(known.map(|record| self.extensions(target, record, &requests))),
+            OptionFuture::from(identity.zip(desired.as_ref()).zip(stored).map(async |((id, settings), record)| {
+                Ok::<_, DeploymentError>(changes(&self.docker, id, record.secret(Generated::Password)?, settings, record.instance.system_identifier).await?)
+            })),
+            OptionFuture::from(known.map(|record| self.extensions(record, &requests))),
         );
         let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);
         let parameters = answer(parameters.transpose(), &mut unavailable);
@@ -164,21 +158,12 @@ impl Machine<'_> {
         Ok(Service { image: image.reference, pull, running_image, volume, parameters, extensions, unavailable })
     }
 
-    async fn extensions(&self, instance: &Name, stored: &crate::record::Instance, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
+    async fn extensions(&self, stored: InstanceRecord<'_>, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {
         if databases.values().all(|requested| requested.extensions.is_empty()) {
             return Ok(BTreeMap::new());
         }
-        let admin = postgres_admin(stored, instance)?;
-        let remote = postgres_port(stored, instance, PORT)?;
-        let changes = async |server| postgres_server(Endpoints { server, password: admin, .. }, self.bound).extension_changes(databases).await;
-        self.forwarded(remote, changes).await
-    }
-
-    async fn forwarded<T, E>(&self, remote: NonZero<u16>, query: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, DeploymentError>
-    where DeploymentError: From<E> {
-        let tunnel = self.connection.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, remote.get())).into()).await?;
-        let changes = query(tunnel.port()).await;
-        DeploymentError::cleaned(changes.map_err(DeploymentError::from), tunnel.close().await.map_err(DeploymentError::Ssh))
+        let password = stored.secret(Generated::Password)?;
+        with_loopback(&self.docker, stored.port(PORT)?, async |port| Ok(server(Endpoints { server: port, password, .. }, self.bound).extension_changes(databases).await?)).await
     }
 }
 
@@ -207,7 +192,7 @@ impl Inventory {
                     let connection = machines.get(machine).ok_or_else(|| DeploymentError::Unplaced { environment: machine.clone() })?;
                     let docker = Docker::connect(Host::from(connection))?;
                     let observed = docker.observe_project(project, bound).await?;
-                    let host = Machine { project, connection, state, settings, docker, observed, bound };
+                    let host = Machine { project, state, settings, docker, observed, bound };
                     let results =
                         stream::iter(instances).map(async |(instance, member)| (instance.name().clone(), host.service(instance, member).await)).buffered(bound.get()).collect::<Vec<_>>().await;
                     Ok::<_, DeploymentError>(results)

@@ -4,24 +4,27 @@ use std::io;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use bollard::query_parameters::AttachContainerOptions;
+use futures::future::OptionFuture;
+use itertools::Itertools;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time;
-use zirbana::names::Name;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::postgres::PORT;
 use zirbana_postgres::tools::{ToolSession, Tools};
+use zirbana_state::journal::DatabaseIdentity;
 
+use super::configuration::{ARGUMENT, CONFIG, access};
+use super::definition::{PASSWORD, USER};
+use super::{SERVER_SETTINGS, upload};
 use crate::DriverError;
 use crate::containers::{read_file, write_file};
 use crate::ownership::NAMESPACE;
-use crate::services::definitions::postgres::{PASSWORD, USER};
+use crate::services::ServiceTarget;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const HELPER_LIMIT: Duration = Duration::from_mins(5);
 
 pub(crate) const WORKING_DIRECTORY: &str = "/tmp";
 
@@ -29,14 +32,14 @@ const WHILE_ATTACHED: &str = r#"exec 3<&0
 { cat <&3 >/dev/null; while kill -INT 1; do sleep 1; done; } &
 exec docker-entrypoint.sh "$@" 3<&-"#;
 
-const UNTIL_APPLIED: &str = r#"idle=0
-while [ "$idle" -lt 2 ]; do
-    sleep "$1"
-    idle=$((idle + 1))
+const UNTIL_APPLIED: &str = r#"applying() {
     for process in /proc/[0-9]*/comm; do
-        { read -r name < "$process"; } 2>/dev/null && [ "$name" = pgschema ] && idle=0
+        { read -r name < "$process"; } 2>/dev/null && [ "$name" = pgschema ] && return
     done
-done"#;
+    return 1
+}
+cat >/dev/null
+while applying; do sleep 1; done"#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -78,35 +81,31 @@ pub(crate) enum HelperMode<'request> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn with_helper<T>(
-    docker: &Docker,
-    project: &Project,
-    instance: &Name,
-    mode: HelperMode<'_>,
-    run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
-) -> Result<T, DriverError> {
-    let container = crate::ownership::unit(project, instance, None).map_err(zirbana_placement::PlanError::from)?;
-    let target = docker.api().inspect_container(&container, None).await?;
-    let image = target.image.ok_or_else(|| io::Error::other(format!("missing PostgreSQL image for {container}")))?;
-    let endpoint = project.network().name;
+// --- [HELPERS]
+
+pub(crate) async fn with_helper<T>(target: ServiceTarget<'_>, mode: HelperMode<'_>, run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>) -> Result<T, DriverError> {
+    let ServiceTarget { docker, project, .. } = target;
+    let container = target.container(None)?;
+    let missing = |what: &str| DockerError::Missing { subject: format!("{what} of container {container}") };
+    let held = docker.api().inspect_container(&container, None).await?;
+    let image = held.image.ok_or_else(|| missing("image"))?;
+    let network = project.network().name;
     match mode {
         HelperMode::Shadow { password, database } => {
-            let command = target.config.and_then(|config| config.cmd).ok_or_else(|| io::Error::other(format!("missing PostgreSQL server command for {container}")))?;
-            let uploads = if command.contains(&super::argument()) {
-                let config = read_file(docker, &container, super::CONFIG).await?.ok_or_else(|| io::Error::other(format!("missing PostgreSQL configuration for {container}")))?;
-                vec![super::upload(config), super::access()]
-            } else {
-                Vec::new()
+            let command = held.config.and_then(|config| config.cmd).ok_or_else(|| missing("command"))?;
+            let uploads = match command.iter().any(|word| word == ARGUMENT) {
+                true => vec![upload(CONFIG, read_file(docker, &container, CONFIG).await?.ok_or_else(|| missing(CONFIG))?), access()],
+                false => Vec::new(),
             };
-            helper(docker, server(image, endpoint, password, database, command), &uploads, true, Some(time::Instant::now() + HELPER_LIMIT), run).await
+            helper(docker, server(image, network, password, database, command), &uploads, true, None, run).await
         }
         HelperMode::Client(until) => {
             let cmd = Some(vec!["cat".to_owned()]);
-            helper(docker, attached(ContainerCreateBody { cmd, ..helper_body(image, format!("container:{container}")) }), &[], false, until, run).await
+            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, format!("container:{container}")) }, &[], false, until, run).await
         }
         HelperMode::SchemaApply => {
-            let cmd = Some(["sh", "-c", UNTIL_APPLIED, "sh", &(HELPER_LIMIT / 2).as_secs().to_string()].map(str::to_owned).into());
-            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, endpoint) }, &[], false, None, run).await
+            let cmd = Some(["sh", "-c", UNTIL_APPLIED].map(str::to_owned).into());
+            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, network) }, &[], false, None, run).await
         }
     }
 }
@@ -123,20 +122,21 @@ pub(crate) async fn with_restoration<T>(
 
 fn server(image: String, network: String, password: &SecretString, database: &str, command: Vec<String>) -> ContainerCreateBody {
     let host = format!("listen_addresses={}", core::net::Ipv4Addr::LOCALHOST);
-    attached(ContainerCreateBody {
+    ContainerCreateBody {
         entrypoint: Some(["sh", "-c", WHILE_ATTACHED, "sh"].map(str::to_owned).into()),
         cmd: Some(command.into_iter().chain(["-c", &host, "-c", "archive_mode=off", "-c", "ssl=off"].map(str::to_owned)).collect()),
         env: Some(vec![format!("{PASSWORD}={}", password.expose_secret()), format!("POSTGRES_DB={database}")]),
         ..helper_body(image, network)
-    })
+    }
 }
-
-fn attached(body: ContainerCreateBody) -> ContainerCreateBody { ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), ..body } }
 
 fn helper_body(image: String, network: String) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(image),
         working_dir: Some(WORKING_DIRECTORY.to_owned()),
+        attach_stdin: Some(true),
+        open_stdin: Some(true),
+        stdin_once: Some(true),
         labels: Some(Project::helper(NAMESPACE).labels()),
         host_config: Some(HostConfig { network_mode: Some(network), auto_remove: Some(true), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
@@ -151,16 +151,15 @@ async fn helper<T>(
     until: Option<time::Instant>,
     run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
-    let held = body.attach_stdin == Some(true);
     let container = before(until, Temporary::create(docker, body, None)).await??;
     let id = container.id();
     let mut attachment = None;
     let started = before(until, async {
-        futures::future::OptionFuture::from((!uploads.is_empty()).then(|| docker.upload(id, uploads))).await.transpose()?;
-        let options = || AttachContainerOptions { stream: true, stdin: true, ..AttachContainerOptions::default() };
-        attachment = futures::future::OptionFuture::from(held.then(|| docker.api().attach_container(id, Some(options())))).await.transpose()?;
+        OptionFuture::from((!uploads.is_empty()).then(|| docker.upload(id, uploads))).await.transpose()?;
+        let options = AttachContainerOptions { stream: true, stdin: true, ..AttachContainerOptions::default() };
+        attachment = Some(docker.api().attach_container(id, Some(options)).await?);
         docker.api().start_container(id, None).await?;
-        futures::future::OptionFuture::from(postgres.then(|| wait_for_server(docker, id))).await.transpose()?;
+        OptionFuture::from(postgres.then(|| wait_for_server(docker, id))).await.transpose()?;
         run(PostgresTools { docker, id, until }).await
     })
     .await;
@@ -190,5 +189,26 @@ async fn wait_for_server(docker: &Docker, id: &str) -> Result<(), DriverError> {
             Err(DockerError::Exited { status: 1 | 2, .. }) if let Some(delay) = delays.next() => time::sleep(delay).await,
             Err(failed) => break Err(failed.into()),
         }
+    }
+}
+
+// --- [IDENTITY]
+
+fn command(database: &str, query: &str) -> ExecConfig {
+    let words = ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", query];
+    let options = SERVER_SETTINGS.iter().format_with(" ", |(name, value), out| out(&format_args!("-c {name}={value}")));
+    ExecConfig { cmd: Some(words.map(str::to_owned).into()), env: Some(vec![format!("PGOPTIONS={options}")]), ..ExecConfig::default() }
+}
+
+pub(crate) async fn database_identity(docker: &Docker, unit: &str, database: &str) -> Result<DatabaseIdentity, DriverError> {
+    let query = "SELECT json_build_object('cluster', (pg_control_system()).system_identifier, 'oid', oid::bigint) FROM pg_database WHERE datname = current_database()";
+    Ok(zirbana::decoding::read(&docker.output(unit, command(database, query)).await?).map_err(io::Error::other)?)
+}
+
+pub(crate) async fn system(docker: &Docker, unit: &str, expected: Option<u64>) -> Result<u64, DriverError> {
+    let DatabaseIdentity { cluster, .. } = database_identity(docker, unit, "postgres").await?;
+    match expected {
+        Some(previous) if previous != cluster => Err(io::Error::other(format!("PostgreSQL {unit} holds cluster {cluster}, expected {previous}")).into()),
+        _ => Ok(cluster),
     }
 }

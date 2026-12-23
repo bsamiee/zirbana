@@ -2,7 +2,7 @@
 
 pub mod access;
 pub mod accounts;
-pub mod application;
+mod application;
 pub mod configuration;
 pub mod containers;
 pub mod continuity;
@@ -30,11 +30,12 @@ pub mod requests;
 pub mod retirement;
 pub mod rollback;
 pub mod rollout;
-pub mod services;
-pub mod shares;
+mod services;
 mod storage;
 pub mod worker;
 
+pub use application::LaunchFailure;
+pub use application::process::Launch;
 pub use definition::languages::Language;
 pub use definition::packages::PackageError;
 pub use definition::{Definition, DefinitionError, DefinitionOutput};

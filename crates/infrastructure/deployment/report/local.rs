@@ -190,7 +190,7 @@ where for<'local> &'local C: Into<Option<&'local Plan>>
 }
 
 impl Effects {
-    pub(super) fn executing(&mut self, operations: &crate::services::Operations) { self.containers = Some(actions(&operations.images, &operations.plan)); }
+    pub(super) fn executing(&mut self, operations: &crate::services::ports::Operations) { self.containers = Some(actions(&operations.images, &operations.plan)); }
 }
 
 impl fmt::Display for Effects {

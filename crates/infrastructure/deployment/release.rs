@@ -24,8 +24,9 @@ use zirbana_state::environment::{Claim, DeploymentIdentity, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::accounts::credentials::app_variable;
+use crate::application::LaunchFailure;
+use crate::application::configuration::plain;
 use crate::application::image::{self, BuildInput, Runnable};
-use crate::application::{LaunchFailure, plain};
 use crate::host::Host;
 use crate::record::Deployed;
 use crate::{DeploymentError, configuration};

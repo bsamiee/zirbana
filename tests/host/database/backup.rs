@@ -6,32 +6,32 @@ use std::process::Stdio;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::CreateContainerOptions;
 use serde_json::json;
-use sqlx::Connection;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
-use zirbana_deployment::containers::pinned;
+use zirbana::service::ServiceKind;
 use zirbana_deployment::continuity::schedule::VARIABLE;
-use zirbana_deployment::record::{Instance, Record};
+use zirbana_deployment::record::Record;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::Member;
+use zirbana_registry::PinnedImage;
 
-use super::server::{begun, login};
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::docker_host;
+use crate::support::services::LocalServices;
 use crate::support::unique;
 
 const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
 
 #[tokio::test]
 async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_copies() -> Result<(), Box<dyn Error>> {
-    let case = begun("host-archive", [], Vec::new()).await?;
-    let address = case.address()?;
-    let mut server = login(address.server, "postgres", address.password, "postgres").await?;
-    let system = sqlx::query_scalar::<_, String>("SELECT system_identifier::text FROM pg_control_system()").fetch_one(&mut server).await?.parse()?;
-    server.close().await?;
+    let case = LocalServices::new("host-archive").await?;
+    case.apply(json!({"docs": {"db": {"postgres": {}}}}), json!({})).await?;
+    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let name = zirbana_placement::catalog::instance(ServiceKind::RelationalDatabase);
 
     let store = unique("host-archive-store");
-    let image = pinned(Member::Seaweedfs.image());
+    let image = Member::Seaweedfs.image();
+    let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     case.docker.acquire(&image, None).await?;
     let cleanup = Cleanup::containers(&case.docker, vec![store.clone()]);
     let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
@@ -56,12 +56,13 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
     })
     .await?;
 
-    let record = Record { instances: BTreeMap::from([(case.instance.clone(), Instance { system_identifier: Some(system), ..case.held.clone() })]) };
+    let environment = case.project.name.strip_prefix(&format!("{}.", case.backend)).ok_or("the project names no environment")?;
+    let record = Record { instances: BTreeMap::from([(name.clone(), held)]) };
     let scheduled = json!({
-        "backend": case.backend, "environment": "local",
+        "backend": case.backend, "environment": environment,
         "bucket": {"s3.compatible": {"bucket": "archives", "endpoint": endpoint, "region": "us-east-1"}},
         "policy": {"every": "5m", "keep": 2},
-        "databases": [{"instance": case.instance, "name": "postgres"}],
+        "databases": [{"instance": name, "name": "docs_db"}],
         "record": record,
         "credentials": {"S3_ACCESS_KEY_ID": KEY.id, "S3_SECRET_ACCESS_KEY": KEY.secret},
     });
@@ -76,7 +77,7 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
     let outcome = async {
         let [_, second, third] = [archived().await?, archived().await?, archived().await?];
         let mut kept =
-            storage.list_objects("archives", &format!("{}/local/backups/", case.backend)).await?.iter().filter_map(|held| Some(held.key()?.rsplit_once('/')?.1.to_owned())).collect::<Vec<_>>();
+            storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).await?.iter().filter_map(|held| Some(held.key()?.rsplit_once('/')?.1.to_owned())).collect::<Vec<_>>();
         let mut newest = vec![second, third];
         kept.sort_unstable();
         newest.sort_unstable();
@@ -84,7 +85,7 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
         Ok::<_, Box<dyn Error>>(())
     }
     .await;
-    let (stopped, closed) = tokio::join!(cleanup.closed(), case.cleanup.closed());
+    let (stopped, closed) = tokio::join!(cleanup.closed(), case.closed());
     outcome?;
     stopped?;
     Ok(closed?)

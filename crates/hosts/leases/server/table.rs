@@ -510,9 +510,11 @@ fn failed_reply<E: core::error::Error>(
 ) -> Result<Option<Bytes>, LeaseError> {
     let report = Report::new(&error);
     tracing::warn!(%handle, error = %report, "lease operation failed");
-    let frame = (phase != Phase::Aborted).then(|| protocol::refusal(&id, &protocol::internal(report), limit)).transpose();
-    failed_requests.push((id, error));
-    frame
+    if phase == Phase::Aborted {
+        failed_requests.push((id, error));
+        return Ok(None);
+    }
+    protocol::refusal(&id, &protocol::internal(report), limit).map(Some)
 }
 
 fn cancelled_reply() -> ErrorObjectOwned { ErrorObjectOwned::owned(-32800, "Request cancelled", None::<()>) }

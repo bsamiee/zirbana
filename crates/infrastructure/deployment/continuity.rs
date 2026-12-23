@@ -33,6 +33,7 @@ use crate::plan::Target;
 use crate::record::Deployed;
 use crate::remote::environment_store;
 use crate::requests::ArchiveId;
+use crate::services::ServiceTarget;
 use crate::{DeploymentError, DriverError, inventory, remote};
 
 pub(super) mod postgres;
@@ -283,7 +284,7 @@ impl ArchiveSource<'_> {
                 let machine = claim.state().contents.volumes.get(&database.instance).ok_or_else(|| unrecorded(database))?.clone();
                 let owner = Id::<{ Kind::Machine }>::try_from(machine.clone()).map_err(io::Error::other)?;
                 let declared = self.environment.machines.iter().find(|item| item.id.name() == &machine).ok_or_else(|| unreached(&machine))?;
-                claim.state().contents.record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(database))?;
+                claim.state().contents.record.stored(&database.instance)?;
                 let existing = match pending {
                     Some((_, id)) => {
                         claim.intend(&operation, Timestamp::now(), Some(owner.clone())).await?;
@@ -294,8 +295,9 @@ impl ArchiveSource<'_> {
                 let connections = Connections::new(self.project, self.environment, self.accounts, &self.held.names);
                 let connection = remote::server::observe(&connections, declared, claim.state()).await?.connected(&machine)?;
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
-                let record = claim.state().contents.record.instances.get(&database.instance).ok_or_else(|| unrecorded(database))?;
-                let (captured, file) = postgres::capture(&docker, self.project, database, record, Some(&connection), self.deadline).await?;
+                let stored = claim.state().contents.record.stored(&database.instance)?;
+                let target = ServiceTarget { docker: &docker, project: self.project, stored, bound: processors()? };
+                let (captured, file) = postgres::capture(target, &database.name, self.deadline).await?;
                 let id = match existing {
                     Some(id) => {
                         claim.require_current().await?;
@@ -358,14 +360,13 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
     let deadline = run.deadline();
     run.bounded(async || {
         let home = EngineHome::User(&host.home);
-        let local_engine = async || guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() });
-        let (docker, project, database, mut record, connection, auth) = match target.environment(document)? {
+        let (docker, project, database, record, auth) = match target.environment(document)? {
             None => {
                 let resources = crate::plan::local_resources(document)?;
                 let database = selected(document, &resources.instances, request)?;
                 let project = checkout(&document.backend, &host.root);
                 let record = zirbana_state::file::read(&host.records(&project), &document.backend).await?;
-                (local_engine().await?, project, database, record, None, host.auth_config.clone())
+                (guest::connect(home).await?.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?, project, database, record, host.auth_config.clone())
             }
             Some(named) => {
                 let placement = placement(document, named)?;
@@ -375,16 +376,16 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 let store = environment_store(document, host, &held).await?;
                 let state = store.read::<Deployed>(named.id.name()).await?;
                 let machine = state.contents.volumes.get(&database.instance).ok_or_else(|| unrecorded(&database))?;
-                state.contents.record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(&database))?;
+                state.contents.record.stored(&database.instance)?;
                 let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
                 let project = project(&document.backend, named.id.name());
                 let connection = remote::server::observe(&Connections::new(&project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
                 let auth = held.docker_auth_config.or_else(|| host.auth_config.clone());
-                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, Some(connection), auth)
+                (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, auth)
             }
         };
-        let current = record.instances.remove(&database.instance).ok_or_else(|| unrecorded(&database))?;
-        let (captured, file) = postgres::capture(&docker, &project, &database, &current, connection.as_ref(), deadline).await?;
+        let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: processors()? };
+        let (captured, file) = postgres::capture(target, &database.name, deadline).await?;
         postgres::restore(&docker, &database, &captured, &file, deadline, auth.as_ref()).await
     })
     .await

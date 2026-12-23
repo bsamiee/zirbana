@@ -1,5 +1,6 @@
 use core::assert_matches;
-use core::future::ready;
+use core::future::{pending, ready};
+use core::net::Ipv4Addr;
 use core::num::{NonZero, ParseIntError};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,19 +8,18 @@ use std::io;
 
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use futures::{StreamExt, TryStreamExt, stream};
-use secrecy::{ExposeSecret, SecretString};
+use nonempty_collections::NonEmptyArrayExt;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions, PgSslMode};
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 use tokio::time::error::Elapsed;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::errors::InvalidValue;
-use zirbana::names::Name;
-use zirbana::service::ServiceKind;
-use zirbana_deployment::containers::{pinned, readiness};
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_deployment::services::definitions::{self, ServiceMode};
+use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
@@ -30,8 +30,9 @@ use zirbana_jobs::{
     Worker, WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Case, ONE, Store, completed, decoded, work};
-use zirbana_placement::catalog::{Generated, Member};
+use zirbana_placement::catalog::Member;
 use zirbana_placement::postgres::PORT;
+use zirbana_registry::PinnedImage;
 
 use super::server::sqlstate;
 use crate::support::cleanup::Cleanup;
@@ -135,29 +136,22 @@ impl Served {
 
 pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) -> Result<T, Failed> {
     let docker = local_docker().await?;
-    let image = pinned(Member::Postgres.image());
+    let image = Member::Postgres.image();
+    let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
     let name = unique(&format!("host-pg-{case}"));
     let cleanup = Cleanup::containers(&docker, vec![name.clone()]);
     Box::pin(docker.acquire(&image, None)).await?;
-    let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
-    let instance = name.parse::<Name>()?;
-    let services = definitions::services((ServiceKind::RelationalDatabase, Member::Postgres), &instance, ServiceMode::Deployed, &secrets)
-        .map_err(|missing| io::Error::other(format!("no secret {missing:?}")))?
-        .ok_or_else(|| io::Error::other("no service definition of PostgreSQL"))?;
-    let database = services.first();
     let binding = format!("{PORT}/tcp");
     let published = [(binding.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) }]))].into();
     let project = Project::new(NAMESPACE, name.clone());
     let body = ContainerCreateBody {
-        cmd: Some(database.command.iter().cloned().collect()),
-        env: Some(database.env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
-        user: database.user.map(str::to_owned),
+        env: Some(vec![format!("POSTGRES_PASSWORD={PASSWORD}")]),
         host_config: Some(HostConfig { port_bindings: Some(published), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };
-    let probe = readiness(&database.ready).ok_or_else(|| io::Error::other("PostgreSQL states no readiness probe"))?;
-    let uploads = database.uploads.clone();
-    let spec = ContainerSpec { project: project.clone(), name: name.clone(), identity: format!("instance:{instance}"), image: ImageReference::from(&image), body, probe, uploads, .. };
+    let command = ["pg_isready", "--host=127.0.0.1", "--username=postgres"].map(str::to_owned).into_nonempty_vec();
+    let probe = Probe { check: Some(Check::Command(command)), within: Duration::from_mins(1) };
+    let spec = ContainerSpec { project: project.clone(), name: name.clone(), identity: format!("instance:{name}"), image: ImageReference::from(&image), body, probe, .. };
     Box::pin(docker.apply_change(&project, Change::Create(Box::new(spec)), Retention::Remove)).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
     let inspected = docker.api().inspect_container(&name, None).await?;
     let port = inspected
@@ -893,7 +887,63 @@ async fn a_stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_rep
     .await
 }
 
+#[tokio::test]
+async fn a_group_opened_again_after_its_removal_reads_the_stream_from_its_start() -> Result<(), Failed> {
+    streamed("stream-reopen", async |events| {
+        let former = feed(events);
+        let first = work(&former).await?;
+        completed(&former, &first, Outcome::Failed).await?;
+        former.close(Shutdown::default()).await?;
+        assert!(Schema::default().delete_group(events, ACTIVITY.name, "api/feed").await?, "a group with no record in hand goes");
+        assert_matches!(Schema::default().replay(events, &first.lease.id).await?, Replay::Unavailable, "its dead letters go with it");
+        for _ in 0..2 {
+            sqlx::query("SELECT jobs.advance_visibility_floor()").execute(events).await?;
+        }
+        let again = time::timeout(Duration::from_secs(5), work(&feed(events))).await??;
+        assert_eq!((again.position, again.lease.attempt.get()), (Some(0), 1));
+        Ok(())
+    })
+    .await
+}
+
 // --- [WAKING]
+
+async fn proxied(port: u16, silent: CancellationToken) -> io::Result<u16> {
+    let entrance = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let published = entrance.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = entrance.accept().await {
+            let lost = if silent.is_cancelled() { CancellationToken::new() } else { silent.clone() };
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+                match lost.run_until_cancelled(copy_bidirectional(&mut client, &mut server)).await {
+                    Some(copied) => copied,
+                    None => pending().await,
+                }
+            });
+        }
+    });
+    Ok(published)
+}
+
+#[tokio::test]
+async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones() -> Result<(), Failed> {
+    on("silent", async |server| {
+        let pool = server.database("silent", &[UPLOADS], &[]).await?;
+        let silent = CancellationToken::new();
+        let through = PgConnectOptions::clone(&pool.connect_options()).port(proxied(server.port, silent.clone()).await?);
+        let working = PgPoolOptions::new().max_connections(1).connect_with(through.clone()).await?;
+        let config = WorkerConfig { lease: const { PositiveDuration::new(Duration::from_secs(4)).unwrap() }, ..WorkerConfig::default() };
+        let worker = store(&working).with_notifications(through).queue(UPLOADS.name.to_owned(), config);
+        let mut receiving = core::pin::pin!(worker.poll(ONE));
+        assert!(time::timeout(Duration::from_secs(3), &mut receiving).await.is_err(), "the queue is empty");
+        silent.cancel();
+        let sent = Schema::default().send(&pool, UPLOADS.name, &NewJob::new(&serde_json::json!({ "n": 1 }))?).await?;
+        assert_matches!(time::timeout(Duration::from_secs(90), receiving).await??, WorkerEvent::Work(received) if received.lease.id == sent);
+        Ok(())
+    })
+    .await
+}
 
 #[tokio::test]
 async fn a_listening_worker_sleeps_until_the_next_job_is_due() -> Result<(), Failed> {

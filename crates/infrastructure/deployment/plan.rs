@@ -48,8 +48,10 @@ use crate::network::Topology;
 use crate::ownership::{checkout, home_identity, project};
 use crate::record::Record;
 use crate::report::{Local, Plan};
-use crate::services::assembly::PartLifetime;
-use crate::services::{Operations, SchemaInputs, Services};
+use crate::services::Services;
+use crate::services::containers::ServiceLifetime;
+use crate::services::ports::Operations;
+use crate::services::postgres::schemas::SchemaInputs;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -384,11 +386,11 @@ pub(crate) async fn inspect(run: &mut Run, document: &Document, environment: &Ta
                             let (images, plan) = if missing {
                                 effects.deferred_services = true;
                                 observed.retain_others = true;
-                                let (images, plan) = container_plan(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), PartLifetime::Durable, (None, bound)).await?;
+                                let (images, plan) = container_plan(&project, (&resources.containers, None), &[], &observed, (host, &docker, &daemon), ServiceLifetime::Durable, (None, bound)).await?;
                                 (plan.images(&images)?, plan)
                             } else {
                                 let Operations { images, plan, .. } =
-                                    services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), PartLifetime::Durable, None).await?;
+                                    services.changes(&record, (host, &docker, &daemon), (&resources.containers, None, None), observed.clone(), ServiceLifetime::Durable, None).await?;
                                 (images, plan)
                             };
                             effects.acquisitions = images;
@@ -418,7 +420,7 @@ pub(crate) async fn container_plan(
     parts: &[NEVec<ContainerSpec>],
     observed: &Observation,
     (host, docker, daemon): (&Host, &Docker, &Daemon),
-    lifetime: PartLifetime<'_>,
+    lifetime: ServiceLifetime<'_>,
     (resolved, bound): (Option<&HashMap<Reference, PinnedImage>>, NonZero<usize>),
 ) -> Result<(Vec<PinnedImage>, zirbana_docker::projects::plan::Plan), DeploymentError> {
     let held = observed.containers.as_slice();

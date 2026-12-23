@@ -78,7 +78,7 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         .iter()
         .find(|held| held.id.name() == app)
         .ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(document.apps.iter().map(|held| held.id.name().clone()).collect()) })?;
-    let settings = crate::application::settings(app)?;
+    let settings = crate::application::configuration::settings(app)?;
     let Resources { containers, instances, .. } = local_resources(document)?;
     crate::configuration::write(&document.backend, [app], host).await?;
     let bindings = Bindings::new(&instances);

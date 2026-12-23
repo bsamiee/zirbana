@@ -1,47 +1,48 @@
 use core::future::ready;
-use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 
 use futures::future::join_all;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use secrecy::{ExposeSecret, SecretString};
+use nonempty_collections::NEVec;
+use secrecy::SecretString;
 use tokio::sync::{OnceCell, Semaphore};
-use zirbana::app::process::Process;
+use zirbana::app::App;
+use zirbana::app::process::{Once, Process};
 use zirbana::app::source::Source;
-use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
-use zirbana::errors::Subject;
-use zirbana::names::{Key, Name, VariableName};
+use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana::service::ServiceKind;
 use zirbana_configuration::GeneratedFile;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
-use zirbana_placement::connection::{Access, Bindings, Serving};
 use zirbana_placement::placement::Placement;
+use zirbana_placement::scheduling::Applications;
 use zirbana_placement::services::Instance;
 use zirbana_state::journal::Revision;
 
+use self::configuration::{Configuration, plain};
+use self::container::{Mode, ProcessContainer, ProcessSettings, process_name};
+use self::process::{Launch, Launcher};
 use crate::DeploymentError;
-use crate::accounts::credentials::{Secret, app_variable};
-use crate::accounts::requirements::unset;
 use crate::host::Host;
 use crate::host::paths::EngineHome;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
 use crate::record::Record;
 
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub(crate) mod configuration;
+pub(crate) mod container;
 pub(crate) mod image;
-pub mod process;
+pub(crate) mod process;
 pub(crate) mod seeds;
+pub(crate) mod task;
 
-use process::{Launch, process_name};
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 #[error("app `{app}` could not start: {source}")]
@@ -50,10 +51,10 @@ pub struct LaunchFailure {
     pub source: Box<DeploymentError>,
 }
 
-struct Requested<'document> {
+struct AppRequest<'document> {
     app: &'document App,
     rows: Vec<(&'document Name, &'document Process, Option<NonZero<usize>>)>,
-    configuration: Result<(Vec<String>, Option<Vec<u8>>), DeploymentError>,
+    configuration: Result<Configuration, DeploymentError>,
 }
 
 pub(crate) struct Runtime<'deployment> {
@@ -79,26 +80,17 @@ pub(crate) async fn launched(
 ) -> Result<Vec<Launch>, DeploymentError> {
     let proxy = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
     let serving = crate::services::serving(record);
-    let bindings = Bindings::new(instances);
-    let schedule = zirbana_placement::scheduling::Applications::new(document, document.apps.iter().map(|app| &app.id));
+    let schedule = Applications::new(document, document.apps.iter().map(|app| &app.id));
     let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &host.engine.version, &project.name)?);
     docker.recover_replacements(project, None).await?;
     let mut requested = document
         .apps
         .iter()
         .filter_map(|app| {
-            let rows = app.processes().filter(|(_, row)| !matches!(row.once, zirbana::app::process::Once::Seed { .. })).map(|(name, row)| (name, row, None)).collect::<Vec<_>>();
+            let rows = app.processes().filter(|(_, row)| !matches!(row.once, Once::Seed { .. })).map(|(name, row)| (name, row, None)).collect::<Vec<_>>();
             (!rows.is_empty()).then(|| {
-                let plain = plain(app, None);
-                let configuration = match app.source {
-                    Source::Files(_) => bindings
-                        .connect(document, app, &serving, Access::Loopback, &BTreeMap::new())
-                        .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))
-                        .and_then(|values| site(app, &plain, values))
-                        .map(|site| (Vec::new(), Some(site))),
-                    Source::Base(_) | Source::Image(_) => runtime_values(document, app, instances, &serving, proxy).map(|variables| (variables, None)),
-                };
-                (&app.id, Requested { app, rows, configuration })
+                let configuration = configuration::local(document, app, instances, &serving, proxy);
+                (&app.id, AppRequest { app, rows, configuration })
             })
         })
         .collect::<BTreeMap<_, _>>();
@@ -126,7 +118,7 @@ pub(crate) async fn launched(
         wave.retain(|app| !seed_failures.iter().any(|failed| failed.app == *app.name()));
         rejected.extend(seed_failures);
         let current = wave.iter().filter_map(|app| requested.remove(app)).collect();
-        let (running, failures) = reconciled((docker, daemon, project), host, current, process::Mode::Session, &image, bound).await?;
+        let (running, failures) = reconciled((docker, daemon, project), host, current, Mode::Session, &image, bound).await?;
         rejected.extend(failures);
         started.extend(running);
     }
@@ -162,14 +154,12 @@ pub(crate) async fn deployed(
                 })
                 .collect::<Vec<_>>();
             (!rows.is_empty()).then(|| {
-                let plain = plain(app, Some(environment));
-                let provided = runtime.values.get(&app.id).map_or_else(Vec::new, Clone::clone);
-                let configuration = deployment_configuration(app, &plain, provided);
-                Requested { app, rows, configuration }
+                let configuration = configuration::deployed(app, environment, runtime.values.get(&app.id).cloned().unwrap_or_default());
+                AppRequest { app, rows, configuration }
             })
         })
         .collect();
-    let mode = process::Mode::Release { runtime, document, environment };
+    let mode = Mode::Release { runtime, document, environment };
     let image = async |app: &App| Ok(runtime.images.get(&app.id).cloned().ok_or_else(|| DockerError::Missing { subject: app.id.to_string() })?);
     reconciled(target, host, requests, mode, image, bound).await
 }
@@ -188,33 +178,28 @@ pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(
 async fn reconciled(
     (docker, daemon, project): (&Docker, &Daemon, &Project),
     host: &Host,
-    requested: Vec<Requested<'_>>,
-    mode: process::Mode<'_>,
+    requested: Vec<AppRequest<'_>>,
+    mode: Mode<'_>,
     image: impl AsyncFn(&App) -> Result<image::Runnable, DeploymentError>,
     bound: NonZero<usize>,
 ) -> Result<(Vec<Launch>, Vec<LaunchFailure>), DeploymentError> {
-    if requested.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let (probes, starting) = (OnceCell::new(), Semaphore::new(bound.get()));
-    let desired_names = requested.iter().flat_map(|Requested { app, rows, .. }| rows.iter().map(move |(name, _, replica)| process_name(project, app.id.name(), name, *replica))).collect();
-    let app_results = requested.into_iter().map(async |Requested { app, rows, configuration }| {
+    let desired = requested.iter().flat_map(|AppRequest { app, rows, .. }| rows.iter().map(move |(name, _, replica)| process_name(project, app.id.name(), name, *replica))).collect();
+    let launcher = Launcher { docker, home: &host.home, probe: OnceCell::new(), starting: Semaphore::new(bound.get()), desired, retains_previous: matches!(mode, Mode::Release { .. }) };
+    let launching = requested.into_iter().map(async |AppRequest { app, rows, configuration }| {
         let attempt = async {
-            let rows = rows.into_iter().map(|(name, row, replica)| process::settings(app, (name, row)).map(|settings| (name, row, replica, settings))).collect::<Result<Vec<_>, _>>()?;
-            let (variables, site) = configuration?;
-            let loading = starting.acquire().await.map_err(std::io::Error::other)?;
+            let rows = rows.into_iter().map(|(name, row, replica)| ProcessSettings::new(app, (name, row)).map(|settings| ((name, row, settings), replica))).collect::<Result<Vec<_>, _>>()?;
+            let configuration = configuration?;
+            let loading = launcher.starting.acquire().await.map_err(std::io::Error::other)?;
             let image = image(app).await?;
             drop(loading);
-            let prepared = rows.into_iter().map(|(name, row, replica, settings)| process::wanted(project, daemon, app, (name, row, settings), (mode, replica), &image, (&variables, site.as_deref())));
-            let (once, continuous): (Vec<_>, Vec<_>) = prepared.collect::<Result<Vec<_>, _>>()?.into_iter().partition(|process| process.once);
-            let retained = matches!(mode, process::Mode::Release { .. });
-            let run = |process| Box::pin(process::run(docker, &host.home, process, (&probes, &starting, &desired_names), retained));
+            let containers = rows.into_iter().map(|(row, replica)| ProcessContainer::new((project, daemon), app, row, (mode, replica), &image, &configuration));
+            let (once, continuous): (Vec<_>, Vec<_>) = containers.collect::<Result<Vec<_>, _>>()?.into_iter().partition(|process| process.once);
             let mut answers = Vec::new();
             for process in once {
-                answers.push(run(process).await?);
+                answers.push(Ok(Box::pin(launcher.launch(process)).await?));
             }
-            let other = join_all(continuous.into_iter().map(run)).await;
-            Ok::<_, DeploymentError>(answers.into_iter().map(Ok).chain(other).collect::<Vec<_>>())
+            answers.extend(join_all(continuous.into_iter().map(|process| Box::pin(launcher.launch(process)))).await);
+            Ok::<_, DeploymentError>(answers)
         };
         let failed = |source| LaunchFailure { app: app.id.name().clone(), source: Box::new(source) };
         match Box::pin(attempt).await {
@@ -222,7 +207,7 @@ async fn reconciled(
             Err(source) => vec![Err(failed(source))],
         }
     });
-    Ok(join_all(app_results).await.into_iter().flatten().partition_result())
+    Ok(join_all(launching).await.into_iter().flatten().partition_result())
 }
 
 pub(crate) async fn promote(docker: &Docker, project: &Project, launched: &[Launch], bound: NonZero<usize>) -> Result<(), DeploymentError> {
@@ -252,81 +237,3 @@ async fn retire(docker: &Docker, project: &Project, launched: &[Launch], bound: 
 }
 
 pub(crate) fn fingerprint(value: &impl serde::Serialize) -> Result<String, DeploymentError> { Ok(hex::encode(hmac_sha256::Hash::hash(&serde_jcs::to_vec(value)?))) }
-
-pub(crate) fn overrides<'environment>(app: &App, environment: &'environment Environment) -> Option<&'environment zirbana::environment::Override> {
-    environment.settings.iter().find(|setting| setting.app == app.id)
-}
-
-pub(crate) fn plain<'written>(app: &'written App, environment: Option<&'written Environment>) -> BTreeMap<&'written Key, &'written str> {
-    let overrides = environment.and_then(|environment| overrides(app, environment));
-    app.settings
-        .iter()
-        .filter_map(|(key, setting)| match setting {
-            Setting::Plain(default) => Some((key, overrides.and_then(|stated| stated.values.get(key)).map_or(default.as_str(), String::as_str))),
-            Setting::Secret => None,
-        })
-        .collect()
-}
-
-pub(crate) fn deployment_configuration(app: &App, plain: &BTreeMap<&Key, &str>, provided: Vec<(VariableName, SecretString)>) -> Result<(Vec<String>, Option<Vec<u8>>), DeploymentError> {
-    match app.source {
-        Source::Files(_) => site(app, plain, provided).map(|site| (Vec::new(), Some(site))),
-        Source::Image(_) | Source::Base(_) => deployed_values(app, plain, provided).map(|variables| (variables, None)),
-    }
-}
-
-fn deployed_values(app: &App, plain: &BTreeMap<&Key, &str>, values: Vec<(VariableName, SecretString)>) -> Result<Vec<String>, DeploymentError> {
-    let provided = values.into_iter().collect::<BTreeMap<_, _>>();
-    let missing = app
-        .settings
-        .iter()
-        .filter(|(key, setting)| matches!(setting, Setting::Secret) && !provided.contains_key(&VariableName::from(*key)))
-        .map(|(key, _)| unset(&Secret::Named(app_variable(&app.id, key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
-        .collect();
-    NEVec::try_from_vec(missing).map_or(Ok(()), |missing| Err(DeploymentError::Unset(missing)))?;
-    let runtime = iter::chain(provided.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), plain.iter().map(|(&key, &value)| (VariableName::from(key), value.to_owned())))
-        .collect::<BTreeMap<_, _>>();
-    Ok(runtime.into_iter().map(|(name, value)| format!("{name}={value}")).collect())
-}
-
-pub(crate) fn settings(app: &App) -> Result<BTreeMap<VariableName, OsString>, DeploymentError> {
-    let (values, missing): (BTreeMap<_, _>, Vec<_>) = app
-        .settings
-        .iter()
-        .map(|(key, setting)| {
-            let value = match setting {
-                Setting::Plain(value) => OsString::from(value),
-                Setting::Secret => {
-                    let source = app_variable(&app.id, key);
-                    std::env::var_os(source.as_ref()).ok_or_else(|| unset(&Secret::Named(source.clone()), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))?
-                }
-            };
-            Ok((VariableName::from(key), value))
-        })
-        .partition_result();
-    NEVec::try_from_vec(missing).map_or(Ok(values), |missing| Err(DeploymentError::Unset(missing)))
-}
-
-fn runtime_values(document: &Document, app: &App, instances: &[Instance], serving: &BTreeMap<Name, Serving<'_>>, proxy: Option<&Name>) -> Result<Vec<String>, DeploymentError> {
-    let settings = settings(app)?.into_iter().map(|(name, value)| {
-        value.into_string().map(|value| (name.clone(), value)).map_err(|_| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("Docker needs UTF-8 text for `{name}`") })
-    });
-    let resources = Bindings::new(instances)
-        .connect(document, app, serving, Access::Bridge { proxy }, &BTreeMap::new())
-        .map_err(|errors| DeploymentError::Driver(errors.into_nonempty_iter().map(crate::DriverError::from).collect()))?;
-    let runtime = iter::chain(resources.into_iter().map(|(name, value)| Ok((name, value.expose_secret().to_owned()))), settings).collect::<Result<BTreeMap<_, _>, _>>()?;
-    Ok(runtime.into_iter().map(|(name, value)| format!("{name}={value}")).collect())
-}
-
-pub fn public_configuration(app: &App, values: Vec<(VariableName, SecretString)>) -> Result<Vec<u8>, DeploymentError> { site(app, &plain(app, None), values) }
-
-fn site(app: &App, plain: &BTreeMap<&Key, &str>, values: Vec<(VariableName, SecretString)>) -> Result<Vec<u8>, DeploymentError> {
-    let public = app.connections().flat_map(|(_, connection)| connection.fields.into_iter().filter_map(|field| (!field.confidential).then_some(field.variable))).collect::<BTreeSet<_>>();
-    if let Some((key, _)) = app.settings.iter().find(|(_, setting)| matches!(setting, Setting::Secret)) {
-        return Err(DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("cannot publish the secret setting `{key}` from a file server") });
-    }
-    let stated = plain.iter().map(|(&key, &value)| (VariableName::from(key), value.to_owned()));
-    let published = values.into_iter().filter(|(variable, _)| public.contains(variable)).map(|(variable, value)| (variable, value.expose_secret().to_owned()));
-    let all = iter::chain(stated, published).map(|(key, value)| (key.to_string(), value)).collect::<BTreeMap<_, _>>();
-    Ok(serde_json::to_vec(&all)?)
-}

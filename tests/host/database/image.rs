@@ -1,21 +1,19 @@
 use core::error::Error;
 use core::iter;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
-use secrecy::{ExposeSecret, SecretString};
-use zirbana::names::Name;
+use nonempty_collections::NonEmptyArrayExt;
 use zirbana::resource::postgres::{Extension, Setting};
-use zirbana::service::ServiceKind;
-use zirbana_deployment::containers::{pinned, readiness};
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_deployment::services::definitions::{self, ServiceMode};
+use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Docker, ImageReference, Project};
-use zirbana_placement::catalog::{Generated, Member};
 use zirbana_placement::postgres::Installation;
+use zirbana_registry::PinnedImage;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;
@@ -34,30 +32,23 @@ async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queri
     let docker = local_docker().await?;
     let extensions = BTreeSet::from(["postgis", "pg_stat_statements", "pg_squeeze", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"].map(Extension::from));
     let installation = Installation::requested([("extensions", &extensions)]).map_err(io::Error::other)?;
-    let image = pinned(&installation.image());
-    let instance = unique("host-extensions").parse::<Name>().map_err(io::Error::other)?;
-    let server = instance.to_string();
+    let image = installation.image();
+    let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
+    let server = unique("host-extensions");
     let cleanup = Cleanup::containers(&docker, vec![server.clone()]);
     let project = Project::new(NAMESPACE, server.clone());
     let seen = async {
         docker.acquire(&image, None).await?;
-        let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
-        let mut laid = definitions::services((ServiceKind::RelationalDatabase, Member::Postgres), &instance, ServiceMode::Deployed, &secrets)
-            .map_err(|missing| io::Error::other(format!("no secret {missing:?}")))?
-            .ok_or_else(|| io::Error::other("no service definition of PostgreSQL"))?;
-        let database = laid.first_mut();
-        let startup = BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))]);
-        definitions::postgres::configure(database, &installation, &startup).map_err(io::Error::other)?;
+        let settings = installation.parameters(&BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))])).map_err(io::Error::other)?;
         let body = ContainerCreateBody {
-            cmd: Some(database.command.iter().cloned().collect()),
-            env: Some(database.env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
-            user: database.user.map(str::to_owned),
+            cmd: Some(iter::chain(["postgres".to_owned()], settings.into_iter().flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")])).collect()),
+            env: Some(vec![format!("POSTGRES_PASSWORD={PASSWORD}")]),
             host_config: Some(HostConfig::default()),
             ..ContainerCreateBody::default()
         };
-        let probe = readiness(&database.ready).ok_or_else(|| io::Error::other("PostgreSQL states no readiness probe"))?;
-        let uploads = database.uploads.clone();
-        let spec = ContainerSpec { project: project.clone(), name: server.clone(), identity: format!("instance:{instance}"), image: ImageReference::from(&image), body, probe, uploads, .. };
+        let command = ["pg_isready", "--host=127.0.0.1", "--username=postgres"].map(str::to_owned).into_nonempty_vec();
+        let probe = Probe { check: Some(Check::Command(command)), within: Duration::from_mins(2) };
+        let spec = ContainerSpec { project: project.clone(), name: server.clone(), identity: format!("instance:{server}"), image: ImageReference::from(&image), body, probe, .. };
         Box::pin(docker.apply_change(&project, Change::Create(Box::new(spec)), Retention::Remove)).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
         let offered = psql(&docker, &server, "postgres", &["SELECT name, default_version FROM pg_available_extensions ORDER BY name"]).await?;
         let names = offered

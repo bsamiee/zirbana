@@ -1,7 +1,5 @@
 mod execution;
 mod guest;
-mod parts;
-mod proxy;
 
 use core::assert_matches;
 use core::convert::identity;
@@ -17,7 +15,6 @@ use bollard::models::{
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
-use oci_spec::image::{Platform, PlatformBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana::app::process::{Restart, Start, Supervision};
@@ -89,10 +86,6 @@ pub(crate) enum Failure {
     Reference(#[from] oci_spec::distribution::ParseError),
     #[error("{0} containers where the document declares one")]
     Containers(usize),
-    #[error("the reverse proxy holds no fronts file")]
-    Unfronted,
-    #[error("`parts` gave no machine of the one part it was handed")]
-    Machineless,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -100,8 +93,6 @@ pub(crate) enum Failure {
 // --- [FIXTURES]
 
 pub(crate) fn tools() -> Result<Project, Failure> { Ok(project(&Name::try_new("tools")?, &Name::try_new("local")?)) }
-
-pub(crate) fn platform(arch: &str) -> Result<Platform, Failure> { Ok(PlatformBuilder::default().os("linux").architecture(arch).build()?) }
 
 pub(crate) fn labels<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> { pairs.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect() }
 

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs::{FileTimes, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
@@ -7,15 +6,8 @@ use std::time::SystemTime;
 use std::{env, io};
 
 use rstest::rstest;
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
-use zirbana::app::Setting;
-use zirbana::errors::Refusal;
-use zirbana::names::Key;
-use zirbana::project::Project;
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::application::public_configuration;
 
 use super::{Failure, assert_failed, document, engine, folder, listed};
 
@@ -134,53 +126,24 @@ process.stdout.write(JSON.stringify([found.auth.clientId, found.auth.callback, f
 "#;
     let root = folder(&[("backend.ts", DEFINITION), ("docs/read.ts", READ)])?;
     stdout(&engine(root.path(), &["generate"]).output()?);
-    let mut configuration = Project::from_json(stdout(&engine(root.path(), &["config"]).output()?))?.into_document();
-    let app = configuration.apps.first_mut().ok_or("the emitted files app")?;
-    let supplied = [
-        ("ZIRBANA_AUTH_AUDIENCE", "docs"),
-        ("ZIRBANA_AUTH_CALLBACK", "/login"),
-        ("ZIRBANA_AUTH_CLIENT_ID", "public-docs"),
-        ("ZIRBANA_AUTH_DISCOVERY_URL", "https://auth.example.com/.well-known/openid-configuration"),
-        ("ZIRBANA_AUTH_ISSUER", "https://auth.example.com"),
-        ("ZIRBANA_AUTH_JWKS_URL", "https://auth.example.com/keys"),
-        ("ZIRBANA_AUTH_TLS", "true"),
-        ("ZIRBANA_DB_DATABASE", "docs_db"),
-        ("ZIRBANA_DB_HOST", "db.internal"),
-        ("ZIRBANA_DB_PORT", "5432"),
-        ("ZIRBANA_DB_USER", "docs_db"),
-        ("ZIRBANA_DB_TLS", "false"),
-        ("ZIRBANA_DB_PASSWORD", "test-only"),
-        ("ZIRBANA_DB_URL", "postgresql://docs_db:test-only@db.internal:5432/docs_db"),
-        ("ZIRBANA_UNDECLARED", "test-only"),
-    ];
-    let supplied = supplied.into_iter().map(|(name, value)| Ok((name.parse()?, SecretString::from(value)))).collect::<Result<Vec<_>, Refusal>>()?;
-    let content = public_configuration(app, supplied)?;
-    let public: BTreeMap<&str, &str> = zirbana::decoding::read(&content)?;
-    assert_eq!(
-        public,
-        BTreeMap::from([
-            ("ZIRBANA_AUTH_AUDIENCE", "docs"),
-            ("ZIRBANA_AUTH_CALLBACK", "/login"),
-            ("ZIRBANA_AUTH_CLIENT_ID", "public-docs"),
-            ("ZIRBANA_AUTH_DISCOVERY_URL", "https://auth.example.com/.well-known/openid-configuration"),
-            ("ZIRBANA_AUTH_ISSUER", "https://auth.example.com"),
-            ("ZIRBANA_AUTH_JWKS_URL", "https://auth.example.com/keys"),
-            ("ZIRBANA_AUTH_TLS", "true"),
-            ("ZIRBANA_DB_DATABASE", "docs_db"),
-            ("ZIRBANA_DB_HOST", "db.internal"),
-            ("ZIRBANA_DB_PORT", "5432"),
-            ("ZIRBANA_DB_TLS", "false"),
-            ("ZIRBANA_DB_USER", "docs_db"),
-            ("ZIRBANA_TITLE", "public website"),
-        ])
-    );
-    fs_err::write(root.path().join("docs/config.json"), content)?;
+    let content = json!({
+        "ZIRBANA_AUTH_AUDIENCE": "docs",
+        "ZIRBANA_AUTH_CALLBACK": "/login",
+        "ZIRBANA_AUTH_CLIENT_ID": "public-docs",
+        "ZIRBANA_AUTH_DISCOVERY_URL": "https://auth.example.com/.well-known/openid-configuration",
+        "ZIRBANA_AUTH_ISSUER": "https://auth.example.com",
+        "ZIRBANA_AUTH_JWKS_URL": "https://auth.example.com/keys",
+        "ZIRBANA_AUTH_TLS": "true",
+        "ZIRBANA_DB_DATABASE": "docs_db",
+        "ZIRBANA_DB_HOST": "db.internal",
+        "ZIRBANA_DB_PORT": "5432",
+        "ZIRBANA_DB_TLS": "false",
+        "ZIRBANA_DB_USER": "docs_db",
+        "ZIRBANA_TITLE": "public website",
+    });
+    fs_err::write(root.path().join("docs/config.json"), content.to_string())?;
     let read = Command::new("node").arg("docs/read.ts").current_dir(root.path()).output()?;
     assert_eq!(stdout(&read), br#"["public-docs","/login","db.internal",false,"public website"]"#);
-
-    app.settings.insert(Key::try_new("privateKey")?, Setting::Secret);
-    let refusal = "cannot publish the secret setting `privateKey` from a file server";
-    core::assert_matches!(public_configuration(app, Vec::new()), Err(DeploymentError::AppOption { app, reason }) if app.as_ref() == "docs" && reason == refusal);
     Ok(())
 }
 

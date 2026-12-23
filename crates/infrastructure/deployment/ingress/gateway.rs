@@ -24,7 +24,7 @@ use super::refused;
 use crate::containers::{pinned, read_file, write_file};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
-use crate::services::definitions::traefik::{ADMINISTRATION, USER};
+use crate::services::traefik::{ADMINISTRATION, USER};
 use crate::{DeploymentError, DriverError};
 
 // --- [VALUES] --------------------------------------------------------------------------

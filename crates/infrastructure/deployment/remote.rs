@@ -34,7 +34,8 @@ use crate::record::Deployed;
 use crate::release::{Release, app_failure};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Promotion, PublishedService};
-use crate::services::{SchemaInputs, Services};
+use crate::services::Services;
+use crate::services::postgres::schemas::SchemaInputs;
 use crate::{DeploymentError, machines};
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -530,7 +531,7 @@ async fn tasks(
                         let target = targets.get(id).ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
                         let (instance, spelling) = seeds::binding(app, &zirbana_placement::connection::Bindings::new(&target.instances), key)?
                             .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("{reference} has no bound database request {key} on {machine}") })?;
-                        let database = crate::services::database_identity(&outcome.docker, work.project, instance, spelling).await?;
+                        let database = seeds::database_identity(&outcome.docker, work.project, instance, spelling).await?;
                         seeds::check_cluster(&claim.state().contents.record, instance, spelling, database)?;
                         let seed = OperationTarget::Seed { app: app.id.clone(), process: reference.process.clone(), database };
                         match seeds::recorded(claim.state(), &seed) {
@@ -543,11 +544,11 @@ async fn tasks(
                 let prepare = async {
                     let artifact = release.runnable.get(id).and_then(|images| images.get(&app.id)).ok_or_else(|| zirbana_docker::DockerError::Missing { subject: app.id.to_string() })?;
                     let provided = outcome.values.get(&app.id).cloned().ok_or_else(|| DeploymentError::Unplaced { environment: id.clone() })?;
-                    let (variables, _) = crate::application::deployment_configuration(app, &crate::application::plain(app, Some(work.environment)), provided)?;
+                    let variables = crate::application::configuration::deployed(app, work.environment, provided)?;
                     Ok((artifact, variables))
                 };
                 let device = outcome.devices.get(&(reference.clone(), NonZero::<usize>::MIN));
-                crate::application::process::task((&outcome.docker, &outcome.daemon, work.project), app, (&reference.process, process), prepare, (device, Some(machine)), &operation, claim).await
+                crate::application::task::run((&outcome.docker, &outcome.daemon, work.project), app, (&reference.process, process), prepare, (device, Some(machine)), &operation, claim).await
             }
             .await;
             if let Err(error) = task {

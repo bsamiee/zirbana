@@ -1,4 +1,3 @@
-use core::error::Error;
 use core::fmt;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -18,8 +17,8 @@ use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
-use serde::{Serialize, Serializer};
-use serde_with::{SerializeAs, serde_as};
+use serde::Serialize;
+use serde_with::serde_as;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -36,6 +35,7 @@ use crate::inventory::access_inputs;
 use crate::plan::Target;
 use crate::record::Deployed;
 use crate::remote::environment_store;
+use crate::report::outcomes::Outcome;
 
 #[derive(Debug, Serialize)]
 pub struct Import<'document> {
@@ -49,19 +49,13 @@ pub struct Deployment {
     pub signals: Vec<DeliveryReport>,
 }
 
-struct ErrorReport;
-
-impl<E: Error> SerializeAs<E> for ErrorReport {
-    fn serialize_as<S: Serializer>(error: &E, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(error)) }
-}
-
 #[serde_as]
 #[derive(Debug, Serialize)]
 pub struct DeliveryReport {
     pub signal: Signal,
-    #[serde_as(serialize_as = "Result<_, ErrorReport>")]
+    #[serde_as(serialize_as = "Outcome")]
     pub retained: Result<WriteResult, StoreError>,
-    #[serde_as(serialize_as = "Option<Result<_, ErrorReport>>")]
+    #[serde_as(serialize_as = "Option<Outcome>")]
     pub exported: Option<Result<Delivery, DeliveryError>>,
 }
 
@@ -146,6 +140,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
                     NativeReceipt::Artifact { digest } | NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
                     NativeReceipt::Machine { identity }
                     | NativeReceipt::ProviderAllocation { identity, .. }
+                    | NativeReceipt::Retirement { identity, .. }
                     | NativeReceipt::Process { id: identity, .. }
                     | NativeReceipt::Task { container: identity, .. }
                     | NativeReceipt::Backup { key: identity } => identity.clone(),

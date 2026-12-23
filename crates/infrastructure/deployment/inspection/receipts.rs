@@ -10,7 +10,7 @@ use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget};
 
 use crate::DeploymentError;
-use crate::application::process::process_name;
+use crate::application::container::process_name;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::record::Deployed;
 

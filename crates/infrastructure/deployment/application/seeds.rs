@@ -16,33 +16,24 @@ use zirbana_placement::services::Instance;
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
 use zirbana_state::journal::{DatabaseIdentity, NativeReceipt, Operation, OperationAction, OperationId, OperationTarget, Revision};
 
-use super::{LaunchFailure, image, process};
+use super::{LaunchFailure, image, task};
 use crate::DeploymentError;
 use crate::host::Host;
 use crate::record::{Deployed, Record};
-use crate::services::{database_identity, serving};
+use crate::services::postgres::tools;
+use crate::services::serving;
 
-// --- [SEEDS] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn intend(
     document: &Document,
     instances: &[Instance],
     instance: &Name,
-    plan: &crate::shares::SharePlan,
+    created: &BTreeSet<String>,
     revision: Revision,
     assigned: Option<(&BTreeSet<Id<{ Kind::App }>>, &Id<{ Kind::Machine }>)>,
     claim: &mut Claim<'_, Deployed>,
 ) -> Result<(), DeploymentError> {
-    let crate::shares::SharePlan::Databases(plan) = plan else { return Ok(()) };
-    let created = plan
-        .server
-        .changes
-        .iter()
-        .filter_map(|step| match step {
-            zirbana_postgres::DatabaseChange::CreateDatabase { database, .. } => Some(database.as_str()),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
     let bindings = Bindings::new(instances);
     let mut operations = BTreeMap::<_, Vec<_>>::new();
     for (app, process, _, database) in requests(document).filter(|(app, ..)| assigned.is_none_or(|(apps, _)| apps.contains(&app.id))) {
@@ -211,10 +202,10 @@ pub(super) async fn run(
                 let operation = recorded(claim.state(), &seed).ok_or_else(|| failure(format!("{name} has no recorded intent for a newly created database")))?.0.clone();
                 let prepare = async {
                     let image = image(app).await?;
-                    let variables = super::runtime_values(document, app, instances, &values, proxy)?;
-                    Ok((image, variables))
+                    let configuration = super::configuration::local(document, app, instances, &values, proxy)?;
+                    Ok((image, configuration))
                 };
-                Box::pin(process::task(target, app, (&name, process), prepare, (None, None), &operation, claim)).await
+                Box::pin(task::run(target, app, (&name, process), prepare, (None, None), &operation, claim)).await
             }
             .await;
             match outcome {
@@ -242,6 +233,11 @@ fn latest_tasks(entry: &Operation, instance: &Name) -> Result<Option<Vec<Process
         })
         .transpose()
         .map_err(DeploymentError::from)
+}
+
+pub(crate) async fn database_identity(docker: &Docker, project: &Project, instance: &Name, database: &str) -> Result<DatabaseIdentity, DeploymentError> {
+    let unit = crate::ownership::unit(project, instance, None).map_err(PlanError::from)?;
+    Ok(tools::database_identity(docker, &unit, database).await?)
 }
 
 pub(crate) fn check_cluster(record: &Record, instance: &Name, spelling: &str, database: DatabaseIdentity) -> Result<(), DeploymentError> {

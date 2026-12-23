@@ -31,7 +31,7 @@ use zirbana_terminal::Operation;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{ExitStatus, Output};
 
-use crate::application::process::process_name;
+use crate::application::container::process_name;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
 use crate::ownership::{WorkloadLabel, checkout, labelled, project};
@@ -222,7 +222,7 @@ impl Container {
                 (["psql", "-X", "--host=127.0.0.1", "-U", database, "-d", database].map(str::to_owned).into(), Some(vec![format!("PGPASSWORD={password}")])),
             (Client::Redis { member, .. }, None) => (vec![format!("{member}-cli")], None),
             (Client::Redis { member, .. }, Some((user, password))) => {
-                let variable = crate::services::definitions::valkey::client_auth(*member).ok_or(RecordError::Tenants { member: *member })?;
+                let variable = crate::services::valkey::client_auth(*member).ok_or(RecordError::Tenants { member: *member })?;
                 (vec![format!("{member}-cli"), "--user".to_owned(), user.to_owned()], Some(vec![format!("{variable}={password}")]))
             }
         };
