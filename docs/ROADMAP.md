@@ -75,7 +75,7 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 |  [20]   | Limits, order and restart counts under launchd                             | `hosts/service-manager`                            | Daemons behave alike on macOS and Linux                               |
 |  [21]   | State moved between stores, readers added and removed                      | `infrastructure/state`                             | Former readers open no later record                                   |
 |  [22]   | Verified restores on a schedule, destinations with retention locks         | `storage/backup`, `deployment/controller`          | Unrestorable backups raise an alert before they are needed            |
-|  [23]   | Zones created, delegated and moved, RFC 2136 servers                       | `networking/dns`                                   | A domain moves between DNS suppliers with no failed lookup            |
+|  [23]   | Zones created, delegated and moved, RFC 2136 servers                       | `networking/dns`                                   | Domains move between DNS suppliers with no failed lookup              |
 |  [24]   | Public gateway for machines with no public address                         | `networking/reverse-proxy`, `deployment/routes`    | Machines behind NAT serve a public route                              |
 
 ## [04]-[LANGUAGES]
