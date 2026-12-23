@@ -15,7 +15,7 @@ use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefin
 use zirbana_configuration::GeneratedFile;
 use zirbana_docker::images::{Image, ImageReference};
 use zirbana_docker::{Daemon, Docker, DockerError};
-use zirbana_registry::{AuthConfig, Client, PinnedImage};
+use zirbana_registry::{Client, PinnedImage};
 
 use crate::DeploymentError;
 use crate::host::Host;
@@ -51,7 +51,7 @@ impl From<Image> for Runnable {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn registry_client(config: Option<&SecretString>) -> Result<Client, DeploymentError> {
-    Ok(Client::new(config.map_or_else(|| Ok(AuthConfig::default()), |config| config.expose_secret().parse()))?)
+    Ok(Client::new(config.map(ExposeSecret::expose_secret))?)
 }
 
 pub(crate) fn evaluator(home: EngineHome<'_>) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE) }

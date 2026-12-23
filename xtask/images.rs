@@ -12,7 +12,7 @@ use zirbana_registry::{AuthConfig, Client};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box<dyn Error>> {
-    let client = Client::new(env::var(AuthConfig::VARIABLE).map_or_else(|_| Ok(AuthConfig::default()), |text| text.parse()))?;
+    let client = Client::new(env::var(AuthConfig::VARIABLE).ok().as_deref())?;
     let catalogs = workspace.workspace_packages().into_iter().map(|package| package.manifest_path.with_file_name("images.toml").into_std_path_buf());
     let catalogs = catalogs
         .filter_map(|path| match fs_err::read_to_string(&path) {

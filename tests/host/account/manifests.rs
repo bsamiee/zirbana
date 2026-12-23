@@ -12,7 +12,7 @@ use serde_json::error::Category;
 use tokio::time::timeout;
 use zirbana_registry::credentials::CredentialError;
 use zirbana_registry::platforms::display;
-use zirbana_registry::{AuthConfig, Client, Host, PinnedImage, RegistryError};
+use zirbana_registry::{Client, Host, PinnedImage, RegistryError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -58,7 +58,7 @@ async fn a_tag_and_its_digest_read_the_published_platforms(
     #[case] architectures: &[&str],
     #[case] published: &[(&str, &str, &str)],
 ) -> Result<(), Box<dyn core::error::Error>> {
-    let registry = Client::new(Ok(AuthConfig::default()))?;
+    let registry = Client::new(None)?;
     let reference = written.parse::<Reference>()?;
     let pinned = reference.clone_with_digest(digest.to_owned());
     let requests = [&reference, &pinned];
@@ -89,7 +89,7 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
     let [public, github, hub, absent] = [GHCR_PUBLIC, GHCR_PRIVATE, HUB_PRIVATE, HUB_ABSENT].map(str::parse::<Reference>);
     let (public, github, hub, absent) = (public?, github?, hub?, absent?);
     let references = [&github, &public, &hub, &absent];
-    let registry = Client::new(written.unwrap_or("{}").parse())?;
+    let registry = Client::new(written)?;
     let mut found = timeout(DEADLINE, registry.inspect_all(references, NonZero::try_from(references.len())?)).await?;
     assert_eq!(found.keys().copied().collect::<HashSet<_>>(), HashSet::from(references), "the manifest batch retained every request");
 
@@ -113,7 +113,7 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
 async fn an_absent_tag_and_an_unreachable_registry_keep_distinct_causes() -> Result<(), Box<dyn core::error::Error>> {
     let manifest = "alpine:zirbana-trial-absent".parse::<Reference>()?;
     let unreachable = "zirbana-trial.invalid/busybox:1.37.0".parse::<Reference>()?;
-    let registry = Client::new(Ok(AuthConfig::default()))?;
+    let registry = Client::new(None)?;
     let requests = [&manifest, &unreachable];
     let found = timeout(DEADLINE, registry.inspect_all(requests, NonZero::try_from(requests.len())?)).await?;
     assert_eq!(found.keys().copied().collect::<HashSet<_>>(), HashSet::from(requests), "missing tag and unreachable registry observations");

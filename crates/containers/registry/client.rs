@@ -83,9 +83,9 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    pub fn new(credentials: Result<AuthConfig, CredentialError>) -> Result<Self, RegistryError> {
+    pub fn new(auth_config: Option<&str>) -> Result<Self, RegistryError> {
         let options = || ClientConfig { connect_timeout: Some(Duration::from_secs(30)), read_timeout: Some(Duration::from_mins(2)), ..ClientConfig::default() };
-        Self::with_config(options, credentials, BTreeMap::from([(Host::DOCKER_HUB, Host::GOOGLE_MIRROR)]))
+        Self::with_config(options, auth_config.map_or_else(|| Ok(AuthConfig::default()), str::parse), BTreeMap::from([(Host::DOCKER_HUB, Host::GOOGLE_MIRROR)]))
     }
 
     pub fn with_config(options: impl Fn() -> ClientConfig, credentials: Result<AuthConfig, CredentialError>, mirrors: BTreeMap<Host, Host>) -> Result<Self, RegistryError> {
