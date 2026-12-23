@@ -33,7 +33,7 @@ async fn run(connection: u64, mut channel: Channel<impl AsyncRead + AsyncWrite +
                     Ok(Incoming::Request(request)) => {
                         let id = request.id.into_owned();
                         let id = if ids.contains(&id) { Id::Null } else { id };
-                        let result = match Method::parse(&request.method) {
+                        let result = match request.method.parse().ok() {
                             _ if id == Id::Null => Err(ErrorCode::InvalidRequest.into()),
                             _ if pending.len() >= policy.max_pending.get() => Err(ErrorCode::ServerIsBusy.into()),
                             Some(Method::Hold) => protocol::fields(request.params.as_deref()).map(Command::Hold),

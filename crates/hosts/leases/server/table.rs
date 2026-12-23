@@ -365,7 +365,7 @@ impl<R, L> ExclusiveLeases<R, L> {
         match protocol::incoming(&frame) {
             Err((id, error)) => protocol::refusal(&id, &error, limits.frame_limit).map(Some),
             Ok(Incoming::Notification(notification)) => {
-                if Method::parse(&notification.method) == Some(Method::Cancel)
+                if notification.method.parse() == Ok(Method::Cancel)
                     && let Some(raw) = notification.params
                     && let Ok(Cancel { id }) = protocol::decode(raw.get().as_bytes())
                     && let Some(Some(token)) = self.requests.get(&id)
@@ -378,7 +378,7 @@ impl<R, L> ExclusiveLeases<R, L> {
                 let id = request.id.into_owned();
                 let params = request.params.as_deref();
                 let duplicate = self.requests.contains_key(&id);
-                let admitted = match Method::parse(&request.method) {
+                let admitted = match request.method.parse().ok() {
                     _ if duplicate => Err(ErrorCode::InvalidRequest.into()),
                     Some(Method::Fixture) if self.jobs.len() >= limits.max_pending.get() => Err(ErrorCode::ServerIsBusy.into()),
                     Some(Method::Fixture) => protocol::params(params, decode).and_then(|requested| {

@@ -10018,6 +10018,7 @@ version = "0.0.0"
 dependencies = [
  "backon",
  "bytes",
+ "derive_more",
  "fs-err",
  "futures",
  "hex",
@@ -10028,6 +10029,8 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serde_with",
+ "strum 0.28.0",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",

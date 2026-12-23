@@ -9,7 +9,7 @@ mod process;
 mod protocol;
 pub mod server;
 
-pub use client::{Client, Handle, Isolation, Lease, LeaseKey, LeaseRequest, LeaseState, Status};
+pub use client::{Client, Handle, Isolation, Lease, LeaseKey, LeaseRequest, LeaseState, ReleaseMode, Status};
 pub use errors::{LeaseError, Refusal};
 #[cfg(unix)]
 pub use process::Process;

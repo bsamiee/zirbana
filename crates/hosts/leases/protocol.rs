@@ -26,34 +26,17 @@ pub(crate) const PENDING: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-macro_rules! methods {
-    ($($method:ident => $name:literal),+ $(,)?) => {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        pub(crate) enum Method { $($method),+ }
-
-        impl Method {
-            pub(crate) fn parse(name: &str) -> Option<Self> {
-                match name {
-                    $($name => Some(Self::$method),)+
-                    _ => None,
-                }
-            }
-
-            const fn name(self) -> &'static str {
-                match self { $(Self::$method => $name),+ }
-            }
-        }
-    };
-}
-
-methods! {
-    Hold => "hold",
-    Renew => "renew",
-    Release => "release",
-    Status => "status",
-    Ping => "ping",
-    Fixture => "fixture",
-    Cancel => "$/cancel",
+#[derive(Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub(crate) enum Method {
+    Hold,
+    Renew,
+    Release,
+    Status,
+    Ping,
+    Fixture,
+    #[strum(serialize = "$/cancel")]
+    Cancel,
 }
 
 #[derive(Debug)]
@@ -123,7 +106,7 @@ impl<T> Channel<T> {
     pub(crate) fn request<P: Serialize>(&mut self, method: Method, params: Option<&P>) -> Result<(Id<'static>, Bytes), LeaseError> {
         let id = Id::Number(self.next);
         let params = params.map(to_raw_value).transpose()?;
-        let message = encode(&Request::borrowed(method.name(), params.as_deref(), id.clone()), self.stream.codec().limit)?;
+        let message = encode(&Request::borrowed(method.into(), params.as_deref(), id.clone()), self.stream.codec().limit)?;
         self.next = self.next.wrapping_add(1);
         Ok((id, message))
     }

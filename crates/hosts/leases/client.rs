@@ -1,5 +1,4 @@
-use core::borrow::Borrow;
-use core::fmt::{self, NumBuffer};
+use core::fmt::NumBuffer;
 use core::num::NonZero;
 use core::str::FromStr;
 use core::time::Duration;
@@ -9,7 +8,7 @@ use std::sync::Arc;
 use hmac_sha256::Hash;
 use jsonrpsee_types::Id;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::LeaseError;
@@ -20,7 +19,8 @@ use crate::protocol::{self, Channel, Method, Step};
 
 // --- [KEYS]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::AsRef, derive_more::Display, serde_with::DeserializeFromStr, serde_with::SerializeDisplay)]
+#[as_ref(str)]
 pub struct LeaseKey(Arc<str>);
 
 impl LeaseKey {
@@ -44,30 +44,10 @@ impl From<Process> for LeaseKey {
     }
 }
 
-impl Borrow<str> for LeaseKey {
-    fn borrow(&self) -> &str { &self.0 }
-}
-
-impl AsRef<str> for LeaseKey {
-    fn as_ref(&self) -> &str { &self.0 }
-}
-
-impl fmt::Display for LeaseKey {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result { output.write_str(&self.0) }
-}
-
 impl FromStr for LeaseKey {
     type Err = LeaseError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> { Self::try_new(text) }
-}
-
-impl Serialize for LeaseKey {
-    fn serialize<S: serde::Serializer>(&self, output: S) -> Result<S::Ok, S::Error> { output.serialize_str(&self.0) }
-}
-
-impl<'protocol> Deserialize<'protocol> for LeaseKey {
-    fn deserialize<D: Deserializer<'protocol>>(decoder: D) -> Result<Self, D::Error> { Self::try_new(std::borrow::Cow::<str>::deserialize(decoder)?).map_err(serde::de::Error::custom) }
 }
 
 // --- [SHARED_LEASES]
@@ -104,9 +84,9 @@ pub(crate) struct Release {
     pub(crate) mode: ReleaseMode,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ReleaseMode {
+pub enum ReleaseMode {
     #[default]
     Grace,
     Immediate,
@@ -115,13 +95,9 @@ pub(crate) enum ReleaseMode {
 
 // --- [EXCLUSIVE_LEASES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
 #[serde(transparent)]
 pub struct Handle(pub(crate) NonZero<u64>);
-
-impl fmt::Display for Handle {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt(output) }
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -190,11 +166,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
 
     pub async fn renew(&mut self, key: &LeaseKey, ttl: Duration) -> Result<(), LeaseError> { self.0.call(Method::Renew, Some(&Hold { key: key.clone(), ttl_ms: Some(ttl_millis(ttl)?) })).await }
 
-    pub async fn release(&mut self, key: &LeaseKey) -> Result<(), LeaseError> { self.0.call(Method::Release, Some(&Release { key: key.clone(), mode: ReleaseMode::Grace })).await }
-
-    pub async fn release_now(&mut self, key: &LeaseKey) -> Result<(), LeaseError> { self.0.call(Method::Release, Some(&Release { key: key.clone(), mode: ReleaseMode::Immediate })).await }
-
-    pub async fn stop_timed(&mut self, key: &LeaseKey) -> Result<(), LeaseError> { self.0.call(Method::Release, Some(&Release { key: key.clone(), mode: ReleaseMode::Timed })).await }
+    pub async fn release(&mut self, key: &LeaseKey, mode: ReleaseMode) -> Result<(), LeaseError> { self.0.call(Method::Release, Some(&Release { key: key.clone(), mode })).await }
 
     pub async fn status(&mut self) -> Result<Status, LeaseError> { self.0.call::<(), _>(Method::Status, None).await }
 

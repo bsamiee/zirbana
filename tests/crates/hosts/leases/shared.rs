@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex}
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
 use zirbana_leases::server::{Outcome, Policy, Stop, serve, wait_ready};
-use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState};
+use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState, ReleaseMode};
 
 use super::fixtures::{DEADLINE, Failure, TICK, response, send};
 
@@ -110,7 +110,7 @@ async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(#[
     };
     let requests = async move {
         client.hold(&requested).await?;
-        client.release(&requested).await?;
+        client.release(&requested, ReleaseMode::Grace).await?;
         ended(client.closed().await);
         Ok::<_, Failure>(())
     };
@@ -229,14 +229,14 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
             last.status().await?.leases,
             BTreeMap::from([(shared.clone(), LeaseState::Held { holders: 2, expires_in_ms: None }), (separate.clone(), LeaseState::Held { holders: 1, expires_in_ms: None }),])
         );
-        first.release_now(&shared).await?;
+        first.release(&shared, ReleaseMode::Immediate).await?;
         drop(first);
 
         let separate_cleanup = next_cleanup(cleaning).await?;
         assert_eq!(separate_cleanup.label, separate);
         separate_cleanup.settle(Ok(()))?;
 
-        last.release(&shared).await?;
+        last.release(&shared, ReleaseMode::Grace).await?;
         assert_matches!(last.status().await?.leases.get(&shared), Some(LeaseState::Grace { .. }));
         let within_grace = GRACE.saturating_sub(TICK);
         assert_matches!(timeout(within_grace, cleaning.recv()).await, Err(_), "the shared label is still in grace");
@@ -245,7 +245,7 @@ async fn returning_within_grace_keeps_the_shared_session_until_its_new_deadline(
         drop(last);
         assert_matches!(timeout(GRACE + TICK, cleaning.recv()).await, Err(_), "the previous deadline no longer owns the label");
 
-        returned.release(&shared).await?;
+        returned.release(&shared, ReleaseMode::Grace).await?;
         drop(returned);
         assert_matches!(timeout(within_grace, cleaning.recv()).await, Err(_), "the new holder receives a full grace period");
         let cleanup = next_cleanup(cleaning).await?;
@@ -270,7 +270,7 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
         independent.hold(&unrelated).await?;
 
         let release = async {
-            assert_matches!(owner.release_now(&fixture).await,
+            assert_matches!(owner.release(&fixture, ReleaseMode::Immediate).await,
                 Err(LeaseError::Refused(error)) if error.code == -32603 && error.message == format!("could not clean `fixture`: {cause}") && error.data.is_none());
         };
         let fail_cleanup = async {
@@ -342,7 +342,7 @@ async fn timed_holds_outlive_their_connection_and_renew_without_shortening() -> 
 
         observer.hold_for(&timed, lifetime).await?;
         let stopped = Instant::now();
-        let stopping = observer.stop_timed(&timed);
+        let stopping = observer.release(&timed, ReleaseMode::Timed);
         let finishing = async {
             let cleanup = next_cleanup(cleaning).await?;
             assert_eq!((&cleanup.label, Instant::now()), (&timed, stopped), "explicit stop starts cleanup without a grace period");
