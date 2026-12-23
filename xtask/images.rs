@@ -13,8 +13,10 @@ use zirbana_registry::{AuthConfig, Client};
 
 pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box<dyn Error>> {
     let client = Client::new(env::var(AuthConfig::VARIABLE).ok().as_deref())?;
-    let catalogs = workspace.workspace_packages().into_iter().map(|package| package.manifest_path.with_file_name("images.toml").into_std_path_buf());
-    let catalogs = catalogs
+    let catalogs = workspace
+        .workspace_packages()
+        .into_iter()
+        .map(|package| package.manifest_path.with_file_name("images.toml").into_std_path_buf())
         .filter_map(|path| match fs_err::read_to_string(&path) {
             Err(absent) if absent.kind() == ErrorKind::NotFound => None,
             read => Some(read.map_err(Box::<dyn Error>::from).and_then(|source| Ok((path, source.parse::<DocumentMut>()?)))),

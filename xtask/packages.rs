@@ -13,8 +13,8 @@ use zirbana_bindings::{Bindings, Language};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn generate(root: &Path, version: Option<Version>) -> Result<(), Box<dyn Error>> {
-    let shared = version.as_ref().map_or_else(|| env!("CARGO_PKG_VERSION").to_owned(), Version::to_string);
+pub(crate) fn generate(root: &Path, version: Option<&Version>) -> Result<(), Box<dyn Error>> {
+    let shared = version.map_or_else(|| env!("CARGO_PKG_VERSION").to_owned(), Version::to_string);
     version.map(|_| set_version(root, &shared)).transpose()?;
     let schema = Document::schema();
     let bindings = Bindings::compile(&schema).map_err(|errors| errors.iter().join("\n"))?;
@@ -44,8 +44,6 @@ fn remove_obsolete(language: Language, written: &BTreeSet<&Path>) -> Result<(), 
         })
     })
 }
-
-// --- [VERSION]
 
 fn set_version(root: &Path, version: &str) -> Result<(), Box<dyn Error>> {
     let manifest_path = root.join("Cargo.toml");
