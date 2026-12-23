@@ -8,6 +8,7 @@ use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ExecConfig, ExecInspectResponse};
 use bollard::query_parameters::WaitContainerOptions;
+use futures::future::{self, OptionFuture};
 use futures::{Stream, TryStreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
@@ -75,41 +76,16 @@ impl Docker {
 
     pub async fn capture(&self, container: &str, config: ExecConfig, stdin: Option<&[u8]>, limits: Limits) -> Result<Output, DockerError> {
         timeout(limits.within, async {
-            let config = ExecConfig { attach_stdin: Some(stdin.is_some()), ..config };
-            let Attached { id, output, mut input } = self.attach_exec(container, config).await?;
-            let mut write = pin!(async {
-                match stdin {
-                    Some(bytes) => {
-                        input.write_all(bytes).await?;
-                        input.shutdown().await
-                    }
-                    None => Ok(()),
-                }
-            });
-            let mut reading = pin!(collect(output, container, limits.bytes));
-            let (captured, written, status) = tokio::select! {
-                biased;
-                written = &mut write => (reading.await?, written, None),
-                captured = &mut reading => {
-                    let captured = captured?;
-                    match stdin {
-                        Some(_) => match self.api().inspect_exec(&id).await? {
-                            ExecInspectResponse { running: Some(false), exit_code: Some(0), .. } => (captured, write.await, Some(0)),
-                            ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => return Ok(Output { status, ..captured }),
-                            ExecInspectResponse { running: Some(true), .. } => (captured, write.await, None),
-                            _ => return Err(DockerError::missing(id)),
-                        },
-                        None => (captured, write.await, None),
-                    }
-                }
-            };
-            let status = match status {
-                Some(status) => status,
-                None => self.finished_exec(&id).await?,
-            };
-            match status {
-                0 => written.map(|()| Output { status, ..captured }).map_err(DockerError::from),
-                _ => Ok(Output { status, ..captured }),
+            let Attached { id, output, mut input } = self.attach_exec(container, ExecConfig { attach_stdin: Some(stdin.is_some()), ..config }).await?;
+            let writing = OptionFuture::from(stdin.map(async |bytes| {
+                input.write_all(bytes).await?;
+                input.shutdown().await
+            }));
+            let (written, captured) = future::join(writing, collect(output, container, limits.bytes)).await;
+            let captured = captured?;
+            match self.finished_exec(&id).await? {
+                0 => written.transpose().map(|_| captured).map_err(DockerError::from),
+                status => Ok(Output { status, ..captured }),
             }
         })
         .await

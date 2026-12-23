@@ -3,19 +3,20 @@ use std::io;
 use bollard::body_try_stream;
 use bollard::container::PathStatResponse;
 use bollard::errors::Error;
-use bollard::models::ExecConfig;
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
 use futures::{StreamExt, TryStreamExt, future, stream};
 use secrecy::{ExposeSecret, SecretSlice};
 use smol_tar::{TarEntry, TarReader, TarRegularFile, TarWriter};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, DuplexStream, duplex};
-use tokio::sync::oneshot;
 use tokio_util::io::{ReaderStream, StreamReader};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::client::{Docker, joined};
+use crate::containers::exec::Limits;
+use crate::containers::health::{probe_image, unchecked, unlogged};
 use crate::containers::id_of;
+use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, found};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,12 +28,6 @@ pub struct File<'file> {
     pub uid: u32 = 0,
     pub gid: u32 = 0,
     pub content: &'file [u8],
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum WriteMode {
-    PreserveOr(u32),
-    Set(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -93,7 +88,49 @@ impl Docker {
         transferred(written, uploaded)
     }
 
-    pub async fn replace_file(&self, container: &str, entry: File<'_>, mode: WriteMode) -> Result<(), DockerError> { replace(self, container, entry, mode).await }
+    pub async fn replace_file(&self, container: &str, File { path, mode, uid, gid, content }: File<'_>) -> Result<(), DockerError> {
+        let destination = format!("/{}", relative(path).ok_or_else(|| DockerError::InvalidPath { path: path.to_owned() })?);
+        let id = id_of(&self.container(container).await?.ok_or_else(|| DockerError::missing(container))?)?.to_owned();
+        let mode = match self.file_status(&id, &destination).await? {
+            Some(held) if plain(&held) => posix_mode(held.file_mode),
+            Some(_) => return Err(DockerError::NotRegularFile { container: id, path: destination }),
+            None => mode,
+        };
+        let (folder, _) = destination.rsplit_once('/').unwrap_or_default();
+        let staged = format!("{folder}/.{}.staged", Uuid::new_v4().simple());
+        let (docker, content) = (self.clone(), content.to_vec());
+        joined(
+            tokio::spawn(async move {
+                let replaced = async {
+                    docker.put_files(&id, "/", [File { path: &staged, mode, uid, gid, content: &content }]).await?;
+                    docker.move_files(&id, &["mv", "-fT", "--"], &[&staged, &destination]).await
+                };
+                match replaced.await {
+                    Ok(()) => Ok(()),
+                    failed => DockerError::cleaned(failed, docker.move_files(&id, &["rm", "-f", "--"], &[&staged]).await),
+                }
+            })
+            .await,
+        )?
+    }
+
+    async fn move_files(&self, container: &str, command: &[&str], paths: &[&str]) -> Result<(), DockerError> {
+        const ROOT: &str = "/proc/1/root";
+        const NOT_FOUND: [i64; 2] = [126, 127];
+        let words = |root: &str| command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{path}"))).collect::<Vec<_>>();
+        let own = ExecConfig { user: Some("0".to_owned()), cmd: Some(words("")), ..ExecConfig::default() };
+        match self.output(container, own).await {
+            Err(DockerError::Exited { status, .. }) if NOT_FOUND.contains(&status) => {
+                let image = self.acquire(&probe_image()?, None).await?.id.to_string();
+                let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), log_config: Some(unlogged()), ..HostConfig::default() };
+                let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), entrypoint: Some(words(ROOT)), healthcheck: Some(unchecked()), host_config: Some(host), ..ContainerCreateBody::default() };
+                let helper = Temporary::create(self, body, None).await?;
+                let moved = async { helper.run(Limits { .. }).await?.success(container, words("").join(" ")) }.await;
+                DockerError::cleaned(moved.map(drop), helper.close().await)
+            }
+            moved => moved.map(drop),
+        }
+    }
 }
 
 fn archive<'file>(files: impl IntoIterator<Item = File<'file>>) -> Result<(DuplexStream, impl Future<Output = Result<(), DockerError>>), DockerError> {
@@ -175,56 +212,3 @@ async fn read_archive(docker: &Docker, container: &str, path: &str, limit: usize
 }
 
 fn classify(source: io::Error) -> DockerError { source.downcast::<DockerError>().unwrap_or_else(|other| other.downcast::<Error>().map_or_else(DockerError::from, DockerError::from)) }
-
-async fn replace(docker: &Docker, container: &str, entry: File<'_>, mode: WriteMode) -> Result<(), DockerError> {
-    let File { path, uid, gid, content, .. } = entry;
-    let destination = format!("/{}", relative(path).ok_or_else(|| DockerError::InvalidPath { path: path.to_owned() })?);
-    let held = docker.container(container).await?.ok_or_else(|| DockerError::missing(container))?;
-    let id = id_of(&held)?.to_owned();
-    let (directory, _) = destination.rsplit_once('/').ok_or_else(|| DockerError::InvalidPath { path: path.to_owned() })?;
-    let staged = format!("{directory}/.{}.staged", Uuid::new_v4().simple());
-    let current = docker.file_status(&id, &destination).await?;
-    match current.as_ref() {
-        Some(current) if !plain(current) => return Err(DockerError::NotRegularFile { container: id, path: destination }),
-        _ => (),
-    }
-    let mode = match mode {
-        WriteMode::Set(mode) => mode,
-        WriteMode::PreserveOr(fallback) => current.map_or(fallback, |current| posix_mode(current.file_mode)),
-    };
-    let (reader, write) = archive([File { path: &staged, mode, uid, gid, content }])?;
-    let staged = staged.clone();
-    let (complete, ready) = oneshot::channel::<bool>();
-    let docker = docker.clone();
-    let canceled = CancellationToken::new();
-    let _cancel = canceled.clone().drop_guard();
-    let task = tokio::spawn(async move {
-        if canceled.is_cancelled() {
-            return Ok(());
-        }
-        let exec = |cmd| ExecConfig { user: Some("0".to_owned()), cmd: Some(cmd), ..ExecConfig::default() };
-        let uploaded = docker.upload_archive(&id, "/", reader).await;
-        let staged = staged.as_str();
-        let moved = match uploaded {
-            Ok(()) if ready.await.unwrap_or(false) && !canceled.is_cancelled() => {
-                let command = exec(vec!["mv".to_owned(), "-fT".to_owned(), "--".to_owned(), staged.to_owned(), destination]);
-                docker.output(&id, command).await.map(|_| Some(()))
-            }
-            Ok(()) => Ok(None),
-            Err(error) => Err(error),
-        };
-        match moved {
-            Ok(Some(())) => Ok(()),
-            outcome => {
-                let command = exec(["rm", "-f", "--", staged].map(str::to_owned).into());
-                let cleanup = docker.output(&id, command).await.map(drop).inspect_err(|failure| {
-                    tracing::warn!(container = %id, %staged, error = %failure, "could not remove the staged container file");
-                });
-                DockerError::cleaned(outcome.map(drop), cleanup)
-            }
-        }
-    });
-    let written = write.await;
-    complete.send(written.is_ok()).unwrap_or_default();
-    transferred(written, joined(task.await)?)
-}

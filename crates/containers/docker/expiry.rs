@@ -4,7 +4,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, ContainerSummaryStateEnum};
-use bollard::query_parameters::ListContainersOptions;
 use futures::future::OptionFuture;
 use futures::{StreamExt, future, stream};
 use hmac_sha256::Hash;
@@ -156,10 +155,7 @@ impl Observation {
 impl Docker {
     pub async fn observe_expiring(&self, namespace: &Namespace, home: &str, deadlines: &Path, bound: NonZero<usize>) -> Result<(Observation, Vec<DockerError>), NEVec<DockerError>> {
         let selected = [namespace.key(Label::Time), format!("{}={}", namespace.key(Label::Project), Project::helper(namespace.clone()))];
-        let listing = future::join_all(selected.map(async |label| {
-            let options = ListContainersOptions { all: true, filters: Some(filters("label", vec![label])), ..ListContainersOptions::default() };
-            self.api().list_containers(Some(options)).await.map_err(DockerError::from)
-        }));
+        let listing = future::join_all(selected.map(|label| self.containers(filters("label", vec![label]))));
         let records = async {
             let mut entries = match fs_err::tokio::read_dir(deadlines).await {
                 Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(Vec::new()),

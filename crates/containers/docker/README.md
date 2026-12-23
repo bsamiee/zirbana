@@ -22,7 +22,7 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
 }
 ```
 
-A `ContainerSpec` holds a native Engine request beside its image, readiness probe and uploaded files. Each container's labels record a digest of every field it was created from, so a plan names the fields a change touches.
+A `ContainerSpec` holds a native Engine request beside its image, readiness probe and uploaded files. Each container's labels record a digest of every field it was created from, so a plan names the fields a change touches, and the fields another tool changed by recreating the container.
 
 Replacement starts the new container beside the old one when their ports, storage, devices and addresses allow it, and stops the old one first otherwise. `Docker::replace` accepts one container or a set that changes together. `Retention` states whether the old containers go at once or stay until `complete_handover` or `roll_back_handover`. Each step is recorded in container names, and `recover_replacements` finishes or reverses whatever a stopped process left.
 

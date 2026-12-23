@@ -35,7 +35,7 @@ pub struct ClientConfig {
     pub jump: Option<Client> = None,
     pub timeout: Option<Duration> = None,
     pub keepalive: Option<(Duration, NonZero<usize>)> = None,
-    pub max_sessions: Option<NonZero<usize>> = None,
+    pub max_sessions: Option<NonZero<usize>> = NonZero::new(10),
     pub preferred: Preferred = Preferred::DEFAULT,
 }
 

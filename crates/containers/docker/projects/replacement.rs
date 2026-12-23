@@ -258,8 +258,7 @@ impl Observation {
 
 // --- [OCCUPANCY]
 
-#[derive(Debug)]
-pub struct Occupancy<'held> {
+struct Occupancy<'held> {
     host: Option<&'held HostConfig>,
     networks: Option<&'held HashMap<String, EndpointSettings>>,
     storage: Option<Vec<(Option<MountType>, Option<&'held str>, bool)>>,
@@ -291,8 +290,7 @@ impl<'held> From<&'held ContainerInspectResponse> for Occupancy<'held> {
 }
 
 impl Occupancy<'_> {
-    #[must_use]
-    pub fn can_run_beside(&self, held: &ContainerInspectResponse) -> bool {
+    fn can_run_beside(&self, held: &ContainerInspectResponse) -> bool {
         let hosts = [held.host_config.as_ref(), self.host].into_iter().flatten().collect::<Vec<_>>();
         let shares_namespace = |host: &&HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
         let inherits_mounts = |host: &&HostConfig| host.volumes_from.as_ref().is_some_and(|from| !from.is_empty()) || host.binds.as_ref().is_some_and(|binds| !binds.is_empty());
@@ -417,7 +415,7 @@ impl Replacement<'_> {
         }
         if let Some(previous) = &previous {
             self.project.shares(labels(previous)).ok_or_else(|| taken(previous.id.clone()))?;
-            (self.retention == Retention::Remove || !auto_removes(previous)).ok_or_else(|| DockerError::Unretainable { name: spec.name.clone() })?;
+            (self.retention == Retention::Remove || !auto_removes(previous.host_config.as_ref())).ok_or_else(|| DockerError::Unretainable { name: spec.name.clone() })?;
         }
         Ok(previous)
     }
@@ -477,7 +475,7 @@ impl Replacement<'_> {
         for Prepared { position, predecessor, .. } in prepared.iter().rev() {
             let Some(held) = predecessor else { continue };
             let id = id_of(held).map_err(failed)?;
-            if auto_removes(held) {
+            if auto_removes(held.host_config.as_ref()) {
                 docker.stop_and_remove(id).await.map_err(failed)?;
                 continue;
             }
@@ -556,7 +554,7 @@ impl Docker {
         self.recover_replacement(&spec.project, &spec.name).await?;
         match self.container(&spec.name).await? {
             Some(held) if held.id.as_deref() != Some(id) && spec.project.matches(labels(&held)) && spec.differences(&held)?.is_empty() => return self.start(spec, id_of(&held)?).await,
-            None if spec.auto_removes() && self.container(id).await?.is_none() => return self.install(spec).await,
+            None if auto_removes(spec.body.host_config.as_ref()) && self.container(id).await?.is_none() => return self.install(spec).await,
             _ => (),
         }
         let members = nev![Member { spec, predecessor: Some(id.to_owned()) }];
@@ -798,7 +796,7 @@ impl Docker {
     pub async fn retain(&self, project: &Project, id: &str) -> Result<(), DockerError> {
         let held = self.container(id).await?.ok_or_else(|| DockerError::missing(id))?;
         let address = format!("{}{id}", retained_prefix(project));
-        let owned = held.id.as_deref() == Some(id) && project.matches(labels(&held)) && !auto_removes(&held);
+        let owned = held.id.as_deref() == Some(id) && project.matches(labels(&held)) && !auto_removes(held.host_config.as_ref());
         owned.ok_or_else(|| Conflict { name: address.clone(), owner: ConflictOwner::Container(held.id.clone()) })?;
         if is_active(&held) {
             self.stop(id).await?;

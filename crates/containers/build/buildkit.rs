@@ -71,13 +71,13 @@ pub async fn build(docker: &Docker, image: &ImageBuild<'_>) -> Result<Digest, Bu
     let session = identifier();
     let shared = hash(&[source.tree().as_bytes(), b"\0".as_slice(), source.prefix().as_os_str().as_encoded_bytes()].concat()).to_string();
     let context = SourceOp { identifier: format!("local://{CONTEXT}"), attrs: BTreeMap::from([("local.session".to_owned(), session.clone()), ("local.sharedkeyhint".to_owned(), shared)]) };
-    let dockerfile = FileActionMkFile { path: "/Dockerfile".to_owned(), mode: 0o644, data: definition.dockerfile().as_bytes().to_vec(), owner: None, timestamp: -1 };
+    let dockerfile = FileActionMkFile { path: "/Dockerfile".to_owned(), mode: 0o644, data: definition.dockerfile.as_bytes().to_vec(), owner: None, timestamp: -1 };
     let dockerfile = FileAction { input: -1, secondary_input: -1, output: 0, action: Some(Action::Mkfile(dockerfile)) };
     let inputs = HashMap::from([
         ("dockerfile".to_owned(), operation(op::Op::File(FileOp { actions: vec![dockerfile] }), &["file.base"])),
         (CONTEXT.to_owned(), operation(op::Op::Source(context), &["source.local", "source.local.sessionid", "source.local.sharedkeyhint"])),
     ]);
-    let arguments = definition.arguments().iter().map(|(key, value)| (format!("build-arg:{key}"), value.clone()));
+    let arguments = definition.arguments.iter().map(|(key, value)| (format!("build-arg:{key}"), value.clone()));
     let attributes = arguments
         .chain([
             ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()),
@@ -101,7 +101,7 @@ pub async fn build(docker: &Docker, image: &ImageBuild<'_>) -> Result<Digest, Bu
 }
 
 async fn acquire(docker: &Docker, definition: &ImageDefinition, builder: &Platform, platform: &Platform) -> Result<(), BuildError> {
-    let bases = definition.builder_images().iter().zip(iter::repeat(builder)).chain(definition.target_images().iter().zip(iter::repeat(platform)));
+    let bases = definition.builder_images.iter().zip(iter::repeat(builder)).chain(definition.target_images.iter().zip(iter::repeat(platform)));
     let pulling = bases.unique_by(|(image, wanted)| (*image, platforms::display(wanted).to_string())).map(async |(image, wanted)| docker.acquire(&PinnedImage::parse(image)?, Some(wanted)).await);
     Ok(future::join_all(pulling).await.into_iter().try_for_each(|pulled| pulled.map(drop))?)
 }

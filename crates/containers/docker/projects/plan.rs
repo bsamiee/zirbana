@@ -10,7 +10,7 @@ use zirbana_registry::{PinnedImage, RegistryError};
 use crate::client::Docker;
 use crate::containers::comparison::{Difference, live_update};
 use crate::containers::health::probe_image;
-use crate::containers::{ContainerSpec, id_of, labels, name_of, owns_volume, ports, volume_mounts};
+use crate::containers::{ContainerSpec, auto_removes, id_of, labels, name_of, owns_volume, ports, volume_mounts};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::networks;
 use crate::projects::replacement::{ServiceSet, Transactions};
@@ -109,7 +109,7 @@ impl Plan {
             let members = NEVec::from((set.first(), set.iter().skip(1).collect()));
             let interrupted = index.transactions.interrupted(&set.first().name)?.is_some();
             let actions = index.actions(&members, false)?;
-            let durable = set.iter().all(|spec| spec.project.owner.is_none() && !spec.auto_removes());
+            let durable = set.iter().all(|spec| spec.project.owner.is_none() && !auto_removes(spec.body.host_config.as_ref()));
             let initial = actions.iter().all(|change| matches!(change, Change::Create(_)));
             let replaces = set.len().get() > 1 && actions.iter().any(|change| matches!(change, Change::Recreate { .. }));
             if interrupted || durable && (initial || replaces) {

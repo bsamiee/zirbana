@@ -37,7 +37,7 @@ struct Counter {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub async fn accepted_connections(&self, namespace: &Namespace, id: &str) -> Result<Option<u64>, DockerError> {
+    pub(crate) async fn accepted_connections(&self, namespace: &Namespace, id: &str) -> Result<Option<u64>, DockerError> {
         const COUNT: &str = r#"for link in /sys/class/net/*; do link=${link##*/}; [ "$link" = lo ] || devices="${devices:+$devices, }\"$link\""; done
 {
     echo 'add table netdev activity'

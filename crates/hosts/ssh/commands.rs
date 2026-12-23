@@ -187,15 +187,6 @@ impl Process {
         }
     }
 
-    pub async fn wait_success(mut self) -> Result<(), SshError> {
-        let status = core::future::poll_fn(|cx| self.poll_closing(cx)).await?;
-        let failure = self.shutdown_error.take();
-        self.success(status).and_then(|()| match failure {
-            Some(source) => Err(SshError::Input { host: self.channel.connection.host().to_owned(), command: self.command, source }),
-            None => Ok(()),
-        })
-    }
-
     fn poll_closing(&mut self, cx: &mut Context<'_>) -> Poll<Result<u32, SshError>> {
         let finished = self.poll_finished(cx);
         if self.channel.closed {

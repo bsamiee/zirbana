@@ -1,4 +1,4 @@
-pub mod apply;
+mod apply;
 pub mod plan;
 pub mod removal;
 pub mod replacement;
@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
-use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, ListVolumesOptions};
+use bollard::query_parameters::{ListNetworksOptions, ListVolumesOptions};
 use futures::{StreamExt, future, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -61,6 +61,7 @@ pub enum Label {
     Name,
     ConfigHash,
     Image,
+    Inherited,
     Readiness,
     Uploads,
     Manager,
@@ -172,8 +173,7 @@ pub struct Observation {
 
 impl Docker {
     pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> {
-        let options = ListContainersOptions { all: true, filters: Some(project.filter()), ..ListContainersOptions::default() };
-        let mut containers = self.api().list_containers(Some(options)).await?;
+        let mut containers = self.containers(project.filter()).await?;
         containers.retain(|held| project.owns(held.labels.as_ref()));
         Ok(containers)
     }
@@ -186,8 +186,7 @@ impl Docker {
             let inspected = stream::iter(ids).map(async |id| self.container(&id).await).buffer_unordered(bound.get()).filter_map(async |answer| answer.transpose()).collect::<Vec<_>>().await;
             inspected.into_iter().collect::<Validated<Vec<_>, _>>().ok()
         };
-        let options = ListContainersOptions { all: true, filters: Some(filters("name", vec![format!("^/{prefix}")])), ..ListContainersOptions::default() };
-        let listed = async { self.api().list_containers(Some(options)).await.map_err(DockerError::from) };
+        let listed = self.containers(filters("name", vec![format!("^/{prefix}")]));
         let volumes = async {
             let (by_name, by_label) = future::join(self.volumes(filters("name", vec![format!("^{prefix}")])), self.volumes(project.filter())).await;
             Validated::from(by_name).map2(Validated::from(by_label), |named, owned| named.into_iter().chain(owned).unique_by(|volume| volume.name.clone()).collect())

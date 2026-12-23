@@ -164,7 +164,7 @@ impl Docker {
 impl Docker {
     pub async fn wait_ready(&self, spec: &ContainerSpec, container: &str) -> Result<(), NEVec<DockerError>> { self.wait_probe(&spec.project, &spec.name, container, &spec.probe).await }
 
-    pub async fn wait_ready_as_recorded(&self, project: &Project, held: &ContainerInspectResponse) -> Result<(), NEVec<DockerError>> {
+    pub(crate) async fn wait_ready_as_recorded(&self, project: &Project, held: &ContainerInspectResponse) -> Result<(), NEVec<DockerError>> {
         let name = name_of(held).unwrap_or("container");
         let recorded = project.label(labels(held), Label::Readiness).ok_or_else(|| DockerError::missing(format!("recorded probe of {name}")))?;
         self.wait_probe(project, name, id_of(held)?, &decode::<Probe>(name, recorded.as_bytes())?).await

@@ -10,15 +10,15 @@ use core::fmt;
 use std::collections::HashMap;
 
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, Mount, MountType, RestartPolicyNameEnum};
-use bollard::query_parameters::{CreateContainerOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, Mount, MountType, RestartPolicyNameEnum};
+use bollard::query_parameters::{CreateContainerOptions, InspectImageOptions, ListContainersOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::TryStreamExt;
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 
-use self::comparison::recorded;
+use self::comparison::{digests, inherited};
 use self::files::Upload;
 use self::health::Probe;
 use crate::client::Docker;
@@ -66,7 +66,7 @@ impl ContainerSpec {
         let uploads = self.uploads.iter().map(|Upload { path, mode, uid, gid, bytes }| (path, mode, uid, gid, hex::encode(Hash::hash(bytes.expose_secret())))).collect::<Vec<_>>();
         let derived = [
             (Label::Name, self.identity.clone()),
-            (Label::ConfigHash, serde_json::to_string(&recorded(&self.configuration())?)?),
+            (Label::ConfigHash, serde_json::to_string(&digests(&self.configuration())?)?),
             (Label::Image, self.image.digest.to_string()),
             (Label::Readiness, serde_json::to_string(&self.probe)?),
         ];
@@ -76,9 +76,6 @@ impl ContainerSpec {
     }
 
     pub fn networks(&self) -> impl Iterator<Item = (&String, &EndpointSettings)> { self.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flatten()) }
-
-    #[must_use]
-    pub fn auto_removes(&self) -> bool { self.body.host_config.as_ref().is_some_and(|host| host.auto_remove == Some(true)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -86,17 +83,24 @@ impl ContainerSpec {
 // --- [LIFECYCLE]
 
 impl Docker {
+    pub(crate) async fn containers(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<ContainerSummary>, DockerError> {
+        Ok(self.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(filters), ..ListContainersOptions::default() })).await?)
+    }
+
     pub async fn container(&self, name: &str) -> Result<Option<ContainerInspectResponse>, DockerError> { found(self.api().inspect_container(name, None).await) }
 
     pub async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
         self.create_named(spec, &spec.name, ContainerCreateBody { labels: Some(spec.labels()?), ..spec.configuration() }, |_| false).await
     }
 
-    pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody, is_inherited: impl Fn(&Mount) -> bool) -> Result<String, DockerError> {
+    pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, mut body: ContainerCreateBody, is_inherited: impl Fn(&Mount) -> bool) -> Result<String, DockerError> {
         for (volume, inherited) in volume_mounts(&body).filter_map(|mount| Some((mount.source.as_deref()?, is_inherited(mount)))).unique() {
             let held = self.api().inspect_volume(volume).await?;
             (inherited || owns_volume(spec, &held.labels)).ok_or_else(|| Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })?;
         }
+        let image = self.api().inspect_image(&spec.image.name, None::<InspectImageOptions>).await?;
+        let environment = image.config.and_then(|config| config.env);
+        body.labels.get_or_insert_default().insert(spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(environment.as_deref(), body.env.as_deref()))?);
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
         let ContainerCreateResponse { id, warnings } = self.api().create_container(Some(options), body).await?;
         warn(name, warnings);
@@ -197,4 +201,4 @@ pub fn is_completed(held: &ContainerInspectResponse) -> bool {
         && held.state.as_ref().is_some_and(|state| state.status == Some(ContainerStateStatusEnum::EXITED) && state.exit_code == Some(0))
 }
 
-pub(crate) fn auto_removes(held: &ContainerInspectResponse) -> bool { held.host_config.as_ref().is_some_and(|host| host.auto_remove == Some(true)) }
+pub(crate) fn auto_removes(host: Option<&HostConfig>) -> bool { host.is_some_and(|host| host.auto_remove == Some(true)) }

@@ -3,15 +3,14 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect};
-use bollard::query_parameters::ListContainersOptions;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
-use serde_json::Value;
 use validated::Validated;
 
 use crate::client::Docker;
+use crate::containers::comparison::agrees;
 use crate::containers::{ContainerSpec, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::projects::{Label, Namespace, Project, filters, warn};
@@ -43,14 +42,6 @@ pub(crate) fn requested<'spec>(project: &Project, specs: impl IntoIterator<Item 
 }
 
 pub(crate) fn conflicting(request: &NetworkCreateRequest, observed: &impl Serialize) -> Result<Vec<String>, DockerError> {
-    fn agrees(wanted: &Value, held: &Value) -> bool {
-        match (wanted, held) {
-            (_, Value::Null) => true,
-            (Value::Object(wanted), Value::Object(held)) => wanted.iter().all(|(key, value)| held.get(key).is_none_or(|held| agrees(value, held))),
-            (Value::Array(wanted), Value::Array(held)) => wanted.iter().all(|value| held.iter().any(|held| agrees(value, held))),
-            _ => wanted == held,
-        }
-    }
     let (wanted, held) = (serde_json::to_value(NetworkCreateRequest { labels: None, ..request.clone() })?, serde_json::to_value(observed)?);
     let fields = wanted.as_object().into_iter().flatten();
     Ok(fields.filter(|(field, value)| held.get(field).is_some_and(|held| !agrees(value, held))).map(|(field, _)| field.clone()).collect())
@@ -147,7 +138,7 @@ impl Docker {
     async fn endpoints(&self, network: &str) -> Result<Option<BTreeSet<String>>, DockerError> {
         let Some(held) = found(self.api().inspect_network(network, None).await)? else { return Ok(None) };
         let id = held.id.filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(network))?;
-        let listed = self.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(filters("network", vec![id])), ..ListContainersOptions::default() })).await?;
+        let listed = self.containers(filters("network", vec![id])).await?;
         let members = listed.iter().map(|container| summary_id(container).map(str::to_owned));
         members.chain(held.containers.into_iter().flat_map(HashMap::into_keys).map(Ok)).collect::<Result<_, _>>().map(Some)
     }

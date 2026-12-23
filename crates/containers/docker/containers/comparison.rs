@@ -1,6 +1,6 @@
 use core::fmt;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use itertools::Itertools;
@@ -51,26 +51,56 @@ impl ContainerSpec {
         let [configuration, image, deadline] = [Label::ConfigHash, Label::Image, Label::Deadline].map(|label| namespace.key(label));
         let compared = COMPARED.map(|label| namespace.key(label)).into_iter().chain(self.body.labels.iter().flat_map(|stated| stated.keys().filter(|key| **key != deadline).cloned()));
         let receipts = compared.filter(differs).map(|key| Difference::Field(format!("Config.Labels.{key}").into()));
-        let stated = recorded(&self.configuration())?;
+        let (body, stated) = (fields(&self.configuration())?, digests(&self.configuration())?);
         let changed = match actual.and_then(|labels| labels.get(&configuration)).map(|text| decode::<BTreeMap<String, String>>(&configuration, text.as_bytes())) {
-            Some(Ok(live)) => stated.keys().chain(live.keys()).filter(|field| stated.get(*field) != live.get(*field)).map(|field| Difference::Field(field.clone().into())).collect(),
-            Some(Err(_)) | None => vec![Difference::Field("Config".into())],
+            Some(Ok(recorded)) => stated.keys().chain(recorded.keys()).filter(|field| stated.get(*field) != recorded.get(*field)).cloned().collect(),
+            Some(Err(_)) | None => vec!["Config".to_owned()],
         };
+        let (config, host) = (serde_json::to_value(&held.config)?, serde_json::to_value(&held.host_config)?);
+        let live = |field: &str| match field.split_once('.') {
+            Some(("HostConfig", name)) => host.get(name),
+            Some((_, name)) => config.get(name),
+            None => config.get(field),
+        };
+        let tampered = body.iter().filter(|(field, value)| live(field).is_some_and(|live| !agrees(value, live))).map(|(field, _)| field.clone());
+        let environment = held.config.as_ref().and_then(|config| config.env.as_deref());
+        let recorded = namespace.value(actual, Label::Inherited);
+        let extended = recorded.map(|recorded| fingerprint(&inherited(environment, self.body.env.as_deref())).map(|digest| recorded != digest)).transpose()?;
         let dead = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::DEAD);
-        Ok(receipts.chain(differs(&image).then_some(Difference::IMAGE)).chain(changed).chain(dead.then_some(Difference::Dead)).unique().collect())
+        let settings = changed.into_iter().chain(tampered).chain((extended == Some(true)).then(|| "Config.Env".to_owned())).map(|field| Difference::Field(field.into()));
+        Ok(receipts.chain(differs(&image).then_some(Difference::IMAGE)).chain(settings).chain(dead.then_some(Difference::Dead)).unique().collect())
     }
 }
 
-pub(super) fn recorded(body: &ContainerCreateBody) -> Result<BTreeMap<String, String>, DockerError> {
+fn fields(body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
     let ContainerCreateBody { image, host_config, .. } = body;
     let rest = ContainerCreateBody { image: None, labels: None, host_config: None, ..body.clone() };
     let named = |section: Option<&str>, field: &str| section.into_iter().chain([field]).join(".");
     let sections = [(Some("Config"), serde_json::to_value(rest)?), (Some("HostConfig"), serde_json::to_value(host_config.clone().map(fixed))?), (None, Value::from_iter([("Image", image.as_deref())]))];
-    let fields = sections.into_iter().flat_map(|(section, value)| match value {
-        Value::Object(fields) => fields.into_iter().filter(|(_, stated)| !stated.is_null()).map(|(field, stated)| (named(section, &field), stated)).collect(),
+    let stated = sections.into_iter().flat_map(|(section, value)| match value {
+        Value::Object(fields) => fields.into_iter().filter(|(_, stated)| !stated.is_null()).map(|(field, stated)| (named(section, &field), stated)).collect::<Vec<_>>(),
         _ => Vec::new(),
     });
-    fields.map(|(field, value)| fingerprint(&value).map(|digest| (field, digest))).collect()
+    Ok(stated.collect())
+}
+
+pub(super) fn digests(body: &ContainerCreateBody) -> Result<BTreeMap<String, String>, DockerError> {
+    fields(body)?.into_iter().map(|(field, value)| fingerprint(&value).map(|digest| (field, digest))).collect()
+}
+
+pub(super) fn inherited<'env>(environment: Option<&'env [String]>, stated: Option<&[String]>) -> BTreeSet<&'env String> {
+    fn name(entry: &str) -> &str { entry.split_once('=').map_or(entry, |(name, _)| name) }
+    let own = stated.into_iter().flatten().map(|entry| name(entry)).collect::<BTreeSet<_>>();
+    environment.into_iter().flatten().filter(|entry| !own.contains(name(entry))).collect()
+}
+
+pub(crate) fn agrees(stated: &Value, live: &Value) -> bool {
+    match (stated, live) {
+        (_, Value::Null) => true,
+        (Value::Object(stated), Value::Object(live)) => stated.iter().all(|(key, value)| live.get(key).is_none_or(|live| agrees(value, live))),
+        (Value::Array(stated), Value::Array(live)) => stated.iter().all(|value| live.iter().any(|live| agrees(value, live))),
+        _ => stated == live,
+    }
 }
 
 // --- [LIVE_UPDATES]

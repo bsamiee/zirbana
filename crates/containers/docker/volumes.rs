@@ -1,6 +1,6 @@
 use bollard::errors::Error;
 use bollard::models::{Volume, VolumeCreateRequest};
-use bollard::query_parameters::{ListContainersOptions, RemoveVolumeOptions};
+use bollard::query_parameters::RemoveVolumeOptions;
 use nonempty_collections::NEVec;
 
 use crate::client::Docker;
@@ -49,8 +49,7 @@ impl Docker {
     }
 
     async fn require_unused(&self, name: &str) -> Result<(), DockerError> {
-        let options = ListContainersOptions { all: true, filters: Some(filters("volume", vec![name.to_owned()])), ..ListContainersOptions::default() };
-        let users = self.api().list_containers(Some(options)).await?;
+        let users = self.containers(filters("volume", vec![name.to_owned()])).await?;
         let users = users.iter().map(|held| summary_id(held).map(|id| Conflict { name: name.to_owned(), owner: ConflictOwner::VolumeUser(id.to_owned()) })).collect::<Result<_, _>>()?;
         NEVec::try_from_vec(users).map_or(Ok(()), |users| Err(DockerError::Conflict(users)))
     }

@@ -8,7 +8,7 @@ use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, 
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
-use zirbana_docker::containers::files::{File, WriteMode};
+use zirbana_docker::containers::files::File;
 use zirbana_docker::containers::health::{Check, unchecked};
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::images::ImageReference;
@@ -124,7 +124,7 @@ fn log_limits(Logs { max_size: Size(size), max_files }: Logs) -> HostConfigLogCo
 pub(crate) async fn read_file(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> { docker.read_file(container, path, 16 * 1024 * 1024).await }
 
 pub(crate) async fn write_file(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), content: &[u8]) -> Result<(), DockerError> {
-    docker.replace_file(container, File { path, uid, gid, content, .. }, WriteMode::PreserveOr(0o600)).await
+    docker.replace_file(container, File { path, uid, gid, content, .. }).await
 }
 
 fn unsupported_readiness(name: &zirbana::names::Name) -> DeploymentError {

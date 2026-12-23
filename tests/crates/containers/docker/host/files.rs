@@ -1,0 +1,57 @@
+use core::error::Error;
+use std::path::Path;
+
+use bollard::models::{ContainerCreateBody, ExecConfig};
+use zirbana_docker::client::hosts::SYSTEM_SOCKET;
+use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::files::File;
+use zirbana_docker::containers::health::probe_image;
+use zirbana_docker::containers::temporary::Temporary;
+use zirbana_docker::{Docker, Host};
+use zirbana_registry::PinnedImage;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const WITHOUT_PROGRAMS: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
+
+async fn started(image: &PinnedImage, command: &[&str]) -> Result<(Docker, Temporary), Box<dyn Error>> {
+    let docker = Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?;
+    let image = docker.acquire(image, None).await?.id.to_string();
+    let command = command.iter().map(|&word| word.to_owned()).collect::<Vec<_>>();
+    let body = ContainerCreateBody { image: Some(image), entrypoint: (!command.is_empty()).then_some(command), ..ContainerCreateBody::default() };
+    let container = Temporary::create(&docker, body, None).await?;
+    docker.api().start_container(container.id(), None).await?;
+    Ok((docker, container))
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_file_is_replaced_whole_with_its_mode_in_a_container_with_no_programs() -> Result<(), Box<dyn Error>> {
+    let (docker, container) = started(&PinnedImage::parse(WITHOUT_PROGRAMS)?, &[]).await?;
+    let replaced = async {
+        for (mode, content) in [(0o640, b"first".as_slice()), (0o600, b"second \0 generation")] {
+            docker.replace_file(container.id(), File { path: "/public/settings.toml", mode, content, .. }).await?;
+        }
+        let mode = docker.file_status(container.id(), "/public/settings.toml").await?.map(|held| held.file_mode & 0o777);
+        let content = docker.read_file(container.id(), "/public/settings.toml", 1024).await?;
+        let mut folder = Vec::new();
+        docker.download_archive(container.id(), "/public", &mut folder).await?;
+        Ok::<_, Box<dyn Error>>((mode, content, folder.windows(7).any(|name| name == b".staged")))
+    }
+    .await;
+    container.close().await?;
+    assert_eq!(replaced?, (Some(0o640), Some(b"second \0 generation".to_vec()), false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_that_reads_none_of_its_input_still_returns_its_output_and_status() -> Result<(), Box<dyn Error>> {
+    let (docker, container) = started(&probe_image()?, &["sleep", "60"]).await?;
+    let config = ExecConfig { cmd: Some(["sh", "-c", "echo refused >&2; exit 9"].map(str::to_owned).into()), ..ExecConfig::default() };
+    let captured = docker.capture(container.id(), config, Some(&vec![b'x'; 8 << 20]), Limits { .. }).await;
+    container.close().await?;
+    let captured = captured?;
+    assert_eq!((captured.stderr.as_slice(), captured.status), (b"refused\n".as_slice(), 9));
+    Ok(())
+}

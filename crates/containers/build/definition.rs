@@ -39,26 +39,14 @@ impl ImageContent<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageDefinition {
-    dockerfile: String,
-    builder_images: Vec<String>,
-    target_images: Vec<String>,
-    arguments: BTreeMap<String, String>,
+    pub(crate) dockerfile: String,
+    pub(crate) builder_images: Vec<String>,
+    pub(crate) target_images: Vec<String>,
+    pub(crate) arguments: BTreeMap<String, String>,
 }
 
 impl ImageDefinition {
     pub(crate) const fn new(dockerfile: String, builder_images: Vec<String>, target_images: Vec<String>) -> Self { Self { dockerfile, builder_images, target_images, arguments: BTreeMap::new() } }
-
-    #[must_use]
-    pub fn dockerfile(&self) -> &str { &self.dockerfile }
-
-    #[must_use]
-    pub fn builder_images(&self) -> &[String] { &self.builder_images }
-
-    #[must_use]
-    pub fn target_images(&self) -> &[String] { &self.target_images }
-
-    #[must_use]
-    pub const fn arguments(&self) -> &BTreeMap<String, String> { &self.arguments }
 
     #[must_use]
     #[expect(clippy::expect_used, reason = "A build identity holds text, maps of text and platform values alone")]

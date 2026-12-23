@@ -1,6 +1,6 @@
 #![feature(default_field_values, iter_next_chunk)]
 
-pub mod activity;
+mod activity;
 pub mod client;
 pub mod containers;
 pub mod devices;

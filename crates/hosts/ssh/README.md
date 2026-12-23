@@ -16,7 +16,7 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 
 ## Connect
 
-`ClientConfig` holds the host, port, user, `Auth` and `HostKeyPolicy`, and optionally a jump host, an opening timeout, keepalive and a session limit. `Auth` takes a key, an OpenSSH certificate or an identity of an SSH agent. `authentication::private_key` decodes encrypted and plain keys.
+`ClientConfig` holds the host, port, user, `Auth` and `HostKeyPolicy`, and optionally a jump host, an opening timeout, keepalive and a limit of open sessions, ten by default as in OpenSSH. `Auth` takes a key, an OpenSSH certificate or an identity of an SSH agent. `authentication::private_key` decodes encrypted and plain keys.
 
 `HostKeyPolicy::Known` accepts one key, `CertificateAuthority` accepts host certificates it issued, and `AcceptNew` accepts the first key seen. Save `Client::host_key` to keep that identity across runs.
 
