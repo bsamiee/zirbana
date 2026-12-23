@@ -1,6 +1,7 @@
 use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use crate::directories;
 
@@ -15,6 +16,16 @@ pub enum Access {
 #[derive(Debug)]
 pub struct Lock {
     _file: File,
+    path: PathBuf,
+    access: Access,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if self.access == Access::Exclusive {
+            drop(fs_err::remove_file(&self.path));
+        }
+    }
 }
 
 impl Lock {
@@ -24,12 +35,16 @@ impl Lock {
             Access::Shared => file.lock_shared(),
             Access::Exclusive => file.lock(),
         }?;
-        Ok(Self { _file: file })
+        if file.metadata()?.nlink() == 0 { Self::acquire(path, access) } else { Ok(Self { _file: file, path: path.to_owned(), access }) }
     }
 
     pub fn try_acquire(path: &Path, access: Access) -> io::Result<Option<Self>> {
         let file = open(path)?;
-        Ok(granted(&file, access)?.then_some(Self { _file: file }))
+        match granted(&file, access)? {
+            false => Ok(None),
+            true if file.metadata()?.nlink() == 0 => Self::try_acquire(path, access),
+            true => Ok(Some(Self { _file: file, path: path.to_owned(), access })),
+        }
     }
 
     pub fn is_held(path: &Path) -> io::Result<bool> {
