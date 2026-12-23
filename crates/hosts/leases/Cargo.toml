@@ -14,12 +14,16 @@ test    = false
 doctest = false
 bench   = false
 
+[[test]]
+name = "leases"
+path = "../../../tests/crates/hosts/leases/main.rs"
+
 [dependencies]
 bytes.workspace = true
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
-const-hex.workspace = true
 backon.workspace = true
+hex.workspace = true
 hmac-sha256.workspace = true
 jsonrpsee-types.workspace = true
 rustix.workspace = true
@@ -32,6 +36,12 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
+zirbana-filesystem.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

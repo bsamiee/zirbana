@@ -2,8 +2,7 @@ use std::collections::BTreeSet;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use jsonrpsee_types::{ErrorCode, ErrorObjectOwned, Id};
-use serde::de::DeserializeOwned;
+use jsonrpsee_types::{ErrorCode, Id};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
@@ -37,9 +36,9 @@ async fn run(connection: u64, mut channel: Channel<impl AsyncRead + AsyncWrite +
                         let result = match Method::parse(&request.method) {
                             _ if id == Id::Null => Err(ErrorCode::InvalidRequest.into()),
                             _ if pending.len() >= policy.max_pending.get() => Err(ErrorCode::ServerIsBusy.into()),
-                            Some(Method::Hold) => params(request.params.as_deref()).map(Command::Hold),
-                            Some(Method::Renew) => params(request.params.as_deref()).map(Command::Renew),
-                            Some(Method::Release) => params(request.params.as_deref()).map(Command::Release),
+                            Some(Method::Hold) => protocol::fields(request.params.as_deref()).map(Command::Hold),
+                            Some(Method::Renew) => protocol::fields(request.params.as_deref()).map(Command::Renew),
+                            Some(Method::Release) => protocol::fields(request.params.as_deref()).map(Command::Release),
                             Some(Method::Status) if request.params.is_none() => Ok(Command::Status),
                             Some(Method::Ping) if request.params.is_none() => Ok(Command::Ping),
                             Some(Method::Status | Method::Ping) => Err(protocol::invalid(".")),
@@ -80,10 +79,8 @@ async fn run(connection: u64, mut channel: Channel<impl AsyncRead + AsyncWrite +
                     None => core::future::pending().await,
                 }
             } => {
-                break Err(match (deadline == writing, policy.write_timeout) {
-                    (true, Some(timeout)) => LeaseError::WriteTimeout { timeout },
-                    _ => LeaseError::ConnectionTimeout { timeout: policy.connection_timeout.unwrap_or_default() },
-                });
+                let (operation, limit) = if deadline == writing { ("writing a lease frame", policy.write_timeout) } else { ("the first hold of a connection", policy.connection_timeout) };
+                break Err(LeaseError::Timeout { operation, limit: limit.unwrap_or_default() });
             }
         };
         if let Some(frame) = frame {
@@ -91,5 +88,3 @@ async fn run(connection: u64, mut channel: Channel<impl AsyncRead + AsyncWrite +
         }
     }
 }
-
-fn params<R: DeserializeOwned>(raw: Option<&serde_json::value::RawValue>) -> Result<R, ErrorObjectOwned> { protocol::params(raw, |bytes| protocol::decode(bytes).map_err(protocol::field_path)) }

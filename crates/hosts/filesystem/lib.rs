@@ -1,5 +1,5 @@
-#[cfg(feature = "archives")]
-pub mod archives;
+#[cfg(feature = "downloads")]
+mod archives;
 #[cfg(feature = "cache")]
 pub mod cache;
 pub mod directories;

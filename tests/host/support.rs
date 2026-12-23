@@ -114,7 +114,7 @@ pub(crate) async fn session(home: &Path) -> io::Result<Child> {
     let deadline = Duration::from_secs(10);
     let listening = async {
         let stdout = child.stdout.take().ok_or_else(|| io::Error::other("the session process opened no stdout"))?;
-        time::timeout(deadline, wait_ready(stdout)).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, LeaseError::StartupTimeout { timeout: deadline }))?.map_err(|source| {
+        time::timeout(deadline, wait_ready(stdout)).await?.map_err(|source| {
             let kind = match &source {
                 LeaseError::Closed => ErrorKind::UnexpectedEof,
                 LeaseError::Io(io) => io.kind(),

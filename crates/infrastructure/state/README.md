@@ -12,6 +12,4 @@ Record an operation with `intend` before sending its native request. The journal
 
 ## Bucket records
 
-`bucket::Store::from_client` borrows an `aws_sdk_s3::Client` for an endpoint that honors conditional writes. `StateKey` accepts an age identity or an identity file. The first identity seals new records and every supplied identity can open existing records. Place a replacement identity first during rotation and keep earlier identities available for historical snapshots. `Lock::rekey` re-encrypts the current state and credentials under a claim.
-
-`Store::import_legacy` imports the former bucket layout while holding its original claim. Import copies committed history and retains the source objects. Switch controllers to the imported layout before resuming operations.
+`bucket::Store::from_client` borrows an `aws_sdk_s3::Client` for an endpoint that honors conditional writes. `StateKey` accepts an age identity or an identity file. The first identity seals new records and every supplied identity can open existing records. Place a replacement identity first during rotation and keep earlier identities available for historical snapshots. `Claim::rekey` seals the current state and its history to the first identity.

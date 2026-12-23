@@ -237,11 +237,9 @@ impl SharedLeases {
         self.refresh_idle(now);
     }
 
-    pub(super) fn wake(&self) -> Option<Instant> { self.keys.values().filter_map(SharedLease::deadline).chain(self.idle_deadline).min() }
+    pub(super) fn wake(&self) -> Option<Instant> { self.keys.values().filter_map(SharedLease::deadline).min() }
 
     pub(super) const fn idle_at(&self) -> Option<Instant> { self.idle_deadline }
-
-    pub(super) fn defer_idle(&mut self, now: Instant, delay: Duration) { self.idle_deadline = self.policy.idle.and_then(|_| now.checked_add(delay)); }
 
     pub(super) fn drained(&self) -> bool { self.connections.is_empty() && self.keys.values().all(|state| matches!(state, SharedLease::Grace(None) | SharedLease::Failed { retry: None, .. })) }
 
@@ -393,8 +391,7 @@ impl<R, L> ExclusiveLeases<R, L> {
                         Ok(())
                     }),
                     Some(Method::Release) if self.jobs.iter().take_while(|job| matches!(job, Job::Release { .. })).count() >= limits.max_pending.get() => Err(ErrorCode::ServerIsBusy.into()),
-                    Some(Method::Release) =>
-                        protocol::params(params, |bytes| protocol::decode::<Return>(bytes).map_err(protocol::field_path)).and_then(|Return { handle }| self.enqueue_release(handle, Some(id.clone()))),
+                    Some(Method::Release) => protocol::fields(params).and_then(|Return { handle }| self.enqueue_release(handle, Some(id.clone()))),
                     _ => Err(ErrorCode::MethodNotFound.into()),
                 };
                 match admitted {

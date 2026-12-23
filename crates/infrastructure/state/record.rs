@@ -57,9 +57,6 @@ impl Record {
         let conflicts = {
             let owners =
                 &grouped::<_, _, BTreeSet<_>>(self.instances.iter().flat_map(|(name, stored)| stored.ownership.iter().flat_map(|held| held.shares.values()).map(move |owner| (owner, [name]))));
-            let legacy = &grouped::<_, _, BTreeSet<_>>(
-                self.instances.iter().filter(|(_, stored)| stored.ownership.is_none()).flat_map(|(name, stored)| stored.shares.keys().map(move |spelling| (spelling.as_str(), [name]))),
-            );
             let batch_owners = &grouped::<_, _, BTreeSet<_>>(requests.iter().flat_map(|(name, _, shares)| shares.iter().map(move |(_, owner)| (owner, [name]))));
             let members = &requests.iter().fold(
                 self.instances.iter().filter_map(|(name, stored)| stored.ownership.as_deref().map(|held| (name, (held.category, held.member, held.declared)))).collect::<BTreeMap<_, _>>(),
@@ -94,15 +91,8 @@ impl Record {
                             held: held.clone(),
                             requested: owner.clone(),
                         });
-                        let holders = owners.get(owner).map_or_else(
-                            || {
-                                let prior = legacy.get(spelling.as_str()).filter(|held| !held.contains(instance)).into_iter().flatten().copied();
-                                let batch = batch_owners.get(owner).into_iter().flatten().copied().filter(|&other| other != instance);
-                                prior.chain(batch).collect()
-                            },
-                            |held| held.iter().copied().filter(|&other| other != instance).collect::<BTreeSet<_>>(),
-                        );
-                        let moved = holders.into_iter().map(move |held| OwnershipConflict::Moved { owner: owner.clone(), held: held.clone(), requested: instance.clone() });
+                        let holders = owners.get(owner).or_else(|| batch_owners.get(owner)).into_iter().flatten().copied().filter(move |&other| other != instance);
+                        let moved = holders.map(move |held| OwnershipConflict::Moved { owner: owner.clone(), held: held.clone(), requested: instance.clone() });
                         taken.into_iter().chain(moved)
                     });
                     changed.into_iter().chain(claimed)

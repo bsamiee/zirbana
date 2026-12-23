@@ -9,6 +9,5 @@ mod instances;
 mod metrics;
 mod plan;
 mod resources;
-mod store;
 mod supervisor;
 mod tend;

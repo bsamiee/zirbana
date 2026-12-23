@@ -34,6 +34,8 @@ Machine agents configure one OpenTelemetry Collector on each machine, or a Daemo
 - Exports pass a persistent queue with no retry deadline, which survives a store outage and a killed Collector
 - Files are read, not Docker's log API, which loses and repeats lines across a restart
 - Refused or dropped records are a metric with an alert
+- Database metrics take the names, units and attributes of the Collector's `postgresql` and `redis` receivers, and PgBouncer's pools those of `db.client.connection.*`
+- Values no published metric holds follow the semantic conventions: seconds and bytes, and a count per state in one metric
 
 Processes receive OpenTelemetry's own variables, and values stated in `env` replace them:
 

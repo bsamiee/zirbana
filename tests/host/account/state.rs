@@ -4,6 +4,7 @@ use core::time::Duration;
 use std::io;
 use std::panic::resume_unwind;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use age::pq::Identity;
 use aws_sdk_s3::Client;
@@ -15,6 +16,7 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use futures::{FutureExt, StreamExt, stream};
 use jiff::Timestamp;
+use oci_spec::image::Digest;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -22,8 +24,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana_state::bucket::{ObjectKind, StateKey, Store};
+use zirbana_state::bucket::{StateKey, Store};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_state::errors::StateFailure;
+use zirbana_state::journal::OperationAction;
 use zirbana_state::unit::{Holder, Revision, Scope};
 
 use super::variable;
@@ -60,18 +64,17 @@ fn holder(user: &str) -> Result<Holder, semver::Error> {
 
 #[tokio::test]
 async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() -> Result<(), Box<dyn core::error::Error>> {
-    const CREDENTIALS: &[u8] = b"fixture database credentials";
-    let (original, replacement) = (b"predecessor's state".as_slice(), b"successor's state".as_slice());
     let backend = Name::try_new(format!("zirbana-trial-{}", Uuid::new_v4().simple()))?;
     let bucket = variable("R2_STATE_BUCKET")?;
     let endpoint = variable("R2_ENDPOINT")?;
     let native = client(&endpoint, "auto", Credentials::new(variable("R2_ACCESS_KEY_ID")?, variable("R2_SECRET_ACCESS_KEY")?, std::env::var("R2_SESSION_TOKEN").ok(), None, "trial"));
-    let store = Store::from_client(backend.clone(), bucket.clone(), &native);
     let unit = "environment/production".parse::<Scope>()?;
     let (ann, bob, key) = (holder("ann")?, holder("bob")?, Identity::generate());
-    let root = key.to_string().expose_secret().parse::<StateKey>()?;
-    let [first, second, third] = [2, 3, 1].map(|id| Revision { at: ann.started, id: Uuid::from_u128(id) });
-    let records = [(first, b"first revision".as_slice()), (second, b"second revision".as_slice()), (third, b"third revision".as_slice())];
+    let root = Arc::new(key.to_string().expose_secret().parse::<StateKey>()?);
+    let (environment, host) = (Name::try_new("production")?, Name::try_new("web")?);
+    let revisions = [2, 3, 1].map(|id| Revision { at: ann.started, id: Uuid::from_u128(id) });
+    let guard: Digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".parse()?;
+    let store = ClaimStore::Bucket { store: Store::from_client(backend.clone(), bucket.clone(), &native), root };
     let state_key = format!("{backend}/environment/production/state");
     let history_key = |revision: Revision| format!("{backend}/environment/production/history/{}.age", revision.id);
 
@@ -85,7 +88,7 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
     };
 
     let attempted = AssertUnwindSafe(async {
-        let claims = tokio::join!(store.lock(unit.clone(), &ann), store.lock(unit.clone(), &bob));
+        let claims = tokio::join!(store.open(&environment, &ann), store.open(&environment, &bob));
         let (mut previous, winner, refused) = match claims {
             (Ok(held), Err(other)) => (held, &ann, other),
             (Err(other), Ok(held)) => (held, &bob, other),
@@ -93,14 +96,14 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         };
         assert_matches!(refused, StateFailure::Held { backend: named, unit: held_unit, holder } if named == backend && held_unit == unit && *holder == *winner);
 
-        previous.seal(ObjectKind::State, &root, original).await?;
-        previous.seal(ObjectKind::Credentials, &root, CREDENTIALS).await?;
-        for (revision, bytes) in records {
-            previous.seal(ObjectKind::History(revision), &root, bytes).await?;
+        previous.update(|draft| Ok::<_, StateFailure>(draft.hosts.insert(host.clone(), "predecessor".to_owned()))).await?;
+        for revision in revisions {
+            let release = DeploymentIdentity { revision, fingerprint: revision.id.to_string() };
+            let id = previous.begin_release(release, OperationAction::Apply, None, revision.at).await?;
+            previous.update(|draft| draft.commit_release(&id, guard.clone(), revision.at)).await?;
         }
-        assert_matches!(previous.seal(ObjectKind::History(first), &root, b"replacement").await, Err(StateFailure::Recorded { revision }) if revision == first);
-        assert_matches!(store.open(&unit, ObjectKind::Credentials, &StateKey::from(Identity::generate())).await,
-            Err(StateFailure::Sealed { object, source: age::DecryptError::NoMatchingKeys }) if object == format!("{state_key} (credentials)"));
+        let stranger = ClaimStore::Bucket { store: Store::from_client(backend.clone(), bucket.clone(), &native), root: Arc::new(StateKey::generate()) };
+        assert_matches!(stranger.read(&environment).await, Err(StateFailure::Sealed { object, source: age::DecryptError::NoMatchingKeys }) if object == state_key);
 
         let removed = unlocking().await?;
         let expected = format!("lock {unit}: removed\n  user: {}\n  host: {}\n  engine: {}\n  command: {}\n  started: {}\n", winner.user, winner.host, winner.engine, winner.command, winner.started);
@@ -110,43 +113,40 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         let expected = format!("lock {unit}: absent\n");
         assert_eq!((absent.status.code(), absent.stdout.as_slice(), absent.stderr.as_slice()), (Some(0), expected.as_bytes(), &[][..]));
 
-        let mut next = store.lock(unit.clone(), winner).await?;
-        assert_eq!(store.open(&unit, ObjectKind::State, &root).await?.as_deref(), Some(original), "{unit} state after the CLI cleared its claim");
+        let mut next = store.open(&environment, winner).await?;
+        assert_eq!(next.state().hosts.get(&host).map(String::as_str), Some("predecessor"), "{unit} state after the CLI cleared its claim");
         let before = native.head_object().bucket(&bucket).key(&state_key).send().await?;
-        assert_matches!(previous.seal(ObjectKind::State, &root, b"stale writer").await,
+        assert_matches!(previous.update(|draft| Ok(draft.hosts.insert(host.clone(), "stale".to_owned()))).await,
             Err(StateFailure::Changed { backend: named, unit: held_unit }) if named == backend && held_unit == unit);
         assert_matches!(previous.release().await, Err(StateFailure::Changed { backend: named, unit: held_unit }) if named == backend && held_unit == unit);
         let after = native.head_object().bucket(&bucket).key(&state_key).send().await?;
         assert_matches!((before.e_tag(), after.e_tag()), (Some(expected), Some(found)) if found == expected, "stale claim changed {state_key}");
-        assert_matches!(store.lock(unit.clone(), &bob).await,
+        assert_matches!(store.open(&environment, &bob).await,
             Err(StateFailure::Held { backend: named, unit: held_unit, holder }) if named == backend && held_unit == unit && *holder == *winner);
 
-        next.seal(ObjectKind::State, &root, replacement).await?;
+        next.update(|draft| Ok::<_, StateFailure>(draft.hosts.insert(host.clone(), "successor".to_owned()))).await?;
         next.release().await?;
-        assert_eq!(store.open(&unit, ObjectKind::State, &root).await?.as_deref(), Some(replacement), "{unit} state after release");
-        assert_eq!(store.open(&unit, ObjectKind::Credentials, &root).await?.as_deref(), Some(CREDENTIALS), "{unit} credentials after release");
-        assert_eq!(store.revisions(&unit).await?, [third, second, first], "{unit} revision order");
+        let held = store.inspect(&environment).await?;
+        assert_eq!(held.state.as_ref().and_then(|state| state.hosts.get(&host)).map(String::as_str), Some("successor"), "{unit} state after release");
+        assert_eq!((held.revisions, held.holder), (revisions.into_iter().rev().collect::<Vec<_>>(), None), "{unit} revision order");
 
         let head = native.get_object().bucket(&bucket).key(&state_key).send().await?;
         let body = timeout(DEADLINE, head.body.collect()).await??.into_bytes();
         let envelope = serde_json::from_slice::<Value>(&body)?;
         assert_eq!(envelope.get("claim"), Some(&Value::Null), "{state_key} after release");
-        for (field, expected) in [("state", replacement), ("credentials", CREDENTIALS)] {
-            let encoded = envelope.get(field).and_then(Value::as_str).ok_or_else(|| io::Error::other(format!("{state_key} has no sealed {field}")))?;
-            assert_eq!(age::decrypt(&key, &BASE64_STANDARD.decode(encoded)?)?, expected, "{state_key} {field}");
-        }
-        for (revision, bytes) in records {
+        let sealed = envelope.get("state").and_then(Value::as_str).ok_or_else(|| io::Error::other(format!("{state_key} holds no sealed state")))?;
+        serde_json::from_slice::<Snapshot>(&age::decrypt(&key, &BASE64_STANDARD.decode(sealed)?)?)?;
+        for revision in revisions {
             let history = native.get_object().bucket(&bucket).key(history_key(revision)).send().await?;
             let raw = timeout(DEADLINE, history.body.collect()).await??.into_bytes();
-            assert_eq!(age::decrypt(&key, &raw)?, bytes, "native history object for {revision}");
-            assert_eq!(store.open(&unit, ObjectKind::History(revision), &root).await?.as_deref(), Some(bytes), "record for {revision}");
+            assert_eq!(serde_json::from_slice::<Snapshot>(&age::decrypt(&key, &raw)?)?.applied().map(|applied| applied.revision), Some(revision), "native history object for {revision}");
         }
         Ok::<_, Box<dyn core::error::Error>>(())
     })
     .catch_unwind()
     .await;
 
-    let keys = [state_key, history_key(first), history_key(second), history_key(third)];
+    let keys = [state_key].into_iter().chain(revisions.map(history_key));
     let removed = stream::iter(keys).then(async |key| native.delete_object().bucket(&bucket).key(key).send().await).collect::<Vec<_>>().await;
     attempted.unwrap_or_else(|panic| resume_unwind(panic))?;
     removed.into_iter().try_for_each(|answer| answer.map(drop))?;

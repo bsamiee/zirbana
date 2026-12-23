@@ -12,12 +12,12 @@ use crate::directories;
 
 #[derive(Debug)]
 #[must_use]
-pub struct Unpacked {
+pub(crate) struct Unpacked {
     staged: TempDir,
 }
 
 impl Unpacked {
-    pub fn read(archive: impl Read, beside: &Path) -> io::Result<Self> {
+    pub(crate) fn read(archive: impl Read, beside: &Path) -> io::Result<Self> {
         let beside = path::absolute(beside)?;
         directories::create(&beside)?;
         let staged = tempfile::tempdir_in(&beside)?;
@@ -25,7 +25,7 @@ impl Unpacked {
         Ok(Self { staged })
     }
 
-    pub fn has_executable(&self, member: &Path) -> io::Result<bool> {
+    pub(crate) fn has_executable(&self, member: &Path) -> io::Result<bool> {
         match fs_err::metadata(self.staged.path().join(member)) {
             Ok(found) => Ok(found.is_file() && found.permissions().mode() & 0o111 != 0),
             Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(false),
@@ -33,7 +33,7 @@ impl Unpacked {
         }
     }
 
-    pub fn place(self, root: &Path) -> io::Result<()> { place(self.staged.path(), root) }
+    pub(crate) fn place(self, root: &Path) -> io::Result<()> { place(self.staged.path(), root) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

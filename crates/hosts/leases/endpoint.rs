@@ -1,20 +1,21 @@
 use core::mem::DropGuard;
 use core::num::NonZero;
 use core::time::Duration;
-use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::thread;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use rustix::process::{Resource, getrlimit};
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
-use tokio::time::{sleep, timeout};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 use tokio_stream::wrappers::UnixListenerStream;
+use zirbana_filesystem::locks::{Access, Lock};
 
 use crate::server::{self, Outcome, Policy};
 use crate::{Client, LeaseError, LeaseKey};
@@ -30,15 +31,13 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn claim(&self) -> Result<Claim, LeaseError> {
-        let session = take(&self.session_lock, File::try_lock)?.ok_or_else(|| LeaseError::Locked { path: self.session_lock.clone() })?;
+        let session = try_lock(&self.session_lock, Access::Exclusive)?.ok_or_else(|| LeaseError::Locked { path: self.session_lock.clone() })?;
         Ok(Claim { endpoint: self.clone(), session })
     }
 
-    pub fn is_active(&self) -> Result<bool, LeaseError> { Ok(taken(&self.socket_lock)? || taken(&self.session_lock)?) }
-
     pub fn try_reclaim(&self) -> Result<Option<Locks>, LeaseError> {
-        match take(&self.socket_lock, File::try_lock)? {
-            Some(socket) => take(&self.session_lock, File::try_lock)?
+        match try_lock(&self.socket_lock, Access::Exclusive)? {
+            Some(socket) => try_lock(&self.session_lock, Access::Exclusive)?
                 .map(|session| {
                     unlink(&self.socket, None)?;
                     Ok(Locks { _socket: socket, _session: session })
@@ -49,21 +48,21 @@ impl Endpoint {
     }
 
     pub async fn connect(&self) -> Result<Option<Client<UnixStream>>, LeaseError> {
-        let _shared = lock(&self.socket_lock, File::try_lock_shared).await?;
+        let _shared = lock(&self.socket_lock, Access::Shared).await?;
         Ok(self.connected().await?.map(Client::new))
     }
 
     pub async fn hold_or_start(&self, key: &LeaseKey, startup: Duration, start: impl AsyncFnOnce(OwnedFd) -> io::Result<Child>) -> Result<Client<UnixStream>, LeaseError> {
         timeout(startup, async {
-            let shared = lock(&self.socket_lock, File::try_lock_shared).await?;
+            let shared = lock(&self.socket_lock, Access::Shared).await?;
             let (stream, _guard) = match self.connected().await? {
                 Some(stream) => (stream, shared),
                 None => {
                     drop(shared);
-                    let exclusive = lock(&self.socket_lock, File::try_lock).await?;
+                    let exclusive = lock(&self.socket_lock, Access::Exclusive).await?;
                     let stream = match self.connected().await? {
                         Some(stream) => stream,
-                        None if taken(&self.session_lock)? => self.connected().await?.ok_or_else(|| LeaseError::Locked { path: self.session_lock.clone() })?,
+                        None if Lock::is_held(&self.session_lock).map_err(at(&self.session_lock))? => self.connected().await?.ok_or_else(|| LeaseError::Locked { path: self.session_lock.clone() })?,
                         None => self.start(start).await?,
                     };
                     (stream, exclusive)
@@ -74,7 +73,7 @@ impl Endpoint {
             Ok(client)
         })
         .await
-        .map_err(|_| LeaseError::StartupTimeout { timeout: startup })?
+        .map_err(|_| LeaseError::Timeout { operation: "starting the lease server", limit: startup })?
     }
 
     async fn connected(&self) -> Result<Option<UnixStream>, LeaseError> {
@@ -118,7 +117,7 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> LeaseError + '_ { |source| Lease
 #[derive(Debug)]
 pub struct Claim {
     endpoint: Endpoint,
-    session: File,
+    session: Lock,
 }
 
 impl Claim {
@@ -145,11 +144,11 @@ impl Listener {
     pub async fn serve<C: core::error::Error>(self, policy: Policy, clean: impl AsyncFn(&LeaseKey) -> Result<(), C>, shutdown: impl Future<Output = ()>) -> (Outcome<C>, Result<Locks, LeaseError>) {
         let Self { socket: listener, file: socket, claim: Claim { endpoint, session } } = self;
         let policy = Policy { max_connections: policy.max_connections.or_else(connections), connection_timeout: policy.connection_timeout.or(policy.idle), ..policy };
-        let (outcome, idle) = server::drive(UnixListenerStream::new(listener), policy, clean, || take(&endpoint.socket_lock, File::try_lock), shutdown).await;
+        let (outcome, idle) = server::drive(UnixListenerStream::new(listener), policy, clean, async || lock(&endpoint.socket_lock, Access::Exclusive).await, shutdown).await;
         let guard = async {
             let held = match idle {
                 Some(file) => file,
-                None => lock(&endpoint.socket_lock, File::try_lock).await?,
+                None => lock(&endpoint.socket_lock, Access::Exclusive).await?,
             };
             let (path, device, inode) = DropGuard::dismiss(socket);
             unlink(&path, Some((device, inode)))?;
@@ -162,44 +161,22 @@ impl Listener {
 
 #[derive(Debug)]
 pub struct Locks {
-    _socket: File,
-    _session: File,
+    _socket: Lock,
+    _session: Lock,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn take(path: &Path, try_lock: fn(&File) -> Result<(), TryLockError>) -> Result<Option<File>, LeaseError> {
-    path.parent().filter(|parent| !parent.as_os_str().is_empty()).map(fs_err::create_dir_all).transpose().map_err(at(path))?;
-    let file = fs_err::File::options().read(true).write(true).create(true).truncate(false).open(path).map(File::from).map_err(at(path))?;
-    Ok(acquired(try_lock, &file).map_err(at(path))?.then_some(file))
-}
+fn try_lock(path: &Path, access: Access) -> Result<Option<Lock>, LeaseError> { Lock::try_acquire(path, access).map_err(at(path)) }
 
-fn acquired(try_lock: fn(&File) -> Result<(), TryLockError>, file: &File) -> io::Result<bool> {
-    match try_lock(file) {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(source)) => Err(source),
+async fn lock(path: &Path, access: Access) -> Result<Lock, LeaseError> {
+    if let Some(held) = try_lock(path, access)? {
+        return Ok(held);
     }
-}
-
-fn taken(path: &Path) -> Result<bool, LeaseError> {
-    match fs_err::File::open(path).map(File::from) {
-        Ok(file) => Ok(!acquired(File::try_lock, &file).map_err(at(path))?),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(at(path)(error)),
-    }
-}
-
-fn rendezvous_backoff() -> impl Iterator<Item = Duration> { ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().build() }
-
-async fn lock(path: &Path, try_lock: fn(&File) -> Result<(), TryLockError>) -> Result<File, LeaseError> {
-    let mut backoff = rendezvous_backoff();
-    loop {
-        match take(path, try_lock)? {
-            Some(file) => break Ok(file),
-            None => sleep(backoff.next().unwrap_or_default()).await,
-        }
-    }
+    let (granted, waiting) = oneshot::channel();
+    let file = path.to_owned();
+    thread::Builder::new().name("lease-lock".to_owned()).spawn(move || drop(granted.send(Lock::acquire(&file, access))))?;
+    waiting.await.map_err(|_| LeaseError::Closed)?.map_err(at(path))
 }
 
 fn unlink(path: &Path, identity: Option<(u64, u64)>) -> Result<(), LeaseError> {
@@ -209,7 +186,7 @@ fn unlink(path: &Path, identity: Option<(u64, u64)>) -> Result<(), LeaseError> {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             result => result.map_err(at(path)),
         },
-        Ok(_) => Err(LeaseError::NotSocket { path: path.to_owned() }),
+        Ok(_) => Err(at(path)(io::Error::new(ErrorKind::AlreadyExists, "the path holds a file that is not a socket"))),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(at(path)(error)),
     }

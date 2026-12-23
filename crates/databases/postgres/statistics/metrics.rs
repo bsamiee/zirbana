@@ -1,11 +1,14 @@
+use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
+use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_semantic_conventions::attribute::DB_NAMESPACE;
-use zirbana_telemetry::metrics::{Instrument, Series, number};
+use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
+use zirbana_telemetry::metrics::{Series, number};
 use zirbana_telemetry::signals::unix_nanos;
 
-use super::{DatabaseActivity, LockActivity, RoleActivity, ServerSample, WalSender};
+use super::{DatabaseActivity, LockActivity, ServerSample, WalSender};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -13,144 +16,90 @@ impl ServerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
         unix_nanos(self.time).into_iter().flat_map(move |time| {
             let series = move |name, unit| Series { time, start: 0, name, unit };
-            let waiting = self.oldest_lock_wait.filter(|_| self.has_monitor_privileges);
-            let gauges = [
-                ("postgresql.connection.max", "{connection}", Some(self.max_connections)),
-                ("postgresql.clients", "{connection}", self.has_monitor_privileges.then_some(self.clients)),
-                ("postgresql.active", "{connection}", self.has_monitor_privileges.then_some(self.active)),
-                ("postgresql.blocked", "{connection}", self.has_monitor_privileges.then_some(self.blocked)),
-                ("postgresql.idle_in_transaction", "{connection}", self.has_monitor_privileges.then_some(self.idle_in_transaction)),
-                ("postgresql.oldest_transaction", "ms", self.oldest_transaction_ms.filter(|_| self.has_monitor_privileges)),
-                ("postgresql.oldest_statement", "ms", self.oldest_statement_ms.filter(|_| self.has_monitor_privileges)),
-                ("postgresql.prepared_transactions", "{transaction}", Some(self.prepared.count)),
-                ("postgresql.oldest_prepared_transaction", "ms", self.prepared.oldest_ms),
-                ("postgresql.oldest_lock_wait", "ms", waiting.map(|wait| wait.wait_ms)),
-                ("postgresql.oldest_lock_wait.blocking_backends", "{backend}", waiting.map(|wait| wait.blocking_backends)),
-                ("postgresql.oldest_lock_wait.prepared_blocker", "1", waiting.map(|wait| u64::from(wait.prepared_blocker))),
-                ("postgresql.oldest_lock_wait.oldest_blocker_transaction", "ms", waiting.and_then(|wait| wait.oldest_blocker_transaction_ms)),
-                ("postgresql.standby", "1", Some(u64::from(self.standby))),
-                ("postgresql.replicas", "{replica}", Some(self.replicas)),
-                ("postgresql.streaming_replicas", "{replica}", self.has_monitor_privileges.then_some(self.streaming_replicas)),
-                ("postgresql.wal_receiver_streaming", "1", (self.standby && self.has_monitor_privileges).then(|| u64::from(self.wal_receiver.as_deref() == Some("streaming")))),
-                ("postgresql.inactive_slots", "{slot}", Some(self.inactive_slots)),
-                ("postgresql.invalid_slots", "{slot}", Some(self.invalid_slots)),
-                ("postgresql.replay_backlog", "By", self.replay_backlog_bytes),
-                ("postgresql.retained_wal", "By", self.retained_wal_bytes),
-                ("postgresql.safe_wal", "By", self.safe_wal_bytes),
-                ("postgresql.vacuums", "{operation}", Some(self.vacuums)),
-                ("postgresql.repacks", "{operation}", Some(self.repacks)),
-                ("postgresql.index_builds", "{operation}", Some(self.index_builds)),
-                ("postgresql.base_backups", "{operation}", Some(self.backups)),
-                ("postgresql.pending_restart", "{setting}", Some(self.pending_restart)),
+            let gauge = |name, unit, value: Option<Value>| series(name, unit).reading(value?, Gauge);
+            let current = |name, unit, value: Option<u64>| series(name, unit).reading(number(value?), UpDownCounter);
+            let total = |name, unit, reset, value| series(name, unit).since(reset).reading(number(value), Counter);
+            let seconds = |name, elapsed: Option<f64>| gauge(name, "s", elapsed.map(Value::AsDouble));
+            let bytes = |name, value: Option<u64>| gauge(name, "By", value.map(number));
+            let age = |name, at: Option<Timestamp>| seconds(name, at.map(|at| self.time.duration_since(at).as_secs_f64()));
+            let states = |name, unit, attribute: &'static str, counts: Vec<(String, u64)>| {
+                let states = series(name, unit);
+                states.metric(counts.into_iter().map(|(state, count)| states.point(number(count), [KeyValue::new(attribute, state)])).collect(), UpDownCounter)
+            };
+            let waits = |name, unit, read: fn(&LockActivity) -> Value| {
+                let locks = series(name, unit);
+                let points = self.lock_waits.iter().map(|(kind, held)| locks.since(held.reset).point(read(held), [KeyValue::new("lock_type", kind.clone())]));
+                locks.metric(points.collect(), Counter)
+            };
+            let database = |name, unit, read: fn(&DatabaseActivity) -> u64, instrument| {
+                let databases = series(name, unit);
+                let points = self
+                    .databases
+                    .iter()
+                    .map(|(database, held)| databases.since(held.reset.filter(|_| instrument == Counter)).point(number(read(held)), [KeyValue::new(DB_NAMESPACE, database.clone())]));
+                databases.metric(points.collect(), instrument)
+            };
+            let client = |sender: &WalSender| KeyValue::new("replication_client", sender.client.clone());
+            let delay = series("postgresql.replication.data_delay", "By");
+            let delays = self.senders.iter().filter_map(|sender| Some(delay.point(number(sender.replay_lag_bytes?), [client(sender)]))).collect();
+            let lag = series("postgresql.wal.lag", "s");
+            let lags = self.senders.iter().flat_map(|sender| {
+                let operations = [("write", sender.write_lag), ("flush", sender.flush_lag), ("replay", sender.replay_lag)];
+                operations.into_iter().filter_map(move |(operation, elapsed)| Some(lag.point(Value::AsDouble(elapsed?), [KeyValue::new("operation", operation), client(sender)])))
+            });
+            let backends = series("postgresql.backends", "{process}");
+            let processes = self.backends.iter().map(|held| {
+                let attributes = [
+                    KeyValue::new(DB_NAMESPACE, held.database.clone()),
+                    KeyValue::new("postgresql.backend.type", held.kind.clone()),
+                    KeyValue::new("postgresql.backend.state", held.state.clone()),
+                    KeyValue::new("postgresql.backend.wait_event.type", held.wait_event_type.clone()),
+                ];
+                backends.point(number(held.count), attributes.into_iter().chain(held.role.clone().map(|role| KeyValue::new("postgresql.role.name", role))))
+            });
+            let slots = [("inactive", self.inactive_slots), ("invalid", self.invalid_slots)].map(|(state, count)| (state.to_owned(), count));
+            let senders = self.senders.iter().counts_by(|sender| sender.state.clone().unwrap_or_else(|| "unknown".to_owned()));
+            [
+                gauge("postgresql.connection.max", "{connections}", Some(number(self.max_connections))),
+                backends.metric(processes.collect(), UpDownCounter),
+                seconds("postgresql.transaction.max_duration", self.oldest_transaction),
+                seconds("postgresql.statement.max_duration", self.oldest_statement),
+                current("postgresql.prepared_transaction.count", "{transaction}", Some(self.prepared.count)),
+                seconds("postgresql.prepared_transaction.max_duration", self.prepared.oldest),
+                waits("postgresql.lock.waits", "{wait}", |held| number(held.waits)),
+                waits("postgresql.lock.wait_time", "s", |held| Value::AsDouble(held.wait_seconds)),
+                waits("postgresql.lock.fastpath_exceeded", "{lock}", |held| number(held.fastpath_exceeded)),
+                seconds("postgresql.lock.max_wait_duration", self.oldest_lock_wait.map(|wait| wait.waited)),
+                current("postgresql.lock.blocker.count", "{backend}", self.oldest_lock_wait.map(|wait| wait.blocking_backends + u64::from(wait.prepared_blocker))),
+                seconds("postgresql.lock.blocker.max_transaction_duration", self.oldest_lock_wait.and_then(|wait| wait.oldest_blocker_transaction)),
+                database("postgresql.commits", "{commit}", |held| held.commits, Counter),
+                database("postgresql.rollbacks", "{rollback}", |held| held.rollbacks, Counter),
+                database("postgresql.blks_read", "{blks_read}", |held| held.blocks_read, Counter),
+                database("postgresql.blks_hit", "{blks_hit}", |held| held.blocks_hit, Counter),
+                database("postgresql.deadlocks", "{deadlock}", |held| held.deadlocks, Counter),
+                database("postgresql.temp.io", "By", |held| held.temp_bytes, Counter),
+                database("postgresql.database.transaction_age", "{transaction}", |held| held.transaction_age, Gauge),
+                delay.metric(delays, Gauge),
+                lag.metric(lags.collect(), Gauge),
+                states("postgresql.wal_sender.count", "{process}", "postgresql.wal_sender.state", senders.into_iter().map(|(state, count)| (state, count as u64)).collect()),
+                states("postgresql.wal_receiver.count", "{process}", "postgresql.wal_receiver.state", self.wal_receiver.iter().map(|state| (state.clone(), 1)).collect()),
+                states("postgresql.replication.slot.count", "{slot}", "postgresql.replication.slot.state", slots.into()),
+                bytes("postgresql.replication.slot.retained_wal", self.retained_wal_bytes),
+                bytes("postgresql.replication.slot.safe_wal", self.safe_wal_bytes),
+                bytes("postgresql.wal.replay_backlog", self.replay_backlog_bytes),
+                total("postgresql.wal.records", "{record}", self.wal.reset, self.wal.records),
+                total("postgresql.wal.io", "By", self.wal.reset, self.wal.bytes),
+                total("postgresql.wal.full_page_images", "{image}", self.wal.reset, self.wal.full_page_images),
+                total("postgresql.wal.buffers_full", "{event}", self.wal.reset, self.wal.buffers_full),
+                total("postgresql.archiver.archived", "{segment}", self.archives.reset, self.archives.archived),
+                total("postgresql.archiver.failed", "{attempt}", self.archives.reset, self.archives.failed),
+                age("postgresql.archiver.last_archive.age", self.archives.last_archive),
+                age("postgresql.archiver.last_failure.age", self.archives.last_failure),
+                states("postgresql.maintenance.count", "{operation}", "postgresql.maintenance.command", self.maintenance.clone().into_iter().collect()),
+                current("postgresql.setting.pending_restart", "{setting}", Some(self.pending_restart)),
             ]
             .into_iter()
-            .filter_map(move |(name, unit, value)| series(name, unit).reading(number(value?), Instrument::Gauge));
-            let waits = series("postgresql.active_waiting", "{connection}");
-            let waits = self
-                .has_monitor_privileges
-                .then(|| waits.metric(self.wait_events.iter().map(|(class, count)| waits.point(number(*count), [KeyValue::new("postgresql.wait.class", class.clone())])).collect(), Instrument::Gauge))
-                .flatten();
-            let locks: [(_, _, fn(&LockActivity) -> Option<u64>); 3] = [
-                ("postgresql.lock.completed_waits", "{wait}", |stats: &LockActivity| Some(stats.waits)),
-                ("postgresql.lock.completed_wait_time", "us", |stats: &LockActivity| Some(stats.wait_microseconds)),
-                ("postgresql.lock.fastpath_exceeded", "{lock}", |stats: &LockActivity| stats.fastpath_exceeded),
-            ];
-            let locks = locks.into_iter().filter_map(move |(name, unit, read)| {
-                let metric = series(name, unit);
-                metric.metric(
-                    self.lock_waits.iter().filter_map(|(kind, stats)| Some(metric.since(stats.reset).point(number(read(stats)?), [KeyValue::new("postgresql.lock.type", kind.clone())]))).collect(),
-                    Instrument::Counter,
-                )
-            });
-            let databases: [(_, _, fn(&DatabaseActivity) -> u64, _); 7] = [
-                ("postgresql.database.commits", "{transaction}", |data| data.commits, Instrument::Counter),
-                ("postgresql.database.rollbacks", "{transaction}", |data| data.rollbacks, Instrument::Counter),
-                ("postgresql.database.blocks_read", "{block}", |data| data.blocks_read, Instrument::Counter),
-                ("postgresql.database.blocks_hit", "{block}", |data| data.blocks_hit, Instrument::Counter),
-                ("postgresql.database.deadlocks", "{deadlock}", |data| data.deadlocks, Instrument::Counter),
-                ("postgresql.database.temp_bytes", "By", |data| data.temp_bytes, Instrument::Counter),
-                ("postgresql.database.transaction_age", "{transaction}", |data| data.transaction_age, Instrument::Gauge),
-            ];
-            let databases = databases.into_iter().filter_map(move |(name, unit, read, kind)| {
-                let metric = series(name, unit);
-                metric.metric(
-                    self.databases
-                        .iter()
-                        .map(|(db, stats)| metric.since(stats.reset.filter(|_| kind == Instrument::Counter)).point(number(read(stats)), [KeyValue::new(DB_NAMESPACE, db.clone())]))
-                        .collect(),
-                    kind,
-                )
-            });
-            let states: [(_, fn(&RoleActivity) -> u64); 3] = [("all", |role| role.clients), ("active", |role| role.active), ("idle_in_transaction", |role| role.idle_in_transaction)];
-            let roles = series("postgresql.role.connections", "{connection}");
-            let roles = self
-                .has_monitor_privileges
-                .then(|| {
-                    roles.metric(
-                        self.roles
-                            .iter()
-                            .flat_map(|role| {
-                                states.into_iter().map(move |(state, read)| {
-                                    roles.point(
-                                        number(read(role)),
-                                        [
-                                            KeyValue::new(DB_NAMESPACE, role.database.clone()),
-                                            KeyValue::new("postgresql.role", role.username.clone()),
-                                            KeyValue::new("postgresql.connection.state", state),
-                                        ],
-                                    )
-                                })
-                            })
-                            .collect(),
-                        Instrument::Gauge,
-                    )
-                })
-                .flatten();
-            let replicas: [(_, _, fn(&WalSender) -> Option<u64>); 4] = [
-                ("postgresql.replication.write_lag", "ms", |sender| sender.write_lag_ms),
-                ("postgresql.replication.flush_lag", "ms", |sender| sender.flush_lag_ms),
-                ("postgresql.replication.replay_lag", "ms", |sender| sender.replay_lag_ms),
-                ("postgresql.replication.replay_backlog", "By", |sender| sender.replay_lag_bytes),
-            ];
-            let senders = if self.has_monitor_privileges { self.senders.as_slice() } else { &[] };
-            let replicas = replicas.into_iter().filter_map(move |(name, unit, read)| {
-                let metric = series(name, unit);
-                metric.metric(
-                    senders
-                        .iter()
-                        .filter_map(|sender| {
-                            Some(metric.point(
-                                number(read(sender)?),
-                                [KeyValue::new("postgresql.replication.application", sender.application.clone()), KeyValue::new("postgresql.backend.pid", i64::from(sender.pid))],
-                            ))
-                        })
-                        .collect(),
-                    Instrument::Gauge,
-                )
-            });
-            let wal = self.wal.iter().flat_map(move |wal| {
-                [
-                    ("postgresql.wal.records", "{record}", wal.records),
-                    ("postgresql.wal.bytes", "By", wal.bytes),
-                    ("postgresql.wal.full_page_images", "{image}", wal.full_page_images),
-                    ("postgresql.wal.buffers_full", "{event}", wal.buffers_full),
-                ]
-                .into_iter()
-                .filter_map(move |(name, unit, value)| series(name, unit).since(wal.reset).reading(number(value), Instrument::Counter))
-            });
-            let observed = self.time;
-            let archive_age = move |at: Option<Timestamp>| at.filter(|stamp| *stamp <= observed).map(|stamp| observed.duration_since(stamp).unsigned_abs().as_secs());
-            let archives = self.archives.iter().flat_map(move |archive| {
-                [
-                    ("postgresql.archiver.archived", "{segment}", Some(archive.archived), Instrument::Counter),
-                    ("postgresql.archiver.failed", "{segment}", Some(archive.failed), Instrument::Counter),
-                    ("postgresql.archiver.last_archive_age", "s", archive_age(archive.last_archive), Instrument::Gauge),
-                    ("postgresql.archiver.last_failure_age", "s", archive_age(archive.last_failure), Instrument::Gauge),
-                ]
-                .into_iter()
-                .filter_map(move |(name, unit, value, kind)| series(name, unit).since(archive.reset.filter(|_| kind == Instrument::Counter)).reading(number(value?), kind))
-            });
-            gauges.chain(waits).chain(locks).chain(databases).chain(roles).chain(replicas).chain(wal).chain(archives)
+            .flatten()
         })
     }
 }

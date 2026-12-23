@@ -323,7 +323,7 @@ fn repository(error: &RepositoryError) -> ExitCode {
 const fn routes(error: &RouteError) -> ExitCode {
     match error {
         RouteError::Encode(_) | RouteError::Rule(_) => ExitCode::Software,
-        RouteError::Decode(_) | RouteError::Text(_) => ExitCode::Protocol,
+        RouteError::Decode(_) => ExitCode::Protocol,
         _ => ExitCode::DataErr,
     }
 }
@@ -365,13 +365,12 @@ fn machine(error: &MachineError) -> ExitCode {
 fn service(error: &ServiceError) -> ExitCode {
     match error {
         ServiceError::Machine(source) => machine(source),
-        ServiceError::Several { failures } => service(failures.first()),
         ServiceError::Interrupted { .. } => ExitCode::TempFail,
         ServiceError::Status { .. } => ExitCode::Protocol,
         ServiceError::Encode { .. } => ExitCode::Software,
         ServiceError::Unsupported { .. } | ServiceError::Overridden { .. } | ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } | ServiceError::ForeignJournal { .. } =>
             ExitCode::DataErr,
-        ServiceError::NotReady { .. } | ServiceError::FailedDependencies { .. } | ServiceError::Lingering { .. } | ServiceError::Stalled { .. } => ExitCode::Unavailable,
+        ServiceError::NotReady { .. } | ServiceError::FailedDependencies { .. } | ServiceError::Stalled { .. } => ExitCode::Unavailable,
     }
 }
 

@@ -1,5 +1,3 @@
-mod fixture;
-
 use core::assert_matches;
 use core::future::pending;
 use core::num::NonZero;
@@ -13,31 +11,18 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
-use zirbana::decoding::read;
 use zirbana_leases::server::{Outcome, Policy, Stop, serve, wait_ready};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState};
+
+use super::fixtures::{DEADLINE, Failure, TICK, response, send};
 
 // --- [TRANSPORT] -----------------------------------------------------------------------
 
 const GRACE: Duration = Duration::from_millis(30);
 const IDLE: Duration = Duration::from_millis(60);
-const TICK: Duration = Duration::from_millis(1);
-const DEADLINE: Duration = Duration::from_secs(5);
 const FRAME_LIMIT: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(255);
 
 const POLICY: Policy = Policy { grace: GRACE, idle: Some(IDLE), .. };
-
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error(transparent)]
-    Session(#[from] LeaseError),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error(transparent)]
-    Deadline(#[from] tokio::time::error::Elapsed),
-}
 
 #[derive(Debug)]
 struct Cleanup {
@@ -88,15 +73,6 @@ async fn connect(listener: &mpsc::Sender<DuplexStream>) -> io::Result<DuplexStre
     Ok(client)
 }
 
-async fn response(peer: &mut BufReader<DuplexStream>) -> Result<Value, Failure> {
-    let mut line = String::new();
-    let length = peer.read_line(&mut line).await?;
-    (length > 0 && line.ends_with('\n')).then_some(()).ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "expected a newline-terminated response"))?;
-    Ok(read(line.as_bytes())?)
-}
-
-async fn send(peer: &mut BufReader<DuplexStream>, request: &Value) -> io::Result<()> { peer.get_mut().write_all(format!("{request}\n").as_bytes()).await }
-
 async fn waiting_for_hold(listener: &mpsc::Sender<DuplexStream>, id: &str, label: &LeaseKey) -> Result<BufReader<DuplexStream>, Failure> {
     let mut peer = BufReader::new(connect(listener).await?);
     send(&mut peer, &json!({"jsonrpc":"2.0", "id":id, "method":"hold", "params":{"key":label}})).await?;
@@ -116,8 +92,8 @@ async fn next_cleanup(cleaning: &mut mpsc::UnboundedReceiver<Cleanup>) -> io::Re
 
 #[rstest]
 #[case::eof(b"", |error| assert_matches!(error, LeaseError::Closed))]
-#[case::unsolicited(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"billing\"}\n", |error| assert_matches!(error, LeaseError::Unexpected))]
-#[case::partial(b"{\"jsonrpc\":\"2.0\"", |error| assert_matches!(error, LeaseError::Unterminated))]
+#[case::unsolicited(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"billing\"}\n", |error| assert_matches!(error, LeaseError::Protocol { .. }))]
+#[case::partial(b"{\"jsonrpc\":\"2.0\"", |error| assert_matches!(error, LeaseError::Protocol { .. }))]
 #[tokio::test(start_paused = true)]
 async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(#[case] trailing: &[u8], #[case] ended: fn(LeaseError)) -> Result<(), Failure> {
     let requested = LeaseKey::try_new("catalog")?;
@@ -146,13 +122,10 @@ async fn connected_client_correlates_requests_and_reports_how_the_peer_closed(#[
 
 #[rstest]
 #[case::wrong_id(json!({"jsonrpc":"2.0", "id":"0", "result":"catalog"}), |result| {
-    assert_matches!(result, Err(LeaseError::Identity { expected, received }) if expected == "0" && received == "\"0\"");
-})]
-#[case::wrong_label(json!({"jsonrpc":"2.0", "id":0, "result":"billing"}), |result| {
-    assert_matches!(result, Err(LeaseError::Mismatch { expected, received }) if expected.as_ref() == "catalog" && received.as_ref() == "billing");
+    assert_matches!(result, Err(LeaseError::Protocol { .. }));
 })]
 #[case::missing_version(json!({"id":0, "result":"catalog"}), |result| {
-    assert_matches!(result, Err(LeaseError::Version));
+    assert_matches!(result, Err(LeaseError::Protocol { .. }));
 })]
 #[case::refused(json!({"jsonrpc":"2.0", "id":0, "error":{"code":-32603,"message":"directory busy","data":{"key":"catalog"}}}), |result| {
     assert_matches!(result, Err(LeaseError::Refused(error)) if error.code == -32603 && error.message == "directory busy" && error.data.as_deref() == Some(r#"{"key":"catalog"}"#));
@@ -179,6 +152,8 @@ async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Resu
             b"\xff\n{\n",
             b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"hold\",\"params\":{\"key\":\"unowned\",\"grace\":0}}\n",
             b"{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"unknown\"}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":23}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"hold\",\"params\":{\"key\":\"\"}}\n",
             b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n",
             b"{\"jsonrpc\":\"2.0\",\"id\":\"hold-catalog\",\"method\":\"hold\",\"params\":{\"key\":\"catalog\"}}\n",
         ];
@@ -189,6 +164,8 @@ async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Resu
             json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32700, "message":"Parse error"}}),
             json!({"jsonrpc":"2.0", "id":21, "error":{"code":-32602, "message":"Invalid params", "data":"grace"}}),
             json!({"jsonrpc":"2.0", "id":22, "error":{"code":-32601, "message":"Method not found"}}),
+            json!({"jsonrpc":"2.0", "id":23, "error":{"code":-32600, "message":"Invalid request"}}),
+            json!({"jsonrpc":"2.0", "id":24, "error":{"code":-32602, "message":"Invalid params", "data":"key"}}),
             json!({"jsonrpc":"2.0", "id":"hold-catalog", "result":"catalog"}),
         ] {
             assert_eq!(response(&mut client).await?, expected);
@@ -205,13 +182,35 @@ async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Resu
 }
 
 #[tokio::test(start_paused = true)]
+async fn requests_arrive_whole_across_writes_and_up_to_the_frame_limit() -> Result<(), Failure> {
+    let outcome = with_server(Policy { frame_limit: FRAME_LIMIT, ..POLICY }, async |listener, _, _| {
+        let mut client = BufReader::new(connect(listener).await?);
+        let (head, tail) = r#"{"jsonrpc":"2.0","id":"split","method":"ping"}"#.split_at(20);
+        client.get_mut().write_all(head.as_bytes()).await?;
+        assert_matches!(timeout(TICK, response(&mut client)).await, Err(_), "half a request has no answer");
+        client.get_mut().write_all(format!("{tail}\n").as_bytes()).await?;
+        assert_eq!(response(&mut client).await?, json!({"jsonrpc":"2.0", "id":"split", "result":null}));
+        let padded = |length: usize| format!("{:<length$}\n", r#"{"jsonrpc":"2.0","id":"padded","method":"ping"}"#);
+        client.get_mut().write_all(padded(FRAME_LIMIT.get()).as_bytes()).await?;
+        assert_eq!(response(&mut client).await?, json!({"jsonrpc":"2.0", "id":"padded", "result":null}));
+        client.get_mut().write_all(padded(FRAME_LIMIT.get() + 1).as_bytes()).await?;
+        assert_eq!(response(&mut client).await?, json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32007, "message":"Request is too big"}}));
+        assert_eq!(disconnect(&mut client).await?, 0);
+        Ok(())
+    })
+    .await?;
+    assert_matches!(outcome.stop, Ok(Stop::Idle));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn startup_reports_readiness_and_preserves_the_childs_refusal() -> Result<(), Failure> {
     let listening: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":\"listening\"}\n";
     let refusal: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"address already in use\"}}\n";
     let stale: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":\"listening\"}\n";
     wait_ready(listening).await?;
     assert_matches!(wait_ready(refusal).await, Err(LeaseError::Refused(error)) if error.code == -32603 && error.message == "address already in use" && error.data.is_none());
-    assert_matches!(wait_ready(stale).await, Err(LeaseError::Identity { expected, received }) if expected == "null" && received == "0");
+    assert_matches!(wait_ready(stale).await, Err(LeaseError::Protocol { .. }));
     Ok(())
 }
 
@@ -441,7 +440,7 @@ async fn admission_recovers_a_stalled_connection_and_shutdown_bounds_cleanup() -
         Ok(())
     })
     .await?;
-    assert_matches!(outcome.stop, Err(LeaseError::DrainTimeout { timeout }) if timeout == wait);
+    assert_matches!(outcome.stop, Err(LeaseError::Timeout { limit, .. }) if limit == wait);
     assert!(outcome.failed_cleanups.is_empty(), "a dropped callback has no driver failure");
     assert_eq!(outcome.remaining, BTreeMap::from([(label, LeaseState::Cleaning { waiters: 0 })]));
     Ok(())

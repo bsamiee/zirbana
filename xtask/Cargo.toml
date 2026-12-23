@@ -2,7 +2,7 @@
 name = "xtask"
 version.workspace = true
 edition.workspace = true
-description = "Generate the SDK and update catalog image digests"
+description = "Maintain the generated packages and pinned images of this repository"
 publish = false
 
 [[bin]]
@@ -12,23 +12,17 @@ test  = false
 bench = false
 
 [dependencies]
-atomic-write-file.workspace = true
 cargo_metadata.workspace = true
 clap.workspace = true
 fs-err.workspace = true
-gix.workspace = true
+futures = { workspace = true, features = ["std"] }
 itertools = { workspace = true, features = ["use_std"] }
-jsonc-parser.workspace = true
+jsonc-parser = { workspace = true, features = ["cst"] }
 nonempty-collections.workspace = true
 oci-spec.workspace = true
-secrecy.workspace = true
 semver.workspace = true
-serde_json.workspace = true
-sysexits.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 toml_edit.workspace = true
-validated.workspace = true
 zirbana-bindings.workspace = true
 zirbana.workspace = true
 zirbana-registry.workspace = true

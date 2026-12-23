@@ -17,7 +17,7 @@ use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 
-use crate::bucket::{Lock, ObjectKind, StateKey, Store};
+use crate::bucket::{Lock, StateKey, Store};
 use crate::errors::{StateFailure, StateLocation, released};
 use crate::file::{FileLock, archived, decode, encode, files, observed_holder, read_record};
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
@@ -139,7 +139,7 @@ impl Snapshot {
     fn revisions(&self) -> impl Iterator<Item = Revision> { self.unarchived().into_iter().chain(self.history.iter().rev().copied()) }
 
     fn at_revision(self, at: impl FnOnce() -> StateLocation, revision: Revision) -> Result<Self, StateFailure> {
-        let named = self.generation.is_none() || self.applied.as_ref().is_some_and(|applied| applied.revision == revision);
+        let named = self.applied.as_ref().is_some_and(|applied| applied.revision == revision);
         named.then_some(self).ok_or_else(|| StateFailure::HistoryIdentity { at: at(), revision })
     }
 }
@@ -168,7 +168,7 @@ impl ClaimStore {
             }
             Self::Bucket { store, root } => {
                 let unit = Scope::Environment(environment.clone());
-                let bytes = store.open(&unit, ObjectKind::State, root).await?;
+                let bytes = store.read(&unit, root).await?;
                 decode(|| store.location(&unit), bytes)
             }
         }
@@ -186,7 +186,7 @@ impl ClaimStore {
             }
             Self::Bucket { store, root } => {
                 let unit = Scope::Environment(environment.clone());
-                let (bytes, revisions, holder) = store.inspect_record(&unit, root).await?;
+                let (bytes, revisions, holder) = store.inspect(&unit, root).await?;
                 let state = decode(|| store.location(&unit), bytes)?;
                 Ok(Inspection { state, revisions, holder })
             }
@@ -208,7 +208,7 @@ impl ClaimStore {
             }
             Self::Bucket { store, root } => {
                 let unit = Scope::Environment(environment.clone());
-                let bytes = store.open(&unit, ObjectKind::History(revision), root).await?;
+                let bytes = store.revision(&unit, revision, root).await?;
                 let at = || store.history_location(&unit, revision);
                 decode::<Snapshot>(at, bytes)?.map(|state| state.at_revision(at, revision)).transpose()
             }
@@ -358,6 +358,13 @@ impl Claim<'_> {
     pub async fn finish(&mut self, id: &OperationId, outcome: OperationOutcome, at: Timestamp) -> Result<(), StateFailure> { self.update(|draft| draft.journal.finish(id, outcome, at)).await }
 
     pub async fn complete(&mut self, id: &OperationId, receipt: NativeReceipt, at: Timestamp) -> Result<(), StateFailure> { self.update(|draft| draft.journal.complete(id, receipt, at)).await }
+
+    pub async fn rekey(&mut self) -> Result<(), StateFailure> {
+        match &mut self.held {
+            Held::File(_) => Ok(()),
+            Held::Bucket { lock, root } => lock.rekey(root).await,
+        }
+    }
 
     pub async fn release(mut self) -> Result<(), StateFailure> { self.held.release().await }
 

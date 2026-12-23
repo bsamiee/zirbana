@@ -69,8 +69,6 @@ pub enum StateFailure {
     MissingRevision { at: StateLocation, revision: Revision },
     #[error("revision {revision} names a different state snapshot at {at}")]
     HistoryIdentity { at: StateLocation, revision: Revision },
-    #[error("a committed history link in `{bucket}` does not resolve to `{object}`")]
-    History { bucket: String, object: String },
     #[error("`{bucket}` answered a write or read of `{object}` with no `ETag`")]
     Untagged { bucket: String, object: String },
     #[error("`{bucket}` answered {status} to `{method} {object}`: {body}")]

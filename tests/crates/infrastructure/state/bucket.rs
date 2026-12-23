@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
 use zirbana::errors::Refusal;
 use zirbana::names::Name;
-use zirbana_state::bucket::{ObjectKind, StateKey, Store};
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity};
+use zirbana_state::bucket::{StateKey, Store};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationOutcome};
 use zirbana_state::unit::{Holder, Revision, Scope};
@@ -65,13 +65,13 @@ fn header(name: &str, value: &str) -> io::Result<Header> { Header::from_bytes(na
 #[tokio::test]
 async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(), Failure> {
     let backend = Name::try_new("tools")?;
-    let unit = "environment/production".parse::<Scope>()?;
+    let environment = Name::try_new("production")?;
     let (server, store) = bucket(backend.clone())?;
+    let store = ClaimStore::Bucket { store, root: Arc::new(StateKey::generate()) };
     let holder = ann()?;
     let contender = Holder { user: "bob".into(), ..holder.clone() };
-    let mut held = serde_json::to_value(&holder)?;
-    held["pid"] = json!(4242);
-    let body = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8", "claim":held, "state":null, "credentials":null, "history":null, "archive":null});
+    let active = json!({"id":"5d9c2f0e-9a0b-4c53-8d1c-7a3a3d0f6a11", "holder":holder});
+    let body = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8", "claim":active, "state":null, "archive":null, "history":[]});
     let peer = tokio::task::spawn_blocking(move || {
         let request = server.recv_timeout(Duration::from_secs(15))?.ok_or_else(|| io::Error::other("S3 peer received no request for the active record"))?;
         assert_eq!(
@@ -82,11 +82,11 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
         let tag = header("ETag", "\"d3b07384d113edec49eaa6238ad5ff00\"")?;
         request.respond(Response::from_string(body.to_string()).with_header(tag))
     });
-    let claim = tokio::time::timeout(Duration::from_secs(15), store.lock(unit.clone(), &contender));
+    let claim = tokio::time::timeout(Duration::from_secs(15), store.open(&environment, &contender));
     let (refused, answered) = tokio::join!(claim, peer);
     answered.map_err(io::Error::from)??;
     let refused = refused.map_err(io::Error::other)?;
-    assert_matches!(&refused, Err(StateFailure::Held { backend: actual, unit: scope, holder: claimed }) if *actual == backend && *scope == unit && **claimed == holder,
+    assert_matches!(&refused, Err(StateFailure::Held { backend: actual, unit: scope, holder: claimed }) if *actual == backend && *scope == Scope::Environment(environment) && **claimed == holder,
         "the operation returns the existing holder and the requested scope");
     Ok(())
 }
@@ -94,15 +94,18 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
 #[tokio::test]
 async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(), Box<dyn core::error::Error>> {
     let (server, store) = bucket(Name::try_new("tools")?)?;
+    let (environment, host) = (Name::try_new("production")?, Name::try_new("web")?);
     let identity = age::pq::Identity::generate();
-    let old = Value::String(STANDARD.encode(age::encrypt(&identity.to_public(), b"previously committed account state")?));
+    let mut committed = Snapshot::default();
+    committed.hosts.insert(host.clone(), "committed".to_owned());
+    let old = Value::String(STANDARD.encode(age::encrypt(&identity.to_public(), &serde_json::to_vec(&committed)?)?));
     let original = old.clone();
     let peer = tokio::task::spawn_blocking(move || -> io::Result<Value> {
-        let mut stored = json!({ "version": uuid::Uuid::new_v4(), "claim": null, "state": original, "credentials": null, "history": null, "archive": null });
+        let mut stored = json!({ "version": uuid::Uuid::new_v4(), "claim": null, "state": original, "archive": null, "history": [] });
         let mut refused = false;
         loop {
             let mut request = server.recv_timeout(Duration::from_secs(10))?.ok_or_else(|| io::Error::other("state claim was never released"))?;
-            assert_eq!(request.url().split('?').next(), Some("/tools-state/tools/account/state"));
+            assert_eq!(request.url().split('?').next(), Some("/tools-state/tools/environment/production/state"));
             let body = match request.method() {
                 Method::Get => stored.to_string(),
                 Method::Put => {
@@ -126,14 +129,14 @@ async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(
             }
         }
     });
-    let mut claim = store.lock(Scope::Account, &ann()?).await?;
-    let root = StateKey::from(identity);
-    let refused = claim.seal(ObjectKind::State, &root, b"declined").await;
+    let store = ClaimStore::Bucket { store, root: Arc::new(StateKey::from(identity)) };
+    let mut claim = store.open(&environment, &ann()?).await?;
+    let refused = claim.update(|draft| Ok(draft.hosts.insert(host, "declined".to_owned()))).await;
     assert_matches!(refused, Err(StateFailure::Answered { bucket, method, object, status, .. })
-        if bucket == "tools-state" && method.as_str() == "PUT" && object == "tools/account/state" && status.as_u16() == 403);
+        if bucket == "tools-state" && method.as_str() == "PUT" && object == "tools/environment/production/state" && status.as_u16() == 403);
     claim.release().await?;
     let stored = peer.await??;
-    assert_eq!((stored.get("state"), stored.get("claim"), stored.get("owner")), (Some(&old), Some(&Value::Null), None));
+    assert_eq!((stored.get("state"), stored.get("claim")), (Some(&old), Some(&Value::Null)));
     Ok(())
 }
 
@@ -148,11 +151,11 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
     let store = ClaimStore::Bucket { store, root: Arc::new(StateKey::generate()) };
     let peer_key = history_key.clone();
     let peer = tokio::task::spawn_blocking(move || -> io::Result<Value> {
-        let mut current = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8","claim":null,"state":null,"credentials":null,"history":null,"archive":null});
+        let mut current = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8","claim":null,"state":null,"archive":null,"history":[]});
         let mut tag = header("ETag", "\"0\"")?;
         let mut writes = 0;
         let mut failed_archive = false;
-        let mut history: Option<(Vec<u8>, Header)> = None;
+        let mut history: Option<Vec<u8>> = None;
         loop {
             let mut request = server.recv_timeout(Duration::from_secs(15))?.ok_or_else(|| io::Error::other("the recovered revision was never read"))?;
             let path = request.url().split('?').next().unwrap_or_default();
@@ -165,7 +168,6 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
                     tag = header("ETag", &format!("\"{writes}\""))?;
                     request.respond(Response::empty(200).with_header(tag.clone()))?;
                 }
-                (Method::Head, path) if path == peer_key && history.is_none() => request.respond(Response::empty(404))?,
                 (Method::Put, path) if path == peer_key => {
                     assert!(request.headers().iter().any(|value| value.field.equiv("If-None-Match") && value.value == "*"), "an immutable snapshot is created conditionally");
                     match (failed_archive, &history) {
@@ -174,20 +176,18 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
                             request.respond(Response::from_string("<Error><Code>AccessDenied</Code></Error>").with_status_code(403))?;
                         }
                         (true, None) => {
-                            let link =
-                                request.headers().iter().find(|value| value.field.equiv("x-amz-meta-history")).cloned().ok_or_else(|| io::Error::other("archived snapshot lost its metadata"))?;
                             let mut content = Vec::new();
                             request.as_reader().read_to_end(&mut content)?;
-                            history = Some((content, link));
+                            history = Some(content);
                             request.respond(Response::empty(200).with_header(header("ETag", "\"archived\"")?))?;
                         }
                         (true, Some(_)) => request.respond(Response::from_string("<Error><Code>PreconditionFailed</Code></Error>").with_status_code(412))?,
                     }
                 }
                 (Method::Get, path) if path == peer_key => {
-                    let (body, link) = history.ok_or_else(|| io::Error::other("read an archive that was never committed"))?;
+                    let body = history.ok_or_else(|| io::Error::other("read an archive that was never committed"))?;
                     assert_eq!(current.get("claim"), Some(&Value::Null));
-                    request.respond(Response::from_data(body).with_header(link).with_header(header("ETag", "\"archived\"")?))?;
+                    request.respond(Response::from_data(body).with_header(header("ETag", "\"archived\"")?))?;
                     return Ok(current);
                 }
                 step => return Err(io::Error::other(format!("unexpected S3 request {step:?}"))),
@@ -224,6 +224,6 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
     let (observed, peer) = tokio::join!(tokio::time::timeout(Duration::from_secs(15), exercise), peer);
     observed??;
     let active = peer??;
-    assert_eq!((active.get("history"), active.get("archive")), (Some(&serde_json::to_value(identity.revision)?), Some(&Value::Null)));
+    assert_eq!((active.get("history"), active.get("archive")), (Some(&json!([identity.revision])), Some(&Value::Null)));
     Ok(())
 }

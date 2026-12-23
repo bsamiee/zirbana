@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use crate::errors::RouteError;
+use crate::routes::RouteError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,14 +85,14 @@ pub struct Server {
 #[serde(rename_all = "camelCase")]
 pub struct Transport {
     pub max_idle_conns_per_host: isize,
-    pub forwarding_timeouts: Timeouts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarding_timeouts: Option<Timeouts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Timeouts {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub response_header_timeout: Option<String>,
+    pub response_header_timeout: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -100,12 +100,12 @@ pub struct Timeouts {
 // --- [ENCODING]
 
 impl Http {
-    pub fn read(file: &[u8]) -> Result<Self, RouteError> { Ok(toml::from_str::<Document<Self>>(core::str::from_utf8(file)?)?.http.unwrap_or_default()) }
+    pub fn read(file: &[u8]) -> Result<Self, RouteError> { Ok(toml::from_slice::<Document<Self>>(file)?.http.unwrap_or_default()) }
 
     pub fn render(&self) -> Result<Vec<u8>, RouteError> { Ok(toml::to_string(&Document { http: (*self != Self::default()).then_some(self) })?.into_bytes()) }
 }
 
-pub fn literal(value: &str) -> Result<String, RouteError> { Ok(serde_json::to_string(value)?.replace('{', r"\u007b").replace('}', r"\u007d")) }
+pub(super) fn literal(value: &str) -> Result<String, RouteError> { Ok(serde_json::to_string(value)?.replace('{', r"\u007b").replace('}', r"\u007d")) }
 
 pub fn segment_rule(path: &str) -> Result<String, RouteError> { Ok(format!("Path({}) || PathPrefix({})", literal(path)?, literal(&format!("{path}/"))?)) }
 
@@ -130,7 +130,7 @@ impl Server {
     pub(super) fn replace_address(&mut self, addresses: &BTreeMap<SocketAddr, SocketAddr>) -> Result<(), RouteError> {
         let unnamed = || RouteError::Upstream(self.url.clone());
         let (mut url, prior) = self.endpoint().ok_or_else(unnamed)?;
-        let current = addresses.get(&prior).ok_or(RouteError::UnknownUpstream(prior))?;
+        let current = addresses.get(&prior).ok_or_else(unnamed)?;
         url.set_ip_host(current.ip()).and_then(|()| url.set_port(Some(current.port()))).map_err(|()| unnamed())?;
         self.url = match (url.scheme(), url.path(), url.query(), url.fragment()) {
             ("http", "/", None, None) if url.username().is_empty() && url.password().is_none() => format!("http://{current}"),

@@ -58,8 +58,7 @@ impl LoadedConfiguration {
             && expected.iter().all(|(id, router)| self.routers.get(&format!("{id}{FILE_PROVIDER}")).is_some_and(|active| active.serves(router)))
     }
 
-    #[must_use]
-    pub fn has(&self, Http { routers, services, .. }: &Http) -> bool {
+    pub(super) fn has(&self, Http { routers, services, .. }: &Http) -> bool {
         self.has_routers(routers, |_| true)
             && self.services.keys().filter(|id| id.ends_with(FILE_PROVIDER)).count() == services.len()
             && services.iter().all(|(id, service)| {

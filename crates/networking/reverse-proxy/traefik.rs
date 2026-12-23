@@ -1,10 +1,10 @@
-use core::net::SocketAddr;
+use core::net::{Ipv4Addr, SocketAddr};
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::configuration::{Http, LoadBalancer, Router, Server, Service, Timeouts, Tls, Transport, literal, segment_rule};
 use self::runtime::LoadedConfiguration;
-use crate::errors::RouteError;
-use crate::routes::{Listener, Route};
+use crate::routes::{Listener, Route, RouteError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -16,6 +16,24 @@ pub mod runtime;
 const FILE_PROVIDER: &str = "@file";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Administration {
+    pub port: NonZero<u16>,
+}
+
+impl Administration {
+    #[must_use]
+    pub fn arguments(self) -> [String; 3] { ["--api.insecure=true".to_owned(), "--api.dashboard=false".to_owned(), format!("--entryPoints.traefik.address={}", self.address())] }
+
+    #[must_use]
+    pub fn configuration_url(self) -> String { format!("http://{}/api/rawdata", self.address()) }
+
+    #[must_use]
+    pub fn certificates_url(self) -> String { format!("http://{}/api/certificates?per_page={}", self.address(), isize::MAX) }
+
+    fn address(self) -> SocketAddr { (Ipv4Addr::LOCALHOST, self.port.get()).into() }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routes(Http);
@@ -31,13 +49,15 @@ impl Routes {
                 Listener::Https { entry_point, resolver } => (entry_point, Some(Tls { cert_resolver: resolver.to_owned() })),
             };
             let path = path.unwrap_or("/");
-            (!path.contains('?')).then_some(()).ok_or_else(|| RouteError::Query { host: host.to_owned(), path: path.to_owned() })?;
+            (!path.contains('?')).ok_or_else(|| RouteError::Query { host: host.to_owned(), path: path.to_owned() })?;
             let scope = match path {
                 "/" => String::new(),
                 path if path.ends_with('/') => format!(" && PathPrefix({})", literal(path)?),
                 path => format!(" && ({})", segment_rule(path)?),
             };
             let id = format!("{}{}", router_prefix(entry_point, host), hex::encode(hmac_sha256::Hash::hash(path.as_bytes())));
+            let limit = response_timeout.and_then(|timeout| i64::try_from(timeout.as_nanos()).ok()).map(|nanos| format!("{nanos}ns"));
+            let transport = format!("response-{}", limit.as_deref().unwrap_or("unlimited"));
             let rule = Router {
                 entry_points: BTreeSet::from([entry_point.to_owned()]),
                 rule: format!("Host({}){scope}", literal(host)?),
@@ -47,13 +67,10 @@ impl Routes {
                 tls,
             };
             let duplicate = || RouteError::Duplicate { host: host.to_owned(), path: path.to_owned(), entry_point: entry_point.to_owned() };
-            http.routers.insert(id.clone(), rule).is_none().then_some(()).ok_or_else(duplicate)?;
-            let response_header_timeout = response_timeout.map(|timeout| i64::try_from(timeout.as_nanos()).map_err(|_| RouteError::Timeout(timeout)).map(|nanos| format!("{nanos}ns"))).transpose()?;
-            let transport = Transport { max_idle_conns_per_host: -1, forwarding_timeouts: Timeouts { response_header_timeout } };
-            let transport_id = format!("{id}-{}", hex::encode(hmac_sha256::Hash::hash(serde_json::to_vec(&transport)?.as_slice())));
+            http.routers.insert(id.clone(), rule).is_none().ok_or_else(duplicate)?;
             let servers = backends.iter().map(|endpoint| Server { url: format!("http://{endpoint}") }).collect();
-            http.services.insert(id, Service { load_balancer: LoadBalancer { servers, servers_transport: Some(transport_id.clone()) } });
-            http.transports.insert(transport_id, transport);
+            http.services.insert(id, Service { load_balancer: LoadBalancer { servers, servers_transport: Some(transport.clone()) } });
+            http.transports.insert(transport, Transport { max_idle_conns_per_host: -1, forwarding_timeouts: limit.map(|response_header_timeout| Timeouts { response_header_timeout }) });
         }
         Ok(Self(http))
     }
