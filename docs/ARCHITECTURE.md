@@ -6,11 +6,11 @@ One Rust engine reads the definition, compares it with real systems and drives t
 
 One binary runs in these roles:
 
-| [INDEX] | [ROLE]        | [RUNS_ON]                       | [OWNS]                                                                       |
-| :-----: | :------------ | :------------------------------ | :--------------------------------------------------------------------------- |
-|  [01]   | Client        | Laptop, CI job, agent           | Evaluating the definition, building, planning, showing results               |
-|  [02]   | Controller    | One machine of an environment   | Applying plans, schedules, drift, renewal, alerts, previews, provider events |
-|  [03]   | Machine agent | Every machine of an environment | Containers, probes, proxy routes, telemetry queue, local backups             |
+| [INDEX] | [ROLE]        | [RUNS_ON]                                       | [OWNS]                                                                       |
+| :-----: | :------------ | :---------------------------------------------- | :--------------------------------------------------------------------------- |
+|  [01]   | Client        | Laptop, CI job, agent                           | Evaluating the definition, building, planning, showing results               |
+|  [02]   | Controller    | One machine or hosted process of an environment | Applying plans, schedules, drift, renewal, alerts, previews, provider events |
+|  [03]   | Machine agent | Every machine of an environment                 | Containers, probes, proxy routes, telemetry queue, local backups             |
 
 Clients perform every role for an environment with no controller. Work that must continue after a client exits (backups, certificate renewal, probes, alerts) belongs to the controller or the machine holding the data.
 

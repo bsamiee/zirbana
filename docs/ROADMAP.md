@@ -33,40 +33,47 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 
 Every provider and service added before this phase is written twice.
 
-| [INDEX] | [WORK]                                                                    | [HOME]                                        | [FINISHED_WHEN]                                                                 |
-| :-----: | :------------------------------------------------------------------------ | :-------------------------------------------- | :------------------------------------------------------------------------------ |
-|  [01]   | `Resource` contract, convergence, recovery and removal                    | `infrastructure/provisioning`                 | Killing a client between intent and request leaves one resource on the next run |
-|  [02]   | Every provider resource on that contract                                  | `cloud`, `networking`, `databases`            | No provider name appears in `deployment`                                        |
-|  [03]   | Operation graph shared by plan and apply, saved plans, partial apply      | `deployment/planning`, `deployment/execution` | Saved plans applied elsewhere perform the listed operations                     |
-|  [04]   | Records per address, shared and exclusive claims, expiry and generation   | `infrastructure/state`                        | Separate apps deploy at once and a displaced controller cannot act              |
-|  [05]   | `Service` contract with one file per category                             | `deployment/services`                         | New suppliers add one module and edit no match                                  |
-|  [06]   | Definition in the finished [shape](SHAPE.md)                              | `definition/project`, `definition/bindings`   | Moving a database to a provider changes one value                               |
-|  [07]   | Raw provider resources and `properties`                                   | `cloud/accounts`, `definition/project`        | Resources outside the catalog have plan, ownership, drift and removal           |
-|  [08]   | One container replacement, native health checks, `Control.Session` builds | `containers/docker`, `containers/build`       | Services, processes and proxies share one recovery                              |
-|  [09]   | Library packages free of the definition model, typed failures             | Capability packages                           | Outside projects compile each package with plain inputs                         |
-|  [10]   | One request type per operation for commands, MCP and automation clients   | `deployment`, `infrastructure/mcp`, `cli`     | Operations are declared once and reachable from each                            |
+| [INDEX] | [WORK]                                                                    | [HOME]                                              | [FINISHED_WHEN]                                                                 |
+| :-----: | :------------------------------------------------------------------------ | :-------------------------------------------------- | :------------------------------------------------------------------------------ |
+|  [01]   | `Resource` contract, convergence, recovery and removal                    | `infrastructure/provisioning`                       | Killing a client between intent and request leaves one resource on the next run |
+|  [02]   | Every provider resource on that contract                                  | `cloud`, `networking`, `databases`                  | No provider name appears in `deployment`                                        |
+|  [03]   | Operation graph shared by plan and apply, saved plans, partial apply      | `deployment/planning`, `deployment/execution`       | Saved plans applied elsewhere perform the listed operations                     |
+|  [04]   | Records per address, shared and exclusive claims, expiry and generation   | `infrastructure/state`                              | Separate apps deploy at once and a displaced controller cannot act              |
+|  [05]   | `Service` contract with one file per category                             | `deployment/services`                               | New suppliers add one module and edit no match                                  |
+|  [06]   | Definition in the finished [shape](SHAPE.md)                              | `definition/project`, `definition/bindings`         | Moving a database to a provider changes one value                               |
+|  [07]   | Raw provider resources and `properties`                                   | `cloud/accounts`, `definition/project`              | Resources outside the catalog have plan, ownership, drift and removal           |
+|  [08]   | One container replacement, native health checks, `Control.Session` builds | `containers/docker`, `containers/build`             | Services, processes and proxies share one recovery                              |
+|  [09]   | Library packages free of the definition model, typed failures             | Capability packages                                 | Outside projects compile each package with plain inputs                         |
+|  [10]   | One request type per operation for commands, MCP and automation clients   | `deployment`, `infrastructure/mcp`, `cli`           | Operations are declared once and reachable from each                            |
+|  [11]   | `aliases`, `protect`, `adopt` and `existing` on every kind                | `infrastructure/provisioning`, `definition/project` | Renaming a database changes records alone                                       |
 
 ## [03]-[PRODUCTION]
 
 Outside companies install Zirbana and run a public app with recovery and delivery.
 
-| [INDEX] | [WORK]                                                                    | [HOME]                                          | [FINISHED_WHEN]                                                       |
-| :-----: | :------------------------------------------------------------------------ | :---------------------------------------------- | :-------------------------------------------------------------------- |
-|  [01]   | Released engine, npm, PyPI, NuGet and crates.io packages, `init`          | `sdks`, `cli`, `.github/workflows`              | One command installs it on each platform                              |
-|  [02]   | Controller and machine agent                                              | `deployment/controller`, `deployment/agent`     | Closing the client changes nothing that runs                          |
-|  [03]   | Certificates ordered by the engine through DNS, renewed by the controller | `networking/certificates`                       | New hostnames answer over TLS on the first apply, on every proxy      |
-|  [04]   | Firewall rules, gateways and interfaces derived from routes and access    | `networking/virtual-networks`, `hosts/machine`  | Machines created on each provider are reachable with no console       |
-|  [05]   | WAL archive and physical backup on the data's host, restore into service  | `databases/postgres`, `storage/backup`          | Databases return to a chosen second and the app continues             |
-|  [06]   | Safe schema apply: lock limits, hazards per change, renames, backfills    | `databases/postgres/schema`                     | Blocked changes yield to traffic, and hosted databases take a schema  |
-|  [07]   | Shared proxy per machine, more than one public machine, health, drain     | `networking/reverse-proxy`, `deployment/routes` | Losing a machine loses no route                                       |
-|  [08]   | Rolling, weighted, blue-green releases with analysis, promotion           | `deployment/releases`                           | One artifact set advances between environments and returns on failure |
-|  [09]   | Rollback across release tasks and compatible schemas                      | `deployment/releases`                           | Older releases serve again, or the plan names what blocks them        |
-|  [10]   | Pipelines with a pinned engine, workload identity, status and previews    | `delivery/code-hosts`, `deployment/previews`    | Merges deliver from a clean runner on GitHub, GitLab and Forgejo      |
-|  [11]   | Telemetry, dashboards, objectives and alerts with the first machine       | `observability/telemetry`                       | Failures reach a person with no client running                        |
-|  [12]   | Encrypted secret store, cloud secret managers, rotation                   | `security/secret-stores`                        | Rotating a credential interrupts no app                               |
-|  [13]   | Drift per field, import, inventory, cost per operation, policy            | `deployment/planning`, `cloud/costs`            | Existing accounts become a definition with an empty plan              |
-|  [14]   | Local session: per-process start, file sync, checkout identity, dashboard | `deployment/development`                        | Checkouts run side by side and an edit restarts one process           |
-|  [15]   | Reachable buckets: public, signed and browser uploads, real object lock   | `storage/object-storage`, `deployment/routes`   | Browsers upload files and a locked object survives an overwrite       |
+| [INDEX] | [WORK]                                                                     | [HOME]                                          | [FINISHED_WHEN]                                                       |
+| :-----: | :------------------------------------------------------------------------- | :---------------------------------------------- | :-------------------------------------------------------------------- |
+|  [01]   | Released engine, npm, PyPI, NuGet and crates.io packages, `init`           | `sdks`, `cli`, `.github/workflows`              | One command installs it on each platform                              |
+|  [02]   | Controller and machine agent                                               | `deployment/controller`, `deployment/agent`     | Closing the client changes nothing that runs                          |
+|  [03]   | Certificates ordered by the engine through DNS, renewed by the controller  | `networking/certificates`                       | New hostnames answer over TLS on the first apply, on every proxy      |
+|  [04]   | Firewall rules, gateways and interfaces derived from routes and access     | `networking/virtual-networks`, `hosts/machine`  | Machines created on each provider are reachable with no console       |
+|  [05]   | WAL archive and physical backup on the data's host, restore into service   | `databases/postgres`, `storage/backup`          | Databases return to a chosen second and the app continues             |
+|  [06]   | Safe schema apply: lock limits, hazards per change, renames, backfills     | `databases/postgres/schema`                     | Blocked changes yield to traffic, and hosted databases take a schema  |
+|  [07]   | Shared proxy per machine, more than one public machine, health, drain      | `networking/reverse-proxy`, `deployment/routes` | Losing a machine loses no route                                       |
+|  [08]   | Rolling, weighted, blue-green releases with analysis, promotion            | `deployment/releases`                           | One artifact set advances between environments and returns on failure |
+|  [09]   | Rollback across release tasks and compatible schemas                       | `deployment/releases`                           | Older releases serve again, or the plan names what blocks them        |
+|  [10]   | Pipelines with a pinned engine, workload identity, status and previews     | `delivery/code-hosts`, `deployment/previews`    | Merges deliver from a clean runner on GitHub, GitLab and Forgejo      |
+|  [11]   | Telemetry, dashboards, objectives and alerts with the first machine        | `observability/telemetry`                       | Failures reach a person with no client running                        |
+|  [12]   | Encrypted secret store, cloud secret managers, rotation                    | `security/secret-stores`                        | Rotating a credential interrupts no app                               |
+|  [13]   | Drift per field, import, inventory, cost per operation, policy             | `deployment/planning`, `cloud/costs`            | Existing accounts become a definition with an empty plan              |
+|  [14]   | Local session: per-process start, file sync, checkout identity, dashboard  | `deployment/development`                        | Checkouts run side by side and an edit restarts one process           |
+|  [15]   | Reachable buckets: public, signed and browser uploads, real object lock    | `storage/object-storage`, `deployment/routes`   | Browsers upload files and a locked object survives an overwrite       |
+|  [16]   | Scheduled tasks on every compute supplier, daemon schedules                | `deployment/releases`, `hosts/service-manager`  | Each due time runs once and its result is recorded                    |
+|  [17]   | Hung replicas leave traffic and restart                                    | `deployment/agent`, `containers/docker`         | Requests avoid a hung replica within its probe interval               |
+|  [18]   | Hosted registries, promotion by digest, retention, missing layers over SSH | `containers/registry`                           | Machines receive the layers they lack and no others                   |
+|  [19]   | Builders per platform, hosted builders, remote build caches                | `containers/build`                              | Clean runners reuse the last build of each platform                   |
+|  [20]   | Limits, order and restart counts under launchd                             | `hosts/service-manager`                         | Daemons behave alike on macOS and Linux                               |
+|  [21]   | State moved between stores, readers added and removed                      | `infrastructure/state`                          | Former readers open no later record                                   |
 
 ## [04]-[LANGUAGES]
 
@@ -125,3 +132,4 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 |  [07]   | MQTT, device certificates, staged updates                        | `messaging/brokers`, `security/identity`          | Failed updates stop their rollout                             |
 |  [08]   | Transcoding, renditions and cost per output                      | `messaging/jobs`, `networking/edge`               | Rendition costs are attributed to their upload                |
 |  [09]   | Host patching, evacuation and planned reboots                    | `hosts/machine`, `deployment/machines`            | Fleets are patched with every service answering               |
+|  [10]   | Controller for environments with no machine                      | `deployment/controller`                           | Backups and renewal run on hosted compute                     |
