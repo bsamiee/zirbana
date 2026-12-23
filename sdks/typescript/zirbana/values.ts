@@ -1,3 +1,5 @@
+/// <reference types="node" />
+
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCallSites, inspect } from 'node:util';
