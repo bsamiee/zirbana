@@ -12,7 +12,7 @@ Packages exist for someone outside this repository who installs one alone. Works
 - Merge siblings that exchange private state, repeat each other's types or force a caller to assemble one operation across packages
 - Keep a separate package when its API solves an independent problem. A shared dependency or a shared caller establishes no boundary
 - Library packages take their own inputs. A package reading the definition model to do its work belongs to the engine or takes plain values
-- Suites repeat the package path under `tests/`
+- Suites repeat the package path under `tests/crates/`
 
 ## [02]-[TARGETS]
 

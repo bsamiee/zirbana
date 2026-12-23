@@ -22,11 +22,12 @@ What a team writes, runs and receives. Definitions are plain data: every builder
 
 - One value is one thing and separate calls are separate things. Values held by more than one app take a name (`postgres('orders')`)
 - `services` answers one question per kind. Omitted kinds run the catalog's own implementation on the environment's machines
-- One service value is one server. Lists hold several, each stating the resources it serves
+- One service value is one server. Lists hold more than one, each stating the resources it serves
 - Named things have outputs. Any text field takes one, and the engine orders work by them
 - Environments state accounts and regions once. Values name another account to differ
 - `existing(id)` uses a resource and `adopt(id)` takes it over. Neither creates
-- `properties` on a service value merges fields into the provider's request, and `<provider>.resource(name, type, properties)` declares any resource the provider's API describes
+- `properties` on a service value merges fields into the provider's request
+- `<provider>.resource(name, type, properties)` declares any resource the provider's API describes
 - `aliases` keep identity and data through a rename. `protect` is recorded, and clearing it takes an applied change
 - Known regions and sizes complete in the editor. Other text is accepted and judged by the provider
 - Refusals name the file and line of the definition, and independent refusals are reported together

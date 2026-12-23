@@ -4,7 +4,7 @@ One Rust engine reads the definition, compares it with real systems and drives t
 
 ## [01]-[ROLES]
 
-One binary runs in three roles:
+One binary runs in these roles:
 
 | [INDEX] | [ROLE]        | [RUNS_ON]                       | [OWNS]                                                                       |
 | :-----: | :------------ | :------------------------------ | :--------------------------------------------------------------------------- |
@@ -119,7 +119,7 @@ Packages arriving with roadmap work, created with their first working operation:
 |  [07]   | `commerce/payments`                                                | Products, meters and event endpoints of payment providers      |
 |  [08]   | `ai/model-gateway`                                                 | Model routing, budgets and serving                             |
 
-`cli/` holds the binary, `packages/<ecosystem>/` the published language packages, `xtask/` repository maintenance, `tests/<category>/<package>` the suites and `nix/` the PostgreSQL images. The workspace root holds no package.
+`cli/` holds the binary, `sdks/<language>/` the published language packages, `xtask/` repository maintenance, `tests/crates/<category>/<package>` the suites and `images/` the container images built here. The workspace root holds no package.
 
 ## [05]-[DEPENDENCIES]
 
@@ -148,7 +148,7 @@ flowchart BT
 
 - Capability packages take plain values and never read the definition. The engine converts
 - `definition/project` depends on no other package. `bindings`, `configuration`, `deployment`, `mcp`, `cli` and `xtask` read it
-- Provider SDKs sit behind one feature per provider in the package of their field. Clients two fields share sit in `cloud/accounts`
+- Provider SDKs sit behind one feature per provider in the package of their field. Clients shared by more than one field sit in `cloud/accounts`
 - Provider clients come from the provider's maintained SDK, else are generated from its published specification
 - Exit statuses, messages and next steps are rendered in `cli/`. Libraries return typed failures
 - Services Zirbana runs of its own (event gateway, API key authorization) are roles of the engine binary over their packages

@@ -6,15 +6,15 @@ Zirbana (زیربنا, infrastructure) is one typed definition and one Rust engi
 
 Companies keep one definition in their own language in place of the tools they combine today:
 
-| [INDEX] | [REPLACED]                               | [IN_THE_DEFINITION]                                                      |
-| :-----: | :--------------------------------------- | :----------------------------------------------------------------------- |
-|  [01]   | OpenTofu, Terraform, Pulumi, Alchemy     | Provider resources as values with plan, ownership, recovery and removal  |
-|  [02]   | Aspire, SST, Encore                      | Apps and what they use, run on a laptop and deployed from the same lines |
-|  [03]   | Kamal, Coolify, Dokku, Compose files     | Containers, releases, traffic switch, drain and rollback                 |
-|  [04]   | systemd units and launchd property lists | One daemon value for both supervisors                                    |
-|  [05]   | Atlas, Alembic, migration folders        | Desired database schema reconciled against the live catalog              |
-|  [06]   | Vendor consoles                          | Values in code, reviewed and versioned                                   |
-|  [07]   | Collector, dashboard and alert files     | Telemetry derived from what the definition declares                      |
+| [INDEX] | [REPLACED]                            | [IN_THE_DEFINITION]                                                      |
+| :-----: | :------------------------------------ | :----------------------------------------------------------------------- |
+|  [01]   | OpenTofu, Terraform, Pulumi, Alchemy  | Provider resources as values with plan, ownership, recovery and removal  |
+|  [02]   | Aspire, SST, Encore                   | Apps and what they use, run on a laptop and deployed from the same lines |
+|  [03]   | Kamal, Coolify, Dokku, Compose files  | Containers, releases, traffic switch, drain and rollback                 |
+|  [04]   | Unit files and launchd property lists | One daemon value for both supervisors                                    |
+|  [05]   | Atlas, Alembic, migration folders     | Desired database schema reconciled against the live catalog              |
+|  [06]   | Vendor consoles                       | Values in code, reviewed and versioned                                   |
+|  [07]   | Collector, dashboard and alert files  | Telemetry derived from what the definition declares                      |
 
 Zirbana studies how those products work, rebuilds the best mechanism of each and runs none of their code. Runtimes run as themselves: Docker Engine, BuildKit, K3s, PostgreSQL, systemd, launchd and each provider's API.
 
@@ -43,12 +43,12 @@ No product combines owned machines, managed providers, reconciled database schem
 |  [03]   | Move a database to a provider or machine  | One value. Plans show the transfer and cutover |
 |  [04]   | Give production another size or account   | One environment value                          |
 |  [05]   | Grow to a cluster or a second region      | One environment value                          |
-|  [06]   | Take over existing infrastructure         | An account name. Zirbana writes the definition |
+|  [06]   | Take over existing infrastructure         | Account name. Zirbana writes the definition    |
 |  [07]   | Rename or reorganize                      | One alias. Identity and data stay              |
 |  [08]   | Develop against real services             | One command                                    |
 |  [09]   | Test against a real service               | One line in the test                           |
 |  [10]   | Deliver a change                          | One merge                                      |
-|  [11]   | Release gradually, return to a release    | A strategy. One command                        |
+|  [11]   | Release gradually, return to a release    | Strategy value, one command                    |
 |  [12]   | Know what a change costs                  | Nothing. Plans hold it                         |
 |  [13]   | Observe the system and hear about failure | Nothing. Destinations for alerts               |
 |  [14]   | Send mail, receive a payment event        | One request naming its domain or its events    |
@@ -87,4 +87,4 @@ Ten companies built from nothing judge every design. Designs that make one of th
 
 Developers use macOS on Apple silicon or Linux. Deployments run on Linux machines, clusters and providers. Windows, a second container engine, an app framework and hosting customers' systems are outside.
 
-Categories are finished when one self-hosted and at least two hosted implementations can be created, changed, observed, moved, recovered and removed from one definition.
+Categories are finished when one self-hosted implementation and hosted ones on more than one provider can be created, changed, observed, moved, recovered and removed from one definition.
