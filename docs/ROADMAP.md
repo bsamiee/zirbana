@@ -75,6 +75,8 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 |  [20]   | Limits, order and restart counts under launchd                             | `hosts/service-manager`                            | Daemons behave alike on macOS and Linux                               |
 |  [21]   | State moved between stores, readers added and removed                      | `infrastructure/state`                             | Former readers open no later record                                   |
 |  [22]   | Verified restores on a schedule, destinations with retention locks         | `storage/backup`, `deployment/controller`          | Unrestorable backups raise an alert before they are needed            |
+|  [23]   | Zones created, delegated and moved, RFC 2136 servers                       | `networking/dns`                                   | A domain moves between DNS suppliers with no failed lookup            |
+|  [24]   | Public gateway for machines with no public address                         | `networking/reverse-proxy`, `deployment/routes`    | Machines behind NAT serve a public route                              |
 
 ## [04]-[LANGUAGES]
 
@@ -112,21 +114,27 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 |  [19]   | Hosted telemetry, outside probes, status page                               | `observability/telemetry`                         | Changing the supplier loses no alert                                 |
 |  [20]   | Embedded databases on durable volumes                                       | `deployment/services`, `storage/backup`           | SQLite files restore to a chosen backup                              |
 |  [21]   | Backup and restore of every store                                           | `storage/backup`                                  | Each stateful kind has a verified restore                            |
+|  [22]   | Private endpoints, peering across accounts                                  | `networking/virtual-networks`                     | Hosted databases answer on a private address                         |
+|  [23]   | Prepaid machines: renewal, cancellation, end of term                        | `cloud/compute`                                   | Plans state the term and no machine renews by surprise               |
 
 ## [06]-[COMPANY_SERVICES]
 
-| [INDEX] | [WORK]                                                               | [HOME]                                            | [FINISHED_WHEN]                                            |
-| :-----: | :------------------------------------------------------------------- | :------------------------------------------------ | :--------------------------------------------------------- |
-|  [01]   | Event gateway: verified events in, signed webhooks out, replay       | `messaging/webhooks`                              | Repeated and missed events reach the app once              |
-|  [02]   | Mail with domain records, suppression and events. SMS and push       | `messaging/notifications`                         | Sends commit with app data and report their delivery       |
-|  [03]   | Payment events, meters and catalog                                   | `messaging/webhooks`, `cloud/accounts`            | Billing agrees with recorded usage after a restore         |
-|  [04]   | Directory with SSO, SCIM, organizations, machine and device identity | `security/identity`                               | Tenants connect their identity provider with no app change |
-|  [05]   | Relationship store and model rollout                                 | `security/authorization`                          | Model changes that strand a relation are refused           |
-|  [06]   | API keys, limits and metering beside every proxy                     | `security/api-keys`                               | Revoked keys fail on every machine within a stated bound   |
-|  [07]   | Route limits, WAF, bans, image scanning and signatures               | `networking/reverse-proxy`, `containers/registry` | Flagged images never start and abusive clients are refused |
-|  [08]   | Audit of operators, directory and apps                               | `deployment/access`, `storage/object-storage`     | Every access and change has an actor and cannot be altered |
-|  [09]   | Model routing, budgets and self-hosted serving                       | `networking/model-gateway`                        | Failing providers fall back within their budget            |
-|  [10]   | Feature flags served over OpenFeature                                | `deployment/services`                             | Flags change with no release                               |
+| [INDEX] | [WORK]                                                                    | [HOME]                                            | [FINISHED_WHEN]                                                 |
+| :-----: | :------------------------------------------------------------------------ | :------------------------------------------------ | :-------------------------------------------------------------- |
+|  [01]   | Event gateway: verified events in, signed webhooks out, replay            | `messaging/webhooks`                              | Repeated and missed events reach the app once                   |
+|  [02]   | Mail with domain records, suppression and events. SMS and push            | `messaging/notifications`                         | Sends commit with app data and report their delivery            |
+|  [03]   | Payment events, meters and catalog                                        | `messaging/webhooks`, `cloud/accounts`            | Billing agrees with recorded usage after a restore              |
+|  [04]   | Directory with SSO, SCIM, organizations, machine and device identity      | `security/identity`                               | Tenants connect their identity provider with no app change      |
+|  [05]   | Relationship store and model rollout                                      | `security/authorization`                          | Model changes that strand a relation are refused                |
+|  [06]   | API keys, limits and metering beside every proxy                          | `security/api-keys`                               | Revoked keys fail on every machine within a stated bound        |
+|  [07]   | Route limits, WAF, bans, image scanning and signatures                    | `networking/reverse-proxy`, `containers/registry` | Flagged images never start and abusive clients are refused      |
+|  [08]   | Audit of operators, directory and apps                                    | `deployment/access`, `storage/object-storage`     | Every access and change has an actor and cannot be altered      |
+|  [09]   | Model routing, budgets and self-hosted serving                            | `networking/model-gateway`                        | Failing providers fall back within their budget                 |
+|  [10]   | Feature flags served over OpenFeature                                     | `deployment/services`                             | Flags change with no release                                    |
+|  [11]   | Operator grants from a company directory, expiring, over SSH certificates | `security/identity`, `hosts/ssh`                  | Leaving the directory ends access everywhere                    |
+|  [12]   | Private certificate authority, partner client certificates                | `networking/certificates`, `security/identity`    | Partners call a route with a certificate and others are refused |
+|  [13]   | Moves between directories, mail suppliers and secret stores               | `deployment/services/transfers`                   | Users, suppression lists and secrets survive the move           |
+|  [14]   | Hosted flag, API key and payment suppliers                                | `deployment/services`, `security/api-keys`        | Each serves the request its self-hosted form serves             |
 
 ## [07]-[SCALE]
 
@@ -142,3 +150,4 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 |  [08]   | Transcoding, renditions and cost per output                      | `messaging/jobs`, `networking/edge`               | Rendition costs are attributed to their upload                |
 |  [09]   | Host patching, evacuation and planned reboots                    | `hosts/machine`, `deployment/machines`            | Fleets are patched with every service answering               |
 |  [10]   | Controller for environments with no machine                      | `deployment/controller`                           | Backups and renewal run on hosted compute                     |
+|  [11]   | Existing Kubernetes clusters used and adopted                    | `containers/kubernetes`                           | Objects of other owners stay unchanged                        |

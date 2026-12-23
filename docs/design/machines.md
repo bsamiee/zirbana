@@ -1,32 +1,108 @@
-# Machines and placement
+# [MACHINES]
 
-## Three different requests
+Computers an environment owns or rents, from first boot to deletion, and how workloads are placed on them.
 
-A machine can identify a Linux host by SSH, name an existing hosted instance, or request another machine. A catalog selection describes capacity and cost. Only an explicit provisioning request authorizes a purchase. Keep the provider account, native identifier, location and SSH identity associated with the machine across deployments. A stopped, unreachable or missing instance is different from a new request.
+## [01]-[DEFINITION]
 
-| Provider | Evidence available to the engine | Provisioning boundary |
-| --- | --- | --- |
-| Direct SSH | Login, kernel, architecture, CPU, memory, available pressure information, Docker identity and version | Use the existing host. A compatible Linux baseline can install missing prerequisites. |
-| DigitalOcean | Regions, sizes, prices, account limits, Droplets and addresses | Existing hosts and explicit Droplet creation with startup recovery |
-| AWS | EC2 instance types, offerings, quotas, usage, pricing and existing instance details | Plan and reach an existing instance |
-| Google Cloud | Compute machine types, zones, quotas and existing instance details | Plan and reach an existing instance. Billing identification remains incomplete. |
-| Microsoft Azure | SKU restrictions, quotas, retail meters, VMs, network interfaces and addresses | Plan and reach an existing VM |
-| Hostinger | Plan catalog, data centers and existing VPS details | Inventory and existing hosts. Plans and locations alone cannot prove availability together. |
+```ts
+const edge = ssh('edge', { host: '203.0.113.7', user: 'deploy', country: 'DE' });
+const worker = aws.ec2('worker', { size: 'm8g.large', region: 'eu-central-1', disk: '80GiB' });
+const trainer = google.instance('trainer', { size: 'a2-highgpu-1g', region: 'europe-west4' });
+const old = digitalocean.droplet('old', adopt('3164444'));
 
-A lost reply to a Droplet create leaves a pending request. Look up its ownership tag and record a discovered provider identity before retrying. A returned ID, a completed provider action, a usable address, an authenticated SSH connection and completed first boot are separate milestones. An unrelated machine must retain its own result if another machine fails.
+environment('production', {
+    machines: [edge, worker, trainer, old],
+    services: { postgres: selfHosted.postgres({ on: worker }) },
+    overrides: [
+        override(api, { processes: { web: { on: [edge, worker], replicas: 3 }, embed: { on: trainer, gpus: 1 } } }),
+    ],
+});
+```
 
-## Placement today
+| [INDEX] | [FIELD]           | [HOLDS]                                                                  | [DEFAULT]                       |
+| :-----: | :---------------- | :----------------------------------------------------------------------- | :------------------------------ |
+|  [01]   | `size`            | Provider's own size name                                                 | Required on a rented machine    |
+|  [02]   | `region`, `zone`  | Provider location                                                        | Account region, first zone      |
+|  [03]   | `disk`, `image`   | Data volume, boot image                                                  | Size's own disk, Debian 13      |
+|  [04]   | `address`         | `reserved` keeps a public address through replacement, `none` removes it | Provider's public address       |
+|  [05]   | `user`, `port`    | SSH login with passwordless `sudo`                                       | `root`, 22                      |
+|  [06]   | `jump`, `hostKey` | Machine to connect through, known public key                             | None, learned on first `apply`  |
+|  [07]   | `country`         | ISO 3166-1 alpha-2 code of an owned machine                              | None, refused under `residency` |
 
-Resolve machine constraints against the workload, its image platforms and the services it must reach. Account for each process replica, container, daemon and service. Keep an unspecified limit visible. Prefer observed host facts to a vendor description. A purchased machine already consumes the provider's allocation. Do not charge that purchase again when comparing new capacity with remaining quota.
+## [02]-[SUPPLIERS]
 
-A host reachable by two names can share one running kernel or Docker daemon. Treat that collision as a placement conflict. A GPU count in a catalog establishes potential capacity. It cannot establish that a guest driver is loaded, an individual device is available or two consumers can use it independently. Do not schedule an accelerator request with unknown capacity.
+| [INDEX] | [MACHINE]              | [FIRST_BOOT]                      | [LOGIN]                  | [BILLED_WHEN_STOPPED]  |
+| :-----: | :--------------------- | :-------------------------------- | :----------------------- | :--------------------- |
+|  [01]   | `ssh`                  | None                              | Stated user              | Outside                |
+|  [02]   | `incus.instance`       | `user-data` by cloud-init         | `root`                   | Outside                |
+|  [03]   | `aws.ec2`              | `UserData` by cloud-init, 16 KB   | `root` by cloud-config   | Disks, addresses       |
+|  [04]   | `google.instance`      | Guest agent metadata              | OS Login user            | Disks, addresses       |
+|  [05]   | `azure.virtualMachine` | `customData` by cloud-init, 64 KB | Named user, never `root` | Disks once deallocated |
+|  [06]   | `digitalocean.droplet` | `user_data` by cloud-init, 64 KiB | `root`                   | Full price             |
+|  [07]   | `hostinger.vps`        | Stored post-install script        | `root`                   | Prepaid term           |
 
-Refuse an unsupported hosted form before acquiring a machine for it. Keep a retained volume on its assigned machine until there is a supported transfer. Price, quota, stock and actual machine capacity answer different questions. Preserve successful observations if a sibling call fails. Show partial evidence, its source and the constraint that remains undecidable.
+OVHcloud, Scaleway, Vultr and Linode machines take the same fields through their own modules.
 
-## Required lifecycle
+## [03]-[FIRST_BOOT]
 
-- For each provider, use the native API for adoption, purchase, resize, rebuild, disk attachment, address changes, network membership, shutdown, retirement and recovery. Bind every asynchronous operation to a provider receipt. Track subscriptions, orders, setup and cancellation separately where billing outlives a VM.
-- Model paid and free limits at the account, region, zone and resource family that enforces them. Include disks, addresses, outbound traffic, snapshots and time commitments. Distinguish an estimate from actual billing and keep currency, meter and date together.
-- Account for usable disk, memory pressure, reserved capacity, real accelerator devices and their current assignments. A count alone cannot reserve a particular GPU, partition or runtime. Support isolation for untrusted jobs and model servers.
-- For K3s, distinguish control plane and worker requirements, upgrade order, persistent volumes, readiness, disruption budgets, autoscaling and drain. Preserve process identity and service bindings as the scheduler changes.
-- Resolve regions by the actual location of compute and data. Separate cells for failure isolation. Carry residency through replicas, queues, backups, telemetry and restores. Evacuate a failed cell without accepting writes in two places.
+1. Engine generates an Ed25519 access key and an Ed25519 host key, and seals both into the machine's record
+2. First-boot data installs both keys and `sudo`. Google Cloud publishes its own host key as guest attribute `hostkeys/ssh-ed25519`
+3. Provider reports a running machine, SSH answers with the recorded host key, then `cloud-init status --wait` ends
+4. Each milestone is recorded apart, and an interrupted `apply` resumes at the first one missing
+
+- First-boot data is create-only on every provider. Later keys and settings are managed files
+- Host keys compare by key data, without a `.pub` file's comment. Changed keys are refused by machine name
+- One SSH connection per machine serves commands, files, image transfer and Docker, through `docker system dial-stdio` on a channel per request
+
+## [04]-[PREPARATION]
+
+| [INDEX] | [STEP]          | [DOES]                                                                                      |
+| :-----: | :-------------- | :------------------------------------------------------------------------------------------ |
+|  [01]   | Docker Engine   | Installs the release's pinned version. Engines found in place keep their settings           |
+|  [02]   | Socket access   | Writes a `docker.socket` drop-in with `SocketUser`, since a new group reaches no open login |
+|  [03]   | Machine agent   | Copies the engine binary and registers it with systemd                                      |
+|  [04]   | Private network | Joins the environment's network                                                             |
+|  [05]   | Updates         | Applies security updates, and reboots inside `maintenance` after moving replicas away       |
+
+Every file and unit written enters a register on its machine, and a dropped step deletes what it wrote. Changes that can cut SSH (firewall, network, exit route) start a systemd timer that restores the previous files. Opening a new connection cancels the timer, which fires at boot too.
+
+## [05]-[DISKS_AND_ADDRESSES]
+
+- Data disks and reserved addresses are resources of the environment. Deleting a machine detaches them
+- Disks are XFS with project quotas. Each stateful service has a folder with a limit, and a full service refuses its own writes alone
+- Machines with no data disk hold the same filesystem in a preallocated file on their root disk
+- Growth calls the provider's online resize, waits for its end, rescans its device and runs `xfs_growfs`
+- EBS accepts 4 modifications per volume in 24 hours, and each growth takes one large step
+- Volumes attach within one zone, or within one region on DigitalOcean. Replacements keep the recorded location
+
+## [06]-[GPUS]
+
+- `gpus` counts whole devices. Placement reserves device indexes and passes them as CDI names (`nvidia.com/gpu=0`)
+- Preparation installs NVIDIA's driver and container toolkit, then runs `nvidia-ctk cdi generate` after every driver change
+- `gpus: { count: 1, share: 4 }` divides time on a device, `gpus: { partition: '1g.10gb' }` takes a MIG slice
+- Owned machines report count, model and memory through `nvidia-smi --query-gpu`
+- Macs run no NVIDIA container. `up` runs a process with `gpus` on the host, or refuses a container by name
+
+## [07]-[PLACEMENT]
+
+1. Filter machines by `on`, architecture, free memory, CPUs, devices, disk and the location of existing data
+2. Rank by copies of the same process, spreading over locations before machines
+3. Record each choice. Later plans keep it unless its machine leaves or `on` changes
+
+- Capacity is the host's own report less what preparation uses, and memory without a limit is printed as unbounded
+- Providers' quota, stock and price are separate reads, and each names its source in the plan
+- Refusals name the workload, each amount it needs and what each machine lacks
+- Stateful services stay on the machine holding their volume, and copies of one service never share a machine
+
+## [08]-[CHANGES]
+
+| [INDEX] | [EVENT]                   | [ENGINE]                                                                                     |
+| :-----: | :------------------------ | :------------------------------------------------------------------------------------------- |
+|  [01]   | Machine added             | Checks offer and quota, orders once, prepares, then places new copies                        |
+|  [02]   | `size` changed            | Resizes in place where the provider can. Plans show the restart                              |
+|  [03]   | `image` or `zone` changed | Prepares a second machine, moves services in `maintenance`, then deletes the first           |
+|  [04]   | Name held unique          | Deletes the old machine first on Compute Engine, Azure and Incus, or takes a new native name |
+|  [05]   | Machine lost              | Moves stateless copies to machines with room. Stateful ones follow their service's recovery  |
+|  [06]   | Machine removed           | Drains routes, moves copies, deletes the machine, keeps disks and addresses                  |
+|  [07]   | Prepaid machine removed   | Cancels renewal and prints the term's end                                                    |
+|  [08]   | `ssh` machine removed     | Removes what its register lists and leaves the host running                                  |

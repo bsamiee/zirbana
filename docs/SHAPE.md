@@ -25,7 +25,7 @@ What a team writes, runs and receives. Definitions are plain data: every builder
 - Omitted services give each resource a server of its own
 - Stated service values are one server their resources share. Lists hold more than one, each stating what it `serves`
 - Named things have outputs. Any text field takes one, and the engine orders work by them
-- Environments state accounts and regions once. Values name another account to differ
+- Environments state accounts and regions once. Values name another account to differ, and omitted accounts come from the provider's own variables
 - `existing(id)` uses a resource and `adopt(id)` takes it over. Neither creates
 - `properties` on a service value merges fields into the provider's request
 - `<provider>.resource(name, type, properties)` declares any resource the provider's API describes
@@ -71,23 +71,23 @@ export default project('studio', {
 
 ## [04]-[RESOURCES]
 
-| [INDEX] | [REQUEST]                                                             | [GIVES]                                                               |
-| :-----: | :-------------------------------------------------------------------- | :-------------------------------------------------------------------- |
-|  [01]   | `postgres({ schema, extensions })`                                    | Database with owner, runtime and reader roles, direct and pooled URLs |
-|  [02]   | `clickhouse({ schema, from })`                                        | Analytical database, fed by streams                                   |
-|  [03]   | `bucket({ public, expires, lock })`                                   | Object storage with its own key                                       |
-|  [04]   | `cache()`, `keyValue()`                                               | Evictable cache, durable key-value store                              |
-|  [05]   | `queue()`, `receive(queue)`                                           | Leased jobs sent inside the app's transaction                         |
-|  [06]   | `stream({ retention })`, `changes(db)`                                | Retained log, committed row changes                                   |
-|  [07]   | `search({ indexes })`                                                 | Text and vector index with rebuild and swap                           |
-|  [08]   | `identity({ callback })`                                              | Sign-in client at the environment's directory                         |
-|  [09]   | `authorization({ model })`                                            | Relationship store and model                                          |
-|  [10]   | `mail({ from })`, `sms()`, `push()`                                   | Sends joined to the app's transaction, with delivery events           |
-|  [11]   | `events(stripe.webhook([...]))`                                       | Verified, deduplicated provider events in the app's queue             |
-|  [12]   | `webhooks()`                                                          | Signed delivery to customers with retry and replay                    |
-|  [13]   | `apiKeys({ limit })`                                                  | Customer keys, limits and metered usage                               |
-|  [14]   | `models({ allow, budget })`                                           | Model access with fallback and spend limits                           |
-|  [15]   | `mqtt()`, `featureFlags({...})`, `sandboxes({ image })`, `auditLog()` | Device topics, flags, isolated execution, audit trail                 |
+| [INDEX] | [REQUEST]                                                                                   | [GIVES]                                                               |
+| :-----: | :------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------- |
+|  [01]   | `postgres({ schema, extensions })`                                                          | Database with owner, runtime and reader roles, direct and pooled URLs |
+|  [02]   | `clickhouse({ schema, from })`                                                              | Analytical database, fed by streams                                   |
+|  [03]   | `bucket({ public, expires, lock })`                                                         | Object storage with its own key                                       |
+|  [04]   | `cache()`, `keyValue()`                                                                     | Evictable cache, durable key-value store                              |
+|  [05]   | `queue()`, `receive(queue)`                                                                 | Leased jobs sent inside the app's transaction                         |
+|  [06]   | `stream({ retention })`, `changes(db)`                                                      | Retained log, committed row changes                                   |
+|  [07]   | `search({ indexes })`                                                                       | Text and vector index with rebuild and swap                           |
+|  [08]   | `identity({ callback })`                                                                    | Sign-in client at the environment's directory                         |
+|  [09]   | `authorization({ model })`                                                                  | Relationship store and model                                          |
+|  [10]   | `mail({ from })`, `sms()`, `push()`                                                         | Sends joined to the app's transaction, with delivery events           |
+|  [11]   | `events(stripe.webhook([...]))`                                                             | Verified, deduplicated provider events in the app's queue             |
+|  [12]   | `webhooks()`                                                                                | Signed delivery to customers with retry and replay                    |
+|  [13]   | `apiKeys({ limit })`                                                                        | Customer keys, limits and metered usage                               |
+|  [14]   | `models({ allow, budget })`                                                                 | Model access with fallback and spend limits                           |
+|  [15]   | `mqtt()`, `devices({ group })`, `featureFlags({...})`, `sandboxes({ image })`, `auditLog()` | Device topics, flags, isolated execution, audit trail                 |
 
 Requests that need an outside party (mail, SMS, push, payments) are captured locally and refused in an environment that names no supplier.
 
@@ -123,20 +123,20 @@ services: { postgres: google.cloudSql({ tier: 'db-custom-4-16384' }) }
 services: { postgres: selfHosted.postgres({ on: worker }) }
 ```
 
-| [INDEX] | [FIELD]                                                     | [HOLDS]                                                                                                                                                 |
-| :-----: | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `domain`                                                    | Name routes answer under                                                                                                                                |
-|  [02]   | `accounts`, `regions`                                       | Provider accounts with their region, regional copies with `replicaOf`                                                                                   |
-|  [03]   | `machines`                                                  | `ssh`, `aws.ec2`, `google.instance`, `azure.virtualMachine`, `digitalocean.droplet`                                                                     |
-|  [04]   | `services`                                                  | Supplier of `compute`, `builder`, each resource kind, `dns`, `certificates`, `ingress`, `edge`, `network`, `secrets`, `registry`, `telemetry`, `alerts` |
-|  [05]   | `overrides`                                                 | Variables, sizes, replicas and placement of an app here                                                                                                 |
-|  [06]   | `containers`, `daemons`                                     | Images and host programs with no app                                                                                                                    |
-|  [07]   | `routes`                                                    | Addresses beyond the one derived per app, with limits and authorization                                                                                 |
-|  [08]   | `resources`                                                 | Raw provider resources                                                                                                                                  |
-|  [09]   | `backup`, `maintenance`                                     | Frequency, retention and destination. Hours for work that pauses writes                                                                                 |
-|  [10]   | `trigger`                                                   | Push, release, change request or schedule of a code host                                                                                                |
-|  [11]   | `access`                                                    | People and teams operating it, and who can open its sealed state                                                                                        |
-|  [12]   | `residency`, `objectives`, `notify`, `statusPage`, `budget` | Jurisdiction of stored data, service levels, alert destinations, public status, spend limit                                                             |
+| [INDEX] | [FIELD]                                                     | [HOLDS]                                                                                                                                                        |
+| :-----: | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `domain`                                                    | Name routes answer under                                                                                                                                       |
+|  [02]   | `accounts`, `regions`                                       | Provider accounts with their region, regional copies with `replicaOf`                                                                                          |
+|  [03]   | `machines`                                                  | `ssh`, `aws.ec2`, `google.instance`, `azure.virtualMachine`, `digitalocean.droplet`                                                                            |
+|  [04]   | `services`                                                  | Supplier of `compute`, `builder`, each resource kind, `dns`, `certificates`, `ingress`, `edge`, `waf`, `network`, `secrets`, `registry`, `telemetry`, `alerts` |
+|  [05]   | `overrides`                                                 | Variables, sizes, replicas and placement of an app here                                                                                                        |
+|  [06]   | `containers`, `daemons`                                     | Images and host programs with no app                                                                                                                           |
+|  [07]   | `routes`                                                    | Addresses beyond the one derived per app: `protocol`, `access`, `limit`, `authorize`, `clientCertificate`                                                      |
+|  [08]   | `resources`                                                 | Raw provider resources                                                                                                                                         |
+|  [09]   | `backup`, `maintenance`                                     | Frequency, retention and destination. Hours for work that pauses writes                                                                                        |
+|  [10]   | `trigger`                                                   | Push, release, change request or schedule of a code host                                                                                                       |
+|  [11]   | `access`                                                    | People and teams operating it, and who can open its sealed state                                                                                               |
+|  [12]   | `residency`, `objectives`, `notify`, `statusPage`, `budget` | Jurisdiction of stored data, service levels, alert destinations, public status, spend limit                                                                    |
 
 ## [06]-[OPERATE]
 

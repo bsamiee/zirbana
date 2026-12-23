@@ -1,12 +1,32 @@
-# Zirbana
+# [ZIRBANA]
 
-Declare a backend in TypeScript or Python. The Rust engine resolves what each app needs, builds its image, starts its services and connects the running app to them. Use the same definition for a local session and a detached deployment.
+Zirbana (زیربنا, infrastructure) runs a company's backend from one typed definition. Apps say what they need in TypeScript or Python, and a Rust engine builds their images, starts their services, connects them and deploys them to Linux machines.
 
-The guestbook is a working example. One Node process writes through PgBouncer to PostgreSQL 19. PostgreSQL generates UUIDv7 identifiers and indexes message searches with `pg_trgm`. The definition requests `pg_stat_statements` and the engine supplies the preload. The application only reads its generated database interface.
+## [01]-[DEFINITION]
 
-## Run the guestbook from this checkout
+```ts
+// backend.ts
+import { app, backend, node, postgres } from 'zirbana';
 
-From the repository root, enter the development shell and build the CLI and TypeScript package.
+const api = app('api', node('./api'), {
+    needs: { db: postgres({ structure: './sql', extensions: ['pg_trgm'] }) },
+    processes: { web: { entry: ['node', 'server.ts'], port: 8080 } },
+});
+
+export default backend('guestbook', { apps: [api] });
+```
+
+`./api` is an ordinary Node project with no Dockerfile. Its database gets its own roles, the tables in `api/sql`, and direct and pooled URLs. App code reads them from a generated, typed file:
+
+```ts
+import { resources } from './zirbana/resources.ts';
+
+const { db } = resources();
+```
+
+## [02]-[RUN]
+
+`examples/guestbook` adds a deployment to that definition. With Nix and Docker installed, run from the repository root:
 
 ```sh
 nix develop
@@ -19,32 +39,39 @@ cd examples/guestbook
 zirbana up
 ```
 
-Use a second terminal to write and read an entry. The local session owns the running processes.
+In a second terminal:
 
 ```sh
 curl --data-binary 'Hello from the guestbook' http://127.0.0.1:8080/
 curl 'http://127.0.0.1:8080/?q=guestbook'
 ```
 
-## Deploy to a Linux machine
+`zirbana up` serves until interrupted, then deletes its containers and database.
 
-The example names one machine `web`. Set `GUESTBOOK_HOST`, `GUESTBOOK_USER` and `GUESTBOOK_PORT` for SSH. Supply the private key text in `ZIRBANA_MACHINE_WEB_KEY`. Use a Linux account with Docker access or permission to install the machine prerequisites. The target needs room for the build, application and data volume.
+## [03]-[DEPLOY]
+
+`environment('production', { machines: [web] })` in the example names one Linux machine reached over SSH. Set its address and key, then apply:
 
 ```sh
-zirbana plan production --json
+export GUESTBOOK_HOST=203.0.113.7 GUESTBOOK_USER=root
+export ZIRBANA_MACHINE_WEB_KEY="$(cat ~/.ssh/id_ed25519)"
+zirbana plan production
 zirbana apply production
-zirbana connect machine:web production -- curl -fsS http://127.0.0.1:8080/
 zirbana logs api.web production --tail 20
 zirbana connect api.db production
-zirbana metrics production --json
 ```
 
-The process listens on the remote machine's loopback address. It keeps serving after the CLI exits. Reapply from the same project and state store to update it. The default state lives under the invoking user's home directory. Keep that state with the deployment.
+Login users need Docker access or passwordless `sudo`. Deployment state stays in the home directory of whoever applies.
 
-## Deployment limits
+## [04]-[REPOSITORY]
 
-The current engine operates on individual machines. It can use direct SSH, attach to selected cloud instances, or request a DigitalOcean Droplet. Provider planning covers more targets than provisioning. Named apply rejects unsupported public routes, virtual network provisioning, hosted services, backup plans and cluster scheduling.
-
-An existing remote state bucket that still uses separate `state.age`, `credentials.age` and lock objects needs an explicit import. This version refuses to initialize over that layout. Keep using the previous release for those deployments until an importer is available.
-
-A replacement can interrupt traffic when two versions need the same listener or writable volume. Restoring a previous container cannot undo committed database changes. The guestbook demonstrates the deployment path. Production data still needs an independent recovery strategy.
+| [INDEX] | [PATH]                                         | [HOLDS]                                   |
+| :-----: | :--------------------------------------------- | :---------------------------------------- |
+|  [01]   | [`sdks/`](sdks)                                | Definition packages by language           |
+|  [02]   | [`cli/`](cli)                                  | `zirbana` command                         |
+|  [03]   | [`crates/`](crates)                            | Engine and the libraries it is built from |
+|  [04]   | [`docs/BRIEF.md`](docs/BRIEF.md)               | Purpose and scope                         |
+|  [05]   | [`docs/SHAPE.md`](docs/SHAPE.md)               | Designed consumer contract                |
+|  [06]   | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Roles, contracts and packages             |
+|  [07]   | [`docs/design/`](docs/design)                  | Design of each subject                    |
+|  [08]   | [`docs/ROADMAP.md`](docs/ROADMAP.md)           | Unfinished work                           |
