@@ -18,8 +18,10 @@ use zirbana_placement::placement::{Routed, placed};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::Hosting;
 
-use super::{Failure, app, observed, process, solved};
-use crate::document::{decode, thing};
+use super::app;
+use crate::fixtures::{decode, thing};
+use crate::solutions::{observed, solved};
+use crate::{Failure, process};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

@@ -25,7 +25,7 @@ use zirbana_service_manager::plan::{Action, Change, Plan};
 use zirbana_service_manager::readiness::{Check, Readiness};
 use zirbana_service_manager::{ActiveState, Field, File, FileKind, Manager, Observation, ProcessState, Scope, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus};
 
-use crate::document::decode;
+use crate::fixtures::decode;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

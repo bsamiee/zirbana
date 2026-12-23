@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, NoneAsEmptyString, serde_as};
 use zirbana_accounts::{Provider, ProviderError, http};
 
-use crate::enrollment_keys::{EnrollmentKey, EnrollmentKeySpec};
-use crate::peers::Peer;
+use crate::peers::{EnrollmentKey, EnrollmentKeySpec, Peer};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,16 +34,16 @@ impl Client {
 
     // --- [PEERS]
 
-    pub async fn peers(&self) -> Result<BTreeSet<Peer>, ProviderError> {
+    pub(crate) async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
         let listed: Vec<NetbirdPeer> = http::read(PROVIDER, self.request(Method::GET, ["peers"])?).await?;
         Ok(listed.into_iter().map(|peer| Peer { name: peer.name, id: peer.id, addresses: iter::once(peer.ip).chain(peer.ipv6).collect(), connected: Some(peer.connected) }).collect())
     }
 
-    pub async fn delete_peer(&self, id: &str) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, ["peers", id])?).await }
+    pub(crate) async fn delete_peer(&self, id: &str) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, ["peers", id])?).await }
 
     // --- [SETUP_KEYS]
 
-    pub async fn create_setup_key(&self, spec: &EnrollmentKeySpec<'_>, groups: &BTreeSet<String>) -> Result<EnrollmentKey, ProviderError> {
+    pub(crate) async fn create_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
         #[derive(Serialize)]
         struct Body<'key> {
             name: &'key str,
@@ -56,11 +55,11 @@ impl Client {
             ephemeral: bool,
         }
 
-        let body = Body { name: spec.description, kind: "one-off", expires_in: spec.seconds(PROVIDER)?, auto_groups: groups, usage_limit: 1, ephemeral: spec.ephemeral };
+        let body = Body { name: spec.description, kind: "one-off", expires_in: spec.seconds(PROVIDER)?, auto_groups: spec.groups, usage_limit: 1, ephemeral: spec.ephemeral };
         http::write(PROVIDER, self.request(Method::POST, ["setup-keys"])?.json(&body)).await.map(|(_, key)| key)
     }
 
-    pub async fn delete_setup_key(&self, id: &str) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, ["setup-keys", id])?).await }
+    pub(crate) async fn delete_key(&self, id: &str) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, ["setup-keys", id])?).await }
 
     fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
         let mut url = self.endpoint.clone();

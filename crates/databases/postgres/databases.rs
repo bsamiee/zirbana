@@ -333,10 +333,9 @@ impl Server<'_> {
             has_objects: bool,
         }
         let failed = query_error(ADMINISTRATOR, name);
-        let idle = format!("idle_in_transaction_session_timeout={}", database_settings::IDLE_IN_TRANSACTION_TIMEOUT);
         self.endpoints
             .with_session(name, async |connection| {
-                let query = sqlx::query_as::<_, Row>(include_str!("databases.sql")).bind(roles.runtime()).bind(idle).bind(self.reserved_schemas);
+                let query = sqlx::query_as::<_, Row>(include_str!("databases.sql")).bind(roles.runtime()).bind(self.reserved_schemas);
                 let Row { owner, comment, temp_file_limit, has_objects } = query.fetch_one(&mut *connection).await.map_err(&failed)?;
                 let privileges_current = privileges::pending(&mut *connection, name, roles, self.privilege_scope()).await.map_err(&failed)?.is_empty();
                 let changes = match spec.filter(|spec| !spec.extensions.is_empty()) {

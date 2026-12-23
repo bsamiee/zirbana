@@ -14,7 +14,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 
-use crate::document::{decode, thing};
+use crate::fixtures::{decode, thing};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -54,7 +54,7 @@ fn machine(fields: &str) -> Result<Document, DocumentError> {
 }
 
 fn placed_alone(document: &Document) -> Result<Result<Placement<Candidates, Candidates>, NEVec<Refusal>>, Failure> {
-    match &document.environments {
+    match document.environments.as_slice() {
         [environment] => Ok(placed(document, environment)),
         _ => Err(Failure::Environments),
     }

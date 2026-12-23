@@ -542,7 +542,7 @@ class Environment(TypedDict):
     place: NotRequired[Sequence[Place]]
     """Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records."""
     postgres: NotRequired[Mapping[str, PostgresSetting]]
-    """Server-start settings for PostgreSQL instances on machines in this environment."""
+    """Server-start settings for PostgreSQL instances on machines in this environment, `idle_in_transaction_session_timeout` one minute unless stated."""
     prometheus: NotRequired[Sequence[Scrape]]
     """Prometheus endpoints to scrape while observing the environment."""
     retireMachines: NotRequired[Sequence[RetireMachine]]
@@ -817,7 +817,7 @@ class Local(TypedDict):
     members: NotRequired[Sequence[Member]]
     """Service engines to use on this computer in place of catalog defaults."""
     postgres: NotRequired[Mapping[str, PostgresSetting]]
-    """Server-start settings for PostgreSQL instances on this computer."""
+    """Server-start settings for PostgreSQL instances on this computer, `idle_in_transaction_session_timeout` one minute unless stated."""
 
 class Logs(TypedDict):
     """Log file limits for a Docker container or a launchd job."""
@@ -1595,7 +1595,7 @@ def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ...
         members: Member serving each category in place of the catalog's default.
         networks: Private address spaces, subnet membership and static routes. Each network has its own routing table.
         place: Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records.
-        postgres: Server-start settings for PostgreSQL instances on machines in this environment.
+        postgres: Server-start settings for PostgreSQL instances on machines in this environment, `idle_in_transaction_session_timeout` one minute unless stated.
         prometheus: Prometheus endpoints to scrape while observing the environment.
         retire_machines: Recorded machines to retire. Omitting a machine from the deployment never retires it.
         routes: Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.

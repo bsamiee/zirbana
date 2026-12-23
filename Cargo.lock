@@ -9580,6 +9580,7 @@ dependencies = [
  "nutype",
  "oci-spec",
  "petgraph",
+ "rstest",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -10033,6 +10034,7 @@ dependencies = [
 name = "zirbana-edge"
 version = "0.0.0"
 dependencies = [
+ "itertools 0.16.0",
  "reqwest",
  "secrecy",
  "serde",
@@ -10071,7 +10073,6 @@ dependencies = [
  "jiff 1.1.1",
  "jiff-sqlx",
  "md-5",
- "opentelemetry",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -10082,7 +10083,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-opentelemetry",
  "uuid",
 ]
 
@@ -10311,13 +10311,17 @@ dependencies = [
  "microlp",
  "nonempty-collections",
  "petgraph",
+ "rstest",
  "rust_decimal",
  "secrecy",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "strum 0.28.0",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "url",
+ "uuid",
  "validated",
  "zirbana",
 ]

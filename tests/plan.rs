@@ -37,9 +37,9 @@ use zirbana_placement::scheduling::{Evidence, Limits, Resource, Workload};
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
 use zirbana_service_manager::{FileKind, Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_ssh_tests::with_host;
 
-use crate::document::decode;
-use crate::supervisor::ssh::with_host;
+use crate::fixtures::decode;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 

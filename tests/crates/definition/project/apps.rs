@@ -17,7 +17,9 @@ use zirbana::resource::identity::ClientType;
 use zirbana::resource::queue::{Named, Queue, Receive};
 use zirbana::resource::stream::Stream;
 
-use crate::document::{assert_refusals, assert_refused_at, checked, decode, project, thing};
+use crate::assert_refused_at;
+use crate::fixtures::{decode, project, thing};
+use crate::refusals::{assert_refusals, checked};
 
 fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":{apps}}}"#) }
 
@@ -133,7 +135,7 @@ fn invalid_app_field_reports_what_it_rejected(#[case] fields: &str, #[case] path
 #[case::resource_server("api", None, &[])]
 #[case::public_client("docs", Some(ClientType::PublicClient), &["CLIENT_ID", "CALLBACK"])]
 fn identity_connection_exposes_only_its_role_fields(#[case] app: &str, #[case] client: Option<ClientType>, #[case] properties: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
-    let project = project(include_str!("../fixtures/definitions/identity/document.json"))?;
+    let project = project(include_str!("../../../fixtures/definitions/identity/document.json"))?;
     let stated = project.app(&Name::try_new(app)?).ok_or(app)?;
     assert_eq!(project.app(&Name::try_new("edge")?), None);
     let got = stated

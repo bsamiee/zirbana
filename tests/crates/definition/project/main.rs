@@ -1,10 +1,12 @@
+#![feature(default_field_values)]
+
 mod apps;
-mod catalog;
 mod environments;
+mod fixtures;
 mod identity;
-mod keep;
 mod local;
-mod vendors;
+mod providers;
+mod refusals;
 
 use core::assert_matches;
 use std::path::Path;
@@ -12,34 +14,12 @@ use std::path::Path;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rstest::rstest;
 use serde_json::{Value, json};
-use serde_path_to_error::Error;
 use zirbana::diagnostics::SourceMap;
-use zirbana::errors::{Refusal, Rule, Subject};
+use zirbana::errors::{Refusal, Rule};
 use zirbana::names::Name;
-use zirbana::project::{Document, DocumentError, Project, Version};
-use zirbana::reference::Kind;
+use zirbana::project::{Document, DocumentError, Version};
 
-fn project(text: &str) -> Result<Project, DocumentError> { Project::from_json(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
-
-pub(crate) fn decode(text: &str) -> Result<Document, DocumentError> { project(text).map(Project::into_document) }
-
-pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
-    match decode(text) {
-        Ok(document) => Ok(Ok(document)),
-        Err(DocumentError::Rules { diagnostics, .. }) => Ok(Err(diagnostics.into_nonempty_iter().map(|diagnostic| diagnostic.refusal).collect())),
-        Err(DocumentError::Shape(source)) => Err(source),
-    }
-}
-
-#[track_caller]
-pub(crate) fn assert_refusals<T>(text: &str, check: impl FnOnce(&str) -> Result<Result<T, NEVec<Refusal>>, Error<serde_json::Error>>, want: &[Refusal], context: &str) {
-    let ordered = |mut refusals: Vec<Refusal>| {
-        refusals.sort_by_cached_key(|refusal| format!("{refusal:?}"));
-        refusals
-    };
-    let refused = check(text).map(|checked| checked.map_or_else(|refusals| ordered(refusals.into()), |_| Vec::new()));
-    assert_eq!(refused.map_err(|cause| cause.to_string()), Ok(ordered(want.to_vec())), "{context}: {text}");
-}
+use crate::fixtures::{decode, project};
 
 #[track_caller]
 fn assert_refused_at(text: &str, path: &str, reason: &str) {
@@ -49,8 +29,6 @@ fn assert_refused_at(text: &str, path: &str, reason: &str) {
         "{text}\nExpected {path}: {reason}"
     );
 }
-
-pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }
 
 #[rstest]
 #[case::bare_with_whitespace_after_it("{\"schema\":\"<version>\",\"backend\":\"tools\"} \n\t")]

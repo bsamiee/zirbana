@@ -13,11 +13,12 @@ use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::service::ServiceKind;
 use zirbana::service::self_hosted::SelfHosted;
+use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::resolved;
 
-use super::{Failure, process};
-use crate::document::decode;
+use crate::fixtures::decode;
+use crate::{Failure, process};
 
 fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
     decode(&format!(
@@ -33,8 +34,8 @@ fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
 
 #[rstest]
 fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
-    let document = decode(include_str!("../fixtures/definitions/local-bare/document.json"))?;
-    let resources = resolved(&document, system).map_err(Failure::Declaration)?;
+    let document = decode(include_str!("../../../fixtures/definitions/local-bare/document.json"))?;
+    let resources = resolved(&document, system).map_err(PlanError::Refused)?;
     let actual_containers =
         resources.containers.iter().map(|search| (search.id.name().as_ref(), search.image.to_string(), &search.lifetime, search.keep.start, search.keep.restart)).collect::<Vec<_>>();
     assert_eq!(actual_containers, [("search", "docker.io/library/busybox:1.37.0".to_owned(), &Lifetime::Stable, Start::Boot, Restart::Always)]);
@@ -49,8 +50,8 @@ fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, O
 
 #[test]
 fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(), Failure> {
-    let document = decode(include_str!("../fixtures/definitions/local-full/document.json"))?;
-    let resources = resolved(&document, Os::Linux).map_err(Failure::Declaration)?;
+    let document = decode(include_str!("../../../fixtures/definitions/local-full/document.json"))?;
+    let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;
     let [search] = resources.containers.as_slice() else {
         assert_eq!(resources.containers.iter().map(|container| container.id.name().as_ref()).collect::<Vec<_>>(), ["search"], "expected the search container: {resources:?}");
         return Err(Failure::Missing("the search container"));
@@ -96,7 +97,7 @@ fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(),
 fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::Linux)] system: Os, #[case] members: Vec<SelfHosted>, #[case] cache: Member) -> Result<(), Failure> {
     let mut document = ported(3001, r#","prepare":{"once":true},"publish":{"once":true}"#)?;
     document.local.members = members;
-    let resources = resolved(&document, system).map_err(Failure::Declaration)?;
+    let resources = resolved(&document, system).map_err(PlanError::Refused)?;
     let got = resources
         .instances
         .iter()

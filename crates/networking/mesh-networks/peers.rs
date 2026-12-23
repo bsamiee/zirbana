@@ -1,8 +1,12 @@
 use core::net::IpAddr;
+use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeSet;
 
+use jiff::Timestamp;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Provider, ProviderError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -14,6 +18,29 @@ pub struct Peer {
     pub connected: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct EnrollmentKey {
+    pub id: String,
+    pub expires: Timestamp,
+    #[serde(rename = "key")]
+    pub secret: SecretString,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EnrollmentKeySpec<'key> {
+    pub description: &'key str,
+    pub groups: &'key BTreeSet<String>,
+    pub lifetime: Duration,
+    pub ephemeral: bool,
+}
+
+impl EnrollmentKeySpec<'_> {
+    pub(crate) fn seconds(&self, provider: Provider) -> Result<NonZero<u64>, ProviderError> {
+        let seconds = self.lifetime.as_secs().saturating_add(u64::from(self.lifetime.subsec_nanos() != 0));
+        NonZero::new(seconds).ok_or_else(|| ProviderError::configuration(provider, self.description, "an enrollment key needs a lifetime"))
+    }
+}
+
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Peers {
@@ -23,22 +50,23 @@ pub enum Peers {
     Tailscale(crate::tailscale::Tailnet),
 }
 
-impl Peers {
-    pub async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> {
-        match self {
+macro_rules! dispatch {
+    ($peers:expr, $provider:ident => $operation:expr) => {
+        match $peers {
             #[cfg(feature = "netbird")]
-            Self::Netbird(client) => client.peers().await,
+            Peers::Netbird($provider) => $operation,
             #[cfg(feature = "tailscale")]
-            Self::Tailscale(tailnet) => tailnet.peers().await,
+            Peers::Tailscale($provider) => $operation,
         }
-    }
+    };
+}
 
-    pub async fn delete(&self, id: &str) -> Result<(), ProviderError> {
-        match self {
-            #[cfg(feature = "netbird")]
-            Self::Netbird(client) => client.delete_peer(id).await,
-            #[cfg(feature = "tailscale")]
-            Self::Tailscale(tailnet) => tailnet.delete_peer(id).await,
-        }
-    }
+impl Peers {
+    pub async fn list(&self) -> Result<BTreeSet<Peer>, ProviderError> { dispatch!(self, provider => provider.list().await) }
+
+    pub async fn delete(&self, id: &str) -> Result<(), ProviderError> { dispatch!(self, provider => provider.delete_peer(id).await) }
+
+    pub async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> { dispatch!(self, provider => provider.create_key(spec).await) }
+
+    pub async fn delete_enrollment_key(&self, id: &str) -> Result<(), ProviderError> { dispatch!(self, provider => provider.delete_key(id).await) }
 }

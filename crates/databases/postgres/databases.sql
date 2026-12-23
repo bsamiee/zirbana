@@ -1,8 +1,4 @@
-with recursive bounds as (
-    select s.setrole, c from pg_db_role_setting s cross join lateral unnest(s.setconfig) c
-    where s.setdatabase = (select oid from pg_database where datname = current_database())
-      and s.setrole in (select oid from pg_roles where rolname::text = any($1))
-), extension_members(classid, oid) as (
+with recursive extension_members(classid, oid) as (
     select d.classid, d.objid from pg_depend d where d.refclassid = 'pg_extension'::regclass and d.deptype = 'e'
     union
     select d.classid, d.objid from extension_members e join pg_depend d on d.refclassid = e.classid and d.refobjid = e.oid
@@ -14,12 +10,10 @@ with recursive bounds as (
         or (typtype = 'c' and exists (select from pg_class r where r.oid = typrelid and r.relkind = 'c'))
 )
 select pg_get_userbyid(d.datdba)::text as owner, shobj_description(d.oid, 'pg_database') as comment,
-       (select min(kibibytes) from (select substring(c from '^temp_file_limit=([0-9]+)$')::int as kibibytes, c from bounds) settings
-        having count(kibibytes) = cardinality($1) and min(kibibytes) = max(kibibytes) and (count(*) filter (where c = $2) = cardinality($1) or exists (
-            select from pg_db_role_setting defaults cross join lateral unnest(defaults.setconfig) entry
-            where defaults.setdatabase = d.oid and defaults.setrole = 0 and starts_with(entry, 'idle_in_transaction_session_timeout=')
-        ))) as temp_file_limit,
+       (select case when count(*) = cardinality($1) and min(kibibytes) = max(kibibytes) then min(kibibytes) end
+        from pg_db_role_setting s cross join lateral unnest(s.setconfig) setting cross join lateral (values (substring(setting from '^temp_file_limit=([0-9]+)$')::int)) l(kibibytes)
+        where s.setdatabase = d.oid and s.setrole in (select oid from pg_roles where rolname::text = any($1)) and kibibytes is not null) as temp_file_limit,
        exists (select from objects o join pg_namespace s on s.oid = o.namespace
-               where not starts_with(s.nspname, 'pg_') and s.nspname <> 'information_schema' and s.nspname <> all($3)
+               where not starts_with(s.nspname, 'pg_') and s.nspname <> 'information_schema' and s.nspname <> all($2)
                  and not exists (select from extension_members e where e.classid = o.classid and e.oid = o.oid)) as has_objects
 from pg_database d where d.datname = current_database()

@@ -16,7 +16,9 @@ use zirbana::reference::{Kind, Owner, ProcessReference, ZoneId};
 use zirbana::route::{Target, Visibility};
 use zirbana::service::{Form, Part, Thing};
 
-use crate::document::{assert_refusals, assert_refused_at, checked, decode, project, thing};
+use crate::assert_refused_at;
+use crate::fixtures::{decode, project, thing};
+use crate::refusals::{assert_refusals, checked};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -66,7 +68,7 @@ fn unresolved(subject: Subject, names: Subject, within: Subject) -> Refusal { Re
 
 #[test]
 fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn core::error::Error>> {
-    let project = project(include_str!("../fixtures/definitions/environment-bare/document.json"))?;
+    let project = project(include_str!("../../../fixtures/definitions/environment-bare/document.json"))?;
     let production = Name::try_new("production")?;
     assert_eq!(project.environment(&production), Some(&Environment { id: id("environment:production")?, scheduling: Scheduling::Machine, apps: None, place: Vec::new(), .. }));
     assert_eq!(project.environment(&Name::try_new("preview")?), None);

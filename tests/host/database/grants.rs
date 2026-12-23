@@ -95,7 +95,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let portfolio = Share {
         extensions: BTreeSet::from([Extension::from("vector")]),
         folder: Some(read(sql.path()).await?),
-        settings: BTreeMap::from([("statement_timeout".to_owned(), Setting::Text("137ms".to_owned()))]),
+        settings: [("statement_timeout", "137ms"), ("idle_in_transaction_session_timeout", "9s")].map(|(name, value)| (name.to_owned(), Setting::Text(value.to_owned()))).into(),
         replicas: 2,
         ..Share::new("portfolio", PORTFOLIO)?
     };
@@ -128,7 +128,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     assert_eq!(current(&mut runtime).await?, (PORTFOLIO.to_owned(), PORTFOLIO.to_owned(), "137ms".to_owned()));
     let bounds = "SELECT current_setting('idle_in_transaction_session_timeout'), current_setting('temp_file_limit')";
     let runtime_bounds = sqlx::query_as::<_, (String, String)>(bounds).fetch_one(&mut runtime).await?;
-    assert_eq!(runtime_bounds.0, "1min");
+    assert_eq!(runtime_bounds.0, "9s");
     assert_ne!(runtime_bounds.1, "-1");
     let mut transaction = runtime.begin().await?;
     sqlx::query("INSERT INTO note VALUES ('kept')").execute(&mut *transaction).await?;
@@ -169,6 +169,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let key = case.credential(SHOP)?;
     let foreign = sqlstate(login(address.server, SHOP, key, PORTFOLIO).await)?;
     let mut own = login(address.pooler, SHOP, key, SHOP).await?;
+    assert_eq!(sqlx::query_as::<_, (String, String)>(bounds).fetch_one(&mut own).await?.0, "1min", "a database that states no limit keeps the server's");
     sqlx::query("CREATE TABLE sale (amount int);").execute(&mut own).await?;
     sqlx::query("INSERT INTO sale VALUES (19)").execute(&mut own).await?;
     own.close().await?;

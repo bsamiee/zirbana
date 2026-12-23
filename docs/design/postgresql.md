@@ -16,7 +16,7 @@ environment('production', {
 });
 ```
 
-Apps read `DB_URL` for sessions, `DB_POOL_URL` for transactions and `DB_READ_URL` for reads that can lag. `settings` are database defaults, and `idle_in_transaction_session_timeout` is one minute unless stated. Service values take `major`, `memory` and server-wide `settings`.
+Apps read `DB_URL` for sessions, `DB_POOL_URL` for transactions and `DB_READ_URL` for reads that can lag. `settings` are database defaults, and service values take `major`, `memory` and server-wide `settings`. Servers end a session idle in a transaction after one minute, unless either states `idle_in_transaction_session_timeout`.
 
 ## [02]-[SUPPLIERS]
 
