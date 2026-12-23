@@ -41,4 +41,5 @@ pub fn overwritable_buckets<'route>(buckets: impl IntoIterator<Item = (&'route N
     Ok(Http { routers, ..Http::default() })
 }
 
-pub(crate) fn has_buckets(loaded: &LoadedConfiguration, wanted: &Http) -> bool { loaded.has_routers(&wanted.routers, |id| id.contains(BUCKET)) }
+#[must_use]
+pub fn has_buckets(loaded: &LoadedConfiguration, wanted: &Http) -> bool { loaded.has_routers(&wanted.routers, |id| id.contains(BUCKET)) }

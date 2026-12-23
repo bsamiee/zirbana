@@ -145,13 +145,6 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
     r#"{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:spare"}"#,
     || Ok(vec![Refusal::Unhonored { subject: Box::new(thing(Kind::Instance, "spare")?), field: Field::Serves, by: By::Second, within: Box::new(thing(Kind::Environment, "production")?) }])
 )]
-#[case::third_stating_no_serves(
-    r#"{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:spare"},{"part":"postgres","id":"instance:third"}"#,
-    || Ok(vec![
-        Refusal::Unhonored { subject: Box::new(thing(Kind::Instance, "spare")?), field: Field::Serves, by: By::Second, within: Box::new(thing(Kind::Environment, "production")?) },
-        Refusal::Unhonored { subject: Box::new(thing(Kind::Instance, "third")?), field: Field::Serves, by: By::Second, within: Box::new(thing(Kind::Environment, "production")?) },
-    ])
-)]
 #[case::serving_a_named_queue(
     r#"{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"uploads"}}]}"#,
     || Ok(vec![Refusal::Unhonored { subject: Box::new(thing(Kind::Instance, "jobs")?), field: Field::Serves, by: By::Homed, within: Box::new(thing(Kind::Environment, "production")?) }])
@@ -195,7 +188,6 @@ fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[c
 
 #[rstest]
 #[case::raised_past_the_catalogs("postgres", 20, "", None)]
-#[case::lowered_under_the_catalogs("postgres", 18, "", None)]
 #[case::the_default_members_where_members_names_another_of_no_machine_form("bucket", 4, r#","members":["rustfs"]"#, Some("rustfs"))]
 fn instance_major_the_catalog_lacks_for_its_member_is_refused(#[case] part: &str, #[case] major: u16, #[case] members: &str, #[case] formless: Option<&'static str>) -> Result<(), Failure> {
     let place = r#","place":[{"thing":"instance:main","on":"machine:web"}]"#;

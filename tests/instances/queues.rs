@@ -67,16 +67,16 @@ fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use
 }
 
 #[rstest]
-#[case::intact(|_| Ok(()), |_| vec![])]
-#[case::queue_removed(|state| { state.queues.retain(|queue| queue.name != "uploads"); Ok(()) }, |wanted| vec![define(&wanted[1])])]
-#[case::retention_changed(|state| { state.queues[0].location = local(48, &[SENDER])?; Ok(()) }, |wanted| vec![define(&wanted[0])])]
-#[case::sender_omitted(|state| { state.queues[0].location = local(24, &[])?; Ok(()) }, |wanted| vec![define(&wanted[0])])]
-#[case::receiver_changed(|state| { state.queues[1].location = QueueLocation::Remote { app: "old".to_owned() }; Ok(()) }, |wanted| vec![define(&wanted[1])])]
-#[case::worker_use_revoked(|state| { state.workers.clear(); Ok(()) }, |_| vec![grant_worker()])]
-#[case::sender_grant_revoked(|state| { state.producers.clear(); state.grantees.clear(); Ok(()) }, |_| vec![grant_producer()])]
+#[case::intact(|_: &mut QueueState| Ok(()), |_: &[QueueDefinition]| vec![])]
+#[case::queue_removed(|state: &mut QueueState| { state.queues.retain(|queue| queue.name != "uploads"); Ok(()) }, |wanted: &[QueueDefinition]| vec![define(&wanted[1])])]
+#[case::retention_changed(|state: &mut QueueState| { state.queues[0].location = local(48, &[SENDER])?; Ok(()) }, |wanted: &[QueueDefinition]| vec![define(&wanted[0])])]
+#[case::sender_omitted(|state: &mut QueueState| { state.queues[0].location = local(24, &[])?; Ok(()) }, |wanted: &[QueueDefinition]| vec![define(&wanted[0])])]
+#[case::receiver_changed(|state: &mut QueueState| { state.queues[1].location = QueueLocation::Remote { app: "old".to_owned() }; Ok(()) }, |wanted: &[QueueDefinition]| vec![define(&wanted[1])])]
+#[case::worker_use_revoked(|state: &mut QueueState| { state.workers.clear(); Ok(()) }, |_: &[QueueDefinition]| vec![grant_worker()])]
+#[case::sender_grant_revoked(|state: &mut QueueState| { state.producers.clear(); state.grantees.clear(); Ok(()) }, |_: &[QueueDefinition]| vec![grant_producer()])]
 #[case::a_former_sender_keeps_a_grant_while_the_current_one_loses_its_own(
-    |state| { state.producers = vec!["media_former".to_owned()]; state.grantees = vec!["media_former".to_owned()]; Ok(()) },
-    |_| vec![QueueChange::RevokeProducer { database: DATABASE.to_owned(), role: "media_former".to_owned() }, grant_producer()]
+    |state: &mut QueueState| { state.producers = vec!["media_former".to_owned()]; state.grantees = vec!["media_former".to_owned()]; Ok(()) },
+    |_: &[QueueDefinition]| vec![QueueChange::RevokeProducer { database: DATABASE.to_owned(), role: "media_former".to_owned() }, grant_producer()]
 )]
 fn queue_drift_is_repaired_at_the_affected_queue_or_grant(
     #[case] edit: fn(&mut QueueState) -> Result<(), Box<dyn Error>>,

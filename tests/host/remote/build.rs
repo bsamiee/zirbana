@@ -1,11 +1,10 @@
 use std::io;
 
-use zirbana::app::source::Base;
-use zirbana_build::recipe::{Build, Dockerfile};
-use zirbana_docker::endpoint::dialed;
+use zirbana_build::{Application, ImageContent, ImageDefinition};
+use zirbana_docker::{Docker, Host};
 use zirbana_ssh::commands::Privilege;
 
-use crate::image::bases::{NODE, package, read, served, stated};
+use crate::image::bases::{NODE, node, read, served, stated};
 use crate::remote::ssh::machine;
 use crate::support::container::run_image;
 use crate::support::unique;
@@ -13,20 +12,20 @@ use crate::support::unique;
 #[tokio::test]
 async fn the_remote_daemon_builds_and_runs_the_app_from_the_controllers_git_snapshot() -> Result<(), Box<dyn core::error::Error>> {
     let machine = machine().await?;
-    let docker = dialed(&machine)?;
+    let docker = Docker::connect(Host::from(&machine))?;
     let proof = unique("node-resource");
     let module = format!("const proof = {proof:?};\n");
     let (tag, wanted, image) = Box::pin(served(&docker, "node", NODE, async |snapshot| {
-        let base = Base::Node(package("./apps/portfolio"));
-        let closure = read(&docker, &base, snapshot).await?;
-        let recipe = Build::Base { base: &base, closure: &closure, file: Some(("apps/portfolio/zirbana/resources.js", &module)), served: None };
-        Ok((Dockerfile::try_from(&recipe)?, recipe.inputs()))
+        let application = Application::new(node("./apps/portfolio"));
+        let inputs = read(&docker, &application, snapshot).await?;
+        let content = ImageContent::Application { application: &application, inputs: &inputs, generated: Some(("apps/portfolio/zirbana/resources.js", &module)), served: None };
+        Ok((ImageDefinition::try_from(&content)?, content.paths()))
     }))
     .await?;
     let inspected = async {
         let (observed, info, native) = tokio::join!(
             stated(&docker, &tag),
-            docker.info(),
+            docker.api().info(),
             machine.exec(["sh", "-c", r#"docker info --format '{{.ID}}' && docker image inspect --format '{{.Id}}' "$1""#, "sh", &tag], b"", Privilege::User),
         );
         let daemon = info?.id.filter(|id| !id.is_empty()).ok_or_else(|| io::Error::other("Docker omitted its daemon ID"))?;

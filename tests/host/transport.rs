@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::time::Duration;
 use std::io::{self, ErrorKind};
+use std::path::Path;
 
 use bollard::models::ExecConfig;
 use bollard::query_parameters::InspectContainerOptions;
@@ -10,10 +11,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time;
-use zirbana_docker::DockerError;
-use zirbana_docker::access::accessed;
-use zirbana_docker::command::ExecLimits;
-use zirbana_docker::endpoint::reached;
+use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::{Docker, DockerError, Host};
 
 mod answered;
 mod lima;
@@ -59,7 +58,7 @@ async fn docker_requests_keep_their_origin_and_version_after_timeout_and_daemon_
     let home = TempDir::new_in("/tmp")?;
     let socket = home.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
-    let docker = reached(&socket)?;
+    let docker = Docker::connect(Host::socket(&socket))?;
     let serving = async {
         let (mut stalled, _) = docker_request(&listener, "GET /v1.57/containers/slow-inspection/json HTTP/1.1").await?;
         assert_eq!(stalled.read(&mut [0]).await?, 0, "the request deadline closes the unanswered connection");
@@ -71,10 +70,10 @@ async fn docker_requests_keep_their_origin_and_version_after_timeout_and_daemon_
     };
     let calling = async {
         let deadline = docker.clone().with_request_timeout(Duration::from_secs(1));
-        let stalled = deadline.inspect_container("slow-inspection", None).await.map_err(DockerError::from);
+        let stalled = deadline.api().inspect_container("slow-inspection", None).await.map_err(DockerError::from);
         assert_matches!(stalled, Err(DockerError::TimedOut { subject, .. }) if subject == "/v1.57/containers/slow-inspection/json");
-        docker.ping().await.map_err(io::Error::other)?;
-        docker.inspect_container("trial-transport", Some(InspectContainerOptions { size: true })).await.map_err(io::Error::other)
+        docker.api().ping().await.map_err(io::Error::other)?;
+        docker.api().inspect_container("trial-transport", Some(InspectContainerOptions { size: true })).await.map_err(io::Error::other)
     };
     let ((), container) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, calling) }).await??;
     assert_eq!((container.id.as_deref(), container.size_rw), (Some("container-from-peer"), Some(19)));
@@ -86,7 +85,7 @@ async fn docker_exec_captures_both_streams_after_stdin_eof_and_waits_for_the_exi
     let home = TempDir::new_in("/tmp")?;
     let socket = home.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
-    let docker = reached(&socket)?;
+    let docker = Docker::connect(Host::socket(&socket))?;
     const INPUT: &[u8; 6] = b"feed\0\n";
     let words = ["/usr/bin/processor", "one two", ""];
     let serving = async {
@@ -117,11 +116,17 @@ async fn docker_exec_captures_both_streams_after_stdin_eof_and_waits_for_the_exi
     };
     let capturing = async {
         let config = ExecConfig { cmd: Some(words.map(str::to_owned).into()), ..ExecConfig::default() };
-        let limits = ExecLimits { within: Duration::from_secs(5), .. };
+        let limits = Limits { within: Duration::from_secs(5), .. };
         docker.capture("trial-container", config, Some(INPUT), limits).await.map_err(io::Error::other)
     };
     let ((), result) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, capturing) }).await??;
     assert_eq!((result.stdout.as_slice(), result.stderr.as_slice(), result.status), (b"result\n".as_slice(), b"err\n".as_slice(), 37));
+    Ok(())
+}
+
+async fn unreachable(socket: &Path) -> Result<(), DockerError> {
+    assert_matches!(Host::socket(socket).answer().await, Ok(None));
+    assert_matches!(Docker::connect(Host::socket(socket))?.container("any").await, Err(DockerError::Unreachable { socket: reported, .. }) if reported == socket);
     Ok(())
 }
 
@@ -130,12 +135,12 @@ async fn a_stale_or_missing_configured_docker_socket_reports_its_path() -> Resul
     let home = TempDir::new_in("/tmp")?;
     let socket = home.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
-    let (connection, result) = time::timeout(Duration::from_secs(3), async { tokio::join!(listener.accept(), accessed(home.path(), &socket)) }).await?;
+    let (connection, result) = time::timeout(Duration::from_secs(3), async { tokio::join!(listener.accept(), Host::socket(&socket).answer()) }).await?;
     drop(connection?);
-    assert_matches!(result, Ok(None));
+    assert_matches!(result, Ok(Some(_)));
     drop(listener);
-    assert_matches!(accessed(home.path(), &socket).await, Err(DockerError::Stopped { socket: reported }) if reported == socket);
+    unreachable(&socket).await?;
     fs_err::tokio::remove_file(&socket).await?;
-    assert_matches!(accessed(home.path(), &socket).await, Err(DockerError::Stopped { socket: reported }) if reported == socket);
+    unreachable(&socket).await?;
     Ok(())
 }

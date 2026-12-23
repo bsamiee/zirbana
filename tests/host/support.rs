@@ -20,28 +20,20 @@ use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
 #[cfg(target_os = "macos")]
-use zirbana::app::process::Supervision;
-use zirbana::app::process::{Restart, Start};
+use zirbana::app::process::{Restart, Start, Supervision};
 #[cfg(target_os = "macos")]
-use zirbana::daemon::Daemon;
-use zirbana::daemon::Scope;
+use zirbana::daemon::{Daemon, Scope};
 #[cfg(target_os = "macos")]
 use zirbana::host::Os;
 #[cfg(target_os = "macos")]
-use zirbana::project::DocumentError;
-#[cfg(target_os = "macos")]
-use zirbana::project::Project;
-use zirbana::project::Version;
-use zirbana_docker::DockerError;
-use zirbana_docker::endpoint::Docker;
-use zirbana_leases::SessionError;
+use zirbana::project::{DocumentError, Project, Version};
+use zirbana_docker::{Docker, DockerError};
+use zirbana_leases::LeaseError;
 use zirbana_leases::server::wait_ready;
 #[cfg(target_os = "macos")]
 use zirbana_placement::resources::resolved;
 #[cfg(target_os = "macos")]
-use zirbana_service_manager::endpoint::Endpoint;
-#[cfg(target_os = "macos")]
-use zirbana_service_manager::jobs::{Status, status};
+use zirbana_service_manager::{ProcessState, ServiceManager};
 
 pub(crate) mod cleanup;
 pub(crate) mod container;
@@ -69,11 +61,11 @@ pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
+pub(crate) async fn settled(services: &ServiceManager, scope: zirbana_service_manager::Scope, name: &str, holds: impl Fn(&ProcessState) -> bool) -> io::Result<ProcessState> {
     let mut last = None;
     let observing = async {
         loop {
-            match status(Endpoint::Here(system), scope, name).await.map_err(io::Error::other)?.status {
+            match services.status(scope, name).await.map_err(io::Error::other)?.process {
                 observed if holds(&observed) => break Ok(observed),
                 observed => last = Some(observed),
             }
@@ -100,7 +92,7 @@ pub(crate) async fn removed(docker: &Docker, ids: Vec<String>) -> io::Result<()>
     let options = WaitContainerOptions { condition: "removed".to_owned() };
     let deadline = time::Instant::now() + Duration::from_secs(30);
     let wait = async |id: &str| match time::timeout_at(deadline, docker.wait_exit(id, Some(options.clone()))).await? {
-        Err(DockerError::Docker(Error::DockerResponseServerError { status_code: 404, .. })) => Ok(()),
+        Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })) => Ok(()),
         outcome => container::exit_code(outcome).map(drop),
     };
     completed(failures(&ids, |id| format!("wait for removal of container `{id}`"), wait).await)
@@ -122,10 +114,10 @@ pub(crate) async fn session(home: &Path) -> io::Result<Child> {
     let deadline = Duration::from_secs(10);
     let listening = async {
         let stdout = child.stdout.take().ok_or_else(|| io::Error::other("the session process opened no stdout"))?;
-        time::timeout(deadline, wait_ready(stdout)).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, SessionError::StartupTimeout { timeout: deadline }))?.map_err(|source| {
+        time::timeout(deadline, wait_ready(stdout)).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, LeaseError::StartupTimeout { timeout: deadline }))?.map_err(|source| {
             let kind = match &source {
-                SessionError::Closed => ErrorKind::UnexpectedEof,
-                SessionError::Io(io) => io.kind(),
+                LeaseError::Closed => ErrorKind::UnexpectedEof,
+                LeaseError::Io(io) => io.kind(),
                 _ => ErrorKind::Other,
             };
             io::Error::new(kind, source)

@@ -28,21 +28,19 @@ use tokio::time::timeout;
 use zirbana::app::process::Ready;
 use zirbana::names::Name;
 use zirbana::service::ServiceKind;
-use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
 use zirbana_deployment::DriverError;
+use zirbana_deployment::containers::pinned;
 use zirbana_deployment::ingress::proxies::listeners;
+use zirbana_deployment::ownership::project;
 use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
 use zirbana_deployment::services::definitions::traefik::{FRONTS, USER};
 use zirbana_deployment::services::definitions::valkey::client_auth;
 use zirbana_deployment::services::definitions::{self, ServiceMode};
 use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
-use zirbana_docker::DockerError;
-use zirbana_docker::container::published;
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::endpoint::{Docker, observe_daemon};
-use zirbana_docker::project::{Label, Project, name, project};
-use zirbana_docker::readiness::ready;
-use zirbana_docker::rollout::{changed, observe_project};
+use zirbana_docker::containers::ports::published;
+use zirbana_docker::projects::plan::Plan;
+use zirbana_docker::{ContainerSpec, Docker, DockerError, ImageReference, Label, Project};
 use zirbana_object_storage::seaweedfs::BucketSpec;
 use zirbana_placement::catalog::{Generated, Member, REGION, Routing, instance, interface, ports, requirements};
 use zirbana_state::errors::StateFailure;
@@ -65,10 +63,10 @@ struct Case<'case> {
 }
 
 impl Case<'_> {
-    async fn started(&self, asks: &[(&str, CredentialKind)]) -> Result<(Instance, zirbana_docker::container::Wanted), Box<dyn Error>> {
+    async fn started(&self, asks: &[(&str, CredentialKind)]) -> Result<(Instance, ContainerSpec), Box<dyn Error>> {
         const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
         let Self { docker, folder, project, backend, instance, category, member } = self;
-        let seen = observe_project(docker, project, BOUND).await.map_err(super::diagnostics)?;
+        let seen = docker.observe_project(project, BOUND).await.map_err(super::diagnostics)?;
         let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
         let front = matches!(interface(*category).routing, Routing::Proxied)
             .then(|| interface(ServiceKind::ReverseProxy).instance.ok_or_else(|| io::Error::other("the catalog has no reverse proxy instance")))
@@ -77,7 +75,7 @@ impl Case<'_> {
         let forms = iter::chain([(instance.clone(), *category, *member)], front)
             .map(|(instance, kind, member)| {
                 let settings = requirements(kind, member).ok_or_else(|| io::Error::other(format!("the catalog gives {member} no {kind} machine requirements")))?;
-                let volume = settings.volume.map(|_| name(project, &instance));
+                let volume = settings.volume.map(|_| project.container_name(&instance));
                 Ok::<_, io::Error>((instance, kind, member, settings, volume))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -90,28 +88,27 @@ impl Case<'_> {
             Ok((draw_credentials(bound, instance, asks.iter().copied(), UnwrapErr(SysRng)), ()))
         })
         .await?;
-        let daemon = observe_daemon(docker).await?;
-        let pinned = forms.iter().map(|(_, _, member, _, _)| Image::resolve(*member)).collect::<Vec<_>>();
+        let daemon = docker.daemon().await?;
+        let images = forms.iter().map(|(_, _, member, _, _)| pinned(member.image())).collect::<Vec<_>>();
         let formed = forms
             .into_iter()
-            .zip(&pinned)
+            .zip(&images)
             .map(|((instance, category, member, _, _), pin)| {
                 let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other(format!("the store kept no record of {instance}")))?;
                 let services = definitions::services((category, member), &instance, ServiceMode::Deployed, &kept.secrets)
                     .map_err(super::diagnostics)?
                     .ok_or_else(|| io::Error::other(format!("no service definition runs {member} as {category}")))?;
-                Ok::<_, io::Error>(Formed { instance, image: pin.selector(), category, member, services, ports: &kept.ports })
+                Ok::<_, io::Error>(Formed { instance, image: ImageReference::from(pin), category, member, services, ports: &kept.ports })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (flags, bytes) = listeners(fronts(&formed)?.iter().map(|front| (&front.name, front.listen, front.upstream)))?;
         let (uid, gid) = USER;
         let upload = Upload { path: FRONTS.to_owned(), uid, gid, bytes: bytes.into(), .. };
         let machines = parts(project, formed, &[], &daemon, &flags, &upload, PartLifetime::Durable).map_err(super::diagnostics)?;
-        let gated = machines.iter().flatten().find(|wanted| wanted.name == self.container()).cloned().ok_or_else(|| io::Error::other("the parts hold no container of the instance"))?;
-        let steps = zirbana_docker::rollout::planned(project, &[], &machines, &seen)?;
-        let acquisitions = select_acquisitions(&steps, &pinned);
-        let applying = steps.apply::<_, _, _, DriverError>(async |pulled| acquire(docker, &pulled).await, async |change| Box::pin(changed(docker, change)).await, BOUND, acquisitions, Image::selector);
-        Box::pin(applying).await.map_err(super::diagnostics)?;
+        let gated = machines.iter().flatten().find(|spec| spec.name == self.container()).cloned().ok_or_else(|| io::Error::other("the parts hold no container of the instance"))?;
+        let plan = Plan::new(project, &[], &machines, &seen)?;
+        let acquired = plan.images(&images)?;
+        Box::pin(docker.apply_plan(project, plan, acquired, &BTreeSet::new(), BOUND)).await.map_err(super::diagnostics)?;
         Ok((record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?, gated))
     }
 
@@ -125,7 +122,7 @@ impl Case<'_> {
         Ok(steps)
     }
 
-    fn container(&self) -> String { name(&self.project, &self.instance) }
+    fn container(&self) -> String { self.project.container_name(&self.instance) }
 
     fn port(&self, held: &Instance) -> io::Result<NonZero<u16>> {
         let [port] = ports(self.member) else { return Err(io::Error::other(format!("{} must have one service listener", self.member))) };
@@ -217,7 +214,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
         let program = format!("{member}-cli");
         let auth = client_auth(member).ok_or_else(|| io::Error::other(format!("{member} has no client auth variable")))?;
         let probe = [program.as_str(), "-e", "ping"];
-        assert_matches!(case.command(&probe, Some(vec![format!("{auth}=wrong")])).await, Err(DockerError::Exited { status: 1, said, .. }) if said.contains("WRONGPASS"));
+        assert_matches!(case.command(&probe, Some(vec![format!("{auth}=wrong")])).await, Err(DockerError::Exited { status: 1, stderr, .. }) if stderr.contains("WRONGPASS"));
         assert_eq!(str::from_utf8(&case.command(&probe, None).await?)?.trim(), "PONG");
         let admin = held.secrets.get(&Generated::Password).ok_or_else(|| io::Error::other("the cache has no administrator credential"))?;
         if member == Member::Redis {
@@ -243,8 +240,8 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
             assert!(redis::cmd("BF.EXISTS").arg((&bloom, "item")).query_async::<bool>(&mut user).await?);
         }
         let restart = async || {
-            docker.restart_container(&case.container(), None).await?;
-            ready(&docker, &gated).await.map_err(super::diagnostics)?;
+            docker.api().restart_container(&case.container(), None).await?;
+            docker.wait_ready(&gated, &case.container()).await.map_err(super::diagnostics)?;
             Ok::<_, Box<dyn Error>>(())
         };
         restart().await?;
@@ -339,7 +336,7 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
         let container = case.container();
         case.grant_users(&held, &[user]).await?;
         let inspect = async || {
-            let observed = docker.inspect_container(&container, None).await?;
+            let observed = docker.api().inspect_container(&container, None).await?;
             let id = observed.id.ok_or_else(|| io::Error::other("Docker omitted the instance ID"))?;
             let volume = observed
                 .mounts
@@ -362,14 +359,14 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
         };
         acknowledge(&mut writer, "held").await?;
         drop(writer);
-        docker.restart_container(&container, None).await?;
-        ready(&docker, &gated).await.map_err(super::diagnostics)?;
+        docker.api().restart_container(&container, None).await?;
+        docker.wait_ready(&gated, &case.container()).await.map_err(super::diagnostics)?;
         assert_eq!(inspect().await?, previous);
         let mut after = login(port, user, password).await?;
         assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut after).await?, "held");
         acknowledge(&mut after, "renewed").await?;
         drop(after);
-        zirbana_docker::rollout::discarded(&docker, &container).await?;
+        docker.remove(&container).await?;
         let (again, _) = case.started(&requests).await?;
         let replacement = inspect().await?;
         assert_ne!(replacement.0, previous.0);
@@ -515,11 +512,11 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
         let written = admin.get_object().bucket(owner).key(restored).send().await?.body.collect().await?.into_bytes();
         assert_eq!(written.as_ref(), body);
         assert_eq!(routes(&[]).await.map_err(super::diagnostics)?, SharePlan::Routers(None));
-        docker.stop_container(&name(&case.project, &proxy), None).await?;
+        docker.api().stop_container(&case.project.container_name(&proxy), None).await?;
         let unseen = routes(&[]).await;
         assert_matches!(
             unseen.as_ref().err().map(|failures| failures.split_first()),
-            Some((DriverError::Docker(DockerError::Docker(bollard::errors::Error::DockerResponseServerError { status_code: 409, .. })), [])),
+            Some((DriverError::Docker(DockerError::Engine(bollard::errors::Error::DockerResponseServerError { status_code: 409, .. })), [])),
             "the unchanged file cannot establish live route convergence when Traefik is stopped"
         );
         Ok::<_, Box<dyn Error>>(())

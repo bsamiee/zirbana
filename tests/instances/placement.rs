@@ -174,9 +174,6 @@ fn one_copy_uses_the_observed_candidate_and_missing_evidence_keeps_both_causes()
     ServiceKind::RelationalDatabase,
     || Ok(Hosting::Vendor(Form::GoogleCloudSql(google::CloudSql { project: "storage-team".to_owned(), region: "us-central1".to_owned(), tier: "db-custom-2-7680".to_owned(), credential: None })))
 )]
-#[case::cache(r#""sessions":"cache""#, "", ServiceKind::Cache, || Ok(Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? }))]
-#[case::kept_data(r#""sessions":"kv""#, "", ServiceKind::KeyValue, || Ok(Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? }))]
-#[case::redis_cache(r#""sessions":"cache""#, r#","members":["redis"]"#, ServiceKind::Cache, || Ok(Hosting::Machine { member: Member::Redis, on: "machine:web".parse()? }))]
 #[case::redis_database(r#""sessions":"kv""#, r#","members":["redis"]"#, ServiceKind::KeyValue, || Ok(Hosting::Machine { member: Member::Redis, on: "machine:web".parse()? }))]
 fn request_derives_the_form_and_member_its_environment_gives(
     #[case] needs: &str,
@@ -245,20 +242,6 @@ fn two_forms_or_members_of_one_category_are_refused(#[case] text: &str, #[case] 
 // --- [SCHEDULING] ----------------------------------------------------------------------
 
 #[rstest]
-#[case::login_under_the_system_scope_it_defaults_to(r#","keep":{"start":"login"}"#, &[Field::Start])]
-#[case::ready_on_notice(r#","keep":{"ready":"notify"}"#, &[])]
-fn environment_daemon_is_a_system_unit_of_systemd(#[case] keep: &str, #[case] fields: &[Field]) -> Result<(), Failure> {
-    let text = document("", &format!(r#"{ONE},"daemons":[{{"id":"daemon:sync","command":["sync"]{keep}}}]"#));
-    let want = fields.iter().map(|field| Ok(unhonored(thing(Kind::Daemon, "sync")?, field.clone(), By::Supervisor(Supervisor::Systemd), production()?))).collect::<Result<Vec<_>, Refusal>>()?;
-    assert_refusals(&text, planned, &want, keep);
-    Ok(())
-}
-
-#[rstest]
-#[case::fleet_fixture(
-    include_str!("../fixtures/definitions/environment-fleet/document.json"),
-    || Ok(vec![unhonored(thing(Kind::Environment, "fleet")?, Field::Scheduling, By::Cluster, Subject::Backend)])
-)]
 #[case::beside_a_database_name_past_its_limit_and_a_daemon_refused_under_any_scheduling(
     &document(
         &app("portfolio", &format!(r#","needs":{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48))),

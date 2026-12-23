@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use serde_json::json;
+use sqlx::Connection;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{Connection, PgPool};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -89,7 +89,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     let event = sqlx::query_scalar::<_, Uuid>("SELECT jobs.send('api_events', '{\"kind\":\"uploaded\",\"id\":17}'::json)").fetch_one(&mut *together).await?;
     let uploads = "SELECT id FROM upload ORDER BY id";
     assert!(sqlx::query_scalar::<_, i32>(uploads).fetch_all(&mut observer).await?.is_empty());
-    assert_eq!((source.relay_batch(home.pool()).await?, source.relay_batch(log.pool()).await?), (Vec::new(), Vec::new()));
+    assert_eq!((source.relay_batch(&home).await?, source.relay_batch(&log).await?), (Vec::new(), Vec::new()));
     together.commit().await?;
     let mut undone = api.begin().await?;
     sqlx::query("INSERT INTO upload VALUES (29)").execute(&mut *undone).await?;
@@ -142,7 +142,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     appended?;
     completion??;
     assert_eq!(sqlx::query("UPDATE jobs.outbox SET acknowledged_at = NULL, accepted_position = NULL WHERE id = $1").bind(committed).execute(source.pool()).await?.rows_affected(), 1);
-    assert_eq!(source.relay_batch(home.pool()).await?, [RelayOutcome::Duplicate]);
+    assert_eq!(source.relay_batch(&home).await?, [RelayOutcome::Duplicate]);
 
     let mut media = open("media_inbox", "media_inbox").await?;
     let messages = sqlx::query_as::<_, (Uuid, i32)>("SELECT id, (message->>'id')::int FROM jobs.lease('uploads', 5, 5, '30 seconds', NULL)").fetch_all(&mut media).await?;

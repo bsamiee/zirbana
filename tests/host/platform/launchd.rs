@@ -10,21 +10,20 @@ use std::process::{Command, Output, Stdio};
 use plist::{Dictionary, Value};
 use serde_json::json;
 use tokio::time;
-use zirbana::daemon::Scope;
-use zirbana::errors::Subject;
 use zirbana::host::Os;
 use zirbana::names::Name;
-use zirbana_service_manager::endpoint::Endpoint;
-use zirbana_service_manager::jobs::{self, Act, Plan, Status};
+use zirbana_deployment::machines::daemons::{manager, service, service_prefix};
+use zirbana_machine::Machine;
+use zirbana_service_manager::plan::{Action, Plan};
+use zirbana_service_manager::{ProcessState, Scope, ServiceManager};
 
 use crate::support::{awaited, daemons, home, settled, unique};
 
 // --- [FIXTURE] ---------------------------------------------------------------------------
 
-const ON: Endpoint<'static> = Endpoint::Here(Os::Macos);
-
 struct Job<'home> {
     home: &'home Path,
+    services: ServiceManager,
     backend: Name,
     environment: Name,
     label: String,
@@ -42,6 +41,7 @@ impl<'home> Job<'home> {
         };
         Ok(Self {
             home,
+            services: manager(Machine::Local, home),
             backend: Name::try_new(backend).map_err(io::Error::other)?,
             environment: Name::try_new(environment).map_err(io::Error::other)?,
             label: format!("zirbana.{backend}.{environment}.sample"),
@@ -54,21 +54,21 @@ impl<'home> Job<'home> {
     fn target(&self) -> String { format!("{}/{}", self.domain, self.label) }
 
     async fn apply(&self, rows: &serde_json::Value) -> io::Result<Plan> {
-        let prefix = jobs::prefixed(&self.backend, &self.environment);
-        let wanted = daemons(Os::Macos, self.backend.as_ref(), rows)?;
+        let prefix = service_prefix(&self.backend, &self.environment);
+        let wanted = daemons(Os::Macos, self.backend.as_ref(), rows)?.iter().map(|daemon| service(&prefix, daemon, self.home)).collect::<Vec<_>>();
         let failed = |errors| io::Error::other(format!("{errors:?}"));
         let bound = NonZero::<usize>::MIN;
-        let observed = jobs::observe(ON, self.home, &prefix, &wanted, bound).await.map_err(failed)?;
-        let plan = jobs::plan(Os::Macos, &prefix, self.home, &wanted, &observed, &Subject::Local).map_err(failed)?;
-        time::timeout(Duration::from_secs(20), plan.apply(ON, self.home, bound)).await?.map_err(failed)?;
+        let observed = self.services.observe(&prefix, &wanted, bound).await.map_err(failed)?;
+        let plan = self.services.plan(&prefix, &wanted, &observed).map_err(failed)?;
+        time::timeout(Duration::from_secs(20), self.services.apply(&plan, bound)).await?.map_err(failed)?;
         Ok(plan)
     }
 
     async fn bootstrap(&self, file: &Path) -> io::Result<()> { succeeded(launchctl([OsStr::new("bootstrap"), OsStr::new(&self.domain), file.as_os_str()]).await?).map(drop) }
 
-    async fn status(&self) -> io::Result<Status> { Ok(jobs::status(ON, Scope::User, &self.label).await.map_err(io::Error::other)?.status) }
+    async fn status(&self) -> io::Result<ProcessState> { Ok(self.services.status(Scope::User, &self.label).await.map_err(io::Error::other)?.process) }
 
-    async fn settled(&self, holds: impl Fn(&Status) -> bool) -> io::Result<Status> { settled(Os::Macos, Scope::User, &self.label, holds).await }
+    async fn settled(&self, holds: impl Fn(&ProcessState) -> bool) -> io::Result<ProcessState> { settled(&self.services, Scope::User, &self.label, holds).await }
 
     async fn overridden(&self) -> io::Result<Option<String>> {
         let output = succeeded(launchctl(["print-disabled", &self.domain]).await?)?;
@@ -143,7 +143,7 @@ async fn a_login_daemon_reloads_after_a_plist_edit_and_leaves_no_override() -> i
 
     assert_eq!(job.overridden().await?, None);
     job.apply(&rows).await?;
-    let running = job.settled(|state| matches!(state, Status::Running { .. })).await?;
+    let running = job.settled(|state| matches!(state, ProcessState::Running { .. })).await?;
     assert_eq!(emitted().await?, nonce);
     let installed = fs_err::read(&file)?;
     job.apply(&rows).await?;
@@ -157,7 +157,7 @@ async fn a_login_daemon_reloads_after_a_plist_edit_and_leaves_no_override() -> i
     fs_err::set_permissions(&file, Permissions::from_mode(0o644))?;
     fs_err::remove_file(&marker)?;
     job.apply(&rows).await?;
-    let reloaded = job.settled(|state| matches!(state, Status::Running { .. }) && *state != running).await?;
+    let reloaded = job.settled(|state| matches!(state, ProcessState::Running { .. }) && *state != running).await?;
     assert_eq!(emitted().await?, nonce, "launchd ran the restored arguments");
     assert_eq!(fs_err::read(&file)?, installed);
     assert_eq!(fs_err::metadata(&file)?.permissions().mode() & 0o777, 0o600);
@@ -166,7 +166,7 @@ async fn a_login_daemon_reloads_after_a_plist_edit_and_leaves_no_override() -> i
 
     let absent = json!([]);
     job.apply(&absent).await?;
-    job.settled(|state| *state == Status::Unloaded).await?;
+    job.settled(|state| *state == ProcessState::NotLoaded).await?;
     assert!(!fs_err::exists(&file)?);
     assert_eq!(job.apply(&absent).await?.stages().flatten().count(), 0);
     assert_eq!(job.overridden().await?, None, "apply leaves the native override database alone");
@@ -183,22 +183,22 @@ async fn a_manually_started_daemon_stays_loaded_on_edit_and_is_unloaded_on_remov
 
     assert_eq!(job.overridden().await?, None);
     job.apply(&initial).await?;
-    assert_eq!(job.status().await?, Status::Unloaded);
+    assert_eq!(job.status().await?, ProcessState::NotLoaded);
     assert_eq!(arguments(&plist(&file)?).as_deref(), Some(["/bin/sleep", "600"].as_slice()));
     assert!(!fs_err::exists(job.path("Library/LaunchAgents"))?);
     job.apply(&initial).await?;
-    assert_eq!(job.status().await?, Status::Unloaded);
+    assert_eq!(job.status().await?, ProcessState::NotLoaded);
 
     job.bootstrap(&file).await?;
-    job.settled(|state| matches!(state, Status::Running { .. })).await?;
+    job.settled(|state| matches!(state, ProcessState::Running { .. })).await?;
     job.apply(&revised).await?;
-    job.settled(|state| *state == Status::Exited { code: 23 }).await?;
+    job.settled(|state| *state == ProcessState::Exited { code: 23 }).await?;
     let unchanged = job.apply(&revised).await?;
-    assert!(matches!(unchanged.stages().flatten().map(|change| &change.act).collect::<Vec<_>>().as_slice(), [Act::Unchanged]), "{unchanged:?}");
-    assert_eq!(job.status().await?, Status::Exited { code: 23 });
+    assert!(matches!(unchanged.stages().flatten().map(|change| &change.action).collect::<Vec<_>>().as_slice(), [Action::Unchanged]), "{unchanged:?}");
+    assert_eq!(job.status().await?, ProcessState::Exited { code: 23 });
 
     job.apply(&json!([])).await?;
-    job.settled(|state| *state == Status::Unloaded).await?;
+    job.settled(|state| *state == ProcessState::NotLoaded).await?;
     assert!(!fs_err::exists(&file)?);
     assert_eq!(job.overridden().await?, None);
     Ok(())
@@ -215,8 +215,8 @@ async fn removing_a_running_orphan_preserves_other_projects_and_environments() -
     orphan.apply(&rows).await?;
     preview.apply(&rows).await?;
     neighbor.apply(&rows).await?;
-    orphan.settled(|state| matches!(state, Status::Running { .. })).await?;
-    let running = |state: &Status| matches!(state, Status::Running { .. });
+    orphan.settled(|state| matches!(state, ProcessState::Running { .. })).await?;
+    let running = |state: &ProcessState| matches!(state, ProcessState::Running { .. });
     let unaffected = [preview.settled(running).await?, neighbor.settled(running).await?];
     let adjacent = [&preview, &neighbor].map(|job| job.path("Library/LaunchAgents"));
     let content = [fs_err::read(&adjacent[0])?, fs_err::read(&adjacent[1])?];
@@ -224,8 +224,8 @@ async fn removing_a_running_orphan_preserves_other_projects_and_environments() -
 
     let absent = json!([]);
     let removal = orphan.apply(&absent).await?;
-    assert!(matches!(removal.stages().flatten().map(|change| &change.act).collect::<Vec<_>>().as_slice(), [Act::Remove(paths)] if paths.is_empty()), "{removal:?}");
-    orphan.settled(|state| *state == Status::Unloaded).await?;
+    assert!(matches!(removal.stages().flatten().map(|change| &change.action).collect::<Vec<_>>().as_slice(), [Action::Remove(paths)] if paths.is_empty()), "{removal:?}");
+    orphan.settled(|state| *state == ProcessState::NotLoaded).await?;
     assert_eq!(orphan.apply(&absent).await?.stages().flatten().count(), 0);
     assert_eq!([preview.status().await?, neighbor.status().await?], unaffected);
     assert_eq!([fs_err::read(&adjacent[0])?, fs_err::read(&adjacent[1])?], content);
@@ -245,7 +245,7 @@ async fn a_daemon_runs_each_uploaded_binary_revision_and_clears_the_copy_on_swit
     let revised = b"#!/bin/sh\nexit 29\n";
     fs_err::write(&source, initial)?;
     job.apply(&rows).await?;
-    job.settled(|status| *status == Status::Exited { code: 17 }).await?;
+    job.settled(|status| *status == ProcessState::Exited { code: 17 }).await?;
     assert_eq!(fs_err::metadata(&copy)?.permissions().mode() & 0o777, 0o755);
     let executable = fs_err::File::open(&copy)?;
     job.apply(&rows).await?;
@@ -253,15 +253,15 @@ async fn a_daemon_runs_each_uploaded_binary_revision_and_clears_the_copy_on_swit
 
     fs_err::write(&source, revised)?;
     job.apply(&rows).await?;
-    job.settled(|status| *status == Status::Exited { code: 29 }).await?;
+    job.settled(|status| *status == ProcessState::Exited { code: 29 }).await?;
     assert_eq!(fs_err::read(&copy)?, revised);
 
     job.apply(&json!([{ "id": "daemon:sample", "command": ["/bin/sleep", "600"] }])).await?;
-    job.settled(|status| matches!(status, Status::Running { .. })).await?;
+    job.settled(|status| matches!(status, ProcessState::Running { .. })).await?;
     assert!(!fs_err::exists(&folder)?);
 
     job.apply(&json!([])).await?;
-    job.settled(|status| *status == Status::Unloaded).await?;
+    job.settled(|status| *status == ProcessState::NotLoaded).await?;
     assert!(!fs_err::exists(job.path("Library/LaunchAgents"))?);
     assert_eq!(fs_err::read(&source)?, revised);
     Ok(())

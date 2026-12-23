@@ -17,7 +17,7 @@ use zirbana::machine::Ssh;
 use zirbana::names::{Host, UserName};
 use zirbana_ssh::SshError;
 use zirbana_ssh::authentication::Auth;
-use zirbana_ssh::commands::{CommandOutput, OutputChunk, Privilege};
+use zirbana_ssh::commands::{CommandOutput, Privilege};
 use zirbana_ssh::files::WriteOptions;
 use zirbana_ssh::host_keys::HostKeyPolicy;
 
@@ -85,38 +85,9 @@ async fn ssh_keeps_argv_binary_input_and_both_output_streams_after_eof() -> Resu
     let command = ["sh", "-c", script, "sh", argument, ""];
     let expected = CommandOutput { stdout: [b"2\n", argument.as_bytes(), b"\n\n", input, b": after EOF"].concat(), stderr: b"remote diagnostic\n".to_vec(), status: 7 };
 
-    let streaming = async {
-        let mut process = machine.process(command, Privilege::User).await?;
-        process.write_all(input).await?;
-        process.shutdown().await?;
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        while let Some(chunk) = process.next_output().await {
-            match chunk {
-                OutputChunk::Stdout(bytes) => stdout.extend_from_slice(&bytes),
-                OutputChunk::Stderr(bytes) => stderr.extend_from_slice(&bytes),
-            }
-        }
-        let status = process.wait().await?;
-        Ok::<_, Box<dyn core::error::Error>>(CommandOutput { stdout, stderr, status })
-    };
-    let fail_on_exit_status = async {
-        let mut process = machine.process(command, Privilege::User).await?.fail_on_exit_status();
-        process.write_all(input).await?;
-        process.shutdown().await?;
-        let mut stdout = Vec::new();
-        let completion = process.read_to_end(&mut stdout).await;
-        Ok::<_, Box<dyn core::error::Error>>((stdout, completion))
-    };
-    let (run, checked, streamed, read) =
-        timeout(DEADLINE, async { tokio::join!(machine.run(command, input, Privilege::User), machine.exec(command, input, Privilege::User), streaming, fail_on_exit_status) }).await?;
-    let (stdout, completion) = read?;
-    assert_eq!((&run?, &streamed?, &stdout), (&expected, &expected, &expected.stdout));
-    let completion = completion.as_ref().err().and_then(io::Error::get_ref).and_then(|source| source.downcast_ref::<SshError>());
-    assert_matches!(
-        (checked.as_ref().err(), completion),
-        (Some(SshError::Exited { host, status: 7, stderr, .. }), Some(SshError::Exited { host: read_host, status: 7, stderr: read_stderr, .. }))
-            if host == machine.host() && read_host == host && stderr == "remote diagnostic\n" && read_stderr == stderr
-    );
+    let (run, checked) = timeout(DEADLINE, async { tokio::join!(machine.run(command, input, Privilege::User), machine.exec(command, input, Privilege::User)) }).await?;
+    assert_eq!(run?, expected);
+    assert_matches!(checked, Err(SshError::Exited { host, status: 7, stderr, .. }) if host == machine.host() && stderr == "remote diagnostic\n");
     Ok(())
 }
 

@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::nonpoison::Mutex;
 
 use rustix::fs::{Dev, FileType, Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat, open};
-use rustix::io::{Errno, fcntl_dupfd_cloexec, retry_on_intr};
+use rustix::io::{Errno, fcntl_dupfd_cloexec, retry_on_intr, writev};
 use rustix::pty::ptsname;
 use rustix::termios::isatty;
 use tokio::fs::File;
@@ -69,30 +69,20 @@ impl AsyncWrite for Writer {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         match &mut self.0 {
             Transport::Evented { stream, .. } => poll_write(stream, cx, |stream| stream.try_write(bytes)),
-            Transport::File(file) => Pin::new(file).poll_write(cx, bytes),
+            Transport::File(file) => Poll::Ready(retry_on_intr(|| rustix::io::write(&*file, bytes)).map_err(Into::into)),
         }
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffers: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
         match &mut self.0 {
             Transport::Evented { stream, .. } => poll_write(stream, cx, |stream| stream.try_write_vectored(buffers)),
-            Transport::File(file) => Pin::new(file).poll_write_vectored(cx, buffers),
+            Transport::File(file) => Poll::Ready(retry_on_intr(|| writev(&*file, buffers)).map_err(Into::into)),
         }
     }
 
-    fn is_write_vectored(&self) -> bool {
-        match &self.0 {
-            Transport::Evented { .. } => true,
-            Transport::File(file) => file.is_write_vectored(),
-        }
-    }
+    fn is_write_vectored(&self) -> bool { true }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.0 {
-            Transport::Evented { .. } => Poll::Ready(Ok(())),
-            Transport::File(file) => Pin::new(file).poll_flush(cx),
-        }
-    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_flush(cx) }
 }

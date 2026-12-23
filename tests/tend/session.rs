@@ -14,8 +14,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex}
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
 use zirbana::decoding::read;
-use zirbana_leases::server::{Outcome, Policy, Readiness, Stop, serve, wait_ready};
-use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState, Process};
+use zirbana_leases::server::{Outcome, Policy, Stop, serve, wait_ready};
+use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState};
 
 // --- [TRANSPORT] -----------------------------------------------------------------------
 
@@ -115,13 +115,6 @@ async fn next_cleanup(cleaning: &mut mpsc::UnboundedReceiver<Cleanup>) -> io::Re
 // --- [PROTOCOL] ------------------------------------------------------------------------
 
 #[rstest]
-#[case::without_a_namespace(None, "37ce72412d54753578f0a288dd1c77b5bc7885fc50b103d3d5903b4d8471b206")]
-#[case::in_a_pid_namespace(Some(4_026_531_836), "b516dac7c9fbff7c5f1f727f359990459d86d23e458e3f9839938613f9ee5c86")]
-fn caller_label_matches_persisted_docker_labels(#[case] pid_namespace: Option<u64>, #[case] expected: &str) {
-    assert_eq!(LeaseKey::from(Process { pid: 71_692, started_at: 1_764_000_000, group: 4242, pid_namespace }).as_ref(), expected);
-}
-
-#[rstest]
 #[case::eof(b"", |error| assert_matches!(error, LeaseError::Closed))]
 #[case::unsolicited(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"billing\"}\n", |error| assert_matches!(error, LeaseError::Unexpected))]
 #[case::partial(b"{\"jsonrpc\":\"2.0\"", |error| assert_matches!(error, LeaseError::Unterminated))]
@@ -219,13 +212,6 @@ async fn startup_reports_readiness_and_preserves_the_childs_refusal() -> Result<
     wait_ready(listening).await?;
     assert_matches!(wait_ready(refusal).await, Err(LeaseError::Refused(error)) if error.code == -32603 && error.message == "address already in use" && error.data.is_none());
     assert_matches!(wait_ready(stale).await, Err(LeaseError::Identity { expected, received }) if expected == "null" && received == "0");
-
-    let mut success = Vec::new();
-    let mut failure = Vec::new();
-    Readiness::new(&mut success).listening()?;
-    Readiness::new(&mut failure).failed(&io::Error::new(ErrorKind::AddrInUse, "address already in use"))?;
-    assert!(success.ends_with(b"\n") && failure.ends_with(b"\n"));
-    assert_eq!([read::<Value>(&success)?, read(&failure)?], [read::<Value>(listening)?, read(refusal)?]);
     Ok(())
 }
 

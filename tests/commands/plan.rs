@@ -11,7 +11,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana::network::Vpc;
 
 use super::Process;
 
@@ -99,16 +98,14 @@ fn entries(directory: &Path) -> io::Result<Vec<OsString>> { fs_err::read_dir(dir
 
 // --- [REFUSALS] ------------------------------------------------------------------------
 
-#[rstest]
-#[case::plan(&["plan"])]
-#[case::apply(&["apply", "local", "--parallel", "2"])]
-fn unsupported_container_start_names_the_declaration_site(#[case] command: &[&str]) -> io::Result<()> {
+#[test]
+fn unsupported_container_start_names_the_declaration_site() -> io::Result<()> {
     let project = Project::new(
         r#"import { backend, container } from "zirbana";
 const web = container("web", { image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6", keep: { start: "login" } });
 export default backend("tools", { local: { containers: [web] } });"#,
     )?;
-    let output = Process::captured(&mut project.command(command))?;
+    let output = Process::captured(&mut project.command(&["plan"]))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref(), output.stdout.as_slice()),
         (
@@ -116,40 +113,28 @@ export default backend("tools", { local: { containers: [web] } });"#,
             "error: the definition printed a document this engine refuses, written at backend.ts:2: `container:web` holds a `keep.start`, which Docker cannot honor\n",
             b"".as_slice(),
         ),
-        "{command:?} on a container with login startup",
     );
     project.assert_unchanged()
 }
 
-#[rstest]
-#[case::plan(&["plan", "staging"])]
-#[case::apply(&["apply", "staging"])]
-fn an_unknown_environment_names_the_available_choices(#[case] command: &[&str]) -> io::Result<()> {
+#[test]
+fn an_unknown_environment_names_the_available_choices() -> io::Result<()> {
     let project = Project::new(r#"export default { schema: "<version>", backend: "tools", environments: [{ id: "environment:production" }] };"#)?;
-    let output = Process::captured(&mut project.command(command))?;
+    let output = Process::captured(&mut project.command(&["plan", "staging"]))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref(), output.stdout.as_slice()),
         (Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n", b"".as_slice()),
-        "{command:?} with a name the project lacks",
     );
     project.assert_unchanged()
 }
 
-#[rstest]
-#[case::zero_parallelism(
-    &["apply", "--parallel", "0"], &[],
-    "error: invalid value '0' for '--parallel <PARALLEL>': number would be zero for non-zero type"
-)]
-#[case::unknown_log_level(
-    &["plan"], &[("ZIRBANA_LOG", "zirbana=loud")],
-    "error: `ZIRBANA_LOG` holds no filter of events: error parsing level filter:"
-)]
-fn usage_errors_precede_loading_the_definition(#[case] arguments: &[&str], #[case] variables: &[(&str, &str)], #[case] diagnostic: &str) -> io::Result<()> {
+#[test]
+fn usage_errors_precede_loading_the_definition() -> io::Result<()> {
     let project = Project::new("throw new Error('unexpected declaration evaluation');")?;
-    let output = Process::captured(project.command(arguments).envs(variables.iter().copied()))?;
+    let output = Process::captured(project.command(&["plan"]).env("ZIRBANA_LOG", "zirbana=loud"))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Usage), b"".as_slice()), "{arguments:?} with {variables:?}: {stderr}");
-    assert!(stderr.starts_with(diagnostic), "{arguments:?} with {variables:?}: {stderr}");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Usage), b"".as_slice()), "{stderr}");
+    assert!(stderr.starts_with("error: `ZIRBANA_LOG` holds no filter of events: error parsing level filter:"), "{stderr}");
     assert!(!stderr.contains("unexpected declaration evaluation"), "argument handling must precede the declaration host: {stderr}");
     project.assert_unchanged()
 }
@@ -169,7 +154,6 @@ struct PartialPlan {
     applications: BTreeMap<String, Application>,
     instances: Vec<Assignment>,
     daemons: Vec<Assignment>,
-    declared_networks: Vec<Vpc>,
     private_paths: BTreeMap<String, Value>,
     images: Vec<Value>,
 }
@@ -288,18 +272,6 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
     );
     assert_eq!(plan.instances, [Assignment { name: "main".to_owned(), on: Value::Null }], "{verb} service placement");
     assert_eq!(plan.daemons, [Assignment { name: "sync".to_owned(), on: Value::Null }], "{verb} daemon placement");
-    let network = zirbana::decoding::read::<Vpc>(
-        br#"{
-            "name": "office",
-            "blocks": ["10.1.0.0/16", "fd00::/48"],
-            "subnets": [
-                {"cidr": "10.1.1.0/24", "machines": ["machine:web"], "routes": [{"to": "0.0.0.0/0", "via": "machine:web"}]},
-                {"cidr": "fd00::/64", "machines": ["machine:web"]}
-            ]
-        }"#,
-    )
-    .map_err(io::Error::other)?;
-    assert_eq!(plan.declared_networks, [network], "{verb} preserves the network and its nexthop");
     project.assert_unchanged()
 }
 

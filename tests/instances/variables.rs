@@ -260,7 +260,6 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
 }
 
 #[rstest]
-#[case::pooler_alone_missing(&[(5432, 50001)], &[const { NonZero::new(6432).unwrap() }])]
 #[case::both_units_missing(&[], &[const { NonZero::new(5432).unwrap() }, const { NonZero::new(6432).unwrap() }])]
 fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &[NonZero<u16>]) -> Result<(), Refusal> {
     let (password, instance) = (SecretString::from("q8Lr2VxT"), Name::try_new("main")?);

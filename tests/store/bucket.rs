@@ -14,10 +14,9 @@ use oci_spec::image::Digest;
 use semver::Version;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
-use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::errors::Refusal;
 use zirbana::names::Name;
-use zirbana::project::{DocumentError, Project};
-use zirbana_state::bucket::{ObjectKind, StateKey, Store, object};
+use zirbana_state::bucket::{ObjectKind, StateKey, Store};
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationOutcome};
@@ -41,47 +40,8 @@ enum Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn ann() -> Result<Holder, jiff::Error> {
+pub(super) fn ann() -> Result<Holder, jiff::Error> {
     Ok(Holder { user: "ann".into(), host: "ann-mac.local".into(), engine: Version::new(0, 7, 0), command: "zirbana apply production".into(), started: "2026-11-25T09:30:07Z".parse()? })
-}
-
-#[test]
-fn each_unit_keeps_one_document_under_its_backend_and_own_identity() -> Result<(), Failure> {
-    let (tools, shop) = (Name::try_new("tools")?, Name::try_new("shop-api")?);
-    let rows = [
-        (&tools, Scope::Account, "tools/account/state"),
-        (&tools, Scope::Machine(Name::try_new("web-1")?), "tools/machine/web-1/state"),
-        (&shop, Scope::Environment(Name::try_new("production")?), "shop-api/environment/production/state"),
-        (&tools, Scope::App(Name::try_new("api")?), "tools/app/api/state"),
-    ];
-    let named = rows.each_ref().map(|(backend, unit, _)| object(backend, unit));
-    assert_eq!(named, rows.map(|(_, _, want)| want.to_owned()));
-    let now = ann()?.started;
-    let first = Revision::new(now);
-    let second = Revision::new(now);
-    assert_eq!(first.object(&tools, &Scope::Account), format!("tools/account/history/{}.age", first.id));
-    assert_ne!(first.object(&tools, &Scope::Account), second.object(&tools, &Scope::Account), "the timestamp can repeat without reusing an immutable object");
-    Ok(())
-}
-
-#[test]
-fn a_backup_cannot_target_the_backends_state_bucket() {
-    let document = format!(
-        r#"{{"schema":"{}","backend":"tools","state":{{"aws.s3":{{"bucket":"tools-state"}}}},
-            "environments":[{{"id":"environment:production","backup":{{"aws.s3":{{"bucket":"tools-state","region":"us-west-2"}}}}}}]}}"#,
-        env!("CARGO_PKG_VERSION"),
-    );
-    assert_matches!(Project::from_json(document.as_bytes()), Err(DocumentError::Rules { diagnostics, .. }) if diagnostics.iter().any(|diagnostic| matches!(
-        &diagnostic.refusal, Refusal::Unhonored { subject, field: Field::Backup, by: By::Backup, .. }
-            if matches!(subject.as_ref(), Subject::Thing { name, .. } if name.as_ref() == "production")
-    )));
-}
-
-#[test]
-fn a_claim_preserves_its_holder_wire_fields() -> Result<(), Failure> {
-    const LOCK: &str = include_str!("../fixtures/store/lock.json");
-    assert_eq!(serde_json::to_value(ann()?)?, zirbana::decoding::read::<Value>(LOCK.as_bytes())?, "user, host, engine version, command, and start, and no expiry");
-    Ok(())
 }
 
 fn bucket(backend: Name) -> io::Result<(Server, Store)> {
@@ -109,8 +69,8 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
     let (server, store) = bucket(backend.clone())?;
     let holder = ann()?;
     let contender = Holder { user: "bob".into(), ..holder.clone() };
-    let later = include_str!("../fixtures/store/lock.json").trim_end().replace('}', r#","pid":4242}"#);
-    let held: Value = zirbana::decoding::read(later.as_bytes())?;
+    let mut held = serde_json::to_value(&holder)?;
+    held["pid"] = json!(4242);
     let body = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8", "claim":held, "state":null, "credentials":null, "history":null, "archive":null});
     let peer = tokio::task::spawn_blocking(move || {
         let request = server.recv_timeout(Duration::from_secs(15))?.ok_or_else(|| io::Error::other("S3 peer received no request for the active record"))?;

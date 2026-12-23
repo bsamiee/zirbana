@@ -12,7 +12,7 @@ use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::continuity::BackupError;
 use zirbana_deployment::observation::Failure;
 use zirbana_deployment::shares::RecordError;
-use zirbana_deployment::{DefinitionError, DeliveryError, DeploymentError, DriverError, GitHubError, Operation, PackageError, PreviewError, Recovery};
+use zirbana_deployment::{DefinitionError, DeliveryError, DeploymentError, DriverError, Exchange, GitHubError, Operation, PackageError, PreviewError, Recovery};
 use zirbana_dns::DnsError;
 use zirbana_docker::DockerError;
 use zirbana_jobs::JobsError;
@@ -119,7 +119,7 @@ fn deployment(error: &DeploymentError) -> ExitCode {
         DeploymentError::Networks(errors) | DeploymentError::Machines(errors) => deployment(&errors.first().1),
         DeploymentError::Assets(errors) => deployment(&errors.first().1),
         DeploymentError::Cleanup { source, .. } => deployment(source),
-        DeploymentError::Session { source: LeaseError::Locked { .. }, .. } | DeploymentError::Ended { .. } => ExitCode::TempFail,
+        DeploymentError::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } | DeploymentError::Ended { .. } => ExitCode::TempFail,
         DeploymentError::Session { .. } => ExitCode::Protocol,
         DeploymentError::Encode(_) | DeploymentError::Undrawn { .. } => ExitCode::Software,
         DeploymentError::Destination { .. } | DeploymentError::Absent { .. } | DeploymentError::Stranger { .. } | DeploymentError::FileState { .. } => ExitCode::Usage,

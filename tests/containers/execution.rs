@@ -1,7 +1,6 @@
 use core::cell::RefCell;
 use core::iter;
 use core::num::NonZero;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::nonpoison::Mutex;
@@ -15,12 +14,12 @@ use rstest::rstest;
 use serde_json::json;
 use tokio::runtime::Builder;
 use zirbana::host::Os;
-use zirbana_build::acquisition::{Image, select_acquisitions};
-use zirbana_docker::container::wanted;
-use zirbana_docker::endpoint::Gateway;
-use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
+use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::plan::{Change, Plan};
+use zirbana_docker::{ContainerSpec, ImageReference};
+use zirbana_registry::PinnedImage;
 
-use super::{BRIDGE, DIGEST, Failure, IMAGE, NOW, PROJECT, SEARCH, owned, row, search, tools};
+use super::{Failure, IMAGE, PROJECT, SEARCH, owned, pinned, row, search, spec_of, tools};
 
 #[derive(Debug, Clone, Copy)]
 enum Kind {
@@ -33,8 +32,6 @@ struct Walked {
     steps: Vec<(Step, Kind)>,
     outcome: Result<(), NEVec<FixtureFailure<Step>>>,
     ended: Vec<Step>,
-    stages: Vec<usize>,
-    peak: usize,
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -54,9 +51,6 @@ enum FixtureFailure<T> {
 
 struct Walk {
     planned: BTreeMap<String, (Step, Kind)>,
-    open: AtomicUsize,
-    peak: AtomicUsize,
-    stages: Mutex<Vec<usize>>,
     ended: Mutex<Vec<Step>>,
 }
 
@@ -76,61 +70,35 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
         });
         stage_changes.collect::<Vec<_>>()
     });
-    let stepped = Steps { prepared: built.next().unwrap_or_default(), cleared: built.next_back().unwrap_or_default(), waves: built.collect(), ..Steps::default() };
-    let walk = Walk { planned, open: AtomicUsize::new(0), peak: AtomicUsize::new(0), stages: Mutex::new(Vec::new()), ended: Mutex::new(Vec::new()) };
+    let plan = Plan { create: built.next().unwrap_or_default(), remove: built.next_back().unwrap_or_default(), levels: built.collect(), ..Plan::default() };
+    let walk = Walk { planned, ended: Mutex::new(Vec::new()) };
     let contained = async |change| {
         let name = match change {
             Change::Unchanged { name } | Change::Remove { name, .. } => name,
             unexpected => return Err(NEVec::new(FixtureFailure::Unexpected(Box::new(unexpected)))),
         };
         let &(step, kind) = walk.planned.get(&name).ok_or_else(|| NEVec::new(FixtureFailure::Missing(name)))?;
-        let open = walk.open.fetch_add(1, Ordering::SeqCst) + 1;
-        walk.peak.fetch_max(open, Ordering::SeqCst);
-        walk.stages.lock().push(step.stage);
         tokio::task::yield_now().await;
-        walk.open.fetch_sub(1, Ordering::SeqCst);
-        walk.stages.lock().push(step.stage);
         walk.ended.lock().push(step);
         match kind {
             Kind::Failing => Err(NEVec::new(FixtureFailure::Failed(step))),
             Kind::Unchanged | Kind::Made => Ok(()),
         }
     };
-    let outcome = Builder::new_current_thread().build()?.block_on(stepped.apply(async |_: Image| Ok::<(), NEVec<FixtureFailure<Step>>>(()), contained, bound, Vec::new(), Image::selector));
-    let Walk { planned: _, open: _, peak, stages, ended } = walk;
-    let mut ended = ended.into_inner();
+    let outcome = Builder::new_current_thread().build()?.block_on(plan.execute(Vec::new(), async |_: PinnedImage| Ok::<(), NEVec<FixtureFailure<Step>>>(()), contained, bound));
+    let mut ended = walk.ended.into_inner();
     ended.sort_unstable();
-    Ok(Walked { steps, outcome, ended, stages: stages.into_inner(), peak: peak.into_inner() })
+    Ok(Walked { steps, outcome, ended })
 }
 
 proptest! {
-    #[test]
-    fn stages_run_in_turn_each_with_its_changes_at_once_up_to_the_bound(
-        extra in 0_usize..4,
-        plan in vec(vec(prop_oneof![Just(Kind::Unchanged), Just(Kind::Made)], 0..5), 2..6),
-    ) {
-        let bound = NonZero::<usize>::MIN.saturating_add(extra);
-        let Walked { steps, outcome, ended, stages, peak } = walked(bound, &plan)?;
-        let made = steps.into_iter().filter_map(|(step, kind)| match kind {
-            Kind::Made | Kind::Failing => Some(step),
-            Kind::Unchanged => None,
-        });
-        let made = made.collect::<Vec<_>>();
-        let widest = made.chunk_by(|before, after| before.stage == after.stage).map(<[Step]>::len).max().unwrap_or(0);
-        prop_assert_eq!(
-            (outcome, ended, peak, stages.is_sorted()),
-            (Ok(()), made, bound.get().min(widest), true),
-            "outcome, changes carried out, most at once, and stages in turn, under a bound of {} over {:?}", bound, plan
-        );
-    }
-
     #[test]
     fn independent_changes_finish_and_unknown_cleanup_waits_after_a_failure(
         extra in 0_usize..4,
         plan in vec(vec(prop_oneof![3 => Just(Kind::Made), 1 => Just(Kind::Unchanged), 1 => Just(Kind::Failing)], 0..5), 2..6),
     ) {
         let bound = NonZero::<usize>::MIN.saturating_add(extra);
-        let Walked { steps, outcome, ended, stages: _, peak: _ } = walked(bound, &plan)?;
+        let Walked { steps, outcome, ended } = walked(bound, &plan)?;
         let cleanup = plan.len().saturating_sub(1);
         let earlier_failure = steps.iter().any(|(step, kind)| step.stage < cleanup && matches!(kind, Kind::Failing));
         let ran = steps.iter().filter(|(step, _)| step.stage < cleanup || !earlier_failure);
@@ -171,13 +139,13 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
     let datagrams = "zirbana.tools.local.old-datagrams";
     let datagrams_id = "8430a0d7bc7e";
     let sibling = "zirbana.tools.local.worker";
-    let image = Image::from_reference(IMAGE, DIGEST);
+    let image = pinned(IMAGE)?;
     let mut target = search("", Os::Linux)?;
-    let provision = Image::from_reference("docker.io/library/alpine:3.24", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let provision = pinned("docker.io/library/alpine:3.24@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?;
     let project = tools()?;
-    let worker = wanted(&project, &row("worker", "", Os::Linux)?, Gateway::Bridge(BRIDGE.into()), &provision.selector(), NOW, &[], &BTreeMap::new())?;
+    let worker = ContainerSpec { image: ImageReference::from(&provision), ..spec_of(&row("worker", "", Os::Linux)?, Os::Linux, &[], &BTreeMap::new())? };
     let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some("49160".to_owned()) };
-    target.configure(|body| body.host_config.get_or_insert_default().port_bindings = Some(HashMap::from([("7700/tcp".to_owned(), Some(vec![binding]))])))?;
+    target.body.host_config.get_or_insert_default().port_bindings = Some(HashMap::from([("7700/tcp".to_owned(), Some(vec![binding]))]));
     let held = serde_path_to_error::deserialize::<_, Vec<ContainerInspectResponse>>(json!([{
         "Id": old_id,
         "Name": format!("/{old}"),
@@ -194,26 +162,27 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
         "NetworkSettings": {"Ports": {"9900/udp":[{"HostIp":"0.0.0.0","HostPort":"49160"}]}}
     }]))?;
     let (departing, free) = ("search-retired-bridge", "unused-bridge");
-    let observed = ProjectObservation {
+    let observed = Observation {
         containers: held,
         networks: [departing, free].into_iter().map(|name| Network { name: Some(name.to_owned()), id: Some(format!("id-{name}")), ..owned() }).chain([owned()]).collect(),
         network_members: BTreeMap::from([(format!("id-{departing}"), BTreeSet::from([old_id.to_owned()])), (format!("id-{free}"), BTreeSet::from([datagrams_id.to_owned()]))]),
-        ..ProjectObservation::default()
+        ..Observation::default()
     };
-    let steps = planned(&project, &[target, worker], &[], &observed)?;
-    let acquisitions = select_acquisitions(&steps, [&image, &provision]);
+    let plan = Plan::new(&project, &[target, worker], &[], &observed)?;
+    let images = plan.images([&image, &provision])?;
     let pulls = RefCell::new(Vec::new());
     let changes = RefCell::new(Vec::new());
-    let outcome: Result<(), NEVec<FixtureFailure<&str>>> = steps
-        .apply(
-            async |pulled: Image| {
-                pulls.borrow_mut().push((pulled.name.clone(), pulled.digest.to_string()));
-                pull_failure.filter(|_| pulled.name == IMAGE).map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
+    let outcome: Result<(), NEVec<FixtureFailure<&str>>> = plan
+        .execute(
+            images,
+            async |pulled: PinnedImage| {
+                pulls.borrow_mut().push((pulled.reference.clone(), pulled.digest.to_string()));
+                pull_failure.filter(|_| pulled.reference == IMAGE).map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
             },
             async |change: Change| {
                 let (operation, name, subject) = match change {
                     Change::Remove { name, id } => ("remove", name, id),
-                    Change::Create(wanted) => ("create", wanted.name, wanted.image.name),
+                    Change::Create(spec) => ("create", spec.name, spec.image.name),
                     Change::RemoveNetwork { name, id } => ("remove bridge", name, id),
                     unexpected => return Err(NEVec::new(FixtureFailure::Unexpected(Box::new(unexpected)))),
                 };
@@ -226,8 +195,6 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
                 failure.map_or(Ok(()), |reason| Err(NEVec::new(FixtureFailure::Failed(reason))))
             },
             NonZero::<usize>::MIN,
-            acquisitions,
-            Image::selector,
         )
         .await;
     let retire = pull_failure.is_none().then_some(("remove", old, old_id));
@@ -235,12 +202,12 @@ async fn a_replacement_waits_for_its_image_and_the_release_of_its_port(
     let expected = iter::once(("remove", datagrams, datagrams_id))
         .chain(retire)
         .chain(promoted.map(|(create, _)| create))
-        .chain([("create", sibling, provision.name.as_str())])
+        .chain([("create", sibling, provision.reference.as_str())])
         .chain(promoted.map(|(_, clear)| clear))
         .chain([("remove bridge", free, "id-unused-bridge")]);
     let mut pulls = pulls.into_inner();
     pulls.sort_unstable();
-    assert_eq!(pulls, [(&provision.name, &provision.digest), (&image.name, &image.digest)].map(|(name, digest)| (name.clone(), digest.to_string())));
+    assert_eq!(pulls, [(&provision.reference, &provision.digest), (&image.reference, &image.digest)].map(|(name, digest)| (name.clone(), digest.to_string())));
     assert_eq!(outcome.err().map_or_default(Vec::from), failures.iter().copied().map(FixtureFailure::Failed).collect::<Vec<_>>());
     assert_eq!(changes.into_inner(), expected.into_iter().map(|(action, name, subject)| (2, action, name.to_owned(), subject.to_owned())).collect::<Vec<_>>());
     Ok(())

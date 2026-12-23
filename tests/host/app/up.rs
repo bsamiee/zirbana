@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
-use zirbana_docker::project::Label;
+use zirbana_docker::Label;
 
 use crate::image::bases::ran;
 use crate::support::cleanup::Cleanup;
@@ -98,7 +98,7 @@ createServer(async ({ url }, response) => {
     let cleanup = Cleanup::labelled(&docker, Label::Project, project.clone(), Some(format!("zirbana/{backend}/portfolio:")));
     let filters = || Some([("label".to_owned(), vec![format!("zirbana.project={project}")])].into());
     let containers = async || {
-        let listed = docker.list_containers(Some(ListContainersOptions { all: true, filters: filters(), ..ListContainersOptions::default() })).await?;
+        let listed = docker.api().list_containers(Some(ListContainersOptions { all: true, filters: filters(), ..ListContainersOptions::default() })).await?;
         listed
             .into_iter()
             .map(|held| {
@@ -110,13 +110,7 @@ createServer(async ({ url }, response) => {
     };
     let run = |arguments: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
-        command
-            .args(arguments)
-            .current_dir(root.path())
-            .env("HOME", home.path())
-            .env("DOCKER_HOST", &endpoint)
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
+        command.args(arguments).current_dir(root.path()).env("HOME", home.path()).env("DOCKER_HOST", &endpoint).stdin(Stdio::null()).kill_on_drop(true);
         command
     };
 
@@ -150,7 +144,7 @@ createServer(async ({ url }, response) => {
         let held = containers().await?;
         let expected = [format!("zirbana.{project}.{server}"), format!("zirbana.{project}.{pooler}"), web.clone()];
         assert_eq!(held.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from(expected), "the one-shot workload has already been removed");
-        let web = docker.inspect_container(held.get(&web).ok_or("the web process is missing")?, None).await?;
+        let web = docker.api().inspect_container(held.get(&web).ok_or("the web process is missing")?, None).await?;
         assert_eq!(web.image.as_deref(), Some(image.as_ref()), "the reported image is the one Docker is serving");
         let limits = web.host_config.as_ref().ok_or("Docker omitted the app's resource limits")?;
         let target = format!("{port}/tcp");
@@ -242,7 +236,7 @@ process.exitCode = 23;
         removed(&docker, ids).await?;
         let ended = timeout(Duration::from_secs(30), session.wait()).await??;
         let (containers, networks, volumes) =
-            tokio::join!(containers(), docker.list_networks(Some(ListNetworksOptions { filters: filters() })), docker.list_volumes(Some(ListVolumesOptions { filters: filters() })));
+            tokio::join!(containers(), docker.api().list_networks(Some(ListNetworksOptions { filters: filters() })), docker.api().list_volumes(Some(ListVolumesOptions { filters: filters() })));
         Ok::<_, Box<dyn Error>>((ended, containers?, networks?, volumes?.volumes.unwrap_or_default()))
     }
     .await;

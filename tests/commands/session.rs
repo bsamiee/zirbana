@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
-use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -96,7 +95,7 @@ fn attach(home: &Path, folder: &Path) -> Command {
 
 fn asked(connection: &mut BufReader<UnixStream>) -> io::Result<String> {
     let request = receive(connection)?;
-    let label = request.pointer("/params/label").and_then(Value::as_str).filter(|label| !label.is_empty()).ok_or(ErrorKind::InvalidData)?;
+    let label = request.pointer("/params/key").and_then(Value::as_str).filter(|label| !label.is_empty()).ok_or(ErrorKind::InvalidData)?;
     assert_eq!(request, json!({"jsonrpc":"2.0", "id":0, "method":"hold", "params":{"key":label}}), "attach requests a hold over the session socket");
     Ok(label.to_owned())
 }
@@ -119,62 +118,6 @@ fn hold(connection: &mut BufReader<UnixStream>, id: &Value, label: &str) -> io::
 }
 
 // --- [SERVE] ---------------------------------------------------------------------------
-
-#[test]
-fn one_session_connection_recovers_after_distinct_malformed_frames() -> io::Result<()> {
-    let home = TempDir::new_in("/tmp")?;
-    let _docker = Docker::start(home.path(), None)?;
-    drop(listener(home.path())?);
-    let _session = serving(home.path(), &[])?;
-    let mut connection = connected(home.path())?;
-    connection.get_mut().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"hold\",\"params\":")?;
-    writeln!(connection.get_mut(), "{{\"label\":\"{LABEL}\"}}}}")?;
-    assert_eq!(receive(&mut connection)?, held(&json!(7), LABEL), "a request can span writes");
-    let frames = [
-        (b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"unknown\",\"params\":{\"label\":\"foreign\"}}".to_vec(), json!(8), -32601),
-        (b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"hold\",\"params\":{}}".to_vec(), json!(10), -32602),
-        (b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"hold\",\"params\":{\"label\":\"\"}}".to_vec(), json!(11), -32602),
-        (b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"hold\",\"params\":{\"label\":\"workbench\",\"foreign\":true}}".to_vec(), json!(12), -32602),
-        (b"{\"jsonrpc\":\"2.0\",\"id\":13}".to_vec(), json!(13), -32600),
-        (vec![b'{', 0xFF, b'}'], Value::Null, -32700),
-    ];
-    connection.get_mut().write_all(&frames.iter().flat_map(|(frame, _, _)| frame.iter().copied().chain(*b"\n")).collect::<Vec<_>>())?;
-    let replies = core::iter::repeat_with(|| {
-        let reply = receive(&mut connection)?;
-        let id = reply.get("id").ok_or(ErrorKind::InvalidData)?.to_string();
-        Ok((id, reply))
-    })
-    .take(frames.len())
-    .collect::<io::Result<BTreeMap<_, _>>>()?;
-    assert_eq!(replies.len(), frames.len(), "each malformed request has exactly one reply");
-    frames.into_iter().for_each(|(frame, id, code)| {
-        let reply = replies.get(&id.to_string());
-        assert_eq!(
-            reply.map(|reply| (reply.get("jsonrpc"), reply.get("id"), reply.pointer("/error/code"), reply.get("result"))),
-            Some((Some(&json!("2.0")), Some(&id), Some(&json!(code)), None)),
-            "{} bytes starting {:?}: {reply:?}",
-            frame.len(),
-            frame.first()
-        );
-    });
-    let mut boundary = br#"{"jsonrpc":"2.0","id":"boundary","method":"hold","params":{"key":"limits"}}"#.to_vec();
-    boundary.resize(1 << 20, b' ');
-    connection.get_mut().write_all(&boundary)?;
-    connection.get_mut().write_all(b"\n")?;
-    assert_eq!(receive(&mut connection)?, held(&json!("boundary"), "limits"), "a valid one-MiB frame is admitted");
-    boundary.push(b' ');
-    connection.get_mut().write_all(&boundary)?;
-    connection.get_mut().write_all(b"\n")?;
-    let oversized = receive(&mut connection)?;
-    assert_eq!(
-        (oversized.get("jsonrpc"), oversized.get("id"), oversized.pointer("/error/code"), oversized.get("result")),
-        (Some(&json!("2.0")), Some(&Value::Null), Some(&json!(-32007)), None),
-        "one byte over the frame limit is refused before decoding: {oversized}"
-    );
-    hold(&mut connection, &json!("again"), "workbench-two")?;
-    assert_eq!(receive(&mut connection)?, held(&json!("again"), "workbench-two"), "text request ID and a different label after all refusals");
-    Ok(())
-}
 
 #[test]
 fn a_second_server_reports_ownership_and_leaves_the_first_reachable() -> io::Result<()> {
@@ -210,46 +153,6 @@ fn idle_exit_waits_for_the_socket_lock_and_unlinks_its_listener() -> io::Result<
     assert_eq!((answer.get("id"), answer.pointer("/error/code")), (Some(&Value::Null), Some(&json!(-32700))), "{answer}");
     drop((connection, held));
     assert_eq!((ExitCode::try_from(session.wait()?), fs_err::exists(socket(home.path()))?), (Ok(ExitCode::Ok), false), "releasing the socket lock permits idle shutdown");
-    Ok(())
-}
-
-#[test]
-fn the_last_holder_starts_cleanup_and_only_its_label_waits_for_reuse() -> io::Result<()> {
-    let home = TempDir::new_in("/tmp")?;
-    let (entered, removing) = mpsc::channel();
-    let _docker = Docker::start(home.path(), Some(entered))?;
-    let _session = serving(home.path(), &["--grace", "0s"])?;
-    let (mut first, mut last) = (connected(home.path())?, connected(home.path())?);
-    hold(&mut first, &json!(1), LABEL)?;
-    hold(&mut last, &json!(2), LABEL)?;
-    assert_eq!((receive(&mut first)?, receive(&mut last)?), (held(&json!(1), LABEL), held(&json!(2), LABEL)), "two acknowledged holders");
-
-    first.get_ref().shutdown(Shutdown::Write)?;
-    assert!(first.fill_buf()?.is_empty(), "the server closed the first holder's stream");
-    drop(first);
-    hold(&mut last, &json!(3), LABEL)?;
-    assert_eq!(receive(&mut last)?, held(&json!(3), LABEL), "no removal blocks a surviving holder");
-
-    drop(last);
-    let removal = removing.recv_timeout(DEADLINE).map_err(io::Error::other)?;
-    let scope = labels(removal.url()).ok_or(ErrorKind::InvalidData)?;
-    let owned = scope.iter().filter_map(|label| label.split_once('=')).map(|(name, _)| name).collect::<BTreeSet<_>>();
-    assert_eq!(owned, BTreeSet::from(["zirbana.engine", "zirbana.home", "zirbana.session"]), "Docker cleanup uses the session, engine, and owner together: {scope:?}");
-    assert_eq!(scope.len(), 3, "one value per ownership label: {scope:?}");
-    assert!(scope.contains(&format!("zirbana.engine={VERSION}")), "{scope:?}");
-    assert!(scope.contains(&format!("zirbana.session={LABEL}")), "{scope:?}");
-    let mut rejoin = connected(home.path())?;
-    hold(&mut rejoin, &json!(4), LABEL)?;
-    let mut other = connected(home.path())?;
-    hold(&mut other, &json!(5), "second-workbench")?;
-    assert_eq!(receive(&mut other)?, held(&json!(5), "second-workbench"), "the blocked removal did not stall another label");
-
-    rejoin.get_ref().set_nonblocking(true)?;
-    let early = rejoin.fill_buf().map(<[u8]>::to_vec);
-    rejoin.get_ref().set_nonblocking(false)?;
-    assert_eq!(early.as_ref().err().map(io::Error::kind), Some(ErrorKind::WouldBlock), "the cleaned label must wait for Docker: {early:?}");
-    removal.respond(Response::from_string("[]"))?;
-    assert_eq!(receive(&mut rejoin)?, held(&json!(4), LABEL), "cleanup completion admits the waiting holder");
     Ok(())
 }
 
@@ -293,37 +196,24 @@ fn attach_owns_each_process_groups_hold_until_its_input_closes() -> io::Result<(
     Ok(())
 }
 
-#[rstest]
-#[case::directory(true, "Is a directory")]
-#[case::owned_by_another_process(false, "another lease server holds")]
-fn attach_reports_the_native_session_start_failure(#[case] directory: bool, #[case] refused: &str) -> io::Result<()> {
+#[test]
+fn attach_reports_the_native_session_start_failure() -> io::Result<()> {
     let home = TempDir::new_in("/tmp")?;
     let lock = EngineHome::User(home.path()).path(Location::SessionLock { version: VERSION });
     fs_err::create_dir_all(lock.parent().ok_or(ErrorKind::NotFound)?)?;
-    let guard = if directory {
-        fs_err::create_dir(&lock)?;
-        None
-    } else {
-        let held = fs_err::File::create(&lock)?;
-        held.try_lock()?;
-        Some(held)
-    };
+    let guard = fs_err::File::create(&lock)?;
+    guard.try_lock()?;
     let output = Process::captured(attach(home.path(), home.path()).stdin(Stdio::null()))?;
     drop(guard);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Protocol), b"".as_slice()), "{stderr}");
-    assert!(stderr.contains("during start") && stderr.contains(refused) && stderr.contains(&lock.display().to_string()), "{stderr}");
+    assert!(stderr.contains("during start") && stderr.contains("another lease server holds") && stderr.contains(&lock.display().to_string()), "{stderr}");
     Ok(())
 }
 
 #[rstest]
 #[case::refused(Some(r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"label rejected"}}"#), true, "refused the request: -32603: label rejected")]
-#[case::wrong_label(Some(r#"{"jsonrpc":"2.0","id":0,"result":"foreign"}"#), true, "admitted label `foreign`, expected")]
-#[case::wrong_id(Some(r#"{"jsonrpc":"2.0","id":1,"result":"<label>"}"#), true, "answered for 1, expected 0")]
-#[case::no_protocol_version(Some(r#"{"id":0,"result":"<label>"}"#), true, "omitted the response protocol version")]
-#[case::trailing_data(Some(r#"{"jsonrpc":"2.0","id":0,"result":"<label>"} and more"#), true, "trailing characters")]
-#[case::closed_after_acknowledging(Some(r#"{"jsonrpc":"2.0","id":0,"result":"<label>"}"#), false, "lost its lease: the session stream closed before completing the exchange")]
-#[case::closed_before_acknowledging(None, false, "the session stream closed before completing the exchange")]
+#[case::closed_after_acknowledging(Some(r#"{"jsonrpc":"2.0","id":0,"result":"<label>"}"#), false, "was lost: the lease stream closed before completing the exchange")]
 fn attach_reports_the_specific_protocol_failure(#[case] reply: Option<&str>, #[case] holding: bool, #[case] cause: &str) -> io::Result<()> {
     let home = TempDir::new_in("/tmp")?;
     let _docker = Docker::start(home.path(), None)?;

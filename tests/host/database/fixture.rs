@@ -18,8 +18,8 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 use zirbana::host::paths::{EngineHome, Location};
-use zirbana_docker::endpoint::Docker;
-use zirbana_docker::project::{Label, SessionHome, labelled};
+use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
+use zirbana_docker::{Docker, Label};
 use zirbana_leases::Client;
 use zirbana_placement::catalog::postgres::{EngineRole, POOLER, engine_role};
 
@@ -118,13 +118,12 @@ impl Attached {
     }
 }
 
-async fn listed(docker: &Docker, home: &SessionHome, label: &str) -> Result<BTreeMap<String, String>, bollard::errors::Error> {
-    let home = home.to_string();
-    let filters = Some([("label".to_owned(), vec![format!("{}={label}", Label::Session), format!("{}={home}", Label::Home)])].into());
-    let containers = docker.list_containers(Some(ListContainersOptions { all: true, filters, ..ListContainersOptions::default() })).await?;
+async fn listed(docker: &Docker, home: &str, label: &str) -> Result<BTreeMap<String, String>, bollard::errors::Error> {
+    let filters = Some([("label".to_owned(), vec![format!("{}={label}", NAMESPACE.key(Label::Session)), format!("{}={home}", NAMESPACE.key(Label::Home))])].into());
+    let containers = docker.api().list_containers(Some(ListContainersOptions { all: true, filters, ..ListContainersOptions::default() })).await?;
     Ok(containers
         .into_iter()
-        .filter(|row| labelled(row.labels.as_ref(), Label::Session) == Some(label) && labelled(row.labels.as_ref(), Label::Home) == Some(home.as_str()))
+        .filter(|row| labelled(row.labels.as_ref(), Label::Session) == Some(label) && labelled(row.labels.as_ref(), Label::Home) == Some(home))
         .filter_map(|row| row.names?.into_iter().next().zip(row.id))
         .map(|(name, id)| (name.trim_start_matches('/').to_owned(), id))
         .collect())
@@ -151,8 +150,8 @@ async fn presence(connection: &mut PgConnection, names: &Values) -> Result<(bool
 async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releases_the_server() -> Result<(), Box<dyn Error>> {
     let home = home()?;
     let docker = local_docker().await?;
-    let scope = SessionHome::new(EngineHome::User(home.path()))?;
-    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.to_string(), None);
+    let scope = home_identity(EngineHome::User(home.path()))?;
+    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
     let mut session = session(home.path()).await?;
     let app = tempfile::tempdir()?;
     fs_err::tokio::create_dir_all(app.path().join("sql")).await?;
@@ -262,8 +261,8 @@ await lines.next();
 ";
     let home = home()?;
     let docker = local_docker().await?;
-    let scope = SessionHome::new(EngineHome::User(home.path()))?;
-    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.to_string(), None);
+    let scope = home_identity(EngineHome::User(home.path()))?;
+    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
     let project = tempfile::tempdir()?;
     let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
     let source = root.join("sdks/typescript/zirbana");
@@ -335,8 +334,8 @@ await lines.next();
 async fn a_shared_fixture_replaces_its_missing_pooler_while_the_database_stays_live() -> Result<(), Box<dyn Error>> {
     let home = home()?;
     let docker = local_docker().await?;
-    let scope = SessionHome::new(EngineHome::User(home.path()))?;
-    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.to_string(), None);
+    let scope = home_identity(EngineHome::User(home.path()))?;
+    let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
     let mut session = session(home.path()).await?;
     let app = tempfile::tempdir()?;
     let (mut attached, label) = Attached::start(home.path(), app.path(), 0).await?;
@@ -351,7 +350,7 @@ async fn a_shared_fixture_replaces_its_missing_pooler_while_the_database_stays_l
     let before = listed(&docker, &scope, label.as_ref()).await?;
     let suffix = format!("-{POOLER}");
     let (pooler, removed_id) = before.iter().find(|(name, _)| name.ends_with(&suffix)).ok_or_else(|| io::Error::other("no pooler to remove"))?;
-    docker.remove_container(removed_id, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
+    docker.api().remove_container(removed_id, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
     let database = listed(&docker, &scope, label.as_ref()).await?;
     assert_eq!(database.len(), 1);
     assert_eq!(sqlx::query_as::<_, (i32, i64, i32)>(live).fetch_one(&mut previous).await?, original);

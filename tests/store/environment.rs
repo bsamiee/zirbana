@@ -13,7 +13,6 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana::decoding::read;
 use zirbana::errors::Refusal;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
@@ -22,10 +21,14 @@ use zirbana_state::errors::{JournalConflict, StateFailure, StateLocation};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::{Holder, Revision};
 
+use super::bucket::ann;
+
 // --- [RECOVERY] -------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
+    #[error(transparent)]
+    Time(#[from] jiff::Error),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
@@ -42,7 +45,7 @@ enum Failure {
 async fn reopening_after_controller_death_recovers_the_request_and_keeps_both_releases() -> Result<(), Failure> {
     const CONTROLLER: &str = "ZIRBANA_TEST_INTERRUPTED_ENVIRONMENT_STORE";
     const CASE: &str = concat!(module_path!(), "::reopening_after_controller_death_recovers_the_request_and_keeps_both_releases");
-    let holder: Holder = read(include_bytes!("../fixtures/store/lock.json"))?;
+    let holder = ann()?;
     let backend = Name::try_new("tools")?;
     let production = Name::try_new("production")?;
     let machine = "machine:web-1".parse::<Id<{ Kind::Machine }>>()?;
@@ -146,7 +149,7 @@ async fn reopening_after_controller_death_recovers_the_request_and_keeps_both_re
 
 #[tokio::test]
 async fn a_failed_archive_write_leaves_the_pending_release_available_for_retry() -> Result<(), Failure> {
-    let holder: Holder = read(include_bytes!("../fixtures/store/lock.json"))?;
+    let holder = ann()?;
     let directory = tempfile::tempdir()?;
     let production = Name::try_new("production")?;
     let store = ClaimStore::File { store: directory.path().to_owned(), backend: Name::try_new("tools")? };
