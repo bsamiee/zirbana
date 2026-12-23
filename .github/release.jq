@@ -40,29 +40,27 @@ def plan_emit($publish; $epoch):
 
 # --- [MANIFESTS]
 
-def platform_manifest($version; $engine):
-    {
-      name: "@\(.name)/cli-\($engine.os)-\($engine.cpu)",
-      $version,
-      description: "The \(.name) engine for \($engine.os) on \($engine.cpu)",
-      license,
-      repository,
-      os: [$engine.os],
-      cpu: [$engine.cpu],
-      files: [.name]
-    };
-
-def launcher_manifest($version; $platforms):
-    .exports[] |= sub("^\\./(?<entry>.+)\\.ts$"; "./dist/\(.entry).js")
+def package_manifests($version; $engines):
+    . as {$name, $license, $repository}
+    | ($engines | map({
+        rid,
+        platform: "\(.os)-\(.cpu)",
+        manifest: {
+          name: "@\($name)/cli-\(.os)-\(.cpu)",
+          $version,
+          description: "The \($name) engine for \(.os) on \(.cpu)",
+          $license,
+          $repository,
+          os: [.os],
+          cpu: [.cpu],
+          files: [$name]
+        }
+      })) as $platforms
+    | .exports[] |= sub("^\\./(?<entry>.+)\\.ts$"; "./dist/\(.entry).js")
     | . + {
         $version,
-        bin: {(.name): "dist/launcher.js"},
+        bin: {($name): "dist/launcher.js"},
         files: ["dist/**/*.js", "dist/**/*.d.ts"],
-        optionalDependencies: ($platforms | map({(.name): .version}) | add)
-      };
-
-def package_manifests($version; $engines):
-    . as $source
-    | [$engines[] | . as $engine | $source | platform_manifest($version; $engine)] as $platforms
-    | (launcher_manifest($version; $platforms) | tojson),
-      ([$engines, $platforms] | transpose[] | .[0].rid, "\(.[0].os)-\(.[0].cpu)", (.[1] | tojson));
+        optionalDependencies: ($platforms | map({(.manifest.name): $version}) | add)
+      }
+    | tojson, ($platforms[] | .rid, .platform, (.manifest | tojson));

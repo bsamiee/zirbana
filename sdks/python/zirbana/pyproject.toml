@@ -33,7 +33,6 @@ cache-keys = [
 [tool.maturin]
 bindings = "bin"
 profile = "dist"
-editable-profile = "dev"
 locked = true
 manifest-path = "../../../cli/Cargo.toml"
 python-source = "python"
