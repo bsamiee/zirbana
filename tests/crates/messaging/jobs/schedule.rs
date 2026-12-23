@@ -80,7 +80,7 @@ fn scheduled_slots_include_the_current_minute_and_keep_the_next_strictly_future(
     let parse = |instant: &str| instant.parse::<Timestamp>().map_err(std::io::Error::other);
     let from = parse(at)?;
     let next = following.map(parse).transpose()?;
-    assert_eq!((cron.newest(from), cron.following(from), cron.upcoming(from).next()), (Some(parse(previous)?), next, next), "`{expression}` from {at}");
+    assert_eq!((cron.newest(from), cron.following(from)), (Some(parse(previous)?), next), "`{expression}` from {at}");
     Ok(())
 }
 
@@ -119,9 +119,7 @@ fn zoned_occurrences_follow_fixed_and_interval_rules(#[case] expression: &str, #
     let parse = |instant: &str| instant.parse::<Timestamp>().map_err(std::io::Error::other);
     let after = parse(after)?;
     let [first_text, second_text] = expected;
-    let slots = [parse(first_text)?, parse(second_text)?];
-    assert_eq!(cron.upcoming(after).take(slots.len()).collect::<Vec<_>>(), slots, "schedule `{expression}` crosses the offset change");
-    let [first, second] = slots;
-    assert_eq!((cron.following(after), cron.following(first), cron.newest(first)), (Some(first), Some(second), Some(first)), "the iterator and point queries refer to the same instants");
+    let (first, second) = (parse(first_text)?, parse(second_text)?);
+    assert_eq!((cron.following(after), cron.following(first), cron.newest(first)), (Some(first), Some(second), Some(first)), "schedule `{expression}` crosses the offset change");
     Ok(())
 }

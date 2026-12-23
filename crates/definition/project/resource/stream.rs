@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::names::Key;
-use crate::quantities::Duration;
+use crate::quantities::{Duration, Size};
 use crate::resource::{RETENTION, database_reference, is_default_retention};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -20,6 +20,10 @@ pub struct Stream {
     #[schemars(with = "NonZero<u32>")]
     #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
     pub partition: Option<NonZero<u32>> = None,
+    #[schemars(description = "Bytes the stream keeps, past which its oldest partitions are dropped whole: no limit unless stated.")]
+    #[schemars(with = "Size")]
+    #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size> = None,
     #[schemars(description = "The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted.")]
     #[schemars(with = "Key", transform = database_reference())]
     #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize", skip_serializing_if = "Option::is_none")]

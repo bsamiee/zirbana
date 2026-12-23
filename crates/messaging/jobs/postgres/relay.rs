@@ -1,7 +1,5 @@
-use core::convert::identity;
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use futures::future::{BoxFuture, FutureExt};
@@ -11,17 +9,16 @@ use serde_json::value::RawValue;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{AssertSqlSafe, FromRow, PgPool};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::schema::Schema;
-use super::timed_out;
+use super::{REQUEST_LIMIT, bounded, received};
 use crate::errors::JobsError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -130,8 +127,8 @@ impl OutboxRelay {
                 (_, true) => Instant::now() + RETRY_INTERVAL,
                 (_, false) => upkeep,
             };
-            while let Ok(received) = timeout_at(until, listener.try_recv()).await {
-                let sent = received?.ok_or_else(|| sqlx::Error::Io(ErrorKind::ConnectionAborted.into()))?;
+            while let Ok(sent) = timeout_at(until, received(&mut *listener)).await {
+                let sent = sent?;
                 if sent.payload().is_empty() {
                     break;
                 }
@@ -160,11 +157,10 @@ impl OutboxRelay {
 
     async fn deliver(&self, source: &PgPool, destination: &Destination<'_>) -> ! {
         let (database, target) = (self.options.get_database(), destination.target.options.get_database());
-        let pool = destination.target.pool(1);
         let mut delays = backoff();
         loop {
             let started = Instant::now();
-            let Err(error) = self.follow(source, &pool, destination).await;
+            let Err(error) = self.follow(source, destination).await;
             if error.is_transient() {
                 tracing::warn!(database, target, %error, "Outbox delivery interrupted, retrying");
             } else {
@@ -175,8 +171,9 @@ impl OutboxRelay {
         }
     }
 
-    async fn follow(&self, source: &PgPool, pool: &PgPool, Destination { target: Self { schema, .. }, queues }: &Destination<'_>) -> Result<!, JobsError> {
-        let mut target = bounded(PgListener::connect_with(pool)).await?;
+    async fn follow(&self, source: &PgPool, Destination { target, queues }: &Destination<'_>) -> Result<!, JobsError> {
+        let schema = &target.schema;
+        let mut target = bounded(PgListener::connect_with(&target.pool(1))).await?;
         target.eager_reconnect(false);
         let defined = bounded(sqlx::query_scalar::<_, String>(schema.sql("SELECT jobs.channel('')")).fetch_one(&mut target)).await?;
         bounded(target.listen(&defined)).await?;
@@ -217,12 +214,10 @@ impl OutboxRelay {
             }
             tokio::select! {
                 _ = timeout_at(upkeep, sends.changed()) => {}
-                redefined = target.try_recv() => drop(redefined?.ok_or_else(|| sqlx::Error::Io(ErrorKind::ConnectionAborted.into()))?),
+                redefined = received(&mut target) => drop(redefined?),
             }
         }
     }
 }
 
 fn backoff() -> ExponentialBackoff { ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(REQUEST_LIMIT).with_jitter().without_max_times().build() }
-
-async fn bounded<T>(request: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, JobsError> { Ok(timeout(REQUEST_LIMIT, request).await.map_err(timed_out).and_then(identity)?) }

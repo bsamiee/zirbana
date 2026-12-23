@@ -16,7 +16,6 @@ use uuid::Uuid;
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
 use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, InitialPosition, JobStatus, Lease, NewJob, Replay, StreamOrigin};
-use crate::retry::Attempts;
 use crate::statistics::{ConsumerGroup, Queue, Snapshot};
 use crate::worker::driver::Store;
 use crate::worker::state_machine::{Disposition, LeaseStatus, Request, Response, Settlement};
@@ -377,7 +376,7 @@ impl QueueState {
 
     // --- [LEASES]
 
-    fn lease(&mut self, count: NonZero<u16>, now: Instant, wall: Timestamp, duration: Duration, attempts: Attempts, version: Option<&str>) -> (Vec<Envelope>, Option<Instant>) {
+    fn lease(&mut self, count: NonZero<u16>, now: Instant, wall: Timestamp, duration: Duration, attempts: NonZero<u32>, version: Option<&str>) -> (Vec<Envelope>, Option<Instant>) {
         self.delete_expired(now);
         if self.paused {
             return (Vec::new(), None);

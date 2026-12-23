@@ -5,7 +5,7 @@ use croner::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
 use jiff::fmt::temporal::{DateTimeParser, DateTimePrinter};
 use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Timestamp, ZonedDateTime};
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -89,28 +89,6 @@ impl Cron {
     }
 
     #[must_use]
-    pub fn expression(&self) -> &str { self.expression.as_str() }
-
-    #[must_use]
-    pub const fn zone(&self) -> &TimeZone { &self.zone }
-
-    #[must_use]
-    pub const fn dst_rule(&self) -> DstRule { self.dst }
-
-    #[must_use]
-    pub fn describe(&self) -> String { self.expression.describe() }
-
-    pub fn matches(&self, at: Timestamp) -> Result<bool, CronError> {
-        match self.expression.find_previous_occurrence(&at.to_zoned_datetime(self.zone.clone()), true) {
-            Ok(slot) => Ok((SignedDuration::ZERO..SignedDuration::from_secs(1)).contains(&at.duration_since(slot.timestamp()))),
-            Err(CronError::TimeSearchLimitExceeded) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn upcoming(&self, after: Timestamp) -> impl Iterator<Item = Timestamp> + '_ { self.expression.iter_after(after.to_zoned_datetime(self.zone.clone())).map(|slot| slot.timestamp()) }
-
-    #[must_use]
     pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.slot(at, |schedule, time| schedule.find_previous_occurrence(time, true)) }
 
     #[must_use]
@@ -125,7 +103,7 @@ impl Cron {
 
 impl Serialize for Cron {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let expression = self.expression();
+        let expression = self.expression.as_str();
         match (self.zone == TimeZone::UTC, self.dst) {
             (true, DstRule::SingleValue) => Expression::Utc(expression),
             _ => Expression::Zoned(Zoned { expression, zone: self.zone.clone(), dst: self.dst }),
@@ -157,7 +135,7 @@ impl<'de> Deserialize<'de> for Cron {
 
 impl fmt::Display for Cron {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.expression())?;
+        formatter.write_str(self.expression.as_str())?;
         if self.zone == TimeZone::UTC {
             return Ok(());
         }

@@ -12,7 +12,7 @@ use super::{Shutdown, WorkerConfig, WorkerEvent};
 use crate::duration::PositiveDuration;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, DeadLetterCause, Envelope, Lease, Outcome};
-use crate::retry::{Attempts, RetryPolicy};
+use crate::retry::RetryPolicy;
 use crate::schedule::{Cron, MissedTimes};
 use crate::workflow::{HandlerRequest, HandlerResponse, idempotency_key};
 
@@ -65,7 +65,7 @@ pub(crate) enum RequestKind {
 
 #[derive(Debug)]
 pub(crate) enum Request {
-    Lease { count: NonZero<u16>, duration: Duration, attempts: Attempts },
+    Lease { count: NonZero<u16>, duration: Duration, attempts: NonZero<u32> },
     Renew { at: Instant, leases: Vec<Lease>, duration: Duration },
     Settle { settlements: Vec<Settlement> },
     EnqueueScheduled { slot: Timestamp, first: bool },
@@ -294,9 +294,7 @@ impl WorkerState {
                 }
                 commands.push(Command::Respond { reply, result });
             }
-            Input::Changed => {
-                self.lease_again();
-            }
+            Input::Changed => self.lease_again(),
             Input::StoreResponded { request, result } => self.answered(request, result, commands),
             Input::ShutdownRequested(shutdown) => {
                 self.stopping.get_or_insert(self.now + shutdown.grace_period.get());
@@ -495,13 +493,10 @@ impl WorkerState {
                 self.schedule.iter_mut().for_each(|(_, known)| *known = Some(last).max(*known));
             }
             Err(failure) => {
-                let is_repeated = failure.is_transient() || failure.is_unconfirmed();
-                let wait = if kind == RequestKind::Lease && failure.is_unconfirmed() { self.lease } else { self.poll_interval };
-                self.retry_after.insert(kind, self.now + wait);
+                self.retry_after.insert(kind, self.now + self.poll_interval);
                 match kind {
-                    RequestKind::Settle if is_repeated => self.unsettled.extend(sent.into_values()),
+                    _ if failure.is_transient() || failure.is_unconfirmed() => self.unsettled.extend(sent.into_values()),
                     RequestKind::Settle => commands.extend(sent.into_values().filter_map(|settlement| self.finished(&settlement, Some(failure.clone())))),
-                    RequestKind::Lease | RequestKind::Renew | RequestKind::EnqueueScheduled if failure.is_transient() => {}
                     RequestKind::Lease | RequestKind::Renew | RequestKind::EnqueueScheduled => self.events.push_back(Err(failure)),
                 }
             }

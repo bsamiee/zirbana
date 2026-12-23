@@ -79,8 +79,8 @@ pub(crate) fn queue_definitions(queues: &BTreeSet<Work>, streams: &BTreeSet<Work
         .map(|(Work { name, home }, category)| {
             let stream = (category == ServiceKind::Stream).then(StreamStorage::default);
             let (stream, location, producers) = match home {
-                Home::Here { retention, partition, senders } => {
-                    let stream = stream.map(|storage| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), ..storage });
+                Home::Here { retention, partition, size, senders } => {
+                    let stream = stream.map(|storage| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), max_bytes: size.map(|size| size.0) });
                     let producers = senders.iter().map(|(owner, &replicas)| (spelled(owner, ServiceKind::RelationalDatabase), replicas)).collect::<Vec<_>>();
                     let retention = PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
                     (stream, QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)

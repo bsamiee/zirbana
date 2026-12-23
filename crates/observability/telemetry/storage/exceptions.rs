@@ -171,7 +171,7 @@ impl TelemetryStore {
         let batches = sqlx::query_as::<_, (i64, Text<Signal>, Vec<u8>)>("SELECT sequence, signal, payload FROM telemetry_batch WHERE sequence IN (SELECT value FROM json_each(?))")
             .bind(Json(holders))
             .fetch(&mut *snapshot)
-            .and_then(async |(sequence, Text(signal), payload)| Ok((sequence, Batch::decode(signal, Encoding::Protobuf, &payload).map_err(|source| sqlx::Error::Decode(source.into()))?)))
+            .and_then(async |(sequence, Text(signal), payload)| Ok((sequence, Batch::decode(signal, Encoding::Protobuf, &payload).map_err(sqlx::Error::Decode)?)))
             .try_collect::<BTreeMap<_, _>>()
             .await?;
         let records = rows.into_iter().filter_map(|row| row.event(&batches).transpose()).collect::<Result<Vec<_>, _>>()?;

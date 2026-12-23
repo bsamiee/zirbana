@@ -10,7 +10,7 @@ use zirbana::environment::Environment;
 use zirbana::errors::{InvalidValue, Refusal, Site, Subject, grouped, repeated};
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
-use zirbana::quantities::{Days, Duration};
+use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Id, Kind, Owner};
 use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
@@ -187,7 +187,7 @@ impl ShareKind {
             Self::Bucket(_) | Self::Prefix | Self::Identity(_) => None,
         };
         queues.into_iter().flatten().filter_map(|work| match &work.home {
-            Home::Here { retention: _, partition: _, senders } => Some((&work.name, senders)),
+            Home::Here { retention: _, partition: _, size: _, senders } => Some((&work.name, senders)),
             Home::There(_) => None,
         })
     }
@@ -208,7 +208,7 @@ pub struct Work {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Home {
-    Here { retention: Duration, partition: Option<NonZero<u32>>, senders: BTreeMap<Owner, usize> },
+    Here { retention: Duration, partition: Option<NonZero<u32>>, size: Option<Size>, senders: BTreeMap<Owner, usize> },
     There(Id<{ Kind::App }>),
 }
 
@@ -217,7 +217,7 @@ struct Posting<'app> {
     category: ServiceKind,
     request: Owner,
     database: Option<Owner>,
-    kept: Option<(Duration, Option<NonZero<u32>>)>,
+    kept: Option<(Duration, Option<NonZero<u32>>, Option<Size>)>,
     replicas: usize,
 }
 
@@ -436,10 +436,10 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     let requesting = |app: &App, key: &Key| Owner::App { app: app.id.clone(), key: key.clone() };
     let postings = needs.clone().filter_map(|(app, key, request, replicas)| {
         let (work, kept) = match request {
-            Request::Stream(stream) => (requesting(app, key), Some((stream.retention, stream.partition))),
-            Request::Queue(Queue::Private { retention, .. }) => (requesting(app, key), Some((*retention, None))),
+            Request::Stream(stream) => (requesting(app, key), Some((stream.retention, stream.partition, stream.size))),
+            Request::Queue(Queue::Private { retention, .. }) => (requesting(app, key), Some((*retention, None, None))),
             Request::Queue(Queue::Named { queue, .. }) => (Owner::Backend { name: queue.name.clone() }, None),
-            Request::Receive(Receive { queue, .. }) => (Owner::Backend { name: queue.name.clone() }, Some((queue.retention, None))),
+            Request::Receive(Receive { queue, .. }) => (Owner::Backend { name: queue.name.clone() }, Some((queue.retention, None, None))),
             Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Identity(_) | Request::Process(_) => return None,
         };
         let database = app.publishing_database(key).map(|selected| selected.map(|database| requesting(app, database)));
@@ -456,14 +456,14 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     });
     let mut databases = databases.collect::<BTreeMap<_, _>>();
     for (name, requests) in grouped::<_, _, Vec<_>>(postings) {
-        let Some((home, (retention, partition))) = requests.iter().find_map(|posting| Some((posting, posting.kept?))) else { continue };
+        let Some((home, (retention, partition, size))) = requests.iter().find_map(|posting| Some((posting, posting.kept?))) else { continue };
         let target = match home.category {
             ServiceKind::Stream => &home.request,
             _ => home.database.as_ref().unwrap_or(&home.request),
         };
         let senders = requests.iter().filter(|posting| posting.database.is_none() && posting.kept.is_none()).map(|posting| (posting.request.clone(), posting.replicas)).collect();
         let attached = databases.entry(target.clone()).or_insert_with(|| (empty(), home.replicas, home.category));
-        add_work(&mut attached.0, home.category, Work { name: name.clone(), home: Home::Here { retention, partition, senders } });
+        add_work(&mut attached.0, home.category, Work { name: name.clone(), home: Home::Here { retention, partition, size, senders } });
         let publishing = requests.iter().filter(|posting| posting.kept.is_none() || home.category == ServiceKind::Stream).filter_map(|posting| posting.database.as_ref());
         for source in publishing.filter(|&source| source != target).sorted_unstable().dedup() {
             databases.get_mut(source).into_iter().for_each(|(kind, ..)| add_work(kind, home.category, Work { name: name.clone(), home: Home::There(home.app.id.clone()) }));

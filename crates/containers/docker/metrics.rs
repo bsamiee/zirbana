@@ -11,7 +11,7 @@ use opentelemetry_semantic_conventions::metric::{
 };
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 
-use super::{ContainerState, Measurements, Observation, device};
+use crate::statistics::{ContainerState, Measurements, Observation, device};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

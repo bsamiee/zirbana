@@ -1,3 +1,5 @@
+// --- [TYPES] ---------------------------------------------------------------------------
+
 #[derive(Debug, thiserror::Error)]
 #[error("{setting} {reason}")]
 pub struct InvalidSetting {

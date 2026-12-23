@@ -1242,6 +1242,8 @@ export type Stream = {
     readonly partition?: number;
     /** How long an entry no group read is kept: 7 days unless stated. */
     readonly retention?: Duration;
+    /** Bytes the stream keeps, past which its oldest partitions are dropped whole: no limit unless stated. */
+    readonly size?: Size;
 };
 
 /** Wanted structure of a database: a folder of SQL in its app's folder, the hazards a change of it may carry and how long it waits for a lock. */

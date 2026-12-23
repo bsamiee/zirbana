@@ -164,23 +164,16 @@ fn step_decodes_a_result_of_null_apart_from_no_result() -> Result<(), serde_path
 }
 
 #[test]
-fn published_schema_advertises_the_retry_contract_and_shutdown_default() -> Result<(), Failed> {
+fn published_schema_advertises_the_retry_contract_and_shutdown_default() {
     let open = schemars::schema_for!(WorkerOptions);
     let stop = schemars::schema_for!(Shutdown);
     let retry = open.as_value().pointer("/properties/retry/default");
     let document = open.as_value();
     let dereference = |schema: &serde_json::Value| schema.get("$ref").and_then(serde_json::Value::as_str).and_then(|reference| document.pointer(reference.trim_start_matches('#')));
-    let attempts = document.pointer("/properties/retry").and_then(dereference).and_then(|inputs| inputs.pointer("/properties/attempts")).and_then(dereference);
+    let attempts = document.pointer("/properties/retry").and_then(dereference).and_then(|inputs| inputs.pointer("/properties/attempts"));
     assert_eq!(retry, Some(&serde_json::json!({"attempts":5,"cap":"PT5M","initial":"PT1S","jitter":false})), "SDKs can obtain the same retry defaults exposed by an omitted declaration");
-    assert_eq!(
-        (attempts.and_then(|schema| schema.get("minimum")).and_then(serde_json::Value::as_f64), attempts.and_then(|schema| schema.get("maximum")).and_then(serde_json::Value::as_f64),),
-        (Some(1.0), Some(f64::from(i32::MAX - 1))),
-        "the schema reserves one extra signed database attempt for exhaustion",
-    );
+    assert_eq!(attempts.and_then(|schema| schema.get("minimum")).and_then(serde_json::Value::as_f64), Some(1.0), "a job has at least one attempt");
     assert_eq!(stop.as_value().pointer("/properties/grace_period/default"), Some(&serde_json::json!("PT8S")), "the schema publishes the default shutdown grace");
-    let limit = decoded::<WorkerOptions>(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483646}}"#)?;
-    assert_eq!(limit.retry.attempts.get(), (i32::MAX - 1).cast_unsigned(), "the decoder accepts the top of the advertised range");
-    Ok(())
 }
 
 #[rstest]
@@ -207,13 +200,7 @@ fn published_schema_advertises_the_retry_contract_and_shutdown_default() -> Resu
     &["retry", "backoff"],
     "unknown field",
 )]
-#[case::opening_of_no_attempts(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":0}}"#, refused::<WorkerOptions>, &["retry", "attempts"], "attempts lie outside")]
-#[case::opening_of_attempts_past_the_most(
-    r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483647}}"#,
-    refused::<WorkerOptions>,
-    &["retry", "attempts"],
-    "attempts lie outside",
-)]
+#[case::opening_of_no_attempts(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":0}}"#, refused::<WorkerOptions>, &["retry", "attempts"], "expected a nonzero u32")]
 #[case::opening_timed_out_after_no_time(r#"{"source":{"queue":{"store":"memory"}},"timeout":"0s"}"#, refused::<WorkerOptions>, &["timeout"], "is not above zero")]
 #[case::opening_timed_out_below_zero(r#"{"source":{"queue":{"store":"memory"}},"timeout":"-1ns"}"#, refused::<WorkerOptions>, &["timeout"], "is not above zero")]
 #[case::opening_timed_out_by_a_part_of_a_microsecond(

@@ -4,10 +4,7 @@ declare
 begin
     select * into met from jobs.workflow_step o where o.job = got.id and o.position = got.replayed + 1;
     if found and (met.kind <> find_step.kind or met.name <> find_step.name) then
-        raise exception 'job % meets % %, where its run recorded % %', got.id, find_step.kind, find_step.name, met.kind, met.name
-            using errcode = 'JB004',
-                  detail = jsonb_build_object('recorded', jsonb_build_object('kind', met.kind, 'name', met.name),
-                                              'met', jsonb_build_object('kind', find_step.kind, 'name', find_step.name))::text;
+        raise exception 'job % meets % %, where its run recorded % %', got.id, find_step.kind, find_step.name, met.kind, met.name using errcode = 'JB004';
     end if;
     return met;
 end $$;
@@ -21,8 +18,9 @@ create or replace function jobs.record_step(got jobs.job, kind jobs.operation_ki
     update jobs.job j set replayed = j.replayed + 1 where j.id = record_step.got.id and record_step.result is not null;
 $$;
 
-create or replace function jobs.suspend_workflow(job uuid, due timestamptz) returns void language sql as $$
-    update jobs.job j set visible_at = greatest(suspend_workflow.due, jobs.visible_after(null)), delivery = null, lease_until = null, attempt = j.attempt - 1 where j.id = suspend_workflow.job
+create or replace function jobs.suspend_workflow(got jobs.job, due timestamptz) returns void language sql as $$
+    update jobs.job j set visible_at = greatest(suspend_workflow.due, jobs.visible_after(null)), delivery = null, lease_until = null, attempt = j.attempt - 1 where j.id = suspend_workflow.got.id;
+    select jobs.notify_workers(suspend_workflow.got.queue) where suspend_workflow.due < suspend_workflow.got.visible_at;
 $$;
 
 create or replace function jobs.step(id uuid, delivery uuid, name text, result jsonb) returns jsonb language plpgsql as $$
@@ -55,7 +53,7 @@ begin
         return true;
     end if;
     perform jobs.record_step(got, 'sleep', 'sleep', due, null);
-    perform jobs.suspend_workflow(sleep.id, due);
+    perform jobs.suspend_workflow(got, due);
     return false;
 end $$;
 
@@ -85,7 +83,7 @@ begin
                     when due <= clock_timestamp() then to_jsonb('timeout'::text) end;
     perform jobs.record_step(got, 'wait', wait.name, due, outcome);
     if outcome is null then
-        perform jobs.suspend_workflow(wait.id, due);
+        perform jobs.suspend_workflow(got, due);
     end if;
     return outcome;
 end $$;

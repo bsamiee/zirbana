@@ -80,7 +80,7 @@ export default project('studio', {
 |  [03]   | `bucket({ public, expires, lock })`                                                         | Object storage with its own key                                       |
 |  [04]   | `cache()`, `keyValue()`                                                                     | Evictable cache, durable key-value store                              |
 |  [05]   | `queue()`, `receive(queue)`                                                                 | Leased jobs sent inside the app's transaction                         |
-|  [06]   | `stream({ retention })`, `changes(db)`                                                      | Retained log, committed row changes                                   |
+|  [06]   | `stream({ retention, size })`, `changes(db)`                                                | Retained log, committed row changes                                   |
 |  [07]   | `search({ indexes })`                                                                       | Text and vector index with rebuild and swap                           |
 |  [08]   | `identity({ callback })`                                                                    | Sign-in client at the environment's directory                         |
 |  [09]   | `authorization({ model })`                                                                  | Relationship store and model                                          |

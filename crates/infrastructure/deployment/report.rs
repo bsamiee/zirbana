@@ -596,7 +596,7 @@ fn owned(share: &Share, postgres: bool) -> Owned {
             }
             let work = |Work { name, home }: &Work| {
                 let home = match home {
-                    Home::Here { retention, partition: _, senders } => Destination::Stored { retention: *retention, senders: senders.keys().map(ToString::to_string).collect() },
+                    Home::Here { retention, partition: _, size: _, senders } => Destination::Stored { retention: *retention, senders: senders.keys().map(ToString::to_string).collect() },
                     Home::There(app) => Destination::Forwarded { receiver: app.name().clone() },
                 };
                 WorkHome { name: name.to_string(), home }

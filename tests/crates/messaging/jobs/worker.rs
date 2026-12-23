@@ -9,8 +9,7 @@ use rstest::rstest;
 use tokio::sync::Notify;
 use tokio::time::{self, Instant};
 use zirbana_jobs::{
-    Attempts, Cancellation, CancellationReason, DeadLetterCause, HandlerRequest, JobsError, Lease, MemoryQueue, NewJob, Outcome, Poll, PositiveDuration, RetryPolicy, Shutdown, Worker, WorkerConfig,
-    WorkerEvent,
+    Cancellation, CancellationReason, DeadLetterCause, HandlerRequest, JobsError, Lease, MemoryQueue, NewJob, Outcome, Poll, PositiveDuration, RetryPolicy, Shutdown, Worker, WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Failed, ONE, completed, work};
 
@@ -44,7 +43,7 @@ async fn implicit_retry_doubles_until_the_cap_and_explicit_delay_can_exceed_it()
     let start = Instant::now();
     let queue = MemoryQueue::new(PositiveDuration::week());
     let worker = queue.worker(WorkerConfig {
-        retry: RetryPolicy { cap: const { PositiveDuration::new(Duration::from_secs(2)).unwrap() }, attempts: const { Attempts::new(70).unwrap() }, ..RetryPolicy::default() },
+        retry: RetryPolicy { cap: const { PositiveDuration::new(Duration::from_secs(2)).unwrap() }, attempts: const { NonZero::new(70).unwrap() }, ..RetryPolicy::default() },
         ..WorkerConfig::default()
     });
     let id = queue.send(NewJob::new(&73)?);
@@ -121,7 +120,7 @@ async fn repeated_lease_expiry_buries_exhausted_work_and_allows_the_next_job() -
     let worker_config = WorkerConfig {
         timeout: PositiveDuration::new(timeout),
         lease: PositiveDuration::new(lease).unwrap_or(PositiveDuration::MAX),
-        retry: RetryPolicy { attempts: const { Attempts::new(2).unwrap() }, ..RetryPolicy::default() },
+        retry: RetryPolicy { attempts: const { NonZero::new(2).unwrap() }, ..RetryPolicy::default() },
         ..WorkerConfig::default()
     };
     let queue = MemoryQueue::new(PositiveDuration::week());

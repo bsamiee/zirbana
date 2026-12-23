@@ -207,14 +207,14 @@ $$;
 
 create or replace function jobs.cancel(name text, id uuid) returns boolean language plpgsql as $$
 declare
-    ordered boolean;
+    unblocked boolean;
 begin
     update jobs.job j set state = 'done', cancelled = true, finished_at = clock_timestamp(), delivery = null, lease_until = null
-        where j.queue = cancel.name and j.id = cancel.id and j.state = 'waiting' returning j.ordering_key is not null into ordered;
-    if ordered then
+        where j.queue = cancel.name and j.id = cancel.id and j.state = 'waiting' returning jobs.unblocks(j) into unblocked;
+    if unblocked then
         perform jobs.notify_workers(cancel.name);
     end if;
-    return ordered is not null;
+    return unblocked is not null;
 end $$;
 
 create or replace function jobs.renew(ids uuid[], deliveries uuid[], lease interval) returns setof jobs.lease_status language plpgsql as $$
@@ -244,7 +244,7 @@ begin
                      from unlocked f join asked a on a.id = f.id and a.delivery = f.delivery
                      where f.lease_until > clock_timestamp() order by f.id, f.delivery, a.n),
          removed as (delete from jobs.job j using decided d where j.id = d.id and d.disposition = 'done' and j.stream_group <> ''
-                     returning j.id, d.delivery, d.requested, d.delay, j.queue, j.ordering_key is not null as unblocks),
+                     returning j.id, d.delivery, d.requested, d.delay, j.queue, jobs.unblocks(j) as unblocks),
          moved as (update jobs.job j
                    set state = case when d.disposition = 'done' then 'done' when d.disposition in ('retry', 'release') then 'waiting' else 'dead' end::jobs.job_state,
                        attempt = j.attempt - case when d.disposition = 'release' then 1 else 0 end,
@@ -253,7 +253,7 @@ begin
                        dead_cause = case when d.disposition not in ('done', 'retry', 'release') then d.disposition::jobs.dead_letter_cause end,
                        delivery = null, lease_until = null
                    from decided d where j.id = d.id and not (d.disposition = 'done' and j.stream_group <> '')
-                   returning j.id, d.delivery, d.requested, d.delay, j.queue, j.state = 'waiting' or j.ordering_key is not null as unblocks),
+                   returning j.id, d.delivery, d.requested, d.delay, j.queue, j.state = 'waiting' or jobs.unblocks(j) as unblocks),
          ended as (select * from removed union all select * from moved),
          woken as (select jobs.notify_workers(w.queue) from (select distinct e.queue from ended e where e.unblocks) w),
          recorded as (insert into jobs.attempt_result (job, delivery, disposition, delay)
@@ -286,9 +286,10 @@ begin
         raise exception 'job % completes having replayed % of its % recorded operations', complete.id, got.replayed, recorded using errcode = 'JB004';
     end if;
     perform jobs.set_operation_context(complete.id, 0);
+    delete from jobs.job j where j.id = complete.id and j.stream_group <> '';
     update jobs.job j set state = 'done', finished_at = clock_timestamp(), delivery = null, lease_until = null where j.id = complete.id;
     insert into jobs.attempt_result (job, delivery, disposition) values (complete.id, complete.delivery, 'done');
-    if got.ordering_key is not null then
+    if jobs.unblocks(got) then
         perform jobs.notify_workers(got.queue);
     end if;
     return true;

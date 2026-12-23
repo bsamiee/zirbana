@@ -1,6 +1,3 @@
-#[cfg(feature = "opentelemetry")]
-mod metrics;
-
 use core::fmt;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -243,7 +240,7 @@ impl fmt::Display for Observation {
     }
 }
 
-fn device(row: &ContainerBlkioStatEntry) -> Option<String> { Some(format!("{}:{}", row.major?, row.minor?)) }
+pub(crate) fn device(row: &ContainerBlkioStatEntry) -> Option<String> { Some(format!("{}:{}", row.major?, row.minor?)) }
 
 fn fact<T: fmt::Display>(before: &str, value: Option<T>, after: &str) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{before}{value}{after}"))) }
 

@@ -7,6 +7,8 @@ pub mod devices;
 mod errors;
 pub mod expiry;
 pub mod images;
+#[cfg(feature = "opentelemetry")]
+mod metrics;
 pub mod networks;
 pub mod projects;
 pub mod statistics;

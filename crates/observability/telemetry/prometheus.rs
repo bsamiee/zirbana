@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -28,14 +29,10 @@ use crate::signals::{Batch, instrumentation_scope, unix_nanos};
 pub enum ScrapeError {
     #[error("request Prometheus exposition")]
     Http(#[from] reqwest::Error),
-    #[error("Prometheus endpoint returned an unsupported content type {0:?}")]
-    Media(HeaderValue),
     #[error("Prometheus exposition exceeded {0} bytes")]
     Size(u64),
     #[error("decode Prometheus exposition")]
-    Parse(#[from] prometheus_scraper::ParseError),
-    #[error("Prometheus metric {name} holds {held}")]
-    Metric { name: String, held: &'static str },
+    Exposition(#[source] Box<dyn Error + Send + Sync>),
 }
 
 #[derive(Default)]
@@ -72,14 +69,14 @@ fn exposition_format(header: &HeaderValue) -> Result<Format, ScrapeError> {
         "application/openmetrics-text" => Ok(Format::Text(TextFormat::OpenMetrics)),
         "text/plain" => Ok(Format::Text(TextFormat::Prometheus)),
         "application/vnd.google.protobuf" => Ok(Format::Protobuf),
-        _ => Err(ScrapeError::Media(header.clone())),
+        _ => Err(ScrapeError::Exposition(format!("unsupported content type {header:?}").into())),
     }
 }
 
 fn convert(exposition: &[u8], format: Format, received: u64) -> Result<Vec<ScopeMetrics>, ScrapeError> {
     let mut scopes = BTreeMap::<_, Vec<Metric>>::new();
     for family in parse_payload(exposition, format) {
-        let owned::MetricFamily { name, help, unit, r#type, metric } = family.map(MetricFamily::into_owned)?;
+        let owned::MetricFamily { name, help, unit, r#type, metric } = family.map(MetricFamily::into_owned).map_err(|source| ScrapeError::Exposition(source.into()))?;
         let mut groups = BTreeMap::<_, Points>::new();
         for mut sample in metric {
             let labels = match &mut sample.value {
@@ -87,7 +84,7 @@ fn convert(exposition: &[u8], format: Format, received: u64) -> Result<Vec<Scope
                 _ => &mut sample.label,
             };
             let scope = labels.extract_if(.., |label| label.name.starts_with("otel_scope_")).map(|label| (label.name, label.value)).collect::<BTreeMap<_, _>>();
-            groups.entry(scope).or_default().add(sample, &name, received).map_err(|held| ScrapeError::Metric { name: name.clone(), held })?;
+            groups.entry(scope).or_default().add(sample, &name, received).map_err(|held| ScrapeError::Exposition(format!("metric {name} holds {held}").into()))?;
         }
         let described = Metric {
             name,

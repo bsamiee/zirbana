@@ -2,7 +2,7 @@ use core::num::NonZero;
 use core::time::Duration;
 
 use md5::{Digest, Md5};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::duration::PositiveDuration;
 
@@ -12,7 +12,7 @@ use crate::duration::PositiveDuration;
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryPolicy {
-    pub attempts: Attempts = const { Attempts::new(5).unwrap() },
+    pub attempts: NonZero<u32> = const { NonZero::new(5).unwrap() },
     pub cap: PositiveDuration = const { PositiveDuration::new(Duration::from_mins(5)).unwrap() },
     pub initial: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
     pub jitter: bool,
@@ -32,33 +32,5 @@ impl RetryPolicy {
             ceiling
         };
         Duration::from_micros(u64::try_from(chosen).unwrap_or(u64::MAX))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[serde(transparent)]
-pub struct Attempts(#[cfg_attr(feature = "bindings", schemars(range(min = 1, max = Attempts::MOST)))] u32);
-
-impl Attempts {
-    const MOST: u32 = i32::MAX.cast_unsigned() - 1;
-
-    #[must_use]
-    pub const fn new(count: u32) -> Option<Self> {
-        match count {
-            1..=Self::MOST => Some(Self(count)),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u32 { self.0 }
-}
-
-impl<'de> Deserialize<'de> for Attempts {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        let count = u32::deserialize(deserializer)?;
-        Self::new(count).ok_or_else(|| serde::de::Error::custom(format_args!("{count} attempts lie outside 1 to {}", Self::MOST)))
     }
 }

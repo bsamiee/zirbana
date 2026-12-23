@@ -9,11 +9,11 @@ use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sqlx::postgres::PgBindIterExt;
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, FromRow, PgConnection};
-use tokio::time::{Instant, timeout, timeout_at};
+use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use super::{Postgres, commit_within, timed_out};
+use super::{Postgres, commit_within, is_unanswered, timed_out};
 use crate::errors::JobsError;
 use crate::job::{DeadLetterCause, Envelope, InitialPosition, Lease};
 use crate::worker::WorkerConfig;
@@ -82,7 +82,7 @@ impl QueueConsumer {
 
     async fn answer(&self, request: Request) -> Result<Response, JobsError> {
         match request {
-            Request::Lease { count, duration, attempts } => self.lease(count, duration, attempts.get()).await,
+            Request::Lease { count, duration, attempts } => self.lease(count, duration, attempts).await,
             Request::Renew { at, leases, duration } => {
                 let (ids, deliveries) = leases.iter().map(lease_ids).collect::<Result<(Vec<_>, Vec<_>), _>>()?;
                 let renewing = sqlx::query_scalar::<_, LeaseStatus>(self.postgres.schema().sql("SELECT jobs.renew($1, $2, $3)::text")).bind(ids).bind(deliveries).bind(duration);
@@ -107,13 +107,13 @@ impl QueueConsumer {
         }
     }
 
-    async fn lease(&self, count: NonZero<u16>, duration: Duration, attempts: u32) -> Result<Response, JobsError> {
+    async fn lease(&self, count: NonZero<u16>, duration: Duration, attempts: NonZero<u32>) -> Result<Response, JobsError> {
         let (schema, Target { name, group, version }) = (self.postgres.schema(), &self.target);
         let leasing = sqlx::query_as::<_, Leased>(schema.sql(match group {
             None => "SELECT * FROM jobs.lease($1, $2, $3, $4, $5)",
             Some(_) => "SELECT * FROM jobs.lease_records($1, $6, $2, $3, $4, $5, $7, $8)",
         }));
-        let leasing = leasing.bind(name).bind(attempts.cast_signed()).bind(NonZero::<i32>::from(count)).bind(duration).bind(version.as_deref());
+        let leasing = leasing.bind(name).bind(i32::try_from(attempts.get()).unwrap_or(i32::MAX)).bind(NonZero::<i32>::from(count)).bind(duration).bind(version.as_deref());
         let leasing = match group {
             None => leasing,
             Some((group, from)) => {
@@ -143,10 +143,20 @@ impl QueueConsumer {
         let (lock, statement) = (millis(self.poll_interval.min(self.lease / 4)), millis(self.lease / 2));
         let begin = AssertSqlSafe(format!("BEGIN; SET LOCAL lock_timeout = '{lock}ms'; SET LOCAL statement_timeout = '{statement}ms'"));
         let until = Instant::now() + self.lease;
-        let mut transaction = timeout(self.lease, self.postgres.pool().begin_with(begin)).await.map_err(timed_out)??;
-        let answered = timeout_at(until, call(&mut transaction)).await.map_err(timed_out)??;
-        commit_within(transaction, until.saturating_duration_since(Instant::now())).await?;
-        Ok(answered)
+        let mut connection = timeout_at(until, self.postgres.pool().acquire()).await.map_err(timed_out)??;
+        let answer = async {
+            let mut transaction = timeout_at(until, connection.begin_with(begin)).await.map_err(timed_out)??;
+            let answered = timeout_at(until, call(&mut transaction)).await.map_err(timed_out)??;
+            commit_within(transaction, until.saturating_duration_since(Instant::now())).await?;
+            Ok(answered)
+        };
+        let answer = answer.await;
+        if let Err(JobsError::Store { source, .. } | JobsError::CommitUnknown { source }) = &answer
+            && is_unanswered(source)
+        {
+            connection.close_on_drop();
+        }
+        answer
     }
 }
 

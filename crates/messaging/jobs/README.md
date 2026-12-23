@@ -51,6 +51,7 @@ async fn send_receipts(shutdown: impl Future<Output = ()>) -> Result<(), JobsErr
 - Workers opening one group share its records. Records with one key are handled in order, others side by side
 - Failing records hold back their key alone, until they succeed or become dead letters
 - `seek` moves a group with no record in hand
+- `delete_group` removes a group with its waiting records and dead letters
 
 ## [04]-[POSTGRESQL]
 

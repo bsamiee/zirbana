@@ -1,3 +1,5 @@
+use core::error::Error;
+
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
@@ -28,7 +30,7 @@ macro_rules! signals {
             #[must_use]
             pub const fn signal(&self) -> Signal { match self { $(Self::$signal(_) => Signal::$signal),+ } }
 
-            pub fn decode(signal: Signal, encoding: Encoding, bytes: &[u8]) -> Result<Self, DecodeError> {
+            pub fn decode(signal: Signal, encoding: Encoding, bytes: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
                 match (signal, encoding) {
                     $((Signal::$signal, Encoding::Protobuf) => Ok(Self::$signal(Message::decode(bytes)?)),
                     (Signal::$signal, Encoding::Json) => Ok(Self::$signal(decode_json(bytes)?)),)+
@@ -100,14 +102,6 @@ impl Encoding {
 
     #[must_use]
     pub const fn content_type(self) -> &'static str { self.into_str() }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum DecodeError {
-    #[error(transparent)]
-    Protobuf(#[from] prost::DecodeError),
-    #[error(transparent)]
-    Json(#[from] serde_path_to_error::Error<serde_json::Error>),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

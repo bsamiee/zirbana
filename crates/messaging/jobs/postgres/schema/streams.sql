@@ -86,7 +86,10 @@ create or replace function jobs.clear_group(stream text, group_name text) return
 begin
     perform jobs.require_local_queue(clear_group.stream, true);
     perform from jobs.consumer_group g where g.stream = clear_group.stream and g.name = clear_group.group_name for update;
-    if not found or exists (select from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting' and j.lease_until > clock_timestamp()) then
+    if not found or (select count(*) from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting')
+                  > (with idle as (select from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting'
+                                   and (j.lease_until is null or j.lease_until <= clock_timestamp()) for update skip locked)
+                     select count(*) from idle) then
         return false;
     end if;
     delete from jobs.job j where j.queue = clear_group.stream and j.stream_group = clear_group.group_name and j.state = 'waiting';
@@ -108,6 +111,7 @@ begin
     if not jobs.clear_group(delete_group.stream, delete_group.group_name) then
         return false;
     end if;
+    delete from jobs.job j where j.queue = delete_group.stream and j.stream_group = delete_group.group_name;
     delete from jobs.consumer_group g where g.stream = delete_group.stream and g.name = delete_group.group_name;
     return true;
 end $$;

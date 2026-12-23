@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::time::timeout;
 use zirbana_jobs::{
-    Attempts, CancellationReason, Completion, Cron, DeadLetterCause, ErrorCode, HandlerRequest, HandlerResponse, JobsError, Lease, MissedTimes, NewJob, Operation, OperationKind, Outcome, Poll,
+    CancellationReason, Completion, Cron, DeadLetterCause, ErrorCode, HandlerRequest, HandlerResponse, JobsError, Lease, MissedTimes, NewJob, Operation, OperationKind, Outcome, Poll,
     PositiveDuration, Replay, RetryPolicy, Shutdown, SignalResult, Worker, WorkerConfig, WorkerEvent,
 };
 
@@ -138,7 +138,7 @@ async fn completion_fence(store: &impl Store) -> Result<(), Failed> {
 }
 
 async fn retry_budget(store: &impl Store) -> Result<(), Failed> {
-    let worker = store.worker(WorkerConfig { retry: RetryPolicy { attempts: const { Attempts::new(2).unwrap() }, ..RetryPolicy::default() }, ..WorkerConfig::default() });
+    let worker = store.worker(WorkerConfig { retry: RetryPolicy { attempts: const { NonZero::new(2).unwrap() }, ..RetryPolicy::default() }, ..WorkerConfig::default() });
     let id = store.send(NewJob::new(&73)?.with_header("tenant".to_owned(), "media".to_owned()).with_header("dead".to_owned(), "supplied".to_owned())).await?;
     let retry = Outcome::Retry { delay: None };
     let first = work(&worker).await?;
@@ -291,7 +291,7 @@ async fn graceful_shutdown(store: &impl Store) -> Result<(), Failed> {
 }
 
 async fn dead_letter_replay(store: &impl Store) -> Result<(), Failed> {
-    let worker = store.worker(WorkerConfig { retry: RetryPolicy { attempts: const { Attempts::new(1).unwrap() }, ..RetryPolicy::default() }, ..WorkerConfig::default() });
+    let worker = store.worker(WorkerConfig { retry: RetryPolicy { attempts: const { NonZero::new(1).unwrap() }, ..RetryPolicy::default() }, ..WorkerConfig::default() });
     let key = "invoice:73";
     let id = store.send(NewJob::new(&"invoice 73")?.with_key(key.to_owned()).with_header("tenant".to_owned(), "media".to_owned())).await?;
     let first = work(&worker).await?;

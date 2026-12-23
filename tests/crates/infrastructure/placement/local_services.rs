@@ -84,7 +84,7 @@ fn holding(held: Result<Share, InvalidValue>, rows: impl IntoIterator<Item = Res
 }
 
 fn homed(name: Result<Owner, InvalidValue>, stream: bool) -> Result<(bool, Work), InvalidValue> {
-    Ok((stream, Work { name: name?, home: Home::Here { retention: Duration::from_secs(const { NonZero::new(604_800).unwrap() }), partition: None, senders: BTreeMap::new() } }))
+    Ok((stream, Work { name: name?, home: Home::Here { retention: Duration::from_secs(const { NonZero::new(604_800).unwrap() }), partition: None, size: None, senders: BTreeMap::new() } }))
 }
 
 fn sent(name: Result<Owner, InvalidValue>, stream: bool, receiver: &str) -> Result<(bool, Work), InvalidValue> {

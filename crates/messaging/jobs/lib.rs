@@ -21,7 +21,7 @@ pub use job::{Cancellation, CancellationReason, Completion, DeadLetter, DeadLett
 pub use memory::{MemoryQueue, MemoryStream};
 #[cfg(feature = "postgres")]
 pub use postgres::Postgres;
-pub use retry::{Attempts, RetryPolicy};
+pub use retry::RetryPolicy;
 pub use schedule::{Cron, DstRule, MissedTimes, ScheduleError};
 pub use worker::{Poll, Shutdown, Worker, WorkerConfig, WorkerEvent};
 pub use workflow::{Delivery, HandlerRequest, HandlerResponse, Operation, OperationKind, SignalResult};
