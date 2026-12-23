@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from types import EllipsisType
 from typing import Literal, NewType, NotRequired, ReadOnly, TypedDict, cast, overload
 from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
-import zirbana.values
+import zirbana._values
 
 __all__ = ["Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsObjectStorage", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackblazeB2", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanSpaces", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "Form", "FormAwsObjectStorage", "FormAwsRds", "FormAzureFlexibleServer", "FormDigitaloceanPostgres", "FormDigitaloceanSpaces", "FormGoogleCloudSql", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineId", "MachineImage", "Member", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "Objects", "Once", "OtlpProtocol", "Override", "Package", "Part", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "Seed", "SeedTarget", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "ssh_agent", "ssh_certificate", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
 
@@ -58,7 +58,7 @@ class App(TypedDict):
     """Identity of this app: `app:` and the name its writer chose."""
     needs: NotRequired[Mapping[str, Request]]
     """Each share of a part this app requests, under the key its code reads it by."""
-    processes: NotRequired[ReadOnly[Mapping[str, zirbana.values.Row[ProcessReference]]]]
+    processes: NotRequired[ReadOnly[Mapping[str, zirbana._values.Row[ProcessReference]]]]
     """Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print."""
     settings: NotRequired[Mapping[str, Setting]]
     """Each setting this app reads, under its key."""
@@ -1384,7 +1384,7 @@ type StorageDisposition = Literal["retain", "delete"]
 
 type _StreamFrom = str | RequestPostgres
 type _StreamRetention = Duration
-Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "partition": NotRequired[int], "retention": NotRequired[_StreamRetention]})
+Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "partition": NotRequired[int], "retention": NotRequired[_StreamRetention], "size": NotRequired[Size]})
 """A stream with separate retained history and an optional transactional publishing database."""
 
 class Structure(TypedDict):
@@ -1490,24 +1490,24 @@ class ZoneExternalZoneFields(TypedDict):
     """The identity of the zone, including its domain."""
 
 def acme(email: str, /, *, directory: Endpoint | None | EllipsisType = ...) -> Acme:
-    return zirbana.values.written({"email": email, **({"directory": directory} if not (isinstance(directory, EllipsisType)) else {})})
+    return zirbana._values.written({"email": email, **({"directory": directory} if not (isinstance(directory, EllipsisType)) else {})})
 
 def allocate_address(family: AddressFamily, /) -> AddressSourceAllocateAddress:
-    return zirbana.values.written({"allocateAddress": {"family": family}})
+    return zirbana._values.written({"allocateAddress": {"family": family}})
 
 def adopt_address(id: str, /) -> AddressSourceAdoptAddress:
-    return zirbana.values.written({"adoptAddress": {"id": id}})
+    return zirbana._values.written({"adoptAddress": {"id": id}})
 
 class AppProcesses(App):
-    processes: ReadOnly[Mapping[str, zirbana.values.Row[ProcessReference]]]
+    processes: ReadOnly[Mapping[str, zirbana._values.Row[ProcessReference]]]
 
 @overload
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana.values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process], settings: Mapping[str, Setting] | None = None) -> AppProcesses:
+def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process], settings: Mapping[str, Setting] | None = None) -> AppProcesses:
     ...
 @overload
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana.values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
+def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     ...
-def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana.values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
+def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana._values.Row[ProcessReference]] | None = None, processes: Mapping[str, Process] | None = None, settings: Mapping[str, Setting] | None = None) -> App:
     """An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
 
     Args:
@@ -1517,19 +1517,19 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request | zirbana.v
         processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
         settings: Each setting this app reads, under its key.
     """
-    return zirbana.values.written({"id": AppId(zirbana.values.named("app", name, "app", "name")), "source": zirbana.values.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"needs": zirbana.values.keyed(zirbana.values.project(needs), needs, [[None, "stream", "from"], [None, "queue", "database"], [None, "queue", "from"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"], [None, "receive", "queue", "queue", "from"]])} if not (needs is None) else {}), **({"processes": cast(Mapping[str, zirbana.values.Row[ProcessReference]], zirbana.values.attach(zirbana.values.keyed(processes, needs, [[None, "once", "seed", "database"]]), lambda key: {"app": AppId(zirbana.values.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if not (processes is None) else {}), **({"settings": settings} if not (settings is None) else {})})
+    return zirbana._values.written({"id": AppId(zirbana._values.named("app", name, "app", "name")), "source": zirbana._values.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), **({"needs": zirbana._values.keyed(zirbana._values.project(needs), needs, [[None, "stream", "from"], [None, "queue", "database"], [None, "queue", "from"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"], [None, "receive", "queue", "queue", "from"]])} if not (needs is None) else {}), **({"processes": cast(Mapping[str, zirbana._values.Row[ProcessReference]], zirbana._values.attach(zirbana._values.keyed(processes, needs, [[None, "once", "seed", "database"]]), lambda key: {"app": AppId(zirbana._values.named("app", name, "app", "name")), "process": key}, "app", "processes"))} if not (processes is None) else {}), **({"settings": settings} if not (settings is None) else {})})
 
 def disk(name: str, scope: Machine, source: DiskSource, /, *, attachment: DiskAttachment | None | EllipsisType = ..., credential: str | None | EllipsisType = ..., placement: DiskPlacement | None | EllipsisType = ...) -> AssetDisk:
-    return zirbana.values.written({"disk": {"name": name, "scope": cast(MachineId, zirbana.values.refer(scope, zirbana.values.Accepted(kinds=("machine",)), "disk", "scope")), "source": source, **({"attachment": attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"placement": placement} if not (isinstance(placement, EllipsisType)) else {})}})
+    return zirbana._values.written({"disk": {"name": name, "scope": cast(MachineId, zirbana._values.refer(scope, zirbana._values.Accepted(kinds=("machine",)), "disk", "scope")), "source": source, **({"attachment": attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"placement": placement} if not (isinstance(placement, EllipsisType)) else {})}})
 
 def disk_snapshot(name: str, source: SnapshotSource, /) -> AssetDiskSnapshot:
-    return zirbana.values.written({"diskSnapshot": {"name": name, "source": source}})
+    return zirbana._values.written({"diskSnapshot": {"name": name, "source": source}})
 
 def reserved_address(name: str, scope: Machine, source: AddressSource, /, *, attachment: AddressAttachment | None | EllipsisType = ..., credential: str | None | EllipsisType = ..., resource_group: str | None | EllipsisType = ...) -> AssetReservedAddress:
-    return zirbana.values.written({"reservedAddress": {"name": name, "scope": cast(MachineId, zirbana.values.refer(scope, zirbana.values.Accepted(kinds=("machine",)), "reserved_address", "scope")), "source": source, **({"attachment": attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"resourceGroup": resource_group} if not (isinstance(resource_group, EllipsisType)) else {})}})
+    return zirbana._values.written({"reservedAddress": {"name": name, "scope": cast(MachineId, zirbana._values.refer(scope, zirbana._values.Accepted(kinds=("machine",)), "reserved_address", "scope")), "source": source, **({"attachment": attachment} if not (isinstance(attachment, EllipsisType)) else {}), **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), **({"resourceGroup": resource_group} if not (isinstance(resource_group, EllipsisType)) else {})}})
 
 def machine_image(name: str, machine: Machine, /) -> AssetMachineImage:
-    return zirbana.values.written({"machineImage": {"name": name, "machine": cast(MachineId, zirbana.values.refer(machine, zirbana.values.Accepted(kinds=("machine",)), "machine_image", "machine"))}})
+    return zirbana._values.written({"machineImage": {"name": name, "machine": cast(MachineId, zirbana._values.refer(machine, zirbana._values.Accepted(kinds=("machine",)), "machine_image", "machine"))}})
 
 def node(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseNode:
     """A package folder of a pnpm workspace.
@@ -1540,7 +1540,7 @@ def node(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., ca
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return zirbana.values.written({"node": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return zirbana._values.written({"node": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def python(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BasePython:
     """A project folder of a uv workspace.
@@ -1551,7 +1551,7 @@ def python(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., 
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return zirbana.values.written({"python": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return zirbana._values.written({"python": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def dotnet(project: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
     """A .NET project file.
@@ -1562,7 +1562,7 @@ def dotnet(project: str, /, *, build: Sequence[str] | None | EllipsisType = ...,
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return zirbana.values.written({"dotnet": {"project": project, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return zirbana._values.written({"dotnet": {"project": project, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def rust(folder: str, /, *, bin: str | None | EllipsisType = ..., build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseRust:
     """A crate folder of a Cargo workspace.
@@ -1574,11 +1574,11 @@ def rust(folder: str, /, *, bin: str | None | EllipsisType = ..., build: Sequenc
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return zirbana.values.written({"rust": {"folder": folder, **({"bin": bin} if not (isinstance(bin, EllipsisType)) else {}), **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return zirbana._values.written({"rust": {"folder": folder, **({"bin": bin} if not (isinstance(bin, EllipsisType)) else {}), **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def file(file: str, /) -> BinaryFile:
     """A file the engine uploads, by its path."""
-    return zirbana.values.written({"file": file})
+    return zirbana._values.written({"file": file})
 
 def s3_compatible(bucket: str, /, *, credential: str | None | EllipsisType = ..., endpoint: Endpoint, region: str) -> BucketS3Compatible:
     """An existing S3-compatible bucket whose store honors PutObject If-Match and If-None-Match.
@@ -1586,7 +1586,7 @@ def s3_compatible(bucket: str, /, *, credential: str | None | EllipsisType = ...
     Args:
         credential: Prefix for this bucket's S3 credentials.
     """
-    return zirbana.values.written({"s3.compatible": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "endpoint": endpoint, "region": region}})
+    return zirbana._values.written({"s3.compatible": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "endpoint": endpoint, "region": region}})
 
 def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> CapacitySsh:
     """A machine a project owns, reached over SSH.
@@ -1596,7 +1596,7 @@ def ssh(*, host: str, port: int | None = None, user: UserName | None = None) -> 
         port: TCP port of its SSH server: 22 unless stated.
         user: User it is reached as: `root` unless stated.
     """
-    return zirbana.values.written({"ssh": {"host": host, **({"port": port} if not (port is None) else {}), **({"user": user} if not (user is None) else {})}})
+    return zirbana._values.written({"ssh": {"host": host, **({"port": port} if not (port is None) else {}), **({"user": user} if not (user is None) else {})}})
 
 def container(name: str, /, *, command: Sequence[str] | None | EllipsisType = ..., env: Mapping[str, str] | None = None, image: str, keep: Keep | None = None, lifetime: Lifetime | None = None, logs: Logs | None = None, port: int | None | EllipsisType = ...) -> Container:
     """A Docker container for any purpose, with a lifetime.
@@ -1611,7 +1611,7 @@ def container(name: str, /, *, command: Sequence[str] | None | EllipsisType = ..
         logs: Its output, which Docker's `json-file` driver writes and rotates.
         port: Port it listens on, which a route to it and a `ready` probe naming no port reach.
     """
-    return zirbana.values.written({"id": ContainerId(zirbana.values.named("container", name, "container", "name")), **({"command": command} if not (isinstance(command, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), "image": image, **({"keep": keep} if not (keep is None) else {}), **({"lifetime": lifetime} if not (lifetime is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"port": port} if not (isinstance(port, EllipsisType)) else {})})
+    return zirbana._values.written({"id": ContainerId(zirbana._values.named("container", name, "container", "name")), **({"command": command} if not (isinstance(command, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), "image": image, **({"keep": keep} if not (keep is None) else {}), **({"lifetime": lifetime} if not (lifetime is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"port": port} if not (isinstance(port, EllipsisType)) else {})})
 
 def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: WorkingDirectory | None | EllipsisType = ..., env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None | EllipsisType = ..., user: UserName | None | EllipsisType = ...) -> Daemon:
     """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
@@ -1629,16 +1629,16 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
         scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
         user: User it runs as, under system scope: root unless stated.
     """
-    return zirbana.values.written({"id": DaemonId(zirbana.values.named("daemon", name, "daemon", "name")), **({"after": cast(Sequence[DaemonId], zirbana.values.refer(after, zirbana.values.Accepted(each=zirbana.values.Accepted(kinds=("daemon",))), "daemon", "after"))} if not (after is None) else {}), **({"binary": binary} if not (binary is None) else {}), "command": command, **({"cwd": cwd} if not (isinstance(cwd, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), **({"keep": keep} if not (keep is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"scope": scope} if not (isinstance(scope, EllipsisType)) else {}), **({"user": user} if not (isinstance(user, EllipsisType)) else {})})
+    return zirbana._values.written({"id": DaemonId(zirbana._values.named("daemon", name, "daemon", "name")), **({"after": cast(Sequence[DaemonId], zirbana._values.refer(after, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("daemon",))), "daemon", "after"))} if not (after is None) else {}), **({"binary": binary} if not (binary is None) else {}), "command": command, **({"cwd": cwd} if not (isinstance(cwd, EllipsisType)) else {}), **({"env": env} if not (env is None) else {}), **({"keep": keep} if not (keep is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"logs": logs} if not (logs is None) else {}), **({"scope": scope} if not (isinstance(scope, EllipsisType)) else {}), **({"user": user} if not (isinstance(user, EllipsisType)) else {})})
 
 def new_disk(size: Size, /) -> DiskSourceNewDisk:
-    return zirbana.values.written({"newDisk": {"size": size}})
+    return zirbana._values.written({"newDisk": {"size": size}})
 
 def adopt_disk(id: str, /, *, size: Size | None | EllipsisType = ...) -> DiskSourceAdoptDisk:
-    return zirbana.values.written({"adoptDisk": {"id": id, **({"size": size} if not (isinstance(size, EllipsisType)) else {})}})
+    return zirbana._values.written({"adoptDisk": {"id": id, **({"size": size} if not (isinstance(size, EllipsisType)) else {})}})
 
 def restore_disk(snapshot: str, size: Size, /) -> DiskSourceRestoreDisk:
-    return zirbana.values.written({"restoreDisk": {"snapshot": snapshot, "size": size}})
+    return zirbana._values.written({"restoreDisk": {"snapshot": snapshot, "size": size}})
 
 def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: github.Delivery | None | EllipsisType = ..., environments: Sequence[Environment] | None = None, forms: Sequence[Form] | None = None, local: Local | None = None, network: Network | None | EllipsisType = ..., state: Bucket | None | EllipsisType = ..., telemetry: Telemetry | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Document:
     """One backend as its definition printed it, holding what its writer stated and nothing else.
@@ -1657,7 +1657,7 @@ def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: git
 
             Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
     """
-    return zirbana.values.written({"backend": backend, **({"apps": apps} if not (apps is None) else {}), **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"environments": environments} if not (environments is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": "0.0.0", **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, zirbana.values.Declared)
+    return zirbana._values.written({"backend": backend, **({"apps": apps} if not (apps is None) else {}), **({"delivery": delivery} if not (isinstance(delivery, EllipsisType)) else {}), **({"environments": environments} if not (environments is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"local": local} if not (local is None) else {}), **({"network": network} if not (isinstance(network, EllipsisType)) else {}), "schema": "0.0.0", **({"state": state} if not (isinstance(state, EllipsisType)) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})}, zirbana._values.Declared)
 
 def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ..., backup: Bucket | None | EllipsisType = ..., backup_policy: BackupPolicy | None | EllipsisType = ..., containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, ingress: Ingress | None | EllipsisType = ..., instances: Sequence[Instance] | None = None, label: str | None | EllipsisType = ..., machine_assets: Sequence[Asset] | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, prometheus: Sequence[Scrape] | None = None, retire_machines: Sequence[RetireMachine] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, secret_config: str | None | EllipsisType = ..., settings: Sequence[Override] | None = None, telemetry: Telemetry | None | EllipsisType = ..., window: Window | None | EllipsisType = ..., zone: Zone | None | EllipsisType = ...) -> Environment:
     """An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.
@@ -1689,13 +1689,13 @@ def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ...
         window: Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated.
         zone: Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.
     """
-    return zirbana.values.written({"id": EnvironmentId(zirbana.values.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], zirbana.values.refer(apps, zirbana.values.Accepted(each=zirbana.values.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"containers": containers} if not (containers is None) else {}), **({"daemons": daemons} if not (daemons is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"ingress": ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"instances": instances} if not (instances is None) else {}), **({"label": label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"machines": machines} if not (machines is None) else {}), **({"members": members} if not (members is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"prometheus": prometheus} if not (prometheus is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
+    return zirbana._values.written({"id": EnvironmentId(zirbana._values.named("environment", name, "environment", "name")), **({"apps": None if apps is None else cast(Sequence[AppId], zirbana._values.refer(apps, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("app",))), "environment", "apps"))} if not (isinstance(apps, EllipsisType)) else {}), **({"backup": backup} if not (isinstance(backup, EllipsisType)) else {}), **({"backupPolicy": backup_policy} if not (isinstance(backup_policy, EllipsisType)) else {}), **({"containers": containers} if not (containers is None) else {}), **({"daemons": daemons} if not (daemons is None) else {}), **({"forms": forms} if not (forms is None) else {}), **({"ingress": ingress} if not (isinstance(ingress, EllipsisType)) else {}), **({"instances": instances} if not (instances is None) else {}), **({"label": label} if not (isinstance(label, EllipsisType)) else {}), **({"machineAssets": machine_assets} if not (machine_assets is None) else {}), **({"machines": machines} if not (machines is None) else {}), **({"members": members} if not (members is None) else {}), **({"networks": networks} if not (networks is None) else {}), **({"place": place} if not (place is None) else {}), **({"postgres": postgres} if not (postgres is None) else {}), **({"prometheus": prometheus} if not (prometheus is None) else {}), **({"retireMachines": retire_machines} if not (retire_machines is None) else {}), **({"routes": routes} if not (routes is None) else {}), **({"scheduling": scheduling} if not (scheduling is None) else {}), **({"secretConfig": secret_config} if not (isinstance(secret_config, EllipsisType)) else {}), **({"settings": settings} if not (settings is None) else {}), **({"telemetry": telemetry} if not (isinstance(telemetry, EllipsisType)) else {}), **({"window": window} if not (isinstance(window, EllipsisType)) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
 
 def otlp(endpoint: Endpoint, /, *, protocol: OtlpProtocol | None | EllipsisType = ...) -> Exporter:
-    return zirbana.values.written({"endpoint": endpoint, **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {})})
+    return zirbana._values.written({"endpoint": endpoint, **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {})})
 
 def ingress(machine: Machine, /, *, addresses: Sequence[str] | None = None, certificates: Acme | None | EllipsisType = ..., ttl: int | None | EllipsisType = ...) -> Ingress:
-    return zirbana.values.written({"machine": cast(MachineId, zirbana.values.refer(machine, zirbana.values.Accepted(kinds=("machine",)), "ingress", "machine")), **({"addresses": addresses} if not (addresses is None) else {}), **({"certificates": certificates} if not (isinstance(certificates, EllipsisType)) else {}), **({"ttl": ttl} if not (isinstance(ttl, EllipsisType)) else {})})
+    return zirbana._values.written({"machine": cast(MachineId, zirbana._values.refer(machine, zirbana._values.Accepted(kinds=("machine",)), "ingress", "machine")), **({"addresses": addresses} if not (addresses is None) else {}), **({"certificates": certificates} if not (isinstance(certificates, EllipsisType)) else {}), **({"ttl": ttl} if not (isinstance(ttl, EllipsisType)) else {})})
 
 def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], name: str, /, *, major: int | None | EllipsisType = ..., move: Move | None | EllipsisType = ..., serves: Sequence[InstanceServesItemQueue | App] | None | EllipsisType = ...) -> Instance:
     """An instance a writer names, for a part that needs its own values.
@@ -1707,11 +1707,11 @@ def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket]
         move: Method of the move a change of its machine or form takes, in place of the method the plan derives.
         serves: Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.
     """
-    return zirbana.values.written({"part": cast(Part, zirbana.values.refer(part, zirbana.values.Accepted(builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "instance", "part")), "id": InstanceId(zirbana.values.named("instance", name, "instance", "name")), **({"major": major} if not (isinstance(major, EllipsisType)) else {}), **({"move": move} if not (isinstance(move, EllipsisType)) else {}), **({"serves": None if serves is None else cast(Sequence[InstanceServesItemQueue | AppId], zirbana.values.refer(serves, zirbana.values.Accepted(each=zirbana.values.Accepted(kinds=("app",), tags=("queue",))), "instance", "serves"))} if not (isinstance(serves, EllipsisType)) else {})})
+    return zirbana._values.written({"part": cast(Part, zirbana._values.refer(part, zirbana._values.Accepted(builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "instance", "part")), "id": InstanceId(zirbana._values.named("instance", name, "instance", "name")), **({"major": major} if not (isinstance(major, EllipsisType)) else {}), **({"move": move} if not (isinstance(move, EllipsisType)) else {}), **({"serves": None if serves is None else cast(Sequence[InstanceServesItemQueue | AppId], zirbana._values.refer(serves, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("app",), tags=("queue",))), "instance", "serves"))} if not (isinstance(serves, EllipsisType)) else {})})
 
 def ephemeral() -> Literal["ephemeral"]:
     """Removed when it stops, or when its session's last connection closes."""
-    return zirbana.values.written("ephemeral")
+    return zirbana._values.written("ephemeral")
 
 def expiring(time: Duration, /, *, renew: Renew | None | EllipsisType = ...) -> LifetimeExpiring:
     """Removed once a time passes, which a stated condition renews.
@@ -1720,11 +1720,11 @@ def expiring(time: Duration, /, *, renew: Renew | None | EllipsisType = ...) -> 
         time: Time until it is removed.
         renew: What renews that time.
     """
-    return zirbana.values.written({"expiring": {"time": time, **({"renew": renew} if not (isinstance(renew, EllipsisType)) else {})}})
+    return zirbana._values.written({"expiring": {"time": time, **({"renew": renew} if not (isinstance(renew, EllipsisType)) else {})}})
 
 def stable() -> Literal["stable"]:
     """Removed by a stated act of a person alone."""
-    return zirbana.values.written("stable")
+    return zirbana._values.written("stable")
 
 def machine(name: str, capacity: Capacity, /, *, connection: MachineConnection | None = None, server: Server | None | EllipsisType = ...) -> Machine:
     """A machine of an environment, and what it runs on.
@@ -1735,18 +1735,18 @@ def machine(name: str, capacity: Capacity, /, *, connection: MachineConnection |
         connection: How SSH to it opens, where it departs from the key of the secret store and a direct route.
         server: An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.
     """
-    return zirbana.values.written({"id": MachineId(zirbana.values.named("machine", name, "machine", "name")), "capacity": capacity, **({"connection": connection} if not (connection is None) else {}), **({"server": server} if not (isinstance(server, EllipsisType)) else {})})
+    return zirbana._values.written({"id": MachineId(zirbana._values.named("machine", name, "machine", "name")), "capacity": capacity, **({"connection": connection} if not (connection is None) else {}), **({"server": server} if not (isinstance(server, EllipsisType)) else {})})
 
 def redis() -> Literal["redis"]:
     """Use Redis for cache and durable key-value storage."""
-    return zirbana.values.written("redis")
+    return zirbana._values.written("redis")
 
 def rustfs() -> Literal["rustfs"]:
     """The member `rustfs`, for object storage."""
-    return zirbana.values.written("rustfs")
+    return zirbana._values.written("rustfs")
 
 def nat(*, address: str | None | EllipsisType = ..., existing: str | None | EllipsisType = ..., size: int | None | EllipsisType = ..., uplink: Ipv4Net | None | EllipsisType = ...) -> Nat:
-    return zirbana.values.written({**({"address": address} if not (isinstance(address, EllipsisType)) else {}), **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {}), **({"size": size} if not (isinstance(size, EllipsisType)) else {}), **({"uplink": uplink} if not (isinstance(uplink, EllipsisType)) else {})})
+    return zirbana._values.written({**({"address": address} if not (isinstance(address, EllipsisType)) else {}), **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {}), **({"size": size} if not (isinstance(size, EllipsisType)) else {}), **({"uplink": uplink} if not (isinstance(uplink, EllipsisType)) else {})})
 
 def override(app: App, values: Mapping[str, str], /) -> Override:
     """Values of one app's plain settings in an environment.
@@ -1755,9 +1755,9 @@ def override(app: App, values: Mapping[str, str], /) -> Override:
         app: The app whose settings it overrides.
         values: Text of each plain setting it overrides, by the setting's key.
     """
-    return zirbana.values.written({"app": cast(AppId, zirbana.values.refer(app, zirbana.values.Accepted(kinds=("app",)), "override", "app")), "values": values})
+    return zirbana._values.written({"app": cast(AppId, zirbana._values.refer(app, zirbana._values.Accepted(kinds=("app",)), "override", "app")), "values": values})
 
-def place(thing: zirbana.values.Row[ProcessReference] | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | Form | None | EllipsisType = ..., replicas: int | None | EllipsisType = ...) -> Place:
+def place(thing: zirbana._values.Row[ProcessReference] | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | Form | None | EllipsisType = ..., replicas: int | None | EllipsisType = ...) -> Place:
     """Where a thing of an environment runs, and how many copies run.
 
     Args:
@@ -1765,7 +1765,7 @@ def place(thing: zirbana.values.Row[ProcessReference] | Container | Daemon | Ins
         on: Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated.
         replicas: How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated.
     """
-    return zirbana.values.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, zirbana.values.refer(thing, zirbana.values.Accepted(kinds=("container", "daemon", "instance"), rows=True, builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "place", "thing")), **({"on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, zirbana.values.refer(on, zirbana.values.Accepted(kinds=("machine",), words=("cloudflare.r2", "doppler.project"), tags=("aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"), each=zirbana.values.Accepted(kinds=("machine",))), "place", "on"))} if not (isinstance(on, EllipsisType)) else {}), **({"replicas": replicas} if not (isinstance(replicas, EllipsisType)) else {})})
+    return zirbana._values.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, zirbana._values.refer(thing, zirbana._values.Accepted(kinds=("container", "daemon", "instance"), rows=True, builders=((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity"))), "place", "thing")), **({"on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, zirbana._values.refer(on, zirbana._values.Accepted(kinds=("machine",), words=("cloudflare.r2", "doppler.project"), tags=("aws.rds", "azure.flexibleServer", "google.cloudSql", "digitalocean.postgres", "aws.objectStorage", "digitalocean.spaces"), each=zirbana._values.Accepted(kinds=("machine",))), "place", "on"))} if not (isinstance(on, EllipsisType)) else {}), **({"replicas": replicas} if not (isinstance(replicas, EllipsisType)) else {})})
 
 def postgres(*, extensions: Sequence[Extension] | None = None, limits: PostgresLimits | None = None, settings: Mapping[str, PostgresSetting] | None = None, structure: str | Structure | None | EllipsisType = ...) -> RequestPostgres:
     """A PostgreSQL database.
@@ -1776,7 +1776,7 @@ def postgres(*, extensions: Sequence[Extension] | None = None, limits: PostgresL
         settings: Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.
         structure: Wanted structure of the database, written as its folder alone or with the hazards a change may carry.
     """
-    return zirbana.values.written({"postgres": {**({"extensions": extensions} if not (extensions is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"structure": structure} if not (isinstance(structure, EllipsisType)) else {})}})
+    return zirbana._values.written({"postgres": {**({"extensions": extensions} if not (extensions is None) else {}), **({"limits": limits} if not (limits is None) else {}), **({"settings": settings} if not (settings is None) else {}), **({"structure": structure} if not (isinstance(structure, EllipsisType)) else {})}})
 
 def bucket(name: str | None = None, /, *, expire: Days | None | EllipsisType = ..., lock: bool | None = None, public: bool | None = None) -> RequestBucket:
     """A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
@@ -1787,25 +1787,26 @@ def bucket(name: str | None = None, /, *, expire: Days | None | EllipsisType = .
         lock: Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
         public: Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
     """
-    return zirbana.values.written({"bucket": {**({"name": name} if not (name is None) else {}), **({"expire": expire} if not (isinstance(expire, EllipsisType)) else {}), **({"lock": lock} if not (lock is None) else {}), **({"public": public} if not (public is None) else {})}})
+    return zirbana._values.written({"bucket": {**({"name": name} if not (name is None) else {}), **({"expire": expire} if not (isinstance(expire, EllipsisType)) else {}), **({"lock": lock} if not (lock is None) else {}), **({"public": public} if not (public is None) else {})}})
 
 def cache() -> Literal["cache"]:
     """Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels."""
-    return zirbana.values.written("cache")
+    return zirbana._values.written("cache")
 
 def kv() -> Literal["kv"]:
     """Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it."""
-    return zirbana.values.written("kv")
+    return zirbana._values.written("kv")
 
-def stream(*, from_: RequestPostgres | None = None, partition: int | None = None, retention: Duration | None = None) -> RequestStream:
+def stream(*, from_: RequestPostgres | None = None, partition: int | None = None, retention: Duration | None = None, size: Size | None = None) -> RequestStream:
     """A stream, with how long it keeps an entry no group read.
 
     Args:
         from_: The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted.
         partition: Entries of one partition, which retention drops whole: 200,000 unless stated.
         retention: How long an entry no group read is kept: 7 days unless stated.
+        size: Bytes the stream keeps, past which its oldest partitions are dropped whole: no limit unless stated.
     """
-    return zirbana.values.written({"stream": {**({"from": from_} if not (from_ is None) else {}), **({"partition": partition} if not (partition is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
+    return zirbana._values.written({"stream": {**({"from": from_} if not (from_ is None) else {}), **({"partition": partition} if not (partition is None) else {}), **({"retention": retention} if not (retention is None) else {}), **({"size": size} if not (size is None) else {})}})
 
 class RequestQueueName(RequestQueue):
     queue: ReadOnly[QueueName]
@@ -1834,7 +1835,7 @@ def queue(name: str | None = None, /, *, database: RequestPostgres | None = None
         from_: The sender app's own PostgreSQL request, as its value or key. Required when the app has more than one PostgreSQL request. A receiver chooses its database independently.
         retention: How long finished and dead work is kept: 7 days unless stated.
     """
-    return zirbana.values.written("queue" if name is None and database is None and from_ is None and retention is None else {"queue": {**({"name": name} if not (name is None) else {}), **({"database": database} if not (database is None) else {}), **({"from": from_} if not (from_ is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
+    return zirbana._values.written("queue" if name is None and database is None and from_ is None and retention is None else {"queue": {**({"name": name} if not (name is None) else {}), **({"database": database} if not (database is None) else {}), **({"from": from_} if not (from_ is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
 
 def receive(queue: ReceiveQueue, /, *, database: RequestPostgres | None | EllipsisType = ...) -> RequestReceive:
     """A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.
@@ -1843,7 +1844,7 @@ def receive(queue: ReceiveQueue, /, *, database: RequestPostgres | None | Ellips
         queue: The queue, as `needs` prints its value.
         database: The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key.
     """
-    return zirbana.values.written({"receive": {"queue": queue, **({"database": database} if not (isinstance(database, EllipsisType)) else {})}})
+    return zirbana._values.written({"receive": {"queue": queue, **({"database": database} if not (isinstance(database, EllipsisType)) else {})}})
 
 def identity(*, callback: str | None | EllipsisType = ..., native: Sequence[Redirect] | None = None) -> RequestIdentity:
     """The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it states one.
@@ -1852,12 +1853,12 @@ def identity(*, callback: str | None | EllipsisType = ..., native: Sequence[Redi
         callback: Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app.
         native: Redirects of a native client, given a client of its own where it lists one: none unless stated.
     """
-    return zirbana.values.written({"identity": {**({"callback": callback} if not (isinstance(callback, EllipsisType)) else {}), **({"native": native} if not (native is None) else {})}})
+    return zirbana._values.written({"identity": {**({"callback": callback} if not (isinstance(callback, EllipsisType)) else {}), **({"native": native} if not (native is None) else {})}})
 
 def retire_machine(machine: Machine, capacity: Capacity, provider_id: str, /, *, storage: StorageDisposition | None = None) -> RetireMachine:
-    return zirbana.values.written({"machine": cast(MachineId, zirbana.values.refer(machine, zirbana.values.Accepted(kinds=("machine",)), "retire_machine", "machine")), "capacity": capacity, "providerId": provider_id, **({"storage": storage} if not (storage is None) else {})})
+    return zirbana._values.written({"machine": cast(MachineId, zirbana._values.refer(machine, zirbana._values.Accepted(kinds=("machine",)), "retire_machine", "machine")), "capacity": capacity, "providerId": provider_id, **({"storage": storage} if not (storage is None) else {})})
 
-def route(target: zirbana.values.Row[ProcessReference] | Container | Callable[..., RequestIdentity], /, *, edge: cloudflare.Edge | None | EllipsisType = ..., path: str | None | EllipsisType = ..., subdomain: str | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ..., visibility: Visibility | None = None, zone: Zone | None | EllipsisType = ...) -> Route:
+def route(target: zirbana._values.Row[ProcessReference] | Container | Callable[..., RequestIdentity], /, *, edge: cloudflare.Edge | None | EllipsisType = ..., path: str | None | EllipsisType = ..., subdomain: str | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ..., visibility: Visibility | None = None, zone: Zone | None | EllipsisType = ...) -> Route:
     """A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the directory.
 
     Args:
@@ -1867,7 +1868,7 @@ def route(target: zirbana.values.Row[ProcessReference] | Container | Callable[..
         timeout: How long the reverse proxy waits for an answer: its member's own unless stated.
         zone: Zone it answers under, where it is another than its environment's.
     """
-    return zirbana.values.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], zirbana.values.refer(target, zirbana.values.Accepted(kinds=("container",), rows=True, builders=((identity, "identity"),)), "route", "target")), **({"edge": edge} if not (isinstance(edge, EllipsisType)) else {}), **({"path": path} if not (isinstance(path, EllipsisType)) else {}), **({"subdomain": subdomain} if not (isinstance(subdomain, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {}), **({"visibility": visibility} if not (visibility is None) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
+    return zirbana._values.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], zirbana._values.refer(target, zirbana._values.Accepted(kinds=("container",), rows=True, builders=((identity, "identity"),)), "route", "target")), **({"edge": edge} if not (isinstance(edge, EllipsisType)) else {}), **({"path": path} if not (isinstance(path, EllipsisType)) else {}), **({"subdomain": subdomain} if not (isinstance(subdomain, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {}), **({"visibility": visibility} if not (visibility is None) else {}), **({"zone": zone} if not (isinstance(zone, EllipsisType)) else {})})
 
 def scrape(endpoint: Endpoint, service: str, /, *, maximum: Size | None | EllipsisType = ..., timeout: Duration | None | EllipsisType = ...) -> Scrape:
     """An application or service endpoint that publishes Prometheus metrics in this environment.
@@ -1878,24 +1879,24 @@ def scrape(endpoint: Endpoint, service: str, /, *, maximum: Size | None | Ellips
         maximum: Maximum response size to ingest from this endpoint.
         timeout: Time allowed for one scrape before recording the endpoint as unavailable.
     """
-    return zirbana.values.written({"endpoint": endpoint, "service": service, **({"maximum": maximum} if not (isinstance(maximum, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})})
+    return zirbana._values.written({"endpoint": endpoint, "service": service, **({"maximum": maximum} if not (isinstance(maximum, EllipsisType)) else {}), **({"timeout": timeout} if not (isinstance(timeout, EllipsisType)) else {})})
 
 def existing(id: str, /, *, policy: ExistingPolicy | None = None, port: int | None = None, private: bool | None = None, user: UserName | None = None) -> ServerExisting:
-    return zirbana.values.written({"existing": {"id": id, **({"policy": policy} if not (policy is None) else {}), **({"port": port} if not (port is None) else {}), **({"private": private} if not (private is None) else {}), **({"user": user} if not (user is None) else {})}})
+    return zirbana._values.written({"existing": {"id": id, **({"policy": policy} if not (policy is None) else {}), **({"port": port} if not (port is None) else {}), **({"private": private} if not (private is None) else {}), **({"user": user} if not (user is None) else {})}})
 
 def setting(setting: str, /) -> SettingSetting:
     """A plain value, with its default."""
-    return zirbana.values.written({"setting": setting})
+    return zirbana._values.written({"setting": setting})
 
 def secret() -> Literal["secret"]:
     """A value never written in code."""
-    return zirbana.values.written("secret")
+    return zirbana._values.written("secret")
 
 def copy_disk(disk: str, /) -> SnapshotSourceCopyDisk:
-    return zirbana.values.written({"copyDisk": {"disk": disk}})
+    return zirbana._values.written({"copyDisk": {"disk": disk}})
 
 def adopt_snapshot(scope: Machine, id: str, /, *, credential: str | None | EllipsisType = ...) -> SnapshotSourceAdoptSnapshot:
-    return zirbana.values.written({"adoptSnapshot": {"scope": cast(MachineId, zirbana.values.refer(scope, zirbana.values.Accepted(kinds=("machine",)), "adopt_snapshot", "scope")), "id": id, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
+    return zirbana._values.written({"adoptSnapshot": {"scope": cast(MachineId, zirbana._values.refer(scope, zirbana._values.Accepted(kinds=("machine",)), "adopt_snapshot", "scope")), "id": id, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
 
 def files(folder: str, from_: Base | None | EllipsisType = ..., /) -> SourceFiles:
     """A folder served as it is.
@@ -1904,7 +1905,7 @@ def files(folder: str, from_: Base | None | EllipsisType = ..., /) -> SourceFile
         folder: Folder served, from the repository's root, or inside the output of `from`.
         from_: Base whose build writes the folder.
     """
-    return zirbana.values.written({"files": {"folder": folder, **({"from": from_} if not (isinstance(from_, EllipsisType)) else {})}})
+    return zirbana._values.written({"files": {"folder": folder, **({"from": from_} if not (isinstance(from_, EllipsisType)) else {})}})
 
 def image(reference: str, /) -> SourceImage:
     """An image built by a consumer's own means.
@@ -1912,7 +1913,7 @@ def image(reference: str, /) -> SourceImage:
     Args:
         reference: The image, named by digest.
     """
-    return zirbana.values.written({"image": {"reference": reference}})
+    return zirbana._values.written({"image": {"reference": reference}})
 
 def ssh_agent(*, key: str | None | EllipsisType = ..., socket: str | None | EllipsisType = ...) -> SshIdentitySshAgent:
     """An identity an SSH agent holds. No private key is asked for.
@@ -1921,7 +1922,7 @@ def ssh_agent(*, key: str | None | EllipsisType = ..., socket: str | None | Elli
         key: Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred.
         socket: Socket of the agent: `SSH_AUTH_SOCK` unless stated.
     """
-    return zirbana.values.written({"sshAgent": {**({"key": key} if not (isinstance(key, EllipsisType)) else {}), **({"socket": socket} if not (isinstance(socket, EllipsisType)) else {})}})
+    return zirbana._values.written({"sshAgent": {**({"key": key} if not (isinstance(key, EllipsisType)) else {}), **({"socket": socket} if not (isinstance(socket, EllipsisType)) else {})}})
 
 def ssh_certificate(certificate: str, /) -> SshIdentitySshCertificate:
     """An OpenSSH certificate of the secret store's private key.
@@ -1929,19 +1930,19 @@ def ssh_certificate(certificate: str, /) -> SshIdentitySshCertificate:
     Args:
         certificate: The certificate, as its `-cert.pub` file holds it.
     """
-    return zirbana.values.written({"sshCertificate": {"certificate": certificate}})
+    return zirbana._values.written({"sshCertificate": {"certificate": certificate}})
 
 def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
-    return zirbana.values.written({"to": to, "via": cast(MachineId, zirbana.values.refer(via, zirbana.values.Accepted(kinds=("machine",)), "static_route", "via"))})
+    return zirbana._values.written({"to": to, "via": cast(MachineId, zirbana._values.refer(via, zirbana._values.Accepted(kinds=("machine",)), "static_route", "via"))})
 
 def subnet(cidr: IpNet, /, *, existing: str | None | EllipsisType = ..., location: str | None | EllipsisType = ..., machines: Sequence[Machine] | None = None, nat: Nat | None | EllipsisType = ..., routes: Sequence[StaticRoute] | None = None) -> Subnet:
-    return zirbana.values.written({"cidr": cidr, **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {}), **({"location": location} if not (isinstance(location, EllipsisType)) else {}), **({"machines": cast(Sequence[MachineId], zirbana.values.refer(machines, zirbana.values.Accepted(each=zirbana.values.Accepted(kinds=("machine",))), "subnet", "machines"))} if not (machines is None) else {}), **({"nat": nat} if not (isinstance(nat, EllipsisType)) else {}), **({"routes": routes} if not (routes is None) else {})})
+    return zirbana._values.written({"cidr": cidr, **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {}), **({"location": location} if not (isinstance(location, EllipsisType)) else {}), **({"machines": cast(Sequence[MachineId], zirbana._values.refer(machines, zirbana._values.Accepted(each=zirbana._values.Accepted(kinds=("machine",))), "subnet", "machines"))} if not (machines is None) else {}), **({"nat": nat} if not (isinstance(nat, EllipsisType)) else {}), **({"routes": routes} if not (routes is None) else {})})
 
 def telemetry(endpoint: Endpoint, /, *, logs: Exporter | None | EllipsisType = ..., metrics: Exporter | None | EllipsisType = ..., protocol: OtlpProtocol | None | EllipsisType = ..., request: Size | None | EllipsisType = ..., response: Size | None | EllipsisType = ..., traces: Exporter | None | EllipsisType = ...) -> Telemetry:
-    return zirbana.values.written({"endpoint": endpoint, **({"logs": logs} if not (isinstance(logs, EllipsisType)) else {}), **({"metrics": metrics} if not (isinstance(metrics, EllipsisType)) else {}), **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {}), **({"request": request} if not (isinstance(request, EllipsisType)) else {}), **({"response": response} if not (isinstance(response, EllipsisType)) else {}), **({"traces": traces} if not (isinstance(traces, EllipsisType)) else {})})
+    return zirbana._values.written({"endpoint": endpoint, **({"logs": logs} if not (isinstance(logs, EllipsisType)) else {}), **({"metrics": metrics} if not (isinstance(metrics, EllipsisType)) else {}), **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {}), **({"request": request} if not (isinstance(request, EllipsisType)) else {}), **({"response": response} if not (isinstance(response, EllipsisType)) else {}), **({"traces": traces} if not (isinstance(traces, EllipsisType)) else {})})
 
 def vpc(name: str, blocks: Sequence[IpNet], /, *, operators: Sequence[IpNet] | None = None, peers: Sequence[str] | None = None, provider: NetworkProvider | None | EllipsisType = ..., subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
-    return zirbana.values.written({"name": name, "blocks": blocks, **({"operators": operators} if not (operators is None) else {}), **({"peers": peers} if not (peers is None) else {}), **({"provider": provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})
+    return zirbana._values.written({"name": name, "blocks": blocks, **({"operators": operators} if not (operators is None) else {}), **({"peers": peers} if not (peers is None) else {}), **({"provider": provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})
 
 def external_zone(domain: str, /) -> ZoneExternalZone:
     """An externally managed domain, observed through DNS without a provider credential.
@@ -1949,4 +1950,4 @@ def external_zone(domain: str, /) -> ZoneExternalZone:
     Args:
         domain: The identity of the zone, including its domain.
     """
-    return zirbana.values.written({"externalZone": {"id": ZoneId(zirbana.values.named("zone", domain, "external_zone", "domain"))}})
+    return zirbana._values.written({"externalZone": {"id": ZoneId(zirbana._values.named("zone", domain, "external_zone", "domain"))}})

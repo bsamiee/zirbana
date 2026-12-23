@@ -2,7 +2,7 @@
 
 from types import EllipsisType
 import zirbana
-import zirbana.values
+import zirbana._values
 
 __all__ = ["b2"]
 
@@ -13,4 +13,4 @@ def b2(bucket: str, /, *, credential: str | None | EllipsisType = ...) -> zirban
         bucket: Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.
         credential: Prefix of the credential variables for this account.
     """
-    return zirbana.values.written({"backblaze.b2": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
+    return zirbana._values.written({"backblaze.b2": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})

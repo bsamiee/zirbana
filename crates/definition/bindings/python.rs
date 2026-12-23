@@ -40,7 +40,7 @@ struct Argument<'read, 'description> {
 
 // --- [SCOPE]
 
-fn value_import(module: &Module<'_>, item: &str) -> python::Import { python::import(format!("{}.values", module.package), item).qualified() }
+fn value_import(module: &Module<'_>, item: &str) -> python::Import { python::import(format!("{}._values", module.package), item).qualified() }
 
 fn accepted(scope: &Scope<'_, '_>, node: &SchemaNode<'_>, referred: bool, field: &str) -> python::Tokens {
     typed(scope.read, scope.module, scope.owner, node, referred, &child(&scope.context, false, field))

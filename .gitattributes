@@ -3,7 +3,7 @@ sdks/typescript/zirbana/providers/** linguist-generated
 sdks/python/zirbana/python/zirbana/*.py linguist-generated
 sdks/python/zirbana/python/zirbana/engine.py -linguist-generated
 sdks/python/zirbana/python/zirbana/evaluation.py -linguist-generated
-sdks/python/zirbana/python/zirbana/values.py -linguist-generated
+sdks/python/zirbana/python/zirbana/_values.py -linguist-generated
 Cargo.lock linguist-generated
 pnpm-lock.yaml linguist-generated
 uv.lock linguist-generated

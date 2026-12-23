@@ -1,29 +1,29 @@
-# --- [TESTS] ----------------------------------------------------------------------------
+# --- [WORKSPACE] ------------------------------------------------------------------------
 
-[tool.pytest]
-strict = true # An unknown marker, an unregistered configuration key, and an `xfail` that passes each fail the run
-testpaths = ["tests/sdks/python"]
+[tool.uv]
+preview-features = ["lock-without-metadata"]
+
+[tool.uv.workspace]
+members = ["sdks/python/zirbana"]
 
 # --- [CHECKS] ---------------------------------------------------------------------------
 
 [tool.ruff]
 cache-dir = ".cache/.build/ruff"
-extend = ".cache/lint/ruff/ruff.toml" # Forge lint baseline of the locked revision, linked by the shell entry
-extend-exclude = [
-    "sdks/python/zirbana/python/zirbana/{__init__,aws,azure,backblaze,cloudflare,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py", # genco writes these builders
-    "tests/host/fixtures",
-]
+extend = ".cache/lint/ruff/ruff.toml"
+extend-exclude = ["sdks/python/zirbana/python/zirbana/{__init__,aws,azure,backblaze,cloudflare,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py", "tests/host/fixtures"]
+target-version = "py315"
 
 [tool.ruff.lint.isort]
-no-lines-before = ["third-party", "first-party"] # Imports form one block, as genco writes the generated builders' imports
+no-lines-before = ["third-party", "first-party"]
 
 [tool.ruff.lint.extend-per-file-ignores]
-"sdks/python/zirbana/python/zirbana/evaluation.py" = ["catch-exception-or-base-exception", "exec"] # The evaluator runs the definition's source and reports any throw of it as `python backend.py` reports it
-"sdks/python/zirbana/python/zirbana/values.py" = ["subclass-builtin"] # Records and words a builder returns stay `dict` and `str`, which `json.dumps` writes and a user's own code reads as such
+"sdks/python/zirbana/python/zirbana/_values.py" = ["subclass-builtin"]
+"sdks/python/zirbana/python/zirbana/evaluation.py" = ["catch-exception-or-base-exception", "exec"]
 
 [tool.ty]
-analysis = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true }  # ty reads no shared baseline, so each ty project states it
-environment = { python-version = "3.15" }  # The lowest release `requires-python` accepts, where the shell's newest interpreter is one ty cannot read
+analysis = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true }
+environment = { python-version = "3.15" }
 rules = { all = "error" }
 
 [tool.ty.src]
@@ -32,10 +32,8 @@ include = ["sdks/python/zirbana", "tests/fixtures/definitions", "tests/sdks/pyth
 [tool.ty.terminal]
 error-on-warning = true
 
-# --- [WORKSPACE] ------------------------------------------------------------------------
+# --- [TESTS] ----------------------------------------------------------------------------
 
-[tool.uv]
-preview-features = ["lock-without-metadata"]
-
-[tool.uv.workspace]
-members = ["sdks/python/zirbana"]
+[tool.pytest]
+strict = true
+testpaths = ["tests/sdks/python"]
