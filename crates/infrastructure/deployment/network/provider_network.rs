@@ -1,7 +1,12 @@
-use ipnet::IpNet;
+use std::collections::BTreeSet;
+
+use backon::{BackoffBuilder, ExponentialBuilder};
+use ipnet::{IpNet, Ipv4Net};
+use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana::network::{Provider, Subnet, Vpc};
 use zirbana_accounts::{Progress, ProviderError};
+use zirbana_virtual_networks::internet_access::Ingress;
 use zirbana_virtual_networks::networks::{self, Lookup, NetworkSpec, Networks, SubnetSpec, prefix_name};
 use zirbana_virtual_networks::routes::{Routes, digitalocean};
 use zirbana_virtual_networks::{Operation, Outcome};
@@ -50,6 +55,17 @@ impl<'definition> ProviderNetwork<'definition> {
     pub(super) async fn create(&self, request: Uuid) -> Result<Outcome<networks::Network>, ProviderError> { self.networks.create(&self.spec(), &self.owner, request).await }
 
     pub(super) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.networks.status(operation).await }
+
+    pub(super) async fn enable_internet_access(&self, network: &networks::Network, tcp_ports: BTreeSet<u16>) -> Result<(), ProviderError> {
+        let ingress = Ingress { sources: BTreeSet::from([Ipv4Net::default()]), tcp_ports, udp_ports: BTreeSet::new() };
+        while let Some(operation) = self.networks.enable_internet_access(network, &self.spec(), &ingress, &self.owner, Uuid::new_v4()).await? {
+            let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
+            while self.status(&operation).await? == Progress::Pending {
+                sleep(delays.next().unwrap_or_default()).await;
+            }
+        }
+        Ok(())
+    }
 
     pub(super) fn matches(&self, network: &networks::Network) -> bool { self.networks.matches(&self.spec(), network) }
 

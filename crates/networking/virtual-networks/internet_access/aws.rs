@@ -7,8 +7,8 @@ use zirbana_accounts::ProviderError;
 use zirbana_accounts::aws::{read_error, write_error};
 
 use super::Ingress;
-use crate::networks::Network;
 use crate::networks::aws::{Networks, filter, missing, once, owner_tags};
+use crate::networks::{Network, NetworkSpec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -21,14 +21,14 @@ type Rule = (Option<String>, Option<i32>, Option<i32>, Option<String>);
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Networks {
-    pub(super) async fn enable_internet_access(&self, network: &Network, ingress: &Ingress, owner: &str, request: Uuid) -> Result<(), ProviderError> {
+    pub(super) async fn enable_internet_access(&self, network: &Network, _: &NetworkSpec, ingress: &Ingress, owner: &str, request: Uuid) -> Result<(), ProviderError> {
         let gateway = self.attach_internet_gateway(network, owner, request).await?;
         self.route_to_internet(network, &gateway).await?;
         self.admit(network, ingress, owner).await?;
         self.assign_public_addresses(network).await
     }
 
-    pub(super) async fn disable_internet_access(&self, network: &Network, owner: &str) -> Result<(), ProviderError> {
+    pub(super) async fn disable_internet_access(&self, network: &Network, owner: &str, _: Uuid) -> Result<(), ProviderError> {
         for gateway in self.internet_gateways("tag:owner", owner).await? {
             if gateway.attachments().iter().any(|attachment| attachment.vpc_id() == Some(&network.id)) {
                 let detached = self.client.detach_internet_gateway().set_internet_gateway_id(gateway.internet_gateway_id.clone()).vpc_id(&network.id).send().await;

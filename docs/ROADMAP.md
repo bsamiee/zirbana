@@ -15,10 +15,7 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [02]   | Requests recorded and never sent stay pending forever                           | `deployment/machines`                       | Send again, look up or stop by the provider's guarantee    |
 |  [03]   | Routes load before their DNS records exist, and the first certificate fails     | `deployment/routes`                         | Records are confirmed before a certificate is requested    |
 |  [04]   | Backup timers run on the computer that applied                                  | `deployment/backups`                        | Timers run where the data is                               |
-|  [05]   | Proxy administration answers every container on its network                     | `networking/reverse-proxy`                  | Administration answers the engine alone                    |
-|  [06]   | Connections open at the drain deadline fail a release that already switched     | `networking/reverse-proxy`                  | Remaining connections close and the release finishes       |
 |  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration     | `deployment/retirement`                     | Plans remove them or name what is kept                     |
-|  [08]   | Created networks lack a gateway on AWS and an ingress rule on Google Cloud      | `networking/virtual-networks`               | Created machines are reachable                             |
 |  [09]   | Index builds of a schema change end after five minutes                          | `deployment/services`                       | Builds run until they finish                               |
 |  [12]   | Checkouts of one project share containers and databases                         | `deployment/development`                    | Each checkout has its own                                  |
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |

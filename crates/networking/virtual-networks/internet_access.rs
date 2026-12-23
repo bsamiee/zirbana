@@ -11,6 +11,8 @@ use crate::operations::Operation;
 
 #[cfg(feature = "aws")]
 mod aws;
+#[cfg(feature = "azure")]
+mod azure;
 #[cfg(feature = "google")]
 mod google;
 
@@ -29,9 +31,9 @@ impl Networks {
     pub async fn enable_internet_access(&self, network: &Network, spec: &NetworkSpec, ingress: &Ingress, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         match self {
             #[cfg(feature = "aws")]
-            Self::Aws(networks) => networks.enable_internet_access(network, ingress, owner, request).await.map(|()| None),
+            Self::Aws(networks) => networks.enable_internet_access(network, spec, ingress, owner, request).await.map(|()| None),
             #[cfg(feature = "azure")]
-            Self::Azure(_) => Ok(None),
+            Self::Azure(networks) => networks.enable_internet_access(network, spec, ingress, owner, request).await,
             #[cfg(feature = "digitalocean")]
             Self::Digitalocean(_) => Ok(None),
             #[cfg(feature = "google")]
@@ -42,13 +44,13 @@ impl Networks {
     pub(crate) async fn disable_internet_access(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         match self {
             #[cfg(feature = "aws")]
-            Self::Aws(networks) => networks.disable_internet_access(network, owner).await.map(|()| None),
+            Self::Aws(networks) => networks.disable_internet_access(network, owner, request).await.map(|()| None),
             #[cfg(feature = "azure")]
-            Self::Azure(_) => Ok(None),
+            Self::Azure(networks) => networks.disable_internet_access(network, owner, request).await,
             #[cfg(feature = "digitalocean")]
             Self::Digitalocean(_) => Ok(None),
             #[cfg(feature = "google")]
-            Self::Google(networks) => networks.disable_internet_access(owner, request).await,
+            Self::Google(networks) => networks.disable_internet_access(network, owner, request).await,
         }
     }
 }

@@ -15,8 +15,10 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use validated::Validated;
 use zirbana::environment::Environment;
+use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
+use zirbana::route::Visibility;
 use zirbana_accounts::{Progress, Provider, ProviderError};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_state::environment::{Claim, Snapshot};
@@ -194,7 +196,12 @@ pub(crate) async fn prepare(
                     Err(error) => refusals.push((declared.name.clone(), error)),
                 }
             }
-            NEVec::try_from_vec(refusals).map_or(Ok(()), |refusals| Err(DeploymentError::Networks(refusals)))
+            NEVec::try_from_vec(refusals).map_or(Ok(()), |refusals| Err(DeploymentError::Networks(refusals)))?;
+            if vpc.existing().is_none() {
+                let opened = vpc.enable_internet_access(&instance, public_ports(environment, declared));
+                tokio::time::timeout_at(deadline, opened).await.map_err(|_| refuse(&declared.name, "the network did not open to the internet before the deadline"))??;
+            }
+            Ok(())
         }
         .await;
         match result {
@@ -207,6 +214,13 @@ pub(crate) async fn prepare(
     let peerings = peering::reconcile(backend, environment, accounts, revision, claim, deadline).await?;
     digitalocean::reconcile(backend, environment, accounts, &observed, revision, claim).await?;
     Ok((attachments, peerings))
+}
+
+fn public_ports(environment: &Environment, network: &Vpc) -> BTreeSet<u16> {
+    let members = network.subnets.iter().flat_map(|subnet| &subnet.machines).collect::<BTreeSet<_>>();
+    let connections = environment.machines.iter().filter(|machine| members.contains(&machine.id)).filter_map(Machine::server_connection);
+    let serves = environment.routes.iter().any(|route| route.visibility == Visibility::Public && route.edge.is_none());
+    connections.filter(|connection| !connection.private).map(|connection| connection.port.get()).chain(serves.then_some([80, 443]).into_iter().flatten()).collect()
 }
 
 struct Resource<'network> {

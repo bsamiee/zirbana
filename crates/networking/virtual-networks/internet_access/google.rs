@@ -45,7 +45,7 @@ impl Networks {
         Ok(None)
     }
 
-    pub(super) async fn disable_internet_access(&self, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    pub(super) async fn disable_internet_access(&self, _: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let firewalls = self.firewalls().await?;
         for name in [owner.to_owned(), internal_name(owner)] {
             if self.firewall(&firewalls, &name, owner).await?.is_some() {

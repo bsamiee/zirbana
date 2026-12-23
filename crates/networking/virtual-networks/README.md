@@ -11,7 +11,7 @@ Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feat
 | Route table    |  ●  |   ●   |              |              |
 | Route          |  ●  |   ●   |      ●       |      ●       |
 | Peering        |  ●  |   ●   |      ●       |      ●       |
-| Ingress        |  ●  |       |              |      ●       |
+| Ingress        |  ●  |   ●   |              |      ●       |
 | NAT gateway    |     |       |      ●       |              |
 | Cloud firewall |     |       |      ●       |              |
 
@@ -46,7 +46,7 @@ pub async fn network(token: &str, request: Uuid) -> Result<Option<Network>, Prov
 
 ## Internet access
 
-New networks at AWS and Google Cloud refuse traffic from outside, and AWS gives them no gateway. Call `Networks::enable_internet_access` after creating the subnets, and again until it returns no operation:
+New networks at AWS, Azure and Google Cloud refuse traffic from outside, and AWS gives them no gateway. Call `Networks::enable_internet_access` after creating the subnets, and again until it returns no operation:
 
 ```rust
 use std::collections::BTreeSet;
@@ -64,6 +64,7 @@ pub async fn open(networks: &Networks, network: &Network, spec: &NetworkSpec) ->
 ```
 
 - AWS attaches an internet gateway with a `0.0.0.0/0` route, admits the ingress in the default security group and gives every subnet public addresses
+- Azure admits the ingress in a network security group of every subnet that has none
 - Google Cloud admits the ingress and traffic between machines of the network through firewall rules
 - Each call compares before it writes, so changed ingress replaces the rules of the earlier call. `Networks::delete` removes what it made
 

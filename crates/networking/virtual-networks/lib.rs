@@ -3,6 +3,7 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod firewalls;
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 pub mod internet_access;
 pub mod nat_gateways;
 pub mod networks;
