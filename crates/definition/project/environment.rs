@@ -38,7 +38,8 @@ use crate::{literal, network, route, service};
 #[serde(deny_unknown_fields)]
 #[schemars(transform = Annotation::Builder { name: "environment", module: "zirbana", positional: vec!["id"] })]
 pub struct Environment {
-    #[schemars(description = "Server-start settings for PostgreSQL instances on machines in this environment.")]
+    #[schemars(description = "Server-start settings for PostgreSQL instances on machines in this environment, `idle_in_transaction_session_timeout` one minute \
+        unless stated.")]
     #[serde(default)]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     pub postgres: BTreeMap<String, crate::resource::postgres::Setting> = BTreeMap::new(),
@@ -208,7 +209,8 @@ pub struct Local {
     pub members: Vec<SelfHosted> = Vec::new(),
     #[schemars(description = "Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts.")]
     pub docker: Docker = Docker { .. },
-    #[schemars(description = "Server-start settings for PostgreSQL instances on this computer.")]
+    #[schemars(description = "Server-start settings for PostgreSQL instances on this computer, `idle_in_transaction_session_timeout` one minute \
+        unless stated.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     pub postgres: BTreeMap<String, crate::resource::postgres::Setting> = BTreeMap::new(),
     #[schemars(description = "Containers this computer runs.")]

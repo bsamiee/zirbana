@@ -12,19 +12,17 @@ use crate::ownership::{Mark, set_settings_pending};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const IDLE_IN_TRANSACTION_TIMEOUT: &str = "1min";
 pub(crate) const TEMP_FILE_LIMIT: &str = "temp_file_limit";
-const IDLE_SETTING: &str = "idle_in_transaction_session_timeout";
 
 const STORED: &str = "SELECT lower(split_part(value, '=', 1)), substring(value FROM strpos(value, '=') + 1)
     FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase, unnest(s.setconfig) value
     WHERE d.datname = current_database() AND s.setrole = 0";
 
-const ROLE_SETTINGS: &str = "SELECT r.rolname::text, split_part(config, '=', 1)
+const ROLE_LIMITS: &str = "SELECT r.rolname::text
     FROM pg_catalog.pg_db_role_setting s JOIN pg_catalog.pg_roles r ON r.oid = s.setrole
     JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase, unnest(s.setconfig) config
     WHERE d.datname = current_database() AND r.rolname::text = ANY($1)
-    AND split_part(config, '=', 1) = ANY($2)";
+    AND split_part(config, '=', 1) = $2";
 
 const SETTINGS: &str = "SELECT lower(name), context FROM pg_catalog.pg_settings WHERE lower(name) = ANY($1)";
 
@@ -134,7 +132,7 @@ pub(crate) async fn observe(connection: &mut PgConnection, database: &str, roles
     let scopes = scoped(connection, database, settings).await?;
     let mut transaction = connection.begin().await.map_err(&failed)?;
     let desired = values(&mut transaction, &scopes).await.map_err(&failed)?;
-    let conflicted = !role_settings(&mut transaction, roles, &desired).await.map_err(&failed)?.is_empty();
+    let conflicted = !limited_roles(&mut transaction, roles, &desired).await.map_err(&failed)?.is_empty();
     transaction.rollback().await.map_err(failed)?;
     Ok((actual != desired || conflicted, path))
 }
@@ -145,7 +143,7 @@ pub(crate) async fn apply(connection: &mut PgConnection, database: &str, roles: 
     let mut transaction = connection.begin().await.map_err(&failed)?;
     let current = sqlx::query_as::<_, (String, String)>(STORED).fetch_all(&mut *transaction).await.map_err(&failed)?.into_iter().collect::<BTreeMap<_, _>>();
     let desired = values(&mut transaction, &scopes).await.map_err(&failed)?;
-    let conflicting = role_settings(&mut transaction, roles, &desired).await.map_err(&failed)?;
+    let conflicting = limited_roles(&mut transaction, roles, &desired).await.map_err(&failed)?;
     if current == desired && conflicting.is_empty() {
         let waiting = Mark::read(&mut transaction, database, owner).await.map_err(&failed)?.is_some_and(|mark| mark.settings_pending);
         transaction.rollback().await.map_err(failed)?;
@@ -155,24 +153,17 @@ pub(crate) async fn apply(connection: &mut PgConnection, database: &str, roles: 
         let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I RESET %I', $1::text, $2::text)").bind(database).bind(name);
         execute_formatted(&mut transaction, reset).await.map_err(&failed)?;
     }
-    for (role, name) in conflicting {
-        let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER ROLE %I IN DATABASE %I RESET %I', $1::text, $2::text, $3::text)").bind(role).bind(database).bind(name);
+    for role in conflicting {
+        let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER ROLE %I IN DATABASE %I RESET %I', $1::text, $2::text, $3::text)").bind(role).bind(database).bind(TEMP_FILE_LIMIT);
         execute_formatted(&mut transaction, reset).await.map_err(&failed)?;
-    }
-    if !desired.contains_key(IDLE_SETTING) && (current.contains_key(IDLE_SETTING) || desired.contains_key(TEMP_FILE_LIMIT)) {
-        let default = sqlx::query_scalar(
-            "SELECT string_agg(pg_catalog.format('ALTER ROLE %I IN DATABASE %I SET idle_in_transaction_session_timeout = %L', account, $1::text, $2::text), ';')
-             FROM unnest($3::text[]) roles(account)",
-        )
-        .bind(database)
-        .bind(IDLE_IN_TRANSACTION_TIMEOUT)
-        .bind(roles);
-        execute_formatted(&mut transaction, default).await.map_err(&failed)?;
     }
     for (name, value) in desired.into_iter().filter(|(name, value)| current.get(name) != Some(value)) {
         let statement = match scopes.get(&name) {
             Some((_, Scope::Session))
-                if !matches!(name.as_str(), "default_transaction_read_only" | "statement_timeout" | "lock_timeout" | "transaction_timeout" | IDLE_SETTING | "idle_session_timeout") =>
+                if !matches!(
+                    name.as_str(),
+                    "default_transaction_read_only" | "statement_timeout" | "lock_timeout" | "transaction_timeout" | "idle_in_transaction_session_timeout" | "idle_session_timeout"
+                ) =>
                 sqlx::query_scalar(APPLY).bind(database).bind(name).bind(value),
             _ => sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I SET %I TO %L', $1::text, $2::text, $3::text)").bind(database).bind(name).bind(value),
         };
@@ -182,9 +173,12 @@ pub(crate) async fn apply(connection: &mut PgConnection, database: &str, roles: 
     transaction.commit().await.map_err(failed).map(|()| true)
 }
 
-async fn role_settings(connection: &mut PgConnection, roles: &[impl AsRef<str>], desired: &BTreeMap<String, String>) -> Result<Vec<(String, String)>, sqlx::Error> {
-    let names = [TEMP_FILE_LIMIT, IDLE_SETTING].into_iter().filter(|name| desired.contains_key(*name));
-    sqlx::query_as(ROLE_SETTINGS).bind(roles.iter().map(AsRef::as_ref).bind_iter()).bind(names.bind_iter()).fetch_all(connection).await
+async fn limited_roles(connection: &mut PgConnection, roles: &[impl AsRef<str>], desired: &BTreeMap<String, String>) -> Result<Vec<String>, sqlx::Error> {
+    if desired.contains_key(TEMP_FILE_LIMIT) {
+        sqlx::query_scalar(ROLE_LIMITS).bind(roles.iter().map(AsRef::as_ref).bind_iter()).bind(TEMP_FILE_LIMIT).fetch_all(connection).await
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 pub(crate) async fn set_extension_path(connection: &mut PgConnection, database: &str, owner: &str, path: Option<&str>) -> Result<(), sqlx::Error> {
@@ -202,18 +196,6 @@ pub(crate) async fn set_extension_path(connection: &mut PgConnection, database: 
 }
 
 pub(crate) async fn set_temp_file_limit(connection: &mut PgConnection, database: &str, roles: &[String], kibibytes: i32) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar(
-        "SELECT string_agg(
-             format('ALTER ROLE %1$I IN DATABASE %2$I SET temp_file_limit = %3$s', account, $1::text, $3::int) ||
-             CASE WHEN EXISTS (SELECT FROM pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) entry
-                               WHERE s.setdatabase = (SELECT oid FROM pg_database WHERE datname = $1) AND s.setrole = 0
-                                 AND starts_with(entry, 'idle_in_transaction_session_timeout=')) THEN ''
-                  ELSE format('; ALTER ROLE %I IN DATABASE %I SET idle_in_transaction_session_timeout = %L', account, $1::text, $2::text) END, ';')
-         FROM unnest($4::text[]) roles(account)",
-    )
-    .bind(database)
-    .bind(IDLE_IN_TRANSACTION_TIMEOUT)
-    .bind(kibibytes)
-    .bind(roles);
-    execute_formatted(connection, statement).await
+    let statement = sqlx::query_scalar("SELECT string_agg(format('ALTER ROLE %I IN DATABASE %I SET temp_file_limit = %s', account, $1::text, $2::int), ';') FROM unnest($3::text[]) roles(account)");
+    execute_formatted(connection, statement.bind(database).bind(kibibytes).bind(roles)).await
 }

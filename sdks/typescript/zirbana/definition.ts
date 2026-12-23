@@ -481,7 +481,7 @@ export type Environment = {
     readonly networks?: ReadonlyArray<VirtualNetwork>;
     /** Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records. */
     readonly place?: ReadonlyArray<Place>;
-    /** Server-start settings for PostgreSQL instances on machines in this environment. */
+    /** Server-start settings for PostgreSQL instances on machines in this environment, `idle_in_transaction_session_timeout` one minute unless stated. */
     readonly postgres?: { readonly [key: string]: PostgresSetting };
     /** Prometheus endpoints to scrape while observing the environment. */
     readonly prometheus?: ReadonlyArray<Scrape>;
@@ -749,7 +749,7 @@ export type Local = {
     readonly docker?: Docker;
     /** Service engines to use on this computer in place of catalog defaults. */
     readonly members?: ReadonlyArray<Member>;
-    /** Server-start settings for PostgreSQL instances on this computer. */
+    /** Server-start settings for PostgreSQL instances on this computer, `idle_in_transaction_session_timeout` one minute unless stated. */
     readonly postgres?: { readonly [key: string]: PostgresSetting };
 };
 
