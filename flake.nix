@@ -57,7 +57,10 @@
               requires = [ "base" ];
               node.packageManager = pkgs.local.pnpm;
               dotnet = { };
-              packages = [ pkgs.jq ];
+              packages = [
+                pkgs.jq
+                pkgs.unzip
+              ];
             };
             publish = {
               requires = [ "pack" ];
@@ -71,7 +74,7 @@
                 targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
               };
               compilerCache = { };
-              packages = [ pkgs.jq ] ++ lib.optional isLinux pkgs.zig;
+              packages = lib.optional isLinux pkgs.zig;
             };
             pins = {
               requires = [ "base" ];

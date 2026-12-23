@@ -134,13 +134,15 @@
               doCheck = false;
             }
           );
-          pgbouncer = pkgs.pgbouncer.overrideAttrs (final: _: {
-            version = "1.26.2";
-            src = pkgs.fetchurl {
-              url = "https://www.pgbouncer.org/downloads/files/${final.version}/pgbouncer-${final.version}.tar.gz";
-              hash = "sha256-vDxyQRYM2hZI00qJvqMXsqC+XbCidrQjK0qIDWA5Vtc=";
-            };
-          });
+          pgbouncer = pkgs.pgbouncer.overrideAttrs (
+            final: _: {
+              version = "1.26.2";
+              src = pkgs.fetchurl {
+                url = "https://www.pgbouncer.org/downloads/files/${final.version}/pgbouncer-${final.version}.tar.gz";
+                hash = "sha256-vDxyQRYM2hZI00qJvqMXsqC+XbCidrQjK0qIDWA5Vtc=";
+              };
+            }
+          );
           pgbackrest = pkgs.pgbackrest.overrideAttrs (
             final: previous: {
               version = "2.60.1";
@@ -206,8 +208,17 @@
             };
         in
         {
-          postgres-image = image false;
-          postgres-spatial-image = image true;
+          postgres-images = pkgs.linkFarm "postgres-images" (
+            map
+              (spatial: rec {
+                name = path.imageTag;
+                path = image spatial;
+              })
+              [
+                false
+                true
+              ]
+          );
         };
     };
 }
