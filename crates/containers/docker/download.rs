@@ -30,7 +30,7 @@ pub(crate) async fn fetched(url: &'static str, sha256: [u8; 32]) -> Result<Vec<u
     download(url, sha256, |hint| {
         let mut bytes = Vec::new();
         if let Some(size) = hint.and_then(|size| usize::try_from(size).ok()) {
-            let _ = bytes.try_reserve_exact(size);
+            drop(bytes.try_reserve_exact(size));
         }
         bytes
     }).await

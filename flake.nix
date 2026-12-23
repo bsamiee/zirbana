@@ -78,8 +78,6 @@
               packages = [
                 pkgs.gh-actions-lock
                 pkgs.jactionlint
-                pkgs.jq
-                pkgs.shellcheck
               ];
             };
             regctl = {

@@ -7,7 +7,7 @@ use cargo_util_schemas::manifest::{InheritableDependency, InheritableField, Toml
 use glob::{MatchOptions, Pattern};
 use zirbana_document::error::{Refusal, Rule};
 
-use crate::closure::{Closure, DEBIAN, Images, Input, find_present, find_root, join, join_within, reach};
+use crate::closure::{Closure, DEBIAN, Images, Input, find_present, find_root, join_within, reach};
 use crate::error::ImageError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

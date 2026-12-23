@@ -74,6 +74,7 @@ pub(super) const FILES: [&str; 5] = [MANIFEST, LOCK, VERSIONS[0], VERSIONS[1], "
 pub(crate) async fn read<E>(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
 where E: From<ImageError> {
     const PIN: Images = Images { build: crate::closure::IMAGES.uv, run: DEBIAN, manager: None };
+    const LIST: [&str; 4] = ["uv", "workspace", "list", "--paths"];
     let (root, folder, _) = find_root(folder, LOCK, snapshot)?;
     let unlisted = || ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) };
     let pyproject = join(&folder, MANIFEST);
@@ -91,7 +92,6 @@ where E: From<ImageError> {
         .filter(|(path, _)| files.contains(*path) || Path::new(path).ends_with(MANIFEST))
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
     let evaluate = |inputs, command: &[&str]| Evaluation { image: PIN.build, files: inputs, workdir: in_repo(&root), command: command.iter().copied().map(str::to_owned).collect() };
-    const LIST: [&str; 4] = ["uv", "workspace", "list", "--paths"];
     let (listed, exported) = match stated {
         Ok(Pyproject { project: Project { name } }) => {
             let list = run(evaluate(read.clone(), &LIST));

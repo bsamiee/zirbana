@@ -104,6 +104,7 @@ jobs:
               with:
                   server-url: ${{ steps.nix.outputs.upload-url }}
                   skip-push: "true"
+                  cache-config-retries: "6"
             - name: Log in to GHCR
               timeout-minutes: *net
               env: &ghcr

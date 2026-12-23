@@ -64,7 +64,7 @@ fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use
     let database = [
         Change::CreateDatabase { name: DATABASE.to_owned(), owner: DATABASE.to_owned() },
         Change::Grant { database: DATABASE.to_owned(), structured: false },
-        Change::Bound { database: DATABASE.to_owned(), temp: 524_288 },
+        Change::Bound { database: DATABASE.to_owned(), temp: 1_048_576 },
     ];
     assert_eq!(got.steps, roles.chain(database).chain(database_work(rows())).collect::<Vec<_>>());
     Ok(())
@@ -113,7 +113,7 @@ fn work_schema_drift_is_repaired_at_the_affected_row_or_grant(#[case] edit: fn(W
                         claimed: true,
                         granted: true,
                         structure: DatabaseStructure::Existing,
-                        temp: Some(524_288),
+                        temp: Some(1_048_576),
                         work: edit(held),
                         ..Database::default()
                     }),

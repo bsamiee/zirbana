@@ -102,9 +102,11 @@ async fn with_peer<T>(requests: Requests, test: impl AsyncFnOnce(Connection) -> 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = NonZero::try_from(listener.local_addr()?.port())?;
     let options = Connect::new("127.0.0.1".into(), port, "fixture".into(), zirbana_ssh::connection::Auth::Key(login), HostTrust::Pinned(presented));
+    let mut config = Config::default();
+    config.keys = vec![host];
     let serve = async {
         let (socket, _) = listener.accept().await?;
-        let (_, stream) = server::start_stream(Arc::new(Config { keys: vec![host], ..Config::default() }), socket, peer).await?;
+        let (_, stream) = server::start_stream(Arc::new(config), socket, peer).await?;
         stream.await?;
         Err::<T, Box<dyn Error>>("SSH fixture disconnected before the operation completed".into())
     };

@@ -204,6 +204,6 @@ async fn replaced(docker: &Docker, container: &str, entry: Entry<'_>, mode: Writ
         }
     });
     let written = write.await;
-    let _ = complete.send(written.is_ok());
+    complete.send(written.is_ok()).unwrap_or_default();
     transferred(written, task.await.map_err(io::Error::from)?)
 }

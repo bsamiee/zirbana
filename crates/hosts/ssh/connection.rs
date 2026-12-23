@@ -215,7 +215,8 @@ impl Connection {
             HostTrust::Authority(_) => (),
             HostTrust::FirstUse => preferred.host_key_certificates = Cow::Borrowed(&[]),
         }
-        let mut config = client::Config { preferred, ..client::Config::default() };
+        let mut config = client::Config::default();
+        config.preferred = preferred;
         if let Some((interval, retries)) = options.keepalive {
             config.keepalive_interval = Some(interval);
             config.keepalive_max = retries.get();

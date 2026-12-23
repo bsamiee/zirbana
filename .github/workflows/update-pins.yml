@@ -1,24 +1,21 @@
 # --- [WORKFLOW] -------------------------------------------------------------------------
 
 name: Update pins
-run-name: ${{ format('Update pins{0}{1}', case(github.event_name == 'repository_dispatch', ' (toolchain)', ''), case(inputs.dry-run || github.ref != format('refs/heads/{0}', github.event.repository.default_branch), ' (dry run)', '')) }}
+run-name: ${{ format('Update pins{0}', case(inputs.dry-run, ' (dry run)', '')) }}
 
 on:
     schedule:
         - cron: "45 5 * * 1"
           timezone: "America/Chicago"
-    repository_dispatch:
-        types: [update-actions]
     workflow_dispatch:
         inputs:
             dry-run:
-                description: Prepare a pin patch for review without opening or updating the pull request
+                description: Print the pin changes without opening or updating the pull request
                 type: boolean
                 default: true
 
 concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
-    queue: max
 
 cache-mode: none
 
@@ -53,42 +50,20 @@ jobs:
               timeout-minutes: 15
               with:
                   dev-shell: ci-pins
-            - name: Refresh third-party actions
-              if: ${{ github.event_name != 'repository_dispatch' }}
+            - name: Update flake inputs and actions
               timeout-minutes: 15
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |-
-                  source="$(jq -r '.nodes[.nodes[.root].inputs.platform].locked | "\(.owner)/\(.repo)"' flake.lock)"
-                  # jactionlint skips workflows the lock covers, so the lock is rebuilt after the update
-                  rm -f .github/workflows/actions.lock
-                  jactionlint update --apply --freeze --exclude-action "(?i)^${source//./[.]}/"
-                  gh-actions-lock --no-narrow --no-interactive
-            - name: Promote the dispatched toolchain release
-              if: ${{ github.event_name == 'repository_dispatch' }}
-              timeout-minutes: 15
-              env:
-                  GH_TOKEN: ${{ github.token }}
-                  TAG: ${{ github.event.client_payload.tag }}
-                  REVISION: ${{ github.event.client_payload.revision }}
-              run: |-
-                  read -r source current < <(jq -r '.nodes[.nodes[.root].inputs.platform].locked | "\(.owner)/\(.repo) \(.rev)"' flake.lock)
-                  # Dispatches can arrive out of order; a release behind the lock changes nothing
-                  [[ "$(gh api "repos/$source/compare/$current...$REVISION" --jq .status)" != behind ]] || exit 0
-                  nix flake lock --override-input platform "github:$source/$REVISION"
-                  git ls-files -z '.github/workflows/*.yml' '.github/actions/*/action.yml' \
-                    | SOURCE="$source" xargs -0 -r python3 -c 'import os, pathlib, re, sys; e = os.environ; pat = re.compile(r"(uses:\s+" + re.escape(e["SOURCE"]) + r"/\.github/(?:actions|workflows)/[^@\s]+)@\S+.*", re.I); suffix = "@" + e["REVISION"] + " # " + e["TAG"]; [pathlib.Path(p).write_text(pat.sub(lambda m: m.group(1) + suffix, pathlib.Path(p).read_text())) for p in sys.argv[1:]]'
-                  gh-actions-lock --no-narrow --no-interactive
-            - id: changes
-              name: Select changed pins
-              run: |-
-                  if ! git diff HEAD --quiet -- flake.lock .github/workflows; then
-                    printf 'changed=true\n' >>"$GITHUB_OUTPUT"
-                  fi
+                  nix flake update
+                  rm .github/workflows/actions.lock
+                  jactionlint update --apply
+                  gh-actions-lock
+                  git diff
             - id: app-token
               name: Create pins App token
-              if: ${{ steps.changes.outputs.changed == 'true' && !inputs.dry-run && github.ref_name == github.event.repository.default_branch }}
-              uses: actions/create-github-app-token@v3.4.0
+              if: ${{ !inputs.dry-run }}
+              uses: actions/create-github-app-token@v3.5.0
               timeout-minutes: *net
               with:
                   client-id: ${{ secrets.PINS_APP_CLIENT_ID }}
@@ -97,29 +72,13 @@ jobs:
                   permission-pull-requests: write
                   permission-workflows: write
             - name: Refresh the pins pull request
-              if: ${{ steps.app-token.outcome == 'success' }}
+              if: ${{ !inputs.dry-run }}
+              uses: peter-evans/create-pull-request@v8.1.4
               timeout-minutes: *net
-              env:
-                  GH_TOKEN: ${{ steps.app-token.outputs.token }}
-                  BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
-                  TITLE: "chore(pins): refresh toolchain and actions"
-                  BODY: Pin updates from ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}.
-              run: |-
-                  git add -- flake.lock .github/workflows
-                  gh auth setup-git
-                  bot_id="$(gh api "users/$BOT" --jq .id)"
-                  git -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" commit --quiet --message "$TITLE"
-                  git push --force origin HEAD:refs/heads/update/pins
-                  pr_count="$(gh pr list --head update/pins --json number --jq length)"
-                  (( pr_count > 0 )) || gh pr create --head update/pins --title "$TITLE" --body "$BODY"
-            - name: Report pin sync summary
-              if: ${{ !cancelled() }}
-              env:
-                  EVENT: ${{ github.event_name }}
-                  DRY_RUN: ${{ inputs.dry-run || github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
-              run: |-
-                  diff_args=(--stat)
-                  [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || diff_args+=("$GITHUB_SHA" HEAD)
-                  diff_stat="$(git diff "${diff_args[@]}")"
-                  printf '### Pin synchronization\n\n| Field | Value |\n| --- | --- |\n| Event | \140%s\140 |\n| Dry run | \140%s\140 |\n\n\140\140\140\n%s\n\140\140\140\n' \
-                    "$EVENT" "$DRY_RUN" "${diff_stat:-No pin changes}" >>"$GITHUB_STEP_SUMMARY"
+              with:
+                  token: ${{ steps.app-token.outputs.token }}
+                  sign-commits: true
+                  branch: update/pins
+                  commit-message: "chore(pins): refresh toolchain and actions"
+                  title: "chore(pins): refresh toolchain and actions"
+                  body: Pin updates from ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}.
