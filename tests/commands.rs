@@ -121,6 +121,7 @@ fn engine(home: &Path) -> Command {
         .env("HOME", home)
         .env("DOCKER_HOST", format!("unix://{}", home.join("docker.sock").display()))
         .env_remove("DOCKER_CONTEXT")
+        .env_remove("DOPPLER_TOKEN")
         .env_remove("ZIRBANA_DIR")
         .env_remove("ZIRBANA_LOG")
         .env_remove("ZIRBANA_STARTED")
