@@ -8,7 +8,7 @@ use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{IdentityCache, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
-use aws_sdk_s3::types::{BucketLifecycleConfiguration, TransitionDefaultMinimumObjectSize};
+use aws_sdk_s3::types::{BucketLifecycleConfiguration, DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule, TransitionDefaultMinimumObjectSize};
 use aws_types::SdkConfig;
 use aws_types::request_id::RequestId;
 use futures::{StreamExt, future, stream};
@@ -18,12 +18,17 @@ use serde_json::Value;
 use url::form_urlencoded;
 use validated::Validated;
 
+use crate::buckets::ObjectLock;
 use crate::buckets::access::{PolicyChange, decode, public_read_change};
 use crate::buckets::lifecycle::{RuleChange, expiration_change};
 use crate::capabilities::Capabilities;
 use crate::client::{AccessKey, ObjectStorage, http_client};
 use crate::errors::{Request, StorageError, has_code, read_error, write_error};
 use crate::identities::{Identity, bucket_policy};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MAXIMUM_RETENTION_DAYS: u32 = 36_500;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,6 +53,7 @@ pub struct RuleNames<'name> {
 pub struct BucketConfiguration {
     pub policy: Option<Value>,
     pub lifecycle: Option<GetBucketLifecycleConfigurationOutput>,
+    pub object_lock: ObjectLock,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -61,6 +67,8 @@ pub struct Tenant {
 #[derive(Debug, Clone, PartialEq, strum::IntoStaticStr)]
 pub enum TenantChange {
     CreateBucket { bucket: String },
+    PutBucketVersioning { bucket: String },
+    PutObjectLockConfiguration { bucket: String, retention_days: Option<u32> },
     PutBucketPolicy { bucket: String, policy: Value },
     DeleteBucketPolicy { bucket: String },
     PutBucketLifecycleConfiguration { bucket: String, lifecycle: BucketLifecycleConfiguration, minimum: Option<TransitionDefaultMinimumObjectSize> },
@@ -76,6 +84,8 @@ impl TenantChange {
     fn subject(&self) -> &str {
         match self {
             Self::CreateBucket { bucket }
+            | Self::PutBucketVersioning { bucket }
+            | Self::PutObjectLockConfiguration { bucket, .. }
             | Self::PutBucketPolicy { bucket, .. }
             | Self::DeleteBucketPolicy { bucket }
             | Self::PutBucketLifecycleConfiguration { bucket, .. }
@@ -153,7 +163,14 @@ impl Tenant {
 impl BucketConfiguration {
     fn changes(&self, bucket: &str, spec: Option<BucketSpec>, names: RuleNames<'_>) -> Validated<Vec<TenantChange>, StorageError> {
         let policy = public_read_change(self.policy.as_ref(), bucket, names.public_statement, spec.map(|wanted| wanted.public));
-        let lifecycle = expiration_change(self.lifecycle.as_ref(), bucket, names.expiration_rule, spec.and_then(|wanted| wanted.expiration_days));
+        let expiration_days = spec.and_then(|wanted| wanted.expiration_days);
+        let locked = spec.is_some_and(|wanted| wanted.append_only);
+        let retention = locked.then(|| expiration_days.map_or(MAXIMUM_RETENTION_DAYS, |days| days.get().min(MAXIMUM_RETENTION_DAYS)));
+        let held = self.object_lock.days.filter(|_| self.object_lock.mode.as_deref() == Some(ObjectLockRetentionMode::Governance.as_str()));
+        let versioned = (locked && !self.object_lock.enabled).then(|| TenantChange::PutBucketVersioning { bucket: bucket.to_owned() });
+        let retained = (spec.is_some() && retention != held).then(|| TenantChange::PutObjectLockConfiguration { bucket: bucket.to_owned(), retention_days: retention });
+        let deletes_replaced = spec.is_some() && (expiration_days.is_some() || !locked) && (locked || self.object_lock.enabled);
+        let lifecycle = expiration_change(self.lifecycle.as_ref(), bucket, names.expiration_rule, expiration_days, deletes_replaced);
         let bucket = bucket.to_owned();
         Validated::from(policy).map2(Validated::from(lifecycle), |policy, lifecycle| {
             let policy = policy.map(|change| match change {
@@ -164,7 +181,7 @@ impl BucketConfiguration {
                 RuleChange::Put { rules, minimum } => TenantChange::PutBucketLifecycleConfiguration { bucket: bucket.clone(), lifecycle: rules, minimum },
                 RuleChange::Delete => TenantChange::DeleteBucketLifecycle { bucket: bucket.clone() },
             });
-            iter::chain(policy, lifecycle).collect()
+            iter::chain(policy, versioned).chain(retained).chain(lifecycle).collect()
         })
     }
 }
@@ -189,8 +206,10 @@ impl Server {
             Err(error) if error.as_service_error().is_some_and(aws_sdk_s3::operation::head_bucket::HeadBucketError::is_not_found) || has_code(&error, "NoSuchBucket") => return Validated::Good(None),
             Err(error) => return Validated::fail(read_error("HeadBucket", name)(error)),
         }
-        let (policy, lifecycle) = future::join(self.storage.policy(name), self.storage.lifecycle(name)).await;
-        Validated::from(policy).map2(Validated::from(lifecycle), |policy, lifecycle| Some(BucketConfiguration { policy, lifecycle }))
+        let (policy, lifecycle, object_lock) = Box::pin(future::join3(self.storage.policy(name), self.storage.lifecycle(name), self.storage.object_lock(name))).await;
+        Validated::from(policy).map3(Validated::from(lifecycle), Validated::from(object_lock), |policy, lifecycle, object_lock| {
+            Some(BucketConfiguration { policy, lifecycle, object_lock: object_lock.unwrap_or_default() })
+        })
     }
 
     async fn identity(&self, name: &str) -> Validated<Option<Identity>, StorageError> {
@@ -261,6 +280,14 @@ impl Server {
         match change {
             TenantChange::CreateBucket { bucket } => {
                 let request = s3.create_bucket().bucket(bucket).customize().config_override(aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()));
+                request.send().await.map(|output| request_id(&output)).map_err(write_error(operation, bucket))
+            }
+            TenantChange::PutBucketVersioning { bucket } => self.storage.set_versioning(bucket, true).await.map(|()| None),
+            TenantChange::PutObjectLockConfiguration { bucket, retention_days } => {
+                let retention = |days: u32| DefaultRetention::builder().mode(ObjectLockRetentionMode::Governance).days(days.cast_signed()).build();
+                let rule = retention_days.map(|days| ObjectLockRule::builder().default_retention(retention(days)).build());
+                let configuration = ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build();
+                let request = s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(configuration);
                 request.send().await.map(|output| request_id(&output)).map_err(write_error(operation, bucket))
             }
             TenantChange::PutBucketPolicy { bucket, policy } =>

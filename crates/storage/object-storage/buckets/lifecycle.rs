@@ -2,7 +2,7 @@ use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
-use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, TransitionDefaultMinimumObjectSize};
+use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration, TransitionDefaultMinimumObjectSize};
 use itertools::Itertools;
 
 use crate::client::ObjectStorage;
@@ -18,18 +18,22 @@ pub enum RuleChange {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn expiration_change(current: Option<&GetBucketLifecycleConfigurationOutput>, bucket: &str, rule_id: &str, days: Option<NonZero<u32>>) -> Result<Option<RuleChange>, StorageError> {
+pub fn expiration_change(
+    current: Option<&GetBucketLifecycleConfigurationOutput>,
+    bucket: &str,
+    rule_id: &str,
+    days: Option<NonZero<u32>>,
+    delete_replaced: bool,
+) -> Result<Option<RuleChange>, StorageError> {
     const OPERATION: &str = "PutBucketLifecycleConfiguration";
-    let wanted = days
-        .map(|days| {
-            let count = i32::try_from(days.get()).map_err(|_| StorageError::Expiration { bucket: bucket.to_owned(), days })?;
-            LifecycleRule::builder()
-                .id(rule_id)
-                .status(ExpirationStatus::Enabled)
-                .filter(LifecycleRuleFilter::builder().prefix("").build())
-                .expiration(LifecycleExpiration::builder().days(count).build())
-                .build()
-                .map_err(input_error(OPERATION, bucket))
+    let expiration = days
+        .map(|days| i32::try_from(days.get()).map(|count| LifecycleExpiration::builder().days(count).build()).map_err(|_| StorageError::Expiration { bucket: bucket.to_owned(), days }))
+        .transpose()?;
+    let replaced = delete_replaced.then(|| NoncurrentVersionExpiration::builder().noncurrent_days(1).build());
+    let wanted = (expiration.is_some() || replaced.is_some())
+        .then(|| {
+            let rule = LifecycleRule::builder().id(rule_id).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix("").build());
+            rule.set_expiration(expiration).set_noncurrent_version_expiration(replaced).build().map_err(input_error(OPERATION, bucket))
         })
         .transpose()?;
     let is_owned = |rule: &&LifecycleRule| rule.id() == Some(rule_id);

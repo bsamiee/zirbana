@@ -21,7 +21,6 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration     | `deployment/retirement`                     | Plans remove them or name what is kept                     |
 |  [08]   | Created networks lack a gateway on AWS and an ingress rule on Google Cloud      | `networking/virtual-networks`               | Created machines are reachable                             |
 |  [09]   | Index builds of a schema change end after five minutes                          | `deployment/services`                       | Builds run until they finish                               |
-|  [10]   | Locked buckets on SeaweedFS permit an overwrite                                 | `storage/object-storage`                    | Overwrites are refused and versions kept                   |
 |  [11]   | Release identity digests report text                                            | `deployment/releases`                       | Identity digests the resolved model                        |
 |  [12]   | Checkouts of one project share containers and databases                         | `deployment/development`                    | Each checkout has its own                                  |
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |

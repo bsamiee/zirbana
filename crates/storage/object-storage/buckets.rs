@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::error::Report;
 
 use aws_sdk_s3::operation::create_bucket::CreateBucketError;
-use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration, ObjectLockEnabled, ObjectOwnership, Tag};
+use aws_sdk_s3::types::{BucketLocationConstraint, BucketVersioningStatus, CreateBucketConfiguration, ObjectLockEnabled, ObjectOwnership, Tag, VersioningConfiguration};
 use futures::future::OptionFuture;
 use http::StatusCode;
 use itertools::Itertools;
@@ -20,7 +20,6 @@ use crate::errors::{StorageError, has_code, input_error, read_error, write_error
 
 pub mod access;
 pub mod lifecycle;
-mod versioning;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -117,7 +116,7 @@ impl ObjectStorage {
         self.confirm_owner(receipt).await?;
         OptionFuture::from(settings.versioning.map(|enabled| self.set_versioning(bucket, enabled))).await.transpose()?;
         let current = self.lifecycle(bucket).await?;
-        let change = expiration_change(current.as_ref(), bucket, &format!("expiration-{}", receipt.attempt), settings.expiration_days)?;
+        let change = expiration_change(current.as_ref(), bucket, &format!("expiration-{}", receipt.attempt), settings.expiration_days, false)?;
         OptionFuture::from(change.map(|change| self.change_lifecycle(bucket, change))).await.transpose().map(drop)
     }
 
@@ -133,6 +132,20 @@ impl ObjectStorage {
             },
             Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(()),
             Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn set_versioning(&self, bucket: &str, enabled: bool) -> Result<(), StorageError> {
+        let desired = if enabled { BucketVersioningStatus::Enabled } else { BucketVersioningStatus::Suspended };
+        let held = self.versioning(bucket).await?;
+        if held.as_ref() == Some(&desired) || !enabled && held.is_none() {
+            return Ok(());
+        }
+        let configuration = VersioningConfiguration::builder().status(desired).build();
+        match self.s3.put_bucket_versioning().bucket(bucket).versioning_configuration(configuration).send().await {
+            Ok(_) => Ok(()),
+            Err(error) if has_code(&error, "InvalidBucketState") => Err(read_error("PutBucketVersioning", bucket)(error)),
+            Err(error) => Err(write_error("PutBucketVersioning", bucket)(error)),
         }
     }
 
@@ -167,7 +180,7 @@ impl ObjectStorage {
 // --- [OBSERVATION]
 
 impl ObjectStorage {
-    async fn object_lock(&self, bucket: &str) -> Result<Option<ObjectLock>, StorageError> {
+    pub(crate) async fn object_lock(&self, bucket: &str) -> Result<Option<ObjectLock>, StorageError> {
         match self.s3.get_object_lock_configuration().bucket(bucket).send().await {
             Ok(answer) => Ok(answer.object_lock_configuration.map(|configuration| {
                 let retention = configuration.rule().and_then(|rule| rule.default_retention());
@@ -217,9 +230,8 @@ impl ObjectStorage {
         }
     }
 
-    async fn versioning(&self, bucket: &str) -> Result<String, StorageError> {
-        let answer = self.s3.get_bucket_versioning().bucket(bucket).send().await.map_err(read_error("GetBucketVersioning", bucket))?;
-        Ok(answer.status.map_or_else(|| "Unversioned".to_owned(), |status| status.as_str().to_owned()))
+    async fn versioning(&self, bucket: &str) -> Result<Option<BucketVersioningStatus>, StorageError> {
+        self.s3.get_bucket_versioning().bucket(bucket).send().await.map(|answer| answer.status).map_err(read_error("GetBucketVersioning", bucket))
     }
 
     pub async fn observe_bucket(&self, bucket: &str) -> Result<BucketState, StorageError> {
@@ -244,7 +256,7 @@ impl ObjectStorage {
         let object_lock = resolve(object_lock, &mut unresolved).flatten();
         let public_access_block = resolve(public_access_block, &mut unresolved).flatten();
         let encryption = resolve(encryption, &mut unresolved).unwrap_or_default();
-        let versioning = resolve(versioning, &mut unresolved);
+        let versioning = resolve(versioning, &mut unresolved).map(|status| status.map_or_else(|| "Unversioned".to_owned(), |status| status.as_str().to_owned()));
         let public_policy = resolve(public_policy, &mut unresolved).flatten();
         let lifecycle = resolve(Some(lifecycle), &mut unresolved).flatten();
         let (expiration_days, unread) = lifecycle.as_ref().map_or_default(expiration_days);
