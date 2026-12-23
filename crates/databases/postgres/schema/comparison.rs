@@ -5,7 +5,7 @@ use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
 
 use super::definition::digest;
-use crate::connection::{ADMINISTRATOR, LOCK_TIMEOUT, execute_formatted, maintenance_options, open, query_error, with_session};
+use crate::connection::{Endpoints, LOCK_TIMEOUT, execute_formatted};
 use crate::errors::PostgresError;
 use crate::server::Server;
 
@@ -19,16 +19,6 @@ pub struct SchemaObjects<'sql> {
     pub indexes: &'sql str,
     pub routines: &'sql str,
     pub rows: &'sql str,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum DriftError {
-    #[error("cannot change {object} of the declared schema without replacing it")]
-    Drift { object: String },
-    #[error("expected `create type`, `create domain` or `create table` in the declared schema, found `{statement}`")]
-    Statement { statement: String },
-    #[error(transparent)]
-    Query(#[from] sqlx::Error),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, derive_more::Display)]
@@ -78,7 +68,7 @@ struct Statement<'sql> {
 }
 
 impl<'sql> SchemaObjects<'sql> {
-    fn statements(&self) -> Result<Vec<Statement<'sql>>, DriftError> {
+    fn statements(&self) -> Result<Vec<Statement<'sql>>, PostgresError> {
         let Self { name: schema, types, tables, .. } = *self;
         [types, tables]
             .into_iter()
@@ -93,7 +83,7 @@ impl<'sql> SchemaObjects<'sql> {
                     _ => None,
                 };
                 let name = words.next().and_then(|path| path.split_once('.')).filter(|(namespace, _)| namespace.trim_matches('"') == schema).map(|(_, name)| name.trim_end_matches('('));
-                kind.zip(name).map(|(kind, name)| Statement { kind, name, sql }).ok_or_else(|| DriftError::Statement { statement: sql.to_owned() })
+                kind.zip(name).map(|(kind, name)| Statement { kind, name, sql }).ok_or_else(|| PostgresError::Statement { statement: sql.to_owned() })
             })
             .collect()
     }
@@ -120,7 +110,7 @@ impl<'sql> SchemaObjects<'sql> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<Option<bool>, DriftError> {
+pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> {
     let statements = declared.statements()?;
     let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await?;
     let current = match recorded_signature(&mut transaction, declared.name).await? {
@@ -132,7 +122,7 @@ pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<
     Ok(current)
 }
 
-pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<(), DriftError> {
+pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<(), PostgresError> {
     let statements = declared.statements()?;
     let mut transaction = connection.begin().await?;
     execute(&mut transaction, "SET LOCAL search_path = pg_catalog, pg_temp").await?;
@@ -154,7 +144,7 @@ pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'
     Ok(transaction.commit().await?)
 }
 
-async fn repair(connection: &mut PgConnection, declared: &SchemaObjects<'_>, statements: &[Statement<'_>], previous: BTreeMap<Object, Definition>) -> Result<(), DriftError> {
+async fn repair(connection: &mut PgConnection, declared: &SchemaObjects<'_>, statements: &[Statement<'_>], previous: BTreeMap<Object, Definition>) -> Result<(), PostgresError> {
     let wanted = declared_objects(connection, declared, statements).await?;
     let missing = {
         let existing = previous.keys().map(|object| (object.kind, object.parent.as_str())).collect::<BTreeSet<_>>();
@@ -164,7 +154,7 @@ async fn repair(connection: &mut PgConnection, declared: &SchemaObjects<'_>, sta
         execute(connection, statement.sql).await?;
     }
     let found = if missing.is_empty() { previous } else { live_objects(connection, declared.name, statements).await? };
-    let drift = |object: &Object| DriftError::Drift { object: object.to_string() };
+    let drift = |object: &Object| PostgresError::Drift { object: object.to_string() };
     let mut removed = found
         .iter()
         .filter(|(object, _)| object.kind == ObjectKind::ForeignKey && !wanted.contains_key(*object))
@@ -227,21 +217,21 @@ async fn execute(connection: &mut PgConnection, statement: &str) -> Result<(), s
 
 impl Server<'_> {
     pub async fn has_current_schema(&self, database: &str, declared: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> {
-        self.endpoints.with_session(database, async |connection| is_current(connection, declared).await.map_err(|source| PostgresError::Drift { database: database.to_owned(), source })).await
+        self.endpoints.with_session(database, async |connection| is_current(connection, declared).await).await
     }
 
     pub async fn reconcile_schema(&self, database: &str, owner: &str, password: &SecretString, declared: &SchemaObjects<'_>) -> Result<(), PostgresError> {
-        self.endpoints
-            .with_session(database, async |connection| {
-                let grant = sqlx::query_scalar("SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I', $1::text, $2::text)").bind(database).bind(owner);
-                execute_formatted(connection, grant).await.map_err(query_error(ADMINISTRATOR, database))
-            })
-            .await?;
-        let options = maintenance_options(self.endpoints.server, owner, password, database)?.options([("lock_timeout", LOCK_TIMEOUT.as_millis())]);
+        let grant = sqlx::query_scalar("SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I', $1::text, $2::text)").bind(database).bind(owner);
+        self.endpoints.with_session(database, async |connection| Ok(execute_formatted(connection, grant).await?)).await?;
+        let endpoints = Endpoints { administrator: owner, superuser: false, password, ..self.endpoints };
         let attempt = async || {
-            let session = open(&options, owner, database).await?;
-            with_session(session, owner, database, async |connection| reconcile(connection, declared).await.map_err(|source| PostgresError::Drift { database: database.to_owned(), source })).await
+            let session = endpoints.with_session(database, async |connection| {
+                execute(connection, &format!("SET lock_timeout = {}", LOCK_TIMEOUT.as_millis())).await?;
+                reconcile(connection, declared).await
+            });
+            session.await
         };
-        attempt.retry(ExponentialBuilder::default().with_jitter()).when(PostgresError::is_lock_timeout).await
+        let is_blocked = |failure: &PostgresError| failure.query().and_then(sqlx::Error::as_database_error).and_then(sqlx::error::DatabaseError::code).as_deref() == Some("55P03");
+        attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
     }
 }

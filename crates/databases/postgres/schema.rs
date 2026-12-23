@@ -42,8 +42,6 @@ pub enum DefinitionError {
     Encoding { file: PathBuf, source: core::str::Utf8Error },
     #[error("could not decode the answer of {tool}")]
     Decode { tool: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("could not walk the folder `{}`", folder.display())]
-    Folder { folder: PathBuf, source: walkdir::Error },
     #[error(transparent)]
     Io(#[from] io::Error),
 }

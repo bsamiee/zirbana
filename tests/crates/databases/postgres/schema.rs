@@ -87,7 +87,7 @@ async fn sql_folders_distinguish_invalid_roots_and_broken_declarations_from_unre
     fs_err::os::unix::fs::symlink("missing", root.join("notes"))?;
     assert_eq!(read(root).await?, files(&[("init.sql", "create table x(id int);")]));
     fs_err::os::unix::fs::symlink("missing", root.join("views.sql"))?;
-    assert_matches!(read(root).await, Err(DefinitionError::Folder { source, .. }) if source.path() == Some(root.join("views.sql").as_path()));
+    assert_matches!(read(root).await, Err(DefinitionError::Io(source)) if source.kind() == io::ErrorKind::NotFound && source.to_string().contains("views.sql"));
     Ok(())
 }
 

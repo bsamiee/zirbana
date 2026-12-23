@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, PgConnection};
 
-use crate::connection::{ADMINISTRATOR, query_error};
 use crate::errors::PostgresError;
 use crate::tools::{ToolSession, Tools, decode};
 
@@ -100,12 +99,8 @@ impl SettingsFile<'_> {
 
     fn statement(&self, sql: &str) -> String { sql.replace(":'revision'", &format!("'{}'", self.revision_setting.replace('\'', "''"))) }
 
-    pub async fn observe(&self, connection: &mut PgConnection) -> Result<ServerSettings, PostgresError> {
-        sqlx::query_scalar::<_, Json<ServerSettings>>(AssertSqlSafe(self.statement(include_str!("configuration.sql"))))
-            .fetch_one(connection)
-            .await
-            .map(|Json(settings)| settings)
-            .map_err(query_error(ADMINISTRATOR, ADMINISTRATOR))
+    pub async fn observe(&self, connection: &mut PgConnection) -> Result<ServerSettings, sqlx::Error> {
+        sqlx::query_scalar::<_, Json<ServerSettings>>(AssertSqlSafe(self.statement(include_str!("configuration.sql")))).fetch_one(connection).await.map(|Json(settings)| settings)
     }
 
     pub async fn read<T: Tools>(&self, session: ToolSession<'_, T>) -> Result<ServerSettings, T::Failure> {

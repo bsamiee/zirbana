@@ -5,7 +5,7 @@ use itertools::Itertools;
 use sqlx::postgres::PgBindIterExt;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
-use crate::connection::{ADMINISTRATOR, execute_formatted, query_error};
+use crate::connection::execute_formatted;
 use crate::errors::PostgresError;
 use crate::extensions::catalog::CONTROL_PATH;
 use crate::ownership::{Mark, set_settings_pending};
@@ -32,7 +32,7 @@ const LIBRARIES: &str = r"SELECT DISTINCT pg_catalog.format('LOAD %L',
     JOIN pg_catalog.pg_depend ON refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND refobjid = pg_extension.oid AND deptype = 'e'
     JOIN pg_catalog.pg_proc ON classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND objid = pg_proc.oid
     JOIN pg_catalog.pg_language ON pg_language.oid = prolang AND lanname = 'c'
-    WHERE pg_proc.probin IS NOT NULL AND (extname::text = ANY($1)) = $2
+    WHERE current_setting('is_superuser')::bool AND pg_proc.probin IS NOT NULL AND (extname::text = ANY($1)) = $2
     ORDER BY 1";
 
 const CANONICAL: &str = "WITH original AS MATERIALIZED (
@@ -69,21 +69,20 @@ async fn scoped<'declared>(connection: &mut PgConnection, database: &str, settin
         let lower = name.to_ascii_lowercase();
         (declarations.insert(lower, value.as_str()).is_none()).then_some(()).ok_or_else(|| invalid(format!("setting `{name}` is named more than once")))?;
     }
-    let failed = query_error(ADMINISTRATOR, database);
     let known = async |session: &mut PgConnection| {
         sqlx::query_as::<_, (String, String)>(SETTINGS).bind(declarations.keys().map(String::as_str).bind_iter()).fetch_all(session).await.map(|rows| rows.into_iter().collect::<BTreeMap<_, _>>())
     };
-    let mut catalog = known(connection).await.map_err(&failed)?;
+    let mut catalog = known(connection).await?;
     let namespaces = declarations.keys().filter(|&name| !catalog.contains_key(name)).filter_map(|name| name.split_once('.').map(|(namespace, _)| namespace)).collect::<BTreeSet<_>>();
     if !namespaces.is_empty() {
         for matched in [true, false] {
-            let libraries = sqlx::query_scalar::<_, String>(LIBRARIES).bind(namespaces.iter().copied().bind_iter()).bind(matched).fetch_all(&mut *connection).await.map_err(&failed)?;
+            let libraries = sqlx::query_scalar::<_, String>(LIBRARIES).bind(namespaces.iter().copied().bind_iter()).bind(matched).fetch_all(&mut *connection).await?;
             let loaded = !libraries.is_empty();
             for load in libraries {
-                sqlx::raw_sql(AssertSqlSafe(load)).execute(&mut *connection).await.map_err(&failed)?;
+                sqlx::raw_sql(AssertSqlSafe(load)).execute(&mut *connection).await?;
             }
             if loaded {
-                catalog = known(connection).await.map_err(&failed)?;
+                catalog = known(connection).await?;
             }
             if !declarations.keys().any(|name| name.contains('.') && !catalog.contains_key(name)) {
                 break;
@@ -123,39 +122,37 @@ async fn values(connection: &mut PgConnection, settings: &BTreeMap<String, (&str
 }
 
 pub(crate) async fn observe(connection: &mut PgConnection, database: &str, roles: &[&str], settings: &BTreeMap<String, String>) -> Result<(bool, Option<String>), PostgresError> {
-    let failed = query_error(ADMINISTRATOR, database);
-    let actual = sqlx::query_as::<_, (String, String)>(STORED).fetch_all(&mut *connection).await.map_err(&failed)?.into_iter().collect::<BTreeMap<_, _>>();
+    let actual = sqlx::query_as::<_, (String, String)>(STORED).fetch_all(&mut *connection).await?.into_iter().collect::<BTreeMap<_, _>>();
     let path = actual.get(CONTROL_PATH).cloned();
     if settings.is_empty() {
         return Ok((!actual.is_empty(), path));
     }
     let scopes = scoped(connection, database, settings).await?;
-    let mut transaction = connection.begin().await.map_err(&failed)?;
-    let desired = values(&mut transaction, &scopes).await.map_err(&failed)?;
-    let conflicted = !limited_roles(&mut transaction, roles, &desired).await.map_err(&failed)?.is_empty();
-    transaction.rollback().await.map_err(failed)?;
+    let mut transaction = connection.begin().await?;
+    let desired = values(&mut transaction, &scopes).await?;
+    let conflicted = !limited_roles(&mut transaction, roles, &desired).await?.is_empty();
+    transaction.rollback().await?;
     Ok((actual != desired || conflicted, path))
 }
 
 pub(crate) async fn apply(connection: &mut PgConnection, database: &str, roles: &[String], owner: &str, settings: &BTreeMap<String, String>) -> Result<bool, PostgresError> {
-    let failed = query_error(ADMINISTRATOR, database);
     let scopes = scoped(connection, database, settings).await?;
-    let mut transaction = connection.begin().await.map_err(&failed)?;
-    let current = sqlx::query_as::<_, (String, String)>(STORED).fetch_all(&mut *transaction).await.map_err(&failed)?.into_iter().collect::<BTreeMap<_, _>>();
-    let desired = values(&mut transaction, &scopes).await.map_err(&failed)?;
-    let conflicting = limited_roles(&mut transaction, roles, &desired).await.map_err(&failed)?;
+    let mut transaction = connection.begin().await?;
+    let current = sqlx::query_as::<_, (String, String)>(STORED).fetch_all(&mut *transaction).await?.into_iter().collect::<BTreeMap<_, _>>();
+    let desired = values(&mut transaction, &scopes).await?;
+    let conflicting = limited_roles(&mut transaction, roles, &desired).await?;
     if current == desired && conflicting.is_empty() {
-        let waiting = Mark::read(&mut transaction, database, owner).await.map_err(&failed)?.is_some_and(|mark| mark.settings_pending);
-        transaction.rollback().await.map_err(failed)?;
+        let waiting = Mark::read(&mut transaction, database, owner).await?.is_some_and(|mark| mark.settings_pending);
+        transaction.rollback().await?;
         return Ok(waiting);
     }
     for name in current.keys().filter(|&name| !desired.contains_key(name)) {
         let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I RESET %I', $1::text, $2::text)").bind(database).bind(name);
-        execute_formatted(&mut transaction, reset).await.map_err(&failed)?;
+        execute_formatted(&mut transaction, reset).await?;
     }
     for role in conflicting {
         let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER ROLE %I IN DATABASE %I RESET %I', $1::text, $2::text, $3::text)").bind(role).bind(database).bind(TEMP_FILE_LIMIT);
-        execute_formatted(&mut transaction, reset).await.map_err(&failed)?;
+        execute_formatted(&mut transaction, reset).await?;
     }
     for (name, value) in desired.into_iter().filter(|(name, value)| current.get(name) != Some(value)) {
         let statement = match scopes.get(&name) {
@@ -167,10 +164,11 @@ pub(crate) async fn apply(connection: &mut PgConnection, database: &str, roles: 
                 sqlx::query_scalar(APPLY).bind(database).bind(name).bind(value),
             _ => sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I SET %I TO %L', $1::text, $2::text, $3::text)").bind(database).bind(name).bind(value),
         };
-        execute_formatted(&mut transaction, statement).await.map_err(&failed)?;
+        execute_formatted(&mut transaction, statement).await?;
     }
-    set_settings_pending(&mut transaction, database, owner, true).await.map_err(&failed)?;
-    transaction.commit().await.map_err(failed).map(|()| true)
+    set_settings_pending(&mut transaction, database, owner, true).await?;
+    transaction.commit().await?;
+    Ok(true)
 }
 
 async fn limited_roles(connection: &mut PgConnection, roles: &[impl AsRef<str>], desired: &BTreeMap<String, String>) -> Result<Vec<String>, sqlx::Error> {

@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::stream::{self, StreamExt};
 use nonempty_collections::NEVec;
 use serde::Serialize;
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use sqlx::{Connection, PgConnection};
 use validated::Validated;
 
-use self::catalog::{CONTROL_PATH, Catalog, ExtensionCatalogs, installed};
-use crate::connection::{ADMINISTRATOR, existing_databases, query_error};
+use self::catalog::{CONTROL_PATH, Catalog, ExtensionCatalogs, control_path, installed};
+use crate::connection::{execute_formatted, existing_databases};
 use crate::errors::PostgresError;
 use crate::server::Server;
 
@@ -58,13 +58,12 @@ impl Server<'_> {
         if wanted.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let failed = query_error(ADMINISTRATOR, ADMINISTRATOR);
         let (existing, catalogs) = self
             .endpoints
-            .with_session(ADMINISTRATOR, async |connection| {
+            .with_session(self.endpoints.database, async |connection| {
                 let names = wanted.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-                let existing = existing_databases(&mut *connection, &names).await.map_err(&failed)?;
-                let catalogs = ExtensionCatalogs::read(&mut *connection).await.map_err(&failed)?;
+                let existing = existing_databases(&mut *connection, &names).await?;
+                let catalogs = ExtensionCatalogs::read(&mut *connection).await?;
                 Ok((existing, catalogs))
             })
             .await?;
@@ -98,7 +97,7 @@ impl Server<'_> {
         };
         let NewDatabaseSource { session, inherited, has_baseline, role_path } = source;
         let proposed = self.endpoints.with_session(&session, async |connection| {
-            let current: String = sqlx::query_scalar("SELECT pg_catalog.current_setting($1)").bind(CONTROL_PATH).fetch_one(&mut *connection).await.map_err(query_error(ADMINISTRATOR, &session))?;
+            let (_, current) = control_path(connection).await?;
             let mut outcomes = Vec::with_capacity(requested.len());
             for (name, request) in requested {
                 let declared = request.path();
@@ -119,8 +118,8 @@ impl Server<'_> {
         const TEMPLATE: &str = "template1";
         let (accepting, role_path, regular): (Option<bool>, Option<String>, Option<String>) = self
             .endpoints
-            .with_session(ADMINISTRATOR, async |connection| {
-                sqlx::query_as(
+            .with_session(self.endpoints.database, async |connection| {
+                let source = sqlx::query_as(
                     "WITH account AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user),
                           paths AS (SELECT s.setdatabase, s.setrole, substring(config FROM strpos(config, '=') + 1) AS path
                                     FROM pg_catalog.pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS configs(config)
@@ -133,46 +132,37 @@ impl Server<'_> {
                 )
                 .bind(CONTROL_PATH)
                 .bind(TEMPLATE)
-                .fetch_one(connection)
-                .await
-                .map_err(query_error(ADMINISTRATOR, ADMINISTRATOR))
+                .fetch_one(connection);
+                Ok(source.await?)
             })
             .await?;
         if accepting == Some(false) {
             return Ok(None);
         }
-        let inherited = self.endpoints.with_session(TEMPLATE, async |connection| installed(connection).await.map_err(query_error(ADMINISTRATOR, TEMPLATE))).await?;
-        Ok(Some(NewDatabaseSource { inherited, has_baseline: regular.is_some(), session: regular.unwrap_or_else(|| ADMINISTRATOR.to_owned()), role_path }))
+        let inherited = self.endpoints.with_session(TEMPLATE, async |connection| Ok(installed(connection).await?)).await?;
+        Ok(Some(NewDatabaseSource { inherited, has_baseline: regular.is_some(), session: regular.unwrap_or_else(|| self.endpoints.database.to_owned()), role_path }))
     }
 }
 
 // --- [EXECUTION]
 
 pub(crate) async fn apply(connection: &mut PgConnection, database: &str, requested: &BTreeSet<Extension>) -> Result<(), PostgresError> {
-    let failed = query_error(ADMINISTRATOR, database);
-    let mut transaction = connection.begin().await.map_err(&failed)?;
-    let catalog = Catalog::read(&mut transaction).await.map_err(&failed)?;
-    let held = installed(&mut transaction).await.map_err(&failed)?;
+    let mut transaction = connection.begin().await?;
+    let catalog = Catalog::read(&mut transaction).await?;
+    let held = installed(&mut transaction).await?;
     for change in catalog.changes(&mut transaction, database, requested, &held).await? {
-        install(&mut transaction, &change).await.map_err(&failed)?;
+        install(&mut transaction, &change).await?;
     }
-    transaction.commit().await.map_err(failed)
+    Ok(transaction.commit().await?)
 }
 
 async fn install(connection: &mut PgConnection, change: &ExtensionChange) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar::<_, String>(
+    let statement = sqlx::query_scalar(
         "SELECT CASE WHEN e.oid IS NULL THEN pg_catalog.format('CREATE EXTENSION %I VERSION %L CASCADE', $1::text, $2::text)
                      ELSE pg_catalog.format('ALTER EXTENSION %I UPDATE TO %L', $1::text, $2::text) END
          FROM (VALUES (1)) present(slot)
          LEFT JOIN pg_catalog.pg_extension e ON e.extname::text = $1
          WHERE e.extversion IS DISTINCT FROM $2",
-    )
-    .bind(&change.name)
-    .bind(&change.version)
-    .fetch_optional(&mut *connection)
-    .await?;
-    match statement {
-        Some(statement) => sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await.map(drop),
-        None => Ok(()),
-    }
+    );
+    execute_formatted(connection, statement.bind(&change.name).bind(&change.version)).await
 }

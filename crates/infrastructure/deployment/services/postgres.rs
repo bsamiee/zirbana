@@ -94,7 +94,7 @@ impl<'request> DatabaseRequest<'request> {
 
     pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
         let schema = self.files.map(|files| DeclaredSchema { files, allowed_hazards: &self.allowed_hazards });
-        DatabaseSpec { name: self.spelling, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema, replicas: self.replicas }
+        DatabaseSpec { name: self.spelling, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema, replicas: self.replicas, .. }
     }
 }
 
@@ -283,7 +283,7 @@ pub(super) async fn configure(
             let changes = changes(docker, id, pooler.password, &desired, expected).await?;
             let restart = !changes.restart.is_empty();
             let reload = (!restart && (!changes.loaded || !changes.reload.is_empty())).then(|| {
-                let drain = (!changes.reconnect.is_empty()).then_some(pooler.pooler);
+                let drain = pooler.pooler.filter(|_| !changes.reconnect.is_empty());
                 Reload { name: name.clone(), id: id.clone(), bytes, was_loaded: changes.loaded, password: pooler.password.clone(), drain }
             });
             Ok::<_, DriverError>((restart.then(|| id.clone()), reload))

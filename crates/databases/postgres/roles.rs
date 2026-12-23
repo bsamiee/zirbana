@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::OptionFuture;
 use itertools::{EitherOrBoth, Itertools};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{Connection, FromRow, PgConnection};
 
-use crate::connection::{execute_formatted, local_options, login_error, open, query_error};
+use crate::connection::{execute_formatted, login_error};
 use crate::databases::DatabaseChange;
 use crate::errors::PostgresError;
 use crate::ownership::role_mark;
@@ -115,14 +116,14 @@ impl Server<'_> {
                     RoleState::Foreign
                 },
             (true, None) => rejected,
-            (true, Some(password)) => match PgConnection::connect_with(&local_options(self.endpoints.server, role, password, database)?).await {
-                Ok(probe) => probe.close().await.map(|()| accepted).map_err(query_error(role, database))?,
+            (true, Some(password)) => match PgConnection::connect_with(&self.endpoints.login(role, password, database)?).await {
+                Ok(probe) => probe.close().await.map(|()| accepted)?,
                 Err(source) => match login_error(&source) {
                     Some(("28P01", _)) => rejected,
                     Some(("42501", Some("CheckMyDatabase"))) if marked => accepted,
                     Some(("53300", Some("InitializeSessionUserId" | "CheckMyDatabase"))) => accepted,
                     Some((_, Some("internal_load_library"))) if libraries_drifted => accepted,
-                    _ => return Err(query_error(role, database)(source)),
+                    _ => return Err(PostgresError::from(source).within(role, database)),
                 },
             },
         };
@@ -155,32 +156,32 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
 
 // --- [EXECUTION]
 
-pub(crate) async fn create(connection: &mut PgConnection, role: &str, password: &SecretString, owner: &str) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar("SELECT format('CREATE ROLE %1$I LOGIN PASSWORD %2$L; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text)");
-    execute_formatted(connection, statement.bind(role).bind(password.expose_secret()).bind(role_mark(owner))).await
-}
-
-pub(crate) async fn enable(connection: &mut PgConnection, role: &str, password: &SecretString, owner: &str) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar("SELECT format('ALTER ROLE %1$I LOGIN PASSWORD %2$L VALID UNTIL ''infinity''; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text)");
-    execute_formatted(connection, statement.bind(role).bind(password.expose_secret()).bind(role_mark(owner))).await
+pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Result<(), sqlx::Error> {
+    let statement = sqlx::query_scalar(
+        "SELECT string_agg(format('GRANT %I TO %I WITH SET TRUE, INHERIT TRUE', rolname, current_user), '; ') FROM pg_catalog.pg_roles
+         WHERE rolname = ANY($1) AND NOT (pg_has_role(oid, 'SET') AND pg_has_role(oid, 'USAGE')) HAVING count(*) > 0",
+    );
+    execute_formatted(connection, statement.bind(roles)).await
 }
 
 impl Server<'_> {
+    pub(crate) async fn set_login(&self, connection: &mut PgConnection, verb: &str, role: &str, password: &SecretString) -> Result<(), sqlx::Error> {
+        let statement = sqlx::query_scalar("SELECT format('%4$s ROLE %1$I LOGIN PASSWORD %2$L VALID UNTIL ''infinity''; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text, $4::text)");
+        execute_formatted(connection, statement.bind(role).bind(password.expose_secret()).bind(role_mark(self.owner)).bind(verb)).await
+    }
+
     pub(crate) async fn limit_connections(&self, connection: &mut PgConnection, role: &str, connections: i32) -> Result<(), sqlx::Error> {
         let statement = sqlx::query_scalar("SELECT format('ALTER ROLE %1$I CONNECTION LIMIT %2$s; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::int, $3::text)");
         execute_formatted(connection, statement.bind(role).bind(connections).bind(role_mark(self.owner))).await
     }
 
-    pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str, within: &str) -> Result<(), PostgresError> {
-        let failed = query_error(crate::connection::ADMINISTRATOR, within);
-        execute_formatted(connection, sqlx::query_scalar("SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', $1::text)").bind(role)).await.map_err(&failed)?;
-        pgbouncer::disconnect_clients(self.endpoints, role).await?;
-        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection).await.map(drop).map_err(failed)
+    pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
+        assume(connection, &[role]).await?;
+        execute_formatted(connection, sqlx::query_scalar("SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', $1::text)").bind(role)).await?;
+        OptionFuture::from(self.endpoints.pooler.map(|port| pgbouncer::disconnect_clients(port, self.endpoints.password, role))).await.transpose()?;
+        sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection).await?;
+        Ok(())
     }
-}
-
-pub(crate) async fn verify_login(options: &sqlx::postgres::PgConnectOptions, role: &str, database: &str) -> Result<(), PostgresError> {
-    open(options, role, database).await?.close().await.map_err(query_error(role, database))
 }
 
 pub(crate) fn foreign<'role>(required: impl IntoIterator<Item = &'role str>, observed: &BTreeMap<String, Role>) -> BTreeSet<&'role str> {

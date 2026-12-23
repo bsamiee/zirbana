@@ -2,7 +2,7 @@ use itertools::Itertools;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction};
 
 use super::RoleNames;
-use crate::connection::{ADMINISTRATOR, execute_formatted, query_error};
+use crate::connection::execute_formatted;
 use crate::errors::PostgresError;
 use crate::ownership::{Mark, RecordedSchema, role_mark};
 use crate::server::Server;
@@ -13,6 +13,15 @@ use crate::server::Server;
 pub enum Routines<'schema> {
     All,
     Named(&'schema [&'schema str]),
+}
+
+impl<'schema> Routines<'schema> {
+    const fn selection(self) -> (bool, &'schema [&'schema str]) {
+        match self {
+            Self::All => (true, &[]),
+            Self::Named(names) => (false, names),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,15 +40,12 @@ pub(crate) struct PrivilegeScope<'scope> {
 }
 
 impl SchemaGrant<'_> {
-    pub async fn grant(&self, connection: &mut PgConnection, database: &str, role: &str) -> Result<(), PostgresError> { self.change(connection, database, role, "GRANT", "TO").await }
+    pub async fn grant(&self, connection: &mut PgConnection, database: &str, role: &str) -> Result<(), sqlx::Error> { self.change(connection, database, role, "GRANT", "TO").await }
 
-    pub async fn revoke(&self, connection: &mut PgConnection, database: &str, role: &str) -> Result<(), PostgresError> { self.change(connection, database, role, "REVOKE", "FROM").await }
+    pub async fn revoke(&self, connection: &mut PgConnection, database: &str, role: &str) -> Result<(), sqlx::Error> { self.change(connection, database, role, "REVOKE", "FROM").await }
 
-    async fn change(&self, connection: &mut PgConnection, database: &str, role: &str, verb: &str, relation: &str) -> Result<(), PostgresError> {
-        let (all, routines): (bool, &[&str]) = match self.routines {
-            Routines::All => (true, &[]),
-            Routines::Named(names) => (false, names),
-        };
+    async fn change(&self, connection: &mut PgConnection, database: &str, role: &str, verb: &str, relation: &str) -> Result<(), sqlx::Error> {
+        let (all, routines) = self.routines.selection();
         let statement = sqlx::query_scalar(
             "WITH objects(phrase) AS (
                  SELECT format('CONNECT ON DATABASE %I', $1::text)
@@ -60,26 +66,15 @@ impl SchemaGrant<'_> {
         .bind(routines)
         .bind(verb)
         .bind(relation);
-        execute_formatted(connection, statement).await.map_err(query_error(ADMINISTRATOR, database))
+        execute_formatted(connection, statement).await
     }
 
-    pub async fn holders(&self, connection: &mut PgConnection, database: &str) -> Result<Vec<String>, PostgresError> {
-        let (all, routines): (bool, &[&str]) = match self.routines {
-            Routines::All => (true, &[]),
-            Routines::Named(names) => (false, names),
-        };
-        sqlx::query_scalar(include_str!("privilege_holders.sql"))
-            .bind(self.schema)
-            .bind(self.tables)
-            .bind(self.sequences)
-            .bind(all)
-            .bind(routines)
-            .fetch_all(connection)
-            .await
-            .map_err(query_error(ADMINISTRATOR, database))
+    pub async fn holders(&self, connection: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+        let (all, routines) = self.routines.selection();
+        sqlx::query_scalar(include_str!("privilege_holders.sql")).bind(self.schema).bind(self.tables).bind(self.sequences).bind(all).bind(routines).fetch_all(connection).await
     }
 
-    pub async fn grantees(&self, connection: &mut PgConnection, database: &str, owner: &str) -> Result<Vec<String>, PostgresError> {
+    pub async fn grantees(&self, connection: &mut PgConnection, owner: &str) -> Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT DISTINCT r.rolname::text FROM pg_catalog.pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
              WHERE n.nspname = $1 AND r.oid <> n.nspowner AND shobj_description(r.oid, 'pg_authid') = $2 ORDER BY 1",
@@ -88,7 +83,6 @@ impl SchemaGrant<'_> {
         .bind(role_mark(owner))
         .fetch_all(connection)
         .await
-        .map_err(query_error(ADMINISTRATOR, database))
     }
 }
 
@@ -138,6 +132,7 @@ impl Server<'_> {
 
     pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, declared_schema: bool) -> Result<(), sqlx::Error> {
         let mut transaction = connection.begin().await?;
+        super::assume(&mut transaction, &roles.iter().collect::<Vec<_>>()).await?;
         reconcile(&mut transaction, database, roles, self.privilege_scope()).await?;
         let mark = Mark::read(&mut transaction, database, self.owner).await?;
         let schema = mark.as_ref().and_then(|held| held.schema.clone()).or_else(|| declared_schema.then_some(RecordedSchema::Pending));
@@ -149,14 +144,13 @@ impl Server<'_> {
     }
 
     pub async fn record_schema_digest(&self, database: &str, roles: &RoleNames, digest: &str) -> Result<(), PostgresError> {
-        let failed = query_error(ADMINISTRATOR, database);
         self.endpoints
             .with_session(database, async |connection| {
-                let mut transaction = connection.begin().await.map_err(&failed)?;
-                reconcile(&mut transaction, database, roles, self.privilege_scope()).await.map_err(&failed)?;
-                let mark = Mark::read(&mut transaction, database, self.owner).await.map_err(&failed)?.unwrap_or_else(|| Mark::new(self.owner));
-                Mark { schema: Some(RecordedSchema::Applied(digest.to_owned())), ..mark }.write(&mut transaction, database).await.map_err(&failed)?;
-                transaction.commit().await.map_err(&failed)
+                let mut transaction = connection.begin().await?;
+                reconcile(&mut transaction, database, roles, self.privilege_scope()).await?;
+                let mark = Mark::read(&mut transaction, database, self.owner).await?.unwrap_or_else(|| Mark::new(self.owner));
+                Mark { schema: Some(RecordedSchema::Applied(digest.to_owned())), ..mark }.write(&mut transaction, database).await?;
+                Ok(transaction.commit().await?)
             })
             .await
     }

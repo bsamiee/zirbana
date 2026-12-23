@@ -1,7 +1,6 @@
 use core::assert_matches;
 
-use serde_json::Value;
-use zirbana_postgres::backup::{InventoryDifference, RelationRows, RestoreError, Side, VerifiedRestore};
+use zirbana_postgres::backup::{InventoryDifference, Side, VerifiedRestore};
 
 const CURRENT: &[u8] = br#"{"large_objects":[7,11],"extensions":{"citext":"1.6","plpgsql":"1.0"},"database":{"collation":"en_US","collation_version":null}}
 ["audit","changes",41]
@@ -25,42 +24,26 @@ fn restore_reports_each_different_catalog_identity_and_row_count() {
 ["audit","changes",40]
 ["public","events",24]
 "#;
-    assert_matches!(
-        VerifiedRestore::compare(CURRENT, changed),
-        Err(RestoreError::Different(errors)) if matches!(errors.split_first(), (
-            InventoryDifference::LargeObjects { expected: [7, 11], actual: [7, 12] },
-            [
-                InventoryDifference::Setting { setting, expected: Some(Value::Null), actual: None },
-                InventoryDifference::Extension { name, expected: Some(former), actual: Some(later) },
-                InventoryDifference::Relation { schema: audit, relation: changes, expected: RelationRows::Count(41), actual: RelationRows::Count(40) },
-                InventoryDifference::Relation { schema, relation: shadow, expected: RelationRows::Unpopulated, actual: RelationRows::Missing },
-                InventoryDifference::Relation { schema: public, relation: events, expected: RelationRows::Count(23), actual: RelationRows::Count(24) },
-            ]
-        ) if setting == "collation_version" && name == "citext" && former == "1.6" && later == "1.7"
-            && audit == "audit" && changes == "changes" && schema == "audit" && shadow == "shadow" && public == "public" && events == "events")
+    let differences = VerifiedRestore::compare(CURRENT, changed).err().map(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>());
+    assert_eq!(
+        differences.unwrap_or_default(),
+        [
+            "restored database setting collation_version holds nothing, and its source null",
+            "restored extension citext holds \"1.7\", and its source \"1.6\"",
+            "restored large objects holds [7,12], and its source [7,11]",
+            "restored rows of audit.changes holds 40, and its source 41",
+            "restored rows of audit.shadow holds nothing, and its source null",
+            "restored rows of public.events holds 24, and its source 23",
+        ]
     );
     let malformed = br#"{"large_objects":[7,11],"extensions":{},"database":{}}
 ["audit","changes",-1]
 "#;
     assert_matches!(
         VerifiedRestore::compare(b"\n", malformed),
-        Err(RestoreError::Different(errors)) if matches!(errors.split_first(), (
+        Err(errors) if matches!(errors.split_first(), (
             InventoryDifference::Empty(Side::Source),
             [InventoryDifference::Decode { side: Side::Restored, source }],
         ) if source.inner().is_data())
-    );
-}
-
-#[test]
-fn restore_rejects_a_foreign_inventory_and_repeated_relations_independently() {
-    let source = br#"[7,11]
-["public","events",23]
-"#;
-    let restored = [CURRENT, br#"["audit","shadow",41]"#].concat();
-    assert_matches!(VerifiedRestore::compare(source, &restored),
-        Err(RestoreError::Different(errors)) if matches!(errors.split_first(), (
-            InventoryDifference::Decode { side: Side::Source, source: issue },
-            [InventoryDifference::Duplicate { side: Side::Restored, schema, relation }]
-        ) if issue.inner().is_data() && schema == "audit" && relation == "shadow")
     );
 }

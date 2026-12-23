@@ -22,9 +22,8 @@ use zirbana_machine::MachineError;
 use zirbana_machine::docker::PreparationError;
 use zirbana_mcp::TransportError;
 use zirbana_object_storage::StorageError;
-use zirbana_postgres::backup::{InventoryDifference, RestoreError};
+use zirbana_postgres::backup::InventoryDifference;
 use zirbana_postgres::configuration::SettingsError;
-use zirbana_postgres::schema::comparison::DriftError;
 use zirbana_postgres::{PostgresError, schema};
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
@@ -247,16 +246,14 @@ fn provider(error: &ProviderError) -> ExitCode {
 fn postgres(error: &PostgresError) -> ExitCode {
     match error {
         PostgresError::Independent(errors) => postgres(errors.first()),
-        PostgresError::Rollback { source, .. } => postgres(source),
-        PostgresError::Session { source, .. } => query(source),
-        PostgresError::Drift { source: DriftError::Query(source), .. } => query(source),
+        PostgresError::Session { source, .. } => postgres(source),
+        PostgresError::Query(source) => query(source),
         PostgresError::SessionOptions => ExitCode::Config,
         PostgresError::Configuration(SettingsError::NotLoaded(_)) => ExitCode::Unavailable,
         PostgresError::Configuration(SettingsError::Decode(_)) | PostgresError::Schema(schema::DefinitionError::Decode { .. }) => ExitCode::Protocol,
         PostgresError::Schema(schema::DefinitionError::Io(source)) => source.kind().into(),
-        PostgresError::Schema(schema::DefinitionError::Folder { source, .. }) => source.io_error().map_or(ExitCode::DataErr, |source| source.kind().into()),
-        PostgresError::Restore(RestoreError::Different(differences)) => match differences.first() {
-            InventoryDifference::Empty(_) | InventoryDifference::Decode { .. } | InventoryDifference::Duplicate { .. } => ExitCode::Protocol,
+        PostgresError::Restore(differences) => match differences.first() {
+            InventoryDifference::Empty(_) | InventoryDifference::Decode { .. } => ExitCode::Protocol,
             _ => ExitCode::DataErr,
         },
         _ => ExitCode::DataErr,

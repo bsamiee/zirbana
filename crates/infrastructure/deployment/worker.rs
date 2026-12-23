@@ -19,7 +19,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::catalog::postgres::{EngineRole, PORT, engine_role};
 use zirbana_placement::services::{Home, Instance};
-use zirbana_postgres::connection::maintenance_options;
+use zirbana_postgres::Endpoints;
 use zirbana_state::record::Record;
 
 use crate::host::Run;
@@ -130,7 +130,7 @@ impl Maintenance {
             .iter()
             .map(|bound| {
                 let role = engine_role(&bound.database, EngineRole::Mover);
-                let options = maintenance_options(bound.port, &role, &bound.password, &bound.database).map_err(DriverError::from)?;
+                let options = Endpoints { server: bound.port, administrator: &role, superuser: false, password: &bound.password, .. }.options(&bound.database).map_err(DriverError::from)?;
                 Ok(((bound.port, bound.database.as_str()), OutboxRelay::new(options, Schema::default())))
             })
             .collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;

@@ -227,8 +227,8 @@ async fn postgres(docker: &Docker, id: &str) -> Result<zirbana_postgres::statist
 }
 
 async fn observe_pooler(docker: &Docker, name: &Name, instance: &Instance) -> Result<PoolerSample, CollectionError> {
-    let address = crate::shares::postgres_address(name, instance)?;
-    crate::shares::with_pooler(docker, address.pooler, address.password, async |port, password| {
+    let port = crate::shares::postgres_port(instance, name, POOLER_PORT)?;
+    crate::shares::with_pooler(docker, port, crate::shares::postgres_admin(instance, name)?, async |port, password| {
         Ok(pgbouncer::with_session(port, password, async |connection| PoolerSample::observe(connection).await).await?)
     })
     .await

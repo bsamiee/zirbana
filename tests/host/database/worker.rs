@@ -56,7 +56,7 @@ pub(super) enum Failed {
     #[error(transparent)]
     Worker(#[from] JobsError),
     #[error(transparent)]
-    Drift(#[from] zirbana_postgres::schema::comparison::DriftError),
+    Postgres(#[from] zirbana_postgres::PostgresError),
     #[error(transparent)]
     Schedule(#[from] ScheduleError),
     #[error(transparent)]

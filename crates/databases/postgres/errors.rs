@@ -3,10 +3,9 @@ use std::error::Report;
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 
-use crate::backup::RestoreError;
+use crate::backup::InventoryDifference;
 use crate::configuration::SettingsError;
 use crate::schema::DefinitionError;
-use crate::schema::comparison::DriftError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,17 +29,19 @@ pub enum PostgresError {
     #[error("PostgreSQL configuration for `{database}` failed: {reason}")]
     DatabaseConfiguration { database: String, reason: String },
     #[error("PostgreSQL's session of `{role}` on database `{database}` failed")]
-    Session { role: String, database: String, source: Box<sqlx::Error> },
-    #[error("PostgreSQL's session on database `{database}` also failed to roll back: {rollback}")]
-    Rollback { database: String, source: Box<Self>, rollback: Box<sqlx::Error> },
+    Session { role: String, database: String, source: Box<Self> },
+    #[error(transparent)]
+    Query(Box<sqlx::Error>),
+    #[error("cannot change {object} of the declared schema without replacing it")]
+    Drift { object: String },
+    #[error("expected `create type`, `create domain` or `create table` in the declared schema, found `{statement}`")]
+    Statement { statement: String },
     #[error(transparent)]
     Configuration(#[from] SettingsError),
     #[error(transparent)]
     Schema(#[from] DefinitionError),
-    #[error("could not reconcile a schema of database `{database}`")]
-    Drift { database: String, source: DriftError },
-    #[error(transparent)]
-    Restore(#[from] RestoreError),
+    #[error("{}", _0.iter().format_with("\n", |difference, out| out(&Report::new(difference))))]
+    Restore(NEVec<InventoryDifference>),
 }
 
 impl PostgresError {
@@ -51,9 +52,29 @@ impl PostgresError {
         }
     }
 
-    pub(crate) fn is_lock_timeout(&self) -> bool { matches!(self, Self::Drift { source: DriftError::Query(sqlx::Error::Database(source)), .. } if source.code().as_deref() == Some("55P03")) }
+    pub(crate) fn within(self, role: &str, database: &str) -> Self {
+        match self {
+            Self::Independent(failures) => Self::Independent(failures.into_nonempty_iter().map(|failure| failure.within(role, database)).collect()),
+            Self::Query(_) | Self::Drift { .. } => Self::Session { role: role.to_owned(), database: database.to_owned(), source: Box::new(self) },
+            _ => self,
+        }
+    }
+
+    #[must_use]
+    pub fn query(&self) -> Option<&sqlx::Error> {
+        match self {
+            Self::Independent(failures) => failures.first().query(),
+            Self::Session { source, .. } => source.query(),
+            Self::Query(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<sqlx::Error> for PostgresError {
+    fn from(source: sqlx::Error) -> Self { Self::Query(Box::new(source)) }
 }
 
 impl From<PostgresError> for NEVec<PostgresError> {
-    fn from(value: PostgresError) -> Self { Self::new(value) }
+    fn from(failure: PostgresError) -> Self { Self::new(failure) }
 }

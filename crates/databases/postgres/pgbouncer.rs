@@ -7,7 +7,7 @@ use itertools::Itertools;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 
-use crate::connection::{ADMINISTRATOR, Endpoints, local_options, query_error};
+use crate::connection::{ADMINISTRATOR, Endpoints};
 use crate::errors::PostgresError;
 use crate::roles::connection_limits::MINIMUM_DESCRIPTORS;
 
@@ -33,12 +33,14 @@ pub(crate) struct UserLimits {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn with_session<T>(port: NonZero<u16>, password: &SecretString, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>) -> Result<T, PostgresError> {
-    let failed = query_error(ADMINISTRATOR, DATABASE);
-    let options = local_options(port, ADMINISTRATOR, password, DATABASE)?.extra_float_digits(None).statement_cache_capacity(0);
-    let mut connection = PgConnection::connect_with(&options).await.map_err(&failed)?;
-    let result = run(&mut connection).await;
-    let closed = connection.close().await;
-    result.and_then(|value| closed.map(|()| value)).map_err(failed)
+    let options = Endpoints { server: port, password, .. }.login(ADMINISTRATOR, password, DATABASE)?.extra_float_digits(None).statement_cache_capacity(0);
+    let session = async {
+        let mut connection = PgConnection::connect_with(&options).await?;
+        let outcome = run(&mut connection).await;
+        let closed = connection.close().await;
+        outcome.and_then(|value| closed.map(|()| value))
+    };
+    session.await.map_err(|source| PostgresError::from(source).within(ADMINISTRATOR, DATABASE))
 }
 
 // --- [LIMITS]
@@ -121,8 +123,8 @@ pub async fn active_limits<'file>(port: NonZero<u16>, password: &SecretString, f
 
 // --- [ADMINISTRATION]
 
-pub async fn reload(endpoints: Endpoints<'_>, expected: &[u8]) -> Result<(), PostgresError> {
-    let agrees = with_session(endpoints.pooler, endpoints.password, async |connection| {
+pub async fn reload(port: NonZero<u16>, password: &SecretString, expected: &[u8]) -> Result<(), PostgresError> {
+    let agrees = with_session(port, password, async |connection| {
         sqlx::raw_sql("RELOAD").execute(&mut *connection).await?;
         limits_match(connection, expected).await
     })
@@ -145,37 +147,24 @@ pub async fn reconnect(port: NonZero<u16>, password: &SecretString, database: Op
 
 // --- [CLIENTS]
 
-async fn clients(connection: &mut PgConnection) -> Result<Vec<(String, u64)>, sqlx::Error> {
-    sqlx::raw_sql("SHOW CLIENTS")
-        .fetch(connection)
-        .and_then(async |row| {
-            let id = row.try_get::<i64, _>("id").map(i64::cast_unsigned).or_else(|_| row.try_get::<i32, _>("id").map(|value| u64::from(value.cast_unsigned())))?;
-            Ok((row.try_get("user")?, id))
-        })
-        .try_collect()
-        .await
+async fn clients(connection: &mut PgConnection) -> Result<Vec<(String, i32)>, sqlx::Error> {
+    sqlx::raw_sql("SHOW CLIENTS").fetch(connection).and_then(async |row| Ok((row.try_get("user")?, row.try_get("id")?))).try_collect().await
 }
 
-pub(crate) async fn connected_roles(endpoints: Endpoints<'_>) -> Result<BTreeSet<String>, PostgresError> {
-    Ok(with_session(endpoints.pooler, endpoints.password, clients).await?.into_iter().map(|(role, _)| role).collect())
+pub(crate) async fn connected_roles(port: NonZero<u16>, password: &SecretString) -> Result<BTreeSet<String>, PostgresError> {
+    Ok(with_session(port, password, clients).await?.into_iter().map(|(role, _)| role).collect())
 }
 
-pub(crate) async fn disconnect_clients(endpoints: Endpoints<'_>, role: &str) -> Result<(), PostgresError> {
-    with_session(endpoints.pooler, endpoints.password, async |connection| {
-        let current = clients(connection).await?;
-        let collisions = current.iter().duplicates_by(|(_, id)| *id).map(|(_, id)| *id).collect::<BTreeSet<_>>();
-        let selected = current.into_iter().filter_map(|(user, id)| (user == role).then_some(id)).collect::<Vec<_>>();
-        let ambiguous = selected.iter().filter(|id| collisions.contains(id)).join(", ");
-        ambiguous.is_empty().then_some(()).ok_or_else(|| sqlx::Error::protocol(format!("PgBouncer reports ambiguous client IDs for `{role}`: {ambiguous}")))?;
-        for id in selected {
+pub(crate) async fn disconnect_clients(port: NonZero<u16>, password: &SecretString, role: &str) -> Result<(), PostgresError> {
+    with_session(port, password, async |connection| {
+        for (_, id) in clients(connection).await?.into_iter().filter(|(user, _)| user == role) {
             match sqlx::raw_sql(AssertSqlSafe(format!("KILL_CLIENT {id}"))).execute(&mut *connection).await {
-                Ok(_) => {}
                 Err(sqlx::Error::Database(answer)) if answer.message() == "client not found" => {}
-                Err(failed) => return Err(failed),
+                outcome => outcome.map(drop)?,
             }
         }
-        let remaining = clients(connection).await?.into_iter().any(|(user, _)| user == role);
-        (!remaining).then_some(()).ok_or_else(|| sqlx::Error::protocol(format!("PgBouncer still holds clients of `{role}` after disconnecting them")))
+        let remains = clients(connection).await?.into_iter().any(|(user, _)| user == role);
+        (!remains).then_some(()).ok_or_else(|| sqlx::Error::protocol(format!("PgBouncer still holds clients of `{role}` after disconnecting them")))
     })
     .await
 }

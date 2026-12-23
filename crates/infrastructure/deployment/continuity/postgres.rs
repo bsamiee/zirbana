@@ -15,9 +15,9 @@ use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::catalog::postgres::PORT;
-use zirbana_postgres::PostgresError;
 use zirbana_postgres::backup::{self, DIRECTORY, Snapshot};
 use zirbana_postgres::configuration::SettingsError;
+use zirbana_postgres::{Endpoints, PostgresError};
 use zirbana_ssh::forwarding::Forward;
 use zirbana_state::record::{Instance, draw};
 
@@ -66,7 +66,7 @@ pub(crate) async fn capture(
     let captured = with_helper(docker, project, &database.instance, HelperMode::Client, remaining(deadline), async |helper| {
         let name = database.name.as_str();
         let session = helper.administrator(database.instance.as_ref(), name, administrator);
-        let captured = Snapshot::hold(port, administrator, name, async |snapshot| {
+        let captured = Snapshot::hold(Endpoints { server: port, password: administrator, .. }, name, async |snapshot| {
             let mismatch = || SettingsError::ClusterMismatch { server: database.instance.to_string(), expected, found: snapshot.system };
             (snapshot.system == expected).then_some(()).ok_or_else(|| PostgresError::from(mismatch()))?;
             snapshot.dump(session).await?;

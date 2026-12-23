@@ -206,7 +206,7 @@ async fn deploy(
         }
     };
     let private = crate::network::connectivity::Connectivity::observe(document, &paths);
-    let (hosted, service_failures) = crate::hosted::reconcile(&document.backend, named, instances, &accounts, revision, claim, work.deadline).await?;
+    let (hosted, service_failures) = crate::hosted::reconcile(&document.backend, named, instances, &accounts, revision, claim, work.deadline, bound).await?;
     failures.extend(service_failures);
     let routed_containers = placement
         .routes

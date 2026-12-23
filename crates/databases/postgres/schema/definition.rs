@@ -51,26 +51,22 @@ impl<'files> DeclaredSchema<'files> {
 pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, DefinitionError> {
     let root = folder.to_owned();
     tokio::task::spawn_blocking(move || {
+        fs_err::read_dir(&root)?;
         WalkDir::new(&root)
             .follow_links(true)
             .into_iter()
             .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
-            .filter_map(|entry| match entry {
-                Ok(entry) if entry.depth() == 0 && !entry.file_type().is_dir() => Some(Err(io::Error::new(io::ErrorKind::NotADirectory, root.display().to_string()).into())),
-                Ok(entry) if entry.file_type().is_file() && is_sql(entry.path()) => Some(Ok(entry)),
-                Ok(_) => None,
-                Err(error)
-                    if error.depth() > 0
-                        && error.io_error().is_some_and(|source| source.kind() == io::ErrorKind::NotFound)
-                        && error.path().is_some_and(|path| !is_sql(path) && fs_err::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())) =>
-                    None,
-                Err(source) => Some(Err(DefinitionError::Folder { folder: root.clone(), source })),
+            .filter(|entry| match entry {
+                Ok(entry) => entry.file_type().is_file() && is_sql(entry.path()),
+                Err(error) => {
+                    let is_absent = error.io_error().is_some_and(|source| source.kind() == io::ErrorKind::NotFound);
+                    !(is_absent && error.path().is_some_and(|path| !is_sql(path) && fs_err::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())))
+                }
             })
             .map(|entry| {
-                let entry = entry?;
-                let file = entry.path();
-                let relative = file.strip_prefix(&root).map_err(io::Error::other)?.to_path_buf();
-                Ok((relative, fs_err::read(file)?))
+                let entry = entry.map_err(io::Error::from)?;
+                let relative = entry.path().strip_prefix(&root).map_err(io::Error::other)?.to_path_buf();
+                Ok((relative, fs_err::read(entry.path())?))
             })
             .collect()
     })

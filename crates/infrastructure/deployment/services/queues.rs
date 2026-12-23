@@ -159,9 +159,9 @@ pub(crate) async fn plan(server: &Server<'_>, request: &DatabaseRequest<'_>, exi
             .endpoints
             .with_session(database, async |connection| {
                 let queues = Schema::default().queues(&mut *connection).await;
-                let workers = WORKER.holders(&mut *connection, database).await?;
-                let producers = PRODUCER.holders(&mut *connection, database).await?;
-                let grantees = PRODUCER.grantees(&mut *connection, database, server.owner).await?;
+                let workers = WORKER.holders(&mut *connection).await?;
+                let producers = PRODUCER.holders(&mut *connection).await?;
+                let grantees = PRODUCER.grantees(&mut *connection, server.owner).await?;
                 Ok((queues, QueueState { queues: Vec::new(), workers, producers, grantees }))
             })
             .await?;
@@ -197,8 +197,8 @@ pub(crate) async fn apply(server: &Server<'_>, change: &QueueChange, relay_passw
             let defined = server.endpoints.with_session(database, async |connection| Ok(Schema::default().define(connection, queue).await)).await?;
             defined.map_err(|source| DriverError::Queues { database: database.clone(), source })
         }
-        QueueChange::GrantWorker { database, role } => Ok(server.endpoints.with_session(database, async |connection| WORKER.grant(connection, database, role).await).await?),
-        QueueChange::GrantProducer { database, role } => Ok(server.endpoints.with_session(database, async |connection| PRODUCER.grant(connection, database, role).await).await?),
-        QueueChange::RevokeProducer { database, role } => Ok(server.endpoints.with_session(database, async |connection| PRODUCER.revoke(connection, database, role).await).await?),
+        QueueChange::GrantWorker { database, role } => Ok(server.endpoints.with_session(database, async |connection| Ok(WORKER.grant(connection, database, role).await?)).await?),
+        QueueChange::GrantProducer { database, role } => Ok(server.endpoints.with_session(database, async |connection| Ok(PRODUCER.grant(connection, database, role).await?)).await?),
+        QueueChange::RevokeProducer { database, role } => Ok(server.endpoints.with_session(database, async |connection| Ok(PRODUCER.revoke(connection, database, role).await?)).await?),
     }
 }

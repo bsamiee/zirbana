@@ -44,10 +44,13 @@ pub(crate) struct Started {
 }
 
 impl Started {
+    fn port(&self, port: NonZero<u16>) -> Result<NonZero<u16>, RecordError> { self.held.ports.get(&port).copied().ok_or_else(|| RecordError::Port { instance: self.instance.clone(), port }) }
+
+    pub(crate) fn pooler(&self) -> Result<NonZero<u16>, RecordError> { self.port(POOLER_PORT) }
+
     pub(crate) fn address(&self) -> Result<Endpoints<'_>, RecordError> {
-        let port = |number| self.held.ports.get(&number).copied().ok_or_else(|| RecordError::Port { instance: self.instance.clone(), port: number });
         let password = self.held.secrets.get(&Generated::Password).ok_or_else(|| RecordError::Secret { instance: self.instance.clone(), word: Generated::Password })?;
-        Ok(Endpoints { server: port(PORT)?, pooler: port(POOLER_PORT)?, password })
+        Ok(Endpoints { server: self.port(PORT)?, pooler: Some(self.pooler()?), password, .. })
     }
 
     pub(crate) fn credential(&self, role: &str) -> Result<&SecretString, RecordError> {

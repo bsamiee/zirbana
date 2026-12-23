@@ -1,4 +1,4 @@
-#![feature(error_reporter)]
+#![feature(default_field_values, error_reporter)]
 
 pub mod backup;
 pub mod configuration;
@@ -19,4 +19,4 @@ pub mod tools;
 pub use connection::Endpoints;
 pub use databases::{DatabaseChange, DatabaseSpec, ServerSpec};
 pub use errors::PostgresError;
-pub use server::{ManagedInstance, Server};
+pub use server::Server;

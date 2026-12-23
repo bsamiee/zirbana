@@ -8,7 +8,6 @@ use sqlx::{Connection, PgConnection};
 use tokio::sync::{Mutex, OnceCell};
 
 use super::{Extension, ExtensionChange, ExtensionRequest};
-use crate::connection::{ADMINISTRATOR, query_error};
 use crate::errors::PostgresError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -38,22 +37,19 @@ impl ExtensionCatalogs {
         current: &str,
         desired: Option<&str>,
     ) -> Result<Vec<ExtensionChange>, PostgresError> {
-        let failed = query_error(ADMINISTRATOR, database);
         let read = async |session: &mut PgConnection, path: &str| {
             let loaded = Arc::clone(self.by_path.lock().await.entry(path.to_owned()).or_default());
-            let catalog = loaded.get_or_try_init(async || Catalog::read(&mut *session).await).await.map_err(&failed)?;
+            let catalog = loaded.get_or_try_init(async || Catalog::read(&mut *session).await).await?;
             catalog.changes(session, database, requested, held).await
         };
         match desired.filter(|path| *path != current) {
             None => read(connection, current).await,
             Some(path) => {
-                let mut transaction = Connection::begin(connection).await.map_err(&failed)?;
-                let applied: String = sqlx::query_scalar("SELECT pg_catalog.set_config($1, $2, true)").bind(CONTROL_PATH).bind(path).fetch_one(&mut *transaction).await.map_err(&failed)?;
-                let changes = read(&mut transaction, &applied).await;
-                match (changes, transaction.rollback().await) {
-                    (Err(source), Err(rollback)) => Err(PostgresError::Rollback { database: database.to_owned(), source: Box::new(source), rollback: Box::new(rollback) }),
-                    (result, rolled_back) => result.and_then(|planned| rolled_back.map(|()| planned).map_err(failed)),
-                }
+                let mut transaction = Connection::begin(connection).await?;
+                let applied: String = sqlx::query_scalar("SELECT pg_catalog.set_config($1, $2, true)").bind(CONTROL_PATH).bind(path).fetch_one(&mut *transaction).await?;
+                let changes = read(&mut transaction, &applied).await?;
+                transaction.rollback().await?;
+                Ok(changes)
             }
         }
     }
@@ -76,7 +72,6 @@ impl Catalog {
     }
 
     pub(super) async fn changes(&self, connection: &mut PgConnection, database: &str, requested: &BTreeSet<Extension>, held: &BTreeMap<String, String>) -> Result<Vec<ExtensionChange>, PostgresError> {
-        let failed = query_error(ADMINISTRATOR, database);
         let invalid = |reason| PostgresError::DatabaseConfiguration { database: database.to_owned(), reason };
         let mut selected = BTreeMap::new();
         let mut errors = Vec::new();
@@ -110,10 +105,9 @@ impl Catalog {
                 for (name, version, requirements) in rows {
                     packages.entry(name).or_default().insert(version, requirements.unwrap_or_default());
                 }
-                Ok(packages)
+                Ok::<_, sqlx::Error>(packages)
             })
-            .await
-            .map_err(&failed)?;
+            .await?;
         let (names, previous, wanted) = selected
             .iter()
             .filter_map(|(&name, &version)| {
@@ -134,8 +128,7 @@ impl Catalog {
             .bind(previous)
             .bind(wanted)
             .fetch_all(connection)
-            .await
-            .map_err(failed)?
+            .await?
             .into_iter()
             .collect()
         };
@@ -211,11 +204,13 @@ pub(crate) async fn installed(connection: &mut PgConnection) -> Result<BTreeMap<
     sqlx::query_as("SELECT extname::text, extversion FROM pg_catalog.pg_extension").fetch_all(connection).await.map(|rows| rows.into_iter().collect())
 }
 
+pub(crate) async fn control_path(connection: &mut PgConnection) -> Result<(String, String), sqlx::Error> {
+    sqlx::query_as("SELECT source, setting FROM pg_catalog.pg_settings WHERE name = $1").bind(CONTROL_PATH).fetch_optional(connection).await.map(Option::unwrap_or_default)
+}
+
 impl ExtensionCatalogs {
     pub(crate) async fn installed_changes(&self, connection: &mut PgConnection, database: &str, request: ExtensionRequest<'_>) -> Result<Vec<ExtensionChange>, PostgresError> {
-        let failed = query_error(ADMINISTRATOR, database);
-        let (source, current): (String, String) =
-            sqlx::query_as("SELECT source, setting FROM pg_catalog.pg_settings WHERE name = $1").bind(CONTROL_PATH).fetch_one(&mut *connection).await.map_err(&failed)?;
+        let (source, current) = control_path(connection).await?;
         let declared = request.path();
         let reset = (source == "database").then_some(self.baseline.as_deref()).flatten();
         let path = match source.as_str() {
@@ -225,7 +220,7 @@ impl ExtensionCatalogs {
         if source == "database" && path.is_none() {
             return Ok(Vec::new());
         }
-        let held = installed(connection).await.map_err(failed)?;
+        let held = installed(connection).await?;
         self.changes(connection, database, request.extensions, &held, &current, path).await
     }
 }

@@ -162,7 +162,7 @@ fn login_admission_shares_the_remaining_descriptors_across_unequal_demands() -> 
     let wanted = [requested(&studio), requested(&shop)];
     let login = |role, direct_connections, clients: &[(&'static str, u64)]| LoginSpec { role, direct_connections, pooled_clients: clients.iter().copied().collect() };
     let relays = [login("studio_db_relay", 3, &[("studio_db", 1)]), login("shop_db_relay", 3, &[("shop_db", 1)])];
-    let observed = server(Capacity { max_connections: 80, open_files: 31, ..CAPACITY });
+    let observed = server(Capacity { max_connections: 80, open_files: Some(31), ..CAPACITY });
     let plan =
         |logins: &[LoginSpec<'_>]| ServerSpec { databases: &wanted, logins, recorded: &BTreeMap::new() }.plan(&observed, None, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone());
     let independent = plan(&[relays.as_slice(), &[login("studio_publish", 1, &[("studio_db", 4)]), login("shop_upload", 1, &[("shop_db", 8)])]].concat())?;

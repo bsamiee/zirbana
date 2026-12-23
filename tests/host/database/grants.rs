@@ -124,7 +124,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     assert!(reconcile(&case, &still).await?.is_empty());
     assert_eq!(sqlx::query_as::<_, (String, String, String)>(roles).fetch_all(&mut admin).await?, authority);
 
-    let mut runtime = login(address.pooler, PORTFOLIO, case.credential(PORTFOLIO)?, PORTFOLIO).await?;
+    let mut runtime = login(case.pooler()?, PORTFOLIO, case.credential(PORTFOLIO)?, PORTFOLIO).await?;
     assert_eq!(current(&mut runtime).await?, (PORTFOLIO.to_owned(), PORTFOLIO.to_owned(), "137ms".to_owned()));
     let bounds = "SELECT current_setting('idle_in_transaction_session_timeout'), current_setting('temp_file_limit')";
     let runtime_bounds = sqlx::query_as::<_, (String, String)>(bounds).fetch_one(&mut runtime).await?;
@@ -168,7 +168,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     );
     let key = case.credential(SHOP)?;
     let foreign = sqlstate(login(address.server, SHOP, key, PORTFOLIO).await)?;
-    let mut own = login(address.pooler, SHOP, key, SHOP).await?;
+    let mut own = login(case.pooler()?, SHOP, key, SHOP).await?;
     assert_eq!(sqlx::query_as::<_, (String, String)>(bounds).fetch_one(&mut own).await?.0, "1min", "a database that states no limit keeps the server's");
     sqlx::query("CREATE TABLE sale (amount int);").execute(&mut own).await?;
     sqlx::query("INSERT INTO sale VALUES (19)").execute(&mut own).await?;
@@ -179,11 +179,12 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let direct = i32::try_from(shop.replicas)? + 1;
     assert!(limit > direct, "the role needs simultaneous direct and pooled sessions");
     let backend_pid = "SELECT pg_backend_pid()";
+    let pooler = case.pooler()?;
     let (pooled, backends): (Vec<_>, BTreeSet<_>) = timeout(
         Duration::from_secs(20),
         stream::iter(0..limit - direct)
             .then(async |_| {
-                let mut client = login(address.pooler, SHOP, key, SHOP).await?;
+                let mut client = login(pooler, SHOP, key, SHOP).await?;
                 sqlx::query("BEGIN").execute(&mut client).await?;
                 let pid = sqlx::query_scalar::<_, i32>(backend_pid).fetch_one(&mut client).await?;
                 Ok::<_, sqlx::Error>((client, pid))
@@ -226,7 +227,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let retire = proposal(&case, &[&shop]).await.map_err(drivers)?;
     assert!(reconcile(&case, &retire).await?.is_empty());
     let password = case.credential(PORTFOLIO)?;
-    let retired_pool = sqlstate(login(address.pooler, PORTFOLIO, password, PORTFOLIO).await)?;
+    let retired_pool = sqlstate(login(case.pooler()?, PORTFOLIO, password, PORTFOLIO).await)?;
     let retired_direct = sqlstate(login(address.server, PORTFOLIO, password, PORTFOLIO).await)?;
     assert_eq!((retired_pool.as_deref(), retired_direct.as_deref()), (Some("08P01"), Some("28P01")));
     timeout(Duration::from_secs(5), async {
@@ -239,7 +240,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     assert_eq!(sqlx::query_as::<_, (String, String, String)>(basis).fetch_all(&mut admin).await?, databases);
     let back = proposal(&case, &[&portfolio, &shop]).await.map_err(drivers)?;
     assert!(reconcile(&case, &back).await?.is_empty());
-    let mut runtime = login(address.pooler, PORTFOLIO, case.credential(PORTFOLIO)?, PORTFOLIO).await?;
+    let mut runtime = login(case.pooler()?, PORTFOLIO, case.credential(PORTFOLIO)?, PORTFOLIO).await?;
     assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM note").fetch_one(&mut runtime).await?, "kept");
     let mut own = login(address.server, SHOP, key, SHOP).await?;
     assert_eq!(sqlx::query_scalar::<_, i32>("SELECT amount FROM sale").fetch_one(&mut own).await?, 19);
@@ -323,7 +324,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     let mend = proposal(&case, &[&repaired]).await.map_err(drivers)?;
     assert_matches!(&changes(&mend).changes[..], [DatabaseChange::ApplySchema { database, schema: Comparison::Planned(plans), .. }] if database == BLOG && !plans.is_empty());
     assert!(reconcile(&case, &mend).await?.is_empty());
-    let mut runtime = login(address.pooler, BLOG, case.credential(BLOG)?, BLOG).await?;
+    let mut runtime = login(case.pooler()?, BLOG, case.credential(BLOG)?, BLOG).await?;
     assert_eq!(sqlx::query_as::<_, (String, bool, bool)>(catalog).fetch_one(&mut runtime).await?, (identity, true, false));
     assert_eq!(sqlx::query_scalar::<_, i32>("INSERT INTO half VALUES (31) RETURNING x").fetch_one(&mut runtime).await?, 31);
     runtime.close().await?;
@@ -349,20 +350,20 @@ async fn an_unavailable_login_blocks_its_database_and_retry_keeps_the_other_data
     let case = begun("host-share-resume", [], claims.map(|name| (name.to_owned(), CredentialKind::Login)).into()).await?;
     let address = case.address()?;
     let names = [SHOP, BLOG].map(|name| RoleNames { writer: name.to_owned(), reader: format!("{name}_read"), owner: format!("{name}_owner"), additional: Vec::new() });
-    let wanted = names.each_ref().map(|roles| DatabaseSpec { name: &roles.writer, roles, extensions: const { &BTreeSet::new() }, settings: const { &BTreeMap::new() }, schema: None, replicas: 1 });
+    let wanted = names.each_ref().map(|roles| DatabaseSpec { name: &roles.writer, roles, extensions: const { &BTreeSet::new() }, settings: const { &BTreeMap::new() }, schema: None, replicas: 1, .. });
     let spec = ServerSpec { databases: &wanted, logins: &[], recorded: const { &BTreeMap::new() } };
     let bound = NonZero::<usize>::new(wanted.len()).unwrap_or(NonZero::<usize>::MIN);
     let server = Server { endpoints: address, owner: "zirbana", reserved_schemas: &["jobs"], concurrency: bound };
     let credentials = claims.into_iter().map(|role| Ok::<_, RecordError>((role.to_owned(), case.credential(role)?))).collect::<Result<_, _>>()?;
-    let observe = async || server.observe(&spec, &credentials, 1024, None).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
+    let observe = async || server.observe(&spec, &credentials, Some(1024), None).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
     let initial = observe().await?;
     let first = spec.plan(&initial, None, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let missing = "blog_db_read";
     let receipts = server.apply(&first.changes, &|role| (role != missing).then(|| case.credential(role).ok()).flatten()).await;
     assert_matches!(
         receipts.get(&ChangeTarget::Role(missing)),
-        Some(ChangeOutcome { completed, failure: Some(ApplyError::Failed { change: DatabaseChange::CreateRole { role }, errors }) })
-            if completed.is_empty() && role == missing && matches!(errors.split_first(), (PostgresError::MissingPassword { role: subject }, []) if subject == missing)
+        Some(ChangeOutcome { completed, failure: Some(ApplyError::Failed { change: Some(DatabaseChange::CreateRole { role }), error: PostgresError::MissingPassword { role: subject } }) })
+            if completed.is_empty() && role == missing && subject == missing
     );
     assert_matches!(
         receipts.get(&ChangeTarget::Database(BLOG)),

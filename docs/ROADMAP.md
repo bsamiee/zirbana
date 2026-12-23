@@ -19,7 +19,6 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [09]   | Index builds of a schema change end after five minutes                          | `deployment/services`                       | Builds run until they finish                               |
 |  [12]   | Checkouts of one project share containers and databases                         | `deployment/development`                    | Each checkout has its own                                  |
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
-|  [18]   | Hosted PostgreSQL applies roles and databases with no plan or removal           | `databases/postgres`                        | Hosted servers take the plan self-hosted ones take         |
 |  [19]   | Connection reserve and temporary file share are fixed                           | `databases/postgres`                        | Both are fields with a stated default                      |
 
 ## [02]-[FOUNDATION]

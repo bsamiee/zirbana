@@ -195,7 +195,7 @@ impl Machine<'_> {
         }
         let admin = postgres_admin(stored, instance)?;
         let remote = postgres_port(stored, instance, PORT)?;
-        let changes = async |server| postgres_server(Endpoints { server, pooler: server, password: admin }, self.bound).extension_changes(databases).await;
+        let changes = async |server| postgres_server(Endpoints { server, password: admin, .. }, self.bound).extension_changes(databases).await;
         self.forwarded(remote, changes).await
     }
 

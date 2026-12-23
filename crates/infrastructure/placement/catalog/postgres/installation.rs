@@ -136,7 +136,7 @@ impl Installation {
             .flatten(),
         );
         NEVec::try_from_vec(problems).map_or(Ok(()), |problems| Err(InstallationError::Parameters(Box::new(problems))))?;
-        values.entry("idle_in_transaction_session_timeout".to_owned()).or_insert_with(|| "1min".to_owned());
+        values.entry(super::IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| super::IDLE_IN_TRANSACTION.1.to_owned());
         self.databases.iter().for_each(|(key, database)| {
             values.entry(key.clone()).or_insert_with(|| database.clone());
         });

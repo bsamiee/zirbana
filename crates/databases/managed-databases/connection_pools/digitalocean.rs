@@ -21,8 +21,7 @@ impl ConnectionPools {
         let client = &self.servers.client;
         let cluster = self.servers.owned(server, request).await?.ok_or_else(|| refused(server, "the recorded cluster is absent"))?;
         cluster.has_pools().ok_or_else(|| refused(server, "connection pools require a PostgreSQL cluster"))?;
-        let key = Uuid::new_v5(&request, format!("{}\0{}", spec.database, spec.user).as_bytes());
-        let name = format!("pool-{}", key.simple());
+        let name = pool_name(request, spec.database, spec.user);
         let settings = Settings { mode: "transaction", db: spec.database, user: spec.user, size: spec.size };
         let fulfils = |pool: &NativePool| pool.name == name && pool.mode == settings.mode && pool.db == spec.database && pool.user.as_deref() == Some(spec.user);
         let pool = match client.find::<Answer>(["databases", server, "pools", &name]).await? {
@@ -44,7 +43,16 @@ impl ConnectionPools {
             .map(|(endpoint, database)| Pool { endpoint, database: database.filter(|database| !database.is_empty()).unwrap_or(pool.name) })
             .ok_or_else(|| refused(server, "the pool has no connection on the selected network"))
     }
+
+    pub async fn remove(&self, server: &str, request: Uuid, database: &str, user: &str) -> Result<(), ProviderError> {
+        match self.servers.owned(server, request).await? {
+            None => Ok(()),
+            Some(_) => self.servers.client.delete(["databases", server, "pools", &pool_name(request, database, user)]).await,
+        }
+    }
 }
+
+fn pool_name(request: Uuid, database: &str, user: &str) -> String { format!("pool-{}", Uuid::new_v5(&request, format!("{database}\0{user}").as_bytes()).simple()) }
 
 #[derive(Deserialize)]
 struct Answer {

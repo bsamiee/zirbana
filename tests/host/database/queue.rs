@@ -22,7 +22,7 @@ use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::resources::resolved;
 use zirbana_placement::services::{ShareKind, spelled};
-use zirbana_postgres::connection::maintenance_options;
+use zirbana_postgres::Endpoints;
 use zirbana_state::record::CredentialKind;
 
 use super::server::{begun, login, options, sqlstate};
@@ -77,7 +77,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
         let role = engine_role(database, EngineRole::Mover);
         let password = case.credential(&role)?;
         let pool = PgPoolOptions::new().max_connections(connections).connect_with(options(address.server, &role, password, database)).await?;
-        Ok((OutboxRelay::new(maintenance_options(address.server, &role, password, database)?, Schema::default()), Postgres::new(pool, Schema::default())))
+        Ok((OutboxRelay::new(Endpoints { administrator: &role, superuser: false, password, ..address }.options(database)?, Schema::default()), Postgres::new(pool, Schema::default())))
     };
     let ((source_relay, source), (destination_relay, home), (stream_relay, log)) = (work("api_db", 1).await?, work("media_inbox", 2).await?, work("api_events", 1).await?);
     let mut api = open("api_db", "api_db").await?;

@@ -28,6 +28,8 @@ pub(crate) const ENGINE_ROLE_SUFFIX: usize = {
 
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
+pub const IDLE_IN_TRANSACTION: (&str, &str) = ("idle_in_transaction_session_timeout", "1min");
+
 pub const POOLER: &str = "pgbouncer";
 
 pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();

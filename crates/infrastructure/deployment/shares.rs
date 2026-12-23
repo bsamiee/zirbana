@@ -26,6 +26,7 @@ use zirbana_object_storage::seaweedfs::{self, BucketSpec, RuleNames, TenantChang
 use zirbana_placement::catalog::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
 use zirbana_placement::catalog::{Generated, Member, ports};
 use zirbana_postgres::databases::{ApplyError, ChangeTarget, DatabaseChange, DatabaseRefusal, ServerPlan, ServerSpec};
+use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::definition::MisplacedFile;
 use zirbana_postgres::schema::hazards::{HazardKind, SchemaPlan};
 use zirbana_postgres::schema::{self, Comparison, InterruptedApply, PlanRequest};
@@ -209,24 +210,12 @@ exit 1"#;
     );
     let open_files = process.map_err(DriverError::from).and_then(|limits| pgbouncer::open_file_limit(&limits).map_err(DriverError::from));
     let (limits, open_files) = Validated::from(limits.map_err(DriverError::from)).map2(Validated::from(open_files), |limits, open_files| (limits, open_files)).ok()?;
-    let credentials = record
-        .shares
-        .iter()
-        .flat_map(|(role, share)| match share {
-            ShareCredentials::Login { password } => [Some((role.clone(), password)), None],
-            ShareCredentials::Migrated { password, migrator } => [Some((role.clone(), password)), Some((engine_role(role, EngineRole::Migrator), migrator))],
-            ShareCredentials::Key { .. } => [None, None],
-        })
-        .flatten()
-        .collect();
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let logins = queues::logins(desired);
-    let names = input_names(desired, record);
-    let generated = names.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
-    let recorded = names.iter().filter(|name| !generated.contains(**name)).map(|&name| (name.to_owned(), role_names(name))).collect();
+    let recorded = recorded_roles(desired, record);
     let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded };
-    let observed = server.observe(&spec, &credentials, open_files, free).await.map_err(raised)?;
-    let active = pgbouncer::active_limits(server.endpoints.pooler, server.endpoints.password, limits.as_deref()).await.map_err(DriverError::from)?;
+    let observed = server.observe(&spec, &credentials(record), Some(open_files), free).await.map_err(raised)?;
+    let active = pgbouncer::active_limits(postgres_port(record, instance, POOLER_PORT)?, server.endpoints.password, limits.as_deref()).await.map_err(DriverError::from)?;
     let mut planned = spec.plan(&observed, active, bound).map_err(|refusals| DriverError::from(refused(&refusals, instance, desired)))?;
     let changing = planned
         .changes
@@ -267,11 +256,22 @@ exit 1"#;
     Ok((DatabasePlan { server: planned, queues: work }, errors.into_iter().map(|(_, source)| source).collect()))
 }
 
-fn input_names<'names>(desired: &'names [DatabaseRequest<'_>], record: &'names zirbana_state::record::Instance) -> BTreeSet<&'names str> {
-    desired.iter().map(|request| request.spelling).chain(record.shares.keys().map(String::as_str)).collect()
+pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &zirbana_state::record::Instance) -> BTreeMap<String, RoleNames> {
+    let names = desired.iter().map(|request| request.spelling).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
+    let generated = names.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
+    names.into_iter().filter(|name| !generated.contains(*name)).map(|name| (name.to_owned(), role_names(name))).collect()
 }
 
-fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desired: &[DatabaseRequest<'_>]) -> zirbana_placement::PlanError {
+pub(crate) fn credentials(record: &zirbana_state::record::Instance) -> BTreeMap<String, &SecretString> {
+    let credentials = record.shares.iter().flat_map(|(role, share)| match share {
+        ShareCredentials::Login { password } => [Some((role.clone(), password)), None],
+        ShareCredentials::Migrated { password, migrator } => [Some((role.clone(), password)), Some((engine_role(role, EngineRole::Migrator), migrator))],
+        ShareCredentials::Key { .. } => [None, None],
+    });
+    credentials.flatten().collect()
+}
+
+pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desired: &[DatabaseRequest<'_>]) -> zirbana_placement::PlanError {
     let within = Subject::Thing { kind: Kind::Instance, name: instance.clone() };
     let refusals = refusals.nonempty_iter().map(|refusal| {
         let (database, field, by) = match refusal {
@@ -453,7 +453,7 @@ pub(crate) async fn reconcile_databases(
     let pool = OptionFuture::from(pooler_limits.as_ref().map(async |file| {
         let pooler = container(project, instance, Some(POOLER))?;
         write_file(docker, &pooler, LIMITS, crate::services::definitions::postgres::USER, file).await?;
-        Ok(pgbouncer::reload(server.endpoints, file).await?)
+        Ok(pgbouncer::reload(input.port(POOLER_PORT)?, server.endpoints.password, file).await?)
     }))
     .await;
     let created = applied
@@ -465,11 +465,10 @@ pub(crate) async fn reconcile_databases(
         })
         .collect();
     let failures = applied.into_values().filter_map(|outcome| match outcome.failure {
-        Some(ApplyError::Failed { errors, .. }) => Some(raised(errors)),
-        Some(ApplyError::Close(error)) => Some(NEVec::new(error.into())),
+        Some(ApplyError::Failed { error, .. }) => Some(DriverError::from(error)),
         Some(ApplyError::Blocked { .. }) | None => None,
     });
-    let errors = failures.flat_map(|failures| failures.into_nonempty_iter().into_iter()).chain(queued).chain(outcomes.into_iter().chain(pool).filter_map(Result::err)).collect();
+    let errors = failures.chain(queued).chain(outcomes.into_iter().chain(pool).filter_map(Result::err)).collect();
     Ok((created, errors))
 }
 
@@ -477,7 +476,7 @@ pub(crate) const fn postgres_server(endpoints: Endpoints<'_>, concurrency: NonZe
 
 pub(crate) fn postgres_address<'record>(name: &Name, record: &'record zirbana_state::record::Instance) -> Result<Endpoints<'record>, DriverError> {
     let input = StoredService { name, record };
-    Ok(Endpoints { server: input.port(PORT)?, pooler: input.port(POOLER_PORT)?, password: input.secret(Generated::Password)? })
+    Ok(Endpoints { server: input.port(PORT)?, pooler: Some(input.port(POOLER_PORT)?), password: input.secret(Generated::Password)?, .. })
 }
 
 pub(crate) async fn with_pooler<T, E>(docker: &Docker, port: NonZero<u16>, password: &SecretString, run: impl AsyncFnOnce(NonZero<u16>, &SecretString) -> Result<T, E>) -> Result<T, E>
@@ -522,7 +521,7 @@ pub(crate) fn postgres_admin<'record>(record: &'record zirbana_state::record::In
     Ok(StoredService { name: instance, record }.secret(Generated::Password)?)
 }
 
-fn raised<E>(failures: NEVec<E>) -> NEVec<DriverError>
+pub(crate) fn raised<E>(failures: NEVec<E>) -> NEVec<DriverError>
 where DriverError: From<E> {
     failures.into_nonempty_iter().map(DriverError::from).collect()
 }

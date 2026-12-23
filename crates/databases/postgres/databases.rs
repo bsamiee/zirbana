@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -6,13 +7,13 @@ use futures::stream::{self, StreamExt};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
-use sqlx::{Connection, FromRow, PgConnection};
+use sqlx::{FromRow, PgConnection};
 use validated::Validated;
 
-use crate::connection::{ADMINISTRATOR, execute_formatted, existing_databases, query_error};
+use crate::connection::{execute_formatted, existing_databases};
 use crate::errors::{OwnedObject, PostgresError};
 use crate::extensions::{self, Extension, ExtensionChange, ExtensionRequest};
-use crate::ownership::{Mark, RecordedSchema};
+use crate::ownership::{Mark, RecordedSchema, set_settings_pending};
 use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::{self, Account, LoginProbe, LoginSpec, Role, RoleNames, RoleState, privileges};
 use crate::schema::Comparison;
@@ -32,6 +33,8 @@ pub struct DatabaseSpec<'spec> {
     pub settings: &'spec BTreeMap<String, String>,
     pub schema: Option<DeclaredSchema<'spec>>,
     pub replicas: usize,
+    pub reserved_connections: Option<u32> = None,
+    pub temp_file_percent: Option<NonZero<u8>> = None,
 }
 
 impl<'spec> DatabaseSpec<'spec> {
@@ -149,8 +152,7 @@ pub struct ServerPlan {
 #[derive(Debug)]
 pub enum ApplyError<'change> {
     Blocked { role: String },
-    Close(PostgresError),
-    Failed { change: &'change DatabaseChange, errors: NEVec<PostgresError> },
+    Failed { change: Option<&'change DatabaseChange>, error: PostgresError },
 }
 
 #[derive(Debug, Default)]
@@ -164,14 +166,22 @@ pub struct ChangeOutcome<'change> {
 // --- [PLANNING]
 
 impl ServerSpec<'_> {
-    pub fn plan(&self, observed: &LiveState, pooler_limits: Option<&[u8]>, concurrency: core::num::NonZero<usize>) -> Result<ServerPlan, NEVec<DatabaseRefusal>> {
+    pub fn plan(&self, observed: &LiveState, pooler_limits: Option<&[u8]>, concurrency: NonZero<usize>) -> Result<ServerPlan, NEVec<DatabaseRefusal>> {
         let limits = ConnectionLimits::divide(self, observed.capacity, observed.free_bytes, observed.databases.len(), concurrency);
-        let connections = limits.unpooled.iter().map(|&database| DatabaseRefusal::Connections { database: database.to_owned(), available: limits.available });
-        let (changes, refusals): (Vec<_>, Vec<_>) = self.databases.iter().map(|spec| spec.changes(observed, limits.temporary_file_kibibytes)).unzip();
+        let unpooled = limits.pooled.iter().filter(|(_, connections)| *connections == 0);
+        let connections = unpooled.map(|&(database, _)| DatabaseRefusal::Connections { database: database.to_owned(), available: limits.available });
+        let (changes, refusals): (Vec<_>, Vec<_>) = self.databases.iter().map(|spec| spec.changes(observed, limits.temp_files.get(spec.name).copied())).unzip();
         let refusals = connections.chain(refusals.into_iter().flatten()).collect();
         NEVec::try_from_vec(refusals).map_or(Ok(()), Err)?;
         let changes = roles::changes(&limits.roles, &observed.roles).into_iter().chain(changes.into_iter().flatten()).collect();
-        Ok(ServerPlan { changes, pooler_limits: (pooler_limits != Some(limits.pooler.as_slice())).then_some(limits.pooler) })
+        Ok(ServerPlan { changes, pooler_limits: (observed.capacity.open_files.is_some() && pooler_limits != Some(limits.pooler.as_slice())).then_some(limits.pooler) })
+    }
+}
+
+impl<'spec> ServerSpec<'spec> {
+    #[must_use]
+    pub fn pooled_connections(&self, observed: &LiveState, concurrency: NonZero<usize>) -> BTreeMap<&'spec str, u64> {
+        ConnectionLimits::divide(self, observed.capacity, observed.free_bytes, observed.databases.len(), concurrency).pooled.into_iter().collect()
     }
 }
 
@@ -233,8 +243,7 @@ struct Inspection<'spec> {
 }
 
 impl Server<'_> {
-    pub async fn observe(&self, spec: &ServerSpec<'_>, credentials: &BTreeMap<String, &SecretString>, open_files: u64, free_bytes: Option<u64>) -> Result<LiveState, NEVec<PostgresError>> {
-        let failed = query_error(ADMINISTRATOR, ADMINISTRATOR);
+    pub async fn observe(&self, spec: &ServerSpec<'_>, credentials: &BTreeMap<String, &SecretString>, open_files: Option<u64>, free_bytes: Option<u64>) -> Result<LiveState, NEVec<PostgresError>> {
         let required = required_roles(spec);
         let logins = spec.logins.iter().map(|login| (login.role, login)).collect::<BTreeMap<_, _>>();
         let requests = spec.databases.iter().map(|database| (database.name, database)).collect::<BTreeMap<_, _>>();
@@ -245,27 +254,27 @@ impl Server<'_> {
         let wanted_roles = known.values().flat_map(|roles| roles.iter()).chain(logins.keys().copied()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
         let (capacity, mut accounts, existing, catalogs) = self
             .endpoints
-            .with_session(ADMINISTRATOR, async |admin| {
-                let capacity = Capacity::read(&mut *admin, open_files).await.map_err(&failed)?;
-                let accounts = roles::accounts(&mut *admin, &wanted_roles).await.map_err(&failed)?;
-                let existing = existing_databases(&mut *admin, &names).await.map_err(&failed)?;
-                let catalogs = extensions::catalog::ExtensionCatalogs::read(&mut *admin).await.map_err(&failed)?;
+            .with_session(self.endpoints.database, async |admin| {
+                let capacity = Capacity::read(&mut *admin, open_files).await?;
+                let accounts = roles::accounts(&mut *admin, &wanted_roles).await?;
+                let existing = existing_databases(&mut *admin, &names).await?;
+                let catalogs = extensions::catalog::ExtensionCatalogs::read(&mut *admin).await?;
                 Ok((capacity, accounts, existing, catalogs))
             })
             .await?;
         let missing = spec.databases.iter().filter(|database| !database.extensions.is_empty() && !existing.contains(database.name));
         let proposed = self.changes_for_new_databases(&catalogs, missing.map(|database| (database.name, database.extension_request())).collect()).await;
         let disabled = accounts.iter().any(|account| !account.enabled && account.is_marked(self.owner));
-        let pooled = OptionFuture::from(disabled.then(|| pgbouncer::connected_roles(self.endpoints))).await.transpose()?.unwrap_or_default();
+        let pooled = OptionFuture::from(self.endpoints.pooler.filter(|_| disabled).map(|port| pgbouncer::connected_roles(port, self.endpoints.password))).await.transpose()?.unwrap_or_default();
         accounts.iter_mut().for_each(|account| account.active |= pooled.contains(&account.name));
         let accounts = accounts.iter().map(|account| (account.name.as_str(), account)).collect::<BTreeMap<_, _>>();
         let database_roles = known.values().flat_map(|roles| roles.iter()).collect::<BTreeSet<_>>();
         let grouped = known.iter().map(|(&name, &roles)| {
             let existing = existing.contains(name).then(|| (roles, requests.get(name).copied()));
-            Inspection { name, login_database: if existing.is_some() { name } else { ADMINISTRATOR }, roles: roles.iter().collect(), existing }
+            Inspection { name, login_database: if existing.is_some() { name } else { self.endpoints.database }, roles: roles.iter().collect(), existing }
         });
         let separate = logins.values().filter(|login| !database_roles.contains(login.role)).map(|login| {
-            let database = login.pooled_clients.keys().copied().find(|database| existing.contains(*database)).unwrap_or(ADMINISTRATOR);
+            let database = login.pooled_clients.keys().copied().find(|database| existing.contains(*database)).unwrap_or(self.endpoints.database);
             Inspection { name: login.role, login_database: database, roles: vec![login.role], existing: None }
         });
         let inspected = stream::iter(grouped.chain(separate))
@@ -332,12 +341,11 @@ impl Server<'_> {
             temp_file_limit: Option<i32>,
             has_objects: bool,
         }
-        let failed = query_error(ADMINISTRATOR, name);
         self.endpoints
             .with_session(name, async |connection| {
                 let query = sqlx::query_as::<_, Row>(include_str!("databases.sql")).bind(roles.runtime()).bind(self.reserved_schemas);
-                let Row { owner, comment, temp_file_limit, has_objects } = query.fetch_one(&mut *connection).await.map_err(&failed)?;
-                let privileges_current = privileges::pending(&mut *connection, name, roles, self.privilege_scope()).await.map_err(&failed)?.is_empty();
+                let Row { owner, comment, temp_file_limit, has_objects } = query.fetch_one(&mut *connection).await?;
+                let privileges_current = privileges::pending(&mut *connection, name, roles, self.privilege_scope()).await?.is_empty();
                 let changes = match spec.filter(|spec| !spec.extensions.is_empty()) {
                     Some(spec) => catalogs.installed_changes(&mut *connection, name, spec.extension_request()).await?,
                     None => Vec::new(),
@@ -390,7 +398,7 @@ impl Server<'_> {
         let failed = outcomes
             .iter()
             .filter_map(|(target, outcome)| match (target, &outcome.failure) {
-                (ChangeTarget::Role(role), Some(ApplyError::Failed { change, .. })) if !matches!(change, DatabaseChange::DisableRole { .. }) => Some(*role),
+                (ChangeTarget::Role(role), Some(ApplyError::Failed { change, .. })) if !matches!(change, Some(DatabaseChange::DisableRole { .. })) => Some(*role),
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
@@ -407,79 +415,61 @@ impl Server<'_> {
     }
 
     async fn apply_target<'change, 'credentials>(&self, changes: Vec<&'change DatabaseChange>, credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync)) -> ChangeOutcome<'change> {
-        let mut completed = Vec::<&DatabaseChange>::with_capacity(changes.len());
-        let mut session = None::<(&str, PgConnection)>;
-        for change in changes.into_iter().filter(|change| !matches!(change, DatabaseChange::ApplySchema { .. })) {
-            let within = match (change, change.target()) {
-                (DatabaseChange::CreateDatabase { .. } | DatabaseChange::AlterOwner { .. }, _) | (_, ChangeTarget::Role(_)) => ADMINISTRATOR,
-                (_, ChangeTarget::Database(database)) => database,
-            };
-            let outcome = async {
-                let mut connection = match session.take() {
-                    Some((name, connection)) if name == within && !matches!(completed.last().copied(), Some(DatabaseChange::SetExtensionPath { .. })) => connection,
-                    held => {
-                        close(held).await?;
-                        self.endpoints.connect(within).await?
-                    }
-                };
-                let outcome = self.apply_change(&mut connection, within, change, credential).await;
-                session = Some((within, connection));
-                outcome
-            }
-            .await;
-            match outcome {
-                Ok(()) => completed.push(change),
-                Err(error) => {
-                    let mut errors = NEVec::new(error);
-                    errors.extend(close(session).await.err());
-                    return ChangeOutcome { completed, failure: Some(ApplyError::Failed { change, errors }) };
+        let mut completed = Vec::with_capacity(changes.len());
+        let session = |change: &'change DatabaseChange| match (change, change.target()) {
+            (DatabaseChange::CreateDatabase { .. } | DatabaseChange::AlterOwner { .. }, _) | (_, ChangeTarget::Role(_)) => self.endpoints.database,
+            (_, ChangeTarget::Database(database)) => database,
+        };
+        let shares_session = |left: &&'change DatabaseChange, right: &&'change DatabaseChange| session(left) == session(right) && !matches!(left, DatabaseChange::SetExtensionPath { .. });
+        for steps in changes.chunk_by(shares_session) {
+            let earlier = completed.len();
+            let within = steps.first().map_or(self.endpoints.database, |change| session(change));
+            let applied = self.endpoints.with_session(within, async |connection| {
+                for change in steps {
+                    self.apply_change(connection, change, credential).await?;
+                    completed.push(*change);
                 }
+                Ok(())
+            });
+            if let Err(error) = applied.await {
+                let change = steps.get(completed.len() - earlier).copied();
+                return ChangeOutcome { completed, failure: Some(ApplyError::Failed { change, error }) };
             }
         }
-        ChangeOutcome { completed, failure: close(session).await.err().map(ApplyError::Close) }
+        ChangeOutcome { completed, failure: None }
     }
 
     async fn apply_change<'credentials>(
         &self,
         connection: &mut PgConnection,
-        within: &str,
         change: &DatabaseChange,
         credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync),
     ) -> Result<(), PostgresError> {
         let password = |role: &str| credential(role).ok_or_else(|| PostgresError::MissingPassword { role: role.to_owned() });
-        let failed = query_error(ADMINISTRATOR, within);
         match change {
-            DatabaseChange::CreateRole { role } => roles::create(connection, role, password(role)?, self.owner).await.map_err(failed),
-            DatabaseChange::ResetPassword { role } | DatabaseChange::EnableLogin { role } => roles::enable(connection, role, password(role)?, self.owner).await.map_err(failed),
-            DatabaseChange::DisableRole { role } => self.disable(connection, role, within).await,
-            DatabaseChange::LimitConnections { role, connections } => self.limit_connections(connection, role, *connections).await.map_err(failed),
+            DatabaseChange::CreateRole { role } => self.set_login(connection, "CREATE", role, password(role)?).await?,
+            DatabaseChange::ResetPassword { role } | DatabaseChange::EnableLogin { role } => self.set_login(connection, "ALTER", role, password(role)?).await?,
+            DatabaseChange::DisableRole { role } => self.disable(connection, role).await?,
+            DatabaseChange::LimitConnections { role, connections } => self.limit_connections(connection, role, *connections).await?,
             DatabaseChange::CreateDatabase { database, owner } => {
-                let statement = sqlx::query_scalar("SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)").bind(database).bind(owner);
-                execute_formatted(connection, statement).await.map_err(failed)
+                roles::assume(connection, &[owner]).await?;
+                execute_formatted(connection, sqlx::query_scalar("SELECT format('CREATE DATABASE %I OWNER %I', $1::text, $2::text)").bind(database).bind(owner)).await?;
             }
             DatabaseChange::AlterOwner { database, owner } => {
-                let statement = sqlx::query_scalar("SELECT format('ALTER DATABASE %I OWNER TO %I', $1::text, $2::text)").bind(database).bind(owner);
-                execute_formatted(connection, statement).await.map_err(failed)
+                roles::assume(connection, &[owner]).await?;
+                execute_formatted(connection, sqlx::query_scalar("SELECT format('ALTER DATABASE %I OWNER TO %I', $1::text, $2::text)").bind(database).bind(owner)).await?;
             }
-            DatabaseChange::GrantPrivileges { database, roles, declared_schema } => self.grant_privileges(connection, database, roles, *declared_schema).await.map_err(failed),
-            DatabaseChange::SetTempFileLimit { database, roles, kibibytes } => database_settings::set_temp_file_limit(connection, database, roles, *kibibytes).await.map_err(failed),
-            DatabaseChange::UpdateExtensions { database, extensions } => extensions::apply(connection, database, extensions).await,
-            DatabaseChange::SetExtensionPath { database, path } => database_settings::set_extension_path(connection, database, self.owner, path.as_deref()).await.map_err(failed),
-            DatabaseChange::Configure { database, roles, settings } => {
+            DatabaseChange::GrantPrivileges { database, roles, declared_schema } => self.grant_privileges(connection, database, roles, *declared_schema).await?,
+            DatabaseChange::SetTempFileLimit { database, roles, kibibytes } => database_settings::set_temp_file_limit(connection, database, roles, *kibibytes).await?,
+            DatabaseChange::UpdateExtensions { database, extensions } => extensions::apply(connection, database, extensions).await?,
+            DatabaseChange::SetExtensionPath { database, path } => database_settings::set_extension_path(connection, database, self.owner, path.as_deref()).await?,
+            DatabaseChange::Configure { database, roles, settings } =>
                 if database_settings::apply(connection, database, roles, self.owner, settings).await? {
-                    pgbouncer::reconnect(self.endpoints.pooler, self.endpoints.password, Some(database)).await?;
-                    crate::ownership::set_settings_pending(connection, database, self.owner, false).await.map_err(failed)?;
-                }
-                Ok(())
-            }
-            DatabaseChange::ApplySchema { .. } => Ok(()),
+                    OptionFuture::from(self.endpoints.pooler.map(|port| pgbouncer::reconnect(port, self.endpoints.password, Some(database)))).await.transpose()?;
+                    set_settings_pending(connection, database, self.owner, false).await?;
+                },
+            DatabaseChange::ApplySchema { .. } => (),
         }
-    }
-}
-
-async fn close(held: Option<(&str, PgConnection)>) -> Result<(), PostgresError> {
-    match held {
-        Some((database, connection)) => connection.close().await.map_err(query_error(ADMINISTRATOR, database)),
-        None => Ok(()),
+        Ok(())
     }
 }
