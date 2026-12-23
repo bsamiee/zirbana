@@ -4,20 +4,7 @@
   # --- [INPUTS] -------------------------------------------------------------------------
 
   inputs = {
-    rust-overlay.url = "github:oxalica/rust-overlay";
-    rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
-    platform = {
-      url = "github:bsamiee/Parametric_Forge";
-      inputs = {
-        rust-overlay.follows = "rust-overlay";
-        nix-darwin.follows = "";
-        home-manager.follows = "";
-        nix-index-database.follows = "";
-        disko.follows = "";
-        llm-agents.follows = "";
-        opnix.follows = "";
-      };
-    };
+    platform.url = "github:bsamiee/Parametric_Forge";
     flake-parts.follows = "platform/flake-parts";
     nixpkgs.follows = "platform/nixpkgs";
   };
@@ -31,18 +18,22 @@
         inputs.platform.flakeModules.default
         ./images/postgres/image.nix
       ];
-      devEnvs.repository = "zirbana";
 
       perSystem =
-        { lib, pkgs, ... }:
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
         let
           inherit (pkgs.stdenv.hostPlatform) isLinux;
         in
         {
 
-          # --- [SLICES]
+          # --- [ENVIRONMENTS]
 
-          devEnvs.slices = {
+          devEnvs = {
             pack = {
               node = { };
               dotnet = { };
@@ -74,23 +65,23 @@
                 "engine"
               ];
               rust.targets = [ ];
-              compilerCache = { };
               packages = [
                 pkgs.local.cargo-nextest
                 pkgs.local.ruff
                 pkgs.local.ty
               ];
               variables = {
-                PYTHONPATH = "@root@/sdks/python/zirbana/python";
-                UV_CACHE_DIR = "@cache@/uv-abi";
+                DOPPLER_CONFIG = "dev";
+                DOPPLER_PROJECT = "zirbana";
+                PYTHONPATH = "$PRJ_ROOT/sdks/python/zirbana/python";
                 UV_NO_INSTALL_WORKSPACE = "1";
+              };
+              links = {
+                ".cache/editor-tools" = "${config.devShells.default.editorTools}";
+                ".cache/lint" = "${inputs.platform.lib.mkLintHome pkgs}/.config";
               };
             };
           };
-
-          # --- [SHELLS]
-
-          devEnvs.shells.default = [ "default" ];
         };
     };
 }

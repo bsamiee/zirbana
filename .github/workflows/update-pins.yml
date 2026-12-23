@@ -49,7 +49,7 @@ jobs:
               uses: bsamiee/Parametric_Forge/.github/actions/nix-env@main
               timeout-minutes: 15
               with:
-                  dev-shell: ci-pins
+                  dev-shell: pins
             - name: Update flake inputs and actions
               timeout-minutes: 15
               env:

@@ -61,7 +61,7 @@ jobs:
               uses: bsamiee/Parametric_Forge/.github/actions/nix-env@main
               timeout-minutes: 15
               with:
-                  dev-shell: ci-regctl
+                  dev-shell: regctl
             - id: cache
               name: Connect the upload service
               uses: Mic92/niks3-action@v1.12.0
