@@ -7,7 +7,7 @@ use hickory_resolver::proto::rr::Name;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Operation, Progress, Provider};
 
 use crate::changes::{ObservedRecord, RecordChange, RecordSupport};
 use crate::delegation::name_servers;
@@ -164,7 +164,8 @@ impl ZoneProvider for External {
 
 fn unmanaged(domain: &str) -> DnsError { DnsError::refused(domain, "its records are managed outside the selected providers") }
 
-pub(crate) fn named(domain: &str, provider: Provider, actual: &str) -> Result<(), ProviderError> {
+#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
+pub(crate) fn named(domain: &str, provider: Provider, actual: &str) -> Result<(), zirbana_accounts::ProviderError> {
     let matches = actual.trim_end_matches('.').eq_ignore_ascii_case(domain);
-    matches.ok_or_else(|| ProviderError::configuration(provider, format_args!("zone {actual} in place of {domain}"), "the account answered with another zone"))
+    matches.ok_or_else(|| zirbana_accounts::ProviderError::configuration(provider, format_args!("zone {actual} in place of {domain}"), "the account answered with another zone"))
 }

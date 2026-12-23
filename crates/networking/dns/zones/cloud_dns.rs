@@ -17,7 +17,7 @@ use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 use super::{Visibility, Zone, ZoneProvider, named};
 use crate::changes::{ObservedRecord, RecordChange, RecordSupport, observations};
 use crate::errors::DnsError;
-use crate::records::presentation::{NativeSet, native_sets, parse_native};
+use crate::records::native::{NativeSet, native_sets, parse_native};
 use crate::records::{RecordKey, absolute};
 
 // --- [VALUES] --------------------------------------------------------------------------

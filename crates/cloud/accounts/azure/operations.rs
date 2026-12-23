@@ -43,7 +43,7 @@ impl Report {
 
 pub(super) fn started(method: Method, request: &Url, response: &RawResponse) -> Result<Option<Operation>, ProviderError> {
     let header = |name| response.headers().get_optional_str(&HeaderName::from_static(name)).map(str::trim).filter(|link| !link.is_empty());
-    let followed = |monitor, url: Url| Operation::new(PROVIDER, serde_json::json!((monitor, url)));
+    let followed = |monitor, url: Url| Operation::new(PROVIDER, serde_json::json!((monitor, url.as_str())));
     let status = header("azure-asyncoperation").or_else(|| header("operation-location")).map(|link| (Monitor::Status, link));
     if let Some((monitor, link)) = status.or_else(|| header("location").map(|link| (Monitor::Location, link))) {
         let mut url = request.join(link).map_err(ProviderError::sdk(PROVIDER, "address the Azure operation"))?;
@@ -61,10 +61,16 @@ pub(super) fn started(method: Method, request: &Url, response: &RawResponse) -> 
 }
 
 impl Client {
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Progress::of(self.is_finished(operation).await) }
+    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        match self.is_finished(operation).await {
+            Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(Progress::Expired),
+            finished => finished.map(Progress::from),
+        }
+    }
 
     async fn is_finished(&self, operation: &Operation) -> Result<bool, ProviderError> {
-        let (monitor, url) = operation.receipt::<(Monitor, Url)>(PROVIDER)?;
+        let (monitor, link) = operation.receipt::<(Monitor, String)>(PROVIDER)?;
+        let url = Url::parse(&link).map_err(ProviderError::sdk(PROVIDER, "address the Azure operation"))?;
         let response = self.send(Request::new(url.clone(), Method::Get)).await?;
         let body = response.body().as_ref();
         let report = (!body.is_empty()).then(|| parse::<Report>(body)).transpose().map_err(ProviderError::sdk(PROVIDER, "read the Azure operation"))?.unwrap_or_default();

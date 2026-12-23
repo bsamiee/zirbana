@@ -14,6 +14,10 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "accounts"
+path = "../../../tests/crates/cloud/accounts/main.rs"
+
 [features]
 aws = ["dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-http-client", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
@@ -52,6 +56,10 @@ serde_with = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"], optional = true }
 uuid = { workspace = true, features = ["serde"], optional = true }
+
+[dev-dependencies]
+rstest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

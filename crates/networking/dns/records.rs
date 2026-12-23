@@ -13,6 +13,8 @@ use crate::errors::DnsError;
 
 #[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
 pub(crate) mod fields;
+#[cfg(any(feature = "aws", feature = "google"))]
+pub(crate) mod native;
 pub(crate) mod presentation;
 
 // --- [TYPES] ---------------------------------------------------------------------------

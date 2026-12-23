@@ -1,4 +1,6 @@
-use zirbana_accounts::{Operation, Provider, ProviderError};
+use zirbana_accounts::Operation;
+#[cfg(feature = "azure")]
+use zirbana_accounts::{Provider, ProviderError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -8,6 +10,7 @@ pub enum Outcome<T> {
     Pending { resource: String, operation: Operation },
 }
 
+#[cfg(feature = "azure")]
 impl<T> Outcome<T> {
     pub(crate) async fn of(provider: Provider, resource: &str, operation: Option<Operation>, read: impl AsyncFnOnce() -> Result<Option<T>, ProviderError>) -> Result<Self, ProviderError> {
         match operation {

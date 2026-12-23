@@ -9516,6 +9516,7 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
+ "rstest",
  "serde",
  "serde_json",
  "serde_path_to_error",

@@ -53,15 +53,6 @@ pub enum Progress {
     Expired,
 }
 
-impl Progress {
-    pub(crate) fn of(finished: Result<bool, ProviderError>) -> Result<Self, ProviderError> {
-        match finished {
-            Err(error) if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => Ok(Self::Expired),
-            finished => finished.map(Self::from),
-        }
-    }
-}
-
 impl From<bool> for Progress {
     fn from(finished: bool) -> Self { if finished { Self::Finished } else { Self::Pending } }
 }

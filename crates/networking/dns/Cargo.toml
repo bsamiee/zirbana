@@ -14,6 +14,11 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "host"
+path = "../../../tests/crates/networking/dns/host/main.rs"
+required-features = ["aws"]
+
 [features]
 aws = ["dep:aws-sdk-route53", "dep:aws-types", "dep:backon", "zirbana-accounts/aws"]
 azure = ["dep:azure_core", "uuid/v4", "zirbana-accounts/azure"]
@@ -43,6 +48,11 @@ tokio = { workspace = true, features = ["time"] }
 uuid = { workspace = true, features = ["serde"] }
 
 zirbana-accounts.workspace = true
+
+[dev-dependencies]
+aws-types.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [lints]
 workspace = true

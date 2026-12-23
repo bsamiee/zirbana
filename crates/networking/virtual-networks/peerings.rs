@@ -54,6 +54,7 @@ pub(crate) struct Pair<T> {
     pub name: String,
 }
 
+#[cfg(any(feature = "azure", feature = "google"))]
 impl<T> Pair<T> {
     const fn direction(&self, side: usize) -> (&(T, Network), &Network) {
         let [left, right] = &self.sides;

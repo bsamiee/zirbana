@@ -63,7 +63,9 @@ impl Pair<Networks> {
 
     async fn requested(&self, (requester, local): &(Networks, Network), (accepter, remote): &(Networks, Network)) -> Result<Vec<VpcPeeringConnection>, ProviderError> {
         let (source, target) = (self.region(requester)?, self.region(accepter)?);
-        let is_in = |info: Option<&VpcPeeringConnectionVpcInfo>, region: &str| info.is_some_and(|info| info.region().is_none_or(|actual| actual == region));
+        let is_end = |info: Option<&VpcPeeringConnectionVpcInfo>, network: &Network, region: &str| {
+            info.is_some_and(|info| info.vpc_id() == Some(&network.id) && info.region().is_none_or(|actual| actual == region))
+        };
         let request = requester.client.describe_vpc_peering_connections().filters(filter("requester-vpc-info.vpc-id", &local.id)).filters(filter("accepter-vpc-info.vpc-id", &remote.id));
         let mut found: Vec<VpcPeeringConnection> = request.into_paginator().items().send().try_collect().await.map_err(read_error("read VPC peerings"))?;
         found.retain(|native| {
@@ -76,7 +78,7 @@ impl Pair<Networks> {
                         | VpcPeeringConnectionStateReasonCode::Failed
                 )
             );
-            !is_ended && is_in(native.requester_vpc_info(), source) && is_in(native.accepter_vpc_info(), target)
+            !is_ended && is_end(native.requester_vpc_info(), local, source) && is_end(native.accepter_vpc_info(), remote, target)
         });
         Ok(found)
     }

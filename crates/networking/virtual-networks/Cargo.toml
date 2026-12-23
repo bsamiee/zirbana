@@ -46,6 +46,7 @@ zirbana-accounts.workspace = true
 
 [dev-dependencies]
 aws-sdk-ec2.workspace = true
+aws-types.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 uuid = { workspace = true, features = ["v4"] }
 

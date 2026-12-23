@@ -78,7 +78,7 @@ impl Project {
         }
 
         match source {
-            ImageSource::SimpleStreams { server, alias } => Ok((json!({ "type": "image", "alias": alias, "server": server, "protocol": "simplestreams", "mode": "pull" }), None)),
+            ImageSource::SimpleStreams { server, alias } => Ok((json!({ "type": "image", "alias": alias, "server": server.as_str(), "protocol": "simplestreams", "mode": "pull" }), None)),
             ImageSource::Local(reference) => {
                 let alias = self.client.find::<Alias>(&["images", "aliases", reference]).await?;
                 let found = self.image(alias.as_ref().map_or(reference, |alias| &alias.value.target)).await?;
