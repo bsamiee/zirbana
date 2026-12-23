@@ -37,7 +37,7 @@ impl Manifest {
     fn read(path: String, manifests: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Self)>, EcosystemError> {
         match manifests.get(&path).map(|bytes| decode(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))) {
             Some(Ok(manifest)) => Ok(Some((path, manifest))),
-            Some(Err(source)) => Err(EcosystemError::Json { input: Input::File(PathBuf::from(path)), source }),
+            Some(Err(source)) => Err(EcosystemError::malformed(Input::File(PathBuf::from(path)), source)),
             None => Ok(None),
         }
     }

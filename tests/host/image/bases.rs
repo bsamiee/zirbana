@@ -164,7 +164,7 @@ struct PnpmProject {
 #[tokio::test]
 async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, snapshot, home) = (local_docker().await?, fixture("node", NODE).await?, TempDir::new()?);
-    let read = read(&docker, &Application::new("host-image".to_owned(), node("./apps/portfolio")), &snapshot).await?;
+    let read = read(&docker, &Application { project: "host-image".to_owned(), ecosystem: node("./apps/portfolio"), .. }, &snapshot).await?;
     let checkout = home.path().join("workspace");
     write_fixture(&checkout, &snapshot).await?;
     let printed = ran(Command::new("pnpm").current_dir(&checkout).args(["--filter", "{./apps/portfolio}...", "list", "--json", "--depth", "-1"])).await?;
@@ -315,7 +315,7 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
 ) -> Result<(), Box<dyn core::error::Error>> {
     let docker = local_docker().await?;
     let (tag, wanted, image) = Box::pin(served(&docker, case, files, async |snapshot| {
-        let application = Application::new("host-image".to_owned(), ecosystem);
+        let application = Application { project: "host-image".to_owned(), ecosystem, .. };
         let inputs = read(&docker, &application, snapshot).await?;
         assert_eq!(inputs.sources.iter().map(String::as_str).collect::<Vec<_>>(), sources, "the {case} build takes the app and what it depends on");
         let content = ImageContent::Application { application: &application, inputs: &inputs, generated: Some(file), served: None };

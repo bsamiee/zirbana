@@ -138,7 +138,7 @@ async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag() -> Re
     let platform = docker.daemon().await?.platform;
     let working = WorkingTree::capture(&home.path().join("snapshots"), &repository).await?;
     let command = nev!["sh".to_owned(), "-c".to_owned(), "printf 'fixture refused the build\\n' >&2; exit 17".to_owned()];
-    let application = Application { command: Some(command), ..Application::new("host-image".to_owned(), node("./")) };
+    let application = Application { command: Some(command), project: "host-image".to_owned(), ecosystem: node("./"), .. };
     let inputs = read(&docker, &application, working.manifests().await?).await?;
     let content = ImageContent::Application { application: &application, inputs: &inputs, generated: None, served: None };
     let (definition, source) = (ImageDefinition::try_from(&content)?, working.scope(content.paths()).await?);

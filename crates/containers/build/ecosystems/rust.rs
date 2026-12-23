@@ -11,12 +11,14 @@ use nonempty_collections::NEVec;
 use crate::definition::{Steps, Workspace, copy, exec_form, packaged, quote};
 use crate::ecosystems::{BuildInputs, DEBIAN, EcosystemError, IMAGES, Images, Input, find_present, find_root, in_repository, join_within, reachable_from};
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const MANIFEST: &str = "Cargo.toml";
 const LOCK: &str = "Cargo.lock";
 pub(super) const FILES: [&str; 2] = [MANIFEST, LOCK];
 pub(super) const ABOVE: [&str; 4] = ["rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn pick<'lock>(releases: &BTreeSet<&'lock str>, stated: Option<&str>) -> Option<&'lock str> {
     match stated {
@@ -26,9 +28,7 @@ fn pick<'lock>(releases: &BTreeSet<&'lock str>, stated: Option<&str>) -> Option<
     }
 }
 
-fn parse(path: &str, bytes: &[u8]) -> Result<TomlManifest, EcosystemError> {
-    toml::from_slice(bytes).map_err(|source| EcosystemError::Toml { input: Input::File(path.into()), source: Box::new(source) })
-}
+fn parse(path: &str, bytes: &[u8]) -> Result<TomlManifest, EcosystemError> { toml::from_slice(bytes).map_err(|source| EcosystemError::malformed(Input::File(path.into()), source)) }
 
 fn path(dependency: &TomlDependency) -> Option<&str> {
     match dependency {
@@ -55,10 +55,43 @@ fn manifest_deps(root: &str, at: &str, manifest: &TomlManifest, workspace: &Toml
     declared.chain(patched).collect()
 }
 
+fn placeholders(at: &str, manifest: TomlManifest) -> impl Iterator<Item = Result<String, EcosystemError>> {
+    let definition = manifest.package.or(manifest.project);
+    let metadata = definition.as_ref();
+    let inferred = match (manifest.lib, manifest.bin.as_ref().is_none_or(Vec::is_empty)) {
+        (Some(target), _) => Some(target.path.map_or_else(|| PathBuf::from("src/lib.rs"), |path| path.0)),
+        (None, true) if metadata.and_then(|package| package.autolib) != Some(false) => Some(PathBuf::from("src/lib.rs")),
+        (None, true) if metadata.and_then(|package| package.autobins) != Some(false) => Some(PathBuf::from("src/main.rs")),
+        (None, _) => None,
+    };
+    let default_run = metadata
+        .filter(|package| package.autobins != Some(false))
+        .and_then(|package| package.default_run.as_deref())
+        .filter(|named| !manifest.bin.iter().flatten().any(|target| target.name.as_deref() == Some(*named)))
+        .map(|named| Path::new("src/bin").join(format!("{named}.rs")));
+    let declared = [("src/bin", manifest.bin), ("examples", manifest.example), ("tests", manifest.test), ("benches", manifest.bench)];
+    let declared = declared.into_iter().flat_map(|(kind, targets)| targets.into_iter().flatten().map(move |target| (kind, target)));
+    let declared = declared.filter_map(|(kind, target)| match (target.name, target.path) {
+        (Some(named), None) => Some(Path::new(kind).join(format!("{named}.rs"))),
+        (_, Some(path)) => Some(path.0),
+        (None, None) => None,
+    });
+    let scripts = match definition.and_then(|package| package.build) {
+        Some(TomlPackageBuild::Auto(false)) | None => Vec::new(),
+        Some(TomlPackageBuild::Auto(true)) => vec!["build.rs".to_owned()],
+        Some(TomlPackageBuild::SingleScript(path)) => vec![path],
+        Some(TomlPackageBuild::MultipleScript(paths)) => paths,
+    };
+    iter::chain(inferred, default_run)
+        .chain(declared)
+        .chain(scripts.into_iter().map(PathBuf::from))
+        .map(move |file| join_within(at, file.to_str().ok_or_else(|| EcosystemError::NonUtf8 { path: file.clone() })?))
+}
+
 pub(super) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u8>>) -> Result<BuildInputs, EcosystemError> {
     const PIN: Images = Images { builder: IMAGES.rust, runtime: DEBIAN, package_manager: None };
     let (root, folder, lock) = find_root(folder, LOCK, package_files)?;
-    let lock = toml::from_slice::<TomlLockfile>(lock).map_err(|source| EcosystemError::Toml { input: Input::File(Path::new(&root).join(LOCK)), source: Box::new(source) })?;
+    let lock = toml::from_slice::<TomlLockfile>(lock).map_err(|source| EcosystemError::malformed(Input::File(Path::new(&root).join(LOCK)), source))?;
     let local = lock.root.iter().chain(lock.package.iter().flatten()).filter(|package| package.source.is_none());
     let versions = local.clone().map(|package| (package.name.as_str(), package.version.as_str())).into_grouping_map().collect::<BTreeSet<_>>().into_iter().collect::<BTreeMap<_, _>>();
     let resolved = |TomlLockfilePackageId { name, version, source }: &TomlLockfilePackageId| {
@@ -127,39 +160,7 @@ pub(super) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u
     let linked = reachable_from(*selected, |key| Ok::<_, EcosystemError>(packages.get(key).into_iter().flat_map(|package| package.dependencies.iter().flatten()).filter_map(resolved)))?;
     let (sources, outside) = crates.into_iter().partition::<Vec<_>, _>(|(_, name, _)| linked.contains(name));
     let manifests = iter::chain(&sources, &outside).filter(|(at, _, _)| *at != root).filter_map(|(at, _, _)| all.get(at).map(|(path, _)| (*path).to_owned())).collect();
-    let placeholders = outside.into_iter().flat_map(|(at, _, manifest)| {
-        let definition = manifest.package.or(manifest.project);
-        let metadata = definition.as_ref();
-        let inferred = match (manifest.lib, manifest.bin.as_ref().is_none_or(Vec::is_empty)) {
-            (Some(target), _) => Some(target.path.map_or_else(|| PathBuf::from("src/lib.rs"), |path| path.0)),
-            (None, true) if metadata.and_then(|package| package.autolib) != Some(false) => Some(PathBuf::from("src/lib.rs")),
-            (None, true) if metadata.and_then(|package| package.autobins) != Some(false) => Some(PathBuf::from("src/main.rs")),
-            (None, _) => None,
-        };
-        let default_run = metadata
-            .filter(|package| package.autobins != Some(false))
-            .and_then(|package| package.default_run.as_deref())
-            .filter(|named| !manifest.bin.iter().flatten().any(|target| target.name.as_deref() == Some(*named)))
-            .map(|named| Path::new("src/bin").join(format!("{named}.rs")));
-        let declared = [("src/bin", manifest.bin), ("examples", manifest.example), ("tests", manifest.test), ("benches", manifest.bench)];
-        let declared = declared.into_iter().flat_map(|(kind, targets)| targets.into_iter().flatten().map(move |target| (kind, target)));
-        let declared = declared.filter_map(|(kind, target)| match (target.name, target.path) {
-            (Some(named), None) => Some(Path::new(kind).join(format!("{named}.rs"))),
-            (_, Some(path)) => Some(path.0),
-            (None, None) => None,
-        });
-        let scripts = match definition.and_then(|package| package.build) {
-            Some(TomlPackageBuild::Auto(false)) | None => Vec::new(),
-            Some(TomlPackageBuild::Auto(true)) => vec!["build.rs".to_owned()],
-            Some(TomlPackageBuild::SingleScript(path)) => vec![path],
-            Some(TomlPackageBuild::MultipleScript(paths)) => paths,
-        };
-        iter::chain(inferred, default_run)
-            .chain(declared)
-            .chain(scripts.into_iter().map(PathBuf::from))
-            .map(move |file| join_within(at, file.to_str().ok_or_else(|| EcosystemError::NonUtf8 { path: file.clone() })?))
-    });
-    let placeholders = placeholders.collect::<Result<_, _>>()?;
+    let placeholders = outside.into_iter().flat_map(|(at, _, manifest)| placeholders(at, manifest)).collect::<Result<_, _>>()?;
     let tools = Path::new(&root).ancestors().flat_map(|above| find_present(&above.display().to_string(), &ABOVE, package_files));
     let files = iter::chain(find_present(&root, &FILES, package_files), tools).collect();
     let sources = sources.into_iter().map(|(at, _, _)| at.to_owned()).collect();

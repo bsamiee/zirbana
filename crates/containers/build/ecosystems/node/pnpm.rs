@@ -8,7 +8,13 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use crate::ecosystems::node::{Declared, Engines, Manifest, OnFail, exact, image};
-use crate::ecosystems::{BuildInputs, EcosystemError, Images, PackageManagerField, Tool, find_present, find_root, join, join_within, reachable_from};
+use crate::ecosystems::{BuildInputs, EcosystemError, Images, Input, PackageManagerField, Tool, find_present, find_root, join, join_within, reachable_from};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(in crate::ecosystems) const PATCHES: &str = "patches";
+const LOCK: &str = "pnpm-lock.yaml";
+pub(in crate::ecosystems) const FILES: [&str; 9] = ["package.json", LOCK, "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", PATCHES, "tsconfig.json", "tsconfig.base.json"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,8 +60,16 @@ struct Project {
 }
 
 #[derive(Deserialize)]
+#[serde(from = "Stated")]
+struct Dependency {
+    version: Option<String>,
+    specifier: Option<String>,
+    injected: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
-enum Dependency {
+enum Stated {
     Text(String),
     Fields {
         version: Option<String>,
@@ -65,25 +79,11 @@ enum Dependency {
     },
 }
 
-impl Dependency {
-    fn version(&self) -> Option<&str> {
-        match self {
-            Self::Text(version) => Some(version),
-            Self::Fields { version, specifier: _, injected: _ } => version.as_deref(),
-        }
-    }
-
-    fn specifier(&self) -> Option<&str> {
-        match self {
-            Self::Text(specifier) => Some(specifier),
-            Self::Fields { version: _, specifier, injected: _ } => specifier.as_deref(),
-        }
-    }
-
-    const fn injected(&self) -> bool {
-        match self {
-            Self::Text(_) => false,
-            Self::Fields { version: _, specifier: _, injected } => *injected,
+impl From<Stated> for Dependency {
+    fn from(stated: Stated) -> Self {
+        match stated {
+            Stated::Text(text) => Self { version: Some(text.clone()), specifier: Some(text), injected: false },
+            Stated::Fields { version, specifier, injected } => Self { version, specifier, injected },
         }
     }
 }
@@ -121,10 +121,6 @@ enum Node<'lock> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(in crate::ecosystems) const PATCHES: &str = "patches";
-const LOCK: &str = "pnpm-lock.yaml";
-pub(in crate::ecosystems) const FILES: [&str; 9] = ["package.json", LOCK, "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", PATCHES, "tsconfig.json", "tsconfig.base.json"];
-
 pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u8>>) -> Result<BuildInputs, EcosystemError> {
     fn parts(key: &str) -> Option<(&str, &str)> {
         let (head, tail) = key.strip_prefix('@').unwrap_or(key).split_once('@')?;
@@ -132,9 +128,9 @@ pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMa
         Some((key.strip_suffix(tail)?.strip_suffix('@')?, tail))
     }
     let (root, folder, encoded) = find_root(folder, LOCK, package_files)?;
-    let invalid = |source| EcosystemError::Yaml { path: Path::new(&root).join(LOCK), source: Box::new(source) };
+    let invalid = |source: serde_saphyr::Error| EcosystemError::malformed(Input::File(Path::new(&root).join(LOCK)), source);
     let documents = serde_saphyr::from_slice_multiple::<Lock>(encoded.strip_prefix(b"\xef\xbb\xbf").unwrap_or(encoded)).map_err(invalid)?;
-    let recorded = documents.first().and_then(|first| first.projects.get(".")).and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(Dependency::version).and_then(exact);
+    let recorded = documents.first().and_then(|first| first.projects.get(".")).and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(|held| held.version.as_deref()).and_then(exact);
     let empty = Lock::default();
     let lock = documents.last().unwrap_or(&empty);
     let locked_package = |key: &str| lock.packages.get_key_value(key).or_else(|| lock.packages.get_key_value(key.split_once('(')?.0));
@@ -160,9 +156,9 @@ pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMa
     let file_packages = lock.packages.keys().filter_map(|key| Some((key.split_once("@file:")?.0, key.as_str()))).into_group_map();
     let project_target = |name: &str, value: &str, injected: bool, base: &str| {
         let catalog = value.strip_prefix("catalog:").and_then(|catalog| lock.settings.catalogs.get(if catalog.is_empty() { "default" } else { catalog })?.get(name));
-        let alias = catalog.and_then(Dependency::specifier).and_then(|specifier| specifier.strip_prefix("npm:")).and_then(parts).map(|(package, _)| package);
+        let alias = catalog.and_then(|held| held.specifier.as_deref()).and_then(|specifier| specifier.strip_prefix("npm:")).and_then(parts).map(|(package, _)| package);
         let name = alias.unwrap_or(name);
-        let value = catalog.and_then(Dependency::version).unwrap_or(value);
+        let value = catalog.and_then(|held| held.version.as_deref()).unwrap_or(value);
         let origin = if catalog.is_some() { root.as_str() } else { base };
         match value.strip_prefix("workspace:") {
             Some(target) if matches!(Path::new(target).components().next(), Some(Component::CurDir | Component::ParentDir)) => Ok(Some(Node::Folder(join_within(origin, target)?))),
@@ -185,7 +181,7 @@ pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMa
             .into_iter()
             .flat_map(|project| [&project.dependencies, &project.dev_dependencies, &project.optional_dependencies])
             .flatten()
-            .filter_map(|(name, dep)| project_target(name, dep.version().or_else(|| dep.specifier())?, dep.injected(), at).transpose())
+            .filter_map(|(name, dep)| project_target(name, dep.version.as_deref().or(dep.specifier.as_deref())?, dep.injected, at).transpose())
             .collect::<Result<Vec<_>, _>>(),
         Node::Key(key) => {
             let entry = lock.snapshots.get(*key).map(|held| (held, [].as_slice())).or_else(|| locked_package(key).map(|(_, held)| (&held.shared, held.snapshots.as_slice())));
@@ -193,7 +189,7 @@ pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMa
                 .into_iter()
                 .flat_map(|(shared, variants)| iter::chain([shared], variants))
                 .flat_map(|entry| iter::chain(&entry.dependencies, &entry.optional_dependencies))
-                .filter_map(|(name, reference)| keyed(name, reference.version()?, &root).transpose())
+                .filter_map(|(name, reference)| keyed(name, reference.version.as_deref()?, &root).transpose())
                 .collect::<Result<Vec<_>, _>>()
         }
     })?;
@@ -242,7 +238,7 @@ pub(in crate::ecosystems) fn build_inputs(folder: &Path, package_files: &BTreeMa
     let workspace_file = join(&root, "pnpm-workspace.yaml");
     let workspace = package_files
         .get(&workspace_file)
-        .map(|bytes| serde_saphyr::from_slice::<Option<Workspace>>(bytes).map_err(|source| EcosystemError::Yaml { path: PathBuf::from(&workspace_file), source: Box::new(source) }))
+        .map(|bytes| serde_saphyr::from_slice::<Option<Workspace>>(bytes).map_err(|source| EcosystemError::malformed(Input::File(PathBuf::from(&workspace_file)), source)))
         .transpose()?
         .flatten();
     let patch_paths = documents.iter().flat_map(|document| document.patched_dependencies.values()).filter_map(|patch| match patch {

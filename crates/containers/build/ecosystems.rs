@@ -6,7 +6,6 @@ pub(crate) mod rust;
 pub(crate) mod static_site;
 
 use core::ops::Bound;
-use core::str::Utf8Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Component, NormalizeError, Path, PathBuf};
@@ -59,15 +58,12 @@ impl Ecosystem {
 pub struct Application {
     pub project: String,
     pub ecosystem: Ecosystem,
-    pub command: Option<NEVec<String>>,
-    pub cache: Vec<PathBuf>,
-    pub arguments: BTreeMap<String, String>,
+    pub command: Option<NEVec<String>> = None,
+    pub cache: Vec<PathBuf> = Vec::new(),
+    pub arguments: BTreeMap<String, String> = BTreeMap::new(),
 }
 
 impl Application {
-    #[must_use]
-    pub const fn new(project: String, ecosystem: Ecosystem) -> Self { Self { project, ecosystem, command: None, cache: Vec::new(), arguments: BTreeMap::new() } }
-
     pub async fn inputs<E>(&self, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
     where E: From<EcosystemError> {
         match &self.ecosystem {
@@ -141,16 +137,8 @@ pub enum EcosystemError {
     NonUtf8 { path: PathBuf },
     #[error("`{}` is absent from the captured source", path.display())]
     Missing { path: PathBuf },
-    #[error("`{}` is no pnpm YAML", path.display())]
-    Yaml { path: PathBuf, source: Box<serde_saphyr::Error> },
-    #[error("{input} is no TOML of the expected shape")]
-    Toml { input: Input, source: Box<toml::de::Error> },
-    #[error("{input} is no JSON of the expected shape")]
-    Json { input: Input, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{input} is no UTF-8 text")]
-    Text { input: Input, source: Utf8Error },
-    #[error("`{}` is no `global.json`", path.display())]
-    Global { path: PathBuf, source: jsonc_parser::errors::ParseError },
+    #[error("{input} is not of the form its tool writes")]
+    Malformed { input: Input, source: Box<dyn core::error::Error + Send + Sync> },
     #[error("`{}` states `rollForward` {roll} with no SDK version", path.display())]
     Unversioned { path: PathBuf, roll: RollForward },
     #[error("`{}` states {tool} {range}, which {}", path.display(), match tool { Tool::Node => "no pinned Node image satisfies", Tool::Pnpm => "no version its lockfile records satisfies" })]
@@ -159,6 +147,10 @@ pub enum EcosystemError {
     Unmanaged { path: PathBuf, field: PackageManagerField },
     #[error("`{}` states SDK {version} under `rollForward` {roll}, which no pinned SDK satisfies", path.display())]
     Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
+}
+
+impl EcosystemError {
+    fn malformed(input: Input, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Self { Self::Malformed { input, source: source.into() } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

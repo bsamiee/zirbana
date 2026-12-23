@@ -10,6 +10,15 @@ use serde::Deserialize;
 use crate::ecosystems::evaluation::Evaluation;
 use crate::ecosystems::{BuildInputs, DEBIAN, EcosystemError, IMAGES, Images, Input, find_present, find_root, in_repository, join, join_within};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MANIFEST: &str = "pyproject.toml";
+const LOCK: &str = "uv.lock";
+const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
+pub(in crate::ecosystems) const FILES: [&str; 5] = [MANIFEST, LOCK, VERSIONS[0], VERSIONS[1], "uv.toml"];
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
 #[derive(Deserialize)]
 struct Pyproject {
     project: Project,
@@ -68,11 +77,6 @@ struct Located<'input> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const MANIFEST: &str = "pyproject.toml";
-const LOCK: &str = "uv.lock";
-const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
-pub(in crate::ecosystems) const FILES: [&str; 5] = [MANIFEST, LOCK, VERSIONS[0], VERSIONS[1], "uv.toml"];
-
 pub(in crate::ecosystems) async fn build_inputs<E>(folder: &Path, package_files: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
 where E: From<EcosystemError> {
     const PIN: Images = Images { builder: IMAGES.uv, runtime: DEBIAN, package_manager: None };
@@ -80,10 +84,8 @@ where E: From<EcosystemError> {
     let (root, folder, _) = find_root(folder, LOCK, package_files)?;
     let unlisted = || EcosystemError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) };
     let pyproject = join(&folder, MANIFEST);
-    let stated = package_files
-        .get(&pyproject)
-        .ok_or_else(unlisted)
-        .and_then(|bytes| toml::from_slice::<Pyproject>(bytes).map_err(|source| EcosystemError::Toml { input: Input::File(pyproject.into()), source: Box::new(source) }));
+    let stated =
+        package_files.get(&pyproject).ok_or_else(unlisted).and_then(|bytes| toml::from_slice::<Pyproject>(bytes).map_err(|source| EcosystemError::malformed(Input::File(pyproject.into()), source)));
     let version = Path::new(&folder)
         .ancestors()
         .take_while(|above| above.starts_with(&root))
@@ -109,7 +111,7 @@ where E: From<EcosystemError> {
     };
     let members = {
         let base = in_repository(&root);
-        let listing = str::from_utf8(&listed).map_err(|source| EcosystemError::Text { input: Input::Members(PathBuf::from(&root)), source })?;
+        let listing = str::from_utf8(&listed).map_err(|source| EcosystemError::malformed(Input::Members(PathBuf::from(&root)), source))?;
         listing
             .lines()
             .map(|line| {
@@ -121,7 +123,7 @@ where E: From<EcosystemError> {
     members.contains(&folder).then_some(()).ok_or_else(unlisted)?;
     let (name, pylock) = exported?;
     let export = Input::Export { package: name, root: PathBuf::from(&root) };
-    let Pylock { packages } = toml::from_slice(&pylock).map_err(|source| EcosystemError::Toml { input: export, source: Box::new(source) })?;
+    let Pylock { packages } = toml::from_slice(&pylock).map_err(|source| EcosystemError::malformed(export, source))?;
     let mut sources = packages.into_iter().flat_map(Locked::paths).map(|path| join_within(&root, &path)).collect::<Result<BTreeSet<_>, _>>()?;
     let installed = !sources.insert(folder);
     let manifests = members.into_iter().filter(|member| member != &root).map(|member| join(&member, MANIFEST)).collect();
