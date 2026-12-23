@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::errors::{Operation, TerminalError};
 use crate::raw_mode::Terminal;
-use crate::standard_streams::{Destination, Reader, Writer, write};
+use crate::standard_streams::{Reader, Writer};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -90,6 +90,24 @@ impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdou
     pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { self.stderr.write(bytes).await.map_err(|source| Operation::WriteError.failure(source)) }
 }
 
+#[derive(Debug)]
+struct Destination<Writer>(Option<Writer>);
+
+impl<Writer> Destination<Writer> {
+    const fn new(writer: Writer) -> Self { Self(Some(writer)) }
+
+    const fn is_closed(&self) -> bool { self.0.is_none() }
+}
+
+impl<Writer: AsyncWrite + Unpin> Destination<Writer> {
+    async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.0 {
+            Some(writer) => write(writer, bytes).await.inspect_err(|_| self.0 = None).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).ok_or(error)),
+            None => Ok(()),
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn send_input(source: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
@@ -104,4 +122,9 @@ async fn send_input(source: impl AsyncRead, destination: impl AsyncWrite) -> Res
         }
         buffer.clear();
     }
+}
+
+async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+    output.write_all(bytes).await?;
+    output.flush().await
 }

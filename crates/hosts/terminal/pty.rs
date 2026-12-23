@@ -15,11 +15,11 @@ use rustix::termios::{Action, Termios, Winsize, isatty, tcflow, tcsetwinsize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy, sink};
 use tokio::net::unix::pipe::Receiver;
 use tokio::process::Command;
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::SignalKind;
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::{Operation, TerminalError};
-use crate::process::{ExitStatus, forward_signal};
+use crate::process::{ExitStatus, forward_signal, listen};
 use crate::raw_mode::{attributes, set, size};
 use crate::standard_streams::{Writer, duplicate, poll_read};
 
@@ -33,20 +33,17 @@ pub struct Pty {
 
 impl Pty {
     pub fn open(configure: impl FnOnce(&mut Termios), terminal: Option<BorrowedFd<'_>>) -> Result<(Self, OwnedFd), TerminalError> {
-        let failed = |source: Errno| Operation::Control("open a pseudoterminal").failure(source);
-        let terminal = terminal.filter(|fd| isatty(fd)).map(duplicate).transpose().map_err(failed)?;
-        let (controller, peer) = retry_on_intr(pair).map_err(failed)?;
+        let terminal = terminal.filter(|fd| isatty(fd)).map(duplicate).transpose().map_err(opening)?;
+        let (controller, peer) = retry_on_intr(pair).map_err(opening)?;
         let mut settings = attributes(&peer)?;
         configure(&mut settings);
         set(&peer, &settings).map_err(|source| Operation::Control("set terminal mode").failure(source))?;
-        let pty = Self { controller: Receiver::from_owned_fd_unchecked(controller).map_err(|source| Operation::Control("open a pseudoterminal").failure(source))?, terminal };
+        let pty = Self { controller: Receiver::from_owned_fd_unchecked(controller).map_err(opening)?, terminal };
         pty.terminal.as_ref().map(|fd| pty.resize(size(fd)?)).transpose()?;
         Ok((pty, peer))
     }
 
-    pub fn input(&self) -> Result<Writer, TerminalError> {
-        duplicate(self.as_fd()).map_err(io::Error::from).and_then(Writer::from_nonblocking).map_err(|source| Operation::Control("open a pseudoterminal").failure(source))
-    }
+    pub fn input(&self) -> Result<Writer, TerminalError> { duplicate(self.as_fd()).map_err(io::Error::from).and_then(Writer::from_nonblocking).map_err(opening) }
 
     pub fn output(&self, exited: impl Future<Output = ()> + Unpin) -> impl AsyncRead + Unpin { Output::Live(self, exited) }
 
@@ -73,7 +70,6 @@ impl Pty {
     }
 
     async fn follow(&self, terminal: &OwnedFd) -> Result<!, TerminalError> {
-        let listen = |kind| signal(kind).map_err(|source| Operation::Control("listen for signals").failure(source));
         let notify = |()| kill_current_process_group(Signal::WINCH).map_err(|source| Operation::Resize.failure(source));
         let (mut resized, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);
         loop {
@@ -140,7 +136,6 @@ impl<Exited: Future<Output = ()> + Unpin> AsyncRead for Output<'_, Exited> {
 
 pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
     let failed = |source: io::Error| Operation::Control("run the command").failure(source);
-    let listen = |kind| signal(kind).map_err(|source| Operation::Control("listen for signals").failure(source));
     let (mut interrupted, mut terminated) = (listen(SignalKind::interrupt())?, listen(SignalKind::terminate())?);
     let (output, diagnostics) = (Writer::stdout()?, Writer::stderr()?);
     let (out, out_terminal) = Pty::open(Termios::make_raw, Some(output.as_fd()))?;
@@ -170,6 +165,8 @@ pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>
     [outcome, relayed].into_iter().for_each(|written| written.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not relay the command's output")));
     ended
 }
+
+fn opening(source: impl Into<io::Error>) -> TerminalError { Operation::Control("open a pseudoterminal").failure(source) }
 
 fn pair() -> rustix::io::Result<(OwnedFd, OwnedFd)> {
     let controller = openpt(OpenptFlags::from_bits_retain((OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC | OFlags::NONBLOCK).bits()))?;

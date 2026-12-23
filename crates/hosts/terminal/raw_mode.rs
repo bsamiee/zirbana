@@ -10,9 +10,10 @@ use rustix::fs::fstat;
 use rustix::io::retry_on_intr;
 use rustix::process::{Signal, getpgrp};
 use rustix::termios::{OptionalActions, SpecialCodeIndex, Termios, Winsize, isatty, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr};
-use tokio::signal::unix::{self, SignalKind};
+use tokio::signal::unix::SignalKind;
 
 use crate::errors::{Operation, TerminalError};
+use crate::process::listen;
 use crate::standard_streams::{FileIdentity, descriptor_error, duplicate};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -70,7 +71,6 @@ pub struct RawGuard<'terminal> {
 
 impl RawGuard<'_> {
     pub async fn resized(&mut self) -> Result<Winsize, TerminalError> {
-        let listen = |kind| unix::signal(kind).map_err(|source| Operation::Control("listen for signals").failure(source));
         let (mut resized, mut resumed) = (listen(SignalKind::window_change())?, listen(SignalKind::from_raw(Signal::CONT.as_raw()))?);
         loop {
             self.apply()?;

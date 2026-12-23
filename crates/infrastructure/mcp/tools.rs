@@ -34,7 +34,7 @@ use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::{AlertArgument, ArchiveId, HeaderArgument, Moment, ProbeArguments, ProbeRequest};
 use zirbana_deployment::{Cancel, DeploymentError, Recovery, configuration, continuity, delivery, inspection, metrics, observation, plan, retirement, rollback, rollout};
 use zirbana_telemetry::storage::QueryKind;
-use zirbana_terminal::capture::{Capture, Captured};
+use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::ExitStatus;
 
 use crate::server::Server;
@@ -213,19 +213,19 @@ struct Output {
 impl Output {
     fn text(capture: Capture, error: Option<String>) -> Self {
         match capture.finish() {
-            Captured::Whole(bytes) => Self { value: Value::String(String::from_utf8_lossy(&bytes).into_owned()), omitted_bytes: 0, error },
-            Captured::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted, error },
+            Contents::Whole(bytes) => Self { value: Value::String(String::from_utf8_lossy(&bytes).into_owned()), omitted_bytes: 0, error },
+            Contents::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted, error },
         }
     }
 
     fn documents(capture: Capture) -> Self {
         match capture.finish() {
-            Captured::Whole(bytes) => {
+            Contents::Whole(bytes) => {
                 let lines = bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
                 let value = lines.map(read::<Value>).collect::<Result<Vec<_>, _>>().map_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()), Value::Array);
                 Self { value, omitted_bytes: 0, error: None }
             }
-            Captured::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted, error: None },
+            Contents::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted, error: None },
         }
     }
 }

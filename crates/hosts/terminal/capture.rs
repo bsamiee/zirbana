@@ -17,7 +17,7 @@ pub struct Capture {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Captured {
+pub enum Contents {
     Whole(Vec<u8>),
     Ends { first: String, last: String, omitted: usize },
 }
@@ -38,11 +38,11 @@ impl Capture {
     }
 
     #[must_use]
-    pub fn finish(mut self) -> Captured {
+    pub fn finish(mut self) -> Contents {
         match self.omitted {
             0 => {
                 self.first.extend(self.last);
-                Captured::Whole(self.first)
+                Contents::Whole(self.first)
             }
             omitted => {
                 let clipped = self.first.utf8_chunks().last().map_or(0, |chunk| match str::from_utf8(chunk.invalid()) {
@@ -52,7 +52,7 @@ impl Capture {
                 let first = self.first.get(..self.first.len() - clipped).unwrap_or_default();
                 let last = self.last.make_contiguous();
                 let start = last.iter().take(3).take_while(|&&byte| byte & 0xC0 == 0x80).count();
-                Captured::Ends {
+                Contents::Ends {
                     first: String::from_utf8_lossy(first).into_owned(),
                     last: String::from_utf8_lossy(last.get(start..).unwrap_or_default()).into_owned(),
                     omitted: omitted.saturating_add(clipped).saturating_add(start),

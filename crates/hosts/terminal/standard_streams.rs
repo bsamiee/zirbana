@@ -11,7 +11,7 @@ use rustix::io::{Errno, fcntl_dupfd_cloexec, retry_on_intr, writev};
 use rustix::pty::ptsname;
 use rustix::termios::isatty;
 use tokio::fs::File;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::unix::pipe::{Receiver, Sender};
 
 use crate::errors::{Operation, TerminalError};
@@ -83,24 +83,6 @@ impl AsyncWrite for Writer {
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_flush(cx) }
-}
-
-#[derive(Debug)]
-pub(crate) struct Destination<Writer>(Option<Writer>);
-
-impl<Writer> Destination<Writer> {
-    pub(crate) const fn new(writer: Writer) -> Self { Self(Some(writer)) }
-
-    pub(crate) const fn is_closed(&self) -> bool { self.0.is_none() }
-}
-
-impl<Writer: AsyncWrite + Unpin> Destination<Writer> {
-    pub(crate) async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.0 {
-            Some(writer) => write(writer, bytes).await.inspect_err(|_| self.0 = None).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).ok_or(error)),
-            None => Ok(()),
-        }
-    }
 }
 
 // --- [DESCRIPTORS]
@@ -249,8 +231,3 @@ fn reopen(fd: BorrowedFd<'_>, kind: FileType, access: OFlags) -> Option<OwnedFd>
 pub(crate) fn duplicate(fd: BorrowedFd<'_>) -> rustix::io::Result<OwnedFd> { retry_on_intr(|| fcntl_dupfd_cloexec(fd, io::stderr().as_raw_fd() + 1)) }
 
 pub(crate) fn descriptor_error(source: impl Into<io::Error>) -> TerminalError { Operation::Control("open a stream for terminal I/O").failure(source) }
-
-pub(crate) async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
-    output.write_all(bytes).await?;
-    output.flush().await
-}
