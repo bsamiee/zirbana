@@ -50,6 +50,8 @@ impl PostgresError {
             _ => Self::Independent(failures),
         }
     }
+
+    pub(crate) fn is_lock_timeout(&self) -> bool { matches!(self, Self::Drift { source: DriftError::Query(sqlx::Error::Database(source)), .. } if source.code().as_deref() == Some("55P03")) }
 }
 
 impl From<PostgresError> for NEVec<PostgresError> {

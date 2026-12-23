@@ -162,8 +162,10 @@ where T::Failure: core::error::Error + 'static {
     for (index, plan) in executable().enumerate() {
         let applied = async {
             write_settings(target.tools, reserved_schemas).await?;
-            target.tools.write(PLAN, plan.native()).await?;
-            target.pgschema("apply", &plan.schema, &["--plan", PLAN, "--auto-approve"], None).await
+            let native = plan.executable(target.lock_timeout).map_err(|source| PostgresError::from(DefinitionError::Decode { tool: "pgschema", source }))?;
+            target.tools.write(PLAN, &native).await?;
+            let wait = format!("{}ms", target.lock_timeout.as_millis());
+            target.pgschema("apply", &plan.schema, &["--plan", PLAN, "--auto-approve", "--lock-timeout", &wait], None).await
         };
         applied.await.map_err(|source| InterruptedApply { schema: plan.schema.clone(), completed: executable().take(index).map(|prior| prior.schema.clone()).collect(), source })?;
     }

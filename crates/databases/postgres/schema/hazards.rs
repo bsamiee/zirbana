@@ -1,5 +1,7 @@
-use itertools::Itertools;
+use core::time::Duration;
+
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::dependencies::{Dependency, ObjectKind};
 
@@ -83,13 +85,7 @@ struct StepGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct Fingerprint {
-    hash: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct NativePlan {
-    source_fingerprint: Fingerprint,
     groups: Option<Vec<StepGroup>>,
     hazards: Vec<Hazard>,
 }
@@ -108,11 +104,19 @@ impl SchemaPlan {
         Ok((!plan.observed.hazards.is_empty() || plan.is_executable()).then_some(plan))
     }
 
-    #[must_use]
-    pub fn native(&self) -> &[u8] { &self.native }
-
-    #[must_use]
-    pub fn source_fingerprint(&self) -> &str { &self.observed.source_fingerprint.hash }
+    pub(super) fn executable(&self, lock_timeout: Duration) -> Result<Vec<u8>, serde_path_to_error::Error<serde_json::Error>> {
+        let mut native = crate::tools::decode::<Value>(&self.native)?;
+        let wait = |milliseconds| json!({ "steps": [{ "sql": format!("SET lock_timeout = {milliseconds}"), "path": self.schema }] });
+        if let Some(Value::Array(groups)) = native.get_mut("groups") {
+            let held = core::mem::take(groups);
+            groups.extend(self.observed.groups.iter().flatten().zip(held).flat_map(|(observed, group)| {
+                let builds_concurrently = observed.steps.iter().any(|step| step.sql.contains("CONCURRENTLY"));
+                let [unbounded, bounded] = [0, lock_timeout.as_millis()].map(|limit| builds_concurrently.then(|| wait(limit)));
+                unbounded.into_iter().chain([group]).chain(bounded)
+            }));
+        }
+        Ok(native.to_string().into_bytes())
+    }
 
     pub fn hazards(&self) -> impl Iterator<Item = &Hazard> { self.observed.hazards.iter() }
 
@@ -135,8 +139,6 @@ impl SchemaPlan {
         });
         steps.chain(hazards)
     }
-
-    pub fn removals(&self) -> impl Iterator<Item = &str> { self.removed().map(|(_, path, _)| path).unique() }
 
     pub(super) fn affected<'plan>(&'plan self, edge: &Dependency) -> Option<&'plan str> {
         let removed = self.removed().find(|&(kind, path, sql)| match kind {

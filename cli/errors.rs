@@ -365,12 +365,13 @@ fn machine(error: &MachineError) -> ExitCode {
 fn service(error: &ServiceError) -> ExitCode {
     match error {
         ServiceError::Machine(source) => machine(source),
+        ServiceError::Several { failures } => service(failures.first()),
         ServiceError::Interrupted { .. } => ExitCode::TempFail,
         ServiceError::Status { .. } => ExitCode::Protocol,
         ServiceError::Encode { .. } => ExitCode::Software,
         ServiceError::Unsupported { .. } | ServiceError::Overridden { .. } | ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } | ServiceError::ForeignJournal { .. } =>
             ExitCode::DataErr,
-        ServiceError::NotReady { .. } | ServiceError::FailedDependencies { .. } | ServiceError::Stalled { .. } => ExitCode::Unavailable,
+        ServiceError::NotReady { .. } | ServiceError::FailedDependencies { .. } | ServiceError::Lingering { .. } | ServiceError::Stalled { .. } => ExitCode::Unavailable,
     }
 }
 
