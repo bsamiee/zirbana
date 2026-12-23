@@ -55,7 +55,7 @@ dependencies:
         repo_id: 192625955
     'bsamiee/parametric_forge@main':
         ref: 'main'
-        commit: 'sha1-880f4bd1be20b2168c0ecdce3f2af94031324b3b'
+        commit: 'sha1-25f65cd033734af7a30af465b4edb8d48b2acd0b'
         owner_id: 155845508
         repo_id: 1044457900
         uses:
