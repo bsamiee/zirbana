@@ -40,7 +40,7 @@ interface Config {
 
 interface Compiler {
     load: (configs: readonly string[]) => readonly (readonly [string, Config])[];
-    parse: (config: string) => Config;
+    parse: (config: string, generated: string) => Config;
     close: () => void;
 }
 
@@ -85,15 +85,15 @@ function sourceOverlay() {
         if (name !== undefined) (rest.length === 0 ? files : directories).add(name);
         return { files: [...files], directories: [...directories], symlinks };
     };
-    const parsed = (generated: string, config: string, compiler: Compiler) => {
+    const during = <T,>(generated: string, read: () => T): T => {
         file = generated;
         try {
-            return compiler.parse(config);
+            return read();
         } finally {
             file = undefined;
         }
     };
-    return { contains, entries, parsed, includes: (path: string) => path === file };
+    return { contains, entries, during, includes: (path: string) => path === file };
 }
 
 function common(roots: readonly string[], fallback: string): string {
@@ -138,14 +138,14 @@ function projects(request: Request, compiler: Compiler, javascript: boolean): Re
     return loaded;
 }
 
-function placement(request: Request, compiler: Compiler, overlay: ReturnType<typeof sourceOverlay>): Placement {
+function placement(request: Request, compiler: Compiler): Placement {
     const { folder, configs } = request;
     const javascript = configs.every(config => basename(config) === "jsconfig.json");
     const resource = (root: string) => join(root, javascript ? "zirbana/resources.js" : "zirbana/resources.ts");
     const loaded = projects(request, compiler, javascript);
     const owns = (config: string, root: string) => {
         const file = resource(root);
-        const { fileNames, raw } = overlay.parsed(file, config, compiler);
+        const { fileNames, raw } = compiler.parse(config, file);
         return fileNames.some(name => resolve(folder, name) === file)
             || (configPaths(raw, "files").length > 0 && fileNames.some(name => within(root, resolve(folder, name))));
     };
@@ -159,7 +159,7 @@ function placement(request: Request, compiler: Compiler, overlay: ReturnType<typ
     const path = resource(winner?.root ?? folder);
     for (const [config, { root }] of loaded) {
         const owner = owners.some(candidate => candidate.config === config && candidate.priority <= (winner?.priority ?? candidate.priority));
-        if (!within(root, path) && (owner || overlay.parsed(path, config, compiler).fileNames.some(name => resolve(folder, name) === path))) {
+        if (!within(root, path) && (owner || compiler.parse(config, path).fileNames.some(name => resolve(folder, name) === path))) {
             throw new ProjectError({ kind: "excluded", config, root, target: path });
         }
     }
@@ -170,11 +170,12 @@ function placement(request: Request, compiler: Compiler, overlay: ReturnType<typ
     return { path, javascript };
 }
 
-async function compiler(entry: string, filesystem: string, overlay: ReturnType<typeof sourceOverlay>): Promise<Compiler> {
+async function compiler(entry: string, filesystem: string): Promise<Compiler> {
     const [{ API, all, formatDiagnostics }, { serverFS }] = await Promise.all([
         import(pathToFileURL(entry).href) as Promise<typeof import("typescript/sync")>,
         import(pathToFileURL(filesystem).href) as Promise<typeof import("typescript/fs")>,
     ]);
+    const overlay = sourceOverlay();
     const os: typeof serverFS.useOS = serverFS.useOS;
     const api = new API({
         cwd: cwd(),
@@ -191,18 +192,31 @@ async function compiler(entry: string, filesystem: string, overlay: ReturnType<t
         if (faults.length > 0) throw new ProjectError({ kind: "diagnostic", config, diagnostic: formatDiagnostics(faults, api) });
         return parsed;
     };
+    const loaded = new Map<string, Config>();
+    const placed = new Map<string, Config>();
     return {
-        load: configs => api.batch(...configs.map(function* (config) {
-            const [read, parsed] = yield* all(api.readConfigFile.gen(config), api.parseConfigFile.gen(config));
-            return [config, result(config, parsed, read.error)] as const;
-        })),
-        parse: config => result(config, api.parseConfigFile(config)),
+        load: configs => {
+            const read = api.batch(...configs.filter(config => !loaded.has(config)).map(function* (config) {
+                const [read, parsed] = yield* all(api.readConfigFile.gen(config), api.parseConfigFile.gen(config));
+                return [config, result(config, parsed, read.error)] as const;
+            }));
+            for (const [config, parsed] of read) loaded.set(config, parsed);
+            return configs.flatMap(config => {
+                const parsed = loaded.get(config);
+                return parsed === undefined ? [] : [[config, parsed] as const];
+            });
+        },
+        parse: (config, generated) => {
+            const program = JSON.stringify([config, generated]);
+            const parsed = placed.get(program) ?? overlay.during(generated, () => result(config, api.parseConfigFile(config)));
+            placed.set(program, parsed);
+            return parsed;
+        },
         close: () => { api[Symbol.dispose](); },
     };
 }
 
 async function evaluate(requests: readonly Request[], compilerRoot: string) {
-    const overlay = sourceOverlay();
     const compilers = new Map<string, Promise<Compiler>>();
     const session = (entry: string, open: () => Promise<Compiler>) => {
         const held = compilers.get(entry);
@@ -214,7 +228,7 @@ async function evaluate(requests: readonly Request[], compilerRoot: string) {
     const discover = (folder: string) => new Set([folder, compilerRoot]).values().map(directory => {
         const entry = find(directory, "typescript/sync");
         const filesystem = find(directory, "typescript/fs");
-        return entry === undefined || filesystem === undefined ? undefined : session(entry, () => compiler(entry, filesystem, overlay));
+        return entry === undefined || filesystem === undefined ? undefined : session(entry, () => compiler(entry, filesystem));
     }).find(available => available !== undefined);
 
     try {
@@ -224,7 +238,7 @@ async function evaluate(requests: readonly Request[], compilerRoot: string) {
                 if (open === undefined) {
                     throw new ProjectError({ kind: "unavailable", diagnostic: "No TypeScript compiler is available to evaluate " + request.configs.join(", ") });
                 }
-                return { ok: placement(request, await open, overlay) };
+                return { ok: placement(request, await open) };
             } catch (error) {
                 if (error instanceof ProjectError) return { err: error.reason };
                 throw error;

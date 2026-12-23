@@ -1,10 +1,12 @@
+use core::iter;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ffi::OsStr;
-use std::io;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
@@ -40,73 +42,54 @@ impl<'root> SourceTree<'root> {
     #[must_use]
     pub const fn with_toolchain(self, toolchain: Toolchain<'root>) -> Self { Self { toolchain, ..self } }
 
-    pub async fn locate(&self, source: &Source) -> Result<Option<GeneratedFile>, ProjectError> {
-        let root = fs_err::tokio::canonicalize(self.root).await.map_err(on(self.root))?;
-        let choice = cargo::Projects::default().place(source, &root, self.toolchain).await?;
-        let placed = match choice {
-            Discovery::Placed(placement) => placement,
-            Discovery::Configured(request) => typescript::locate(&[request], &root, self.toolchain).await?.pop().transpose()?,
-        };
-        relative(&root, placed).await.map(|placed| placed.map(|(placement, _)| placement))
-    }
+    pub async fn locate(&self, source: &Source) -> Result<Option<GeneratedFile>, ProjectError> { self.resolve([source]).await.pop().transpose().map(|located| located.flatten().map(|(file, _)| file)) }
 
     pub async fn locate_all<'app>(&self, apps: impl IntoIterator<Item = &'app App>) -> Result<Vec<(&'app App, GeneratedFile)>, NEVec<(Name, ProjectError)>> {
-        let mut apps = apps.into_iter().peekable();
-        let Some(first) = apps.peek() else {
-            return Ok(Vec::new());
+        let apps = apps.into_iter().collect::<Vec<_>>();
+        let located = self.resolve(apps.iter().map(|app| &app.source)).await;
+        let mut owners = BTreeMap::new();
+        let (files, errors): (Vec<_>, Vec<_>) = iter::zip(apps, located)
+            .filter_map(|(app, located)| located.transpose().map(|located| (app, located)))
+            .map(|(app, located)| {
+                let name = app.id.name();
+                match located.map(|(file, canonical)| (file, owners.entry(canonical))) {
+                    Ok((file, Entry::Vacant(entry))) => {
+                        entry.insert(name);
+                        Ok((app, file))
+                    }
+                    Ok((file, Entry::Occupied(entry))) => Err((name.clone(), ProjectError::Shared { first: (*entry.get()).clone(), second: name.clone(), target: self.root.join(file.path) })),
+                    Err(error) => Err((name.clone(), error)),
+                }
+            })
+            .partition_result();
+        NEVec::try_from_vec(errors).map_or(Ok(files), Err)
+    }
+
+    async fn resolve<'source>(&self, sources: impl IntoIterator<Item = &'source Source>) -> Vec<Result<Option<(GeneratedFile, PathBuf)>, ProjectError>> {
+        let root = match fs_err::tokio::canonicalize(self.root).await.map_err(on(self.root)) {
+            Ok(root) => root,
+            Err(error) => return vec![Err(error)],
         };
-        let root = fs_err::tokio::canonicalize(self.root).await.map_err(|source| NEVec::new((first.id.name().clone(), on(self.root)(source))))?;
-        let mut projects = cargo::Projects::default();
-        let mut requests = Vec::new();
-        let mut outcomes = Vec::new();
-        for app in apps {
-            let result = match projects.place(&app.source, &root, self.toolchain).await {
+        let (mut projects, mut requests, mut found) = (cargo::Projects::default(), Vec::new(), Vec::new());
+        for source in sources {
+            found.push(match projects.place(source, &root, self.toolchain).await {
                 Ok(Discovery::Configured(request)) => {
                     requests.push(request);
                     None
                 }
-                Ok(Discovery::Placed(placement)) => Some(Ok(placement)),
+                Ok(Discovery::Placed(file)) => Some(Ok(file)),
                 Err(error) => Some(Err(error)),
-            };
-            outcomes.push((app, result));
+            });
         }
-        let (mut replies, mut batch_error) = match typescript::locate(&requests, &root, self.toolchain).await {
-            Ok(replies) => (replies.into_iter(), None),
-            Err(source) => (Vec::new().into_iter(), Some(source)),
-        };
-        let mut owners = BTreeMap::new();
-        let mut placements = Vec::new();
-        let mut errors = Vec::new();
-        for (app, result) in outcomes {
-            let name = app.id.name();
-            let resolved = match result {
-                Some(ready) => ready,
-                None => match replies.next() {
-                    Some(reply) => reply.map(Some),
-                    None => {
-                        errors.extend(batch_error.take().map(|error| (name.clone(), error)));
-                        continue;
-                    }
-                },
-            };
-            let placed = match resolved {
-                Ok(placement) => relative(&root, placement).await,
+        let mut replies = typescript::locate(&requests, &root, self.toolchain).await.unwrap_or_else(|error| vec![Err(error)]).into_iter();
+        let mut located = Vec::with_capacity(found.len());
+        for file in found {
+            located.push(match file.unwrap_or_else(|| replies.next().transpose()) {
+                Ok(file) => relative(&root, file).await,
                 Err(error) => Err(error),
-            };
-            match placed {
-                Ok(Some((placement, canonical))) => match owners.entry(canonical) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(name);
-                        placements.push((app, placement));
-                    }
-                    std::collections::btree_map::Entry::Occupied(entry) =>
-                        errors.push((name.clone(), ProjectError::Shared { first: (*entry.get()).clone(), second: name.clone(), target: root.join(placement.path) })),
-                },
-                Ok(None) => {}
-                Err(error) => errors.push((name.clone(), error)),
-            }
+            });
         }
-        NEVec::try_from_vec(errors).map_or(Ok(placements), Err)
+        located
     }
 }
 

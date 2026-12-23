@@ -13,7 +13,8 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 }
 ```
 
-- `SourceTree::locate` asks the app's own compiler where the file belongs: `tsconfig.json` roots through TypeScript 7, the package of a Python build backend, MSBuild's compile items or a Cargo target
-- `SourceTree::write` places the files of several apps beside a `.gitignore`, and leaves a file whose bytes are current untouched
+- `SourceTree::locate` asks the app's compiler where the file belongs: TypeScript 7, a Python build backend, MSBuild's compile items or a Cargo target
+- `SourceTree::locate_all` evaluates a Cargo workspace or a TypeScript program once for all apps sharing it, and reports every fault together
+- `SourceTree::write` places the files of all apps beside a `.gitignore`, and leaves a file whose bytes are current untouched
 - `Toolchain` states the command search path and where to find a TypeScript compiler
 - `ProjectError` names the project file and keeps the tool's own diagnostic
