@@ -41,7 +41,7 @@ impl<'spec> ConnectionLimits<'spec> {
         let maximum = u64::from(max_connections);
         let backends = |connections: u64| i32::try_from(connections.min(maximum)).unwrap_or(i32::MAX);
         let replicas = |database: &DatabaseSpec<'_>| (database.replicas as u64).min(maximum);
-        let reserve = |database: &DatabaseSpec<'_>| u64::from(database.reserved_connections.unwrap_or(1)).min(maximum);
+        let reserve = |database: &DatabaseSpec<'_>| u64::from(database.reserved_connections).min(maximum);
         let weight = |database: &DatabaseSpec<'_>| replicas(database) + 1;
         let total = databases.iter().map(weight).sum::<u64>();
         let sockets = open_files.unwrap_or(u64::MAX).min(u64::from(i32::MAX.cast_unsigned())).saturating_sub(POOLER_DESCRIPTORS);

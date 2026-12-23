@@ -18,7 +18,6 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration     | `deployment/retirement`                     | Plans remove them or name what is kept                     |
 |  [12]   | Checkouts of one project share containers and databases                         | `deployment/development`                    | Each checkout has its own                                  |
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
-|  [19]   | Connection reserve and temporary file share are fixed                           | `databases/postgres`                        | Both are fields with a stated default                      |
 
 ## [02]-[FOUNDATION]
 

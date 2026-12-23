@@ -139,6 +139,22 @@ proptest! {
     }
 }
 
+#[test]
+fn a_database_takes_its_stated_reserve_and_share_of_the_disk() -> Result<(), Box<dyn Error>> {
+    let [shop, blog] = ["shop_db", "blog_db"].map(roles);
+    let wanted = [DatabaseSpec { reserved_connections: 5, temp_file_percent: NonZero::new(10), ..requested(&shop) }, requested(&blog)];
+    let planned = spec(&wanted).plan(&server(Capacity { max_connections: 40, ..CAPACITY }), None, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let connections = role_limits(&planned.changes);
+    let bounds = planned.changes.iter().filter_map(|change| match change {
+        DatabaseChange::SetTempFileLimit { database, kibibytes, .. } => Some((database.as_str(), *kibibytes)),
+        _ => None,
+    });
+    assert_eq!((connections.get("shop_db_read"), connections.get("blog_db_read")), (Some(&7), Some(&3)), "one pooled session, one for each replica and the reserve");
+    assert_eq!(connections.get("shop_db").zip(connections.get("blog_db")).map(|(shop, blog)| shop - blog), Some(4));
+    assert_eq!(bounds.collect::<BTreeMap<_, _>>(), [("shop_db", 32_768), ("blog_db", 131_072)].into());
+    Ok(())
+}
+
 // --- [PGBOUNCER] -----------------------------------------------------------------------
 
 #[rstest]

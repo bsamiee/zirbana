@@ -33,7 +33,7 @@ pub struct DatabaseSpec<'spec> {
     pub settings: &'spec BTreeMap<String, String>,
     pub schema: Option<DeclaredSchema<'spec>>,
     pub replicas: usize,
-    pub reserved_connections: Option<u32> = None,
+    pub reserved_connections: u32 = 1,
     pub temp_file_percent: Option<NonZero<u8>> = None,
 }
 

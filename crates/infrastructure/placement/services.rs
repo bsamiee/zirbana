@@ -16,7 +16,7 @@ use zirbana::reference::{Id, Kind, Owner};
 use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::identity::Identity;
-use zirbana::resource::postgres::{Extension, Setting, Structure};
+use zirbana::resource::postgres::{Extension, Limits, Setting, Structure};
 use zirbana::resource::queue::{Queue, Receive};
 use zirbana::service::self_hosted::SelfHosted;
 use zirbana::service::{Form, Move, On, Place, Serve, Served, ServiceKind, Thing};
@@ -322,7 +322,8 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
     let (instances, placing): (Vec<_>, Vec<_>) = instances.into_iter().partition_result();
     let selected = machine_members.into_iter().flatten().collect::<BTreeSet<_>>();
     let dropped = environment.members.iter().unique_by(|value| core::mem::discriminant(*value)).filter(|value| !engines(**value).any(|target| selected.contains(&target))).filter_map(|value| {
-        let hosted = engines(*value).find_map(|(category, _)| instances.iter().filter(|instance| instance.category == category).find_map(|instance| instance.placed.vendor()).or_else(|| stated_form(category)));
+        let hosted =
+            engines(*value).find_map(|(category, _)| instances.iter().filter(|instance| instance.category == category).find_map(|instance| instance.placed.vendor()).or_else(|| stated_form(category)));
         hosted.map(|vendor| Refusal::Unhonored { subject: within.clone().into(), field: Field::Members, by: By::Form(Box::new(vendor.clone())), within: Subject::Backend.into() })
     });
     let refused = served.into_iter().chain(placing.into_iter().flatten()).chain(dropped).collect();
@@ -345,6 +346,7 @@ pub enum ShareKind {
         extensions: BTreeSet<Extension>,
         settings: BTreeMap<String, Setting> = BTreeMap::new(),
         structure: Option<Structure>,
+        limits: Limits = Limits { .. },
         queues: BTreeSet<Work> = BTreeSet::new(),
         streams: BTreeSet<Work> = BTreeSet::new(),
     },
@@ -442,7 +444,8 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
                 Queue::Private { retention, .. } => home(owner.clone(), selected.map(database), (*retention, None)),
                 Queue::Named { queue, .. } => (Owner::Backend { name: queue.name.clone() }, selected.map(database), None),
             }),
-            Request::Receive(Receive { queue, .. }) => app.queue_database(key, within).map(|selected| home(Owner::Backend { name: queue.name.clone() }, selected.map(database), (queue.retention, None))),
+            Request::Receive(Receive { queue, .. }) =>
+                app.queue_database(key, within).map(|selected| home(Owner::Backend { name: queue.name.clone() }, selected.map(database), (queue.retention, None))),
             Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Identity(_) | Request::Process(_) => return None,
         };
         Some(location.map(|(name, source, retention)| (name, owner, source, retention, ServiceKind::from(request), replicas, &app.id)))
@@ -456,8 +459,14 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         let category = ServiceKind::from(request);
         let (owner, kind) = match request {
             Request::Postgres(postgres) => {
-                databases
-                    .insert(owner, (ShareKind::Database { extensions: postgres.extensions.clone(), settings: postgres.settings.clone(), structure: app.structure(postgres), .. }, replicas, category));
+                databases.insert(
+                    owner,
+                    (
+                        ShareKind::Database { extensions: postgres.extensions.clone(), settings: postgres.settings.clone(), structure: app.structure(postgres), limits: postgres.limits, .. },
+                        replicas,
+                        category,
+                    ),
+                );
                 continue;
             }
             Request::Bucket(Bucket { name, public, expire, lock }) =>

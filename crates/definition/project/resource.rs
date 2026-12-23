@@ -193,4 +193,6 @@ fn queue_without_options(schema: &mut Schema) {
     .for_each(|forms| forms.push(json!({ "description": "A queue its app alone holds, kept at its default retention.", "type": "string", "const": <&str>::from(RequestTag::Queue) })));
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
+
 fn is_default_retention(retention: &Duration) -> bool { *retention == RETENTION }

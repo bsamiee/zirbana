@@ -105,7 +105,7 @@ impl Lease {
             let mut record = draw_credentials(Record { instances: BTreeMap::from([(instance.clone(), server)]) }, &instance, logins, UnwrapErr(SysRng));
             let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
             let schema = files.as_ref().zip(postgres.structure.as_ref()).map(|(files, structure)| (files, &structure.allow));
-            let request = DatabaseRequest::new(&owner, &database, &postgres.extensions, &postgres.settings, schema, 1);
+            let request = DatabaseRequest { limits: postgres.limits, ..DatabaseRequest::new(&owner, &database, &postgres.extensions, &postgres.settings, schema, 1) };
             let (changes, failures) = review_databases(docker, &project, &instance, stored, &[request], bound).await?;
             NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
             let (_, rejected) = reconcile_databases(docker, &project, &instance, stored, &changes, bound).await?;

@@ -894,10 +894,20 @@ export type Place = {
 export type Postgres = {
     /** Extensions the database creates, each named once. */
     readonly extensions?: ReadonlyArray<Extension>;
+    /** Share of its server the database may hold. */
+    readonly limits?: PostgresLimits;
     /** Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration. */
     readonly settings?: { readonly [key: string]: PostgresSetting };
     /** Wanted structure of the database, written as its folder alone or with the hazards a change may carry. */
     readonly structure?: string | Structure | null;
+};
+
+/** Share of a PostgreSQL server one database may hold. */
+export type PostgresLimits = {
+    /** Connections to the server kept for direct sessions beyond one for each replica of its app, one unless stated. */
+    readonly reservedConnections?: number;
+    /** Percent of the disk's free space its queries may fill with temporary files, divided among its sessions. Unless stated, the sessions of every database share half of the free space. */
+    readonly tempFilePercent?: number | null;
 };
 
 /** A PostgreSQL setting. Use text for units, lists, decimal values and other PostgreSQL syntax. */

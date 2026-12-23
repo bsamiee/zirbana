@@ -78,7 +78,7 @@ fn holding(held: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<(
     let (streams, queues) = rows.into_iter().partition::<Vec<_>, _>(|(stream, _)| *stream);
     let set = |split: Vec<(bool, Work)>| split.into_iter().map(|(_, work)| work).collect::<BTreeSet<_>>();
     let kind = match kind {
-        ShareKind::Database { extensions, settings, structure, .. } => ShareKind::Database { extensions, settings, structure, queues: set(queues), streams: set(streams) },
+        ShareKind::Database { extensions, settings, structure, .. } => ShareKind::Database { extensions, settings, structure, queues: set(queues), streams: set(streams), .. },
         other @ (ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_)) => other,
     };
     Ok(Share { owner, kind, spelling, replicas })

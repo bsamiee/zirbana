@@ -202,8 +202,19 @@ pub struct Owned {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SharePolicy {
-    Database { extensions: BTreeSet<Extension>, settings: BTreeMap<String, Setting>, structure: Option<Structure>, queues: Vec<WorkHome>, streams: Vec<WorkHome> },
-    Bucket { public: bool, expire: Option<Days>, lock: bool },
+    Database {
+        extensions: BTreeSet<Extension>,
+        settings: BTreeMap<String, Setting>,
+        structure: Option<Structure>,
+        limits: zirbana::resource::postgres::Limits,
+        queues: Vec<WorkHome>,
+        streams: Vec<WorkHome>,
+    },
+    Bucket {
+        public: bool,
+        expire: Option<Days>,
+        lock: bool,
+    },
     Prefix,
     Project,
 }
@@ -572,7 +583,7 @@ fn owned(share: &Share, postgres: bool) -> Owned {
     let Share { owner, kind, spelling, replicas } = share;
     let mut roles_by_use = BTreeMap::new();
     let kind = match kind {
-        ShareKind::Database { extensions, settings, structure, queues, streams } => {
+        ShareKind::Database { extensions, settings, structure, limits, queues, streams } => {
             if postgres {
                 let read = engine_role(spelling, EngineRole::Reader);
                 let migration = structure.as_ref().map(|_| vec![engine_role(spelling, EngineRole::Migrator)]);
@@ -594,6 +605,7 @@ fn owned(share: &Share, postgres: bool) -> Owned {
                 extensions: extensions.clone(),
                 settings: settings.clone(),
                 structure: structure.clone(),
+                limits: *limits,
                 queues: queues.iter().map(work).collect(),
                 streams: streams.iter().map(work).collect(),
             }

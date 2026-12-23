@@ -228,7 +228,7 @@ impl fmt::Display for Owned {
         }
         writeln!(f)?;
         match &self.kind {
-            SharePolicy::Database { extensions, settings, structure, queues, streams } => {
+            SharePolicy::Database { extensions, settings, structure, limits: zirbana::resource::postgres::Limits { reserved_connections, temp_file_percent }, queues, streams } => {
                 if !extensions.is_empty() {
                     let releases = extensions.iter().format_with(", ", |extension, write| match extension.version() {
                         Some(version) => write(&format_args!("{} {version}", extension.name())),
@@ -239,6 +239,11 @@ impl fmt::Display for Owned {
                 for (name, value) in settings {
                     writeln!(f, "    PostgreSQL {name} = {value}")?;
                 }
+                writeln!(
+                    f,
+                    "    direct connections reserved {reserved_connections}{}",
+                    temp_file_percent.iter().format_with("", |percent, write| write(&format_args!(", temporary files up to {percent}% of the free disk")))
+                )?;
                 if let Some(structure) = structure {
                     write!(f, "    structure at {}", structure.folder.display())?;
                     if !structure.allow.is_empty() {

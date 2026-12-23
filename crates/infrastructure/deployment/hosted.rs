@@ -219,7 +219,8 @@ async fn share_databases(
         .shares
         .iter()
         .filter_map(|share| match &share.kind {
-            ShareKind::Database { extensions, settings, .. } => Some(DatabaseRequest::new(&share.owner, &share.spelling, extensions, settings, None, share.replicas)),
+            ShareKind::Database { extensions, settings, limits, .. } =>
+                Some(DatabaseRequest { limits: *limits, ..DatabaseRequest::new(&share.owner, &share.spelling, extensions, settings, None, share.replicas) }),
             _ => None,
         })
         .update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned()))

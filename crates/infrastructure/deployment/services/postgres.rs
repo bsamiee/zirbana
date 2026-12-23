@@ -12,7 +12,7 @@ use nonempty_collections::NEVec;
 use secrecy::SecretString;
 use zirbana::app::process::Ready;
 use zirbana::reference::Owner;
-use zirbana::resource::postgres::{SchemaRisk, Setting};
+use zirbana::resource::postgres::{Limits, SchemaRisk, Setting};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, Docker};
@@ -65,6 +65,7 @@ pub struct DatabaseRequest<'request> {
     pub files: Option<&'request BTreeMap<PathBuf, Vec<u8>>>,
     pub allowed_hazards: BTreeSet<HazardKind>,
     pub replicas: usize,
+    pub limits: Limits,
     pub queues: QueueRequest<'request>,
 }
 
@@ -88,13 +89,15 @@ impl<'request> DatabaseRequest<'request> {
             files: schema.map(|(files, _)| files),
             allowed_hazards,
             replicas,
+            limits: Limits { .. },
             queues: QueueRequest::NONE,
         }
     }
 
     pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
+        let Limits { reserved_connections, temp_file_percent } = self.limits;
         let schema = self.files.map(|files| DeclaredSchema { files, allowed_hazards: &self.allowed_hazards });
-        DatabaseSpec { name: self.spelling, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema, replicas: self.replicas, .. }
+        DatabaseSpec { name: self.spelling, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema, replicas: self.replicas, reserved_connections, temp_file_percent }
     }
 }
 

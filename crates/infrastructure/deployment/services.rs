@@ -106,10 +106,10 @@ struct Request<'definition> {
 impl Request<'_> {
     fn database(&self) -> Option<DatabaseRequest<'_>> {
         let share = self.share;
-        let ShareKind::Database { extensions, settings, .. } = &share.kind else { return None };
+        let ShareKind::Database { extensions, settings, limits, .. } = &share.kind else { return None };
         let schema = self.schema.as_deref().map(|input| (&*input.files, &input.source.allow));
         let queues = QueueRequest { definitions: &self.queues, relay_targets: self.relay_targets, producers: &self.producers };
-        Some(DatabaseRequest { queues, ..DatabaseRequest::new(&share.owner, &share.spelling, extensions, settings, schema, share.replicas) })
+        Some(DatabaseRequest { queues, limits: *limits, ..DatabaseRequest::new(&share.owner, &share.spelling, extensions, settings, schema, share.replicas) })
     }
 
     fn logins(&self) -> impl Iterator<Item = (String, CredentialKind)> {

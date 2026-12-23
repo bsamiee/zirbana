@@ -1,4 +1,5 @@
 use core::fmt;
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -32,6 +33,22 @@ pub struct Postgres {
     #[schemars(schema_with = "folder_or_structure")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structure: Option<Structure>,
+    #[schemars(description = "Share of its server the database may hold.")]
+    #[serde(default, skip_serializing_if = "super::is_default")]
+    pub limits: Limits = Limits { .. },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "PostgresLimits", description = "Share of a PostgreSQL server one database may hold.")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Limits {
+    #[schemars(description = "Connections to the server kept for direct sessions beyond one for each replica of its app, one unless stated.")]
+    pub reserved_connections: u32 = 1,
+    #[schemars(description = "Percent of the disk's free space its queries may fill with temporary files, divided among its sessions. Unless stated, \
+        the sessions of every database share half of the free space.")]
+    #[schemars(range(max = 100))]
+    #[serde(deserialize_with = "percent", skip_serializing_if = "Option::is_none")]
+    pub temp_file_percent: Option<NonZero<u8>> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
@@ -163,6 +180,13 @@ fn extensions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<Ext
         reason.map_or(Ok(()), |message| Err(<D::Error as de::Error>::custom(message)))
     })?;
     Ok(extensions.into_iter().collect())
+}
+
+fn percent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<NonZero<u8>>, D::Error> {
+    match Option::<NonZero<u8>>::deserialize(deserializer)? {
+        Some(stated) if stated.get() > 100 => Err(de::Error::invalid_value(de::Unexpected::Unsigned(stated.get().into()), &"a percentage from 1 to 100")),
+        stated => Ok(stated),
+    }
 }
 
 fn folder_or_structure(generator: &mut SchemaGenerator) -> Schema {
