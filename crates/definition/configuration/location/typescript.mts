@@ -2,9 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { argv, cwd, stdout } from "node:process";
-import { pathToFileURL } from "node:url";
-import type { FileSystemEntries } from "typescript/fs";
-import type { Diagnostic, ParsedCommandLine } from "typescript/sync";
+import type { FileSystemCallbacks, FileSystemEntries, serverFS as ServerFS } from "typescript/fs";
 
 interface Request {
     folder: string;
@@ -32,16 +30,16 @@ class ProjectError extends Error {
 }
 
 interface Config {
-    options: { rootDir?: string | undefined };
-    fileNames: readonly string[];
-    projectReferences?: readonly { path: string }[] | undefined;
-    raw?: unknown;
+    rootDir: string | undefined;
+    raw: unknown;
+    references: readonly string[];
+    listed: readonly string[];
 }
 
 interface Compiler {
     load: (configs: readonly string[]) => readonly (readonly [string, Config])[];
-    parse: (config: string, generated: string) => Config;
-    close: () => void;
+    generate: (files: Iterable<string>) => void;
+    compiles: (config: string, file: string) => boolean;
 }
 
 const missing = new Set(["MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED"]);
@@ -66,36 +64,6 @@ function configPaths(raw: unknown, key: "include" | "files"): string[] {
     return Array.isArray(value) ? value.filter((path): path is string => typeof path === "string") : [];
 }
 
-function sourceOverlay() {
-    let file: string | undefined;
-    const contains = (directory: string) => file !== undefined && file !== directory && within(directory, file);
-    const entries = (directory: string): FileSystemEntries => {
-        const actual = existsSync(directory) ? readdirSync(directory, { withFileTypes: true }) : [];
-        const [name, ...rest] = file === undefined ? [] : relative(directory, file).split(sep);
-        const files = new Set<string>();
-        const directories = new Set<string>();
-        const symlinks: string[] = [];
-        for (const entry of actual) {
-            const symbolic = entry.isSymbolicLink();
-            const target = symbolic ? statSync(join(directory, entry.name), { throwIfNoEntry: false }) : entry;
-            if (target?.isFile() === true) files.add(entry.name);
-            if (target?.isDirectory() === true) directories.add(entry.name);
-            if (symbolic && target !== undefined) symlinks.push(entry.name);
-        }
-        if (name !== undefined) (rest.length === 0 ? files : directories).add(name);
-        return { files: [...files], directories: [...directories], symlinks };
-    };
-    const during = <T,>(generated: string, read: () => T): T => {
-        file = generated;
-        try {
-            return read();
-        } finally {
-            file = undefined;
-        }
-    };
-    return { contains, entries, during, includes: (path: string) => path === file };
-}
-
 function common(roots: readonly string[], fallback: string): string {
     const [first, ...remaining] = roots;
     return first === undefined ? fallback : remaining.reduce((held, next) => {
@@ -112,46 +80,33 @@ function priority(config: string): number {
 
 function placementRoots(folder: string, config: string, parsed: Config) {
     const directory = dirname(config);
-    const rootDir = parsed.options.rootDir;
-    const includes = rootDir === undefined ? configPaths(parsed.raw, "include")
+    const { rootDir, raw, listed } = parsed;
+    const includes = rootDir === undefined ? configPaths(raw, "include")
         .map(pattern => pattern.split(/[?*]/u, 1)[0]?.replace(/[/\\]+$/u, "") ?? "")
         .filter(prefix => prefix !== "").map(prefix => resolve(directory, prefix))
         .filter(root => within(folder, root))
         .map(root => /\.[cm]?[jt]sx?$/u.test(root) ? dirname(root) : root) : [];
     const root = rootDir === undefined ? common(includes, directory) : resolve(directory, rootDir);
-    return { root, candidates: new Set([within(root, folder) ? folder : root, ...includes]) };
+    return { root, listed, candidates: new Set([within(root, folder) ? folder : root, ...includes].filter(candidate => within(folder, candidate))) };
 }
 
-function projects(request: Request, compiler: Compiler, javascript: boolean): ReadonlyMap<string, ReturnType<typeof placementRoots>> {
+function projects({ folder, configs }: Request, compiler: Compiler, javascript: boolean): ReadonlyMap<string, ReturnType<typeof placementRoots>> {
     const loaded = new Map<string, ReturnType<typeof placementRoots>>();
-    const { folder, configs } = request;
     let pending = configs.filter(config => javascript || basename(config) !== "jsconfig.json").map(config => resolve(folder, config)).toSorted((left, right) => left.localeCompare(right));
     while (pending.length > 0) {
         pending = compiler.load([...new Set(pending)].filter(config => !loaded.has(config))).flatMap(([config, parsed]) => {
             loaded.set(config, placementRoots(folder, config, parsed));
-            return (parsed.projectReferences ?? []).map(reference => {
-                const path = resolve(dirname(config), reference.path);
-                return path.endsWith(".json") ? path : join(path, "tsconfig.json");
-            });
+            return parsed.references;
         });
     }
     return loaded;
 }
 
-function placement(request: Request, compiler: Compiler): Placement {
-    const { folder, configs } = request;
-    const javascript = configs.every(config => basename(config) === "jsconfig.json");
-    const resource = (root: string) => join(root, javascript ? "zirbana/resources.js" : "zirbana/resources.ts");
-    const loaded = projects(request, compiler, javascript);
-    const owns = (config: string, root: string) => {
-        const file = resource(root);
-        const { fileNames, raw } = compiler.parse(config, file);
-        return fileNames.some(name => resolve(folder, name) === file)
-            || (configPaths(raw, "files").length > 0 && fileNames.some(name => within(root, resolve(folder, name))));
-    };
+function placement(folder: string, loaded: ReturnType<typeof projects>, compiler: Compiler, resource: (root: string) => string): string {
     const depth = (root: string) => relative(folder, root).split(sep).filter(Boolean).length;
-    const owners = [...loaded].flatMap(([config, { candidates }]) => [...candidates]
-        .filter(root => within(folder, root) && owns(config, root)).map(root => ({ config, root, priority: priority(config), depth: depth(root) })));
+    const owners = [...loaded].flatMap(([config, { candidates, listed }]) => [...candidates]
+        .filter(root => compiler.compiles(config, resource(root)) || listed.some(name => within(root, name)))
+        .map(root => ({ config, root, priority: priority(config), depth: depth(root) })));
     const sorted = owners.toSorted((left, right) => left.priority - right.priority || right.depth - left.depth);
     const winner = sorted[0];
     const peers = new Map(sorted.filter(owner => owner.priority === winner?.priority && owner.depth === winner.depth).map(({ root, config }) => [root, config]));
@@ -159,102 +114,112 @@ function placement(request: Request, compiler: Compiler): Placement {
     const path = resource(winner?.root ?? folder);
     for (const [config, { root }] of loaded) {
         const owner = owners.some(candidate => candidate.config === config && candidate.priority <= (winner?.priority ?? candidate.priority));
-        if (!within(root, path) && (owner || compiler.parse(config, path).fileNames.some(name => resolve(folder, name) === path))) {
-            throw new ProjectError({ kind: "excluded", config, root, target: path });
-        }
+        if (!within(root, path) && (owner || compiler.compiles(config, path))) throw new ProjectError({ kind: "excluded", config, root, target: path });
     }
     const first = loaded.keys().next();
     if (winner === undefined && first.done !== true) {
         throw new ProjectError({ kind: "diagnostic", config: first.value, diagnostic: "The project does not compile the generated file " + path });
     }
-    return { path, javascript };
+    return path;
 }
 
-async function compiler(entry: string, filesystem: string): Promise<Compiler> {
-    const [{ API, all, formatDiagnostics }, { serverFS }] = await Promise.all([
-        import(pathToFileURL(entry).href) as Promise<typeof import("typescript/sync")>,
-        import(pathToFileURL(filesystem).href) as Promise<typeof import("typescript/fs")>,
-    ]);
-    const overlay = sourceOverlay();
+function overlay(serverFS: typeof ServerFS) {
     const os: typeof serverFS.useOS = serverFS.useOS;
-    const api = new API({
-        cwd: cwd(),
-        fs: {
-            directoryExists: directory => overlay.contains(directory) || os,
-            fileExists: file => overlay.includes(file) || os,
-            readFile: file => overlay.includes(file) ? "export {};" : os,
-            getAccessibleEntries: directory => overlay.contains(directory) ? overlay.entries(directory) : os,
-            realpath: os, stat: os, writeFile: serverFS.noop, removeFile: serverFS.noop,
-        },
-    });
-    const result = (config: string, parsed: ParsedCommandLine, error?: Diagnostic) => {
-        const faults = error === undefined ? parsed.errors.filter(fault => fault.code !== 18003) : [error];
-        if (faults.length > 0) throw new ProjectError({ kind: "diagnostic", config, diagnostic: formatDiagnostics(faults, api) });
-        return parsed;
+    const generated = new Set<string>();
+    const folders = new Map<string, Set<string>>();
+    const entries = (directory: string, added: ReadonlySet<string>): FileSystemEntries => {
+        const listed = (existsSync(directory) ? readdirSync(directory, { withFileTypes: true }) : []).map(entry => {
+            const symbolic = entry.isSymbolicLink();
+            return { name: entry.name, symbolic, target: symbolic ? statSync(join(directory, entry.name), { throwIfNoEntry: false }) : entry };
+        });
+        const named = (file: boolean) => [...new Set([
+            ...listed.filter(({ target }) => (file ? target?.isFile() : target?.isDirectory()) === true).map(({ name }) => name),
+            ...added.values().filter(name => generated.has(join(directory, name)) === file),
+        ])];
+        return { files: named(true), directories: named(false), symlinks: listed.filter(({ symbolic, target }) => symbolic && target !== undefined).map(({ name }) => name) };
     };
-    const loaded = new Map<string, Config>();
-    const placed = new Map<string, Config>();
+    const generate = (files: Iterable<string>) => {
+        for (const file of files) {
+            generated.add(file);
+            for (let child = file, parent = dirname(child); parent !== child; [child, parent] = [parent, dirname(parent)]) {
+                folders.getOrInsertComputed(parent, () => new Set()).add(basename(child));
+            }
+        }
+    };
+    const fs: FileSystemCallbacks = {
+        directoryExists: directory => folders.has(directory) || os,
+        fileExists: file => generated.has(file) || os,
+        readFile: file => generated.has(file) ? "export {};" : os,
+        getAccessibleEntries: directory => {
+            const added = folders.get(directory);
+            return added === undefined ? os : entries(directory, added);
+        },
+        realpath: os, stat: os, writeFile: serverFS.noop, removeFile: serverFS.noop,
+    };
+    return { generated, generate, fs };
+}
+
+function compiler(entry: string, session: DisposableStack): Compiler {
+    const load = createRequire(entry);
+    const { API, formatDiagnostics } = load("typescript/sync") as typeof import("typescript/sync");
+    const { generated, generate, fs } = overlay((load("typescript/fs") as typeof import("typescript/fs")).serverFS);
+    const api = session.use(new API({ cwd: cwd(), fs }));
+    const configs = new Map<string, Config | ProjectError>();
+    const compiled = new Map<string, ReadonlySet<string>>();
+    const read = (wanted: readonly string[]) => {
+        const parses = api.batch(...wanted.map(function* (config) {
+            const { error } = yield* api.readConfigFile.gen(config);
+            return { config, error, parsed: error === undefined ? yield* api.parseConfigFile.gen(config) : undefined };
+        }));
+        for (const { config, error, parsed } of parses) {
+            const faults = [...error === undefined ? [] : [error], ...parsed?.errors ?? []].filter(fault => fault.code !== 18003);
+            configs.set(config, parsed === undefined || faults.length > 0 ? new ProjectError({ kind: "diagnostic", config, diagnostic: formatDiagnostics(faults, api) }) : {
+                rootDir: parsed.options.rootDir,
+                raw: parsed.raw,
+                references: (parsed.projectReferences ?? []).map(({ path }) => resolve(dirname(config), path)).map(path => path.endsWith(".json") ? path : join(path, "tsconfig.json")),
+                listed: configPaths(parsed.raw, "files").length > 0 ? parsed.fileNames : [],
+            });
+        }
+    };
     return {
-        load: configs => {
-            const read = api.batch(...configs.filter(config => !loaded.has(config)).map(function* (config) {
-                const [read, parsed] = yield* all(api.readConfigFile.gen(config), api.parseConfigFile.gen(config));
-                return [config, result(config, parsed, read.error)] as const;
-            }));
-            for (const [config, parsed] of read) loaded.set(config, parsed);
-            return configs.flatMap(config => {
-                const parsed = loaded.get(config);
-                return parsed === undefined ? [] : [[config, parsed] as const];
+        generate,
+        load: wanted => {
+            read(wanted.filter(config => !configs.has(config)));
+            return wanted.flatMap(config => {
+                const held = configs.get(config);
+                if (held instanceof ProjectError) throw held;
+                return held === undefined ? [] : [[config, held] as const];
             });
         },
-        parse: (config, generated) => {
-            const program = JSON.stringify([config, generated]);
-            const parsed = placed.get(program) ?? overlay.during(generated, () => result(config, api.parseConfigFile(config)));
-            placed.set(program, parsed);
-            return parsed;
-        },
-        close: () => { api[Symbol.dispose](); },
+        compiles: (config, file) => compiled.getOrInsertComputed(config, () => generated.intersection(new Set<string>(api.parseConfigFile(config).fileNames))).has(file),
     };
 }
 
-async function evaluate(requests: readonly Request[], compilerRoot: string) {
-    const compilers = new Map<string, Promise<Compiler>>();
-    const session = (entry: string, open: () => Promise<Compiler>) => {
-        const held = compilers.get(entry);
-        if (held !== undefined) return held;
-        const started = open();
-        compilers.set(entry, started);
-        return started;
-    };
-    const discover = (folder: string) => new Set([folder, compilerRoot]).values().map(directory => {
-        const entry = find(directory, "typescript/sync");
-        const filesystem = find(directory, "typescript/fs");
-        return entry === undefined || filesystem === undefined ? undefined : session(entry, () => compiler(entry, filesystem));
-    }).find(available => available !== undefined);
-
+function answer<T>(run: () => T): { ok: T } | { err: Failure } {
     try {
-        const replies = await Promise.allSettled(requests.map(async request => {
-            try {
-                const open = discover(request.folder);
-                if (open === undefined) {
-                    throw new ProjectError({ kind: "unavailable", diagnostic: "No TypeScript compiler is available to evaluate " + request.configs.join(", ") });
-                }
-                return { ok: placement(request, await open) };
-            } catch (error) {
-                if (error instanceof ProjectError) return { err: error.reason };
-                throw error;
-            }
-        }));
-        return replies.map(reply => {
-            if (reply.status === "fulfilled") return reply.value;
-            throw new Error("TypeScript project discovery failed", { cause: reply.reason });
-        });
-    } finally {
-        const sessions = await Promise.allSettled(compilers.values());
-        for (const compiler of sessions) {
-            if (compiler.status === "fulfilled") compiler.value.close();
-        }
+        return { ok: run() };
+    } catch (error) {
+        if (error instanceof ProjectError) return { err: error.reason };
+        throw error;
     }
 }
 
+function evaluate(requests: readonly Request[], compilerRoot: string): readonly ({ ok: Placement } | { err: Failure })[] {
+    using session = new DisposableStack();
+    const compilers = new Map<string, Compiler>();
+    return requests.map(request => answer(() => {
+        const { folder, configs } = request;
+        const javascript = configs.every(config => basename(config) === "jsconfig.json");
+        const file = javascript ? "zirbana/resources.js" : "zirbana/resources.ts";
+        const entry = find(folder, "typescript/sync") ?? find(compilerRoot, "typescript/sync");
+        if (entry === undefined) throw new ProjectError({ kind: "unavailable", diagnostic: "No TypeScript compiler is available to evaluate " + configs.join(", ") });
+        const opened = compilers.getOrInsertComputed(entry + file, () => compiler(entry, session));
+        const loaded = projects(request, opened, javascript);
+        const resource = (root: string) => join(root, file);
+        opened.generate([folder, ...loaded.values().flatMap(({ candidates }) => candidates)].map(root => resource(root)));
+        return () => ({ path: placement(folder, loaded, opened, resource), javascript });
+    })).map(prepared => "ok" in prepared ? answer(prepared.ok) : prepared);
+}
+
 const requests = JSON.parse(readFileSync(0, "utf8")) as readonly Request[];
-stdout.write(JSON.stringify(await evaluate(requests, argv[1] ?? cwd())));
+stdout.write(JSON.stringify(evaluate(requests, argv[1] ?? cwd())));
