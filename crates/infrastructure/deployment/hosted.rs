@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures::{StreamExt, TryStreamExt};
+use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use rand::rand_core::UnwrapErr;
@@ -55,8 +56,7 @@ pub(crate) async fn reconcile(
     accounts: &Accounts,
     revision: Revision,
     claim: &mut Claim<'_>,
-    deadline: Instant,
-    bound: NonZero<usize>,
+    (bound, deadline): (NonZero<usize>, Instant),
 ) -> Result<(BTreeMap<Name, HostedEndpoint>, Vec<(Name, DeploymentError)>), DeploymentError> {
     let mut endpoints = BTreeMap::new();
     let mut failures = Vec::new();
@@ -222,10 +222,7 @@ async fn share_databases(
             ShareKind::Database { extensions, settings, .. } => Some(DatabaseRequest::new(&share.owner, &share.spelling, extensions, settings, None, share.replicas)),
             _ => None,
         })
-        .map(|mut request| {
-            request.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned());
-            request
-        })
+        .update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned()))
         .collect::<Vec<_>>();
     let databases = requests.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let recorded = recorded_roles(&requests, record);
@@ -257,10 +254,10 @@ async fn share_databases(
     let shared = databases.iter().map(async |&DatabaseSpec { name: database, .. }| {
         let size = sizes.get(database).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| refuse(name, "invalid pool size"))?;
         let pool = pools.apply(cluster, request, &PoolSpec { database, user: database, size, private: false }).await?;
-        let (host, port) = endpoint(name, &pool.endpoint)?;
+        let (host, pooled) = endpoint(name, &pool.endpoint)?;
         let password = record.share_secret(database, Generated::Password).ok_or_else(|| refuse(name, format!("database role {database} is unrecorded")))?;
-        Endpoints { host: &pool.endpoint.host, server: port, ..endpoints }.verify_login(database, password, &pool.database).await?;
-        Ok::<_, DeploymentError>((database.to_owned(), BTreeMap::from([(database.to_owned(), NamedPool { host, port, database: pool.database })])))
+        Endpoints { host: &pool.endpoint.host, server: pooled, ..endpoints }.verify_login(database, password, &pool.database).await?;
+        Ok::<_, DeploymentError>((database.to_owned(), BTreeMap::from([(database.to_owned(), NamedPool { host, port: pooled, database: pool.database })])))
     });
     futures::stream::iter(shared).then(core::convert::identity).try_collect().await
 }

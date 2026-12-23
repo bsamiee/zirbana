@@ -25,6 +25,15 @@ pub(crate) const HELPER_LIMIT: Duration = Duration::from_mins(5);
 
 pub(crate) const WORKING_DIRECTORY: &str = "/tmp";
 
+const UNTIL_APPLIED: &str = r#"idle=0
+while [ "$idle" -lt 2 ]; do
+    sleep "$1"
+    idle=$((idle + 1))
+    for process in /proc/[0-9]*/comm; do
+        { read -r name < "$process"; } 2>/dev/null && [ "$name" = pgschema ] && idle=0
+    done
+done"#;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -35,7 +44,7 @@ pub(crate) struct PostgresTools<'run> {
 }
 
 impl<'run> PostgresTools<'run> {
-    pub(crate) const fn running(docker: &'run Docker, id: &'run str) -> Self { Self { docker, id, until: None } }
+    pub(crate) fn running(docker: &'run Docker, id: &'run str) -> Self { Self { docker, id, until: Some(time::Instant::now() + Limits { .. }.within) } }
 
     pub(crate) const fn administrator<'session>(&'session self, host: &'session str, database: &'session str, password: &'session SecretString) -> ToolSession<'session, Self> {
         ToolSession::administrator(self, host, PORT.get(), database, password)
@@ -48,11 +57,8 @@ impl Tools for PostgresTools<'_> {
     async fn run(&self, program: &str, arguments: Vec<String>, environment: Vec<String>, input: Option<&[u8]>) -> Result<Vec<u8>, DriverError> {
         let cmd = core::iter::once(program.to_owned()).chain(arguments).collect();
         let config = ExecConfig { cmd: Some(cmd), env: Some(environment), ..ExecConfig::default() };
-        let limits = match self.until {
-            Some(until) => Limits { within: until.saturating_duration_since(time::Instant::now()), .. },
-            None => Limits { .. },
-        };
-        Ok(self.docker.capture(self.id, config, input, limits).await?.success(self.id, program.to_owned())?)
+        let within = self.until.map_or(Duration::MAX, |until| until.saturating_duration_since(time::Instant::now()));
+        Ok(self.docker.capture(self.id, config, input, Limits { within, .. }).await?.success(self.id, program.to_owned())?)
     }
 
     async fn read(&self, file: &str) -> Result<Option<Vec<u8>>, DriverError> { Ok(read_file(self.docker, self.id, &format!("{WORKING_DIRECTORY}/{file}")).await?) }
@@ -62,7 +68,8 @@ impl Tools for PostgresTools<'_> {
 
 pub(crate) enum HelperMode<'request> {
     Shadow { password: &'request SecretString, database: &'request str },
-    Client,
+    Client(Duration),
+    SchemaApply,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -72,10 +79,8 @@ pub(crate) async fn with_helper<T>(
     project: &Project,
     instance: &Name,
     mode: HelperMode<'_>,
-    lifespan: Duration,
     run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
-    let until = time::Instant::now() + lifespan;
     let container = crate::ownership::unit(project, instance, None).map_err(|refusal| zirbana_placement::PlanError::Refused(NEVec::new(refusal)))?;
     let target = docker.api().inspect_container(&container, None).await?;
     let image = target.image.ok_or_else(|| io::Error::other(format!("missing PostgreSQL image for {container}")))?;
@@ -89,12 +94,15 @@ pub(crate) async fn with_helper<T>(
             } else {
                 Vec::new()
             };
-            helper(docker, server(image, endpoint, password, database, lifespan, command), &uploads, true, until, run).await
+            helper(docker, server(image, endpoint, password, database, HELPER_LIMIT, command), &uploads, true, Some(time::Instant::now() + HELPER_LIMIT), run).await
         }
-        HelperMode::Client => {
-            let mut body = helper_body(image, endpoint);
-            body.cmd = Some(vec!["sleep".to_owned(), lifespan.as_secs_f64().to_string()]);
-            helper(docker, body, &[], false, until, run).await
+        HelperMode::Client(lifespan) => {
+            let cmd = Some(vec!["sleep".to_owned(), lifespan.as_secs_f64().to_string()]);
+            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, endpoint) }, &[], false, Some(time::Instant::now() + lifespan), run).await
+        }
+        HelperMode::SchemaApply => {
+            let cmd = Some(["sh", "-c", UNTIL_APPLIED, "sh", &(HELPER_LIMIT / 2).as_secs().to_string()].map(str::to_owned).into());
+            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, endpoint) }, &[], false, None, run).await
         }
     }
 }
@@ -107,7 +115,7 @@ pub(crate) async fn with_restoration<T>(
     run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
     let body = server(image.to_owned(), "none".to_owned(), password, "postgres", lifespan, vec!["postgres".to_owned()]);
-    helper(docker, body, &[], true, time::Instant::now() + lifespan, run).await
+    helper(docker, body, &[], true, Some(time::Instant::now() + lifespan), run).await
 }
 
 fn server(image: String, network: String, password: &SecretString, database: &str, lifespan: Duration, command: Vec<String>) -> ContainerCreateBody {
@@ -135,23 +143,29 @@ async fn helper<T>(
     body: ContainerCreateBody,
     uploads: &[Upload],
     postgres: bool,
-    until: time::Instant,
+    until: Option<time::Instant>,
     run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
-    let timed_out = |elapsed| DriverError::from(io::Error::new(io::ErrorKind::TimedOut, elapsed));
-    let container = time::timeout_at(until, Temporary::create(docker, body, None)).await.map_err(timed_out)??;
+    let container = before(until, Temporary::create(docker, body, None)).await??;
     let id = container.id();
-    let started = time::timeout_at(until, async {
+    let started = before(until, async {
         futures::future::OptionFuture::from((!uploads.is_empty()).then(|| docker.upload(id, uploads))).await.transpose()?;
         docker.api().start_container(id, None).await?;
         futures::future::OptionFuture::from(postgres.then(|| wait_for_server(docker, id))).await.transpose()?;
-        run(PostgresTools { docker, id, until: Some(until) }).await
+        run(PostgresTools { docker, id, until }).await
     })
     .await;
-    match (started.map_err(timed_out).flatten(), container.close().await) {
+    match (started.flatten(), container.close().await) {
         (outcome, Ok(())) => outcome,
         (Ok(_), Err(failure)) => Err(failure.into()),
         (Err(source), Err(cleanup)) => Err(DriverError::HelperCleanup { source: Box::new(source), cleanup: Box::new(cleanup) }),
+    }
+}
+
+async fn before<T>(until: Option<time::Instant>, work: impl Future<Output = T>) -> Result<T, DriverError> {
+    match until {
+        Some(until) => time::timeout_at(until, work).await.map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed).into()),
+        None => Ok(work.await),
     }
 }
 

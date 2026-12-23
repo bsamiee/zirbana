@@ -43,7 +43,7 @@ use crate::containers::{read_file, write_file};
 use crate::ingress::proxies::{has_buckets, overwritable_buckets};
 use crate::services::definitions::postgres::LIMITS;
 use crate::services::definitions::traefik::BUCKETS;
-use crate::services::postgres::tools::{HELPER_LIMIT, HelperMode, with_helper};
+use crate::services::postgres::tools::{HelperMode, with_helper};
 use crate::services::postgres::{DatabaseRequest, role_names};
 use crate::services::queues::{self, QueueChange, SCHEMA};
 
@@ -328,7 +328,7 @@ async fn plan_schema(
     allowed_hazards: &BTreeSet<HazardKind>,
 ) -> Result<Vec<SchemaPlan>, DriverError> {
     let [secret, fence] = [(); 2].map(|()| draw(Generated::Password, &mut UnwrapErr(SysRng)));
-    with_helper(docker, project, instance, HelperMode::Shadow { password: &secret, database }, HELPER_LIMIT, async |helper| {
+    with_helper(docker, project, instance, HelperMode::Shadow { password: &secret, database }, async |helper| {
         let target = helper.administrator(instance.as_ref(), database, administrator);
         let scratch = helper.administrator("127.0.0.1", database, &secret);
         schema::plan(target, scratch, PlanRequest { owner, files, allowed_hazards, reserved_schemas: &[SCHEMA], fence: &fence }).await
@@ -340,7 +340,7 @@ async fn apply_schema(docker: &Docker, project: &Project, instance: &Name, datab
     if !plans.iter().any(SchemaPlan::is_executable) {
         return Ok(());
     }
-    with_helper(docker, project, instance, HelperMode::Client, HELPER_LIMIT, async |helper| {
+    with_helper(docker, project, instance, HelperMode::SchemaApply, async |helper| {
         let target = ToolSession { user: owner, ..helper.administrator(instance.as_ref(), database, password) };
         let applied = schema::apply(target, plans, &[SCHEMA]).await;
         applied.map_err(|InterruptedApply { schema, completed, source }| DriverError::SchemaApply { database: database.to_owned(), schema, completed, source: Box::new(source) })
