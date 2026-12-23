@@ -188,7 +188,8 @@ impl<'definition> Release<'definition> {
 }
 
 pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run]) -> Result<Option<BuildInput>, DeploymentError> {
-    if assigned(document, runs).any(|app| !matches!(app.source, Source::Image(_))) { image::input(&host.home, &host.root).await.map(Some) } else { Ok(None) }
+    let built = assigned(document, runs).filter(|app| !matches!(app.source, Source::Image(_))).collect::<Vec<_>>();
+    if built.is_empty() { Ok(None) } else { image::input(host, &built).await.map(Some) }
 }
 
 fn reusable_seed(state: &Snapshot, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {

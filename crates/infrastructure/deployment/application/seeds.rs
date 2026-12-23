@@ -27,7 +27,7 @@ use crate::DeploymentError;
 use crate::host::Host;
 use crate::services::{database_identity, serving};
 
-// --- [SEEDS] ----------------------------------------------------------------------------
+// --- [SEEDS] ---------------------------------------------------------------------------
 
 pub(crate) async fn intend(
     document: &Document,
@@ -199,7 +199,7 @@ pub(super) async fn run(
     }
     claimed(document, host, async |claim| {
         let bindings = Bindings::new(instances);
-        let snapshot = OnceCell::new();
+        let (apps, snapshot) = (document.apps.iter().filter(|app| selected.contains(&app.id)).collect::<Vec<_>>(), OnceCell::new());
         let values = serving(record);
         let proxy = instances.iter().find(|instance| instance.category == zirbana::service::ServiceKind::ReverseProxy).map(Instance::name);
         let mut blocked = BTreeSet::new();
@@ -218,7 +218,7 @@ pub(super) async fn run(
                 let prepare = async {
                     let input = match app.source {
                         Source::Image(_) => None,
-                        Source::Base(_) | Source::Files(_) => Some(snapshot.get_or_try_init(|| image::input(&host.home, &host.root)).await?),
+                        Source::Base(_) | Source::Files(_) => Some(snapshot.get_or_try_init(|| image::input(host, &apps)).await?),
                     };
                     let image = image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound)).await?;
                     let variables = super::runtime_values(document, app, instances, &values, proxy)?;

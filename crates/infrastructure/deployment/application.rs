@@ -190,6 +190,7 @@ async fn reconciled(
     }
     let (snapshot, probes, starting) = (OnceCell::new(), OnceCell::new(), Semaphore::new(bound.get()));
     let desired_names = requested.iter().flat_map(|Requested { app, rows, .. }| rows.iter().map(move |(name, _, replica)| process_name(project, app.id.name(), name, *replica))).collect();
+    let requesting = requested.iter().map(|Requested { app, .. }| *app).collect::<Vec<_>>();
     let app_results = requested.into_iter().map(async |Requested { app, rows, plain, configuration }| {
         let attempt = async {
             let rows = rows.into_iter().map(|(name, row, replica)| process::settings(app, (name, row)).map(|settings| (name, row, replica, settings))).collect::<Result<Vec<_>, _>>()?;
@@ -200,7 +201,7 @@ async fn reconciled(
                     let _loading = starting.acquire().await.map_err(std::io::Error::other)?;
                     let input = match app.source {
                         Source::Image(_) => None,
-                        Source::Base(_) | Source::Files(_) => Some(snapshot.get_or_try_init(|| image::input(&host.home, &host.root)).await?),
+                        Source::Base(_) | Source::Files(_) => Some(snapshot.get_or_try_init(|| image::input(host, &requesting)).await?),
                     };
                     image::image((docker, daemon), host, backend, app, input, &plain, (None, bound)).await?
                 }
