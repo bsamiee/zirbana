@@ -6,6 +6,7 @@ pub(crate) mod transport;
 use core::net::{IpAddr, Ipv4Addr};
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 
 use bollard::models::{NetworkInspect, SystemInfo, SystemVersion};
 use futures::future;
@@ -44,12 +45,14 @@ pub struct Daemon {
 pub struct Docker {
     api: bollard::Docker,
     host: Host,
+    dialer: Arc<Dialer>,
 }
 
 impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
-        let api = transport::connect(host.clone())?;
-        Ok(Self { api, host })
+        let dialer = Arc::default();
+        let api = transport::connect(host.clone(), Arc::clone(&dialer))?;
+        Ok(Self { api, host, dialer })
     }
 
     #[must_use]
@@ -67,7 +70,7 @@ impl Docker {
         Self { api, ..self }
     }
 
-    pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { Dialer::default().dial(&self.host).await }
+    pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { self.dialer.dial(&self.host).await }
 
     pub async fn daemon(&self) -> Result<Daemon, DockerError> {
         let bridge = async {

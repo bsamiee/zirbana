@@ -29,7 +29,7 @@ impl Connection for Box<dyn Duplex> {
     fn connected(&self) -> Connected { Connected::new() }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Dialer {
     #[cfg(feature = "ssh")]
     channels: crate::client::ssh::Channels,
@@ -87,9 +87,9 @@ impl core::error::Error for DialError {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn connect(host: Host) -> Result<bollard::Docker, Error> {
-    let connector = Connector { host, dialer: Arc::default() };
-    let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(0).build(connector);
+pub(super) fn connect(host: Host, dialer: Arc<Dialer>) -> Result<bollard::Docker, Error> {
+    let idle = if matches!(host, Host::Socket(_) | Host::VirtualMachine(_)) { usize::MAX } else { 0 };
+    let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(idle).build(Connector { host, dialer });
     let send = move |request: BollardRequest| {
         let client = client.clone();
         async move {
