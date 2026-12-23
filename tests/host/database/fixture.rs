@@ -246,8 +246,12 @@ async fn typescript_await_using_releases_its_database_while_a_sibling_stays_conn
     const SCRIPT: &str = "
 import { postgres } from 'zirbana';
 import { fixture } from 'zirbana/testing';
+import { mkdirSync, symlinkSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
+const engine = `node_modules/@zirbana/cli-${process.platform}-${process.arch}`;
+mkdirSync(engine, { recursive: true });
+symlinkSync(process.argv[2], `${engine}/zirbana`);
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const describe = db => ({ url: db.url, pool_url: db.poolUrl, database: db.database, port: db.port, tls: db.tls });
 await using survivor = await fixture(postgres({ extensions: ['vector'] }));
@@ -264,20 +268,13 @@ await lines.next();
     let scope = home_identity(EngineHome::User(home.path()))?;
     let cleanup = Cleanup::labelled(&docker, Label::Home, scope.clone(), None);
     let project = tempfile::tempdir()?;
-    let platform = project.path().join("node_modules/@zirbana").join(cfg_select! {
-        all(target_os = "macos", target_arch = "aarch64") => "cli-darwin-arm64",
-        all(target_os = "macos", target_arch = "x86_64") => "cli-darwin-x64",
-        all(target_os = "linux", target_arch = "aarch64") => "cli-linux-arm64",
-        _ => "cli-linux-x64",
-    });
-    fs_err::tokio::create_dir_all(&platform).await?;
-    fs_err::tokio::symlink(ENGINE, platform.join("zirbana")).await?;
+    fs_err::tokio::create_dir(project.path().join("node_modules")).await?;
     fs_err::tokio::symlink("../zirbana", project.path().join("node_modules/zirbana")).await?;
     fs_err::tokio::write(project.path().join("fixture.mjs"), SCRIPT).await?;
     Command::new("cp").arg("-R").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana")).arg(project.path()).status().await?.exit_ok()?;
     let mut session = session(home.path()).await?;
     let mut test = Command::new("node")
-        .arg("fixture.mjs")
+        .args(["fixture.mjs", ENGINE])
         .env("HOME", home.path())
         .env("DOCKER_HOST", docker_host()?)
         .current_dir(&project)
