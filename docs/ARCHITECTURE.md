@@ -151,4 +151,4 @@ flowchart BT
 - Provider SDKs sit behind one feature per provider in the package of their field. Clients shared by more than one field sit in `cloud/accounts`
 - Provider clients come from the provider's maintained SDK, else are generated from its published specification
 - Exit statuses, messages and next steps are rendered in `cli/`. Libraries return typed failures
-- Services Zirbana runs of its own (event gateway, API key authorization) are roles of the engine binary over their packages
+- Services Zirbana runs of its own are roles of the engine binary over their packages: event gateway, API key authorization, outbox relay, S3 gateway

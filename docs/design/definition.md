@@ -1,31 +1,119 @@
-# From a declaration to an application
+# [DEFINITION]
 
-A project has one executable entry point. Ordinary language modules can contribute apps, machines and named environments. A program can also declare a single container or daemon with no application. Adding a deployment must leave the local program usable.
+Programs in TypeScript, Python, C# and Rust print one JSON document. The engine checks it, resolves it for an environment and writes the types app code reads.
 
-## Current contract
+## [01]-[HOSTS]
 
-The TypeScript and Python packages evaluate the entry point and return a versioned document with source positions. The Rust model supplies the shared schema and the descriptions used to generate builders. A required positional argument belongs to the builder signature. Extra options belong to the same declaration. Omission, an explicit null, an empty collection and a default can mean different things. Each language must preserve the distinctions the shared model admits.
+| [INDEX] | [FILE]                 | [RUN_AS]                                           | [PROJECT_IS]           | [LINES_FROM]         |
+| :-----: | :--------------------- | :------------------------------------------------- | :--------------------- | :------------------- |
+|  [01]   | `project.ts`           | `node --eval 'await import("zirbana/evaluation")'` | Default export         | `getCallSites`       |
+|  [02]   | `project.py`           | `python3 -m zirbana.evaluation`                    | One module-level value | Caller's frame       |
+|  [03]   | `project.cs`           | `dotnet run project.cs`                            | `RunAsync` receiver    | `[CallerLineNumber]` |
+|  [04]   | Cargo target `project` | `cargo run --example project`                      | `run` receiver         | `#[track_caller]`    |
 
-A kind and a local name identify a resource. An app owns its keys. A process belongs to an app. A service request belongs to the app and key that declared it. Placement binds a request to an instance, and a share is the part of that instance the request can use. A service might give it a database, a key prefix or a bucket. A change of machine leaves the app's key unchanged.
+- Definitions run under the runtime on `PATH`, without `NODE_OPTIONS`, `PYTHONSAFEPATH` and `PYTHONINSPECT`
+- Evaluators write `document.json` and `positions.json` into a folder the engine names by argument, and the engine reads both after exit status 0
+- Output a definition prints reaches the engine's standard error
+- Cargo target is an example or a binary, as `cargo metadata` reports
+- C# and Rust definitions started by a person take engine commands (`dotnet run project.cs -- plan production`)
+- Folders holding project files of more than one language are refused, naming each file
 
-The engine resolves references, conflicting names, capability requirements and shared limits before constructing executable work. Independent errors retain their own subjects and source locations. A failure to evaluate one input prevents conclusions that depend on it.
+## [02]-[DOCUMENT]
 
-| The app supplies | The engine supplies |
-| --- | --- |
-| Source from Node, Python, Rust, .NET, a file tree or an existing image | A build or image selection for the intended platform |
-| A process with an argument vector, optional port, limits, readiness and stop behavior | The executable, its connections, supervision and placement |
-| A named service request | The appropriate interface and concrete values for the selected environment |
-| A plain setting or a secret reference | A runtime value in the app's environment |
-| A one-shot process | Completion and exit status with a receipt for deployment work |
+```json
+{
+    "project": "studio",
+    "resources": { "orders": { "postgres": { "schema": "./sql" } } },
+    "apps": {
+        "api": {
+            "source": { "node": { "folder": "./apps/api" } },
+            "resources": { "orders": { "resource": "orders" } },
+            "env": { "LOG_LEVEL": "info", "STRIPE_KEY": { "secret": {} } }
+        }
+    }
+}
+```
 
-## Application interfaces
+- Documents hold what the writer stated. Constant defaults come from the type, and defaults depending on a place come from resolution
+- Values with variants hold one key, the builder's name. Unknown and repeated keys are refused at their path
+- Named things have the identity `<kind>:<name>`. Unnamed resources belong to their app as `<app>.<key>`
+- Names are a lowercase letter, then lowercase letters, digits and single inner hyphens, at most 63 characters (RFC 1035 labels)
+- Names reserved by any supplier of a kind are refused at first use. `pg` is no app name, as PostgreSQL reserves roles beginning `pg_`
+- Durations are text (`'1h 30m'`, `'PT30S'`) above zero in whole microseconds. Days are 24 hours, months and years are refused
+- Sizes are bytes or text with an SI or IEC unit (`'50MB'`, `'8GiB'`), above zero
+- Empty lists equal omitted ones, and are refused where omission means every member (`apps` of an environment)
 
-The engine writes an ignored, typed file in the consuming application. The writer uses the app's project conventions to find its compiler root or package. TypeScript configuration can extend another project. Cargo packages can have several targets. Python source roots and .NET project boundaries also affect placement. A wrong choice can silently exclude the generated file or put the same declaration in two compilations.
+## [03]-[REFERENCES]
 
-TypeScript, Python, Rust and C# can consume these interfaces. A resource type describes what the application receives. Values come from the selected environment when the process starts. A direct database URL, a pooled URL and a read URL carry different session guarantees. A build must never freeze a local connection into an image.
+```ts
+const orders = postgres('orders', { schema: './sql' });
+const api = app('api', node('./apps/api'), {
+    resources: { orders },
+    processes: { web: { port: 8080 } },
+});
+const shop = app('shop', node('./apps/shop', { output: 'dist', env: { VITE_API_URL: api.url } }), {
+    resources: { api: api.processes.web },
+    env: { WEBHOOK_URL: text`${api.url}/hooks` },
+});
+```
 
-## Work still required
+- References print as `{ "output": ["app:api", "url"] }`. Python joins text with a t-string, C# with an interpolated string and Rust with `text!`
+- Each reference is one edge from the operation producing a value to the operation using it. Cycles are refused, naming each member
+- Plans show an output no operation produced yet as `<address>.<field>`, typed
+- Process references give the caller an address reachable from where it runs, on one machine, on another or in a cluster
+- Projects use another project's values by importing its module, under a shared claim on that project's records
+- Values held by more than one app take a name. An unnamed one is refused at each line holding it
+- `receive(queue)` and `readOnly(db)` narrow what an app can do with a shared value, and its credentials hold those rights alone
 
-C# and Rust need declaration hosts that produce the same document and source diagnostics. All four runtimes need the same work delivery and transaction behavior. Complete app-to-app references, telemetry addresses and the separation of release tasks from first-database seeds. Resolve these distinctions at the declaration boundary so an undeployable form cannot appear to have completed.
+## [04]-[REFUSALS]
 
-One logical change should have one identity across the human plan, JSON, the CLI, automation and MCP. Preserve unresolved inputs, operations already completed and failures in the same result. A named operation must resolve its target or explain an ambiguity. A default must never select an arbitrary matching replica.
+```text
+project.ts:14 app:shop resources.orders: `orders` has other options at apps/api/app.ts:3
+project.ts:31 environment:production overrides[0]: app `api` has no process `wrok`
+```
+
+| [INDEX] | [STAGE]    | [READS]                               | [REPORTS]                                                   |
+| :-----: | :--------- | :------------------------------------ | :---------------------------------------------------------- |
+|  [01]   | Builder    | One call                              | Value no builder of that kind returned, by the runtime      |
+|  [02]   | Decoding   | One value                             | First malformed value                                       |
+|  [03]   | Checking   | Whole document                        | Every duplicate, missing name, cycle and conflicting option |
+|  [04]   | Resolution | Document, environment, supplier facts | Every option a supplier lacks, collision of physical names  |
+|  [05]   | Provider   | Region, size and other provider names | Provider's own message                                      |
+
+Physical names join a project, environment, app and key. Resources reaching one physical name (`a-b.c` and `a-b-c` as buckets) are refused, naming each.
+
+## [05]-[CHANGES]
+
+| [INDEX] | [EDIT]                  | [EFFECT]                                                                       |
+| :-----: | :---------------------- | :----------------------------------------------------------------------------- |
+|  [01]   | Name changed, no alias  | Plan names the likely rename and the `aliases` line to add. Data stays         |
+|  [02]   | `aliases: ['old']`      | Records move to the new address in one commit of state                         |
+|  [03]   | Value removed           | Processes and grants go. Data is kept and listed until its removal is approved |
+|  [04]   | `protect: true` removed | One apply clears protection. Removal waits for the next one                    |
+|  [05]   | Service value replaced  | Plan shows a move, with its method, copied size and pause                      |
+|  [06]   | Source language changed | Keys and variables stay, and types are written in the new language             |
+
+## [06]-[APP_ACCESS]
+
+Variables are `<KEY>_<PROPERTY>` in upper case with an underscore at each word boundary (`uploadBucket` gives `UPLOAD_BUCKET_ENDPOINT`).
+
+- Each kind has one property list, and every supplier of it answers the whole list with values of one meaning
+- Process references give `HOST`, `PORT` and `URL`
+- `env` entries keep the exact name written, for images and frameworks reading their own. One equal to a property's variable is refused
+- Changing `env` or a connection value replaces the processes reading it
+
+Commands reading the definition write one typed file per app where its bytes differ, beside a `.gitignore` of `*`. A file lacking the generated header is never replaced.
+
+| [INDEX] | [LANGUAGE] | [FILE]                                                | [READ_BY]                                            |
+| :-----: | :--------- | :---------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | TypeScript | `zirbana/resources.ts` under the compiler's `rootDir` | `import { resources } from './zirbana/resources.ts'` |
+|  [02]   | Python     | `zirbana/__init__.py` in the built package            | `from web.zirbana import resources`                  |
+|  [03]   | C#         | `zirbana/Zirbana.g.cs` beside the `.csproj`           | `Resources.Load()`                                   |
+|  [04]   | Rust       | `resources/mod.rs` beside the crate root              | `mod resources;`                                     |
+
+- Generated files import no package. `resources()` reads variables at its call and fails once, naming every missing or malformed one
+- Records print no password, URL or key in their text and JSON forms. App code reads each as plain text
+- C# records add keyword connection strings, as Npgsql refuses `postgresql://` URLs
+- Keys any language reserves (`toJSON`, Python and Rust keywords, C# record members) are refused for every app
+- Apps from `files` receive public values as one JSON object the file server answers. A secret there is refused
+- Image builds receive the file, which holds no value of any environment

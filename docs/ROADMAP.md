@@ -21,7 +21,7 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration | `deployment/retirement`       | Plans remove them or name what is kept                  |
 |  [08]   | Created networks lack a gateway on AWS and an ingress rule on Google Cloud  | `networking/virtual-networks` | Created machines are reachable                          |
 |  [09]   | Schema changes wait for locks without limit inside a five-minute deadline   | `databases/postgres`          | Lock waits are bounded and index builds are not         |
-|  [10]   | Locked buckets on SeaweedFS permit an overwrite                             | `storage/object-storage`      | Native object lock holds every version                  |
+|  [10]   | Locked buckets on SeaweedFS permit an overwrite                             | `storage/object-storage`      | Overwrites are refused and versions kept                |
 |  [11]   | Release identity digests report text                                        | `deployment/releases`         | Identity digests the resolved model                     |
 |  [12]   | Checkouts of one project share containers and databases                     | `deployment/development`      | Each checkout has its own                               |
 |  [13]   | Units with a probe name a versioned engine path and restart at each upgrade | `hosts/service-manager`       | Unit files change when the service changes              |
@@ -74,6 +74,7 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 |  [19]   | Builders per platform, hosted builders, remote build caches                | `containers/build`                              | Clean runners reuse the last build of each platform                   |
 |  [20]   | Limits, order and restart counts under launchd                             | `hosts/service-manager`                         | Daemons behave alike on macOS and Linux                               |
 |  [21]   | State moved between stores, readers added and removed                      | `infrastructure/state`                          | Former readers open no later record                                   |
+|  [22]   | Verified restores on a schedule, destinations with retention locks         | `storage/backup`, `deployment/controller`       | Unrestorable backups raise an alert before they are needed            |
 
 ## [04]-[LANGUAGES]
 
@@ -103,6 +104,14 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 |  [11]   | Clients generated from provider specifications                              | `cloud/accounts`                                  | No request or response type is written by hand                       |
 |  [12]   | Mesh enrollment, plain WireGuard, private names, fixed egress               | `networking/mesh-networks`, `deployment/networks` | Services keep their names across machines and providers              |
 |  [13]   | Load balancers, CDN, tunnels and signed playback across providers           | `networking/edge`, `networking/virtual-networks`  | Changing the edge supplier fails no request                          |
+|  [14]   | S3 interface over Google Cloud Storage and Azure Blob                       | `storage/object-storage`                          | App code keeps its S3 client on every supplier                       |
+|  [15]   | Queues on SQS, Pub/Sub, Service Bus, Cloudflare Queues and NATS             | `messaging/jobs`, `messaging/brokers`             | Sends still commit with app data                                     |
+|  [16]   | Streams on NATS, Kafka, Kinesis and Event Hubs, ordered per key             | `messaging/brokers`                               | Consumers scale with replicas and keep order per key                 |
+|  [17]   | Hosted ClickHouse, OpenSearch, Meilisearch and Qdrant                       | `databases/managed-databases`                     | Each serves the request its self-hosted form serves                  |
+|  [18]   | Time series tables with retention and rollups                               | `databases/clickhouse`, `databases/postgres`      | Late and repeated points land once                                   |
+|  [19]   | Hosted telemetry, outside probes, status page                               | `observability/telemetry`                         | Changing the supplier loses no alert                                 |
+|  [20]   | Embedded databases on durable volumes                                       | `deployment/services`, `storage/backup`           | SQLite files restore to a chosen backup                              |
+|  [21]   | Backup and restore of every store                                           | `storage/backup`                                  | Each stateful kind has a verified restore                            |
 
 ## [06]-[COMPANY_SERVICES]
 

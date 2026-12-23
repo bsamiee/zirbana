@@ -22,12 +22,13 @@ What a team writes, runs and receives. Definitions are plain data: every builder
 
 - One value is one thing and separate calls are separate things. Values held by more than one app take a name (`postgres('orders')`)
 - `services` answers one question per kind. Omitted kinds run the catalog's own implementation on the environment's machines
-- One service value is one server. Lists hold more than one, each stating the resources it serves
+- Omitted services give each resource a server of its own. A stated service value is one server its resources share, and a list states what each `serves`
 - Named things have outputs. Any text field takes one, and the engine orders work by them
 - Environments state accounts and regions once. Values name another account to differ
 - `existing(id)` uses a resource and `adopt(id)` takes it over. Neither creates
 - `properties` on a service value merges fields into the provider's request
 - `<provider>.resource(name, type, properties)` declares any resource the provider's API describes
+- Moves between suppliers speaking one interface change no app code. Suppliers of `search` and brokers state their interface
 - `aliases` keep identity and data through a rename. `protect` is recorded, and clearing it takes an applied change
 - `environment('local', {...})` changes what a laptop runs, and `localMachine({ cpus, memory })` sizes a Mac's virtual machine
 - Known regions and sizes complete in the editor. Other text is accepted and judged by the provider
@@ -121,35 +122,35 @@ services: { postgres: google.cloudSql({ tier: 'db-custom-4-16384' }) }
 services: { postgres: selfHosted.postgres({ on: worker }) }
 ```
 
-| [INDEX] | [FIELD]                             | [HOLDS]                                                                                                                                                 |
-| :-----: | :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `domain`                            | Name routes answer under                                                                                                                                |
-|  [02]   | `accounts`, `regions`               | Provider accounts with their region, regional copies with `replicaOf`                                                                                   |
-|  [03]   | `machines`                          | `ssh`, `aws.ec2`, `google.instance`, `azure.virtualMachine`, `digitalocean.droplet`                                                                     |
-|  [04]   | `services`                          | Supplier of `compute`, `builder`, each resource kind, `dns`, `certificates`, `ingress`, `edge`, `network`, `secrets`, `registry`, `telemetry`, `alerts` |
-|  [05]   | `overrides`                         | Variables, sizes, replicas and placement of an app here                                                                                                 |
-|  [06]   | `containers`, `daemons`             | Images and host programs with no app                                                                                                                    |
-|  [07]   | `routes`                            | Addresses beyond the one derived per app, with limits and authorization                                                                                 |
-|  [08]   | `resources`                         | Raw provider resources                                                                                                                                  |
-|  [09]   | `backup`, `maintenance`             | Frequency, retention and destination. Hours for work that pauses writes                                                                                 |
-|  [10]   | `trigger`                           | Push, release, change request or schedule of a code host                                                                                                |
-|  [11]   | `access`                            | People and teams operating it, and who can open its sealed state                                                                                        |
-|  [12]   | `residency`, `objectives`, `notify` | Jurisdiction of stored data, service levels, alert destinations                                                                                         |
+| [INDEX] | [FIELD]                                                     | [HOLDS]                                                                                                                                                 |
+| :-----: | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | `domain`                                                    | Name routes answer under                                                                                                                                |
+|  [02]   | `accounts`, `regions`                                       | Provider accounts with their region, regional copies with `replicaOf`                                                                                   |
+|  [03]   | `machines`                                                  | `ssh`, `aws.ec2`, `google.instance`, `azure.virtualMachine`, `digitalocean.droplet`                                                                     |
+|  [04]   | `services`                                                  | Supplier of `compute`, `builder`, each resource kind, `dns`, `certificates`, `ingress`, `edge`, `network`, `secrets`, `registry`, `telemetry`, `alerts` |
+|  [05]   | `overrides`                                                 | Variables, sizes, replicas and placement of an app here                                                                                                 |
+|  [06]   | `containers`, `daemons`                                     | Images and host programs with no app                                                                                                                    |
+|  [07]   | `routes`                                                    | Addresses beyond the one derived per app, with limits and authorization                                                                                 |
+|  [08]   | `resources`                                                 | Raw provider resources                                                                                                                                  |
+|  [09]   | `backup`, `maintenance`                                     | Frequency, retention and destination. Hours for work that pauses writes                                                                                 |
+|  [10]   | `trigger`                                                   | Push, release, change request or schedule of a code host                                                                                                |
+|  [11]   | `access`                                                    | People and teams operating it, and who can open its sealed state                                                                                        |
+|  [12]   | `residency`, `objectives`, `notify`, `statusPage`, `budget` | Jurisdiction of stored data, service levels, alert destinations, public status, spend limit                                                             |
 
 ## [06]-[OPERATE]
 
-| [INDEX] | [COMMAND]                                             | [EFFECT]                                                                     |
-| :-----: | :---------------------------------------------------- | :--------------------------------------------------------------------------- |
-|  [01]   | `plan [environment] [--out <file>]`                   | List operations with cause, interruption, data effect and cost               |
-|  [02]   | `apply [environment] [--plan <file>] [--only <name>]` | Perform a plan                                                               |
-|  [03]   | `init`, `up [app]`, `exec <app> -- <command>`         | Start a project, hold a local session, run a command with an app's variables |
-|  [04]   | `drift`, `import`, `inventory`                        | Outside changes, existing resources as a definition, account contents        |
-|  [05]   | `rollback`, `promote <from> <to>`, `restore`          | Return to a release, advance one, recover data to a time                     |
-|  [06]   | `connect`, `logs`, `metrics`, `traces`                | Reach and observe a thing by name                                            |
-|  [07]   | `restart`, `stop`, `scale`, `run <operation>`         | Act on a running thing                                                       |
-|  [08]   | `secrets`, `rotate`, `state`                          | Set secrets, replace credentials, inspect and repair records                 |
-|  [09]   | `sandbox <resource or image>`                         | Start a service for a bounded time with no project                           |
-|  [10]   | `mcp`                                                 | Offer the same operations to agents                                          |
+| [INDEX] | [COMMAND]                                             | [EFFECT]                                                                       |
+| :-----: | :---------------------------------------------------- | :----------------------------------------------------------------------------- |
+|  [01]   | `plan [environment] [--out <file>]`                   | List operations with cause, interruption, data effect and cost                 |
+|  [02]   | `apply [environment] [--plan <file>] [--only <name>]` | Perform a plan                                                                 |
+|  [03]   | `init`, `up [app]`, `exec <app> -- <command>`         | Start a project, hold a local session, run a command with an app's variables   |
+|  [04]   | `drift`, `import`, `inventory`                        | Outside changes, existing resources as a definition, account contents          |
+|  [05]   | `rollback`, `promote <from> <to>`, `restore`          | Return to a release, advance one, recover data to a time                       |
+|  [06]   | `connect`, `logs`, `metrics`, `traces`                | Reach and observe a thing by name                                              |
+|  [07]   | `restart`, `stop`, `scale`, `run <operation>`         | Act on a running thing                                                         |
+|  [08]   | `secrets`, `rotate`, `state`, `delete <name>`         | Set secrets, replace credentials, inspect and repair records, delete kept data |
+|  [09]   | `sandbox <resource or image>`                         | Start a service for a bounded time with no project                             |
+|  [10]   | `mcp`                                                 | Offer the same operations to agents                                            |
 
 Commands, the MCP server and each language's automation client share one set of typed operations and results.
 
