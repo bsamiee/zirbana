@@ -41,7 +41,7 @@ Build input is the working tree as Git would commit it: tracked files as they ar
 
 ## [03]-[SOLVE]
 
-Engines send one LLB definition per platform to `Control.Solve` and serve files, secrets, registry credentials and an SSH agent over `Control.Session` of the same connection. Layers follow this order: base image, root files and member manifests, dependencies, source, app access file, scripts of workspace members, build, package.
+Engines send one LLB definition per platform to `Control.Solve` and serve files, secrets, registry credentials and an SSH agent over `Control.Session` of the same connection. Layers follow this order: base image, root files, member manifests, dependencies, source, app access file, scripts of workspace members, build, package. Node's dependencies come from the lockfile alone, so its member manifests follow the source.
 
 Images build natively on the platform they run on, never under emulation. Where nothing states `services.builder`, a Docker daemon of that platform builds: the client's own, else one on the environment's machines.
 
@@ -62,7 +62,7 @@ Fargate and Kubernetes run both platforms. Cloud Run, Container Apps and App Pla
 |  [03]   | `s3`, `azblob`      | Environment's object store    | Lifecycle rule of its bucket    |
 |  [04]   | `gha`               | Job on GitHub Actions         | 10 GB per repository by default |
 
-Folders a build writes and reads again (Cargo's build directory, each `cache` folder) are cache mounts holding one writer at a time, apart per project, workspace root, base image and architecture. Package stores are cache mounts every build of a builder shares.
+Folders a build writes and reads again (Cargo's build directory, each `cache` folder) are cache mounts holding one writer at a time, apart per project, workspace root, base image and architecture. Package stores are cache mounts every build of a builder shares, each holding the lock files of its package manager.
 
 Exports use `mode=max` and a key per app. Failed exports report a warning and keep the image.
 

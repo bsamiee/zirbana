@@ -49,7 +49,7 @@ fn read(ecosystem: Ecosystem, snapshot: &BTreeMap<String, Vec<u8>>, answer: fn(&
         offered.borrow_mut().push((folder, files.keys().map(|&path| path.to_owned()).collect()));
         Ok::<_, Read>(printed.as_bytes().to_vec())
     };
-    let inputs = Application::new(ecosystem).inputs(snapshot, run).now_or_never().ok_or(Read::Waited)??;
+    let inputs = Application::new(String::new(), ecosystem).inputs(snapshot, run).now_or_never().ok_or(Read::Waited)??;
     Ok((inputs, offered.into_inner()))
 }
 

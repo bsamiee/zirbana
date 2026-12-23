@@ -86,7 +86,7 @@ fn application(backend: &Name, base: &Base, arguments: BTreeMap<String, String>)
         Base::Rust(Crate { folder, bin, build, cache, .. }) => (Ecosystem::Rust { folder: folder.to_path_buf(), binary: bin.clone() }, build, cache),
         Base::Dotnet(Dotnet { project, build, cache, .. }) => (Ecosystem::Dotnet { project: project.to_path_buf() }, build, cache),
     };
-    Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), cache_namespace: backend.to_string(), arguments, ..Application::new(ecosystem) }
+    Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), arguments, ..Application::new(backend.to_string(), ecosystem) }
 }
 
 pub(crate) async fn image(
