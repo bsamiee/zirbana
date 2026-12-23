@@ -92,7 +92,7 @@ impl<'definition> AssetWork<'definition> {
             .is_some_and(|(source, target)| source.credential == credential.or(target.credential) && asset.compatible_with(source.location, target.location))
     }
 
-    fn target(&self) -> OperationTarget { target(self.asset.key()) }
+    fn target(&self) -> OperationTarget { self.asset.key().into() }
 
     fn fingerprint(&self, action: OperationAction) -> Result<serde_json::Value, DeploymentError> {
         let identity = (self.location(), self.asset.scope(), self.asset.dependency(), self.native_id());
@@ -127,7 +127,7 @@ impl<'definition> AssetWork<'definition> {
         let source_machine =
             source_scope.and_then(|id| self.environment.machines.iter().find(|machine| machine.id == *id)).ok_or_else(|| self.refuse("the source has no configured provider location"))?;
         self.accepts(&source_machine.capacity, declared, located.credential_scope()).then_some(()).ok_or_else(|| self.refuse("the source and destination have incompatible provider locations"))?;
-        let operation = birth(state, &target(source));
+        let operation = birth(state, &source.into());
         let held = operation.and_then(|(_, operation)| operation.receipts().last());
         held.map(|receipt| match receipt {
             NativeReceipt::ProviderAllocation { receipt, .. } => Ok(serde_path_to_error::deserialize::<_, Evidence>(receipt)?.observed),
@@ -171,7 +171,7 @@ impl<'definition> AssetWork<'definition> {
         let prior = self.birth(claim.state());
         let found = self.read(claim.state()).await?;
         let source = self.source_identity(claim.state())?;
-        let source_owner = self.asset.dependency().and_then(|dependency| birth(claim.state(), &target(dependency))).map(|(_, operation)| operation.request());
+        let source_owner = self.asset.dependency().and_then(|dependency| birth(claim.state(), &dependency.into())).map(|(_, operation)| operation.request());
         let holder = match self.asset {
             Asset::Image(_) => Some(self.scope),
             Asset::Address(_) => self.asset.attachment().and_then(|wanted| self.environment.machines.iter().find(|machine| machine.id == *wanted)),
@@ -427,10 +427,10 @@ pub(crate) async fn prepare(
                 ready.insert(key);
             }
             Err(error @ DeploymentError::Store(_)) => return Err(error),
-            Err(error) => failures.push((key, error)),
+            Err(error) => failures.push((key.into(), error)),
         }
     }
-    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Assets(failures)))
+    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Provisioning(failures)))
 }
 
 pub(crate) async fn reconcile_machine(
@@ -481,8 +481,51 @@ pub(crate) async fn reconcile_machine(
     Ok(assigned)
 }
 
+pub(crate) async fn find(environment: &Environment, accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Found<AssetDetails>>, DeploymentError> {
+    recorded(environment, accounts, target, None)?.read(state).await
+}
+
+pub(crate) async fn remove(
+    environment: &Environment,
+    accounts: &Accounts,
+    target: &OperationTarget,
+    claim: &mut Claim<'_, Deployed>,
+    (revision, deadline): (Revision, Instant),
+) -> Result<OperationId, DeploymentError> {
+    let work = recorded(environment, accounts, target, Some(deadline))?;
+    let found = work.read(claim.state()).await?;
+    let source = work.source_identity(claim.state())?;
+    let owner = work.birth(claim.state()).map(|(_, operation)| operation.request());
+    let id = crate::network::withdrawn(claim, target, revision).await?;
+    let request = claim.intend(&id, Timestamp::now(), None).await?;
+    if let Some(found) = found {
+        let identity = found.identity.clone();
+        let deleted = work.api.delete(Found { owner: found.owner.or(owner), ..found }, source.as_ref(), request).await;
+        let submitted = crate::network::answered(claim, &id, deleted).await?;
+        let gone = async || match work.progress(&submitted).await? {
+            Progress::Pending => Err(WaitError::Pending),
+            Progress::Finished | Progress::Expired => {
+                let left = work.api.read(work.kind(), Lookup::Id(&identity.id), source.as_ref(), managed(work.scope, claim.state())).await.map_err(DeploymentError::from)?;
+                left.is_none().ok_or(WaitError::Pending)
+            }
+        };
+        let waiting = gone.retry(ExponentialBuilder::default().with_jitter().without_max_times()).when(|error| matches!(error, WaitError::Pending));
+        timeout_at(deadline, waiting).await.map_err(|_| work.refuse("the provider has not confirmed its removal before the deadline"))?.map_err(|error| match error {
+            WaitError::Provider(error) => error,
+            WaitError::Pending => work.refuse(error),
+        })?;
+    }
+    claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
+    Ok(id)
+}
+
+fn recorded<'definition>(environment: &'definition Environment, accounts: &Accounts, target: &OperationTarget, deadline: Option<Instant>) -> Result<AssetWork<'definition>, DeploymentError> {
+    let asset = environment.machine_assets.0.iter().find(|asset| OperationTarget::from(asset.key()) == *target);
+    AssetWork::open(asset.ok_or_else(|| refused(environment.id.name(), format!("no declaration of {target} was recorded")))?, environment, accounts, deadline)
+}
+
 pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
-    let Some(asset) = environment.machine_assets.0.iter().find(|asset| target(asset.key()) == id.target) else { return Ok(false) };
+    let Some(asset) = environment.machine_assets.0.iter().find(|asset| OperationTarget::from(asset.key()) == id.target) else { return Ok(false) };
     let Some(held) = claim.state().journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
     let work = AssetWork::open(asset, environment, accounts, None)?;
     let evidence = work.evidence(id, Some(held))?;
@@ -536,6 +579,7 @@ fn attached(api: &Assets<'_>, resource: &Found<AssetDetails>, machine: &str, int
 }
 
 fn birth<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
+    state.journal().current(target)?;
     state.journal().latest_where(target, |id, held| {
         matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Capture) && !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. }))
     })
@@ -553,15 +597,6 @@ fn managed<'state>(machine: &Machine, state: &'state Snapshot<Deployed>) -> Opti
     let held = state.contents.servers.get(machine.id.name())?;
     let operation = held.operation.as_ref().and_then(|id| state.journal().get(id))?;
     Some(MachineIdentity { id: held.id.as_deref()?, immutable: held.immutable_id.as_deref()?, owner: Some(operation.request()) })
-}
-
-fn target(key: AssetKey) -> OperationTarget {
-    match key {
-        AssetKey::Disk(name) => OperationTarget::Disk(name),
-        AssetKey::Snapshot(name) => OperationTarget::Snapshot(name),
-        AssetKey::Address(name) => OperationTarget::Address(name),
-        AssetKey::Image(name) => OperationTarget::Image(name),
-    }
 }
 
 fn refused(name: &Name, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::Unsupported { target: name.clone(), reason: reason.to_string() } }

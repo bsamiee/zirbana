@@ -180,7 +180,7 @@ impl<'deployment> Gateway<'deployment> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn proxy_name(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.ingress.proxy") }
+pub(super) fn proxy_name(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.ingress.proxy") }
 
 fn routes_file() -> String { format!("{DIRECTORY}/routes.toml") }
 

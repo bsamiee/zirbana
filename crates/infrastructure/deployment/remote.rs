@@ -180,6 +180,7 @@ async fn deploy(
     let intent = (declared, processes, &services, &placement.ingress, source, &schemas, digests);
     let (mut release, operation) = claim
         .update(|state| {
+            state.contents.declared = Some(Box::new(state.contents.declaration(state.journal(), named)));
             let release = Release::new((document, named), work.host, work.runs, &intent, work.secrets, state, input)?;
             state.contents.record = core::mem::take(&mut state.contents.record).place(targets.values().flat_map(|machine| &machine.instances))?;
             let operation = state.begin_release(release.identity.clone(), OperationAction::Apply, source.map(NativeReceipt::ReleaseSource), Timestamp::now())?;

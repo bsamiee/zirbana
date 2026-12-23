@@ -10,9 +10,9 @@ Paths opening with `deployment` sit under `crates/infrastructure`.
 
 Wrong behavior of present code. Rows need no other row and precede new capability in their package.
 
-| [INDEX] | [BEHAVIOR]                                                                  | [HOME]                  | [CORRECT_BEHAVIOR]                                      |
-| :-----: | :-------------------------------------------------------------------------- | :---------------------- | :------------------------------------------------------ |
-|  [01]   | Networks, disks, addresses, tunnels and databases outlive their declaration | `deployment/retirement` | Plans remove them or name what is kept                  |
+| [INDEX] | [BEHAVIOR]                                                           | [HOME]              | [CORRECT_BEHAVIOR]                                |
+| :-----: | :------------------------------------------------------------------- | :------------------ | :------------------------------------------------ |
+|  [01]   | Changes to a project are refused while one of its containers restarts | `containers/docker` | Endpoints of the project's own containers are its |
 
 ## [02]-[FOUNDATION]
 

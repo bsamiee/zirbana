@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use uuid::Uuid;
-use zirbana::machine::StorageDisposition;
+use zirbana::machine::{AssetKey, StorageDisposition};
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind};
 
@@ -135,6 +135,17 @@ pub enum OperationTarget {
     SubnetRoute { network: Name, subnet: IpNet, destination: IpNet },
     #[display("backup of {instance}/{database}")]
     Backup { instance: Name, database: String },
+}
+
+impl From<AssetKey> for OperationTarget {
+    fn from(key: AssetKey) -> Self {
+        match key {
+            AssetKey::Disk(name) => Self::Disk(name),
+            AssetKey::Snapshot(name) => Self::Snapshot(name),
+            AssetKey::Address(name) => Self::Address(name),
+            AssetKey::Image(name) => Self::Image(name),
+        }
+    }
 }
 
 impl OperationTarget {
@@ -399,6 +410,12 @@ impl Journal {
 
     pub fn latest_where(&self, target: &OperationTarget, matches: impl Fn(&OperationId, &Operation) -> bool) -> Option<(&OperationId, &Operation)> {
         self.iter().filter(|(id, operation)| &id.target == target && matches(id, operation)).max_by_key(|(id, operation)| (operation.at(), id.revision))
+    }
+
+    #[must_use]
+    pub fn current(&self, target: &OperationTarget) -> Option<(&OperationId, &Operation)> {
+        let standing = self.latest_where(target, |_, held| !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. })));
+        standing.filter(|(id, held)| id.action != OperationAction::Retire || held.outcome().is_none())
     }
 
     #[must_use]

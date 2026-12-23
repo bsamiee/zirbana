@@ -11,15 +11,17 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::Visibility;
 use zirbana_dns::changes::{RecordChange, RecordPlan};
+use zirbana_docker::Docker;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::{Docker, Project};
+use zirbana_placement::services::Hosting;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{OperationAction, OperationId, OperationTarget, Revision};
 
 use super::observation::{Desired, observed, protected};
 use super::report::{Effect, Location, Outcome, Retained, Stage};
+use super::resources::Resources;
 use super::{RemovalError, Selection, provider, unavailable};
-use crate::accounts::{Accounts, Secrets};
+use crate::accounts::Secrets;
 use crate::host::Host;
 use crate::ingress::dns;
 use crate::inventory::access_inputs;
@@ -31,33 +33,33 @@ use crate::{DeploymentError, DriverError};
 pub(super) struct Inputs<'definition> {
     pub(super) named: &'definition Environment,
     pub(super) held: Secrets,
-    pub(super) native: bool,
     desired: Desired,
 }
 
 impl<'definition> Inputs<'definition> {
-    pub(super) async fn read(document: &'definition Document, environment: &Name, host: &Host, selection: Selection) -> Result<Self, DeploymentError> {
+    pub(super) async fn read(document: &'definition Document, environment: &Name, host: &Host, selection: &Selection) -> Result<Self, DeploymentError> {
         let named = crate::plan::environment(document, environment)?;
         let desired = match (selection, named.machines.as_slice()) {
-            (Selection::Obsolete, []) if named.routes.is_empty() && named.daemons.is_empty() => Desired::default(),
-            (Selection::Obsolete, []) => return Err(RemovalError::Routed.into()),
+            (Selection::Obsolete { .. }, []) if named.routes.is_empty() && named.daemons.is_empty() => Desired::default(),
+            (Selection::Obsolete { .. }, []) => return Err(RemovalError::Routed.into()),
             (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::WorkloadsOnly.into()),
-            (Selection::Obsolete | Selection::Workloads, _) => {
+            (Selection::Obsolete { .. } | Selection::Workloads, _) => {
                 let placed = zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) })?;
                 match selection {
                     Selection::Workloads if !placed.routes.is_empty() || !placed.resources.daemons.is_empty() => return Err(RemovalError::Routed.into()),
-                    Selection::Obsolete | Selection::Workloads => (),
+                    Selection::Obsolete { .. } | Selection::Workloads => (),
                 }
                 Desired {
                     applications: placed.processes.into_iter().map(|run| run.process).collect(),
                     containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
+                    hosted: placed.resources.instances.iter().filter(|instance| matches!(instance.placed.form, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect(),
                     instances: placed.resources.instances.into_iter().map(|instance| instance.name().clone()).collect(),
                     public_domains: placed.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| route.fqdn.clone()).collect(),
                 }
             }
         };
-        let (held, native) = access_inputs(document, named, host).await;
-        Ok(Self { named, held, native, desired })
+        let (held, _) = access_inputs(document, named, host).await;
+        Ok(Self { named, held, desired })
     }
 }
 
@@ -76,16 +78,8 @@ pub(super) struct Discovery {
 }
 
 impl Inputs<'_> {
-    pub(super) async fn discover(
-        &self,
-        project: &Project,
-        accounts: &Accounts,
-        state: &Snapshot<Deployed>,
-        selection: Selection,
-        revision: Revision,
-        bound: NonZero<usize>,
-    ) -> Result<Discovery, DeploymentError> {
-        let named = self.named;
+    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot<Deployed>, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
+        let (named, Resources { project, accounts, recorded, .. }) = (self.named, *removal);
         let connections = Connections::new(project, named, accounts, &self.held.names);
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
@@ -129,7 +123,7 @@ impl Inputs<'_> {
                     let proposal = async {
                         let Some(publication) = retirement? else { return Ok(None) };
                         let docker = &machines.get(&publication.owner).ok_or(RemovalError::UnknownIngress)?.docker;
-                        let proposal = publication.proposal(named, docker, project, accounts, state).await?;
+                        let proposal = publication.proposal(recorded, docker, project, accounts, state).await?;
                         let records = proposal
                             .changes()
                             .iter()
@@ -145,7 +139,7 @@ impl Inputs<'_> {
                 })
                 .buffered(bound.get())
                 .collect::<Vec<_>>(),
-            stream::iter(&named.retire_machines)
+            stream::iter(named.retire_machines.iter().filter(|request| !provider::is_retired(request, state)))
                 .map(async |request| {
                     let probe = if named.machines.iter().any(|machine| machine.id == request.machine) { Err(RemovalError::Assigned.into()) } else { provider::observe(request, accounts, state).await };
                     (request.machine.clone(), probe)
@@ -189,6 +183,11 @@ impl Inputs<'_> {
                 }
                 Err(error) => outcomes.push(unavailable(Location::Machine(machine.name().clone()), error)),
             }
+        }
+        if let Selection::Obsolete { data } = selection {
+            let (effects, kept) = Box::pin(removal.discover(state, &self.desired.hosted, data)).await?;
+            actions.extend(effects);
+            outcomes.extend(kept);
         }
         let declared = named.machines.iter().map(|machine| machine.id.name()).collect::<BTreeSet<_>>();
         let prior = state.contents.servers.keys().chain(state.contents.hosts.keys()).chain(state.contents.volumes.values()).collect::<BTreeSet<_>>();

@@ -12,7 +12,7 @@ use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 use zirbana_virtual_networks::routes::IpForwarding;
 
-use super::{Topology, allocation, current, evidence, keep, owns, refuse, retained, routes, segment, settled};
+use super::{Topology, allocation, evidence, keep, owns, refuse, retained, routes, segment, settled};
 use crate::DeploymentError;
 use crate::record::Deployed;
 
@@ -108,7 +108,7 @@ pub(super) async fn reconcile_interfaces(
             let Some(attachment) = attachments.get(name).filter(|attachment| attachment.ip_forwarding == enabled) else { continue };
             let reconciled = async {
                 let target = OperationTarget::Gateway(member.clone());
-                let pending = current(claim.state(), &target).filter(|(_, held)| held.outcome().is_none()).map(|(id, _)| id.clone());
+                let pending = claim.state().journal().current(&target).filter(|(_, held)| held.outcome().is_none()).map(|(id, _)| id.clone());
                 let recorded = retained::<IpForwarding>(claim.state(), &target)?;
                 if !enabled && pending.is_none() && recorded.as_ref().is_none_or(|recorded| !recorded.enabled) {
                     return Ok(());

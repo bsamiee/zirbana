@@ -20,7 +20,7 @@ use zirbana_virtual_networks::internet_access::{IngressRule, Protocol};
 use zirbana_virtual_networks::{internet_access, networks};
 
 use super::provider_network::ProviderNetwork;
-use super::{Network, Topology, allocated, allocation, current, evidence, finished, provider_operation, refuse};
+use super::{Network, Topology, allocated, allocation, evidence, finished, provider_operation, refuse};
 use crate::DeploymentError;
 use crate::record::Deployed;
 
@@ -108,7 +108,10 @@ pub(super) async fn reconcile(
     let Some(InternetAccess::Provider { desired, .. }) = &planned.internet_access else { return Ok(()) };
     let name = &vpc.declared.name;
     let target = OperationTarget::InternetAccess(name.clone());
-    let pending = current(claim.state(), &target)
+    let pending = claim
+        .state()
+        .journal()
+        .current(&target)
         .filter(|(_, held)| held.outcome().is_none())
         .map(|(id, held)| Ok::<_, DeploymentError>((id.clone(), provider_operation(held)?.map(|(_, operation)| operation))));
     let pending = pending.transpose()?;

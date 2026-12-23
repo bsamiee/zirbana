@@ -25,6 +25,7 @@ use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::BucketState;
 use zirbana_placement::placement::{Candidates, Placement, Replicas};
 use zirbana_placement::services::{BucketPolicy, Hosting, ShareKind, form};
+use zirbana_state::journal::OperationTarget;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, Secret};
@@ -56,6 +57,8 @@ pub struct Inventory {
     #[serde(rename = "quotaDiagnostics", skip_serializing_if = "Vec::is_empty")]
     quota_diagnostics: Vec<String>,
     pub failures: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undeclared: Vec<OperationTarget>,
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +166,7 @@ impl fmt::Display for Inventory {
             let connected = peer.connected.map_or("unknown", |value| if value { "connected" } else { "disconnected" });
             writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name, peer.id, peer.addresses.iter().format(", "))
         })?;
+        self.undeclared.iter().try_for_each(|target| writeln!(f, "undeclared: {target} left the definition and stays"))?;
         self.quota_diagnostics.iter().try_for_each(|error| writeln!(f, "quota: {error}"))?;
         self.unscheduled.iter().chain(&self.failures).try_for_each(|error| writeln!(f, "unresolved: {error}"))?;
         self.missing.iter().try_for_each(|item| writeln!(f, "missing: {item}"))

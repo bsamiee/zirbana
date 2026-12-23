@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::future::pending;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::env;
 use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -201,7 +202,8 @@ fn a_new_release_settles_the_work_of_the_one_it_replaces_and_keeps_provider_requ
         state.journal_mut().intend(id, first, None)?;
     }
     let begun = state.begin_release(current.clone(), OperationAction::Apply, None, second)?;
-    assert_eq!(state.journal().unsettled().map(|(id, _)| id).collect::<Vec<_>>(), [&network, &created, &begun]);
+    let open = state.journal().unsettled().map(|(id, _)| id.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(open, [&network, &created, &begun].map(ToString::to_string).into());
     assert_eq!((state.pending(), state.journal().require(&release)?.completed_at()), (Some(&current), Some(second)));
     Ok(())
 }

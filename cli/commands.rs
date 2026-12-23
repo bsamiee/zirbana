@@ -105,7 +105,8 @@ fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
             DeploymentError::all(printed.into_iter().chain(applied.into_failure()))
         }),
         Command::Rollback { plan, to } => rollback(project, plan, to),
-        Command::Destroy { plan, workloads } => destroy(project, plan, retirement::Selection::of(workloads)),
+        Command::Destroy { plan, workloads: true, .. } => destroy(project, plan, retirement::Selection::Workloads),
+        Command::Destroy { plan, workloads: false, delete } => destroy(project, plan, retirement::Selection::Obsolete { data: delete.into_iter().collect() }),
         Command::State(command) => state(project, command),
         Command::Backup(command) => backup(project, command),
         Command::Delivery { action, settings, json } => {

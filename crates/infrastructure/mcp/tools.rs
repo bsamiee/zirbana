@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::collections::BTreeSet;
 use std::error::Report;
 use std::ffi::OsString;
 use std::io::{self, Cursor};
@@ -87,7 +88,7 @@ inputs! {
     State { environment: Name }
     History { environment: Name, limit: Option<NonZero<usize>> }
     Apply { #[serde(default, deserialize_with = "optional_text")] #[schemars(with = "Option<String>")] environment: Option<Target>, parallel: Option<NonZero<usize>> }
-    Removal { environment: Name, workloads: Option<bool> }
+    Removal { environment: Name, workloads: Option<bool>, #[serde(default)] delete: BTreeSet<String> }
     RemovalPlan { #[schemars(with = "JsonObject")] plan: retirement::Retirement }
     Rollback { environment: Name, #[schemars(with = "Option<String>")] to: Option<Uuid> }
     RollbackPlan { #[schemars(with = "JsonObject")] plan: rollback::Rollback }
@@ -372,8 +373,8 @@ pub(crate) fn router() -> ToolRouter<Server> {
             Ok(response(value, plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan)))))
         }))
         .with_route(route!("apply" => tasks, "Apply the definition to the selected deployment", replace(), Apply, |server, token, input| apply(server, input, token)))
-        .with_route(project!("destroy-plan", "Observe which resources would be removed", inspect(), Removal, { environment, workloads }, |run, document, host| {
-            let selection = retirement::Selection::of(workloads.unwrap_or_default());
+        .with_route(project!("destroy-plan", "Observe which resources would be removed", inspect(), Removal, { environment, workloads, delete }, |run, document, host| {
+            let selection = if workloads.unwrap_or_default() { retirement::Selection::Workloads } else { retirement::Selection::Obsolete { data: delete } };
             let plan = run.bounded(async || retirement::plan(document, &environment, host, selection).await).await?;
             report(&plan, plan.partial().then_some(DeploymentError::Unresolved("removal observations")))
         }))

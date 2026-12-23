@@ -114,7 +114,7 @@ pub(crate) async fn install_remote(connection: &zirbana_ssh::Client, target: &Na
     Ok(services.apply_change(&timer).await?)
 }
 
-async fn lock_remote(connection: &zirbana_ssh::Client, home: EngineHome<'_>) -> Result<Process, DeploymentError> {
+pub(super) async fn lock_remote(connection: &zirbana_ssh::Client, home: EngineHome<'_>) -> Result<Process, DeploymentError> {
     const HOLD: &str = r#"mkdir -p -- "${1%/*}" && exec flock -- "$1" sh -c 'echo; exec cat'"#;
     let elevated: &[&str] = match home {
         EngineHome::System if connection.user() != "root" => &["sudo", "-n"],

@@ -8,33 +8,30 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
+use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
-use zirbana_docker::{DockerError, Project};
-use zirbana_state::environment::{Claim, StateBasis};
+use zirbana_docker::DockerError;
+use zirbana_state::environment::{Claim, Snapshot, StateBasis};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget, Revision};
 
 use self::discovery::{Discovery, Inputs, operation};
 use self::observation::present;
 use self::report::{Effect, Location, Outcome, Stage};
+use self::resources::Resources;
 use crate::DeploymentError;
-use crate::accounts::{AccountError, Accounts};
+use crate::accounts::AccountError;
 use crate::host::{Host, Run, processors};
 use crate::ownership::project;
 use crate::record::Deployed;
 use crate::remote::environment_store;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Selection {
-    Obsolete,
+    Obsolete { data: BTreeSet<String> },
     Workloads,
-}
-
-impl Selection {
-    #[must_use]
-    pub const fn of(workloads: bool) -> Self { if workloads { Self::Workloads } else { Self::Obsolete } }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -135,7 +132,7 @@ impl Retirement {
 
     pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
         (document.backend == self.backend).then_some(()).ok_or_else(|| RemovalError::Backend { expected: self.backend.clone(), actual: document.backend.clone() })?;
-        let inputs = run.bounded(async || Inputs::read(document, &self.environment, host, self.selection).await).await?;
+        let inputs = run.bounded(async || Inputs::read(document, &self.environment, host, &self.selection).await).await?;
         let storage = run.bounded(async || environment_store(document, host, &inputs.held).await).await?;
         let holder = host.claimant(format_args!("{} {}", OperationAction::Retire, self.environment))?;
         let mut claim = storage.open(&self.environment, &holder).await?;
@@ -143,13 +140,15 @@ impl Retirement {
         let result = run
             .bounded(async || {
                 claim.require_basis(self.basis).await?;
-                if let (Selection::Obsolete, Some(pending)) = (self.selection, claim.state().pending()) {
+                if let (Selection::Obsolete { .. }, Some(pending)) = (&self.selection, claim.state().pending()) {
                     return Err(RemovalError::Deploying(pending.revision).into());
                 }
                 let project = project(&self.backend, &self.environment);
-                let accounts = Accounts::new(&inputs.held.names, inputs.native);
-                let live = inputs.discover(&project, &accounts, claim.state(), self.selection, self.revision, processors()?).await?;
-                self.execute(&inputs, (&project, &accounts), live, &mut claim, deadline).await
+                let recorded = recorded(claim.state(), inputs.named);
+                let accounts = resources::accounts(document, &recorded, claim.state(), host).await;
+                let removal = Resources { project: &project, backend: &self.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
+                let live = inputs.discover(&removal, claim.state(), &self.selection, self.revision, processors()?).await?;
+                self.execute(&inputs, &removal, live, &mut claim, deadline).await
             })
             .await;
         crate::host::released(claim, result).await
@@ -158,11 +157,12 @@ impl Retirement {
     async fn execute(
         &self,
         inputs: &Inputs<'_>,
-        (project, accounts): (&Project, &Accounts),
+        removal: &Resources<'_>,
         Discovery { machines, actions, mut outcomes, mut proposals }: Discovery,
         claim: &mut Claim<'_, Deployed>,
         deadline: Instant,
     ) -> Result<Applied, DeploymentError> {
+        let Resources { project, accounts, recorded, .. } = *removal;
         let excluded = inputs.named.retire_machines.iter().map(|request| request.machine.name()).collect::<BTreeSet<_>>();
         outcomes.extend(machines.iter().filter_map(|(machine, live)| match self.engines.get(machine) {
             Some(expected) if expected == &live.engine => None,
@@ -172,18 +172,13 @@ impl Retirement {
         let mut failed = BTreeSet::new();
         for (target, observed) in &actions {
             let included = self.actions.iter().any(|(approved, _)| approved == target);
-            if let (false, Effect::Docker(_) | Effect::Dns { .. } | Effect::Machine(_)) = (included, observed) {
+            if let (false, Effect::Docker(_) | Effect::Dns { .. } | Effect::Machine(_) | Effect::Resource { .. }) = (included, observed) {
                 outcomes.push(unavailable(Location::Native(target.clone()), RemovalError::Drift));
             }
         }
         let mut clients = outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
         let mut selected = self.actions.iter().collect::<Vec<_>>();
-        selected.sort_by_key(|(_, effect)| match effect {
-            Effect::Dns { .. } => (false, false, None),
-            Effect::Recover(_) => (false, true, None),
-            Effect::Docker(step) => (true, false, Some(step.stage)),
-            Effect::Machine(_) => (true, true, None),
-        });
+        selected.sort_by_key(|(_, effect)| effect.rank());
         for (target, expected) in selected {
             let current = actions.iter().find_map(|(found, effect)| (found == target).then_some(effect));
             let retired = async {
@@ -192,7 +187,7 @@ impl Retirement {
                         let Some(Effect::Dns { publication: approved, records: observed }) = current else { return Err(RemovalError::Drift.into()) };
                         (publication == approved && observed.is_subset(records)).then_some(()).ok_or(RemovalError::Drift)?;
                         let proposal = proposals.remove(domain).ok_or(RemovalError::Drift)?;
-                        publication.remove((inputs.named, project), proposal, accounts, claim, deadline.saturating_duration_since(Instant::now())).await?;
+                        publication.remove((recorded, project), proposal, accounts, claim, deadline.saturating_duration_since(Instant::now())).await?;
                         Ok::<_, DeploymentError>(Outcome::Removed(publication.operation.clone()))
                     }
                     (OperationTarget::Machine(machine), Effect::Machine(expected)) => {
@@ -236,6 +231,11 @@ impl Retirement {
                         };
                         claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
                         Ok(if recovered { Outcome::Recovered(id) } else { Outcome::Removed(id) })
+                    }
+                    (_, Effect::Resource { resource }) => {
+                        let same = matches!(current, Some(Effect::Resource { resource: found }) if found == resource || found.is_none());
+                        same.ok_or(RemovalError::Drift)?;
+                        Ok(Outcome::Removed(removal.remove(target, machines.values().map(|runtime| &runtime.docker), claim, (self.revision, deadline)).await?))
                     }
                     _ => Err(RemovalError::Drift.into()),
                 }
@@ -292,7 +292,7 @@ impl fmt::Display for Retirement {
         writeln!(out, "Retirement plan for {}.{}", self.backend, self.environment)?;
         self.actions().try_for_each(|(target, effect)| writeln!(out, "  {target}: {effect}"))?;
         self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}"))?;
-        writeln!(out, "Removing a Docker container preserves its mounts. Provider disks follow the declared disposition. State history stays in place.")
+        writeln!(out, "Removing a Docker container preserves its mounts. The disks of a retired machine follow their declared disposition. State history stays in place.")
     }
 }
 
@@ -300,17 +300,21 @@ impl fmt::Display for Applied {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}")) }
 }
 
+fn recorded(state: &Snapshot<Deployed>, named: &Environment) -> Environment { state.contents.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(named.id.clone())) }
+
 pub async fn plan(document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
-    let inputs = Inputs::read(document, environment, host, selection).await?;
+    let inputs = Inputs::read(document, environment, host, &selection).await?;
     let storage = environment_store(document, host, &inputs.held).await?;
     let state = storage.read(environment).await?;
-    if let (Selection::Obsolete, Some(pending)) = (selection, state.pending()) {
+    if let (Selection::Obsolete { .. }, Some(pending)) = (&selection, state.pending()) {
         return Err(RemovalError::Deploying(pending.revision).into());
     }
     let revision = Revision::new(host.started);
     let project = project(&document.backend, environment);
-    let accounts = Accounts::new(&inputs.held.names, inputs.native);
-    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&project, &accounts, &state, selection, revision, processors()?).await?;
+    let recorded = recorded(&state, inputs.named);
+    let accounts = resources::accounts(document, &recorded, &state, host).await;
+    let removal = Resources { project: &project, backend: &document.backend, named: inputs.named, recorded: &recorded, accounts: &accounts };
+    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&removal, &state, &selection, revision, processors()?).await?;
     let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
     Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, revision, basis: state.basis()?, engines, actions, outcomes })
 }
@@ -321,3 +325,4 @@ mod discovery;
 mod observation;
 pub(crate) mod provider;
 pub mod report;
+pub(crate) mod resources;

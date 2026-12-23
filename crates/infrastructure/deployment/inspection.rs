@@ -71,7 +71,7 @@ impl Recorded {
         let basis = state.basis()?;
         let journal = state.journal().clone();
         let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
-        let Deployed { servers, hosts, volumes, record } = state.contents;
+        let Deployed { servers, hosts, volumes, record, declared: _ } = state.contents;
         let instances = record
             .instances
             .into_iter()

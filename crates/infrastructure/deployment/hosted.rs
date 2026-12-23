@@ -17,6 +17,7 @@ use zirbana::provider::digitalocean::Postgres;
 use zirbana::service::Form;
 use zirbana_managed_databases::connection_pools::PoolSpec;
 use zirbana_managed_databases::connection_pools::digitalocean::ConnectionPools;
+use zirbana_managed_databases::servers::digitalocean::Servers;
 use zirbana_managed_databases::servers::{Connection, Endpoint, Engine, Server, ServerSpec};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::catalog::postgres::{EngineRole, IDLE_IN_TRANSACTION, engine_role};
@@ -24,7 +25,7 @@ use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls
 use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
 use zirbana_postgres::databases::ApplyError;
 use zirbana_postgres::{DatabaseSpec, Endpoints};
-use zirbana_state::environment::Claim;
+use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::accounts::Accounts;
@@ -77,7 +78,10 @@ pub(crate) async fn reconcile(
             let prior = claim
                 .state()
                 .journal()
-                .latest_where(&target, |id, operation| id.action == OperationAction::Create && !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. })))
+                .current(&target)
+                .and_then(|_| {
+                    claim.state().journal().latest_where(&target, |id, operation| id.action == OperationAction::Create && !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. })))
+                })
                 .map(|(id, operation)| (id.clone(), cluster_receipt(operation), operation.outcome() == Some(&OperationOutcome::Applied), operation.request()));
             let (operation, attempt, held, settled) = match prior {
                 None => {
@@ -265,21 +269,59 @@ fn postgres<'settings>(resource: &'settings str, provider: &'settings Postgres, 
     ServerSpec { name: resource, engine: Engine::Postgres, version, size: &provider.size, nodes: NonZero::<u32>::MIN, network: None, storage_bytes: None }
 }
 
+pub(crate) async fn find(accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<Server>, DeploymentError> {
+    let Some((servers, request, id)) = recorded(accounts, state, target)? else { return Ok(None) };
+    match id {
+        Some(id) => Ok(servers.read(&id).await?),
+        None => Ok(servers.list().await?.into_iter().find(|server| server.name == request.0)),
+    }
+}
+
+pub(crate) async fn remove(accounts: &Accounts, target: &OperationTarget, claim: &mut Claim<'_, Deployed>, (revision, deadline): (Revision, Instant)) -> Result<OperationId, DeploymentError> {
+    let found = find(accounts, claim.state(), target).await?;
+    let owner = recorded(accounts, claim.state(), target)?;
+    let id = crate::network::withdrawn(claim, target, revision).await?;
+    claim.intend(&id, Timestamp::now(), None).await?;
+    if let Some((found, (servers, (_, owner), _))) = found.zip(owner) {
+        let deleting = async {
+            let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
+            let deleted = servers.delete(&found.id, owner).await;
+            crate::network::answered(claim, &id, deleted).await?;
+            while servers.read(&found.id).await?.is_some() {
+                sleep(delays.next().unwrap_or_default()).await;
+            }
+            Ok::<_, DeploymentError>(())
+        };
+        timeout_at(deadline, deleting)
+            .await
+            .map_err(|_| DeploymentError::Destination { name: target.to_string(), reason: "the provider has not confirmed its removal before the deadline".to_owned() })??;
+    }
+    claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
+    Ok(id)
+}
+
+fn recorded(accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<(Servers, (String, Uuid), Option<String>)>, DeploymentError> {
+    let Some((_, entry)) = state.journal().latest_where(target, |id, entry| id.action == OperationAction::Create && !matches!(entry.outcome(), Some(OperationOutcome::Rejected { .. }))) else {
+        return Ok(None);
+    };
+    let Some((name, provider, _)) = request(entry)? else { return Ok(None) };
+    let cluster = cluster_receipt(entry)?.map(|cluster| cluster.id);
+    Ok(Some((accounts.database_servers(&name, &provider)?, (name, entry.request()), cluster)))
+}
+
+pub(crate) fn request(entry: &Operation) -> Result<Option<(String, Postgres, Option<String>)>, DeploymentError> {
+    let stated = entry.receipts().iter().rev().find_map(|receipt| match receipt {
+        NativeReceipt::ProviderOperation { locator, operation } => Some((locator, operation)),
+        _ => None,
+    });
+    let Some((locator, operation)) = stated else { return Ok(None) };
+    let (provider, version) = serde_path_to_error::deserialize(operation)?;
+    Ok(Some((locator.clone(), provider, version)))
+}
+
 pub(crate) async fn repair(accounts: &Accounts, claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<bool, DeploymentError> {
     let Some(entry) = claim.state().journal().get(id).filter(|entry| entry.outcome().is_none()) else { return Ok(false) };
-    let Some((name, provider, version)) = entry
-        .receipts()
-        .iter()
-        .rev()
-        .find_map(|receipt| match receipt {
-            NativeReceipt::ProviderOperation { locator, operation } =>
-                Some(serde_path_to_error::deserialize::<_, (Postgres, Option<String>)>(operation).map(|(provider, version)| (locator, provider, version))),
-            _ => None,
-        })
-        .transpose()?
-    else {
-        return Ok(false);
-    };
+    let Some((name, provider, version)) = request(entry)? else { return Ok(false) };
     let origin = match id.action {
         OperationAction::Create => entry,
         _ => match claim
@@ -291,8 +333,8 @@ pub(crate) async fn repair(accounts: &Accounts, claim: &mut Claim<'_, Deployed>,
             None => return Ok(false),
         },
     };
-    let settings = postgres(name, &provider, version.as_deref());
-    let servers = accounts.database_servers(name, &provider)?;
+    let settings = postgres(&name, &provider, version.as_deref());
+    let servers = accounts.database_servers(&name, &provider)?;
     let expected = cluster_receipt(origin)?;
     let observed = servers
         .find(&settings, origin.request())

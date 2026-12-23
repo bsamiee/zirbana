@@ -15,13 +15,13 @@ use zirbana::provider::{DnsZone, cloudflare};
 use zirbana::route::Edge;
 use zirbana_accounts::Provider;
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_docker::Daemon;
+use zirbana_docker::{Daemon, Docker, Project};
 use zirbana_edge::cache_rules::cloudflare::CacheRules;
 use zirbana_edge::tunnels::cloudflare::Tunnels;
 use zirbana_edge::tunnels::{Status, Tunnel};
 use zirbana_placement::catalog::Member;
-use zirbana_state::environment::Claim;
-use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
+use zirbana_state::environment::{Claim, Snapshot};
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget, Revision};
 
 use super::gateway::{Entry, Gateway};
 use super::{dns, observe_until};
@@ -61,7 +61,7 @@ pub(super) async fn published(
             env: Some(vec![format!("TUNNEL_TOKEN={}", connector.token.expose_secret())]),
             ..ContainerCreateBody::default()
         };
-        gateway.converge(daemon, &format!("{}-{}", gateway.name, connector.tunnel.id), Member::Cloudflared, body).await?;
+        gateway.converge(daemon, &connector_name(&gateway.name, connector.tunnel.id), Member::Cloudflared, body).await?;
         serve(gateway, &connector, claim, revision, accounts, deadline).await?;
     }
     Ok(())
@@ -82,9 +82,7 @@ async fn prepared(gateway: &Gateway<'_>, declared: &[(&Domain, &DnsZone, &Edge)]
     for (account, routes) in groups {
         let Some(Route { tunnels, .. }) = routes.first() else { continue };
         let target = OperationTarget::Tunnel { account, name: project.to_string() };
-        let previous = claim.state().journal().latest_where(&target, |id, operation| {
-            id.action == OperationAction::Create && (!operation.receipts().is_empty() || !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. })))
-        });
+        let previous = claim.state().journal().current(&target);
         let id = previous.map_or(OperationId { revision, target, action: OperationAction::Create }, |(id, _)| id.clone());
         let held = match previous.and_then(|(_, operation)| operation.receipts().last()) {
             Some(NativeReceipt::ProviderAllocation { identity, .. }) => Some(identity.parse::<Uuid>().map_err(io::Error::other)?),
@@ -129,30 +127,64 @@ async fn serve(gateway: &Gateway<'_>, connector: &Connector, claim: &mut Claim<'
     Ok(())
 }
 
-pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, operation: &OperationId) -> Result<bool, DeploymentError> {
-    let (OperationAction::Create, OperationTarget::Tunnel { account, .. }, Some(record)) = (operation.action, &operation.target, claim.state().journal().get(operation)) else { return Ok(false) };
-    let native = record.request().to_string();
+pub(crate) async fn find(named: &Environment, accounts: &Accounts, state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<(Tunnels, Tunnel)>, DeploymentError> {
+    let (OperationTarget::Tunnel { account, .. }, Some((_, record))) = (target, state.journal().latest_where(target, |id, _| id.action == OperationAction::Create)) else { return Ok(None) };
+    let client = account_client(named, accounts, *account).await?.ok_or_else(|| super::refused(named.id.name(), format!("no declaration of {target} was recorded")))?;
+    let tunnel = match record.receipts().last() {
+        Some(NativeReceipt::ProviderAllocation { identity, .. }) => client.read(identity.parse().map_err(io::Error::other)?).await?,
+        _ => client.find(&record.request().to_string()).await?,
+    };
+    Ok(tunnel.map(|tunnel| (client, tunnel)))
+}
+
+pub(crate) async fn remove<'docker>(
+    (named, project): (&Environment, &Project),
+    accounts: &Accounts,
+    dockers: impl IntoIterator<Item = &'docker Docker>,
+    target: &OperationTarget,
+    (claim, revision): (&mut Claim<'_, Deployed>, Revision),
+) -> Result<OperationId, DeploymentError> {
+    let found = find(named, accounts, claim.state(), target).await?;
+    let id = crate::network::withdrawn(claim, target, revision).await?;
+    claim.intend(&id, Timestamp::now(), None).await?;
+    if let Some((tunnels, tunnel)) = found {
+        let connector = connector_name(&super::gateway::proxy_name(project), tunnel.id);
+        for docker in dockers {
+            if docker.container(&connector).await?.is_some() {
+                docker.stop_and_remove(&connector).await?;
+            }
+        }
+        let deleted = tunnels.delete(tunnel.id).await;
+        crate::network::answered(claim, &id, deleted).await?;
+    }
+    claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
+    Ok(id)
+}
+
+fn connector_name(gateway: &str, tunnel: Uuid) -> String { format!("{gateway}-{tunnel}") }
+
+async fn account_client(named: &Environment, accounts: &Accounts, account: Uuid) -> Result<Option<Tunnels>, DeploymentError> {
     let routes = named.routes.iter().filter_map(|route| match (&route.edge, route.zone.as_ref().or(named.zone.as_ref())) {
         (Some(Edge::Tunnel(tunnel)), Some(zone)) => Some((zone, tunnel)),
         _ => None,
     });
-    let mut client = None;
     let mut failure = None;
     for (zone, tunnel) in routes {
         match route_clients(zone, tunnel, accounts).await {
-            Ok((candidate, _)) if candidate.account() == *account => {
-                client = Some(candidate);
-                break;
-            }
+            Ok((candidate, _)) if candidate.account() == account => return Ok(Some(candidate)),
             Ok(_) => {}
             Err(error) => {
                 failure.get_or_insert(error);
             }
         }
     }
-    let Some(client) = client else {
-        return failure.map_or(Ok(false), Err);
-    };
+    failure.map_or(Ok(None), Err)
+}
+
+pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut Claim<'_, Deployed>, operation: &OperationId) -> Result<bool, DeploymentError> {
+    let (OperationAction::Create, OperationTarget::Tunnel { account, .. }, Some(record)) = (operation.action, &operation.target, claim.state().journal().get(operation)) else { return Ok(false) };
+    let native = record.request().to_string();
+    let Some(client) = account_client(named, accounts, *account).await? else { return Ok(false) };
     let tunnel = match record.receipts().last() {
         Some(NativeReceipt::ProviderAllocation { identity, .. }) => {
             let id = identity.parse().map_err(io::Error::other)?;

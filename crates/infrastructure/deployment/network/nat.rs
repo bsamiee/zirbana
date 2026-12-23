@@ -34,7 +34,7 @@ impl<'desired> Gateway<'desired> {
         let Some(desired) = &subnet.nat else { return Ok(None) };
         let network = &vpc.declared.name;
         let api = vpc.networks.nat_gateways().ok_or_else(|| refuse(network, "the declared provider has no NAT deployment path"))?;
-        let name = label(format_args!("{}/{}/nat/{network}/{}", topology.backend, topology.environment.id.name(), subnet.cidr));
+        let name = name(topology, network, subnet.cidr);
         Ok(Some(Self { api, name, network, subnet, desired }))
     }
 
@@ -84,6 +84,8 @@ impl<'desired> Gateway<'desired> {
 fn is_compatible(gateway: &NatGateway, desired: &NatSpec) -> bool { gateway.is_placed(&desired.placement) && desired.public_ip.zip(gateway.public_ip()).is_none_or(|(ip, found)| ip == found) }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn name(topology: &Topology<'_>, network: &Name, subnet: IpNet) -> String { label(format_args!("{}/{}/nat/{network}/{subnet}", topology.backend, topology.environment.id.name())) }
 
 pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>) -> Result<BTreeMap<IpNet, Option<NatGateway>>, DeploymentError> {
     let mut observed = BTreeMap::new();

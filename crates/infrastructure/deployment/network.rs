@@ -31,6 +31,7 @@ use zirbana_virtual_networks::{Outcome, networks};
 
 use self::internet_access::InternetAccess;
 use self::provider_network::ProviderNetwork;
+pub(crate) use self::removal::withdrawn;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::record::Deployed;
@@ -43,6 +44,7 @@ pub mod internet_access;
 mod nat;
 mod peering;
 mod provider_network;
+mod removal;
 mod routes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -290,7 +292,7 @@ impl Resource<'_> {
         deadline: Instant,
     ) -> Result<networks::Network, DeploymentError> {
         let successful = async {
-            let pending = current(claim.state(), &self.target).filter(|(_, held)| held.outcome().is_none()).map(|(_, held)| provider_operation(held)).transpose()?.flatten();
+            let pending = claim.state().journal().current(&self.target).filter(|(_, held)| held.outcome().is_none()).map(|(_, held)| provider_operation(held)).transpose()?.flatten();
             let observed = match pending {
                 Some((_, receipt)) => Some(self.wait(&observe, Some(&receipt), None).await?),
                 None => observed,
@@ -347,7 +349,7 @@ impl Resource<'_> {
         claim: &mut Claim<'_, Deployed>,
     ) -> Result<(OperationId, Outcome<T>), DeploymentError> {
         let action = if adopted { OperationAction::Adopt } else { OperationAction::Create };
-        let id = match (current(claim.state(), &self.target), observed) {
+        let id = match (claim.state().journal().current(&self.target), observed) {
             (Some((id, held)), Some(observed)) => {
                 let owned = id.action == action || id.action == OperationAction::Resize && claim.state().journal().iter().any(|(earlier, _)| earlier.target == self.target && earlier.action == action);
                 owned.ok_or_else(|| self.refuse("has a different ownership mode from the recorded state"))?;
@@ -420,7 +422,7 @@ fn provider_operation(held: &Operation) -> Result<Option<(&str, zirbana_accounts
     }
 }
 
-async fn answered<T, E>(claim: &mut Claim<'_, Deployed>, id: &OperationId, answer: Result<T, E>) -> Result<T, DeploymentError>
+pub(crate) async fn answered<T, E>(claim: &mut Claim<'_, Deployed>, id: &OperationId, answer: Result<T, E>) -> Result<T, DeploymentError>
 where DeploymentError: From<E> {
     let error = match answer.map_err(DeploymentError::from) {
         Ok(value) => return Ok(value),
@@ -434,11 +436,6 @@ where DeploymentError: From<E> {
     Err(error)
 }
 
-fn current<'state>(state: &'state Snapshot<Deployed>, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
-    let standing = state.journal().latest_where(target, |_, held| !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. })));
-    standing.filter(|(id, held)| id.action != OperationAction::Retire || held.outcome().is_none())
-}
-
 fn allocation<T: DeserializeOwned>(held: &Operation) -> Result<Option<T>, DeploymentError> {
     let recorded = held.receipts().iter().rev().find_map(|receipt| match receipt {
         NativeReceipt::ProviderAllocation { receipt, .. } => Some(receipt),
@@ -448,7 +445,7 @@ fn allocation<T: DeserializeOwned>(held: &Operation) -> Result<Option<T>, Deploy
 }
 
 fn retained<T: DeserializeOwned>(state: &Snapshot<Deployed>, target: &OperationTarget) -> Result<Option<T>, DeploymentError> {
-    current(state, target).map(|(_, held)| allocation(held)).transpose().map(Option::flatten)
+    state.journal().current(target).map(|(_, held)| allocation(held)).transpose().map(Option::flatten)
 }
 
 fn allocated(state: &Snapshot<Deployed>, network: &Name, target: &OperationTarget) -> Result<networks::Network, DeploymentError> {
@@ -473,7 +470,10 @@ fn keep<T>(failures: &mut Vec<(Name, DeploymentError)>, name: &Name, result: Res
     }
 }
 
-fn settled(failures: Vec<(Name, DeploymentError)>) -> Result<(), DeploymentError> { NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Networks(failures))) }
+fn settled(failures: Vec<(Name, DeploymentError)>) -> Result<(), DeploymentError> {
+    let failures = failures.into_iter().map(|(name, error)| (OperationTarget::VirtualNetwork(name), error)).collect();
+    NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Provisioning(failures)))
+}
 
 fn refuse(target: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason: reason.into() } }
 

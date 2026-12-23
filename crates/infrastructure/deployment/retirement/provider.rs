@@ -6,6 +6,7 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::{Capacity, Retirement, StorageDisposition};
+use zirbana::names::Name;
 use zirbana_accounts::Progress;
 use zirbana_compute::Submitted;
 use zirbana_compute::machines::{Change, MachineIdentity, Machines, PowerState};
@@ -130,7 +131,7 @@ async fn removing(request: &Retirement, accounts: &Accounts, planned: &ProviderI
         };
         observe.retry(ExponentialBuilder::default().with_jitter().without_max_times()).when(|error| matches!(error, RemovalError::ProviderPending)).await?;
     }
-    settled(claim, &id).await?;
+    settled(claim, request.machine.name(), &id).await?;
     Ok(id)
 }
 
@@ -252,7 +253,7 @@ pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim
     }
     let receipt = latest_receipt(Some(entry))?;
     if machines.is_deleted(target).await? {
-        return settled(claim, id).await.map(|()| true);
+        return settled(claim, request.machine.name(), id).await.map(|()| true);
     }
     if let Some(operation) = receipt.as_ref().and_then(|receipt| receipt.operation.as_ref()) {
         machines.status(operation).await?;
@@ -280,7 +281,21 @@ fn latest_receipt(operation: Option<&Operation>) -> Result<Option<Submitted>, se
         .transpose()
 }
 
-async fn settled(claim: &mut Claim<'_, Deployed>, id: &OperationId) -> Result<(), DeploymentError> { Ok(claim.complete(id, NativeReceipt::Removed, Timestamp::now()).await?) }
+async fn settled(claim: &mut Claim<'_, Deployed>, machine: &Name, id: &OperationId) -> Result<(), DeploymentError> {
+    let retired = claim.update(|state| {
+        state.contents.servers.remove(machine);
+        state.contents.hosts.remove(machine);
+        state.journal_mut().complete(id, NativeReceipt::Removed, Timestamp::now())
+    });
+    Ok(retired.await?)
+}
+
+pub(super) fn is_retired(request: &Retirement, state: &Snapshot<Deployed>) -> bool {
+    let target = OperationTarget::Machine(request.machine.clone());
+    let lifetime =
+        |id: &OperationId, held: &Operation| matches!(id.action, OperationAction::Create | OperationAction::Adopt | OperationAction::Retire) && held.outcome() == Some(&OperationOutcome::Applied);
+    state.journal().latest_where(&target, lifetime).is_some_and(|(id, _)| id.action == OperationAction::Retire)
+}
 
 fn belongs(operation: &Operation, target: MachineIdentity<'_>, origin: Timestamp) -> bool {
     !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. }))

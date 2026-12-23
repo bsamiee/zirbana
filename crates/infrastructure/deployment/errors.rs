@@ -27,6 +27,7 @@ use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_state::errors::StateFailure;
+use zirbana_state::journal::OperationTarget;
 use zirbana_valkey::ValkeyError;
 
 use crate::accounts::AccountError;
@@ -194,7 +195,7 @@ pub enum DeploymentError {
     #[error("some {0} remain unresolved")]
     Unresolved(&'static str),
     #[error(transparent)]
-    Metrics(#[from] CollectionError),
+    Metrics(Box<CollectionError>),
     #[error("one or more machines, containers or endpoints could not be sampled")]
     PartialMetrics,
     #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
@@ -217,10 +218,8 @@ pub enum DeploymentError {
     Observations(NEVec<Self>),
     #[error("{}", _0.iter().format_with("\n", |(machine, error), line| line(&format_args!("machine {machine}: {}", Report::new(error)))))]
     Machines(NEVec<(Name, Self)>),
-    #[error("{}", _0.iter().format_with("\n", |(network, error), line| line(&format_args!("network {network}: {}", Report::new(error)))))]
-    Networks(NEVec<(Name, Self)>),
-    #[error("{}", _0.iter().format_with("\n", |(asset, error), line| line(&format_args!("{asset}: {}", Report::new(error)))))]
-    Assets(NEVec<(zirbana::machine::AssetKey, Self)>),
+    #[error("{}", _0.iter().format_with("\n", |(resource, error), line| line(&format_args!("{resource}: {}", Report::new(error)))))]
+    Provisioning(NEVec<(OperationTarget, Self)>),
     #[error("{}", _0.iter().format_with("\n", |(app, failure), line| line(&format_args!("app `{app}`: {}", Report::new(failure)))))]
     Resources(NEVec<(Name, zirbana_configuration::ProjectError)>),
     #[error(transparent)]
@@ -306,8 +305,8 @@ impl DeploymentError {
             Self::Backup(continuity::BackupError::Repository(RepositoryError::Missing { .. }) | continuity::BackupError::NoArchive(_) | continuity::BackupError::Independent(_)) =>
                 Some(Recovery::VerifyBackup),
             Self::Applications(errors) => errors.iter().find_map(|error| error.source.recovery()),
-            Self::Machines(errors) | Self::Networks(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
-            Self::Assets(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
+            Self::Machines(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
+            Self::Provisioning(errors) => errors.iter().find_map(|(_, error)| error.recovery()),
             Self::Observations(errors) => errors.iter().find_map(Self::recovery),
             Self::Cleanup { source, cleanup } => source.recovery().or_else(|| cleanup.recovery()),
             _ => None,
@@ -357,14 +356,6 @@ impl DeploymentError {
     }
 }
 
-impl From<DefinitionError> for DeploymentError {
-    fn from(value: DefinitionError) -> Self { Self::Definition(Box::new(value)) }
-}
-
-impl From<DeliveryError> for DeploymentError {
-    fn from(value: DeliveryError) -> Self { Self::Delivery(Box::new(value)) }
-}
-
 impl From<crate::development::sessions::Failure> for DeploymentError {
     fn from(value: crate::development::sessions::Failure) -> Self {
         match value {
@@ -397,56 +388,12 @@ impl From<DriverError> for DeploymentError {
     fn from(value: DriverError) -> Self { Self::Driver(NEVec::new(value)) }
 }
 
-impl From<PlanError> for DeploymentError {
-    fn from(value: PlanError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<DockerError> for DeploymentError {
-    fn from(value: DockerError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<BuildError> for DeploymentError {
-    fn from(value: BuildError) -> Self { DriverError::from(value).into() }
-}
-
 impl From<SourceError> for DeploymentError {
     fn from(value: SourceError) -> Self { BuildError::from(value).into() }
 }
 
 impl From<EcosystemError> for DeploymentError {
     fn from(value: EcosystemError) -> Self { BuildError::from(value).into() }
-}
-
-impl From<RegistryError> for DeploymentError {
-    fn from(value: RegistryError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<LimaError> for DeploymentError {
-    fn from(value: LimaError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<ServiceError> for DeploymentError {
-    fn from(value: ServiceError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<zirbana_machine::MachineError> for DeploymentError {
-    fn from(value: zirbana_machine::MachineError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<PostgresError> for DeploymentError {
-    fn from(value: PostgresError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<StorageError> for DeploymentError {
-    fn from(value: StorageError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<RouteError> for DeploymentError {
-    fn from(value: RouteError) -> Self { DriverError::from(value).into() }
-}
-
-impl From<RecordError> for DeploymentError {
-    fn from(value: RecordError) -> Self { DriverError::from(value).into() }
 }
 
 impl From<RepositoryError> for DeploymentError {
@@ -459,6 +406,31 @@ impl From<DnsError> for DeploymentError {
 
 impl From<ProviderError> for DeploymentError {
     fn from(value: ProviderError) -> Self { Self::Account(value.into()) }
+}
+
+macro_rules! converted {
+    ($($source:ty => |$value:ident| $error:expr),+ $(,)?) => {$(
+        impl From<$source> for DeploymentError {
+            fn from($value: $source) -> Self { $error }
+        }
+    )+};
+}
+
+converted! {
+    CollectionError => |value| Self::Metrics(Box::new(value)),
+    DefinitionError => |value| Self::Definition(Box::new(value)),
+    DeliveryError => |value| Self::Delivery(Box::new(value)),
+    PlanError => |value| DriverError::from(value).into(),
+    DockerError => |value| DriverError::from(value).into(),
+    BuildError => |value| DriverError::from(value).into(),
+    RegistryError => |value| DriverError::from(value).into(),
+    LimaError => |value| DriverError::from(value).into(),
+    ServiceError => |value| DriverError::from(value).into(),
+    zirbana_machine::MachineError => |value| DriverError::from(value).into(),
+    PostgresError => |value| DriverError::from(value).into(),
+    StorageError => |value| DriverError::from(value).into(),
+    RouteError => |value| DriverError::from(value).into(),
+    RecordError => |value| DriverError::from(value).into(),
 }
 
 impl<E> From<NEVec<E>> for DeploymentError

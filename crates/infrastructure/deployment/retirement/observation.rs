@@ -24,6 +24,7 @@ pub(super) struct Desired {
     pub(super) applications: BTreeSet<ProcessReference>,
     pub(super) containers: BTreeSet<Id<{ Kind::Container }>>,
     pub(super) instances: BTreeSet<Name>,
+    pub(super) hosted: BTreeSet<Name>,
     pub(super) public_domains: BTreeSet<Domain>,
 }
 
@@ -76,7 +77,7 @@ pub(super) fn observed(
     desired: &Desired,
     snapshot: &Snapshot<Deployed>,
     (upstreams, protected, retained): (&BTreeSet<SocketAddr>, Option<&BTreeSet<&str>>, Option<&BTreeSet<String>>),
-    selection: Selection,
+    selection: &Selection,
 ) -> Impact {
     let Runtime { engine, view, upstreams: local, .. } = runtime;
     let previous = snapshot.contents.record.instances.keys().chain(desired.instances.iter()).collect::<BTreeSet<_>>();
@@ -95,7 +96,7 @@ pub(super) fn observed(
             let original = labelled(labels, Label::Name);
             let process = labelled(labels, WorkloadLabel::Application);
             let activity = container.state.as_ref().and_then(|state| state.status);
-            let obsolete = matches!(selection, Selection::Obsolete);
+            let obsolete = matches!(selection, Selection::Obsolete { .. });
             let current = |name| obsolete && desired.instances.contains(name);
             let routed = || {
                 retained.is_some_and(|ids| ids.contains(&asset.id))
@@ -123,7 +124,7 @@ pub(super) fn observed(
             let outcome = match (process, original) {
                 _ if labelled(labels, Label::Session).is_some() => Err(Reason::Session),
                 _ if labelled(labels, WorkloadLabel::Ingress).is_some() => Err(match selection {
-                    Selection::Obsolete => Reason::IngressOwner,
+                    Selection::Obsolete { .. } => Reason::IngressOwner,
                     Selection::Workloads => Reason::Ingress,
                 }),
                 (Some(process), Some(original)) => match ProcessReference::from_hostname(process) {
@@ -170,7 +171,7 @@ pub(super) fn observed(
         let attached = view.network_members.get(&asset.id);
         let reason = match (labelled(network.labels.as_ref(), Label::Session), selection, attached) {
             (Some(_), _, _) => Some(Reason::Session),
-            (_, Selection::Obsolete, _) if protections.contains(&asset.name) => Some(Reason::Declared),
+            (_, Selection::Obsolete { .. }, _) if protections.contains(&asset.name) => Some(Reason::Declared),
             (_, _, Some(members)) if members.iter().all(|member| departing.contains(member)) => None,
             (_, _, Some(_)) => Some(Reason::Attached),
             (_, _, None) => Some(Reason::Transition),

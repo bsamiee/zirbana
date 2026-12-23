@@ -64,7 +64,9 @@ impl<'definition> Release<'definition> {
             .collect::<BTreeMap<_, _>>();
         let fingerprint = state.release_fingerprint(&(declared, input.as_ref().map(BuildInput::identity)), &secrets)?;
         let abandoned = state.pending().filter(|pending| state.journal().for_revision(pending.revision).any(|(_, held)| matches!(held.outcome(), Some(OperationOutcome::Rejected { .. }))));
-        let held = state.releases().find(|previous| previous.fingerprint == fingerprint && Some(*previous) != abandoned);
+        let removed_since =
+            |previous: &DeploymentIdentity| state.journal().iter().any(|(id, held)| id.action == OperationAction::Retire && id.revision.at > previous.revision.at && held.outcome().is_some());
+        let held = state.releases().find(|previous| previous.fingerprint == fingerprint && Some(*previous) != abandoned && !removed_since(previous));
         let revision = held.map_or_else(|| Revision::new(host.started), |previous| previous.revision);
         let resumed = state.pending().or_else(|| state.applied()).is_some_and(|current| current.revision == revision);
         let ambiguous = state.journal().unsettled().filter(|(id, _)| id.revision != revision).find(|(id, entry)| match (&id.target, id.action, entry.receipts().first()) {

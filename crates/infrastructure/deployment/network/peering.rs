@@ -16,7 +16,7 @@ use zirbana_virtual_networks::routes::NextHop;
 use zirbana_virtual_networks::{Outcome, networks};
 
 use super::provider_network::ProviderNetwork;
-use super::{Topology, allocated, current, evidence, keep, provider_operation, refuse, settled};
+use super::{Topology, allocated, evidence, keep, provider_operation, refuse, settled};
 use crate::DeploymentError;
 use crate::record::Deployed;
 
@@ -123,7 +123,7 @@ pub(super) async fn retire_obsolete(topology: &Topology<'_>, revision: Revision,
     let retiring = recorded.unique_by(|(target, _)| target.to_string()).collect::<Vec<_>>();
     let mut failures = Vec::new();
     for (target, network) in retiring {
-        let Some((previous, found)) = current(claim.state(), &target) else { continue };
+        let Some((previous, found)) = claim.state().journal().current(&target) else { continue };
         let id = match (previous.action, found.outcome()) {
             (OperationAction::Retire, _) => Ok(previous.clone()),
             (OperationAction::Create, Some(OperationOutcome::Applied)) => Ok(OperationId { revision, target: target.clone(), action: OperationAction::Retire }),
@@ -137,7 +137,7 @@ pub(super) async fn retire_obsolete(topology: &Topology<'_>, revision: Revision,
     settled(failures)
 }
 
-async fn converge(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, deadline: Instant, mutate: bool) -> Result<Option<()>, DeploymentError> {
+pub(super) async fn converge(topology: &Topology<'_>, claim: &mut Claim<'_, Deployed>, id: &OperationId, deadline: Instant, mutate: bool) -> Result<Option<()>, DeploymentError> {
     let OperationTarget::Peering { network, peer } = &id.target else {
         return Err(refuse(topology.environment.id.name(), format!("{} is not a peering", id.target)));
     };

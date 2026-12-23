@@ -15,13 +15,16 @@ use rustix::net::{SocketAddrAny, SocketType, bind};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
+use zirbana::environment::Environment;
+use zirbana::machine::{Asset, AssetKey, Assets};
 use zirbana::names::Name;
-use zirbana::reference::Owner;
+use zirbana::reference::{Id, Kind, Owner};
+use zirbana::route::Route;
 use zirbana::service::ServiceKind;
 use zirbana_placement::catalog::postgres::installation::Installation;
 use zirbana_placement::catalog::{Generated, Member, requirements};
 use zirbana_state::environment::Exposed;
-use zirbana_state::journal::OperationId;
+use zirbana_state::journal::{Journal, OperationId, OperationTarget};
 
 use crate::RecordError;
 
@@ -38,6 +41,31 @@ pub struct Deployed {
     #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, DisplayFromStr>")]
     pub volumes: BTreeMap<Name, Name>,
     pub record: Record,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<Box<Environment>>,
+}
+
+impl Deployed {
+    pub(crate) fn declaration(&self, journal: &Journal, current: &Environment) -> Environment {
+        let live = |target: OperationTarget| journal.current(&target).is_some();
+        let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
+        let sources = prior.machine_assets.0.iter().filter(|asset| live(asset.key().into())).filter_map(Asset::dependency).collect::<Vec<_>>();
+        let missing = |key: &AssetKey| current.machine_assets.0.iter().all(|asset| asset.key() != *key);
+        let assets = prior.machine_assets.0.into_iter().filter(|asset| missing(&asset.key()) && (live(asset.key().into()) || sources.contains(&asset.key()))).collect::<Vec<_>>();
+        let scopes = |id: &Id<{ Kind::Machine }>| assets.iter().any(|asset| asset.scope() == Some(id) || asset.attachment() == Some(id));
+        let machines = prior.machines.into_iter().filter(|machine| scopes(&machine.id) && current.machines.iter().all(|held| held.id != machine.id)).collect::<Vec<_>>();
+        let networks = prior.networks.into_iter().filter(|network| live(OperationTarget::VirtualNetwork(network.name.clone())) && current.networks.iter().all(|held| held.name != network.name));
+        let zoned = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
+        let published = journal.iter().any(|(id, _)| matches!(id.target, OperationTarget::Route(_) | OperationTarget::Tunnel { .. }) && live(id.target.clone()));
+        let routes = prior.routes.into_iter().filter(|route| published && zoned.iter().all(|held| (&held.zone, &held.edge) != (&route.zone, &route.edge))).collect::<Vec<_>>();
+        Environment {
+            networks: current.networks.iter().cloned().chain(networks).collect(),
+            machines: current.machines.iter().cloned().chain(machines).collect(),
+            machine_assets: Assets(current.machine_assets.0.iter().cloned().chain(assets).collect()),
+            routes: zoned.into_iter().chain(routes).collect(),
+            ..Environment::new(current.id.clone())
+        }
+    }
 }
 
 #[skip_serializing_none]

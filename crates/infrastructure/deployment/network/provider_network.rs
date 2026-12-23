@@ -1,7 +1,7 @@
 use ipnet::IpNet;
 use uuid::Uuid;
 use zirbana::network::{Provider, Subnet, Vpc};
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Operation, ProviderError};
 use zirbana_virtual_networks::Outcome;
 use zirbana_virtual_networks::networks::{self, Lookup, NetworkSpec, Networks, SubnetSpec, prefix_name};
 use zirbana_virtual_networks::routes::Routes;
@@ -64,6 +64,10 @@ impl ProviderSubnet<'_> {
     pub(super) async fn read(&self) -> Result<Option<networks::Network>, ProviderError> { self.networks.read_subnet(&self.spec, self.existing.map_or(Lookup::Owner(&self.owner), Lookup::Id)).await }
 
     pub(super) async fn create(&self, request: Uuid) -> Result<Outcome<networks::Network>, ProviderError> { self.networks.create_subnet(&self.spec, &self.owner, request).await }
+
+    pub(super) async fn delete(&self, expected: &networks::Network, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.networks.delete_subnet(&self.spec, expected, &self.owner, request).await
+    }
 
     pub(super) fn matches(&self, subnet: &networks::Network) -> bool { subnet.prefixes.iter().eq([&self.spec.prefix]) }
 

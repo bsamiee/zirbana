@@ -67,7 +67,7 @@ environment('production', {
 |  [05]   | `adopt(id)`                      | Writes the owner's mark, records its fields, changes declared ones alone                  |
 |  [06]   | `existing(id)`                   | Reads outputs and never writes                                                            |
 |  [07]   | Declaration removed              | Deletes in reverse of recorded dependencies, after comparing owner and immutable ID       |
-|  [08]   | Removed resource holds data      | Keeps it until its removal is approved, and `inventory` lists its price                   |
+|  [08]   | Removed resource holds data      | Keeps it until `destroy --delete` names it, and `inventory` lists its price                   |
 |  [09]   | Resource missing at the provider | Plans a create. Unreadable differs from missing and stops dependents                      |
 
 ## [04]-[CLIENTS]

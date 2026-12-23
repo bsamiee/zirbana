@@ -100,6 +100,16 @@ impl Assets<'_> {
         }?)
     }
 
+    pub(crate) async fn delete(&self, found: Found<AssetDetails>, source: Option<&Identity>, request: Uuid) -> Result<Submitted, AccountError> {
+        let Found { identity, owner, ready, revision, observed } = found;
+        Ok(match observed {
+            AssetDetails::Disk(disk) => self.disks().await?.delete(&Found { identity, owner, ready, revision, observed: disk }, request).await,
+            AssetDetails::Snapshot => self.disks().await?.delete_snapshot(source, &Found { identity, owner, ready, revision, observed: () }, request).await,
+            AssetDetails::Address(address) => self.addresses().await?.delete(&Found { identity, owner, ready, revision, observed: address }, request).await,
+            AssetDetails::Image => self.images().await?.delete(&Found { identity, owner, ready, revision, observed: () }, request).await,
+        }?)
+    }
+
     pub(crate) async fn status(&self, kind: AssetKind, operation: &Operation) -> Result<Progress, AccountError> {
         Ok(match kind {
             AssetKind::Disk | AssetKind::Snapshot => self.disks().await?.status(operation).await,

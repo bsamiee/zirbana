@@ -278,7 +278,7 @@ pub async fn collect(run: &mut Run, document: &Document, target: &Target, host: 
                 let docker =
                     docker.map_err(|source| CollectionError::Deadline { operation: "reach local Docker", source })??.ok_or_else(|| DeploymentError::NoDocker { backend: document.backend.clone() })?;
                 let stored = stored
-                    .map_err(|source| DeploymentError::Metrics(CollectionError::Deadline { operation: "read local service placements", source }))
+                    .map_err(|source| DeploymentError::from(CollectionError::Deadline { operation: "read local service placements", source }))
                     .and_then(|record| record.map_err(DeploymentError::from))
                     .map_err(Arc::new);
                 let containers = ContainerSample::Sampled(Snapshot::observe(&docker, &project, stored.as_ref().map_err(Arc::clone), &sampling).await?);

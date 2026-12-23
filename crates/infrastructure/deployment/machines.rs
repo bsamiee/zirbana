@@ -38,6 +38,7 @@ use zirbana_state::journal::Revision;
 
 use crate::accounts::{AccountError, Accounts};
 use crate::host::Host;
+use crate::host::paths::EngineHome;
 use crate::inventory::{demand, overlay_addresses, ssh};
 use crate::record::{Deployed, Record};
 use crate::services::assembly::PartLifetime;
@@ -289,10 +290,12 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
     match docker.daemon().await {
         Ok(daemon) => Ok((connection, docker, daemon)),
         Err(error) => {
-            let mut machine = Machine::from(connection);
+            let _preparing = bootstrap::lock_remote(&connection, EngineHome::System).await?;
+            let mut machine = Machine::from(connection.clone());
             let changes = Installation::observe(&machine, GROUP).await?.changes(&RELEASE);
             if changes.is_empty() {
-                Err(error.into())
+                let daemon = docker.daemon().await.map_err(|_| error)?;
+                Ok((connection, docker, daemon))
             } else {
                 prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await.map_err(DriverError::from)?;
                 let client = machine.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;

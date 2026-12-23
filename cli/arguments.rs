@@ -91,6 +91,8 @@ pub(crate) enum Command {
         plan: SavedPlan,
         #[arg(long, conflicts_with = "plan", help = "Select all workloads instead of obsolete resources")]
         workloads: bool,
+        #[arg(long, value_name = "RESOURCE", conflicts_with_all = ["plan", "workloads"], help = "Delete the data of an undeclared resource the plan keeps, named as it prints it")]
+        delete: Vec<String>,
     },
     #[command(about = "Open a machine shell, a service client, or a command inside a deployed container")]
     Connect {

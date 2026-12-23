@@ -29,6 +29,7 @@ use zirbana_lima::Change;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_placement::resources::{Os, Resources, resolved};
+use zirbana_placement::services::Hosting;
 use zirbana_registry::PinnedImage;
 use zirbana_state::environment::StateBasis;
 
@@ -324,6 +325,10 @@ async fn observe<'project>(
         if let Some(state) = &state {
             inventory.rollout(&project, accepted, &named.postgres, &machines, state, bound).await;
         }
+    }
+    if let Some(state) = &state {
+        let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.form, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect();
+        inventory.undeclared = crate::retirement::resources::undeclared(state, named, &hosted).into_iter().cloned().collect();
     }
     let basis = state.as_ref().and_then(|state| match state.basis() {
         Ok(basis) => Some(basis),

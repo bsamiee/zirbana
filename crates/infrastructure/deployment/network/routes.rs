@@ -21,7 +21,7 @@ use zirbana_virtual_networks::nat_gateways::NatGateway;
 use zirbana_virtual_networks::routes::{Machine, NextHop, Route, RouteChange, RouteTable, Routes, TableIdentity};
 
 use super::provider_network::ProviderNetwork;
-use super::{Network, Topology, allocation, current, evidence, keep, owns, peering, provider_operation, refuse, retained, segment, settle, settled};
+use super::{Network, Topology, allocation, evidence, keep, owns, peering, provider_operation, refuse, retained, segment, settle, settled};
 use crate::DeploymentError;
 use crate::record::{Allocation, Deployed};
 
@@ -45,7 +45,7 @@ pub(super) fn destinations(environment: &Environment, vpc: &ProviderNetwork<'_>,
 
 pub(super) fn undeclared(environment: &Environment, vpc: &ProviderNetwork<'_>, state: &Snapshot<Deployed>) -> BTreeMap<IpNet, BTreeSet<IpNet>> {
     let recorded = grouped::<_, _, BTreeSet<_>>(state.journal().iter().filter_map(|(id, _)| match &id.target {
-        OperationTarget::SubnetRoute { network, subnet, destination } if *network == vpc.declared.name && current(state, &id.target).is_some() => Some((*subnet, [*destination])),
+        OperationTarget::SubnetRoute { network, subnet, destination } if *network == vpc.declared.name && state.journal().current(&id.target).is_some() => Some((*subnet, [*destination])),
         _ => None,
     }));
     let retired = recorded.into_iter().filter_map(|(prefix, held)| Some((prefix, &held - &destinations(environment, vpc, vpc.declared_subnet(prefix)?))));
@@ -164,11 +164,11 @@ impl Journal<'_, '_, '_> {
         .map(drop)
     }
 
-    async fn retire(&mut self, destination: IpNet, observed: Option<&Route>, table: Option<&TableIdentity>) -> Result<(), DeploymentError> {
+    pub(super) async fn retire(&mut self, destination: IpNet, observed: Option<&Route>, table: Option<&TableIdentity>) -> Result<(), DeploymentError> {
         let target = self.target(destination);
         let refused = |reason: &str| refuse(self.network, format!("{target} {reason}"));
         let mut live = if self.settle_pending(&target).await? { find(&self.routes.read().await?, destination)?.cloned() } else { observed.cloned() };
-        let Some((prior, held)) = current(self.claim.state(), &target).map(|(id, held)| (id.clone(), held.clone())) else { return Ok(()) };
+        let Some((prior, held)) = self.claim.state().journal().current(&target).map(|(id, held)| (id.clone(), held.clone())) else { return Ok(()) };
         let proven = !held.receipts().is_empty() || self.routes.repeats_creation();
         live.as_ref().is_none_or(|route| proven && owns(&held, &route.identity)).ok_or_else(|| refused("has no recorded owner"))?;
         let id = match (prior.action, held.outcome()) {
@@ -232,7 +232,7 @@ impl Journal<'_, '_, '_> {
     fn operation(&self, target: &OperationTarget, observed: Option<(&str, bool)>, initial: OperationAction) -> Result<Option<OperationId>, DeploymentError> {
         let requested = |action| Ok(Some(OperationId { revision: self.revision, target: target.clone(), action }));
         let refused = |reason: &str| Err(refuse(self.network, format!("{target} {reason}")));
-        let Some((id, held)) = current(self.claim.state(), target) else {
+        let Some((id, held)) = self.claim.state().journal().current(target) else {
             return if observed.is_none() || initial == OperationAction::Attach { requested(initial) } else { refused("is held by another owner") };
         };
         let replaceable = matches!(target, OperationTarget::SubnetRoute { .. } | OperationTarget::SubnetRouteAttachment { .. });
@@ -250,7 +250,7 @@ impl Journal<'_, '_, '_> {
     }
 
     async fn settle_pending(&self, target: &OperationTarget) -> Result<bool, DeploymentError> {
-        let pending = current(self.claim.state(), target).filter(|(_, held)| held.outcome().is_none()).map(|(_, held)| provider_operation(held)).transpose()?.flatten();
+        let pending = self.claim.state().journal().current(target).filter(|(_, held)| held.outcome().is_none()).map(|(_, held)| provider_operation(held)).transpose()?.flatten();
         let Some((_, operation)) = pending else { return Ok(false) };
         let mut delays = ExponentialBuilder::default().with_jitter().without_max_times().build();
         while self.routes.status(&operation).await? == Progress::Pending {

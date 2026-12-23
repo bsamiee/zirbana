@@ -85,6 +85,19 @@ pub enum Effect {
     Machine(ProviderImpact),
     Dns { publication: Box<DnsRetirement>, records: BTreeSet<RecordSet> },
     Recover(OperationId),
+    Resource { resource: Option<String> },
+}
+
+impl Effect {
+    pub(super) const fn rank(&self) -> (u8, Option<Stage>) {
+        match self {
+            Self::Dns { .. } => (0, None),
+            Self::Recover(_) => (1, None),
+            Self::Docker(step) => (2, Some(step.stage)),
+            Self::Machine(_) => (3, None),
+            Self::Resource { .. } => (4, None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +123,7 @@ pub enum Outcome {
     Removed(OperationId),
     Recovered(OperationId),
     Retained { machine: Name, resource: Retained },
+    Kept { target: OperationTarget, reason: String },
     Unavailable { location: Location, error: String },
 }
 
@@ -150,6 +164,8 @@ impl fmt::Display for Effect {
             }
             Self::Dns { records, .. } => write!(out, "withdraw {} DNS record sets", records.len()),
             Self::Recover(_) => out.write_str("confirm prior retirement"),
+            Self::Resource { resource: Some(resource) } => write!(out, "delete {resource}"),
+            Self::Resource { resource: None } => out.write_str("forget it, as its provider holds none"),
         }
     }
 }
@@ -160,6 +176,7 @@ impl fmt::Display for Outcome {
             Self::Removed(operation) => write!(out, "removed {}", operation.target),
             Self::Recovered(operation) => write!(out, "confirmed prior retirement of {}", operation.target),
             Self::Unavailable { location, error } => write!(out, "{location}: {error}"),
+            Self::Kept { target, reason } => write!(out, "kept {target}: {reason}"),
             Self::Retained { machine, resource } => match resource {
                 Retained::Machine => write!(out, "retained machine {machine}"),
                 Retained::Volume(volume) => write!(out, "{machine} retained volume {volume}"),

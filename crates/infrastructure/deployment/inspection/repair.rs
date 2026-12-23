@@ -258,10 +258,10 @@ impl Recovery<'_> {
             _ => return receipts::settle(self.project, claim, docker, id, entry).await,
         };
         Ok(isolated(recovered)?.and_then(|proved| {
-            proved
-                .then(|| claim.state().journal().get(id).and_then(Operation::outcome).cloned())
-                .flatten()
-                .ok_or_else(|| "its owner holds no finished result of it. The next `apply` looks again and sends what is absent".to_owned())
+            proved.then(|| claim.state().journal().get(id).and_then(Operation::outcome).cloned()).flatten().ok_or_else(|| match id.action {
+                OperationAction::Retire => "its owner still holds it. The next `destroy` looks again and removes it".to_owned(),
+                _ => "its owner holds no finished result of it. The next `apply` looks again and sends what is absent".to_owned(),
+            })
         }))
     }
 }
