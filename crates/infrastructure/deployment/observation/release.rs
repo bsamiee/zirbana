@@ -140,7 +140,6 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
                     NativeReceipt::Artifact { digest } | NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
                     NativeReceipt::Machine { identity }
                     | NativeReceipt::ProviderAllocation { identity, .. }
-                    | NativeReceipt::Retirement { identity, .. }
                     | NativeReceipt::Process { id: identity, .. }
                     | NativeReceipt::Task { container: identity, .. }
                     | NativeReceipt::Backup { key: identity } => identity.clone(),
