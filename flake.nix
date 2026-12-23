@@ -44,7 +44,7 @@
 
           devEnvs.slices = {
             pack = {
-              node.packageManager = pkgs.local.pnpm;
+              node = { };
               dotnet = { };
               packages = [
                 pkgs.jq
