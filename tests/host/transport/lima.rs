@@ -2,9 +2,9 @@ use core::assert_matches;
 use core::time::Duration;
 use std::ffi::OsStr;
 use std::fs::Permissions;
-use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::{env, io};
 
 use nonempty_collections::nev;
 use rstest::rstest;
@@ -14,7 +14,6 @@ use zirbana_lima::configuration::Provision;
 use zirbana_lima::{Change, Configuration, Lima, LimaError};
 
 const INSTANCE: &str = "zirbana";
-const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 fn lima(home: &Path, path: &OsStr) -> Result<Lima, LimaError> { Lima::new(home.join("bin/limactl"), home.join("lima"), path) }
 
@@ -24,7 +23,7 @@ fn lima_runner(home: &Path, script: &str) -> Result<Lima, Box<dyn core::error::E
     fs_err::create_dir_all(home.join("bin"))?;
     fs_err::write(&runner, format!("#!/bin/sh\nprintf '%s\\000' \"$@\" '' >> \"$LIMA_HOME/calls\"\n{script}\n"))?;
     fs_err::set_permissions(&runner, Permissions::from_mode(0o755))?;
-    Ok(lima(home, PATH.as_ref())?)
+    Ok(lima(home, &env::var_os("PATH").unwrap_or_default())?)
 }
 
 async fn calls(home: &Path) -> io::Result<Vec<String>> { Ok(fs_err::tokio::read_to_string(home.join("lima/calls")).await?.split_terminator("\0\0").map(str::to_owned).collect()) }
@@ -32,7 +31,7 @@ async fn calls(home: &Path) -> io::Result<Vec<String>> { Ok(fs_err::tokio::read_
 #[tokio::test]
 async fn observing_a_home_without_an_instance_leaves_it_untouched() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
-    assert_eq!(lima(home.path(), PATH.as_ref())?.instance(INSTANCE).await?, None);
+    assert_eq!(lima(home.path(), OsStr::new(""))?.instance(INSTANCE).await?, None);
     assert_matches!(fs_err::read_dir(home.path())?.next(), None);
     Ok(())
 }

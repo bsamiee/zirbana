@@ -140,7 +140,7 @@ async fn an_exec_probe_can_use_more_than_one_second_of_its_deadline() -> Result<
     let command = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        r#"/bin/sleep 2 && printf 'ready\n' > "$1""#.to_owned(),
+        r#"sleep 2 && printf 'ready\n' > "$1""#.to_owned(),
         "sh".to_owned(),
         receipt.to_str().ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?.to_owned(),
     ];
@@ -159,7 +159,7 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
         &script,
         r#"case "$(cat "$1" 2>/dev/null)" in
         '') printf '%s\n' first > "$1"; printf '%s\n' 'index is rebuilding' >&2; exit 17 ;;
-        first) printf '%s\n' "$$" > "$1"; exec /bin/sleep 30 ;;
+        first) printf '%s\n' "$$" > "$1"; exec sleep 30 ;;
         *) exit 99 ;;
     esac"#,
     )?;
