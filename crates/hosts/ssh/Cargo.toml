@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Run remote commands, write files and forward streams over SSH"
+description = "Run remote commands, open subsystems and forward streams over SSH"
 keywords = ["ssh", "forwarding", "terminal"]
 categories = ["network-programming", "asynchronous"]
 

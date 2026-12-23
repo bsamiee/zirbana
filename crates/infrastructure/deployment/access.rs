@@ -24,7 +24,6 @@ use zirbana_placement::catalog::{Generated, Member};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, InstanceForm};
 use zirbana_ssh::SshError;
-use zirbana_ssh::commands::Privilege;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
 use zirbana_state::record::Record;
@@ -483,8 +482,7 @@ impl Channel {
         match self {
             Self::Machine(connection) => {
                 let terminal = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_owned());
-                let launch = command.first().map(|_| (command, Privilege::User));
-                Ok(connection.attach(launch, console, &terminal).await?)
+                Ok(connection.attach((!command.is_empty()).then_some(command), console, &terminal).await?)
             }
             Self::Container { docker, id, execution } => terminal::attached(&docker, &id, *execution, console).await,
         }

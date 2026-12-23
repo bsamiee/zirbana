@@ -12,7 +12,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use zirbana_ssh::SshError;
-use zirbana_ssh::commands::Privilege;
 use zirbana_ssh_tests::{Opened, with_peer};
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::ExitStatus;
@@ -56,7 +55,7 @@ async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked:
             Ok::<_, Box<dyn Error>>(())
         };
         let client = async {
-            let process = host.process(["compile", "fixture"], Privilege::User).await?;
+            let process = host.process(["compile", "fixture"]).await?;
             let mut process = if checked { process.fail_on_exit_status() } else { process };
             process.write_all(b"source\0\n").await?;
             let mut output = Vec::new();
@@ -109,7 +108,7 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
                 Ok::<_, Box<dyn Error>>(())
             };
             tokio::select! {
-                result = host.attach(Some((&words, Privilege::User)), console, "dumb") => Err(io::Error::other(format!("open console completed unexpectedly: {result:?}")).into()),
+                result = host.attach(Some(&words), console, "dumb") => Err(io::Error::other(format!("open console completed unexpectedly: {result:?}")).into()),
                 result = received => result,
             }
         };
@@ -124,7 +123,7 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
             channel.close().await?;
             Ok::<_, Box<dyn Error>>(())
         };
-        let (sent, receipt) = tokio::join!(followup, host.exec(["read", "receipt"], b"", Privilege::User));
+        let (sent, receipt) = tokio::join!(followup, host.exec(["read", "receipt"], tokio::io::empty()));
         sent?;
         assert_eq!(receipt?, b"receipt 83\n");
         Ok(())
@@ -156,7 +155,7 @@ async fn attached_command_retains_remote_termination_after_draining_both_outputs
         let words = [OsString::from("render"), OsString::from("preview")];
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let console = Console::new(Cursor::new(b"draft\0"), &mut stdout, &mut stderr, None);
-        let (served, result) = tokio::join!(peer, host.attach(Some((&words, Privilege::User)), console, "dumb"));
+        let (served, result) = tokio::join!(peer, host.attach(Some(&words), console, "dumb"));
         served?;
         let ended = match result {
             Ok(status) => Ok(status),

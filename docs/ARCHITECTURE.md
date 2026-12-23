@@ -98,7 +98,7 @@ Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`
 |  [26]   | `containers`     | `registry`          | References, platforms, manifests, credentials, layouts and signatures        |
 |  [27]   | `containers`     | `build`             | Application source to image through BuildKit                                 |
 |  [28]   | `hosts`          | `machine`           | Facts, commands, files and preparation of a host, local or over SSH          |
-|  [29]   | `hosts`          | `ssh`               | Connections, commands, files, forwarding                                     |
+|  [29]   | `hosts`          | `ssh`               | Connections, commands, subsystems, forwarding                                |
 |  [30]   | `hosts`          | `service-manager`   | Services and timers under systemd and launchd                                |
 |  [31]   | `hosts`          | `terminal`          | Streams, raw mode, pseudoterminals, processes                                |
 |  [32]   | `hosts`          | `filesystem`        | Atomic replacement, locks, verified downloads, caches                        |

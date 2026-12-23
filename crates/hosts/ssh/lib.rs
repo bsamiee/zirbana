@@ -4,7 +4,6 @@ pub mod authentication;
 mod client;
 pub mod commands;
 mod errors;
-pub mod files;
 pub mod forwarding;
 pub mod host_keys;
 #[cfg(feature = "terminal")]

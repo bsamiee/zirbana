@@ -375,7 +375,6 @@ fn ssh(error: &SshError) -> ExitCode {
         SshError::PrivateKey { .. } | SshError::CallerStream { .. } => ExitCode::Config,
         SshError::Argument { .. } => ExitCode::Usage,
         SshError::ShellIo { source, .. } => source.source.kind().into(),
-        SshError::FileLength { .. } => ExitCode::Protocol,
         _ => ExitCode::Unavailable,
     }
 }

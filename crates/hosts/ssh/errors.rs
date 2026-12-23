@@ -2,7 +2,6 @@ use core::fmt;
 use core::net::SocketAddr;
 use core::num::NonZero;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use russh::client::RemoteDisconnectInfo;
@@ -68,10 +67,6 @@ pub enum SshError {
     },
     #[error("SSH cannot send `{}`", found.escape_debug())]
     Argument { found: String },
-    #[error("`{host}` already has an entry at {}", path.display())]
-    FileExists { host: String, path: PathBuf },
-    #[error("`{host}` received fewer or more than {expected} bytes for {}", path.display())]
-    FileLength { host: String, path: PathBuf, expected: usize },
     #[error("could not stream input to `{command}` on `{host}`")]
     Input { host: String, command: String, source: io::Error },
     #[cfg(feature = "terminal")]

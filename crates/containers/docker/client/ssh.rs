@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::either::Either;
-use zirbana_ssh::commands::{Privilege, Process};
+use zirbana_ssh::commands::Process;
 use zirbana_ssh::forwarding::Target;
 use zirbana_ssh::{Client, SshError};
 
@@ -46,7 +46,7 @@ impl Channels {
 
     async fn command(&self, client: &Client) -> Result<CommandStream, DockerError> {
         let session = self.sessions.clone().acquire_owned().await.map_err(io::Error::other)?;
-        let process = client.process(["docker", "system", "dial-stdio"], Privilege::User).await?.fail_on_exit_status();
+        let process = client.process(["docker", "system", "dial-stdio"]).await?.fail_on_exit_status();
         Ok(CommandStream { process, _session: session })
     }
 }

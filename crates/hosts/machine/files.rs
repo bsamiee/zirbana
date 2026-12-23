@@ -10,6 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
 use hmac_sha256::Hash;
+use tokio::io::AsyncRead;
 use tokio::task::spawn_blocking;
 
 use crate::commands::Privilege;
@@ -32,11 +33,6 @@ pub struct WriteOptions {
 
 impl Default for WriteOptions {
     fn default() -> Self { Self { mode: 0o644, privilege: Privilege::User, create_new: false } }
-}
-
-#[cfg(feature = "ssh")]
-impl From<WriteOptions> for zirbana_ssh::files::WriteOptions {
-    fn from(WriteOptions { mode, privilege, create_new }: WriteOptions) -> Self { Self { mode, privilege: privilege.into(), create_new } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,49 +255,59 @@ fn is_denied(failed: &io::Error, privilege: Privilege) -> bool { privilege == Pr
 
 impl Machine {
     pub async fn write(&self, path: &Path, bytes: Vec<u8>, options: WriteOptions) -> Result<(), MachineError> {
-        match self {
-            Self::Local if options.create_new || (options.privilege == Privilege::Root && !rustix::process::geteuid().is_root()) => self.stage(path, &bytes, options).await,
-            Self::Local => {
-                let path = path.to_owned();
-                Ok(spawn_blocking(move || zirbana_filesystem::replace(&path, options.mode, bytes.as_slice())).await.map_err(io::Error::from)??)
-            }
-            #[cfg(feature = "ssh")]
-            Self::Ssh(client) => client.write_file(path, &bytes, options.into()).await.map_err(MachineError::from),
+        if self.replaces_directly(options) {
+            let path = path.to_owned();
+            return Ok(spawn_blocking(move || zirbana_filesystem::replace(&path, options.mode, bytes.as_slice())).await.map_err(io::Error::from)??);
         }
+        self.stage(path, bytes.len().to_string(), bytes.as_slice(), options).await
     }
 
     pub async fn upload(&self, source: &Path, path: &Path, options: WriteOptions) -> Result<(), MachineError> {
-        match self {
-            Self::Local => self.write(path, fs_err::tokio::read(source).await?, options).await,
-            #[cfg(feature = "ssh")]
-            Self::Ssh(client) => {
-                let opened = fs_err::tokio::File::open(source).await?;
-                let size = usize::try_from(opened.metadata().await?.len()).map_err(io::Error::other)?;
-                client.write_stream(path, size, opened, options.into()).await.map_err(MachineError::from)
-            }
+        let opened = fs_err::tokio::File::open(source).await?;
+        if self.replaces_directly(options) {
+            let (path, file) = (path.to_owned(), opened.into_std().await);
+            return Ok(spawn_blocking(move || zirbana_filesystem::replace(&path, options.mode, file)).await.map_err(io::Error::from)??);
         }
+        self.stage(path, opened.metadata().await?.len().to_string(), opened, options).await
     }
 
-    async fn stage(&self, path: &Path, bytes: &[u8], WriteOptions { mode, privilege, create_new }: WriteOptions) -> Result<(), MachineError> {
+    fn replaces_directly(&self, options: WriteOptions) -> bool {
+        matches!(self, Self::Local) && !options.create_new && (options.privilege == Privilege::User || rustix::process::geteuid().is_root())
+    }
+
+    async fn stage(&self, path: &Path, size: String, input: impl AsyncRead + Unpin, WriteOptions { mode, privilege, create_new }: WriteOptions) -> Result<(), MachineError> {
         const STAGE: &str = r#"
             set -e
-            mkdir -p -- "${1%/*}"
-            staged=$(mktemp "${1%/*}/.${1##*/}.XXXXXX")
+            target=$1
+            case "$target" in /*) :;; *) target=./$target;; esac
+            name=${target##*/}
+            case "$name" in ''|.|..) printf '%s: not a file path\n' "$1" >&2; exit 1;; esac
+            parent=${target%/*}
+            parent=${parent:-/}
+            mkdir -p -- "$parent"
+            staged=$(mktemp "$parent/.$name.XXXXXX")
             trap 'rm -f -- "$staged"' EXIT
             trap 'exit 1' HUP INT TERM
             cat > "$staged"
+            received=$(wc -c < "$staged")
+            test "$received" -eq "$3" || { printf 'received %s of %s bytes\n' "$received" "$3" >&2; exit 1; }
             chmod "$2" "$staged"
-            sync
-            case "$3" in
-                create) ln -- "$staged" "$1" 2>/dev/null || { test ! -e "$1" && test ! -L "$1" || exit 3; ln -- "$staged" "$1"; };;
-                replace) mv -f -- "$staged" "$1";;
+            system=$(uname -s)
+            persist() { case "$system" in Linux) sync "$1";; *) sync;; esac; }
+            persist "$staged"
+            case "$4:$system" in
+                create:*)
+                    if command -v link >/dev/null 2>&1; then set -- link "$staged" "$target"; else set -- ln -T -- "$staged" "$target"; fi
+                    "$@" || { if test -e "$target" || test -L "$target"; then exit 3; fi; exit 1; }
+                    rm -f -- "$staged";;
+                replace:Linux) mv -fT -- "$staged" "$target";;
+                replace:*) perl -e 'rename($ARGV[0], $ARGV[1]) or die "$ARGV[1]: $!\n"' "$staged" "$target";;
             esac
-            sync"#;
-        let path = std::path::absolute(path)?;
+            persist "$parent""#;
         let mode = format!("{:o}", mode & 0o7777);
         let effect = if create_new { "create" } else { "replace" };
-        let command = ["sh", "-c", STAGE, "sh"].map(OsStr::new).into_iter().chain([path.as_os_str(), OsStr::new(&mode), OsStr::new(effect)]);
-        let output = self.run(command, bytes, privilege).await?;
+        let command = ["sh", "-c", STAGE, "sh"].map(OsStr::new).into_iter().chain([path.as_os_str()]).chain([mode.as_str(), &size, effect].map(OsStr::new));
+        let output = self.feed(command, input, privilege).await?;
         match output.status {
             ABSENT if create_new => Err(io::Error::new(io::ErrorKind::AlreadyExists, path.display().to_string()).into()),
             _ => self.require_success(output, || format!("write {}", path.display())).map(drop),

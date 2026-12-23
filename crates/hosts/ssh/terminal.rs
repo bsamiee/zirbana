@@ -10,7 +10,7 @@ use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
 
 use crate::client::Client;
-use crate::commands::{Completion, Privilege, acknowledge, describe};
+use crate::commands::{Completion, acknowledge, describe, quoted};
 use crate::errors::{NoExitStatus, SshError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -18,11 +18,11 @@ use crate::errors::{NoExitStatus, SshError};
 impl Client {
     pub async fn attach<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin>(
         &self,
-        launch: Option<(&[OsString], Privilege)>,
+        command: Option<&[OsString]>,
         console: Console<Stdin, Stdout, Stderr>,
         terminal_name: &str,
     ) -> Result<ExitStatus, SshError> {
-        let line = launch.map(|(command, privilege)| self.command(command, privilege)).transpose()?;
+        let line = command.map(quoted).transpose()?;
         let label = line.as_deref().map_or_else(|| "login shell".to_owned(), describe);
         let failed = |source| SshError::ShellIo { host: self.host().to_owned(), source };
         let pty = console.terminal().map(|terminal| terminal.size().map(|size| (dimensions(size), modes(terminal)))).transpose().map_err(failed)?;

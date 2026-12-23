@@ -1,21 +1,16 @@
 # SSH client
 
-`zirbana-ssh` runs commands, transfers files and forwards streams over SSH. Failures name the host, the command and what the server answered.
+`zirbana-ssh` runs commands, opens subsystems and forwards streams over SSH. Failures name the host, the command and what the server answered.
 
 ```rust
-use std::path::Path;
-
 use zirbana_ssh::authentication::Auth;
-use zirbana_ssh::commands::Privilege;
-use zirbana_ssh::files::WriteOptions;
 use zirbana_ssh::host_keys::HostKeyPolicy;
 use zirbana_ssh::{Client, ClientConfig, SshError};
 
 async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
     let port = const { core::num::NonZero::new(22).unwrap() };
     let client = Client::open(ClientConfig::new("box.example".into(), port, "deploy".into(), auth, HostKeyPolicy::AcceptNew)).await?;
-    client.write_file(Path::new("/etc/motd"), b"managed\n", WriteOptions { privilege: Privilege::Root, ..WriteOptions::default() }).await?;
-    client.exec(["uname", "-r"], &[], Privilege::User).await
+    client.exec(["uname", "-r"], tokio::io::empty()).await
 }
 ```
 
@@ -27,11 +22,10 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 
 `Client::open_stream` connects over a stream the caller provides. `Client::reconnect` dials the same route again.
 
-## Run and transfer
+## Run
 
-- `Client::run` returns stdout, stderr and status. `Client::exec` requires status zero and returns stdout. Both accept input and run as the login user or root
+- `Client::run` returns stdout, stderr and status. `Client::exec` requires status zero and returns stdout. Both read their input from any `AsyncRead`
 - `Client::process` streams a command, and `Client::subsystem` opens one such as SFTP. Drive input and output together. `Process::fail_on_exit_status` reports a failed command through the read side
-- `Client::read_file` returns `None` for a missing file. `write_file` and `write_stream` stage content beside its destination, set its mode and publish it whole. `WriteOptions::create_new` refuses an existing path
 - `Client::attach` joins a local console to a shell or command under the default `terminal` feature
 
 ## Forward

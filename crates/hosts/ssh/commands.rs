@@ -2,7 +2,7 @@ use core::fmt;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::collections::VecDeque;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
 use std::sync::Arc;
 
@@ -16,10 +16,6 @@ use tokio_util::sync::{ReusableBoxFuture, WaitForCancellationFutureOwned};
 use crate::client::Client;
 use crate::errors::{ExitSignal, NoExitStatus, SshError};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SUDO: [&str; 4] = ["sh", "-c", r#"test "$(id -u)" -eq 0 && exec "$@"; exec sudo -n "$@""#, "sh"];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [COMMANDS]
@@ -32,30 +28,10 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
-    pub fn require_success(self, host: &str, command: impl FnOnce() -> String) -> Result<Self, SshError> {
+    fn require_success(self, host: &str, command: impl FnOnce() -> String) -> Result<Self, SshError> {
         match self.status {
             0 => Ok(self),
             status => Err(exited(host, command(), status, &self.stderr)),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Privilege {
-    #[default]
-    User,
-    Root,
-}
-
-impl Privilege {
-    pub fn arguments<T: AsRef<OsStr>>(self, command: impl IntoIterator<Item = T>) -> impl Iterator<Item = OsString> {
-        self.prefix().iter().copied().map(OsString::from).chain(command.into_iter().map(|word| word.as_ref().to_owned()))
-    }
-
-    const fn prefix(self) -> &'static [&'static str] {
-        match self {
-            Self::User => &[],
-            Self::Root => &SUDO,
         }
     }
 }
@@ -382,17 +358,15 @@ impl Completion {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Client {
-    pub async fn run(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, input: &[u8], privilege: Privilege) -> Result<CommandOutput, SshError> {
-        self.exchange(&self.command(command, privilege)?, async |write| write.data_bytes(Bytes::copy_from_slice(input)).await).await
+    pub async fn run(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, input: impl AsyncRead + Unpin) -> Result<CommandOutput, SshError> { self.exchange(&quoted(command)?, input).await }
+
+    pub async fn exec(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, input: impl AsyncRead + Unpin) -> Result<Vec<u8>, SshError> {
+        let command = quoted(command)?;
+        self.exchange(&command, input).await?.require_success(self.host(), || describe(&command)).map(|output| output.stdout)
     }
 
-    pub async fn exec(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, input: &[u8], privilege: Privilege) -> Result<Vec<u8>, SshError> {
-        let command = self.command(command, privilege)?;
-        self.exchange(&command, async |write| write.data_bytes(Bytes::copy_from_slice(input)).await).await?.require_success(self.host(), || describe(&command)).map(|output| output.stdout)
-    }
-
-    pub async fn process(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process, SshError> {
-        let command = self.command(command, privilege)?;
+    pub async fn process(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process, SshError> {
+        let command = quoted(command)?;
         let (read, channel) = self.command_session(&command).await?;
         Ok(Process::opened(read, channel, describe(&command)))
     }
@@ -404,17 +378,6 @@ impl Client {
         let name = format!("subsystem {name}");
         acknowledge(&mut read, &mut channel, &name, NoExitStatus::Refused).await?;
         Ok(Process::opened(read, channel, name))
-    }
-
-    pub(crate) fn command(&self, arguments: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Vec<u8>, SshError> {
-        let words = arguments.into_iter().collect::<Vec<_>>();
-        let prefix = match self.user() {
-            "root" => &[][..],
-            _ => privilege.prefix(),
-        };
-        let named = words.first().is_some_and(|program| !program.as_ref().is_empty());
-        let line = shlex::bytes::try_join(prefix.iter().map(|word| word.as_bytes()).chain(words.iter().map(|word| word.as_ref().as_encoded_bytes()))).ok().filter(|_| named);
-        line.ok_or_else(|| SshError::Argument { found: words.iter().map(|word| word.as_ref().display().to_string()).collect::<Vec<_>>().join(" ") })
     }
 
     pub(crate) async fn session(&self) -> Result<(SessionReader, ChannelGuard), SshError> {
@@ -439,11 +402,11 @@ impl Client {
         Ok((read, channel))
     }
 
-    pub(crate) async fn exchange(&self, command: &[u8], input: impl AsyncFnOnce(&ChannelWriteHalf<Msg>) -> Result<(), russh::Error>) -> Result<CommandOutput, SshError> {
+    async fn exchange(&self, command: &[u8], input: impl AsyncRead + Unpin) -> Result<CommandOutput, SshError> {
         let (mut read, mut channel) = self.command_session(command).await?;
         let write = channel.write.clone();
         let sending = async {
-            match input(&write).await {
+            match write.data(input).await {
                 Ok(()) => write.eof().await,
                 Err(source) => Err(source),
             }
@@ -475,6 +438,13 @@ impl Client {
             }
         }
     }
+}
+
+pub(crate) fn quoted(arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Vec<u8>, SshError> {
+    let words = arguments.into_iter().collect::<Vec<_>>();
+    let named = words.first().is_some_and(|program| !program.as_ref().is_empty());
+    let line = shlex::bytes::try_join(words.iter().map(|word| word.as_ref().as_encoded_bytes())).ok().filter(|_| named);
+    line.ok_or_else(|| SshError::Argument { found: words.iter().map(|word| word.as_ref().display().to_string()).collect::<Vec<_>>().join(" ") })
 }
 
 pub(crate) fn describe(command: &[u8]) -> String { String::from_utf8_lossy(command).into_owned() }

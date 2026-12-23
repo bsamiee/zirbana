@@ -60,8 +60,6 @@ impl MachineError {
     #[must_use]
     pub fn is_existing_file(&self) -> bool {
         match self {
-            #[cfg(feature = "ssh")]
-            Self::Ssh(source) => matches!(source, zirbana_ssh::SshError::FileExists { .. }),
             Self::Io(source) => source.kind() == io::ErrorKind::AlreadyExists,
             _ => false,
         }

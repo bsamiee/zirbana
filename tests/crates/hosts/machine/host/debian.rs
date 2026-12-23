@@ -40,6 +40,25 @@ async fn files_of_root_are_written_listed_and_removed_through_a_login_that_canno
 }
 
 #[tokio::test]
+async fn an_upload_replaces_a_file_whole_and_its_hard_link_keeps_the_earlier_bytes() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let machine = Machine::from(client);
+    let (path, link) = (Path::new("/srv/new 'folder'/unit $draft"), Path::new("/srv/first"));
+    let source = tempfile::NamedTempFile::new()?;
+    fs_err::write(&source, b"second generation\nbinary \0\x02")?;
+    let root = WriteOptions { mode: 0o640, privilege: Privilege::Root, create_new: false };
+    machine.write(path, b"first \0\xff\n".to_vec(), root).await?;
+    machine.exec(["ln".as_ref(), "--".as_ref(), path.as_os_str(), link.as_os_str()], b"", Privilege::Root).await?;
+    machine.upload(source.path(), path, WriteOptions { mode: 0o604, ..root }).await?;
+    let modes = machine.exec(["stat".as_ref(), "-c".as_ref(), "%a %u".as_ref(), path.as_os_str(), link.as_os_str()], b"", Privilege::Root).await?;
+    let entries = machine.read_folder(Path::new("/srv/new 'folder'"), "", Privilege::Root).await?;
+    assert_eq!(modes, b"604 0\n640 0\n");
+    assert_eq!(entries, BTreeMap::from([(path.to_owned(), Entry::File(fs_err::read(&source)?))]), "no staged file stays behind");
+    assert_eq!(machine.read(link, Privilege::Root).await?.as_deref(), Some(b"first \0\xff\n".as_slice()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_bare_host_reports_its_facts_and_takes_a_package_and_a_kernel_setting() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let mut machine = Machine::from(client);
