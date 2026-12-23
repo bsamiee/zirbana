@@ -4,7 +4,11 @@ use core::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+#[cfg(feature = "opentelemetry")]
+use opentelemetry_proto::tonic::common::v1::any_value;
+#[cfg(feature = "opentelemetry")]
+use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point::Value};
+use serde_json::json;
 use zirbana_machine::facts::network::Interface;
 use zirbana_machine::facts::storage::Filesystem;
 use zirbana_machine::facts::{Host, PressureResource};
@@ -27,7 +31,7 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
                 if observed == &name && command == "cat /proc/pressure/io" && stderr == "pressure accounting unavailable\n");
         let report = serde_json::to_value(observed)?;
         assert_eq!(
-            ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&Value::Null)),
+            ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&serde_json::Value::Null)),
             [
                 &json!("arm64"),
                 &json!("linux"),
@@ -46,8 +50,8 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
                 "full":{"avg10":0.2,"avg60":0.03,"avg300":0.41,"totalMicroseconds":1997},
             })
         );
-        assert_matches!(report.pointer("/bootId/error"), Some(Value::String(message)) if message.contains(&name));
-        assert_matches!(report.pointer("/pressure/io/error"), Some(Value::String(message)) if message.contains("pressure accounting unavailable"));
+        assert_matches!(report.pointer("/bootId/error"), Some(serde_json::Value::String(message)) if message.contains(&name));
+        assert_matches!(report.pointer("/pressure/io/error"), Some(serde_json::Value::String(message)) if message.contains("pressure accounting unavailable"));
 
         let filesystem = filesystem?;
         assert_eq!(filesystem.writable_bytes(), Some(0), "the read-only mount has a known writable capacity of zero");
@@ -71,6 +75,47 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
                 ]},
                 {"index":9,"name":"tun8","mtu":null,"state":"UNKNOWN","addresses":[],"link":{"kind":"tun"}},
             ])
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "opentelemetry")]
+#[tokio::test]
+async fn host_metrics_carry_the_names_units_and_states_dashboards_read() -> Result<(), Box<dyn Error>> {
+    with_host(linux, async |client| {
+        let host = Host::observe(&Machine::from(client)).await?;
+        let points = host.metrics("2026-12-23T10:00:00Z".parse()?).flat_map(|metric| {
+            let points = match metric.data {
+                Some(Data::Sum(sum)) => sum.data_points,
+                Some(Data::Gauge(gauge)) => gauge.data_points,
+                _ => Vec::new(),
+            };
+            points.into_iter().map(move |point| {
+                let state = point.attributes.into_iter().map(|attribute| (attribute.key, attribute.value.and_then(|value| value.value))).next();
+                let state = state.and_then(|(key, value)| if let Some(any_value::Value::StringValue(text)) = value { Some(format!("{key}={text}")) } else { None });
+                let value = match point.value {
+                    Some(Value::AsInt(whole)) => whole.to_string(),
+                    Some(Value::AsDouble(fraction)) => fraction.to_string(),
+                    None => String::new(),
+                };
+                format!("{} {} {} {value}", metric.name, metric.unit, state.unwrap_or_default())
+            })
+        });
+        assert_eq!(
+            points.collect::<Vec<_>>(),
+            [
+                "system.cpu.logical.count {cpu}  3",
+                "system.memory.limit By  8389632",
+                "system.memory.usage By system.memory.state=used 8389632",
+                "system.memory.usage By system.memory.state=available 0",
+                "system.memory.utilization 1 system.memory.state=used 1",
+                "system.memory.utilization 1 system.memory.state=available 0",
+                "system.cpu.linux.pressure.some_time s  0.360009",
+                "system.memory.linux.pressure.some_time s  0.002242",
+                "system.memory.linux.pressure.full_time s  0.001997",
+            ],
         );
         Ok(())
     })

@@ -11,7 +11,7 @@ pub async fn ensure_program(machine: &Machine, program: &str, package: &str) -> 
         command -v -- "$1" >/dev/null && exit 0
         manager=$(command -v apt-get || command -v dnf || command -v yum || command -v apk || command -v zypper || command -v pacman)
         case "${manager##*/}" in
-            apt-get) apt-get -o DPkg::Lock::Timeout=60 update -qq && DEBIAN_FRONTEND=noninteractive exec apt-get -o DPkg::Lock::Timeout=60 install -y -qq -- "$2";;
+            apt-get) apt-get -o DPkg::Lock::Timeout=-1 update -qq && DEBIAN_FRONTEND=noninteractive exec apt-get -o DPkg::Lock::Timeout=-1 install -y -qq -- "$2";;
             dnf|yum) exec "$manager" install -y -q -- "$2";;
             apk) exec apk add --no-cache -- "$2";;
             zypper) exec zypper --non-interactive install -- "$2";;

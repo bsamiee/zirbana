@@ -18,6 +18,10 @@ bench   = false
 name = "service-manager"
 path = "../../../tests/crates/hosts/service-manager/main.rs"
 
+[[test]]
+name = "host"
+path = "../../../tests/crates/hosts/service-manager/host/main.rs"
+
 [dependencies]
 croner.workspace = true
 backon.workspace = true

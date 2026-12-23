@@ -1,0 +1,146 @@
+use core::assert_matches;
+use core::error::Error;
+use core::num::NonZero;
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use nonempty_collections::NEVec;
+use rstest::rstest;
+use tokio::time::timeout;
+use zirbana_machine::Machine;
+use zirbana_service_manager::plan::Action;
+use zirbana_service_manager::readiness::{Check, Readiness};
+use zirbana_service_manager::{Attempts, Folders, Limits, ProcessState, Restart, Schedule, ScheduledService, Scope, Service, ServiceError, ServiceId, ServiceManager, Start, Stop};
+use zirbana_ssh_tests::Container;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const PREFIX: &str = "example.";
+
+const ONE: NonZero<usize> = NonZero::<usize>::MIN;
+
+async fn manager(machine: Machine) -> Result<ServiceManager, Box<dyn Error>> {
+    let home = machine.home().await?;
+    let folders = |root: PathBuf| Folders { state: root.join("services"), programs: root.join("programs"), logs: root.join("logs"), working: root };
+    machine.exec(["mkdir", "-p", "/tmp/example"], b"", Scope::User.into()).await?;
+    Ok(ServiceManager::new(machine, home.clone(), folders(home), folders(PathBuf::from("/var/lib"))))
+}
+
+fn sleeper(scope: Scope, seconds: &str) -> Service {
+    Service {
+        id: ServiceId::new(format!("{PREFIX}web"), scope),
+        program: "/usr/bin/sleep".to_owned(),
+        arguments: vec![seconds.to_owned()],
+        upload: None,
+        environment: BTreeMap::new(),
+        working_directory: Some(PathBuf::from("/tmp")),
+        user: None,
+        limits: Limits::default(),
+        after: BTreeSet::new(),
+        start: match scope {
+            Scope::User => Start::Login,
+            Scope::System => Start::Boot,
+        },
+        restart: Restart::Always,
+        attempts: Attempts::Unlimited,
+        readiness: None,
+        stop: Stop { signal: None, within: Duration::from_secs(5) },
+    }
+}
+
+fn unready(scope: Scope, within: Duration) -> Service {
+    let check = Check::Tcp(const { NonZero::new(9).unwrap() });
+    Service { readiness: Some(Readiness::Check { check, within, runner: Vec::new() }), ..sleeper(scope, "700") }
+}
+
+async fn converge(services: &ServiceManager, wanted: &[Service]) -> Result<Vec<Action>, NEVec<ServiceError>> {
+    services.recover(PREFIX, ONE).await?;
+    let plan = services.plan(PREFIX, wanted, &services.observe(PREFIX, wanted, ONE).await?)?;
+    services.apply(&plan, ONE).await?;
+    Ok(plan.stages().flatten().map(|change| change.action.clone()).collect())
+}
+
+fn first(failures: NEVec<ServiceError>) -> ServiceError { Vec::from(failures).swap_remove(0) }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::user(Scope::User)]
+#[case::system(Scope::System)]
+#[tokio::test]
+async fn a_unit_starts_once_returns_from_drift_and_a_failed_change_and_leaves_nothing(#[case] scope: Scope) -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let web = sleeper(scope, "600");
+    let status = async || services.status(scope, &web.id.name).await.map(|status| status.process);
+    let unit = services.unit_path(&web.id, web.start);
+    let written = async || services.machine.read(&unit, scope.into()).await;
+
+    assert_matches!(converge(&services, core::slice::from_ref(&web)).await.map_err(first)?.as_slice(), [Action::Start(_)]);
+    let running = status().await?;
+    assert_matches!(running, ProcessState::Running { .. });
+    assert_eq!(converge(&services, core::slice::from_ref(&web)).await.map_err(first)?, [Action::Unchanged]);
+    assert_eq!(status().await?, running, "a second apply leaves the process alone");
+
+    let installed = written().await?;
+    container.exec(&["sed", "--in-place", "s/600/500/", unit.to_str().ok_or("the unit path is text")?])?;
+    assert_matches!(converge(&services, core::slice::from_ref(&web)).await.map_err(first)?.as_slice(), [Action::Restart(_)]);
+    assert_eq!(written().await?, installed);
+
+    let refused = converge(&services, &[unready(scope, Duration::from_secs(1))]).await.map_err(first);
+    assert_matches!(refused, Err(ServiceError::NotReady { .. }));
+    assert_eq!(written().await?, installed, "the failed change returned the former unit");
+    assert_matches!(status().await?, ProcessState::Running { .. });
+    assert_eq!(converge(&services, core::slice::from_ref(&web)).await.map_err(first)?, [Action::Unchanged]);
+
+    assert_matches!(converge(&services, &[]).await.map_err(first)?.as_slice(), [Action::Remove(_)]);
+    assert_eq!((status().await?, written().await?), (ProcessState::NotLoaded, None));
+    assert_eq!(converge(&services, &[]).await.map_err(first)?, []);
+    assert_eq!(container.exec(&["ls", "/var/lib/systemd/linger"])?, "", "no login setting changed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_abandoned_change_is_settled_and_a_user_unit_returns_with_the_next_login() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let web = sleeper(Scope::User, "600");
+    converge(&services, core::slice::from_ref(&web)).await.map_err(first)?;
+    let abandoned = timeout(Duration::from_secs(3), converge(&services, &[unready(Scope::User, Duration::from_mins(5))])).await;
+    assert_matches!(abandoned, Err(_), "the change was dropped while it waited");
+    let observed = services.observe(PREFIX, &[], ONE).await.map_err(first)?;
+    assert_eq!(observed.interrupted.len(), 1);
+    assert_eq!(converge(&services, core::slice::from_ref(&web)).await.map_err(first)?, [Action::Unchanged], "recovery returned the former unit");
+
+    container.exec(&["systemctl", "stop", "user@1000.service"])?;
+    let next = manager(Machine::from(container.connect().await?)).await?;
+    assert_matches!(next.status(Scope::User, &web.id.name).await?.process, ProcessState::Running { .. });
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_timer_is_armed_once_and_removed_with_its_units() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let id = ServiceId::new(format!("{PREFIX}export"), Scope::System);
+    let scheduled = ScheduledService {
+        id: id.clone(),
+        schedule: Schedule::Interval(Duration::from_hours(1)),
+        program: "/usr/bin/true".to_owned(),
+        arguments: Vec::new(),
+        environment: BTreeMap::from([("REGION".to_owned(), "west".to_owned())]),
+        working_directory: None,
+        background: true,
+    };
+    let change = services.plan_schedule(&scheduled).await?;
+    assert_matches!(change.action, Action::Start(_));
+    services.apply_change(&change).await.map_err(first)?;
+    let armed = services.schedule_status(Scope::System, &id.name).await?.ok_or("systemd runs in the container")?;
+    assert!(armed.is_armed() && armed.next.is_some(), "{armed:?}");
+    assert_eq!(services.plan_schedule(&scheduled).await?.action, Action::Unchanged);
+    let removal = services.plan_schedule_removal(id.clone()).await?;
+    services.apply_change(&removal).await.map_err(first)?;
+    assert_eq!(services.plan_schedule_removal(id).await?.action, Action::Unchanged);
+    Ok(())
+}

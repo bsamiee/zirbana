@@ -31,4 +31,4 @@ async fn prepare(machine: &Machine) -> Result<Host, MachineError> {
 
 `Privilege::Root` runs through `sudo` for another user. Reads try the login user first. Files are written beside their destination and renamed into place, and `WriteOptions::create_new` refuses an existing path. Each fact holds its own failure, so one unreadable source leaves the others.
 
-Interfaces, routes, filesystems and block devices are read through Linux tools. The `opentelemetry` feature renders host facts as metrics.
+Interfaces, routes, filesystems and block devices are read through Linux tools. The `opentelemetry` feature renders host facts as the `system` metrics of OpenTelemetry's semantic conventions.

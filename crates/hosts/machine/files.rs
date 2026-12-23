@@ -112,10 +112,10 @@ impl Machine {
                 printf '\0'
             }
             case "$1" in
-                files) shift; for path do test ! -e "$path" || emit "$path"; done;;
+                files) shift; for path do absent "$path" || emit "$path"; done;;
                 folder)
                     folder=$2 prefix=$3
-                    test -d "$folder" || exit 0
+                    absent "$folder" && exit 0
                     test -r "$folder" && test -x "$folder" || exit 77
                     for path in "$folder"/* "$folder"/.[!.]* "$folder"/..?*; do
                         case ${path##*/} in
@@ -174,7 +174,7 @@ impl Machine {
 
     async fn command_digest(&self, path: &Path, privilege: Privilege) -> Result<Option<[u8; 32]>, MachineError> {
         const DIGEST: &str = r#"
-            test -e "$1" || exit 3
+            absent "$1" && exit 3
             test -r "$1" || exit 77
             if command -v sha256sum >/dev/null 2>&1; then exec sha256sum < "$1"; else exec shasum -a 256 < "$1"; fi"#;
         let output = self.escalate(DIGEST, &[path.as_os_str()], privilege).await?;
@@ -190,7 +190,15 @@ impl Machine {
     }
 
     async fn escalate(&self, script: &str, arguments: &[&OsStr], privilege: Privilege) -> Result<crate::commands::CommandOutput, MachineError> {
-        let command = || ["sh", "-c", script, "sh"].map(OsStr::new).into_iter().chain(arguments.iter().copied());
+        const ABSENCE: &str = r#"
+            absent() {
+                test ! -e "$1" || return 1
+                case $1 in /*) above=$1;; *) above=$PWD/$1;; esac
+                while above=${above%/*}; ! test -d "${above:-/}"; do :; done
+                test -x "${above:-/}" || exit 77
+            }"#;
+        let script = format!("{ABSENCE}{script}");
+        let command = || ["sh", "-c", &script, "sh"].map(OsStr::new).into_iter().chain(arguments.iter().copied());
         let output = self.run(command(), &[], Privilege::User).await?;
         match (output.status, privilege) {
             (DENIED, Privilege::Root) => self.run(command(), &[], privilege).await,
