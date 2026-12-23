@@ -31,7 +31,7 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-- `OtlpExporter::from_env` reads the `OTEL_EXPORTER_OTLP_*` variables over your defaults
+- `OtlpExporter::from_variables` reads `OTEL_EXPORTER_OTLP_*` where `Destinations` states nothing, and takes `std::env::vars_os()`
 - Exports retry what the receiver marks as retryable until their timeout
 - `Destinations::limits` holds the largest request, 64 MiB unless stated, and the largest reply, 4 MiB unless stated
 

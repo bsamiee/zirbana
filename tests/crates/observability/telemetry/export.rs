@@ -68,6 +68,29 @@ async fn exporter_preserves_the_request_and_distinguishes_collector_receipts() -
 }
 
 #[tokio::test]
+async fn a_stated_destination_wins_over_the_collector_of_the_environment() -> Result<(), Box<dyn Error>> {
+    let [stated, inherited] = [(); 2].map(|()| Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other));
+    let (stated, inherited) = (stated?, inherited?);
+    let environment = format!("http://{}", inherited.server_addr());
+    let variables = [("OTEL_EXPORTER_OTLP_ENDPOINT", environment.as_str()), ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", environment.as_str()), ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=token")];
+    let variables = variables.map(|(name, value)| (name.into(), value.into()));
+    let configured = Destinations::from(Destination { endpoint: format!("http://{}", stated.server_addr()).parse()?, protocol: None });
+    let batch = Batch::Metrics(gauge("cart", [(1, 5)]));
+    for (destinations, receiver, path) in [(configured, stated, "/v1/metrics"), (Destinations::default(), inherited, "/")] {
+        let peer = tokio::task::spawn_blocking(move || {
+            let exchange = receiver.recv_timeout(DEADLINE)?.ok_or_else(|| io::Error::other("the export went to another collector"))?;
+            let sent = (exchange.url().to_owned(), request_header(&exchange, "Authorization"));
+            exchange.respond(Response::empty(200))?;
+            Ok::<_, io::Error>(sent)
+        });
+        let delivered = OtlpExporter::from_variables(&destinations, variables.clone())?.send(&batch).await;
+        assert_eq!(peer.await??, (path.to_owned(), Some("token".to_owned())));
+        assert_eq!(delivered?, Delivery::Accepted { warning: None });
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_export_past_a_stated_limit_is_refused_before_it_is_sent_or_read() -> Result<(), Box<dyn Error>> {
     let server = Server::http((Ipv4Addr::LOCALHOST, 0)).map_err(io::Error::other)?;
     let destination = Destination { endpoint: format!("http://{}", server.server_addr()).parse()?, protocol: None };

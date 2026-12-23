@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::{env, process};
 
@@ -20,7 +20,7 @@ use crate::accounts::credentials::is_app_variable;
 use crate::development::cleanup::collect_if_due;
 use crate::host::{Host, Run, processors};
 use crate::development::{Session, started};
-use crate::observation::telemetry::Instrumentation;
+use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
 use crate::plan::local_resources;
 use crate::{Cancel, DeploymentError, Operation};
 
@@ -62,16 +62,17 @@ async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &H
         settings: document.telemetry.as_ref(),
     };
     let mut spawned = Command::new(program);
-    env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name)).for_each(|name| {
+    let exports = |name: &OsStr| name.as_encoded_bytes().starts_with(EXPORT_PREFIX.as_bytes());
+    env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name) || exports(name)).for_each(|name| {
         spawned.env_remove(name);
     });
     spawned
         .args(arguments)
         .current_dir(&host.root)
         .env("PATH", &host.path)
+        .envs(observed.variables(&app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
         .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
-        .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())))
-        .envs(observed.variables(&app.source).into_iter().filter(|(name, _)| env::var_os(name).is_none()));
+        .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
     Ok((spawned, holding))
 }
 

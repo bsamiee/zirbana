@@ -30,7 +30,8 @@ fn exec(root: &Project, app: &str, command: &[&OsStr], secret: Option<&OsStr>) -
         .env("ZIRBANA_APP_WORKER__STRIPE_KEY", "unrelated")
         .env_remove(INPUT)
         .env_remove("OTEL_SERVICE_NAME")
-        .env_remove("OTEL_EXPORTER_OTLP_PROTOCOL")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://host-collector.example:4318")
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
         .env_remove("OTEL_NODE_RESOURCE_DETECTORS")
         .envs(secret.map(|value| (INPUT, value)));
     command_line
@@ -162,11 +163,11 @@ fn exec_binds_only_the_selected_apps_settings_and_keeps_bytes() -> io::Result<()
     let root = Project::new(DEFINITION)?;
     let script = concat!(
         "printf '%s\\n' \"$ZIRBANA_LOG_LEVEL\" \"$ZIRBANA_STRIPE_KEY\" \"$OTEL_SERVICE_NAME\" ",
-        "\"$OTEL_EXPORTER_OTLP_PROTOCOL\" \"$OTEL_NODE_RESOURCE_DETECTORS\" ",
+        "\"$OTEL_EXPORTER_OTLP_PROTOCOL\" \"$OTEL_NODE_RESOURCE_DETECTORS\" \"${OTEL_EXPORTER_OTLP_ENDPOINT-unset}\" ",
         "\"${ZIRBANA_APP_WEB__STRIPE_KEY-unset}\" \"${ZIRBANA_APP_WORKER__STRIPE_KEY-unset}\""
     );
     let output = Process::captured(&mut exec(&root, "web", &["/bin/sh", "-c", script].map(OsStr::new), Some(OsStr::from_bytes(value))))?;
-    let expected = [b"info\n".as_slice(), value, b"\nweb\nhttp/protobuf\nenv,host,os,process\nunset\nunset\n"].concat();
+    let expected = [b"info\n".as_slice(), value, b"\nweb\nhttp/protobuf\nenv,host,os,process\nunset\nunset\nunset\n"].concat();
     assert_eq!((output.status.code(), output.stdout, output.stderr), (Some(0), expected, Vec::new()), "setting, raw value, telemetry, and absence of input variables");
     Ok(())
 }

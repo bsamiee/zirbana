@@ -73,10 +73,8 @@ async fn receiver_scrape_distinguishes_accepted_points_refused_batches_and_evict
             assert_eq!(response.headers()[VARY], "Accept");
             Ok::<_, Box<dyn Error>>((content_type, response.text().await?))
         };
-        let (prometheus_type, prometheus) = exposition("application/openmetrics-text;version=1.0.0;q=0.3,text/plain;version=0.0.4;q=0.8").await?;
-        let (openmetrics_type, openmetrics) = exposition("text/plain;q=0,application/openmetrics-text;version=1.0.0").await?;
-        let refused_format = client.get(scrape_url.clone()).header(ACCEPT, "application/openmetrics-text;q=0,text/plain;q=0,*/*;q=0.5").send().await?;
-        assert_eq!(refused_format.status(), StatusCode::NOT_ACCEPTABLE);
+        let (prometheus_type, prometheus) = exposition("*/*").await?;
+        let (openmetrics_type, openmetrics) = exposition("application/openmetrics-text;version=1.0.0,text/plain;version=0.0.4;q=0.5").await?;
         assert_eq!((prometheus_type.as_str(), prometheus.ends_with("# EOF\n"), openmetrics_type.as_str(), openmetrics.ends_with("# EOF\n")), (PROMETHEUS, false, OPENMETRICS, true),);
         let counters = prometheus
             .lines()

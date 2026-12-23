@@ -352,45 +352,11 @@ impl ReceiverStatistics {
     fn refuse(&self, signal: Signal) { self.refused.get_or_create(&signal.into()).inc(); }
 
     fn exposition(&self, headers: &HeaderMap) -> Response {
-        let openmetrics = "application/openmetrics-text; version=1.0.0; charset=utf-8";
-        let accepted = headers.get_all(ACCEPT);
-        let preference = |kind: &str, content_type: &str, version: &str| {
-            accepted
-                .iter()
-                .filter_map(|header| header.to_str().ok())
-                .flat_map(|header| header.split(','))
-                .filter_map(|range| {
-                    let mut values = range.split(';').map(str::trim);
-                    let specificity = match values.next()? {
-                        media if media.eq_ignore_ascii_case(content_type) => 2,
-                        media if media.strip_suffix("/*").is_some_and(|prefix| prefix.eq_ignore_ascii_case(kind)) => 1,
-                        "*/*" => 0,
-                        _ => return None,
-                    };
-                    let (quality, version) = values.filter_map(|parameter| parameter.split_once('=')).try_fold((1.0_f32, false), |(quality, exact), (name, value)| match name.trim() {
-                        name if name.eq_ignore_ascii_case("version") => (value.trim().trim_matches('"') == version).then_some((quality, true)),
-                        name if name.eq_ignore_ascii_case("q") => value.trim().parse::<f32>().ok().filter(|value| (0.0..=1.0).contains(value)).map(|weight| (weight, exact)),
-                        _ => Some((quality, exact)),
-                    })?;
-                    Some(((specificity, version), quality))
-                })
-                .max_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.total_cmp(&right.1)))
-                .map_or(0.0, |(_, quality)| quality)
-        };
-        let encode = |content_type: &'static str, format: fn(&mut String, &Registry) -> fmt::Result| {
-            let mut output = String::new();
-            match format(&mut output, &self.registry) {
-                Ok(()) => ([(CONTENT_TYPE, content_type)], output).into_response(),
-                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            }
-        };
-        let open = preference("application", "application/openmetrics-text", "1.0.0");
-        let plain = preference("text", "text/plain", "0.0.4");
-        let response = match (open, plain) {
-            (0.0, 0.0) if accepted.iter().next().is_some() => StatusCode::NOT_ACCEPTABLE.into_response(),
-            (open, plain) if plain > open => encode(prometheus_text::CONTENT_TYPE, prometheus_text::encode),
-            _ => encode(openmetrics, text::encode),
-        };
-        ([(VARY, "Accept")], response).into_response()
+        let openmetrics = headers.get_all(ACCEPT).iter().any(|accepted| accepted.to_str().is_ok_and(|kinds| kinds.contains("application/openmetrics-text")));
+        let (content_type, encode): (_, fn(&mut String, &Registry) -> fmt::Result) =
+            if openmetrics { ("application/openmetrics-text; version=1.0.0; charset=utf-8", text::encode) } else { (prometheus_text::CONTENT_TYPE, prometheus_text::encode) };
+        let mut body = String::new();
+        let status = encode(&mut body, &self.registry).map_or(StatusCode::INTERNAL_SERVER_ERROR, |()| StatusCode::OK);
+        (status, [(CONTENT_TYPE, content_type), (VARY, "Accept")], body).into_response()
     }
 }

@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::env;
 
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, SERVICE_INSTANCE_ID, SERVICE_NAMESPACE, SERVICE_VERSION};
 use percent_encoding::{CONTROLS, utf8_percent_encode};
@@ -10,7 +11,7 @@ use zirbana::telemetry::{OtlpProtocol, Telemetry};
 use zirbana_telemetry::export::{DeliveryError, Destination, Destinations, MessageLimits, Protocol};
 use zirbana_telemetry::{OtlpExporter, Signal};
 
-pub fn exporter(settings: Option<&Telemetry>) -> Result<OtlpExporter, DeliveryError> { OtlpExporter::from_env(&destinations(settings)) }
+pub fn exporter(settings: Option<&Telemetry>) -> Result<OtlpExporter, DeliveryError> { OtlpExporter::from_variables(&destinations(settings), env::vars_os()) }
 
 fn destinations(settings: Option<&Telemetry>) -> Destinations {
     let destination = |url: &Endpoint, transport: Option<OtlpProtocol>| Destination {
@@ -33,6 +34,7 @@ fn destinations(settings: Option<&Telemetry>) -> Destinations {
 }
 
 pub(crate) const APPLICATION: &str = "zirbana.application";
+pub(crate) const EXPORT_PREFIX: &str = "OTEL_EXPORTER_OTLP_";
 pub const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
 
 // --- [INSTRUMENTATION] ------------------------------------------------------------------

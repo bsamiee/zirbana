@@ -3,7 +3,6 @@ use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -178,11 +177,17 @@ impl From<&Destinations> for Variables {
 }
 
 impl Variables {
-    fn extend_from_env(&mut self) {
-        self.0.extend(env::vars_os().filter_map(|(name, value)| {
+    fn over(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        let is_stated = destinations.base.is_some();
+        let Self(mut stated) = Self::from(destinations);
+        stated.retain(|name, _| is_stated || name != "OTEL_EXPORTER_OTLP_PROTOCOL");
+        let given = variables.into_iter().filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
-            (name.starts_with("OTEL_EXPORTER_OTLP_") && !value.is_empty()).then_some((name, value))
-        }));
+            let setting = name.strip_prefix("OTEL_EXPORTER_OTLP_").filter(|_| !value.is_empty())?;
+            let is_destination = ["ENDPOINT", "PROTOCOL", "INSECURE"].into_iter().any(|key| setting.ends_with(key));
+            (!is_stated || !is_destination).then_some((name, value))
+        });
+        Self(given.chain(stated).collect())
     }
 
     fn is_scoped(&self, signal: Signal, key: &str) -> bool { self.0.contains_key(&scoped(signal, key)) }
@@ -265,11 +270,10 @@ impl OtlpExporter {
         Self { client, variables: Variables::from(destinations), headers, timeout, limits: destinations.limits, routes: Arc::default() }
     }
 
-    pub fn from_env(default: &Destinations) -> Result<Self, DeliveryError> {
+    pub fn from_variables(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
         let agent = (USER_AGENT, HeaderValue::from_static(concat!(env!("CARGO_PKG_NAME"), "-rust/", env!("CARGO_PKG_VERSION"))));
-        let mut exporter = Self::new(connect(None, None)?, default, HeaderMap::from_iter([agent]), Duration::from_secs(10));
-        exporter.variables.extend_from_env();
-        Ok(exporter)
+        let exporter = Self::new(connect(None, None)?, destinations, HeaderMap::from_iter([agent]), Duration::from_secs(10));
+        Ok(Self { variables: Variables::over(destinations, variables), ..exporter })
     }
 
     pub async fn send(&self, batch: &Batch) -> Result<Delivery, DeliveryError> {
