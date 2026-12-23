@@ -320,7 +320,7 @@ pub(super) enum Job<R, L> {
     Release { id: Option<Id<'static>>, handle: Handle, resource: L },
 }
 
-pub(super) enum Completed<L, V, E> {
+pub(super) enum Completion<L, V, E> {
     Acquired { id: Id<'static>, handle: Handle, ttl: Option<Duration>, result: Option<Result<(L, V), E>> },
     Released { id: Option<Id<'static>>, handle: Handle, resource: L, result: Result<(), E> },
 }
@@ -405,13 +405,13 @@ impl<R, L> ExclusiveLeases<R, L> {
 
     pub(super) fn completed<V: Serialize, E: core::error::Error>(
         &mut self,
-        completed: Completed<L, V, E>,
+        completed: Completion<L, V, E>,
         phase: Phase,
         limit: NonZero<usize>,
         failed_requests: &mut Vec<(Id<'static>, E)>,
     ) -> Result<Option<Bytes>, LeaseError> {
         match completed {
-            Completed::Acquired { id, handle, ttl, result } => {
+            Completion::Acquired { id, handle, ttl, result } => {
                 let cancelled = self.requests.remove(&id).flatten().is_some_and(|token| token.is_cancelled());
                 match result {
                     Some(Ok((resource, values))) => {
@@ -442,7 +442,7 @@ impl<R, L> ExclusiveLeases<R, L> {
                     Some(Err(_)) | None => protocol::refusal(&id, &cancelled_reply(), limit).map(Some),
                 }
             }
-            Completed::Released { id, handle, resource, result } => {
+            Completion::Released { id, handle, resource, result } => {
                 if let Some(id) = &id {
                     self.requests.remove(id);
                 }

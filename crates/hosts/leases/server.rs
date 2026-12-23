@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 mod connections;
 mod table;
 
-use self::table::{Completed, ExclusiveLease, ExclusiveLeases, Job, Phase, SharedLeases};
+use self::table::{Completion, ExclusiveLease, ExclusiveLeases, Job, Phase, SharedLeases};
 use crate::client::{Handle, LeaseRequest};
 use crate::protocol::{self, Channel, Step};
 use crate::{LeaseError, LeaseKey, LeaseState};
@@ -140,14 +140,14 @@ impl Exclusive {
                         work.push(Either::Left(async move {
                             let ttl = request.ttl_ms.map(|ms| Duration::from_millis(ms.get()));
                             let result = if cancel.is_cancelled() { None } else { Some(acquire(request, cancel).await) };
-                            Completed::Acquired { id, handle, ttl, result }
+                            Completion::Acquired { id, handle, ttl, result }
                         }));
                     }
                     Some(Job::Release { id, handle, mut resource }) => {
                         let release = &release;
                         work.push(Either::Right(async move {
                             let result = release(&mut resource).await;
-                            Completed::Released { id, handle, resource, result }
+                            Completion::Released { id, handle, resource, result }
                         }));
                     }
                     None => break,

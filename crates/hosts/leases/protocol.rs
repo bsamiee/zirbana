@@ -164,13 +164,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Channel<T> {
     }
 }
 
-pub(crate) struct Undecoded {
+pub(crate) struct DecodeFailure {
     path: String,
     source: serde_json::Error,
 }
 
-impl From<Undecoded> for LeaseError {
-    fn from(Undecoded { path, source }: Undecoded) -> Self { Self::Protocol { found: format!("a message that does not decode at `{path}`"), source: Some(source) } }
+impl From<DecodeFailure> for LeaseError {
+    fn from(DecodeFailure { path, source }: DecodeFailure) -> Self { Self::Protocol { found: format!("a message that does not decode at `{path}`"), source: Some(source) } }
 }
 
 pub(crate) enum Incoming<'line> {
@@ -257,7 +257,7 @@ pub(crate) fn parse_refusal(error: &LeaseError) -> ErrorObjectOwned {
 
 pub(crate) fn incoming(line: &str) -> Result<Incoming<'_>, (Id<'static>, ErrorObjectOwned)> {
     let input = line.as_bytes();
-    let malformed = |Undecoded { source, .. }: &Undecoded| {
+    let malformed = |DecodeFailure { source, .. }: &DecodeFailure| {
         if source.classify() == Category::Data && decode::<serde::de::IgnoredAny>(input).is_ok() {
             let id = decode::<InvalidRequest<'_>>(input).map_or(Id::Null, |request| request.id.into_owned());
             (id, ErrorCode::InvalidRequest.into())
@@ -291,7 +291,7 @@ pub(crate) fn incoming(line: &str) -> Result<Incoming<'_>, (Id<'static>, ErrorOb
     })
 }
 
-pub(crate) fn fields<R: DeserializeOwned>(raw: Option<&RawValue>) -> Result<R, ErrorObjectOwned> { params(raw, |bytes| decode(bytes).map_err(|Undecoded { path, .. }| path)) }
+pub(crate) fn fields<R: DeserializeOwned>(raw: Option<&RawValue>) -> Result<R, ErrorObjectOwned> { params(raw, |bytes| decode(bytes).map_err(|DecodeFailure { path, .. }| path)) }
 
 pub(crate) fn params<'params, R>(raw: Option<&'params RawValue>, reader: impl FnOnce(&'params [u8]) -> Result<R, String>) -> Result<R, ErrorObjectOwned> {
     match raw.map(RawValue::get).filter(|text| text.trim_start().starts_with('{')) {
@@ -300,9 +300,9 @@ pub(crate) fn params<'params, R>(raw: Option<&'params RawValue>, reader: impl Fn
     }
 }
 
-pub(crate) fn decode<'input, R: Deserialize<'input>>(bytes: &'input [u8]) -> Result<R, Undecoded> {
+pub(crate) fn decode<'input, R: Deserialize<'input>>(bytes: &'input [u8]) -> Result<R, DecodeFailure> {
     let mut input = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut input).map_err(|error| Undecoded { path: error.path().to_string(), source: error.into_inner() })?;
-    input.end().map_err(|source| Undecoded { path: ".".to_owned(), source })?;
+    let value = serde_path_to_error::deserialize(&mut input).map_err(|error| DecodeFailure { path: error.path().to_string(), source: error.into_inner() })?;
+    input.end().map_err(|source| DecodeFailure { path: ".".to_owned(), source })?;
     Ok(value)
 }
