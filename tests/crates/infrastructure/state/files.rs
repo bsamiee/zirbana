@@ -18,7 +18,7 @@ use zirbana_state::record::{CredentialRequest, Lost, Record, draw_secrets};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const FULL: &str = include_str!("../fixtures/store/full.json");
+const FULL: &str = include_str!("full.json");
 
 // --- [ERRORS] --------------------------------------------------------------------------
 

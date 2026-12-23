@@ -14,6 +14,10 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
 
+[[test]]
+name = "state"
+path = "../../../tests/crates/infrastructure/state/main.rs"
+
 [dependencies]
 age.workspace = true
 aws-sdk-s3 = { workspace = true, features = ["http-1x"] }
@@ -43,6 +47,16 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana.workspace = true
 zirbana-filesystem.workspace = true
 zirbana-placement.workspace = true
+
+[dev-dependencies]
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
+base64.workspace = true
+proptest.workspace = true
+rand = { workspace = true, features = ["std_rng"] }
+rstest.workspace = true
+tempfile.workspace = true
+tiny_http.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true
