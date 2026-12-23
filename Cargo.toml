@@ -481,9 +481,6 @@ incremental = false
 opt-level = 1
 debug = false
 
-[profile.dev.package.zirbana-deployment]
-opt-level = 1
-
 [profile.release]
 lto = "thin"
 
