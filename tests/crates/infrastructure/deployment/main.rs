@@ -16,8 +16,9 @@ use secrecy::{ExposeSecret, SecretString};
 use zirbana::decoding::read;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
-use zirbana_deployment::RecordError;
+use zirbana::project::Document;
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
+use zirbana_deployment::{DeploymentError, RecordError, site_configuration};
 use zirbana_placement::catalog::Generated;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -272,4 +273,27 @@ Ok(())
             }
         }
     }
+}
+
+// --- [PUBLISHED_CONFIGURATION]
+
+#[test]
+fn a_file_server_publishes_no_password_and_refuses_a_secret_setting() -> Result<(), Box<dyn core::error::Error>> {
+    let declared = |settings: &str| {
+        let text = format!(
+            r#"{{"schema":"{}","backend":"tools","apps":[{{"id":"app:docs","source":{{"files":{{"folder":"public"}}}},"needs":{{"db":{{"postgres":{{}}}}}},"settings":{{{settings}}}}}]}}"#,
+            env!("CARGO_PKG_VERSION")
+        );
+        read::<Document>(text.as_bytes())
+    };
+    let values = || Ok::<_, InvalidValue>([("ZIRBANA_DB_HOST".parse()?, "db.internal".into()), ("ZIRBANA_DB_PASSWORD".parse()?, ONE.into()), ("ZIRBANA_DB_URL".parse()?, ONE.into())]);
+    let open = declared(r#""title":{"setting":"public website"}"#)?;
+    let app = open.apps.first().ok_or("the docs app")?;
+    let published = read::<BTreeMap<String, String>>(&site_configuration(app, None, values()?)?)?;
+    assert_eq!(published, BTreeMap::from([("ZIRBANA_DB_HOST".to_owned(), "db.internal".to_owned()), ("ZIRBANA_TITLE".to_owned(), "public website".to_owned())]));
+
+    let closed = declared(r#""privateKey":"secret""#)?;
+    let app = closed.apps.first().ok_or("the docs app")?;
+    assert_matches!(site_configuration(app, None, values()?), Err(DeploymentError::AppOption { app, .. }) if app.as_ref() == "docs");
+    Ok(())
 }

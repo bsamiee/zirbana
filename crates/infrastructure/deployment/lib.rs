@@ -35,6 +35,7 @@ mod storage;
 pub mod worker;
 
 pub use application::LaunchFailure;
+pub use application::configuration::site_configuration;
 pub use application::process::Launch;
 pub use definition::languages::Language;
 pub use definition::packages::PackageError;
