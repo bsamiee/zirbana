@@ -1,11 +1,10 @@
 #[cfg(feature = "opentelemetry")]
 mod metrics;
 
-use core::error::Error;
 use core::fmt;
-use core::iter::successors;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::error::Report;
 
 use bollard::Docker;
 use bollard::models::{ContainerBlkioStatEntry, ContainerInspectResponse, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum};
@@ -221,7 +220,7 @@ impl fmt::Display for Observation {
                 write!(f, "{}{}", fact(" · network ", held.network_mode.as_ref(), ""), fact(" · limit ", held.cpu_limit, " CPUs"))?;
                 writeln!(f, "{}{}", fact(" · limit ", held.memory_limit_bytes, " B"), fact(" · limit ", held.task_limit, " tasks"))
             }
-            Err(error) => writeln!(f, "  Container inspection failed: {}", causes(error)),
+            Err(error) => writeln!(f, "  Container inspection failed: {}", Report::new(error)),
         }?;
         match &self.sample {
             Ok(Some(sample)) => {
@@ -239,7 +238,7 @@ impl fmt::Display for Observation {
                 })
             }
             Ok(None) => Ok(()),
-            Err(error) => writeln!(f, "  Container sample failed: {}", causes(error)),
+            Err(error) => writeln!(f, "  Container sample failed: {}", Report::new(error)),
         }
     }
 }
@@ -251,8 +250,6 @@ fn fact<T: fmt::Display>(before: &str, value: Option<T>, after: &str) -> impl fm
 fn outcome<T: Serialize, S: Serializer>(outcome: &Result<T, SampleError>, serializer: S) -> Result<S::Ok, S::Error> {
     match outcome {
         Ok(value) => value.serialize(serializer),
-        Err(error) => serializer.collect_map([("error", causes(error))]),
+        Err(error) => serializer.collect_map([("error", Report::new(error).to_string())]),
     }
 }
-
-fn causes(error: &(dyn Error + 'static)) -> String { successors(Some(error), |&cause| cause.source()).map(ToString::to_string).collect::<Vec<_>>().join(": ") }

@@ -1,4 +1,3 @@
-use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
@@ -7,20 +6,11 @@ use std::path::PathBuf;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{code}: {message}{}", data.as_ref().map_or_default(|details| format!(" ({details})")))]
 pub struct Refusal {
     pub code: i32,
     pub message: String,
     pub data: Option<String>,
-}
-
-impl fmt::Display for Refusal {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { code, message, data } = self;
-        match data {
-            Some(details) => write!(output, "{code}: {message} ({details})"),
-            None => write!(output, "{code}: {message}"),
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]

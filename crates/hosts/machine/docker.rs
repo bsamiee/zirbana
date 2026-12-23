@@ -1,8 +1,8 @@
-use core::fmt;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::Command;
 
+use itertools::Itertools;
 use semver::Version;
 use zirbana_filesystem::Download;
 
@@ -145,7 +145,7 @@ impl Installation {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("could not {change} Docker{}", completed_summary(completed))]
+#[error("could not {change} Docker{}", if completed.is_empty() { String::new() } else { format!(" (completed {})", completed.iter().format(", ")) })]
 pub struct PreparationError {
     pub change: Change,
     pub completed: Vec<Change>,
@@ -208,15 +208,4 @@ pub fn with_group(group: &str, path: Option<&OsStr>, invocation: impl IntoIterat
     let mut command = Command::new("sg");
     command.args([group, "-c", &format!("exec /bin/sh -c 'eval \"${LINE}\"'")]).env(LINE, OsString::from_vec(line));
     Ok(command)
-}
-
-fn completed_summary(completed: &[Change]) -> impl fmt::Display {
-    fmt::from_fn(move |out| match completed {
-        [] => Ok(()),
-        [first, more @ ..] => {
-            write!(out, " (completed {first}")?;
-            more.iter().try_for_each(|step| write!(out, ", {step}"))?;
-            out.write_str(")")
-        }
-    })
 }

@@ -1,4 +1,4 @@
-#![feature(default_field_values)]
+#![feature(default_field_values, error_reporter)]
 
 mod activity;
 pub mod client;

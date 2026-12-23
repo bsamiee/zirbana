@@ -1,6 +1,7 @@
 use core::fmt;
 use core::net::AddrParseError;
 use core::num::NonZero;
+use std::error::Report;
 use std::io;
 use std::path::PathBuf;
 
@@ -124,7 +125,7 @@ pub enum DockerError {
     ImageMissing { digest: Digest },
     #[error("Docker could not transfer image {digest}")]
     Transfer { digest: Digest, source: Error },
-    #[error("cleanup also failed: {}", report(cleanup.as_ref()))]
+    #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
     Cleanup {
         #[source]
         failure: Box<Self>,
@@ -184,11 +185,4 @@ pub(crate) fn all(failures: Vec<DockerError>) -> Result<(), NEVec<DockerError>> 
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, DockerError> {
     serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|source| DockerError::Decode { subject: subject.to_owned(), source })
-}
-
-fn report(error: &DockerError) -> impl fmt::Display {
-    fmt::from_fn(move |out| {
-        write!(out, "{error}")?;
-        core::iter::successors(core::error::Error::source(error), |cause| cause.source()).try_for_each(|cause| write!(out, ": {cause}"))
-    })
 }

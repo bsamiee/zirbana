@@ -15,7 +15,7 @@ use crate::service::{File, FileKind, Restart, Scope, Service, ServiceId, Start};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_with::skip_serializing_none]
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct PropertyList<'job> {
     environment_variables: Option<BTreeMap<&'job str, &'job str>>,
@@ -45,23 +45,13 @@ impl<'job> PropertyList<'job> {
             Scope::System => &["System"],
         };
         Self {
-            environment_variables: None,
-            exit_time_out: None,
-            hard_resource_limits: None,
-            keep_alive: None,
             label: name,
             limit_load_to_session_type: sessions,
-            low_priority_io: None,
-            nice: None,
             program_arguments: iter::chain([program], arguments.iter().map(String::as_str)).collect(),
             run_at_load: true,
-            soft_resource_limits: None,
             standard_error_path: log,
             standard_out_path: log,
-            start_calendar_interval: None,
-            start_interval: None,
-            user_name: None,
-            working_directory: None,
+            ..Self::default()
         }
     }
 
