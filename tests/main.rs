@@ -12,4 +12,5 @@ mod plan;
 mod resources;
 #[path = "crates/infrastructure/placement/solutions.rs"]
 mod solutions;
+mod supervisor;
 mod tend;
