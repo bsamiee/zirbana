@@ -1,5 +1,3 @@
-#![feature(error_reporter)]
-
 mod errors;
 mod launchd;
 mod logs;

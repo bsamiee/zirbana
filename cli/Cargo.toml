@@ -83,8 +83,6 @@ bollard.workspace = true
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
 hex.workspace = true
-hyper.workspace = true
-hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 jsonrpsee-types.workspace = true
 microlp.workspace = true
 nodejs-semver.workspace = true
@@ -106,10 +104,8 @@ rustix.workspace = true
 schemars.workspace = true
 semver.workspace = true
 serde_path_to_error.workspace = true
-serde_with.workspace = true
 shlex.workspace = true
 sqlx.workspace = true
-sysinfo.workspace = true
 tempfile.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
@@ -129,6 +125,7 @@ zirbana-placement.workspace = true
 zirbana-postgres.workspace = true
 zirbana-reverse-proxy.workspace = true
 zirbana-ssh.workspace = true
+zirbana-ssh-tests.workspace = true
 zirbana-telemetry = { workspace = true, features = ["prometheus"] }
 zirbana-valkey.workspace = true
 

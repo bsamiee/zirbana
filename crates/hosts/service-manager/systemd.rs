@@ -111,7 +111,6 @@ pub(crate) async fn resume(manager: &ServiceManager, ServiceId { name, scope }: 
 pub(crate) async fn control(manager: &ServiceManager, ServiceId { name, scope }: &ServiceId, action: Control) -> Result<(), ServiceError> {
     let unit = format!("{name}.service");
     if matches!(action, Control::Start | Control::Restart) {
-        OptionFuture::from((*scope == Scope::User).then(|| manager::ensure_linger(manager))).await.transpose()?;
         reset(manager, *scope, &unit, action == Control::Restart).await?;
     }
     let signal = match action {

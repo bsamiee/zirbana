@@ -1,0 +1,30 @@
+[package]
+name = "zirbana-ssh-tests"
+version.workspace = true
+edition.workspace = true
+description = "SSH server answering the hosts suites"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "ssh"
+path = "main.rs"
+
+[dependencies]
+rand = { workspace = true, features = ["sys_rng"] }
+russh.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+zirbana-ssh.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+rustix.workspace = true
+zirbana-terminal.workspace = true
+
+[lints]
+workspace = true

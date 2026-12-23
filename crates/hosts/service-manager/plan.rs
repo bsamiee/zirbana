@@ -10,7 +10,7 @@ use petgraph::graphmap::DiGraphMap;
 use crate::errors::{Field, ServiceError};
 use crate::manager::{Manager, ServiceManager};
 use crate::readiness::Readiness;
-use crate::service::{File, FileKind, Restart, Scope, Service, ServiceId, Start, grouped};
+use crate::service::{Attempts, File, FileKind, Limits, Restart, Scope, Service, ServiceId, Signal, Start, Stop, grouped};
 use crate::status::{ActiveState, Observation, ProcessState, ServiceStatus};
 use crate::{launchd, systemd};
 
@@ -35,14 +35,6 @@ pub struct Change {
 }
 
 impl Change {
-    #[must_use]
-    pub(crate) fn as_restart(&self, service: &ServiceId) -> Self {
-        match &self.action {
-            Action::Start(files) if self.service == *service => Self { action: Action::Restart(files.clone()), ..self.clone() },
-            _ => self.clone(),
-        }
-    }
-
     pub(crate) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
         match &self.action {
             Action::Start(files) | Action::Restart(files) | Action::Install(files) => Some(Either::Left(files.keys())),
@@ -67,20 +59,12 @@ pub struct Plan {
     pub(crate) interrupted: BTreeSet<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Lingering {
-    Unneeded,
-    Online,
-    Offline { changed: bool },
-}
-
 #[derive(Debug)]
 pub(crate) struct ServiceChange {
     pub(crate) name: String,
     pub(crate) changes: Vec<Change>,
     pub(crate) after: BTreeSet<String>,
     pub(crate) before: BTreeMap<ServiceId, ServiceStatus>,
-    pub(crate) lingering: Lingering,
 }
 
 impl Plan {
@@ -106,7 +90,7 @@ struct Wanted<'service> {
 impl ServiceManager {
     pub fn plan(&self, prefix: &str, services: &[Service], observation: &Observation) -> Result<Plan, NEVec<ServiceError>> {
         let Observation { files: held, services: loaded, digests, offline, interrupted, .. } = observation;
-        let refused = services.iter().filter_map(|service| self.refused(service, observation));
+        let refused = services.iter().flat_map(|service| self.refused(service, observation));
         let duplicates = services.iter().map(|service| &service.id.name).duplicates().map(|name| ServiceError::Duplicate { service: name.clone() });
         let (wanted, failed): (BTreeMap<_, _>, Vec<_>) = services.iter().map(|service| self.files(service).map(|files| (service.id.name.as_str(), Wanted { service, files }))).partition_result();
         NEVec::try_from_vec(refused.chain(failed).chain(duplicates).collect()).map_or(Ok(()), Err)?;
@@ -121,26 +105,19 @@ impl ServiceManager {
             ranks.insert(name, rank);
             ranks
         });
-        let grouping = |name: String, changes: Vec<Change>, after, lingering| {
+        let grouping = |name: String, changes: Vec<Change>, after| {
             let before = changes.iter().filter_map(|change| loaded.get(&change.service).cloned().map(|status| (change.service.clone(), status))).collect();
-            ServiceChange { name, changes, after, before, lingering }
+            ServiceChange { name, changes, after, before }
         };
         let ranked = wanted.into_iter().map(|(name, Wanted { service, files })| {
             let mut changes = removals.remove(name).unwrap_or_default();
             let cleared = changes.iter().any(|change| change.service == service.id);
             let status = loaded.get(&service.id).filter(|_| !cleared);
-            let scope = service.id.scope;
-            let lingers = !matches!(self.machine, zirbana_machine::Machine::Local) && scope == Scope::User && service.start != Start::Manual && !offline.contains(&Scope::System);
-            let running = (lingers || !offline.contains(&scope)).then(|| status.is_some_and(|status| is_loaded(service, status)));
+            let running = (!offline.contains(&service.id.scope)).then(|| status.is_some_and(|status| is_loaded(service, status)));
             let upload = self.upload(service);
             let uploaded = upload.as_ref().is_none_or(|(copy, source)| !cleared && digests.get(source).is_some_and(|stated| digests.get(copy) == Some(stated)));
             let outdated = !uploaded || status.is_some_and(|status| status.needs_reload);
             let differs = outdated || files.iter().any(|(path, file)| held.get(path) != Some(&file.bytes));
-            let lingering = match (lingers, offline.contains(&Scope::User)) {
-                (false, _) => Lingering::Unneeded,
-                (true, false) => Lingering::Online,
-                (true, true) => Lingering::Offline { changed: differs },
-            };
             let action = match (overrides.remove(name), service.start, status.and_then(|status| status.enabled), running) {
                 (Some(paths), ..) => Action::Overridden(paths),
                 (None, Start::Manual, Some(true), _) if !differs => Action::Install(files),
@@ -160,21 +137,37 @@ impl ServiceManager {
             };
             changes.push(Change { service: service.id.clone(), action, upload, readiness });
             let after = graph.neighbors_directed(name, Direction::Incoming).map(str::to_owned).collect();
-            (ranks.get(name).copied().unwrap_or_default(), [grouping(name.to_owned(), changes, after, lingering)])
+            (ranks.get(name).copied().unwrap_or_default(), [grouping(name.to_owned(), changes, after)])
         });
         let stages = grouped::<_, _, Vec<_>>(ranked).into_values().collect::<Vec<_>>();
-        let retired = removals.into_iter().map(|(name, changes)| grouping(name, changes, BTreeSet::new(), Lingering::Unneeded)).collect::<Vec<_>>();
+        let retired = removals.into_iter().map(|(name, changes)| grouping(name, changes, BTreeSet::new())).collect::<Vec<_>>();
         Ok(Plan { stages: core::iter::once(retired).chain(stages).filter(|stage| !stage.is_empty()).collect(), interrupted: interrupted.clone() })
     }
 
-    fn refused(&self, service: &Service, observation: &Observation) -> Option<ServiceError> {
-        let guarded = |folder: &Path| ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name)));
-        match (self.manager, service.id.scope, service.limits.open_files, observation.open_file_limit) {
-            (Manager::Launchd, ..) if let Some(folder) = service.working_directory.as_deref().filter(|folder| guarded(folder)) =>
-                Some(self.unsupported(&service.id.name, Field::WorkingDirectory, folder.display().to_string())),
-            (Manager::Systemd, Scope::User, Some(files), Some(limit)) if u64::from(files.get()) > limit => Some(self.unsupported(&service.id.name, Field::OpenFiles, files.to_string())),
-            _ => None,
-        }
+    fn refused(&self, service: &Service, observation: &Observation) -> impl Iterator<Item = ServiceError> {
+        let Service { working_directory, limits: Limits { memory, cpus, open_files }, after, attempts, readiness, stop: Stop { signal, .. }, .. } = service;
+        let stated = match self.manager {
+            Manager::Launchd => {
+                let guarded = working_directory.as_deref().filter(|folder| ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name))));
+                vec![
+                    guarded.map(|folder| (Field::WorkingDirectory, folder.display().to_string())),
+                    memory.map(|bytes| (Field::Memory, bytes.to_string())),
+                    cpus.map(|count| (Field::Cpus, count.to_string())),
+                    (!after.is_empty()).then(|| (Field::After, after.iter().join(", "))),
+                    match attempts {
+                        Attempts::Unlimited => None,
+                        Attempts::Count(count) => Some((Field::Attempts, count.to_string())),
+                    },
+                    matches!(readiness, Some(Readiness::Notify { .. })).then(|| (Field::Readiness, "notify".to_owned())),
+                    signal.filter(|signal| *signal != Signal::Term).map(|signal| (Field::StopSignal, format!("SIG{signal}"))),
+                ]
+            }
+            Manager::Systemd => {
+                let limit = observation.open_file_limit.filter(|_| service.id.scope == Scope::User);
+                vec![open_files.filter(|files| limit.is_some_and(|limit| u64::from(files.get()) > limit)).map(|files| (Field::OpenFiles, files.to_string()))]
+            }
+        };
+        stated.into_iter().flatten().map(|(field, found)| self.unsupported(&service.id.name, field, found))
     }
 
     fn owner(&self, prefix: &str, path: &Path) -> Option<(ServiceId, FileKind)> {

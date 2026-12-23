@@ -132,7 +132,10 @@ impl Networks {
 
     pub async fn delete(&self, expected: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         match self.read(Lookup::Owner(owner)).await? {
-            Some(current) if self.is_unchanged(&current, expected) => dispatch!(self, networks => networks.delete(&current, request).await),
+            Some(current) if self.is_unchanged(&current, expected) => match self.disable_internet_access(&current, owner, request).await? {
+                Some(operation) => Ok(Some(operation)),
+                None => dispatch!(self, networks => networks.delete(&current, request).await),
+            },
             Some(_) => Err(ProviderError::configuration(self.provider(), owner, "the network's identity, prefixes or revision changed")),
             None => Ok(None),
         }
@@ -152,6 +155,8 @@ impl Networks {
         match self.read_subnet(spec, Lookup::Owner(owner)).await? {
             Some(current) if self.is_unchanged(&current, expected) => dispatch!(self, networks => networks.delete_subnet(spec, &current, request).await),
             Some(_) => Err(ProviderError::configuration(self.provider(), owner, "the subnet's identity, prefix or revision changed")),
+            #[cfg(feature = "azure")]
+            None if let Self::Azure(networks) = self => networks.untag_subnet(&spec.parent.id, owner).await.map(|()| None),
             None => Ok(None),
         }
     }

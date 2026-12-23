@@ -23,7 +23,7 @@ pub struct Host(Cow<'static, str>);
 
 impl Host {
     pub const DOCKER_HUB: Self = Self(Cow::Borrowed("docker.io"));
-    pub const GOOGLE_MIRROR: Self = Self(Cow::Borrowed("mirror.gcr.io"));
+    pub(crate) const GOOGLE_MIRROR: Self = Self(Cow::Borrowed("mirror.gcr.io"));
 }
 
 impl From<&Reference> for Host {

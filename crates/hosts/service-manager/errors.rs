@@ -1,6 +1,5 @@
 use core::fmt;
 use core::time::Duration;
-use std::error::Report;
 use std::io;
 use std::path::PathBuf;
 
@@ -18,22 +17,28 @@ use crate::service::ServiceId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Field {
-    #[display("name")]
-    Name,
-    #[display("path")]
-    Path,
     #[display("text")]
     Text,
     #[display("working directory")]
     WorkingDirectory,
+    #[display("memory limit")]
+    Memory,
+    #[display("CPU limit")]
+    Cpus,
     #[display("open file limit")]
     OpenFiles,
+    #[display("start order")]
+    After,
+    #[display("restart attempts")]
+    Attempts,
+    #[display("readiness protocol")]
+    Readiness,
+    #[display("stop signal")]
+    StopSignal,
     #[display("schedule")]
     Schedule,
     #[display("time zone")]
     TimeZone,
-    #[display("interval")]
-    Interval,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,16 +57,12 @@ pub enum ServiceError {
     Duplicate { service: String },
     #[error("`{service}` waits on failed services {}", .dependencies.iter().format(", "))]
     FailedDependencies { service: String, dependencies: NEVec<String> },
-    #[error("the user manager did not start for `{service}` to outlive its login")]
-    Lingering { service: String },
     #[error("`{action}` did not finish within {}", duration(*within))]
     Stalled { action: String, within: Duration },
     #[error("recover the interrupted change in `{}` first", journal.display())]
     Interrupted { journal: PathBuf },
     #[error("the journal names `{}`, which its service does not own", path.display())]
     ForeignJournal { path: PathBuf },
-    #[error("{}", .failures.iter().format_with("; ", |failure, emit| emit(&Report::new(failure))))]
-    Several { failures: NEVec<Self> },
     #[error("could not encode `{subject}`")]
     Encode { subject: String, source: Box<dyn core::error::Error + Send + Sync> },
     #[error(transparent)]

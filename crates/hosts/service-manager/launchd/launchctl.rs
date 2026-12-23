@@ -125,7 +125,7 @@ pub(crate) async fn status(manager: &ServiceManager, scope: Scope, name: &str) -
 
 // --- [DECODING]
 
-pub(crate) fn decode(name: &str, exit: u32, output: &str) -> Result<ServiceStatus, ServiceError> {
+fn decode(name: &str, exit: u32, output: &str) -> Result<ServiceStatus, ServiceError> {
     #[derive(Deserialize)]
     struct Listed {
         #[serde(rename = "PID")]

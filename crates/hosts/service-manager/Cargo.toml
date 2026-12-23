@@ -14,6 +14,10 @@ test    = false
 doctest = false
 bench   = false
 
+[[test]]
+name = "service-manager"
+path = "../../../tests/crates/hosts/service-manager/main.rs"
+
 [dependencies]
 croner.workspace = true
 backon.workspace = true
@@ -35,11 +39,18 @@ serde_json.workspace = true
 serde_with.workspace = true
 strum.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
 validated.workspace = true
 zirbana-machine.workspace = true
 zirbana-ssh.workspace = true
+
+[dev-dependencies]
+fs-err = { workspace = true, features = ["tokio"] }
+rstest.workspace = true
+shlex.workspace = true
+tempfile.workspace = true
+zirbana-ssh-tests.workspace = true
 
 [lints]
 workspace = true

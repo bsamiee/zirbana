@@ -24,7 +24,9 @@ async fn deploy(manager: &ServiceManager, services: &[Service]) -> Result<(), NE
 
 A `Service` states its program, arguments, variables, limits, order, restart rule, readiness and stop. Its `ServiceId` holds the native name and whose manager runs it. `Folders` are the caller's places for state, uploaded programs and logs, and nothing is written elsewhere beside the manager's own unit folder.
 
-A prefix names the set of services one caller owns. `plan` compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. A user service on a remote host keeps running after logout, so its first change turns lingering on for that login.
+A prefix names the set of services one caller owns. `plan` compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for: launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone.
+
+A user service runs while its user has a session. The package never turns lingering on, which would start every service of that user at boot. A unit written while its user manager is stopped starts at the next login.
 
 ## Changes and recovery
 
@@ -32,7 +34,7 @@ Each change writes a journal, keeps the previous files, applies, and then delete
 
 ## Readiness
 
-`Readiness::Notify` uses systemd's own protocol. `Readiness::Check` waits for a port, an HTTP answer or a command. With a `runner`, systemd runs that command after each start and holds dependents until it ends, and `readiness::wait` performs the same wait for a program that is the runner. Without one the manager waits after it starts the service.
+`Readiness::Notify` uses systemd's own protocol. `Readiness::Check` repeats a connection, a request or a command until it succeeds, and ends with the service's process or at `within`. With a `runner`, systemd runs that command after each start and holds dependents until it ends, and `readiness::wait` performs the same wait for a program that is the runner. Without one the manager waits after it starts the service.
 
 ## Timers
 

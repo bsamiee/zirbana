@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["cli", "crates/*/*", "tests/crates/messaging/jobs", "xtask"]
+members = ["cli", "crates/*/*", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -50,6 +50,7 @@ zirbana-mesh-networks = { path = "crates/networking/mesh-networks", version = "=
 zirbana-virtual-networks = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
 zirbana-jobs = { path = "crates/messaging/jobs", version = "=0.0.0" }
 zirbana-jobs-tests = { path = "tests/crates/messaging/jobs" }
+zirbana-ssh-tests = { path = "tests/crates/hosts/ssh" }
 
 # --- [ERRORS]
 

@@ -4,12 +4,10 @@ use std::collections::HashMap;
 use futures::{StreamExt, TryStreamExt, stream};
 use oci_client::manifest::{
     IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE, IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, ImageIndexEntry, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE,
-    OciDescriptor, OciImageIndex, OciManifest,
+    OciDescriptor, OciManifest,
 };
-use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, ImageConfiguration, Platform};
 
-use crate::client::Client;
 use crate::errors::{RegistryError, digest};
 use crate::platforms;
 
@@ -31,14 +29,6 @@ pub struct Variant {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Client {
-    pub async fn publish_index(&self, reference: &Reference, index: OciImageIndex) -> Result<Digest, RegistryError> {
-        let (client, auth) = self.authenticated(reference)?;
-        let published = client.push_manifest_list(reference, &auth, index).await.map_err(|source| RegistryError::request(reference, source))?;
-        digest(&reference.whole(), &published.digest)
-    }
-}
 
 pub(crate) async fn variants(source: &impl Manifests, root: (OciManifest, Digest), wanted: Option<&Platform>, bound: NonZero<usize>) -> Result<Vec<Variant>, RegistryError> {
     let subject = source.subject();

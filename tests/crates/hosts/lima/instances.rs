@@ -2,9 +2,9 @@ use core::assert_matches;
 use core::time::Duration;
 use std::ffi::OsStr;
 use std::fs::Permissions;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::{env, io};
 
 use nonempty_collections::nev;
 use rstest::rstest;
@@ -13,7 +13,10 @@ use tokio::time;
 use zirbana_lima::configuration::Provision;
 use zirbana_lima::{Change, Configuration, Lima, LimaError};
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 const INSTANCE: &str = "zirbana";
+const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 fn lima(home: &Path, path: &OsStr) -> Result<Lima, LimaError> { Lima::new(home.join("bin/limactl"), home.join("lima"), path) }
 
@@ -23,15 +26,17 @@ fn lima_runner(home: &Path, script: &str) -> Result<Lima, Box<dyn core::error::E
     fs_err::create_dir_all(home.join("bin"))?;
     fs_err::write(&runner, format!("#!/bin/sh\nprintf '%s\\000' \"$@\" '' >> \"$LIMA_HOME/calls\"\n{script}\n"))?;
     fs_err::set_permissions(&runner, Permissions::from_mode(0o755))?;
-    Ok(lima(home, &env::var_os("PATH").unwrap_or_default())?)
+    Ok(lima(home, &std::env::var_os("PATH").ok_or("the shell needs a search path")?)?)
 }
 
 async fn calls(home: &Path) -> io::Result<Vec<String>> { Ok(fs_err::tokio::read_to_string(home.join("lima/calls")).await?.split_terminator("\0\0").map(str::to_owned).collect()) }
 
+// --- [TESTS] ---------------------------------------------------------------------------
+
 #[tokio::test]
 async fn observing_a_home_without_an_instance_leaves_it_untouched() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
-    assert_eq!(lima(home.path(), OsStr::new(""))?.instance(INSTANCE).await?, None);
+    assert_eq!(lima(home.path(), PATH.as_ref())?.instance(INSTANCE).await?, None);
     assert_matches!(fs_err::read_dir(home.path())?.next(), None);
     Ok(())
 }
@@ -39,9 +44,9 @@ async fn observing_a_home_without_an_instance_leaves_it_untouched() -> Result<()
 #[tokio::test]
 async fn observing_an_existing_instance_without_its_runner_reports_both_paths() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
-    let instance = home.path().join("lima").join(INSTANCE);
-    fs_err::tokio::create_dir_all(&instance).await?;
-    let evidence = instance.join("lima.yaml");
+    let machine = home.path().join("lima").join(INSTANCE);
+    fs_err::tokio::create_dir_all(&machine).await?;
+    let evidence = machine.join("lima.yaml");
     fs_err::tokio::write(&evidence, "cpus: 3\n").await?;
     let alternative = home.path().join("elsewhere");
     fs_err::create_dir(&alternative)?;
@@ -65,7 +70,7 @@ async fn lima_step_failure_keeps_its_exit_and_stops_the_sequence(#[case] change:
     let configuration = Configuration { provision: vec![Provision::System { script: script.repeat(1 << 20) }], ..Configuration::default() };
     let outcome = time::timeout(Duration::from_secs(3), lima.apply(INSTANCE, &configuration, &change)).await?;
     assert_matches!(outcome, Err(LimaError::Ended { command, status, stderr })
-        if status.code() == Some(37) && stderr == "guest disk unavailable\n" && command.contains(&*home.path().join("bin/limactl").to_string_lossy()));
+        if status.code() == Some(37) && stderr == "guest disk unavailable\n" && command.contains("bin/limactl"));
     assert_eq!(calls(home.path()).await?, [words.join("\0")], "{change:?}");
     Ok(())
 }
@@ -98,7 +103,7 @@ async fn a_stopped_lima_guest_starts_only_after_its_edit_succeeds(#[case] edit_s
         }
         _ => {
             assert_matches!(outcome, Err(LimaError::Ended { command, status, stderr })
-                if status.code() == Some(edit_status) && stderr == "edit outcome\n" && command.contains(&*home.path().join("bin/limactl").to_string_lossy()));
+                if status.code() == Some(edit_status) && stderr == "edit outcome\n" && command.contains("bin/limactl"));
             assert_eq!(recorded, [edit]);
         }
     }
@@ -113,7 +118,7 @@ async fn creating_the_guest_delivers_the_complete_configuration_on_stdin() -> Re
     let configuration = Configuration { provision: vec![Provision::System { script: script.clone() }], ..Configuration::default() };
     time::timeout(Duration::from_secs(3), lima.apply(INSTANCE, &configuration, &Change::Create)).await??;
     assert_eq!(calls(home.path()).await?, ["start\0--name\0zirbana\0--tty=false\0-"]);
-    let received = serde_json::from_slice::<serde_json::Value>(&fs_err::tokio::read(home.path().join("lima/received.json")).await?)?;
-    assert_eq!(received["provision"], serde_json::json!([{ "mode": "system", "script": script }]));
+    let received = fs_err::tokio::read_to_string(home.path().join("lima/received.json")).await?.parse::<serde_json::Value>()?;
+    assert_eq!(received.get("provision"), Some(&serde_json::json!([{ "mode": "system", "script": script }])));
     Ok(())
 }

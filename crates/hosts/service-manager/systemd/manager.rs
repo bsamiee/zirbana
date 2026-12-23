@@ -1,10 +1,8 @@
 use core::num::NonZero;
-use core::time::Duration;
 use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use futures::future::{self, OptionFuture};
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -12,7 +10,6 @@ use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use validated::Validated;
-use zirbana_machine::Machine;
 use zirbana_machine::commands::{CommandOutput, Privilege};
 
 use crate::errors::ServiceError;
@@ -24,8 +21,6 @@ use crate::status::{ActiveState, ProcessState, ServiceStatus};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROPERTIES: &str = "--property=Id,LoadState,ActiveState,UnitFileState,FragmentPath,MainPID,ExecMainCode,ExecMainStatus,NeedDaemonReload,DropInPaths,NRestarts";
-
-const LINGERING: Duration = Duration::from_secs(10);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -69,31 +64,6 @@ pub(super) async fn reset(manager: &ServiceManager, scope: Scope, unit: &str, al
         Some(active) if always || *active == ActiveState::Failed => call(manager, scope, &["reset-failed", "--", unit], &[0]).await,
         _ => Ok(()),
     }
-}
-
-pub(crate) async fn ensure_linger(manager: &ServiceManager) -> Result<(), ServiceError> {
-    if matches!(manager.machine, Machine::Local) || !is_running(manager, Scope::System).await? {
-        return Ok(());
-    }
-    let user = manager.machine.user().await?;
-    let lingers = manager.machine.run(["loginctl", "--no-ask-password", "show-user", "--property=Linger", "--value", "--", &user], &[], Privilege::User).await?;
-    if (lingers.status, lingers.stdout.trim_ascii()) != (0, b"yes") {
-        let enable = ["loginctl", "--no-ask-password", "enable-linger", "--", &user];
-        let enabled = manager.machine.run(enable, &[], Privilege::User).await?;
-        if enabled.status != 0 {
-            manager.machine.exec(enable, &[], Privilege::Root).await?;
-        }
-    }
-    let waiting = async {
-        for delay in ExponentialBuilder::default().with_min_delay(LINGERING / 100).with_max_delay(LINGERING / 10).without_max_times().build() {
-            if is_running(manager, Scope::User).await? {
-                break;
-            }
-            tokio::time::sleep(delay).await;
-        }
-        Ok(())
-    };
-    tokio::time::timeout(LINGERING, waiting).await.map_err(|_| ServiceError::Lingering { service: user.clone() })?
 }
 
 // --- [STATUS]
@@ -206,7 +176,7 @@ async fn listed<T: DeserializeOwned>(manager: &ServiceManager, scope: Scope, [li
 
 // --- [DECODING]
 
-pub(crate) fn decode(name: &str, exit: u32, output: &str) -> Result<ServiceStatus, ServiceError> { read(name, exit, output, &properties(output)) }
+fn decode(name: &str, exit: u32, output: &str) -> Result<ServiceStatus, ServiceError> { read(name, exit, output, &properties(output)) }
 
 fn properties(output: &str) -> BTreeMap<&str, &str> { output.lines().filter_map(|line| line.split_once('=')).collect() }
 

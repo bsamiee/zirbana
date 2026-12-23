@@ -44,7 +44,7 @@ environment('regulated', {
 
 - AWS networks receive an internet gateway, a `0.0.0.0/0` route and one subnet per zone
 - Google Cloud networks are custom mode with one subnet per region. Its default network opens port 22 to every address and stays unused
-- Azure machines receive a network interface and a security group. Subnets hold no tags, and their network's mark covers them
+- Azure machines receive a network interface and a security group. Subnets hold no tags, and a tag on their network names each
 - Peering needs ranges without overlap and routes on both sides. Traffic never passes through it to a third network
 
 ## [03]-[MESHES]

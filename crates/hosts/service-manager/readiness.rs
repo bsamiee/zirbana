@@ -1,11 +1,11 @@
+use core::future::pending;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
-use core::pin::pin;
 use core::time::Duration;
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures::{TryStreamExt, future};
+use futures::TryStreamExt;
 use http::header::HOST;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
@@ -14,9 +14,12 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use itertools::Itertools;
 use rustix::io::Errno;
-use rustix::process::{Pid, test_kill_process};
+#[cfg(target_os = "linux")]
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
+#[cfg(target_os = "linux")]
+use tokio::net::unix::pipe::Receiver;
 use tokio::time::{self, Instant};
 use tokio_util::either::Either;
 use tokio_util::io::StreamReader;
@@ -67,76 +70,66 @@ pub enum CheckError {
 pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
     let Readiness::Check { check, within, .. } = readiness else { return Ok(()) };
     let within = *within;
-    let failed = |source: CheckError| ServiceError::NotReady { service: name.to_owned(), within, source: Box::new(source) };
     let started = Instant::now();
-    let process = match machine {
-        Machine::Local if cfg!(target_os = "linux") => std::env::var("MAINPID").ok().and_then(|pid| pid.parse::<i32>().ok()).filter(|&pid| pid > 0).and_then(Pid::from_raw),
-        _ => None,
-    };
-    let alive = || match process.map(test_kill_process) {
-        Some(Err(Errno::SRCH)) => Err(CheckError::ProcessEnded),
-        _ => Ok(()),
-    };
-    let ceiling = (within / 10).min(Duration::from_secs(1));
-    let delays =
-        ExponentialBuilder::default().with_min_delay((within / 128).clamp(Duration::from_millis(1), Duration::from_millis(50)).min(ceiling)).with_max_delay(ceiling).without_max_times().build();
     let mut last = None;
-    let waited = time::timeout(within, async {
-        for delay in delays {
-            alive()?;
-            match attempt(machine, scope, check, within.saturating_sub(started.elapsed()), (within / 8).min(Duration::from_secs(1))).await {
+    let attempts = async {
+        for delay in ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).without_max_times().build() {
+            match attempt(machine, scope, check, within.saturating_sub(started.elapsed())).await {
                 Ok(()) => return Ok(()),
                 Err(refused @ CheckError::Request { .. }) => return Err(refused),
                 Err(broken @ CheckError::Machine(_)) if machine.is_disconnected() => return Err(broken),
                 Err(error) => last = Some(error),
             }
-            alive()?;
             time::sleep(delay).await;
         }
         Ok(())
-    })
-    .await;
-    match waited {
-        Ok(settled) => settled.map_err(failed),
-        Err(_) => Err(failed(last.unwrap_or_else(|| CheckError::Stalled { check: check.clone(), within }))),
+    };
+    let settled = tokio::select! {
+        biased;
+        () = process_end(machine) => Err(CheckError::ProcessEnded),
+        settled = time::timeout(within, attempts) => settled.unwrap_or_else(|_| Err(last.unwrap_or_else(|| CheckError::Stalled { check: check.clone(), within }))),
+    };
+    settled.map_err(|source| ServiceError::NotReady { service: name.to_owned(), within, source: Box::new(source) })
+}
+
+async fn process_end(machine: &Machine) {
+    cfg_select! {
+        target_os = "linux" => {
+            let main = std::env::var("MAINPID").ok().filter(|_| matches!(machine, Machine::Local)).and_then(|pid| Pid::from_raw(pid.parse().ok()?));
+            let watched = main.map(|pid| pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(io::Error::from).and_then(Receiver::from_owned_fd_unchecked));
+            match watched {
+                Some(Ok(process)) => drop(process.readable().await),
+                Some(Err(gone)) if Errno::from_io_error(&gone) == Some(Errno::SRCH) => (),
+                Some(Err(_)) | None => pending().await,
+            }
+        }
+        _ => pending().await,
     }
 }
 
-async fn attempt(machine: &Machine, scope: Scope, check: &Check, remaining: Duration, diagnostic: Duration) -> Result<(), CheckError> {
+async fn attempt(machine: &Machine, scope: Scope, check: &Check, remaining: Duration) -> Result<(), CheckError> {
     match check {
         Check::Tcp(port) => connect(machine, check, *port).await.map(drop),
         Check::Http { port, path } => {
             let (stream, address) = connect(machine, check, *port).await?;
             let request = Request::get(path).header(HOST, address.to_string()).body(Empty::<Bytes>::new()).map_err(|source| CheckError::Request { check: check.clone(), source })?;
-            let exchange = |source| CheckError::Exchange { check: check.clone(), source };
-            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(exchange)?;
-            let mut connection = pin!(connection);
-            let (answer, live) = match future::select(pin!(sender.send_request(request)), connection.as_mut()).await {
-                future::Either::Left((answer, driver)) => (answer, Some(driver)),
-                future::Either::Right((Err(closed), _)) => (Err(closed), None),
-                future::Either::Right((Ok(()), pending)) => (pending.await, None),
-            };
-            let answer = answer.map_err(exchange)?;
-            let status = answer.status();
-            if status < StatusCode::BAD_REQUEST {
-                return Ok(());
-            }
-            let mut body = Vec::new();
-            let reading = async {
-                let mut incoming = StreamReader::new(answer.into_body().into_data_stream().map_err(io::Error::other)).take(4096);
-                drop(incoming.read_to_end(&mut body).await);
-            };
-            let drive = async {
-                match live {
-                    Some(driver) => match future::select(pin!(reading), driver).await {
-                        future::Either::Left(((), _)) | future::Either::Right((Err(_), _)) => (),
-                        future::Either::Right((Ok(()), pending)) => pending.await,
-                    },
-                    None => reading.await,
+            let failed = |source| CheckError::Exchange { check: check.clone(), source };
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(failed)?;
+            let exchange = async {
+                let answer = sender.send_request(request).await.map_err(failed)?;
+                let status = answer.status();
+                if status < StatusCode::BAD_REQUEST {
+                    return Ok(());
                 }
+                let mut body = Vec::new();
+                let mut incoming = StreamReader::new(answer.into_body().into_data_stream().map_err(io::Error::other)).take(4096);
+                drop(time::timeout(remaining / 8, incoming.read_to_end(&mut body)).await);
+                Err(CheckError::Answered { check: check.clone(), status, body: String::from_utf8_lossy_owned(body) })
             };
-            drop(time::timeout(diagnostic, drive).await);
-            Err(CheckError::Answered { check: check.clone(), status, body: String::from_utf8_lossy_owned(body) })
+            tokio::select! {
+                answered = exchange => answered,
+                never = async { drop(connection.await); pending().await } => never,
+            }
         }
         Check::Command(words) => {
             let budget = remaining.max(Duration::from_nanos(1));

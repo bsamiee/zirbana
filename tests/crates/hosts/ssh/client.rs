@@ -1,118 +1,23 @@
+use core::assert_matches;
 use core::error::Error;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::NonZero;
-use core::time::Duration;
-use core::{assert_matches, future};
 use std::ffi::OsString;
 use std::io::{self, Cursor, ErrorKind};
-use std::sync::Arc;
 
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
 use rstest::rstest;
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
-use russh::server::{self, Auth, ChannelOpenHandle, Config, Handle, Handler, Msg, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId, ChannelMsg, Sig};
+use russh::server::{Handle, Msg};
+use russh::{Channel, ChannelMsg, Sig};
 use rustix::process::Signal;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::time::timeout;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use zirbana_ssh::SshError;
 use zirbana_ssh::commands::Privilege;
-use zirbana_ssh::host_keys::HostKeyPolicy;
+use zirbana_ssh_tests::{Opened, with_peer};
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::ExitStatus;
 
-struct Peer {
-    login: PublicKey,
-    requests: Requests,
-}
-
-enum Requests {
-    Answer(Box<dyn FnMut(&str) -> (u32, Vec<u8>) + Send>),
-    Observe(UnboundedSender<Opened>),
-}
-
-enum Opened {
-    Session(Channel<Msg>, Handle),
-    Direct { destination: (String, u32), origin: (String, u32), channel: Channel<Msg> },
-}
-
-impl Handler for Peer {
-    type Error = russh::Error;
-
-    fn auth_publickey(&mut self, _: &str, key: VerifiedPublicKey<'_>) -> impl Future<Output = Result<Auth, Self::Error>> + Send {
-        future::ready(Ok(if key.public_key == &self.login { Auth::Accept } else { Auth::reject() }))
-    }
-
-    async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: ChannelOpenHandle, session: &mut Session) -> Result<(), Self::Error> {
-        reply.accept().await;
-        match &self.requests {
-            Requests::Answer(_) => Ok(()),
-            Requests::Observe(seen) => seen.send(Opened::Session(channel, session.handle())).map_err(|_| russh::Error::SendError),
-        }
-    }
-
-    async fn channel_open_direct_tcpip(&mut self, channel: Channel<Msg>, host: &str, port: u32, origin: &str, origin_port: u32, reply: ChannelOpenHandle, _: &mut Session) -> Result<(), Self::Error> {
-        match &self.requests {
-            Requests::Answer(_) => Ok(()),
-            Requests::Observe(seen) => {
-                reply.accept().await;
-                seen.send(Opened::Direct { destination: (host.to_owned(), port), origin: (origin.to_owned(), origin_port), channel }).map_err(|_| russh::Error::SendError)
-            }
-        }
-    }
-
-    fn exec_request(&mut self, channel: ChannelId, wire: &[u8], session: &mut Session) -> impl Future<Output = Result<(), Self::Error>> + Send { future::ready(self.reply(channel, wire, session)) }
-}
-
-impl Peer {
-    fn reply(&mut self, channel: ChannelId, wire: &[u8], session: &mut Session) -> Result<(), russh::Error> {
-        session.channel_success(channel)?;
-        let Requests::Answer(reply) = &mut self.requests else { return Ok(()) };
-        let (status, output) = match str::from_utf8(wire) {
-            Ok(command) => reply(command),
-            Err(error) => (127, error.to_string().into_bytes()),
-        };
-        match status {
-            0 => session.data(channel, output)?,
-            _ => session.extended_data(channel, 1, output)?,
-        }
-        session.exit_status_request(channel, status)?;
-        session.eof(channel)?;
-        session.close(channel)
-    }
-}
-
-pub(crate) async fn with_host<T>(reply: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static, test: impl AsyncFnOnce(zirbana_ssh::Client) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
-    with_peer(Requests::Answer(Box::new(reply)), test).await
-}
-
-async fn with_peer<T>(requests: Requests, test: impl AsyncFnOnce(zirbana_ssh::Client) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
-    let host = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
-    let login = Arc::new(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?);
-    let presented = host.public_key().clone();
-    let peer = Peer { login: login.public_key().clone(), requests };
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let port = NonZero::try_from(listener.local_addr()?.port())?;
-    let options = zirbana_ssh::ClientConfig::new("127.0.0.1".into(), port, "fixture".into(), zirbana_ssh::authentication::Auth::Key(login), HostKeyPolicy::Known(presented));
-    let mut config = Config::default();
-    config.keys = vec![host];
-    let serve = async {
-        let (socket, _) = listener.accept().await?;
-        let (_, stream) = server::start_stream(Arc::new(config), socket, peer).await?;
-        stream.await?;
-        Err::<T, Box<dyn Error>>("SSH fixture disconnected before the operation completed".into())
-    };
-    timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            result = async { Box::pin(test(Box::pin(zirbana_ssh::Client::open(options)).await?)).await } => result,
-            result = Box::pin(serve) => result,
-        }
-    })
-    .await?
-}
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn command(opened: &mut UnboundedReceiver<Opened>, expected: &[u8]) -> Result<(Channel<Msg>, Handle), Box<dyn Error>> {
     let Some(Opened::Session(mut channel, handle)) = opened.recv().await else { return Err(io::Error::other("expected an SSH session channel").into()) };
@@ -131,13 +36,15 @@ async fn stdin_until_eof(channel: &mut Channel<Msg>) -> io::Result<Vec<u8>> {
     }
 }
 
+// --- [TESTS] ---------------------------------------------------------------------------
+
 #[rstest]
 #[case::stream_eof_before_remote_exit(false)]
 #[case::fail_on_exit_status_reports_remote_exit(true)]
 #[tokio::test]
 async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked: bool) -> Result<(), Box<dyn Error>> {
     let (report, mut opened) = mpsc::unbounded_channel();
-    with_peer(Requests::Observe(report), async |host| {
+    with_peer(report, async |host| {
         let peer = async {
             let (mut channel, _) = command(&mut opened, b"compile fixture").await?;
             channel.data(b"result\0\n".as_slice()).await?;
@@ -178,7 +85,7 @@ async fn process_distinguishes_output_eof_from_a_failed_command(#[case] checked:
 #[tokio::test]
 async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() -> Result<(), Box<dyn Error>> {
     let (report, mut opened) = mpsc::unbounded_channel();
-    with_peer(Requests::Observe(report), async |host| {
+    with_peer(report, async |host| {
         let peer = async {
             let (mut channel, _) = command(&mut opened, b"follow build").await?;
             assert_eq!(stdin_until_eof(&mut channel).await?, b"tail=23\0");
@@ -232,7 +139,7 @@ async fn console_keeps_receiving_after_stdin_eof_and_cancels_its_open_channel() 
 #[tokio::test]
 async fn attached_command_retains_remote_termination_after_draining_both_outputs(#[case] sent: Result<u32, Sig>, #[case] want: Result<ExitStatus, u32>) -> Result<(), Box<dyn Error>> {
     let (report, mut opened) = mpsc::unbounded_channel();
-    with_peer(Requests::Observe(report), async |host| {
+    with_peer(report, async |host| {
         let peer = async {
             let (mut channel, handle) = command(&mut opened, b"render preview").await?;
             assert_eq!(stdin_until_eof(&mut channel).await?, b"draft\0");
@@ -266,7 +173,7 @@ async fn attached_command_retains_remote_termination_after_draining_both_outputs
 #[tokio::test]
 async fn closing_a_forward_releases_its_listener_and_an_active_relay() -> Result<(), Box<dyn Error>> {
     let (report, mut opened) = mpsc::unbounded_channel();
-    with_peer(Requests::Observe(report), async |host| {
+    with_peer(report, async |host| {
         let target: SocketAddr = (Ipv4Addr::new(127, 0, 0, 7), 10437).into();
         let forward = host.forward_local((Ipv4Addr::LOCALHOST, 0).into(), target.into()).await?;
         let local = forward.address();

@@ -120,7 +120,7 @@ pub(crate) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -
         Schedule::Calendar { zone: None, .. } | Schedule::Interval(_) => match scheduled.timing(manager, rows)? {
             Either::Left(rows) => Ok((Some(rows), None)),
             Either::Right(every) if every.subsec_nanos() == 0 => Ok((None, Some(every.as_secs()))),
-            Either::Right(every) => Err(manager.unsupported(name, Field::Interval, crate::errors::duration(every).to_string())),
+            Either::Right(every) => Err(manager.unsupported(name, Field::Schedule, crate::errors::duration(every).to_string())),
         },
     }?;
     let log = manager.text(name, &manager.log_path(id))?;

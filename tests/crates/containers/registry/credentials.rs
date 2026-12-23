@@ -6,9 +6,7 @@ use serde_json::error::Category;
 use zirbana_registry::credentials::{CredentialError, InvalidCredential, InvalidHost};
 use zirbana_registry::{AuthConfig, Host};
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [DECODE]
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
 fn docker_s_own_form_gives_each_host_its_user_and_token() -> Result<(), Box<dyn core::error::Error>> {

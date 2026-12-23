@@ -24,7 +24,7 @@ google = ["dep:google-cloud-compute-v1", "dep:google-cloud-gax", "zirbana-accoun
 aws-sdk-ec2 = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
-google-cloud-compute-v1 = { workspace = true, features = ["networks", "routes", "subnetworks"], optional = true }
+google-cloud-compute-v1 = { workspace = true, features = ["firewalls", "networks", "routes", "subnetworks"], optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 
 derive_more = { workspace = true, features = ["display"] }

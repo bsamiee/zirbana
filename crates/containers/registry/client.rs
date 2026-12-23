@@ -9,7 +9,7 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use oci_client::client::ClientConfig;
 use oci_client::errors::OciDistributionError;
-use oci_client::manifest::{OciDescriptor, OciManifest};
+use oci_client::manifest::{OciDescriptor, OciImageIndex, OciManifest};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Digest, Os, Platform};
@@ -112,6 +112,23 @@ impl Client {
         self.read(reference, async |client, auth| client.list_tags(reference, auth, None, None).await.map(|listed| listed.tags)).await
     }
 
+    pub async fn referrers(&self, reference: &Reference, artifact_type: Option<&str>) -> Result<OciImageIndex, RegistryError> {
+        self.read(reference, async |client, auth| {
+            client.store_auth_if_needed(reference.resolve_registry(), auth).await;
+            client.pull_referrers(reference, artifact_type).await
+        })
+        .await
+    }
+
+    pub async fn publish_index(&self, reference: &Reference, index: OciImageIndex) -> Result<Digest, RegistryError> {
+        let (client, auth) = match self.credential(reference)? {
+            Some(held) => (&self.authenticated, held.credential.auth()),
+            None => (&self.anonymous, RegistryAuth::Anonymous),
+        };
+        let published = client.push_manifest_list(reference, &auth, index).await.map_err(|source| RegistryError::request(reference, source))?;
+        digest(&reference.whole(), &published.digest)
+    }
+
     pub fn credential(&self, reference: &Reference) -> Result<Option<HostCredential>, RegistryError> {
         let host = Host::from(reference);
         match &self.credentials {
@@ -120,14 +137,7 @@ impl Client {
         }
     }
 
-    pub(crate) fn authenticated(&self, reference: &Reference) -> Result<(&oci_client::Client, RegistryAuth), RegistryError> {
-        Ok(match self.credential(reference)? {
-            Some(held) => (&self.authenticated, held.credential.auth()),
-            None => (&self.anonymous, RegistryAuth::Anonymous),
-        })
-    }
-
-    pub(crate) async fn read<T>(&self, reference: &Reference, operation: impl AsyncFn(&oci_client::Client, &RegistryAuth) -> Result<T, OciDistributionError>) -> Result<T, RegistryError> {
+    async fn read<T>(&self, reference: &Reference, operation: impl AsyncFn(&oci_client::Client, &RegistryAuth) -> Result<T, OciDistributionError>) -> Result<T, RegistryError> {
         let refused = match operation(&self.anonymous, &RegistryAuth::Anonymous).await {
             Ok(value) => return Ok(value),
             Err(source) => RegistryError::request(reference, source),

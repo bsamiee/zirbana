@@ -1,5 +1,5 @@
 use core::net::IpAddr;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aws_sdk_ec2::types::{self, AttributeBooleanValue, NetworkInterface, ResourceType, RouteOrigin, RouteState, RouteTableAssociation, RouteTableAssociationStateCode};
 use ipnet::IpNet;
@@ -35,8 +35,15 @@ pub struct Routes {
 
 struct Observation {
     table: RouteTable,
+    internet: BTreeMap<IpNet, String>,
     is_unassociated: bool,
     inherits_prefix_lists: bool,
+}
+
+enum Target {
+    Interface(String),
+    Peering(String),
+    InternetGateway(String),
 }
 
 impl Routes {
@@ -51,13 +58,13 @@ impl Routes {
             .flat_map(|table| table.associations().iter().filter(|association| association.subnet_id() == Some(&self.subnet)).map(move |association| (table, association)))
             .at_most_one()
             .map_err(|_| ambiguous())?;
-        let main = tables.iter().filter(|table| table.associations().iter().any(|association| association.main() == Some(true))).at_most_one().map_err(|_| ambiguous())?;
+        let main = tables.iter().filter(|table| is_main(table)).at_most_one().map_err(|_| ambiguous())?;
         let identity = managed.map(table_identity).transpose()?;
         let attached = explicit.map(|(table, association)| table_attachment(table, association)).transpose()?;
         let inherited = main
             .into_iter()
             .flat_map(types::RouteTable::routes)
-            .filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable))
+            .filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable) && internet_gateway(route).is_none())
             .filter_map(|route| destination(route, &self.owner).transpose())
             .collect::<Result<_, _>>()?;
         let routes = managed
@@ -67,8 +74,12 @@ impl Routes {
             .chain(explicit.zip(attached.as_ref()).filter(|(_, link)| identity.as_ref().is_none_or(|held| held.id != link.table)).map(|((table, _), link)| (table, link.table.as_str(), false)))
             .flat_map(|(table, id, is_managed)| table.routes().iter().filter_map(move |native| route(id, native, is_managed).transpose()))
             .collect::<Result<_, _>>()?;
+        let mut internet = main.into_iter().flat_map(|table| internet_routes(table, &self.owner)).collect::<Result<BTreeMap<_, _>, _>>()?;
+        let occupied = managed.into_iter().flat_map(types::RouteTable::routes).map(|route| destination(route, &self.owner)).collect::<Result<BTreeSet<_>, _>>()?;
+        internet.retain(|destination, _| !occupied.contains(&Some(*destination)));
         Ok(Observation {
             table: RouteTable { managed: identity, attached, routes, inherited },
+            internet,
             is_unassociated: managed.is_some_and(|table| table.associations().is_empty()),
             inherits_prefix_lists: main.is_some_and(|table| table.routes().iter().any(|native| native.destination_prefix_list_id().is_some())),
         })
@@ -83,72 +94,54 @@ impl Routes {
     pub(super) async fn update(&self, table: Option<&TableIdentity>, change: RouteChange<'_>, _: Uuid) -> Result<Outcome<Option<Route>>, ProviderError> {
         let RouteChange { destination, next_hop, previous } = change;
         let table = table.ok_or_else(|| refused(&self.owner, "the route needs a managed route table"))?;
-        let observed = self.find(table, destination).await?;
+        let tables = self.tables().await?;
+        let native = self.identified(&tables, table)?;
+        let observed = find(table, native, destination)?;
         (observed.as_ref() == previous).ok_or_else(|| refused(&self.owner, "the route changed before the request"))?;
         previous.is_none_or(|route| route.managed).ok_or_else(|| refused(&self.owner, "the route belongs to another owner or the VPC's connected prefix"))?;
-        let (v4, v6) = match destination {
-            IpNet::V4(prefix) => (Some(prefix.to_string()), None),
-            IpNet::V6(prefix) => (None, Some(prefix.to_string())),
-        };
-        let (interface, peering) = match next_hop {
-            Some(NextHop::Interface(interface)) => (Some(interface.clone()), None),
-            Some(NextHop::Peering(peering)) => (None, Some(peering.clone())),
-            Some(NextHop::Address(_)) => return Err(refused(&self.owner, "EC2 routes require an interface or peering ID")),
-            None => (None, None),
-        };
-        let client = &self.networks.client;
-        match (previous, next_hop) {
+        let gateway = |held: &types::RouteTable| internet_routes(held, &self.owner).collect::<Result<BTreeMap<_, _>, _>>().map(|mut routes| routes.remove(&destination));
+        let target = match (previous, next_hop) {
             (None, None) => return Ok(Outcome::Ready(None)),
             (Some(route), Some(_)) if route.ready && route.next_hop.as_ref() == next_hop => return Ok(Outcome::Ready(observed)),
-            (Some(_), Some(_)) => client
-                .replace_route()
-                .route_table_id(&table.id)
-                .set_network_interface_id(interface)
-                .set_vpc_peering_connection_id(peering)
-                .set_destination_cidr_block(v4)
-                .set_destination_ipv6_cidr_block(v6)
-                .send()
-                .await
-                .map(|_| ())
-                .map_err(write_error("replace the subnet route")),
-            (None, Some(_)) => client
-                .create_route()
-                .route_table_id(&table.id)
-                .set_network_interface_id(interface)
-                .set_vpc_peering_connection_id(peering)
-                .set_destination_cidr_block(v4)
-                .set_destination_ipv6_cidr_block(v6)
-                .customize()
-                .config_override(once())
-                .send()
-                .await
-                .map(|_| ())
-                .map_err(write_error("create the subnet route")),
-            (Some(_), None) => client
-                .delete_route()
-                .route_table_id(&table.id)
-                .set_destination_cidr_block(v4)
-                .set_destination_ipv6_cidr_block(v6)
-                .customize()
-                .config_override(once())
-                .send()
-                .await
-                .map(|_| ())
-                .map_err(write_error("delete the subnet route")),
+            (_, Some(NextHop::Address(_))) => return Err(refused(&self.owner, "EC2 routes require an interface or peering ID")),
+            (_, Some(NextHop::Interface(interface))) => Some(Target::Interface(interface.clone())),
+            (_, Some(NextHop::Peering(peering))) => Some(Target::Peering(peering.clone())),
+            (Some(_), None) => tables.iter().find(|held| is_main(held)).map(gateway).transpose()?.flatten().map(Target::InternetGateway),
+        };
+        match target {
+            Some(target) => self.write(&table.id, destination, target, previous.is_some() || gateway(native)?.is_some()).await,
+            None => {
+                let (v4, v6) = blocks(destination);
+                let request = self.networks.client.delete_route().route_table_id(&table.id).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
+                request.customize().config_override(once()).send().await.map(drop).map_err(write_error("delete the subnet route"))
+            }
         }?;
-        self.find(table, destination).await.map(Outcome::Ready).map_err(ProviderError::unconfirmed)
+        let current = self.tables().await.map_err(ProviderError::unconfirmed)?;
+        self.identified(&current, table).and_then(|held| find(table, held, destination)).map(Outcome::Ready).map_err(ProviderError::unconfirmed)
     }
 
-    async fn find(&self, table: &TableIdentity, destination: IpNet) -> Result<Option<Route>, ProviderError> {
-        let observed = self.networks.client.describe_route_tables().route_table_ids(&table.id).send().await.map_err(read_error("read the route"))?;
-        let native = observed
-            .route_tables()
-            .iter()
-            .filter(|found| is_owned(found.tags(), &self.owner))
-            .exactly_one()
-            .map_err(|_| refused(&self.owner, "the route table identity or owner no longer matches"))?;
-        let routes = native.routes().iter().filter_map(|found| route(&table.id, found, true).transpose()).collect::<Result<Vec<_>, _>>()?;
-        routes.into_iter().filter(|found| found.destination == destination).at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, format_args!("{}/{destination}", table.id)))
+    fn identified<'tables>(&self, tables: &'tables [types::RouteTable], table: &TableIdentity) -> Result<&'tables types::RouteTable, ProviderError> {
+        let found = tables.iter().find(|found| found.route_table_id() == Some(&table.id) && is_owned(found.tags(), &self.owner));
+        found.ok_or_else(|| refused(&self.owner, "the route table identity or owner no longer matches"))
+    }
+
+    async fn write(&self, table: &str, destination: IpNet, target: Target, replaces: bool) -> Result<(), ProviderError> {
+        let (v4, v6) = blocks(destination);
+        let (interface, peering, gateway) = match target {
+            Target::Interface(id) => (Some(id), None, None),
+            Target::Peering(id) => (None, Some(id), None),
+            Target::InternetGateway(id) => (None, None, Some(id)),
+        };
+        let client = &self.networks.client;
+        if replaces {
+            let request = client.replace_route().route_table_id(table).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
+            let request = request.set_network_interface_id(interface).set_vpc_peering_connection_id(peering).set_gateway_id(gateway);
+            request.send().await.map(drop).map_err(write_error("replace the subnet route"))
+        } else {
+            let request = client.create_route().route_table_id(table).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
+            let request = request.set_network_interface_id(interface).set_vpc_peering_connection_id(peering).set_gateway_id(gateway);
+            request.customize().config_override(once()).send().await.map(drop).map_err(write_error("create the subnet route"))
+        }
     }
 
     // --- [TABLES]
@@ -168,7 +161,7 @@ impl Routes {
     }
 
     pub(super) async fn attach_table(&self, table: &TableIdentity, _: Uuid) -> Result<TableAttachment, ProviderError> {
-        let Observation { table: before, is_unassociated, inherits_prefix_lists } = self.observe().await?;
+        let Observation { table: before, internet, is_unassociated, inherits_prefix_lists } = self.observe().await?;
         (before.managed.as_ref() == Some(table)).ok_or_else(|| refused(&self.owner, "the managed route table changed"))?;
         match before.attached {
             Some(held) if held.table == table.id => return Ok(held),
@@ -179,6 +172,9 @@ impl Routes {
         (!inherits_prefix_lists).ok_or_else(|| refused(&self.owner, "associating the table would remove inherited prefix-list routes"))?;
         let ready = before.routes.iter().filter(|route| route.ready).map(|route| route.destination).collect::<BTreeSet<_>>();
         before.inherited.is_subset(&ready).ok_or_else(|| refused(&self.owner, "associating the table would remove inherited routes"))?;
+        for (destination, gateway) in internet {
+            self.write(&table.id, destination, Target::InternetGateway(gateway), false).await?;
+        }
         let associated = self
             .networks
             .client
@@ -302,8 +298,28 @@ fn table_attachment(table: &types::RouteTable, association: &RouteTableAssociati
     Ok(TableAttachment { table, identity, ready })
 }
 
+fn is_main(table: &types::RouteTable) -> bool { table.associations().iter().any(|association| association.main() == Some(true)) }
+
+fn internet_gateway(route: &types::Route) -> Option<&str> { route.gateway_id().filter(|id| id.starts_with("igw-")) }
+
+fn internet_routes(table: &types::RouteTable, subject: &str) -> impl Iterator<Item = Result<(IpNet, String), ProviderError>> {
+    table.routes().iter().filter_map(move |route| internet_gateway(route).and_then(|gateway| destination(route, subject).map(|found| Some((found?, gateway.to_owned()))).transpose()))
+}
+
+fn find(table: &TableIdentity, native: &types::RouteTable, destination: IpNet) -> Result<Option<Route>, ProviderError> {
+    let routes = native.routes().iter().filter_map(|found| route(&table.id, found, true).transpose()).collect::<Result<Vec<_>, _>>()?;
+    routes.into_iter().filter(|found| found.destination == destination).at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, format_args!("{}/{destination}", table.id)))
+}
+
+fn blocks(destination: IpNet) -> (Option<String>, Option<String>) {
+    match destination {
+        IpNet::V4(prefix) => (Some(prefix.to_string()), None),
+        IpNet::V6(prefix) => (None, Some(prefix.to_string())),
+    }
+}
+
 fn route(table: &str, native: &types::Route, managed: bool) -> Result<Option<Route>, ProviderError> {
-    Ok(destination(native, table)?.map(|destination| {
+    Ok(destination(native, table)?.filter(|_| internet_gateway(native).is_none()).map(|destination| {
         let identity = format!("{table}/{destination}");
         Route {
             destination,
