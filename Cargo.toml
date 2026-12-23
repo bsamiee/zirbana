@@ -12,9 +12,6 @@ repository = "https://github.com/bsamiee/zirbana"
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
-[workspace.metadata]
-image-platforms = ["linux/amd64", "linux/arm64"]
-
 [workspace.dependencies]
 # --- [MEMBERS]
 
