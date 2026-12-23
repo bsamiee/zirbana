@@ -43,7 +43,7 @@ Build input is the working tree as Git would commit it: tracked files as they ar
 
 Engines send one LLB definition per platform to `Control.Solve` and serve files, secrets, registry credentials and an SSH agent over `Control.Session` of the same connection. Layers follow this order: base image, root files, member manifests, dependencies, source, app access file, scripts of workspace members, build, package. Node's dependencies come from the lockfile alone, so its member manifests follow the source.
 
-Images build natively on the platform they run on, never under emulation. Where nothing states `services.builder`, a Docker daemon of that platform builds: the client's own, else one on the environment's machines.
+Images build natively on the platform they run on, never under emulation. A machine builds at most as many images at once as it has processors. Where nothing states `services.builder`, a Docker daemon of that platform builds: the client's own, else one on the environment's machines.
 
 | [INDEX] | [BUILDER]               | [REACHED_BY]                                             | [PLATFORMS]      |
 | :-----: | :---------------------- | :------------------------------------------------------- | :--------------- |
