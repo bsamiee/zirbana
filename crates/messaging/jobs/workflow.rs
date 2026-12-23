@@ -179,7 +179,7 @@ impl<T> Delivery<'_, T> {
         let _turn = self.turn.lock().await;
         let (lease, schema, pool) = self.postgres_lease()?;
         let mut transaction = pool.begin().await.map_err(JobsError::from)?;
-        let required = match schema.begin_completion(&mut transaction, lease).await {
+        let required = match schema.complete(&mut *transaction, &lease.id, &lease.delivery).await {
             Ok(required) => required,
             Err(error) => {
                 drop(transaction);

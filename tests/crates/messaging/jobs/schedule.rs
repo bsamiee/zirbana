@@ -6,7 +6,7 @@ use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp};
 use proptest::prelude::{Strategy, prop, prop_assert_eq, prop_assert_ne, proptest};
 use rstest::rstest;
-use zirbana_jobs::{Cron, ScheduleError};
+use zirbana_jobs::{Cron, DstRule, ScheduleError};
 use zirbana_jobs_tests::Failed;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -115,7 +115,7 @@ fn expression_no_date_holds_is_refused_with_its_text() {
 #[case::autumn_interval("*/30 * * * *", "2026-11-01T05:15:00Z", ["2026-11-01T05:30:00Z", "2026-11-01T06:00:00Z"])]
 fn zoned_occurrences_follow_fixed_and_interval_rules(#[case] expression: &str, #[case] after: &str, #[case] expected: [&str; 2]) -> Result<(), Failed> {
     let zone = TimeZone::posix("EST5EDT,M3.2.0/2,M11.1.0/2").map_err(std::io::Error::other)?;
-    let cron = Cron::in_zone(expression, zone)?;
+    let cron = Cron::new(expression, zone, DstRule::default())?;
     let parse = |instant: &str| instant.parse::<Timestamp>().map_err(std::io::Error::other);
     let after = parse(after)?;
     let [first_text, second_text] = expected;

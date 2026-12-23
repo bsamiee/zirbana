@@ -81,9 +81,7 @@ pub enum ScheduleError {
 // --- [OCCURRENCES]
 
 impl Cron {
-    pub fn in_zone(expression: &str, zone: TimeZone) -> Result<Self, ScheduleError> { Self::with_dst(expression, zone, DstRule::default()) }
-
-    pub fn with_dst(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {
+    pub fn new(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {
         let refused = |source| ScheduleError::Expression { expression: expression.to_owned(), source };
         let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(dst.native()).build().parse(expression).map_err(refused)?;
         parsed.find_next_occurrence(&Timestamp::UNIX_EPOCH.to_zoned_datetime(zone.clone()), true).map_err(refused)?;
@@ -149,7 +147,7 @@ impl<'de> Deserialize<'de> for Cron {
 
             fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 let Zoned { expression, zone, dst } = Zoned::<String>::deserialize(de::value::MapAccessDeserializer::new(map))?;
-                Cron::with_dst(&expression, zone, dst).map_err(de::Error::custom)
+                Cron::new(&expression, zone, dst).map_err(de::Error::custom)
             }
         }
 
@@ -177,9 +175,9 @@ impl FromStr for Cron {
         match expression.strip_suffix(']').and_then(|base| base.rsplit_once(" [")) {
             Some((expression, name)) => {
                 let zone = DateTimeParser::new().parse_time_zone(name).map_err(|source| ScheduleError::TimeZone { name: name.to_owned(), source })?;
-                Self::in_zone(expression, zone)
+                Self::new(expression, zone, DstRule::default())
             }
-            None => Self::in_zone(expression, TimeZone::UTC),
+            None => Self::new(expression, TimeZone::UTC, DstRule::default()),
         }
     }
 }

@@ -93,7 +93,7 @@ impl MemoryStream {
     #[must_use]
     pub fn worker(&self, group: String, from: InitialPosition, config: WorkerConfig) -> Worker {
         let consumer = GroupConsumer { stream: self.clone(), group, owner: Uuid::now_v7(), from };
-        Worker::spawn(Store::Stream { consumer, changed: self.changed.subscribe() }, QueueKind::Stream, config)
+        Worker::spawn(Store::Stream(consumer), self.changed.subscribe(), QueueKind::Stream, config)
     }
 
     #[must_use]

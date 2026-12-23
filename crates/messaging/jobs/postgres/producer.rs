@@ -78,8 +78,6 @@ impl Schema {
     }
 }
 
-// --- [BATCHING]
-
 impl Postgres {
     pub async fn send(&self, queue: &str, job: NewJob) -> Result<String, JobsError> {
         let Self(database) = self;

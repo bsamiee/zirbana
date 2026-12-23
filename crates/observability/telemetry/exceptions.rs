@@ -141,7 +141,7 @@ fn first_frame(stacktrace: &str) -> Option<&str> {
 impl TelemetryStore {
     pub async fn errors(&self, query: &Query, now: Timestamp) -> Result<Page<ErrorEvent>, StoreError> {
         let selection = query.window(QueryKind::Errors, now)?;
-        let Some(readers) = self.readers() else { return Ok(selection.page(Vec::new())) };
+        let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
         let mut snapshot = readers.begin().await?;
         let mut select = QueryBuilder::new(
             "WITH selected AS (

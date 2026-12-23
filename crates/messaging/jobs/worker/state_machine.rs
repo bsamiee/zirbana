@@ -174,19 +174,9 @@ enum HandlerState {
 }
 
 impl HandlerState {
-    const fn is_leased(&self) -> bool {
-        match self {
-            Self::Running | Self::Cancelled => true,
-            Self::Buffered(_) | Self::Settling(_) => false,
-        }
-    }
+    const fn is_leased(&self) -> bool { matches!(self, Self::Running | Self::Cancelled) }
 
-    const fn is_delivered(&self) -> bool {
-        match self {
-            Self::Running | Self::Cancelled | Self::Settling(_) => true,
-            Self::Buffered(_) => false,
-        }
-    }
+    const fn is_delivered(&self) -> bool { !matches!(self, Self::Buffered(_)) }
 }
 
 #[derive(Debug)]
@@ -562,8 +552,6 @@ impl WorkerState {
         Some(request)
     }
 }
-
-// --- [RESPONSES]
 
 fn apply_response(state: &mut WorkerState, kind: RequestKind, result: Result<Response, JobsError>, commands: &mut Vec<Command>) {
     let complete = |worker: &mut WorkerState, lease: &Lease, outcome| {

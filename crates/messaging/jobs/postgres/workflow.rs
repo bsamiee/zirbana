@@ -71,11 +71,6 @@ impl Schema {
         }
     }
 
-    pub(crate) async fn begin_completion(&self, connection: &mut PgConnection, lease: &Lease) -> Result<bool, JobsError> {
-        let (id, delivery) = parse_lease(&lease.id, &lease.delivery)?;
-        Ok(sqlx::query_scalar(self.sql("SELECT jobs.begin_completion($1, $2)")).bind(id).bind(delivery).fetch_one(connection).await?)
-    }
-
     async fn step_raw<'executor>(&self, executor: impl PgExecutor<'executor>, (id, delivery): (&str, &str), name: &str, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
         let (id, delivery) = parse_lease(id, delivery)?;
         let step = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.step($1, $2, $3, $4)")).bind(id).bind(delivery).bind(name).bind(result.map(Json));

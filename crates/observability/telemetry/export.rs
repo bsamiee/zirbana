@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
@@ -27,7 +28,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tonic::{Code, Extensions, Request};
 use tonic_types::StatusExt;
 
-use crate::signals::{Batch, Encoding, Signal, decode_json};
+use crate::signals::{Batch, DecodeError, Encoding, Signal, decode_json};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -113,7 +114,7 @@ services!(
 );
 
 #[derive(Debug, Clone, Copy, Default, strum::Display, strum::EnumString)]
-#[strum(ascii_case_insensitive, parse_err_ty = SettingError, parse_err_fn = invalid)]
+#[strum(ascii_case_insensitive)]
 pub enum Protocol {
     #[strum(serialize = "grpc")]
     Grpc,
@@ -167,19 +168,7 @@ impl Destinations {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum SettingError {
-    #[error("unsupported value {0}")]
-    Value(String),
-    #[error("parse endpoint")]
-    Url(#[from] url::ParseError),
-    #[error("parse timeout in milliseconds")]
-    Timeout(#[from] core::num::ParseIntError),
-    #[error("parse gRPC endpoint")]
-    Endpoint(#[from] tonic::transport::Error),
-    #[error("read certificate or client identity")]
-    File(#[from] io::Error),
-}
+type SettingError = Box<dyn Error + Send + Sync>;
 
 #[derive(Clone)]
 struct Variables(BTreeMap<String, OsString>);
@@ -228,9 +217,7 @@ pub enum DeliveryError {
     #[error("OTLP export exceeded its deadline")]
     Deadline(#[from] tokio::time::error::Elapsed),
     #[error("decode OTLP response")]
-    Response(#[from] prost::DecodeError),
-    #[error("OTLP JSON")]
-    Json(#[from] serde_path_to_error::Error<serde_json::Error>),
+    Response(#[from] DecodeError),
     #[error("OTLP receiver reported {reported} rejected records for a batch of {sent}")]
     Count { reported: i64, sent: usize },
 }
@@ -336,7 +323,7 @@ impl OtlpExporter {
             let client = if authority.is_some() || combined.is_some() { connect(authority.as_deref(), combined.as_deref())? } else { self.client.clone() };
             Ok::<_, DeliveryError>(Transport::Http { client, url, encoding })
         };
-        let transport = match variables.read(signal, "PROTOCOL", |text| text.map_or(Ok(Protocol::default()), str::parse))? {
+        let transport = match variables.read(signal, "PROTOCOL", |text| text.map_or(Ok(Protocol::default()), |text| text.parse().map_err(|_| invalid(text))))? {
             Protocol::HttpProtobuf => http(Encoding::Protobuf)?,
             Protocol::HttpJson => http(Encoding::Json)?,
             Protocol::Grpc => {
@@ -362,7 +349,7 @@ impl OtlpExporter {
 
 fn scoped(signal: Signal, key: &str) -> String { format!("OTEL_EXPORTER_OTLP_{}_{key}", signal.to_string().to_ascii_uppercase()) }
 
-fn invalid(text: &str) -> SettingError { SettingError::Value(text.to_owned()) }
+fn invalid(text: &str) -> SettingError { format!("unsupported value {text}").into() }
 
 fn milliseconds(text: Option<&str>) -> Result<Option<Duration>, SettingError> { Ok(text.map(str::parse).transpose()?.map(Duration::from_millis)) }
 
@@ -419,8 +406,8 @@ impl Route {
                         Err(DeliveryError::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(retry_delay), message: reply.ok().and_then(|reply| error_message(&reply, media)) }),
                     (true, Err(error), _) => Err(error),
                     (true, Ok(reply), _) if reply.is_empty() => Ok(Receipt::default()),
-                    (true, Ok(reply), Some(Encoding::Protobuf)) => Ok(Receipt::decode(batch.signal(), &reply)?),
-                    (true, Ok(reply), Some(Encoding::Json)) => Ok(decode_json::<Reply>(&reply)?.partial_success.unwrap_or_default()),
+                    (true, Ok(reply), Some(Encoding::Protobuf)) => Ok(Receipt::decode(batch.signal(), &reply).map_err(DecodeError::from)?),
+                    (true, Ok(reply), Some(Encoding::Json)) => Ok(decode_json::<Reply>(&reply).map_err(DecodeError::from)?.partial_success.unwrap_or_default()),
                     (true, Ok(_), None) => Err(DeliveryError::ContentType { actual: headers.get(CONTENT_TYPE).cloned(), expected: encoding.content_type() }),
                 }
             }
@@ -430,7 +417,7 @@ impl Route {
 
 fn is_oversized(status: &tonic::Status) -> bool {
     status.details().is_empty()
-        && core::error::Error::source(status).is_none()
+        && Error::source(status).is_none()
         && ["Error, decoded message length too large:", "Error, encoded message length too large:"].into_iter().any(|prefix| status.message().starts_with(prefix))
 }
 

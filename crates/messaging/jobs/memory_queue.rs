@@ -1,5 +1,3 @@
-pub(crate) mod stream;
-
 use core::num::NonZero;
 use core::time::Duration;
 use core::{iter, mem};
@@ -98,9 +96,7 @@ impl MemoryQueue {
     pub fn new(retention: PositiveDuration) -> Self { Self { state: Arc::new(Mutex::new(QueueState::new(retention))), changed: watch::Sender::new(()) } }
 
     #[must_use]
-    pub fn worker(&self, config: WorkerConfig) -> Worker {
-        Worker::spawn(Store::Memory { queue: self.clone(), changed: self.changed.subscribe(), version: config.version.clone() }, QueueKind::Queue, config)
-    }
+    pub fn worker(&self, config: WorkerConfig) -> Worker { Worker::spawn(Store::Memory { queue: self.clone(), version: config.version.clone() }, self.changed.subscribe(), QueueKind::Queue, config) }
 
     #[must_use]
     pub fn send(&self, message: NewJob) -> String {

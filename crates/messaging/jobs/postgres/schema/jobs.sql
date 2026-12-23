@@ -233,30 +233,25 @@ begin
     from asked a order by a.n;
 end $$;
 
-create or replace function jobs.begin_completion(id uuid, delivery uuid) returns boolean language plpgsql as $$
+create or replace function jobs.complete(id uuid, delivery uuid) returns boolean language plpgsql as $$
 declare
     got jobs.job;
     recorded int;
 begin
     lock table jobs.job in row exclusive mode;
-    perform from jobs.job j where j.id = begin_completion.id for update;
-    if exists (select from jobs.attempt_result s where s.job = begin_completion.id and s.delivery = begin_completion.delivery and s.disposition = 'done') then
+    perform from jobs.job j where j.id = complete.id for update;
+    if exists (select from jobs.attempt_result s where s.job = complete.id and s.delivery = complete.delivery and s.disposition = 'done') then
         return false;
     end if;
-    got := jobs.lock_leased_job(begin_completion.id, begin_completion.delivery);
-    select count(*) into recorded from jobs.workflow_step o where o.job = begin_completion.id;
+    got := jobs.lock_leased_job(complete.id, complete.delivery);
+    select count(*) into recorded from jobs.workflow_step o where o.job = complete.id;
     if got.replayed < recorded then
-        raise exception 'job % completes having replayed % of its % recorded operations', begin_completion.id, got.replayed, recorded using errcode = 'JB004';
+        raise exception 'job % completes having replayed % of its % recorded operations', complete.id, got.replayed, recorded using errcode = 'JB004';
     end if;
-    perform jobs.set_operation_context(begin_completion.id, 0);
-    update jobs.job j set state = 'done', finished_at = clock_timestamp(), delivery = null, lease_until = null where j.id = begin_completion.id;
-    insert into jobs.attempt_result (job, delivery, disposition) values (begin_completion.id, begin_completion.delivery, 'done');
+    perform jobs.set_operation_context(complete.id, 0);
+    update jobs.job j set state = 'done', finished_at = clock_timestamp(), delivery = null, lease_until = null where j.id = complete.id;
+    insert into jobs.attempt_result (job, delivery, disposition) values (complete.id, complete.delivery, 'done');
     return true;
-end $$;
-
-create or replace function jobs.complete(id uuid, delivery uuid) returns void language plpgsql as $$
-begin
-    perform jobs.begin_completion(complete.id, complete.delivery);
 end $$;
 
 create or replace function jobs.advance_visibility_floor() returns boolean language plpgsql as $$

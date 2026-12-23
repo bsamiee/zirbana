@@ -15,7 +15,8 @@ use super::state_machine::{Command, Input, Request, Response, WorkerState};
 use super::{Worker, WorkerConfig, WorkerEvent};
 use crate::errors::JobsError;
 use crate::job::CancellationReason;
-use crate::memory::{MemoryQueue, stream};
+use crate::memory_queue::MemoryQueue;
+use crate::memory_stream::GroupConsumer;
 #[cfg(feature = "postgres")]
 use crate::postgres::queue::QueueConsumer;
 use crate::queue::QueueKind;
@@ -27,18 +28,11 @@ use crate::workflow::{HandlerRequest, HandlerResponse};
 pub(crate) enum Store {
     Memory {
         queue: MemoryQueue,
-        changed: watch::Receiver<()>,
         version: Option<String>,
     },
-    Stream {
-        consumer: stream::GroupConsumer,
-        changed: watch::Receiver<()>,
-    },
+    Stream(GroupConsumer),
     #[cfg(feature = "postgres")]
-    Postgres {
-        consumer: QueueConsumer,
-        changed: watch::Receiver<()>,
-    },
+    Postgres(QueueConsumer),
 }
 
 pub(super) struct PendingPoll<'worker> {
@@ -73,7 +67,7 @@ impl Drop for CommitGuard<'_> {
 impl Store {
     fn execute(&self, request: Request, now: Instant, wall: Timestamp) -> BoxFuture<'static, Result<Response, JobsError>> {
         match self {
-            Self::Memory { queue, version, .. } => {
+            Self::Memory { queue, version } => {
                 let answer = queue.change(|memory| match request {
                     Request::Lease { count, duration, attempts } => {
                         let (envelopes, again) = memory.lease(count, now, wall, duration, attempts, version.as_deref());
@@ -87,9 +81,9 @@ impl Store {
                 matches!(answer, Response::Settled(_) | Response::Scheduled { .. }).then(|| queue.changed.send_replace(()));
                 Box::pin(future::ready(Ok(answer)))
             }
-            Self::Stream { consumer, .. } => Box::pin(future::ready(consumer.execute(request, wall))),
+            Self::Stream(consumer) => Box::pin(future::ready(consumer.execute(request, wall))),
             #[cfg(feature = "postgres")]
-            Self::Postgres { consumer, .. } => {
+            Self::Postgres(consumer) => {
                 let consumer = consumer.clone();
                 Box::pin(async move { consumer.execute(request).await })
             }
@@ -98,25 +92,17 @@ impl Store {
 
     fn handle(&self, request: HandlerRequest, now: Instant) -> BoxFuture<'static, Result<HandlerResponse, JobsError>> {
         match self {
-            Self::Memory { queue, .. } => {
+            Self::Memory { queue, version: _ } => {
                 let answer = queue.change(|memory| memory.handle(request, now));
                 queue.changed.send_replace(());
                 Box::pin(future::ready(answer))
             }
-            Self::Stream { .. } => Box::pin(future::ready(Err(JobsError::UnsupportedOperation { operation: "record workflow operations" }))),
+            Self::Stream(_) => Box::pin(future::ready(Err(JobsError::UnsupportedOperation { operation: "record workflow operations" }))),
             #[cfg(feature = "postgres")]
-            Self::Postgres { consumer, .. } => {
+            Self::Postgres(consumer) => {
                 let consumer = consumer.clone();
                 Box::pin(async move { consumer.handle(&request).await })
             }
-        }
-    }
-
-    async fn changed(&mut self) {
-        match self {
-            Self::Memory { changed, .. } | Self::Stream { changed, .. } => drop(changed.changed().await),
-            #[cfg(feature = "postgres")]
-            Self::Postgres { changed, .. } => drop(changed.changed().await),
         }
     }
 }
@@ -124,18 +110,18 @@ impl Store {
 // --- [LOOP]
 
 impl Worker {
-    pub(crate) fn spawn(store: Store, kind: QueueKind, config: WorkerConfig) -> Self {
+    pub(crate) fn spawn(store: Store, mut changed: watch::Receiver<()>, kind: QueueKind, config: WorkerConfig) -> Self {
         #[cfg(feature = "postgres")]
         let postgres = match &store {
-            Store::Postgres { consumer, .. } => Some(consumer.postgres().clone()),
-            Store::Memory { .. } | Store::Stream { .. } => None,
+            Store::Postgres(consumer) => Some(consumer.postgres().clone()),
+            Store::Memory { .. } | Store::Stream(_) => None,
         };
         let state = WorkerState::new(kind, config, Instant::now(), Timestamp::now());
         let ((inputs, received), (shutdown, shutdown_requests)) = (mpsc::channel(256), watch::channel(None));
         let undelivered = Arc::<UndeliveredEvents>::default();
         let returned = Arc::clone(&undelivered);
         let task = tokio::spawn(async move {
-            let (mut store, mut state, mut received, mut shutdown_requests) = (store, state, received, shutdown_requests);
+            let (mut state, mut received, mut shutdown_requests) = (state, received, shutdown_requests);
             let mut handling = JoinSet::new();
             let mut pending = VecDeque::from([Input::Tick]);
             let mut in_flight = FuturesUnordered::new();
@@ -153,7 +139,7 @@ impl Worker {
                             () = returned.ready.notified() => Some(returned.pop().unwrap_or(Input::Tick)),
                             message = received.recv() => match message { Some(input) => Some(input), None => break },
                             Some(joined) = handling.join_next() => Some(joined.unwrap_or_else(resume)),
-                            () = store.changed() => Some(Input::Changed),
+                            Ok(()) = changed.changed() => Some(Input::Changed),
                             () = &mut sleeping, if wake.is_some() => {
                                 wake = None;
                                 Some(Input::Tick)

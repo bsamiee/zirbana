@@ -97,18 +97,13 @@ impl Worker {
         }
     }
 
-    pub async fn complete(&self, completion: Completion) -> Result<(), JobsError> {
-        let (reply, answer) = oneshot::channel();
-        drop(self.inputs.send(Input::Completed { completion, reply }).await);
-        match answer.await {
-            Ok(answered) => answered,
-            Err(_ended) => self.joined(Err(JobsError::WorkerStopped { source: None })).await,
-        }
-    }
+    pub async fn complete(&self, completion: Completion) -> Result<(), JobsError> { self.answered(|reply| Input::Completed { completion, reply }).await }
 
-    pub async fn handle(&self, request: HandlerRequest) -> Result<HandlerResponse, JobsError> {
+    pub async fn handle(&self, request: HandlerRequest) -> Result<HandlerResponse, JobsError> { self.answered(|reply| Input::HandlerRequested { request, reply }).await }
+
+    async fn answered<T>(&self, input: impl FnOnce(oneshot::Sender<Result<T, JobsError>>) -> Input) -> Result<T, JobsError> {
         let (reply, answer) = oneshot::channel();
-        drop(self.inputs.send(Input::HandlerRequested { request, reply }).await);
+        drop(self.inputs.send(input(reply)).await);
         match answer.await {
             Ok(answered) => answered,
             Err(_ended) => self.joined(Err(JobsError::WorkerStopped { source: None })).await,

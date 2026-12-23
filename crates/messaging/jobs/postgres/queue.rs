@@ -203,10 +203,6 @@ impl Postgres {
         Ok(changed)
     }
 
-    pub async fn dead_letters(&self, queue: &str, filter: impl Into<DeadLetterFilter>) -> Result<Vec<DeadLetter>, JobsError> { self.schema().dead_letters(self.pool(), queue, filter).await }
-
-    pub async fn replay(&self, id: &str) -> Result<Replay, JobsError> { self.schema().replay(self.pool(), id).await }
-
     pub async fn discard_dead(&self, queue: &str, id: &str) -> Result<bool, JobsError> {
         let discard = sqlx::query(self.schema().sql("DELETE FROM jobs.job WHERE queue = $1 AND id = $2 AND state = 'dead'")).bind(queue).bind(parse_id(id)?);
         Ok(TimeLimits::default().run(self.pool(), async |connection| discard.execute(connection).await).await?.rows_affected() != 0)
@@ -216,10 +212,9 @@ impl Postgres {
 // --- [TRANSACTIONS]
 
 impl Schema {
-    pub async fn complete<'executor>(&self, executor: impl PgExecutor<'executor>, id: &str, delivery: &str) -> Result<(), JobsError> {
+    pub async fn complete<'executor>(&self, executor: impl PgExecutor<'executor>, id: &str, delivery: &str) -> Result<bool, JobsError> {
         let (id, delivery) = parse_lease(id, delivery)?;
-        sqlx::query(self.sql("SELECT jobs.complete($1, $2)")).bind(id).bind(delivery).execute(executor).await?;
-        Ok(())
+        Ok(sqlx::query_scalar(self.sql("SELECT jobs.complete($1, $2)")).bind(id).bind(delivery).fetch_one(executor).await?)
     }
 
     pub async fn dead_letters<'executor>(&self, executor: impl PgExecutor<'executor>, name: &str, filter: impl Into<DeadLetterFilter>) -> Result<Vec<DeadLetter>, JobsError> {

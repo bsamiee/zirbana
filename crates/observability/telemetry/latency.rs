@@ -105,7 +105,7 @@ impl TelemetryStore {
             failed: u64,
         }
         let selection = query.window(QueryKind::Services, now)?;
-        let Some(readers) = self.readers() else { return Ok(selection.page(Vec::new())) };
+        let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
         let mut select = QueryBuilder::new(
             "SELECT namespace, service, environment, kind, route, method, deployment, version, duration_bucket, count(*) AS requests, sum(failed) AS failed FROM telemetry_request AS record ",
         );

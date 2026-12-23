@@ -133,11 +133,9 @@ impl Postgres {
     fn worker(&self, target: Target, kind: QueueKind, config: WorkerConfig) -> Worker {
         let changed = self.0.subscriptions.subscribe(target.name());
         let consumer = QueueConsumer::new(self.clone(), target, &config);
-        Worker::spawn(Store::Postgres { consumer, changed }, kind, config)
+        Worker::spawn(Store::Postgres(consumer), changed, kind, config)
     }
 }
-
-// --- [TIME_LIMITS]
 
 impl Default for TimeLimits {
     fn default() -> Self { Self::new(DEFAULT_LEASE, POLL_INTERVAL) }

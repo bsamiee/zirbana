@@ -29,13 +29,8 @@ use crate::traces::trace_id;
 
 #[derive(Debug, Clone)]
 pub struct TelemetryStore {
-    access: Access,
-}
-
-#[derive(Debug, Clone)]
-enum Access {
-    Writable { writer: SqlitePool, readers: SqlitePool, retention: Retention },
-    ReadOnly(Option<SqlitePool>),
+    pub(crate) readers: Option<SqlitePool>,
+    writer: Option<(SqlitePool, Retention)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,8 +142,7 @@ impl TelemetryStore {
         let writable = options.clone().create_if_missing(true).auto_vacuum(SqliteAutoVacuum::Full).journal_mode(SqliteJournalMode::Wal);
         let writer = SqlitePoolOptions::new().max_connections(1).connect_with(writable).await.map_err(failed)?;
         sqlx::raw_sql(include_str!("storage.sql")).execute(&writer).await.map_err(failed)?;
-        let readers = SqlitePool::connect_lazy_with(options.read_only(true));
-        Ok(Self { access: Access::Writable { writer, readers, retention } })
+        Ok(Self { readers: Some(SqlitePool::connect_lazy_with(options.read_only(true))), writer: Some((writer, retention)) })
     }
 
     pub async fn open_read_only(path: &Path) -> Result<Self, StoreError> {
@@ -159,25 +153,11 @@ impl TelemetryStore {
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(failed(error.into())),
         };
-        Ok(Self { access: Access::ReadOnly(readers) })
-    }
-
-    pub(crate) const fn readers(&self) -> Option<&SqlitePool> {
-        match &self.access {
-            Access::Writable { readers, .. } => Some(readers),
-            Access::ReadOnly(readers) => readers.as_ref(),
-        }
-    }
-
-    const fn writable(&self) -> Result<(&SqlitePool, Retention), StoreError> {
-        match &self.access {
-            Access::Writable { writer, retention, .. } => Ok((writer, *retention)),
-            Access::ReadOnly(_) => Err(StoreError::ReadOnly),
-        }
+        Ok(Self { readers, writer: None })
     }
 
     pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>) -> Result<WriteResult, StoreError> {
-        let (writer, retention) = self.writable()?;
+        let (writer, retention) = self.writer.as_ref().ok_or(StoreError::ReadOnly)?;
         let Some([first, last]) = batch.time_range(received) else { return Ok(WriteResult::default()) };
         let (bytes, limit) = (batch.encoded_len(), retention.bytes.get());
         (bytes as u64 <= limit).ok_or(StoreError::TooLarge { bytes, limit })?;
@@ -246,7 +226,7 @@ impl TelemetryStore {
 
     pub async fn batches(&self, query: &Query, signals: &'static [Signal], now: Timestamp) -> Result<Page, StoreError> {
         let selection = query.selection(signals, now)?;
-        let Some(readers) = self.readers() else { return Ok(selection.page(Vec::new())) };
+        let Some(readers) = &self.readers else { return Ok(selection.page(Vec::new())) };
         let mut select = QueryBuilder::new("SELECT sequence, received, signal, payload FROM telemetry_batch WHERE sequence < ");
         select.push_bind(query.before.unwrap_or(i64::MAX)).push(" AND received <= ").push_bind(nanoseconds(now));
         select.push(" AND first_measurement <= ").push_bind(nanoseconds(*selection.range.end())).push(" AND last_measurement >= ").push_bind(nanoseconds(*selection.range.start()));
