@@ -15,9 +15,10 @@ doctest = false
 bench = false
 
 [features]
-cloudflare = ["dep:reqwest", "dep:secrecy", "dep:serde_json", "dep:url", "dep:zirbana-accounts", "zirbana-accounts/cloudflare"]
+cloudflare = ["dep:itertools", "dep:reqwest", "dep:secrecy", "dep:serde_json", "dep:url", "dep:zirbana-accounts", "zirbana-accounts/cloudflare"]
 
 [dependencies]
+itertools = { workspace = true, features = ["use_std"], optional = true }
 reqwest = { workspace = true, features = ["json", "query"], optional = true }
 secrecy = { workspace = true, optional = true }
 serde.workspace = true
