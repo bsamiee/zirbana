@@ -17,7 +17,6 @@ use zirbana::machine::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::development::guest::{configuration, connect, provision};
 use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
-use zirbana_lima::installation::install;
 use zirbana_lima::{Configuration, Lima};
 use zirbana_machine::docker::INSTALLER;
 use zirbana_service_manager::Manager;
@@ -92,7 +91,7 @@ fn text(output: Output) -> io::Result<String> { String::from_utf8(completed(outp
 
 async fn prepare(home: &GuestHome) -> io::Result<()> {
     let root = EngineHome::User(home.path()).path(Location::Data);
-    time::timeout(Duration::from_secs(120), install(&reqwest::Client::new(), &root)).await?.map_err(io::Error::other)
+    time::timeout(Duration::from_secs(120), Lima::install(&reqwest::Client::new(), &root)).await?.map_err(io::Error::other)
 }
 
 // --- [CASES] -----------------------------------------------------------------------------

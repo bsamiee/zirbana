@@ -5,10 +5,9 @@ use zirbana_filesystem::Download;
 use zirbana_filesystem::downloads::Artifact;
 
 use crate::errors::LimaError;
+use crate::instances::Lima;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub const PROGRAM: &str = "bin/limactl";
 
 const RELEASE: Option<Download<'static>> = cfg_select! {
     all(target_os = "macos", target_arch = "aarch64") => Some(Download {
@@ -24,7 +23,11 @@ const RELEASE: Option<Download<'static>> = cfg_select! {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn install(client: &Client, root: &Path) -> Result<(), LimaError> {
-    let release = RELEASE.ok_or(LimaError::UnsupportedPlatform)?;
-    Ok(release.install(client, Artifact::Archive { root, executable: Path::new(PROGRAM) }).await?)
+impl Lima {
+    pub const PROGRAM: &str = "bin/limactl";
+
+    pub async fn install(client: &Client, root: &Path) -> Result<(), LimaError> {
+        let release = RELEASE.ok_or(LimaError::UnsupportedPlatform)?;
+        Ok(release.install(client, Artifact::Archive { root, executable: Path::new(Self::PROGRAM) }).await?)
+    }
 }

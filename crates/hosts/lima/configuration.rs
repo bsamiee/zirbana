@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use nonempty_collections::NEVec;
@@ -12,13 +13,13 @@ use crate::instances::{Change, Instance, Status};
 pub const DEBIAN_13: [Image; 2] = [
     Image {
         arch: Architecture::X86_64,
-        location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2",
-        digest: "sha512:f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407",
+        location: Cow::Borrowed("https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2"),
+        digest: Cow::Borrowed("sha512:f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407"),
     },
     Image {
         arch: Architecture::Aarch64,
-        location: "https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-arm64-20261130-2678.qcow2",
-        digest: "sha512:8254d49dc756d25f7b0f4cf867eeef535882603734e8db258670da42e29cc58dc0c0b72792ae4be26a64aa75d9be80c608cba7e5928822f36394ea2b5ae7a050",
+        location: Cow::Borrowed("https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-arm64-20261130-2678.qcow2"),
+        digest: Cow::Borrowed("sha512:8254d49dc756d25f7b0f4cf867eeef535882603734e8db258670da42e29cc58dc0c0b72792ae4be26a64aa75d9be80c608cba7e5928822f36394ea2b5ae7a050"),
     },
 ];
 
@@ -31,11 +32,11 @@ pub enum Architecture {
     Aarch64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Image {
     pub arch: Architecture,
-    pub location: &'static str,
-    pub digest: &'static str,
+    pub location: Cow<'static, str>,
+    pub digest: Cow<'static, str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -2,6 +2,7 @@ use core::iter;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -52,10 +53,10 @@ impl Change {
         let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
         match self {
             Self::Create => vec![words(&["start", "--name", name, "--tty=false", "-"])],
-            Self::Start => vec![start(name).to_vec()],
+            Self::Start => vec![Lima::start_arguments(name).to_vec()],
             Self::Edit { running, settings } => {
                 let edit = words(&["edit", "--tty=false"]).into_iter().chain(settings.iter().flat_map(|setting| ["--set".to_owned(), setting.clone()])).chain([name.to_owned()]).collect();
-                iter::chain(running.then(|| words(&["stop", name])), [edit, start(name).to_vec()]).collect()
+                iter::chain(running.then(|| words(&["stop", name])), [edit, Lima::start_arguments(name).to_vec()]).collect()
             }
             Self::Unchanged => Vec::new(),
         }
@@ -78,12 +79,14 @@ impl Lima {
     }
 
     #[must_use]
+    pub fn start_arguments(name: &str) -> [String; 3] { ["start", "--tty=false", name].map(str::to_owned) }
+
+    #[must_use]
     pub fn search_path(&self) -> &OsStr { &self.search }
 
     pub fn require_socket_room(&self, name: &str) -> Result<(), LimaError> {
-        const LIMIT: usize = 104;
-        let bytes = self.home.join(name).join("ssh.sock.1234567890123456").as_os_str().len();
-        (bytes < LIMIT).ok_or_else(|| LimaError::SocketPath { home: self.home.clone(), instance: name.to_owned(), bytes, limit: LIMIT - 1 })
+        let longest = SocketAddr::from_pathname(self.home.join(name).join("ssh.sock.1234567890123456"));
+        longest.map(drop).map_err(|source| LimaError::SocketPath { home: self.home.clone(), instance: name.to_owned(), source })
     }
 
     pub async fn instance(&self, name: &str) -> Result<Option<Instance>, LimaError> {
@@ -104,7 +107,7 @@ impl Lima {
         for command in change.commands(name) {
             match self.run(&command, configuration.as_deref()).await {
                 Err(failure) if change.restarts() && command.first().is_some_and(|word| word == "edit") => {
-                    return Err(match self.run(&start(name), None).await {
+                    return Err(match self.run(&Self::start_arguments(name), None).await {
                         Ok(_) => failure,
                         Err(restart) => LimaError::Restart { failure: Box::new(failure), restart: Box::new(restart) },
                     });
@@ -129,8 +132,3 @@ impl Lima {
         Ok(output.stdout)
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[must_use]
-pub fn start(name: &str) -> [String; 3] { ["start", "--tty=false", name].map(str::to_owned) }

@@ -13,7 +13,6 @@ use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless
 use zirbana_docker::{Daemon, Docker, DockerError, Host};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
-use zirbana_lima::instances::start;
 use zirbana_lima::{Change, Configuration, Lima, LimaError};
 use zirbana_machine::Machine;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
@@ -164,7 +163,7 @@ pub(crate) async fn prepare_guest(document: &Document, client: &crate::host::Hos
     let lock = OptionFuture::from(managed.then(|| crate::host::lock(home.path(Location::GuestLock), Access::Exclusive))).await.transpose()?;
     let change = match needed(document, client, needs).await {
         Err(DriverError::Lima(LimaError::NotInstalled { .. })) if needs => {
-            zirbana_lima::installation::install(&reqwest::Client::new(), &home.path(Location::Data)).await?;
+            Lima::install(&reqwest::Client::new(), &home.path(Location::Data)).await?;
             needed(document, client, needs).await?
         }
         change => change?,
@@ -177,7 +176,7 @@ pub(crate) async fn start_guest(document: &Document, client: &crate::host::Host,
     let home = EngineHome::User(&client.home);
     manager(Machine::Local, &client.home).apply(&agent(client, None).await?, bound).await?;
     let http = reqwest::Client::new();
-    zirbana_lima::installation::install(&http, &home.path(Location::Data)).await?;
+    Lima::install(&http, &home.path(Location::Data)).await?;
     let installing = matches!(change, Change::Create).then(|| INSTALLER.read(&http));
     let installer = OptionFuture::from(installing).await.transpose().map_err(LimaError::from)?.map(String::from_utf8_lossy_owned);
     let configuration = Configuration { provision: installer.map_or_default(provision), ..configuration(&document.local.docker) };
@@ -214,7 +213,7 @@ pub fn login_service(home: EngineHome<'_>) -> Result<Service, DeploymentError> {
     Ok(Service {
         id: ServiceId::new(service_name("lima"), Scope::User),
         program: "/usr/bin/lockf".to_owned(),
-        arguments: iter::chain(arguments, start(LIMA_INSTANCE)).collect(),
+        arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE)).collect(),
         upload: None,
         environment: BTreeMap::from([("LIMA_HOME".to_owned(), text(folders.as_os_str())?), ("PATH".to_owned(), text(lima.search_path())?)]),
         working_directory: None,

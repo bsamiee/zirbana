@@ -101,14 +101,13 @@ fn a_guest_still_installing_cannot_be_reconfigured_or_started() {
 }
 
 #[test]
-fn mac_home_past_55_bytes_is_refused_where_the_guest_is_acted_on() -> Result<(), LimaError> {
+fn a_home_too_deep_for_a_socket_is_refused_where_the_guest_is_acted_on() -> Result<(), LimaError> {
     let room = |home: &str| {
         let lima = EngineHome::User(home.as_ref()).path(Location::Directory(Directory::Lima));
         Lima::new(PathBuf::from("/opt/lima/bin/limactl"), lima, OsStr::new("/usr/bin:/bin"))?.require_socket_room(LIMA_INSTANCE)
     };
-    let longest = format!("/Users/{}", "é".repeat(24));
-    room(&longest)?;
-    assert_matches!(room(&format!("{longest}x")), Err(LimaError::SocketPath { instance, bytes: 104, limit: 103, .. }) if instance == "zirbana");
+    room(&format!("/Users/{}", "é".repeat(24)))?;
+    assert_matches!(room(&format!("/Users/{}", "é".repeat(48))), Err(LimaError::SocketPath { instance, .. }) if instance == "zirbana");
     Ok(())
 }
 

@@ -7,11 +7,11 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use zirbana_lima::configuration::DEBIAN_13;
-use zirbana_lima::{Configuration, Lima, LimaError, installation};
+use zirbana_lima::{Configuration, Lima, LimaError};
 
 async fn start(root: &Path) -> Result<(), LimaError> {
-    installation::install(&reqwest::Client::new(), root).await?;
-    let lima = Lima::new(root.join(installation::PROGRAM), root.join("machines"), OsStr::new("/usr/bin:/bin"))?;
+    Lima::install(&reqwest::Client::new(), root).await?;
+    let lima = Lima::new(root.join(Lima::PROGRAM), root.join("machines"), OsStr::new("/usr/bin:/bin"))?;
     let configuration = Configuration { images: DEBIAN_13.to_vec(), ..Configuration::default() };
     let change = configuration.change("linux", lima.instance("linux").await?.as_ref())?;
     lima.apply("linux", &configuration, &change).await

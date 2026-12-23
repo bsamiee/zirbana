@@ -2,7 +2,7 @@
 
 pub mod configuration;
 mod errors;
-pub mod installation;
+mod installation;
 pub mod instances;
 
 pub use configuration::Configuration;
