@@ -74,25 +74,25 @@ Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`
 |  [02]   | `definition`     | `bindings`          | Builders in other languages from the schema                                  |
 |  [03]   | `definition`     | `configuration`     | Typed access to an app's variables, written where its compiler reads it      |
 |  [04]   | `infrastructure` | `deployment`        | Resolution, planning, execution, releases, recovery, sessions                |
-|  [05]   | `infrastructure` | `provisioning`      | Resource contract, journal, graph, convergence, recovery, removal            |
-|  [06]   | `infrastructure` | `placement`         | Assignment of workloads to hosts under capacity, quota and spread            |
-|  [07]   | `infrastructure` | `state`             | Locked, versioned, sealed records over files and object stores               |
-|  [08]   | `infrastructure` | `mcp`               | Engine operations as agent tools and resources                               |
-|  [09]   | `cloud`          | `accounts`          | Authenticated clients and operation polling shared by provider modules       |
-|  [10]   | `cloud`          | `compute`           | Machines, disks, images, addresses, offers and quotas                        |
-|  [11]   | `cloud`          | `costs`             | Prices and charges                                                           |
-|  [12]   | `networking`     | `dns`               | Zones, records, delegation and propagation                                   |
-|  [13]   | `networking`     | `virtual-networks`  | Networks, routes, peering, NAT, firewalls, load balancers                    |
-|  [14]   | `networking`     | `mesh-networks`     | Peers, enrollment, routes and policy of WireGuard meshes                     |
-|  [15]   | `networking`     | `reverse-proxy`     | Routes, publication, drain and certificates a proxy serves                   |
-|  [16]   | `networking`     | `edge`              | CDN, cache rules, tunnels and signed access                                  |
-|  [17]   | `databases`      | `postgres`          | Roles, schema, extensions, settings, pooler, statistics, backup, replication |
-|  [18]   | `databases`      | `valkey`            | Users, persistence, replication, statistics                                  |
-|  [19]   | `databases`      | `managed-databases` | Hosted servers, pools, replicas and offers                                   |
-|  [20]   | `storage`        | `object-storage`    | Buckets, access, lifecycle and transfers on any store                        |
-|  [21]   | `storage`        | `backup`            | Archives, retention, verification and copies                                 |
-|  [22]   | `messaging`      | `jobs`              | Queues, streams, schedules and workflows                                     |
-|  [23]   | `observability`  | `telemetry`         | Signals, export, receipt, storage and queries                                |
+|  [05]   | `infrastructure` | `placement`         | Assignment of workloads to hosts under capacity, quota and spread            |
+|  [06]   | `infrastructure` | `state`             | Locked, versioned, sealed records over files and object stores               |
+|  [07]   | `infrastructure` | `mcp`               | Engine operations as agent tools and resources                               |
+|  [08]   | `cloud`          | `accounts`          | Authenticated clients and operation polling shared by provider modules       |
+|  [09]   | `cloud`          | `compute`           | Machines, disks, images, addresses, offers and quotas                        |
+|  [10]   | `cloud`          | `costs`             | Prices and charges                                                           |
+|  [11]   | `networking`     | `dns`               | Zones, records, delegation and propagation                                   |
+|  [12]   | `networking`     | `virtual-networks`  | Networks, routes, peering, NAT, firewalls, load balancers                    |
+|  [13]   | `networking`     | `mesh-networks`     | Peers, enrollment, routes and policy of WireGuard meshes                     |
+|  [14]   | `networking`     | `reverse-proxy`     | Routes, publication, drain and certificates a proxy serves                   |
+|  [15]   | `networking`     | `edge`              | CDN, cache rules, tunnels and signed access                                  |
+|  [16]   | `databases`      | `postgres`          | Roles, schema, extensions, settings, pooler, statistics, backup, replication |
+|  [17]   | `databases`      | `valkey`            | Users, persistence, replication, statistics                                  |
+|  [18]   | `databases`      | `managed-databases` | Hosted servers, pools, replicas and offers                                   |
+|  [19]   | `storage`        | `object-storage`    | Buckets, access, lifecycle and transfers on any store                        |
+|  [20]   | `storage`        | `backup`            | Archives, retention, verification and copies                                 |
+|  [21]   | `messaging`      | `jobs`              | Queues, streams, schedules and workflows                                     |
+|  [22]   | `observability`  | `telemetry`         | Signals, export, receipt, storage and queries                                |
+|  [23]   | `observability`  | `monitoring`        | Probes, objectives, alerts, dashboards and status pages                      |
 |  [24]   | `security`       | `secret-stores`     | Read, write and rotate secrets in a store                                    |
 |  [25]   | `containers`     | `docker`            | Docker Engine client planning and applying containers, networks and images   |
 |  [26]   | `containers`     | `registry`          | References, platforms, manifests, credentials, layouts and signatures        |
@@ -104,20 +104,20 @@ Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`
 |  [32]   | `hosts`          | `filesystem`        | Atomic replacement, locks, verified downloads, caches                        |
 |  [33]   | `hosts`          | `leases`            | Resources held by connections or for a time, cleaned after the last holder   |
 |  [34]   | `hosts`          | `lima`              | Linux virtual machine on a Mac                                               |
-|  [35]   | `infrastructure` | `code-hosts`        | Commits, change requests, status and pipelines of code hosts                 |
-|  [36]   | `observability`  | `monitoring`        | Probes, objectives, alerts, dashboards and status pages                      |
 
 Packages arriving with roadmap work, created with their first working operation:
 
 | [INDEX] | [PATH]                                                             | [OWNS]                                                         |
 | :-----: | :----------------------------------------------------------------- | :------------------------------------------------------------- |
-|  [01]   | `networking/certificates`                                          | ACME orders, renewal, provider-managed certificates            |
-|  [02]   | `databases/clickhouse`, `databases/search`                         | Analytical database, text and vector indexes                   |
-|  [03]   | `messaging/brokers`                                                | MQTT, NATS and Kafka topics, access and consumers              |
-|  [04]   | `messaging/webhooks`, `messaging/notifications`                    | Signed events in and out. Mail, SMS and push                   |
-|  [05]   | `security/identity`, `security/authorization`, `security/api-keys` | Directories, relationship stores, customer keys and metering   |
-|  [06]   | `containers/kubernetes`, `containers/k3s`, `containers/sandboxes`  | Workloads on any cluster, K3s installation, isolated execution |
-|  [07]   | `networking/model-gateway`                                         | Model routing, budgets and serving                             |
+|  [01]   | `infrastructure/provisioning`                                      | Resource contract, graph, convergence, recovery and removal    |
+|  [02]   | `infrastructure/code-hosts`                                        | Commits, change requests, status and pipelines of code hosts   |
+|  [03]   | `networking/certificates`                                          | ACME orders, renewal, provider-managed certificates            |
+|  [04]   | `databases/clickhouse`, `databases/search`                         | Analytical database, text and vector indexes                   |
+|  [05]   | `messaging/brokers`                                                | MQTT, NATS and Kafka topics, access and consumers              |
+|  [06]   | `messaging/webhooks`, `messaging/notifications`                    | Signed events in and out. Mail, SMS and push                   |
+|  [07]   | `security/identity`, `security/authorization`, `security/api-keys` | Directories, relationship stores, customer keys and metering   |
+|  [08]   | `containers/kubernetes`, `containers/k3s`, `containers/sandboxes`  | Workloads on any cluster, K3s installation, isolated execution |
+|  [09]   | `networking/model-gateway`                                         | Model routing, budgets and serving                             |
 
 `cli/` holds the binary, `sdks/<language>/` the published language packages, `xtask/` repository maintenance, `tests/crates/<category>/<package>` the suites and `images/` the container images built here. The workspace root holds no package.
 
