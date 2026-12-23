@@ -262,7 +262,7 @@ impl<'definition> AssetWork<'definition> {
         let interface = interface(self.asset);
         let pending = claim.state().journal().get(&operation).is_some_and(|held| held.outcome().is_none());
         let writer = match (writers, same) {
-            ([] | [_], _) if pending => return self.transition(&operation, None, Some(found), detached, claim).await,
+            ([], _) if pending => return self.transition(&operation, None, Some(found), detached, claim).await,
             ([], _) => return Ok(found),
             ([_], Some(same)) if attached(&self.api, &found, same, interface.as_deref()) => return Ok(found),
             ([writer], _) => writer,
@@ -314,17 +314,17 @@ impl<'definition> AssetWork<'definition> {
             Some(OperationOutcome::Rejected { reason }) => return Err(self.refuse(reason)),
             None => (),
         }
-        let can_dispatch = held.is_none();
+        let fresh = held.is_none();
         let machine = match operation.action {
             OperationAction::Attach | OperationAction::Assign => self.asset.attachment(),
             _ => Some(&self.scope.id),
         };
         let attempt = claim.intend(operation, Timestamp::now(), machine.cloned()).await?;
-        if can_dispatch {
+        if fresh {
             claim.receive(operation, self.receipt(operation.action, attempt, None, None)?).await?;
         }
-        let sent = match (found.as_ref().is_some_and(|resource| reached(resource, attempt)), can_dispatch, change.as_ref()) {
-            (false, true, Some(change)) => match self.api.change(*change, attempt).await {
+        let sent = match (found.as_ref().is_some_and(|resource| reached(resource, attempt)), &dispatched, change.as_ref()) {
+            (false, None, Some(change)) => match self.api.change(*change, attempt).await {
                 Ok(receipt) => {
                     claim.receive(operation, self.receipt(operation.action, attempt, Some(receipt.clone()), None)?).await?;
                     Some(receipt)

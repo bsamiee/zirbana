@@ -3,6 +3,7 @@ use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
+use bollard::query_parameters::AttachContainerOptions;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time;
 use zirbana::names::Name;
@@ -20,9 +21,13 @@ use crate::services::definitions::postgres::{PASSWORD, USER};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const HELPER_LIMIT: Duration = Duration::from_mins(5);
+const HELPER_LIMIT: Duration = Duration::from_mins(5);
 
 pub(crate) const WORKING_DIRECTORY: &str = "/tmp";
+
+const WHILE_ATTACHED: &str = r#"exec 3<&0
+{ cat <&3 >/dev/null; while kill -INT 1; do sleep 1; done; } &
+exec docker-entrypoint.sh "$@" 3<&-"#;
 
 const UNTIL_APPLIED: &str = r#"idle=0
 while [ "$idle" -lt 2 ]; do
@@ -67,7 +72,7 @@ impl Tools for PostgresTools<'_> {
 
 pub(crate) enum HelperMode<'request> {
     Shadow { password: &'request SecretString, database: &'request str },
-    Client(Duration),
+    Client(Option<time::Instant>),
     SchemaApply,
 }
 
@@ -93,11 +98,11 @@ pub(crate) async fn with_helper<T>(
             } else {
                 Vec::new()
             };
-            helper(docker, server(image, endpoint, password, database, HELPER_LIMIT, command), &uploads, true, Some(time::Instant::now() + HELPER_LIMIT), run).await
+            helper(docker, server(image, endpoint, password, database, command), &uploads, true, Some(time::Instant::now() + HELPER_LIMIT), run).await
         }
-        HelperMode::Client(lifespan) => {
-            let cmd = Some(vec!["sleep".to_owned(), lifespan.as_secs_f64().to_string()]);
-            helper(docker, ContainerCreateBody { cmd, ..helper_body(image, format!("container:{container}")) }, &[], false, Some(time::Instant::now() + lifespan), run).await
+        HelperMode::Client(until) => {
+            let cmd = Some(vec!["cat".to_owned()]);
+            helper(docker, attached(ContainerCreateBody { cmd, ..helper_body(image, format!("container:{container}")) }), &[], false, until, run).await
         }
         HelperMode::SchemaApply => {
             let cmd = Some(["sh", "-c", UNTIL_APPLIED, "sh", &(HELPER_LIMIT / 2).as_secs().to_string()].map(str::to_owned).into());
@@ -110,22 +115,23 @@ pub(crate) async fn with_restoration<T>(
     docker: &Docker,
     image: &str,
     password: &SecretString,
-    lifespan: Duration,
+    until: Option<time::Instant>,
     run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
-    let body = server(image.to_owned(), "none".to_owned(), password, "postgres", lifespan, vec!["postgres".to_owned()]);
-    helper(docker, body, &[], true, Some(time::Instant::now() + lifespan), run).await
+    helper(docker, server(image.to_owned(), "none".to_owned(), password, "postgres", vec!["postgres".to_owned()]), &[], true, until, run).await
 }
 
-fn server(image: String, network: String, password: &SecretString, database: &str, lifespan: Duration, command: Vec<String>) -> ContainerCreateBody {
+fn server(image: String, network: String, password: &SecretString, database: &str, command: Vec<String>) -> ContainerCreateBody {
     let host = format!("listen_addresses={}", core::net::Ipv4Addr::LOCALHOST);
-    ContainerCreateBody {
-        entrypoint: Some(vec!["timeout".to_owned(), "--signal=TERM".to_owned(), lifespan.as_secs_f64().to_string(), "docker-entrypoint.sh".to_owned()]),
+    attached(ContainerCreateBody {
+        entrypoint: Some(["sh", "-c", WHILE_ATTACHED, "sh"].map(str::to_owned).into()),
         cmd: Some(command.into_iter().chain(["-c", &host, "-c", "archive_mode=off", "-c", "ssl=off"].map(str::to_owned)).collect()),
         env: Some(vec![format!("{PASSWORD}={}", password.expose_secret()), format!("POSTGRES_DB={database}")]),
         ..helper_body(image, network)
-    }
+    })
 }
+
+fn attached(body: ContainerCreateBody) -> ContainerCreateBody { ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), ..body } }
 
 fn helper_body(image: String, network: String) -> ContainerCreateBody {
     ContainerCreateBody {
@@ -145,16 +151,22 @@ async fn helper<T>(
     until: Option<time::Instant>,
     run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
+    let held = body.attach_stdin == Some(true);
     let container = before(until, Temporary::create(docker, body, None)).await??;
     let id = container.id();
+    let mut attachment = None;
     let started = before(until, async {
         futures::future::OptionFuture::from((!uploads.is_empty()).then(|| docker.upload(id, uploads))).await.transpose()?;
+        let options = || AttachContainerOptions { stream: true, stdin: true, ..AttachContainerOptions::default() };
+        attachment = futures::future::OptionFuture::from(held.then(|| docker.api().attach_container(id, Some(options())))).await.transpose()?;
         docker.api().start_container(id, None).await?;
         futures::future::OptionFuture::from(postgres.then(|| wait_for_server(docker, id))).await.transpose()?;
         run(PostgresTools { docker, id, until }).await
     })
     .await;
-    match (started.flatten(), container.close().await) {
+    let closed = container.close().await;
+    drop(attachment);
+    match (started.flatten(), closed) {
         (outcome, Ok(())) => outcome,
         (Ok(_), Err(failure)) => Err(failure.into()),
         (Err(source), Err(cleanup)) => Err(DriverError::HelperCleanup { source: Box::new(source), cleanup: Box::new(cleanup) }),

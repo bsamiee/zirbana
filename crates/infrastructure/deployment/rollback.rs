@@ -207,7 +207,11 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
         running.extend(workloads(&state, active));
     }
     let retained = workloads(&prior, target);
-    let unsettled = (active != current).then(|| state.journal().for_revision(active)).into_iter().flatten().filter_map(|(id, operation)| operation.outcome().is_none().then(|| slot(id)).flatten());
+    let unsettled = (active != current)
+        .then(|| state.journal().for_revision(active))
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, operation)| (operation.outcome() != Some(&OperationOutcome::Applied)).then(|| slot(id)).flatten());
     let slots = running.keys().chain(retained.keys()).cloned().chain(unsettled).collect::<BTreeSet<_>>();
     let required = slots.iter().map(|slot| slot.machine.name()).chain(&ingress_hosts).collect::<BTreeSet<_>>();
     let project = project(&document.backend, environment);
@@ -252,10 +256,11 @@ fn guard(state: &Snapshot, revision: Revision, applied_only: bool) -> Option<&Di
         .for_revision(revision)
         .filter(|(id, operation)| id.target == OperationTarget::Release && (!applied_only || operation.outcome() == Some(&OperationOutcome::Applied)))
         .flat_map(|(_, operation)| operation.receipts())
-        .find_map(|receipt| match receipt {
+        .filter_map(|receipt| match receipt {
             NativeReceipt::ReleaseGuard { digest } => Some(digest),
             _ => None,
         })
+        .last()
 }
 
 fn stops_before(current: Option<&ContainerInspectResponse>, retained: Option<&ContainerInspectResponse>) -> bool {
@@ -415,11 +420,6 @@ impl Rollback {
                 let operation = claim
                     .update(|draft| {
                         let now = Timestamp::now();
-                        if self.active != self.current && draft.pending().is_some_and(|pending| pending.revision == self.active) {
-                            let previous = OperationId { revision: self.active, target: OperationTarget::Release, action: OperationAction::Apply };
-                            draft.journal_mut().finish(&previous, OperationOutcome::Rejected { reason: format!("restoring release {}", self.target) }, now)?;
-                            draft.abandon_release();
-                        }
                         let release = draft.begin_release(prepared.identity.clone(), OperationAction::Rollback, Some(direction), now)?;
                         self.changes.iter().try_for_each(|change| draft.journal_mut().intend(&change.operation(self.revision), now, Some(change.slot.machine.clone())).map(drop))?;
                         Ok::<_, zirbana_state::errors::StateFailure>(release)

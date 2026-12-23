@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 
+use jiff::Timestamp;
 use oci_spec::image::Digest;
 use rustix::process::Signal;
 use serde_json::json;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-use zirbana_state::environment::{ClaimStore, DeploymentIdentity};
+use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_state::errors::{JournalConflict, StateFailure, StateLocation};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::{Holder, Revision};
@@ -183,5 +184,25 @@ async fn a_failed_archive_write_leaves_the_pending_release_available_for_retry()
     assert_matches!(store.revision(&production, identity.revision).await,
         Err(StateFailure::MissingRevision { at: StateLocation::File(path), revision }) if path == archived && revision == identity.revision);
     assert_eq!(store.read(&production).await?.applied(), Some(&identity));
+    Ok(())
+}
+
+#[test]
+fn a_new_release_settles_the_work_of_the_one_it_replaces_and_keeps_provider_requests_open() -> Result<(), Box<dyn core::error::Error>> {
+    let (first, second) = (Timestamp::constant(1_795_592_607, 0), Timestamp::constant(1_795_592_707, 0));
+    let mut state = Snapshot::default();
+    let [replaced, current] = [first, second].map(|at| DeploymentIdentity { revision: Revision::new(at), fingerprint: at.to_string() });
+    let release = state.begin_release(replaced.clone(), OperationAction::Apply, None, first)?;
+    let of = |target, action| OperationId { revision: replaced.revision, target, action };
+    let machine = OperationTarget::Machine("machine:box".parse()?);
+    let process = OperationTarget::Process { machine: "machine:box".parse()?, app: "app:web".parse()?, process: Name::try_new("web")?, replica: None };
+    let network = of(OperationTarget::VirtualNetwork(Name::try_new("main")?), OperationAction::Create);
+    let created = of(machine.clone(), OperationAction::Create);
+    for id in [&of(machine, OperationAction::Apply), &of(process, OperationAction::Apply), &network, &created] {
+        state.journal_mut().intend(id, first, None)?;
+    }
+    let begun = state.begin_release(current.clone(), OperationAction::Apply, None, second)?;
+    assert_eq!(state.journal().unsettled().map(|(id, _)| id).collect::<Vec<_>>(), [&network, &created, &begun]);
+    assert_eq!((state.pending(), state.journal().require(&release)?.completed_at()), (Some(&current), Some(second)));
     Ok(())
 }

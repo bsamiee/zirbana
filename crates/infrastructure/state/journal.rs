@@ -146,6 +146,15 @@ impl OperationTarget {
 }
 
 impl OperationId {
+    const fn belongs_to_release(&self, held: &Operation) -> bool {
+        match (&self.target, self.action) {
+            (OperationTarget::Release | OperationTarget::Artifact { .. } | OperationTarget::ArtifactReplica { .. } | OperationTarget::Process { .. }, _)
+            | (OperationTarget::Machine(_), OperationAction::Apply) => true,
+            (OperationTarget::Task { .. }, _) => held.receipts.is_empty(),
+            _ => false,
+        }
+    }
+
     const fn exclusive(&self) -> bool {
         match (&self.target, self.action) {
             (OperationTarget::Machine(_), OperationAction::Apply) => false,
@@ -275,6 +284,8 @@ impl NativeReceipt {
                 Self::Machine { identity } | Self::ProviderAllocation { identity, .. },
             ) => held == identity,
             (_, Self::Removed)
+            | (Self::Task { exit: None, .. }, Self::Task { exit: None, .. })
+            | (Self::ReleaseGuard { .. }, Self::ReleaseGuard { .. })
             | (Self::Route { .. }, Self::Route { .. })
             | (Self::ReleaseSource(_) | Self::Rollback { .. }, Self::ReleaseGuard { .. })
             | (Self::ProviderOperation { .. }, Self::ProviderAllocation { .. })
@@ -417,6 +428,12 @@ impl Journal {
         self.record(id, Some(receipt), Some(Settlement { outcome: OperationOutcome::Applied, at }))
     }
 
+    pub(super) fn replace_releases(&mut self, current: Option<Revision>, at: Timestamp) {
+        let reason = || current.map_or_else(|| "its release was withdrawn".to_owned(), |revision| format!("release {revision} replaced its own"));
+        let replaced = self.0.values_mut().flatten().filter(|(id, held)| Some(id.revision) != current && held.settlement.is_none() && id.belongs_to_release(held));
+        replaced.for_each(|(_, held)| held.settlement = Some(Settlement { outcome: OperationOutcome::Rejected { reason: reason() }, at }));
+    }
+
     fn record(&mut self, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
         let held = self.0.get_mut(&id.revision.id).into_iter().flatten().find_map(|(held, operation)| (held == id).then_some(operation));
         apply_record(held.ok_or_else(|| conflict(id, JournalConflict::Missing))?, id, receipt, settlement)
@@ -426,7 +443,7 @@ impl Journal {
 fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
     let advance = receipt.filter(|next| receipts.last() != Some(next));
     if let Some(next) = &advance
-        && (settled.is_some() || next.completes(id).is_none() || !receipts.iter().all(|prior| next.follows(prior)))
+        && (settled.is_some() && !matches!(next, NativeReceipt::ReleaseGuard { .. }) || next.completes(id).is_none() || !receipts.iter().all(|prior| next.follows(prior)))
     {
         return Err(conflict(id, JournalConflict::Receipt));
     }
@@ -435,6 +452,9 @@ fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation,
         None => next.outcome != OperationOutcome::Applied || advance.as_ref().or_else(|| receipts.last()).and_then(|last| last.completes(id)) == Some(true),
     });
     settles.ok_or_else(|| conflict(id, JournalConflict::Outcome))?;
+    if matches!((receipts.last(), &advance), (Some(NativeReceipt::Task { exit: None, .. }), Some(NativeReceipt::Task { exit: None, .. }))) {
+        receipts.pop();
+    }
     receipts.extend(advance);
     *settled = settled.take().or(settlement);
     Ok(())

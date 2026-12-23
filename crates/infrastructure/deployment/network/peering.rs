@@ -155,6 +155,7 @@ async fn converge(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &Operation
     let retire = id.action == OperationAction::Retire;
     let phase = claim.state().journal().get(id);
     let mut intended = phase.is_some();
+    let mut requested = false;
     let mut pending = phase.map(provider_operation).transpose()?.flatten().map(|(_, receipt)| receipt);
     let settled = match phase.and_then(Operation::outcome) {
         Some(OperationOutcome::Applied) if retire => return Ok(Some(())),
@@ -209,9 +210,7 @@ async fn converge(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &Operation
                     None if let Some(receipt) = &expired => {
                         return Err(refuse(network, format!("{} could not be observed after provider operation {receipt} expired", id.target)));
                     }
-                    None if intended && pending.is_none() && !repeats => {
-                        return Err(refuse(network, format!("the earlier request for {} has no provider outcome", id.target)));
-                    }
+                    None if requested && !repeats => (),
                     Some(_) if !intended => return Err(refuse(network, format!("{} exists without a recorded owner", id.target))),
                     Some(observed) if matches!(observed.state, PeeringState::Deleting | PeeringState::Unknown) => {
                         return Err(refuse(network, format!("{} is retiring or in an unknown state", id.target)));
@@ -226,8 +225,8 @@ async fn converge(topology: &Topology<'_>, claim: &mut Claim<'_>, id: &Operation
                         },
                     _ => {
                         let request = claim.intend(id, Timestamp::now(), None).await?;
-                        intended = true;
-                        pending = match peering.create(request).await? {
+                        (intended, requested) = (true, true);
+                        pending = match super::answered(claim, id, peering.create(request).await).await? {
                             Outcome::Pending { resource, operation } => {
                                 announce(claim, id, resource, &operation).await?;
                                 Some(operation)

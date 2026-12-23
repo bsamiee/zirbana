@@ -12,8 +12,7 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 
 | [INDEX] | [BEHAVIOR]                                                                  | [HOME]                  | [CORRECT_BEHAVIOR]                                      |
 | :-----: | :-------------------------------------------------------------------------- | :---------------------- | :------------------------------------------------------ |
-|  [01]   | Requests recorded and never sent stay pending forever                       | `deployment/machines`   | Send again, look up or stop by the provider's guarantee |
-|  [02]   | Networks, disks, addresses, tunnels and databases outlive their declaration | `deployment/retirement` | Plans remove them or name what is kept                  |
+|  [01]   | Networks, disks, addresses, tunnels and databases outlive their declaration | `deployment/retirement` | Plans remove them or name what is kept                  |
 
 ## [02]-[FOUNDATION]
 

@@ -260,7 +260,7 @@ async fn deploy(
             let has_apps = !allocation.hosted.is_empty();
             let archived = crate::continuity::schedule::required(named, &destination.instances);
             for scope in destination.engine_scopes(id, daemons, !workers.is_empty() || archived.is_some()) {
-                machines::bootstrap::install_remote(&engine.0.clone().into(), id.name(), &work.host.engine, scope).await?;
+                machines::bootstrap::install_remote(&engine.0, id.name(), &work.host.engine, scope).await?;
             }
             let outcome = Box::pin(destination.prepare((id, engine.clone()), requirements, work, allocation, claim)).await?;
             if !outcome.failures.is_empty() {
@@ -328,19 +328,13 @@ async fn deploy(
         }
     }
     let container_images = containers.iter().filter_map(|container| work.images.get(&container.image).map(|image| (&container.id, &image.digest))).collect::<Vec<_>>();
-    let guarded = (named, &services, &placement.ingress, &schemas, container_images, &attachments);
+    let infrastructure = Environment { settings: Vec::new(), telemetry: None, prometheus: Vec::new(), backup: None, backup_policy: None, window: None, ..named.clone() };
+    let guarded = (infrastructure, &services, &placement.ingress, &schemas, container_images, &attachments);
     let guard = claim
         .update(|state| {
-            let actual = state.release_guard(&guarded)?;
-            match state.journal().require(&operation)?.receipts().last() {
-                Some(NativeReceipt::ReleaseGuard { digest }) if digest != &actual =>
-                    Err(DeploymentError::Unsupported { target: target.clone(), reason: format!("the infrastructure for pending release {revision} changed after its workloads started") }),
-                Some(NativeReceipt::ReleaseGuard { .. }) => Ok(actual),
-                _ => {
-                    state.journal_mut().receive(&operation, NativeReceipt::ReleaseGuard { digest: actual.clone() })?;
-                    Ok(actual)
-                }
-            }
+            let digest = state.release_guard(&guarded)?;
+            state.journal_mut().receive(&operation, NativeReceipt::ReleaseGuard { digest: digest.clone() })?;
+            Ok::<_, StateFailure>(digest)
         })
         .await?;
     let routed = placement

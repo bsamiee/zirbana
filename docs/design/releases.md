@@ -94,6 +94,8 @@ Intent is stored before a call, its receipt before polling and its outcome befor
 |  [04]   | Release task          | Exit status of the kept container                     | Runs again only where the container is gone    |
 |  [05]   | Route change          | Routes each proxy serves                              | Finishes the drain, or returns the old routes  |
 
+A new release settles the unfinished work of the one it replaces. Provider requests stay open until their own evidence settles them, and the next `apply` sends again what its provider does not hold.
+
 `state` shows records, settles an unresolved request by its evidence and releases a lapsed claim, naming its holder.
 
 ## [06]-[ROLLOUT]

@@ -104,9 +104,6 @@ impl Networks {
     }
 
     #[must_use]
-    pub const fn repeats_creation(&self) -> bool { matches!(self.provider(), Provider::Azure | Provider::Google) }
-
-    #[must_use]
     pub const fn routes_peerings(&self) -> bool { matches!(self.provider(), Provider::Aws) }
 
     #[must_use]

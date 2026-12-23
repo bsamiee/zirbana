@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use oci_spec::image::Arch;
+use tokio::io::AsyncReadExt;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::names::Name;
 use zirbana::project::Version;
@@ -11,6 +12,7 @@ use zirbana_filesystem::locks::Access;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::WriteOptions;
+use zirbana_ssh::commands::Process;
 
 use super::daemons::{manager, scope_of};
 use crate::DeploymentError;
@@ -61,7 +63,7 @@ pub(crate) async fn install_local<K, O>(host: &Host, installations: Vec<Installa
     Ok(())
 }
 
-pub(crate) async fn install_remote(machine: &Machine, target: &Name, engine: &Engine, scope: Scope) -> Result<(), DeploymentError> {
+pub(crate) async fn install_remote(connection: &zirbana_ssh::Client, target: &Name, engine: &Engine, scope: Scope) -> Result<(), DeploymentError> {
     const ACQUIRE: &str = r#"
         set -e
         path=$1 version=$2 release=$3
@@ -77,6 +79,7 @@ pub(crate) async fn install_remote(machine: &Machine, target: &Name, engine: &En
         chmod 755 "$staged"
         mv -fT -- "$staged" "$path"
     "#;
+    let machine = &Machine::from(connection.clone());
     let (home, architecture) = destination(machine, target).await?;
     let (local, cpu) = match architecture {
         Arch::Amd64 => ("x86_64", "x64"),
@@ -91,6 +94,7 @@ pub(crate) async fn install_remote(machine: &Machine, target: &Name, engine: &En
     let scoped = EngineHome::new(scope, &home);
     let copy = scoped.path(Location::Engine { version: &engine.version });
     let privilege = Privilege::from(scope_of(scope));
+    let _holding = lock_remote(connection, scoped).await?;
     let test = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(r#"test -f "$1" && test -x "$1""#), OsStr::new("sh"), copy.as_os_str()];
     let present = machine.run(test, &[], privilege).await?;
     match present.status {
@@ -108,6 +112,19 @@ pub(crate) async fn install_remote(machine: &Machine, target: &Name, engine: &En
     services.recover(&cleanup::service_name(scoped), NonZero::<usize>::MIN).await?;
     let timer = services.plan_schedule(&cleanup::timer(&services, scoped)?).await?;
     Ok(services.apply_change(&timer).await?)
+}
+
+async fn lock_remote(connection: &zirbana_ssh::Client, home: EngineHome<'_>) -> Result<Process, DeploymentError> {
+    const HOLD: &str = r#"mkdir -p -- "${1%/*}" && exec flock -- "$1" sh -c 'echo; exec cat'"#;
+    let elevated: &[&str] = match home {
+        EngineHome::System if connection.user() != "root" => &["sudo", "-n"],
+        EngineHome::System | EngineHome::User(_) => &[],
+    };
+    let path = home.path(Location::InstallLock);
+    let words = elevated.iter().copied().chain(["sh", "-c", HOLD, "sh"]).map(OsStr::new).chain([path.as_os_str()]);
+    let mut holding = connection.process(words).await?.fail_on_exit_status();
+    holding.read_u8().await?;
+    Ok(holding)
 }
 
 pub(crate) async fn destination(machine: &Machine, target: &Name) -> Result<(PathBuf, Arch), DeploymentError> {

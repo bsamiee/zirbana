@@ -13,7 +13,7 @@ use zirbana_state::journal::{Operation, OperationAction, OperationId, OperationO
 use zirbana_state::unit::Revision;
 use zirbana_virtual_networks::routes::IpForwarding;
 
-use super::{Topology, allocation, current, evidence, keep, latest, owns, refuse, retained, routes, segment, settled};
+use super::{Topology, allocation, current, evidence, keep, owns, refuse, retained, routes, segment, settled};
 use crate::DeploymentError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -38,7 +38,7 @@ pub(super) async fn reconcile_guests(
             let settings = settings(&keys);
             let is_enabled = sysctl::matches(&host, &settings).await?;
             let target = OperationTarget::GuestForwarding(id.clone());
-            let prior = latest(claim.state(), &target).map(|(attempt, held)| (attempt.clone(), held.outcome().cloned(), held.clone()));
+            let prior = claim.state().journal().latest(&target).map(|(attempt, held)| (attempt.clone(), held.outcome().cloned(), held.clone()));
             let operation = match &prior {
                 Some((attempt, None, held)) => {
                     (attempt.action == OperationAction::Attach && owns(held, &identity)).ok_or_else(|| refuse(name, "the gateway has a different unsettled forwarding operation"))?;

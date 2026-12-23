@@ -214,7 +214,7 @@ impl Journal<'_, '_, '_> {
         let value = loop {
             live = match live {
                 Some(value) if inspect(&value).1 => break value,
-                other => match request(other.as_ref(), attempt).await? {
+                other => match super::answered(self.claim, &id, request(other.as_ref(), attempt).await).await? {
                     Outcome::Ready(value) => break value,
                     Outcome::Pending { resource, operation } => {
                         self.claim.receive(&id, NativeReceipt::ProviderOperation { locator: resource, operation: serde_json::to_value(&operation)? }).await?;
@@ -242,10 +242,10 @@ impl Journal<'_, '_, '_> {
             (Some((_, true)), Some(OperationOutcome::Applied)) => Ok(None),
             (Some(_), Some(OperationOutcome::Applied)) if replaceable => requested(OperationAction::Replace),
             (None, Some(OperationOutcome::Applied)) if initial == OperationAction::Attach => requested(OperationAction::Replace),
-            (None, None) if self.routes.repeats_creation() => Ok(Some(id.clone())),
+            (None, None) => Ok(Some(id.clone())),
             (Some((_, ready)), None) if ready || initial == OperationAction::Attach || id.action == OperationAction::Replace || !held.receipts().is_empty() => Ok(Some(id.clone())),
             (None, _) => refused("is missing"),
-            _ => refused("needs repair"),
+            _ => refused("is visible without recorded ownership"),
         }
     }
 

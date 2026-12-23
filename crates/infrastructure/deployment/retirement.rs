@@ -274,7 +274,7 @@ impl Retirement {
         if matches!(self.selection, Selection::Workloads) && !applied.partial() && claim.state().pending().is_some() {
             claim
                 .update(|state| {
-                    state.abandon_release();
+                    state.abandon_release(Timestamp::now());
                     Ok::<_, DeploymentError>(())
                 })
                 .await?;

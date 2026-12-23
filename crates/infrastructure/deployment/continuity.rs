@@ -32,7 +32,6 @@ use crate::ownership::{checkout, project};
 use crate::plan::Target;
 use crate::remote::environment_store;
 use crate::requests::ArchiveId;
-use crate::services::postgres::tools::HELPER_LIMIT;
 use crate::{DeploymentError, DriverError, inventory, remote};
 
 pub(super) mod postgres;
@@ -343,10 +342,6 @@ async fn storage(document: &Document, named: &Environment, accounts: &Accounts) 
 
 async fn repository((backend, environment): (&Name, &Name), bucket: &ExistingBucket, accounts: &Accounts) -> Result<Repository<Metadata>, DeploymentError> {
     Ok(Repository::new(accounts.bucket_storage(bucket).await?, bucket.name().to_owned(), format!("{backend}/{environment}/backups/"), FORMAT))
-}
-
-fn remaining(deadline: Option<Instant>) -> core::time::Duration {
-    deadline.map_or(HELPER_LIMIT, |end| end.saturating_duration_since(tokio::time::Instant::now().into_std()).max(core::time::Duration::from_millis(1)))
 }
 
 fn unreached(machine: &Name) -> DeploymentError { DeploymentError::Unsupported { target: machine.clone(), reason: "no reachable recorded host for the PostgreSQL backup".to_owned() } }

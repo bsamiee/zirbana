@@ -261,7 +261,7 @@ impl Recovery<'_> {
             proved
                 .then(|| claim.state().journal().get(id).and_then(Operation::outcome).cloned())
                 .flatten()
-                .ok_or_else(|| "the owning service has no confirmed completion evidence for this operation".to_owned())
+                .ok_or_else(|| "its owner holds no finished result of it. The next `apply` looks again and sends what is absent".to_owned())
         }))
     }
 }

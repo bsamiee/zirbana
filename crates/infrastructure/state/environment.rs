@@ -110,7 +110,10 @@ impl Snapshot {
 
     pub fn releases(&self) -> impl Iterator<Item = &DeploymentIdentity> { self.pending.iter().chain(&self.applied) }
 
-    pub fn abandon_release(&mut self) { self.pending = None; }
+    pub fn abandon_release(&mut self, at: Timestamp) {
+        self.pending = None;
+        self.journal.replace_releases(None, at);
+    }
 
     pub fn begin_release(&mut self, identity: DeploymentIdentity, action: OperationAction, receipt: Option<NativeReceipt>, at: Timestamp) -> Result<OperationId, StateFailure> {
         let revision = identity.revision;
@@ -119,6 +122,7 @@ impl Snapshot {
         let recorded = self.applied.as_ref() != Some(&identity) && self.history.iter().any(|prior| prior.id == revision.id);
         (!recorded).ok_or(StateFailure::Recorded { revision })?;
         let id = OperationId { revision, target: OperationTarget::Release, action };
+        self.journal.replace_releases(Some(revision), at);
         self.journal.begin(&id, at, None, receipt)?;
         self.pending = Some(identity);
         Ok(id)

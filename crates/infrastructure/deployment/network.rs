@@ -243,7 +243,7 @@ impl<'deployment> Topology<'deployment> {
 
     async fn repair_network(&self, claim: &mut Claim<'_>, id: &OperationId, held: &Operation, (name, prefix): (&Name, Option<&IpNet>)) -> Result<bool, DeploymentError> {
         let (pending, prior) = (provider_operation(held)?, allocation::<networks::Network>(held)?);
-        if id.action == OperationAction::Retire || pending.is_none() && prior.is_none() {
+        if id.action == OperationAction::Retire {
             return Ok(false);
         }
         let declared = self.declared(name)?;
@@ -283,7 +283,7 @@ impl Resource<'_> {
         deadline: Instant,
     ) -> Result<networks::Network, DeploymentError> {
         let successful = async {
-            let pending = latest(claim.state(), &self.target).filter(|(_, held)| held.outcome().is_none()).map(|(_, held)| provider_operation(held)).transpose()?.flatten();
+            let pending = current(claim.state(), &self.target).filter(|(_, held)| held.outcome().is_none()).map(|(_, held)| provider_operation(held)).transpose()?.flatten();
             let observed = match pending {
                 Some((_, receipt)) => Some(self.wait(&observe, Some(&receipt), None).await?),
                 None => observed,
@@ -354,11 +354,11 @@ impl Resource<'_> {
             (None, Some(_)) => return Err(self.refuse("is visible without recorded ownership")),
             (None, None) if adopted => return Err(self.refuse("was not found at its declared native identity")),
             (None, None) => self.operation(action),
-            (Some((id, held)), None) if self.networks.repeats_creation() && id.action == action && !adopted && held.outcome().is_none() && held.receipts().is_empty() => id.clone(),
+            (Some((id, held)), None) if id.action == action && !adopted && held.outcome().is_none() && held.receipts().is_empty() => id.clone(),
             (Some(_), None) => return Err(self.refuse("could not be observed. Resolve the earlier operation before requesting a replacement")),
         };
         let attempt = claim.intend(&id, Timestamp::now(), None).await?;
-        let requested = create(attempt).await?;
+        let requested = answered(claim, &id, create(attempt).await).await?;
         if let Outcome::Pending { resource, operation } = &requested {
             claim.receive(&id, NativeReceipt::ProviderOperation { locator: resource.clone(), operation: serde_json::to_value(operation)? }).await?;
         }
@@ -413,10 +413,23 @@ fn provider_operation(held: &Operation) -> Result<Option<(&str, zirbana_virtual_
     }
 }
 
-fn latest<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> { state.journal().latest(target) }
+async fn answered<T, E>(claim: &mut Claim<'_>, id: &OperationId, answer: Result<T, E>) -> Result<T, DeploymentError>
+where DeploymentError: From<E> {
+    let error = match answer.map_err(DeploymentError::from) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    if let DeploymentError::Account(source) = &error
+        && source.rejected()
+    {
+        claim.finish(id, OperationOutcome::Rejected { reason: source.to_string() }, Timestamp::now()).await?;
+    }
+    Err(error)
+}
 
 fn current<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&'state OperationId, &'state Operation)> {
-    latest(state, target).filter(|(id, held)| id.action != OperationAction::Retire || held.outcome() != Some(&OperationOutcome::Applied))
+    let standing = state.journal().latest_where(target, |_, held| !matches!(held.outcome(), Some(OperationOutcome::Rejected { .. })));
+    standing.filter(|(id, held)| id.action != OperationAction::Retire || held.outcome().is_none())
 }
 
 fn allocation<T: DeserializeOwned>(held: &Operation) -> Result<Option<T>, DeploymentError> {

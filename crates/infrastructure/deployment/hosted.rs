@@ -80,18 +80,18 @@ pub(crate) async fn reconcile(
                 .journal()
                 .latest_where(&target, |id, operation| id.action == OperationAction::Create && !matches!(operation.outcome(), Some(OperationOutcome::Rejected { .. })))
                 .map(|(id, operation)| (id.clone(), cluster_receipt(operation), operation.outcome() == Some(&OperationOutcome::Applied), operation.request()));
-            let (operation, attempt, fresh, held, settled) = match prior {
+            let (operation, attempt, held, settled) = match prior {
                 None => {
                     if let Some(OperationOutcome::Rejected { reason }) = claim.state().journal().get(&current_create).and_then(Operation::outcome) {
                         return Err(refuse(name, reason));
                     }
                     let attempt = claim.dispatch(&current_create, Timestamp::now(), None, request.clone()).await?;
-                    (current_create, attempt, true, None, false)
+                    (current_create, attempt, None, false)
                 }
                 Some((id, held, settled, attempt)) => {
                     let held = held?;
                     claim.require_current().await?;
-                    (id, attempt, false, held, settled)
+                    (id, attempt, held, settled)
                 }
             };
             let cluster = match (held, servers.find(&settings, attempt).await?) {
@@ -100,7 +100,7 @@ pub(crate) async fn reconcile(
                     claim.receive(&operation, evidence(&found)?).await?;
                     found
                 }
-                (None, None) if fresh => match servers.create(&settings, attempt).await {
+                (None, None) if !settled => match servers.create(&settings, attempt).await {
                     Ok(created) => {
                         claim.receive(&operation, evidence(&created)?).await?;
                         created
@@ -122,8 +122,7 @@ pub(crate) async fn reconcile(
                     if mismatched == Some(true) {
                         return Err(refuse(name, "a resize operation is already pending for a different database configuration"));
                     }
-                    let submitted = entry.receipts().iter().any(|receipt| matches!(receipt, NativeReceipt::ProviderAllocation { .. }));
-                    Some((id.clone(), submitted))
+                    Some((id.clone(), false))
                 }
                 None => None,
             };

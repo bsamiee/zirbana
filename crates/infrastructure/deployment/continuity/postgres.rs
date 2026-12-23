@@ -21,7 +21,7 @@ use zirbana_postgres::{Endpoints, PostgresError};
 use zirbana_ssh::forwarding::Forward;
 use zirbana_state::record::{Instance, draw};
 
-use super::{BackupError, Database, remaining};
+use super::{BackupError, Database};
 use crate::continuity::Recovery;
 use crate::services::postgres::tools::{HelperMode, WORKING_DIRECTORY, with_helper, with_restoration};
 use crate::shares::{container, postgres_admin, postgres_port};
@@ -63,7 +63,7 @@ pub(crate) async fn capture(
             .await
             .transpose()?;
     let port = forward.as_ref().map_or(remote_port, Forward::port);
-    let captured = with_helper(docker, project, &database.instance, HelperMode::Client(remaining(deadline)), async |helper| {
+    let captured = with_helper(docker, project, &database.instance, HelperMode::Client(deadline.map(Into::into)), async |helper| {
         let name = database.name.as_str();
         let session = helper.administrator("127.0.0.1", name, administrator);
         let captured = Snapshot::hold(Endpoints { server: port, password: administrator, .. }, name, async |snapshot| {
@@ -103,7 +103,7 @@ pub(crate) async fn restore(
         }
     };
     let password = draw(Generated::Password, &mut UnwrapErr(SysRng));
-    with_restoration(docker, acquired.id.as_ref(), &password, remaining(deadline), async |helper| {
+    with_restoration(docker, acquired.id.as_ref(), &password, deadline.map(Into::into), async |helper| {
         let file = tokio::fs::File::from_std(file.reopen()?);
         docker.upload_archive(helper.id, WORKING_DIRECTORY, file).await?;
         let restored = backup::restore(helper.administrator("127.0.0.1", "postgres", &password), &database.name).await?;

@@ -16,6 +16,7 @@ use crate::ownership::{WorkloadLabel, labelled};
 enum Evidence {
     Removed,
     Exited { container: String, code: i64, message: Option<String> },
+    Lost,
     Pending(&'static str),
 }
 
@@ -25,6 +26,11 @@ pub(super) async fn settle(project: &Project, claim: &mut Claim<'_>, docker: Opt
     let (receipt, outcome) = match evidence(project, claim.state(), docker, id, entry).await {
         Err(error) => return Ok(Err(Report::new(error).to_string())),
         Ok(Evidence::Pending(reason)) => return Ok(Err(reason.to_owned())),
+        Ok(Evidence::Lost) => {
+            let outcome = OperationOutcome::Rejected { reason: "its container is gone, and its exit status with it".to_owned() };
+            claim.finish(id, outcome.clone(), Timestamp::now()).await?;
+            return Ok(Ok(outcome));
+        }
         Ok(Evidence::Removed) => (NativeReceipt::Removed, OperationOutcome::Applied),
         Ok(Evidence::Exited { container, code, message }) => (NativeReceipt::Task { container, exit: Some(code) }, exit_outcome(code, message.as_deref())),
     };
@@ -101,7 +107,7 @@ async fn task(
         _ => None,
     });
     let Some(container) = docker.container(expected.unwrap_or(&name)).await? else {
-        return Ok(Evidence::Pending("the recorded task has no visible native container"));
+        return Ok(Evidence::Lost);
     };
     let labels = container.config.as_ref().and_then(|config| config.labels.as_ref());
     let reference = ProcessReference { app: app.clone(), process: process.clone() }.hostname().to_string();

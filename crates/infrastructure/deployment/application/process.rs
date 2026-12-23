@@ -16,7 +16,7 @@ use oci_spec::image::Digest;
 use tokio::sync::{OnceCell, Semaphore};
 use uuid::Uuid;
 use zirbana::app::App;
-use zirbana::app::process::{Process, Ready, Restart, Start, Supervision};
+use zirbana::app::process::{Once, Process, Ready, Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
@@ -478,7 +478,6 @@ pub(crate) async fn task<I: core::borrow::Borrow<Runnable>>(
     spec.name.clone_from(&unique);
     spec.identity.clone_from(&unique);
     let observed = docker.container(prior.as_ref().map_or(unique.as_str(), |(id, _)| id.as_str())).await?;
-    let lost = || failed(format!("{reference} creation was recorded, but its native container is missing"));
     let (id, status, code, message) = match (prior.as_ref(), observed) {
         (_, Some(found)) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.differences(&found)?.is_empty() => {
             let id = found.id.ok_or_else(|| DockerError::Missing { subject: unique.clone() })?;
@@ -486,9 +485,10 @@ pub(crate) async fn task<I: core::borrow::Borrow<Runnable>>(
             let message = exit_reason(&state);
             (id, state.status, state.exit_code, message)
         }
-        (Some(_), None) => return Err(lost()),
+        (Some(_), None) if matches!(process.once, Once::Seed { .. }) =>
+            return Err(failed(format!("{reference} was started, and its container is gone. Whether it changed the new database is unknown"))),
         (_, Some(found)) => return Err(DockerError::from(Conflict { name: unique.clone(), owner: ConflictOwner::Container(found.id) }).into()),
-        (None, None) => (docker.create(&spec).await?, Some(ContainerStateStatusEnum::CREATED), None, None),
+        (_, None) => (docker.create(&spec).await?, Some(ContainerStateStatusEnum::CREATED), None, None),
     };
     let record = |exit| NativeReceipt::Task { container: id.clone(), exit };
     claim.receive(operation, record(None)).await?;
