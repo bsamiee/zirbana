@@ -21,7 +21,7 @@ pub trait Store {
 
     fn signal(&self, name: &str, payload: &RawValue) -> impl Future<Output = Result<usize, JobsError>> + Send;
 
-    fn dead(&self, limit: NonZero<u16>) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> + Send;
+    fn dead_letters(&self, limit: NonZero<u16>) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> + Send;
 
     fn replay(&self, id: &str) -> impl Future<Output = Result<Replay, JobsError>> + Send;
 }
@@ -33,7 +33,7 @@ impl Store for MemoryQueue {
 
     fn signal(&self, name: &str, payload: &RawValue) -> impl Future<Output = Result<usize, JobsError>> + Send { core::future::ready(self.signal(name.to_owned(), &payload)) }
 
-    fn dead(&self, limit: NonZero<u16>) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> + Send { core::future::ready(Ok(self.dead(limit))) }
+    fn dead_letters(&self, limit: NonZero<u16>) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> + Send { core::future::ready(Ok(self.dead_letters(limit))) }
 
     fn replay(&self, id: &str) -> impl Future<Output = Result<Replay, JobsError>> + Send { core::future::ready(Ok(self.replay(id))) }
 }

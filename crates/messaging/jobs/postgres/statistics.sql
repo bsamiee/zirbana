@@ -5,7 +5,7 @@ WITH queue_counts AS (
            count(j.id) FILTER (WHERE j.state = 'waiting' AND job.leased) AS leased,
            count(j.id) FILTER (WHERE j.state = 'waiting' AND job.suspended AND NOT job.ready) AS suspended,
            count(j.id) FILTER (WHERE j.state = 'dead') AS dead,
-           min(j.visible_at) FILTER (WHERE j.state = 'waiting' AND job.ready) AS oldest_ready
+           make_interval(secs => extract(epoch FROM transaction_timestamp() - min(j.visible_at) FILTER (WHERE j.state = 'waiting' AND job.ready))::float8) AS oldest_ready
     FROM jobs.queue q LEFT JOIN jobs.job j ON j.queue = q.name AND j.state IN ('waiting', 'dead')
     CROSS JOIN LATERAL (
         SELECT coalesce(j.lease_until > transaction_timestamp(), false) AS leased,
@@ -25,11 +25,14 @@ WITH queue_counts AS (
     SELECT q.name AS queue,
            count(o.id) FILTER (WHERE o.conflicted_at IS NULL) AS pending,
            count(o.conflicted_at) AS conflicts,
-           min(o.sent_at) FILTER (WHERE o.conflicted_at IS NULL) AS oldest_pending
+           make_interval(secs => extract(epoch FROM greatest(transaction_timestamp() - min(o.sent_at) FILTER (WHERE o.conflicted_at IS NULL), '0'))::float8) AS oldest_pending
     FROM jobs.queue q LEFT JOIN jobs.outbox o ON o.queue = q.name AND o.acknowledged_at IS NULL
     WHERE q.remote_app IS NOT NULL
     GROUP BY q.name
 )
-SELECT coalesce((SELECT json_agg(queue_counts ORDER BY name) FROM queue_counts), '[]'),
-       coalesce((SELECT json_agg(group_counts ORDER BY stream, name) FROM group_counts), '[]'),
-       coalesce((SELECT json_agg(outbox_counts ORDER BY queue) FROM outbox_counts), '[]')
+SELECT json_build_object(
+    'at', transaction_timestamp(),
+    'queues', coalesce((SELECT json_agg(queue_counts ORDER BY name) FROM queue_counts), '[]'),
+    'consumer_groups', coalesce((SELECT json_agg(group_counts ORDER BY stream, name) FROM group_counts), '[]'),
+    'outboxes', coalesce((SELECT json_agg(outbox_counts ORDER BY queue) FROM outbox_counts), '[]')
+)

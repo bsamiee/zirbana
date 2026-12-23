@@ -6,10 +6,11 @@ use sqlx::postgres::{PgArguments, PgBindIterExt};
 use sqlx::query::QueryScalar;
 use sqlx::types::Json;
 use sqlx::{PgExecutor, PgPool};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
+use super::notifications::Subscriptions;
 use super::schema::Schema;
 use super::{Database, Postgres, TimeLimits, commit};
 use crate::duration::PositiveDuration;
@@ -43,7 +44,7 @@ struct QueuedSend {
 struct BatchWriter {
     pool: PgPool,
     schema: Schema,
-    changed: watch::Sender<()>,
+    subscriptions: Arc<Subscriptions>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -120,7 +121,7 @@ impl SendBatcher {
         let budget = u32::try_from(budget).map_err(|source| sqlx::Error::Decode(Box::new(source)))?;
         let memory = usize::try_from(budget).unwrap_or(usize::MAX);
         let (requests, received) = mpsc::channel((memory / size_of::<QueuedSend>()).max(1));
-        let writer = BatchWriter { pool: database.pool.clone(), schema: database.schema.clone(), changed: database.changed.clone() };
+        let writer = BatchWriter { pool: database.pool.clone(), schema: database.schema.clone(), subscriptions: Arc::clone(&database.subscriptions) };
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut closed = writer.pool.close_event();
             drop(closed.do_until(writer.run(received)).await);
@@ -190,7 +191,7 @@ impl BatchWriter {
                 let id = ids.into_iter().next().ok_or(sqlx::Error::RowNotFound)?;
                 confirmed(id, committed)
             });
-            result.is_ok().then(|| self.changed.send_replace(()));
+            result.is_ok().then(|| self.subscriptions.notify(&row.queue));
             drop(row.reply.send(result));
         }
     }
@@ -207,7 +208,7 @@ impl BatchWriter {
     }
 
     fn reply_batch(&self, rows: Vec<QueuedSend>, ids: Vec<Uuid>, committed: &Result<(), JobsError>) {
-        (!ids.is_empty() && committed.is_ok()).then(|| self.changed.send_replace(()));
+        committed.is_ok().then(|| rows.chunk_by(|row, next| row.queue == next.queue).filter_map(<[_]>::first).for_each(|row| self.subscriptions.notify(&row.queue)));
         let mut ids = ids.into_iter();
         rows.into_iter().for_each(|row| {
             let result = ids.next().ok_or_else(|| JobsError::from(sqlx::Error::RowNotFound)).and_then(|id| confirmed(id, committed.clone()));

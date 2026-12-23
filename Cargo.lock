@@ -9964,6 +9964,7 @@ dependencies = [
  "jiff 1.1.1",
  "jiff-sqlx",
  "md-5",
+ "opentelemetry",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -9974,6 +9975,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-opentelemetry",
  "uuid",
 ]
 
@@ -9984,6 +9986,8 @@ dependencies = [
  "croner",
  "insta",
  "jiff 1.1.1",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "proptest",
  "rstest",
  "schemars 1.2.3",
@@ -9992,6 +9996,9 @@ dependencies = [
  "serde_path_to_error",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "zirbana-jobs",
 ]
 

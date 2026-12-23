@@ -1,4 +1,5 @@
 mod consumer_group;
+mod notifications;
 mod producer;
 pub(crate) mod queue;
 mod relay;
@@ -10,13 +11,14 @@ mod workflow;
 use core::time::Duration;
 use std::sync::{Arc, OnceLock};
 
-use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::OnceCell;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 
 use self::consumer_group::ConsumerGroupMember;
+use self::notifications::Subscriptions;
 use self::producer::SendBatcher;
 use self::queue::{QueueConsumer, Target};
 pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay, RelayOutcome};
@@ -41,7 +43,7 @@ struct Database {
     schema: Schema,
     batcher: OnceCell<SendBatcher>,
     listener: OnceLock<AbortOnDropHandle<()>>,
-    changed: watch::Sender<()>,
+    subscriptions: Arc<Subscriptions>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,7 +90,7 @@ impl Postgres {
     }
 
     #[must_use]
-    pub fn new(pool: PgPool, schema: Schema) -> Self { Self(Arc::new(Database { pool, schema, batcher: OnceCell::new(), listener: OnceLock::new(), changed: watch::Sender::new(()) })) }
+    pub fn new(pool: PgPool, schema: Schema) -> Self { Self(Arc::new(Database { pool, schema, batcher: OnceCell::new(), listener: OnceLock::new(), subscriptions: Arc::default() })) }
 
     #[must_use]
     pub fn pool(&self) -> &PgPool { &self.0.pool }
@@ -99,28 +101,15 @@ impl Postgres {
     #[must_use]
     pub fn with_notifications(self, direct: PgConnectOptions) -> Self {
         self.0.listener.get_or_init(|| {
-            let pool = self.0.pool.clone();
+            let (pool, schema, subscriptions) = (self.0.pool.clone(), self.0.schema.clone(), Arc::clone(&self.0.subscriptions));
             let direct = PgPoolOptions::new().max_connections(1).connect_lazy_with(direct);
-            let changed = self.0.changed.clone();
-            let channel = self.0.schema.qualify("jobs.ready");
             AbortOnDropHandle::new(tokio::spawn(async move {
                 let mut closed = pool.close_event();
                 drop(
                     closed
                         .do_until(async {
                             while !pool.is_closed() {
-                                let listening = async {
-                                    let mut listener = PgListener::connect_with(&direct).await?;
-                                    listener.eager_reconnect(false);
-                                    listener.listen(&channel).await?;
-                                    changed.send_replace(());
-                                    while listener.try_recv().await?.is_some() {
-                                        changed.send_replace(());
-                                    }
-                                    Ok(())
-                                };
-                                let error: Result<(), sqlx::Error> = listening.await;
-                                error.err().into_iter().for_each(|error| tracing::warn!(%error, "PostgreSQL job notifications interrupted"));
+                                subscriptions.listen(&direct, &schema).await.err().into_iter().for_each(|error| tracing::warn!(%error, "PostgreSQL job notifications interrupted"));
                                 sleep(POLL_INTERVAL).await;
                             }
                         })
@@ -137,16 +126,15 @@ impl Postgres {
 
     #[must_use]
     pub fn stream(&self, name: String, group: String, from: InitialPosition, config: WorkerConfig) -> Worker {
-        let member = ConsumerGroupMember::new(self.schema().clone(), name, group, from, config.stream_commit, TimeLimits::from_config(&config));
+        let member = ConsumerGroupMember::new(self.schema().clone(), name, group, from, &config);
         self.worker(Target::Stream(Box::new(member)), QueueKind::Stream, config)
     }
 
     fn worker(&self, target: Target, kind: QueueKind, config: WorkerConfig) -> Worker {
+        let changed = self.0.subscriptions.subscribe(target.name());
         let consumer = QueueConsumer::new(self.clone(), target, &config);
-        Worker::spawn(Store::Postgres { consumer, changed: self.0.changed.subscribe() }, kind, config)
+        Worker::spawn(Store::Postgres { consumer, changed }, kind, config)
     }
-
-    fn notify(&self) { self.0.changed.send_replace(()); }
 }
 
 // --- [TIME_LIMITS]

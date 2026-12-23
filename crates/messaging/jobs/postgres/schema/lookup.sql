@@ -50,10 +50,22 @@ create or replace function jobs.visible_after(delay interval) returns timestampt
     select greatest(clock_timestamp(), s.floor_sampled_at) + coalesce(visible_after.delay, '0') from jobs.installation s
 $$;
 
-create or replace function jobs.digest(queue text, id uuid, signal text, key text, delay interval, message json, headers jsonb) returns bytea language sql immutable as $$
-    select sha256(convert_to(jsonb_build_array(digest.queue, digest.id, digest.signal, digest.key, digest.delay, digest.message::jsonb, digest.headers)::text, 'UTF8'))
+create or replace function jobs.without_trace(headers jsonb) returns jsonb language sql immutable as $$
+    select without_trace.headers - '{traceparent,tracestate}'::text[]
 $$;
 
-create or replace function jobs.notify_workers() returns void language sql as $$
-    select pg_notify('jobs.ready', '')
+create or replace function jobs.digest(queue text, id uuid, signal text, key text, delay interval, message json, headers jsonb) returns bytea language sql immutable as $$
+    select sha256(convert_to(jsonb_build_array(digest.queue, digest.id, digest.signal, digest.key, digest.delay, digest.message::jsonb, jobs.without_trace(digest.headers))::text, 'UTF8'))
+$$;
+
+create or replace function jobs.channel(queue text) returns text language sql stable as $$
+    select md5(concat_ws('/', 'jobs.ready', channel.queue))
+$$;
+
+create or replace function jobs.notify_workers(queue text) returns void language sql as $$
+    select pg_notify(jobs.channel(notify_workers.queue), notify_workers.queue)
+$$;
+
+create or replace function jobs.notify_relay(remote_queue text) returns void language sql as $$
+    select pg_notify(jobs.channel(null), notify_relay.remote_queue)
 $$;

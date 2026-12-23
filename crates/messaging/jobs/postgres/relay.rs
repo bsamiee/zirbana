@@ -1,14 +1,18 @@
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeSet;
+use std::io::ErrorKind;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use futures::future::{BoxFuture, FutureExt, OptionFuture, join_all};
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgConnectOptions, PgPoolOptions};
-use sqlx::{Connection, FromRow, PgConnection, PgExecutor};
-use tokio::time::{Instant, sleep, timeout};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::types::Json;
+use sqlx::{FromRow, PgExecutor, PgPool};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::schema::Schema;
@@ -22,6 +26,17 @@ use crate::worker::state_machine::{DEFAULT_LEASE, POLL_INTERVAL};
 pub struct OutboxRelay {
     options: PgConnectOptions,
     schema: Schema,
+}
+
+struct Destination {
+    postgres: Postgres,
+    queues: watch::Sender<BTreeSet<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LocalQueues {
+    queues: BTreeSet<String>,
+    position: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,25 +77,27 @@ impl OutboxRelay {
     pub async fn run(&self, targets: &[Self], shutdown: CancellationToken) -> Result<(), JobsError> {
         let database = self.options.get_database();
         let source = self.connect(u32::try_from(targets.len()).unwrap_or(u32::MAX).max(1));
-        let destinations = targets.iter().map(|target| target.connect(1)).collect::<Vec<_>>();
+        let destinations = targets.iter().map(|target| Destination { postgres: target.connect(1), queues: watch::Sender::default() }).collect::<Vec<_>>();
         let partitions = self.connect(1);
-        let builder = ExponentialBuilder::new().with_min_delay(POLL_INTERVAL).with_max_delay(DEFAULT_LEASE).with_jitter().without_max_times();
-        let mut backoff = builder.build();
+        let mut delays = backoff();
         let result = loop {
-            match self.serve(&source, &destinations, &partitions, shutdown.child_token()).await {
+            let leader = self.connect(1);
+            let served = self.serve(&source, &destinations, &partitions, leader.pool(), shutdown.child_token()).await;
+            drop(timeout(DEFAULT_LEASE, leader.pool().close()).await);
+            match served {
                 _ if shutdown.is_cancelled() => break Ok(()),
                 Err(error) if error.is_transient() => {
                     tracing::warn!(database, %error, "Outbox relay interrupted, retrying");
-                    shutdown.run_until_cancelled(sleep(backoff.next().unwrap_or(DEFAULT_LEASE))).await;
+                    shutdown.run_until_cancelled(sleep(delays.next().unwrap_or(DEFAULT_LEASE))).await;
                 }
                 Err(error) => break Err(error),
                 Ok(()) => {
-                    backoff = builder.build();
+                    delays = backoff();
                     shutdown.run_until_cancelled(sleep(POLL_INTERVAL)).await;
                 }
             }
         };
-        join_all(core::iter::once(&source).chain(&destinations).chain(core::iter::once(&partitions)).map(|postgres| postgres.pool().close())).await;
+        join_all([&source, &partitions].into_iter().chain(destinations.iter().map(|target| &target.postgres)).map(|postgres| postgres.pool().close())).await;
         result
     }
 
@@ -88,56 +105,44 @@ impl OutboxRelay {
         Postgres::new(PgPoolOptions::new().max_connections(connections).acquire_timeout(DEFAULT_LEASE).connect_lazy_with(self.options.clone()), self.schema.clone())
     }
 
-    async fn serve(&self, source: &Postgres, targets: &[Postgres], partitions: &Postgres, shutdown: CancellationToken) -> Result<(), JobsError> {
+    async fn serve(&self, source: &Postgres, destinations: &[Destination], partitions: &Postgres, leader: &PgPool, shutdown: CancellationToken) -> Result<(), JobsError> {
         let elect = timeout(DEFAULT_LEASE, async {
-            let mut connection = PgConnection::connect_with(&self.options).await?;
-            let key = sqlx::query_scalar("SELECT hashtextextended($1, 0)").bind(self.schema.qualify("jobs.relay")).fetch_one(&mut connection).await?;
-            PgAdvisoryLock::with_key(PgAdvisoryLockKey::BigInt(key)).try_acquire(connection).await
+            let mut listener = PgListener::connect_with(leader).await?;
+            listener.eager_reconnect(false);
+            let elect = sqlx::query_as::<_, (bool, String)>(self.schema.sql("SELECT pg_try_advisory_lock(hashtextextended('jobs.relay', 0)), jobs.channel(NULL)"));
+            let (elected, channel) = elect.fetch_one(&mut listener).await?;
+            listener.listen(&channel).await?;
+            Ok::<_, sqlx::Error>(elected.then_some(listener))
         });
         let Some(elected) = shutdown.run_until_cancelled(elect).await else { return Ok(()) };
-        let mut leader = match elected.map_err(timed_out)?? {
-            sqlx::Either::Left(leader) => leader,
-            sqlx::Either::Right(connection) => {
-                drop(shutdown.run_until_cancelled(timeout(DEFAULT_LEASE, connection.close())).await);
-                return Ok(());
-            }
-        };
-        let failed = {
-            let mut tasks = FuturesUnordered::<BoxFuture<'_, Result<(), JobsError>>>::new();
-            tasks.push(Box::pin(self.advance(leader.as_mut(), shutdown.clone())));
-            tasks.push(Box::pin(Self::drop_partitions(partitions, shutdown.clone())));
-            tasks.extend(targets.iter().map(|target| Self::deliver(source, target, shutdown.clone()).boxed()));
-            tasks
-                .filter_map(|done| core::future::ready(done.err()))
-                .inspect(|_| shutdown.cancel())
-                .fold(None::<JobsError>, |prior, error| core::future::ready(prior.filter(|failure| !failure.is_transient() || error.is_transient()).or(Some(error))))
-                .await
-        };
-        match failed {
-            Some(error) => Err(error),
-            None => {
-                timeout(DEFAULT_LEASE, async {
-                    let connection = leader.release_now().await?;
-                    drop(connection.close().await);
-                    Ok::<_, sqlx::Error>(())
-                })
-                .await
-                .map_err(timed_out)??;
-                Ok(())
-            }
-        }
+        let Some(mut listener) = elected.map_err(timed_out)?? else { return Ok(()) };
+        let mut tasks = FuturesUnordered::<BoxFuture<'_, Result<(), JobsError>>>::new();
+        tasks.push(Box::pin(self.advance(&mut listener, destinations, shutdown.clone())));
+        tasks.push(Box::pin(Self::drop_partitions(partitions, shutdown.clone())));
+        tasks.extend(destinations.iter().map(|target| Self::deliver(source, target, shutdown.clone()).boxed()));
+        let failed = tasks
+            .filter_map(|done| core::future::ready(done.err()))
+            .inspect(|_| shutdown.cancel())
+            .fold(None::<JobsError>, |prior, error| core::future::ready(prior.filter(|failure| !failure.is_transient() || error.is_transient()).or(Some(error))))
+            .await;
+        failed.map_or(Ok(()), Err)
     }
 
-    async fn deliver(source: &Postgres, target: &Postgres, shutdown: CancellationToken) -> Result<(), JobsError> {
+    async fn deliver(source: &Postgres, Destination { postgres: target, queues }: &Destination, shutdown: CancellationToken) -> Result<(), JobsError> {
         let (source_options, target_options) = (source.pool().connect_options(), target.pool().connect_options());
         let (database, destination) = (source_options.get_database(), target_options.get_database());
+        let mut sends = queues.subscribe();
         let mut upkeep = Instant::now();
-        let builder = ExponentialBuilder::new().with_min_delay(POLL_INTERVAL).with_max_delay(DEFAULT_LEASE).with_jitter().without_max_times();
-        let mut backoff = builder.build();
+        let mut delays = backoff();
         let mut degraded = None;
         while !shutdown.is_cancelled() {
             let delivery = async {
-                let (regressed, outcomes) = source.relay(target).await?;
+                let local = target.local_queues().await?;
+                queues.send_if_modified(|known| {
+                    known.clone_from(&local.queues);
+                    false
+                });
+                let (regressed, outcomes) = source.relay(target, &local).await?;
                 if regressed {
                     source.requeue_after_restore(target).await?;
                     source.relay_batch(target).await
@@ -156,12 +161,12 @@ impl OutboxRelay {
                         }
                     });
                     degraded = Some(transient);
-                    shutdown.run_until_cancelled(sleep(backoff.next().unwrap_or(DEFAULT_LEASE))).await;
+                    shutdown.run_until_cancelled(sleep(delays.next().unwrap_or(DEFAULT_LEASE))).await;
                 }
                 Ok(outcomes) => {
                     degraded.is_some().then(|| tracing::info!(database, destination, "Outbox delivery resumed"));
                     degraded = None;
-                    backoff = builder.build();
+                    delays = backoff();
                     let conflicts = outcomes.iter().filter(|outcome| **outcome == RelayOutcome::Conflict).count();
                     (conflicts > 0).then(|| tracing::error!(database, destination, conflicts, "Outbox messages conflict with earlier receipts"));
                     if !shutdown.is_cancelled() && Instant::now() >= upkeep {
@@ -175,28 +180,28 @@ impl OutboxRelay {
                         });
                         upkeep = Instant::now() + DEFAULT_LEASE;
                     }
-                    OptionFuture::from(outcomes.is_empty().then(|| shutdown.run_until_cancelled(sleep(POLL_INTERVAL)))).await;
+                    OptionFuture::from(outcomes.is_empty().then(|| shutdown.run_until_cancelled(timeout_at(upkeep, sends.changed())))).await;
                 }
             }
         }
         Ok(())
     }
 
-    async fn advance(&self, leader: &mut PgConnection, shutdown: CancellationToken) -> Result<(), JobsError> {
+    async fn advance(&self, listener: &mut PgListener, destinations: &[Destination], shutdown: CancellationToken) -> Result<(), JobsError> {
         let mut upkeep = Instant::now();
         while !shutdown.is_cancelled() {
-            let (_, streams) = timeout(
+            let (_, waiting, streams) = timeout(
                 DEFAULT_LEASE,
-                sqlx::query_as::<_, (bool, Vec<String>)>(self.schema.sql(
-                    "SELECT jobs.advance_visibility_floor(),
+                sqlx::query_as::<_, (bool, bool, Vec<String>)>(self.schema.sql(
+                    "SELECT jobs.advance_visibility_floor(), EXISTS (SELECT FROM jobs.job WHERE state = 'waiting'),
                             ARRAY(SELECT s.name FROM jobs.stream s WHERE EXISTS (SELECT FROM jobs.stream_buffer b WHERE b.stream = s.name) ORDER BY s.name)",
                 ))
-                .fetch_one(&mut *leader),
+                .fetch_one(&mut *listener),
             )
             .await
             .map_err(timed_out)??;
             if !shutdown.is_cancelled() && Instant::now() >= upkeep {
-                timeout(DEFAULT_LEASE, self.schema.delete_expired(&mut *leader)).await.map_err(timed_out)??;
+                timeout(DEFAULT_LEASE, self.schema.delete_expired(&mut *listener)).await.map_err(timed_out)??;
                 upkeep = Instant::now() + DEFAULT_LEASE;
             }
             let mut active = false;
@@ -204,9 +209,23 @@ impl OutboxRelay {
                 if shutdown.is_cancelled() {
                     break;
                 }
-                active |= timeout(DEFAULT_LEASE, self.schema.append_records(&mut *leader, &name)).await.map_err(timed_out)?? > 0;
+                active |= timeout(DEFAULT_LEASE, self.schema.append_records(&mut *listener, &name)).await.map_err(timed_out)?? > 0;
             }
-            OptionFuture::from((!active).then(|| shutdown.run_until_cancelled(sleep(POLL_INTERVAL)))).await;
+            let until = match (active, waiting) {
+                (true, _) => Instant::now(),
+                (false, true) => Instant::now() + POLL_INTERVAL,
+                (false, false) => upkeep,
+            };
+            while let Some(Ok(received)) = shutdown.run_until_cancelled(timeout_at(until, listener.try_recv())).await {
+                let sent = received?.ok_or_else(|| sqlx::Error::Io(ErrorKind::ConnectionAborted.into()))?;
+                let queue = match sent.payload() {
+                    "" => break,
+                    queue => queue,
+                };
+                let hosted = |target: &&Destination| target.queues.borrow().contains(queue);
+                let known = destinations.iter().any(|target| hosted(&target));
+                destinations.iter().filter(|target| !known || hosted(target)).for_each(|target| target.queues.send_modify(|_| {}));
+            }
         }
         Ok(())
     }
@@ -228,22 +247,23 @@ impl OutboxRelay {
     }
 }
 
+fn backoff() -> ExponentialBackoff { ExponentialBuilder::new().with_min_delay(POLL_INTERVAL).with_max_delay(DEFAULT_LEASE).with_jitter().without_max_times().build() }
+
 // --- [BATCHES]
 
 impl Postgres {
-    pub async fn relay_batch(&self, target: &Self) -> Result<Vec<RelayOutcome>, JobsError> { self.relay(target).await.map(|(_, outcomes)| outcomes) }
+    pub async fn relay_batch(&self, target: &Self) -> Result<Vec<RelayOutcome>, JobsError> { self.relay(target, &target.local_queues().await?).await.map(|(_, outcomes)| outcomes) }
 
-    async fn relay(&self, target: &Self) -> Result<(bool, Vec<RelayOutcome>), JobsError> {
+    async fn relay(&self, target: &Self, local: &LocalQueues) -> Result<(bool, Vec<RelayOutcome>), JobsError> {
         #[derive(Deserialize)]
         struct Accepted {
             outcome: RelayOutcome,
         }
-        let queues = target.schema().local_queues(target.pool()).await?;
         let (batch, regressed, occupied) = sqlx::query_as::<_, (Box<RawValue>, bool, bool)>(self.schema().sql(
             "WITH batch AS MATERIALIZED (SELECT jobs.read_outbox($1::json) AS message)
              SELECT message, coalesce((message->>'regressed')::boolean, false), json_array_length(message->'rows') > 0 FROM batch",
         ))
-        .bind(queues.get())
+        .bind(Json(local))
         .fetch_one(self.pool())
         .await?;
         if occupied {
@@ -259,8 +279,13 @@ impl Postgres {
     }
 
     pub async fn requeue_after_restore(&self, target: &Self) -> Result<i32, JobsError> {
-        let queues = target.schema().local_queues(target.pool()).await?;
-        Ok(sqlx::query_scalar(self.schema().sql("SELECT jobs.requeue_after_restore($1::json)")).bind(queues.get()).fetch_one(self.pool()).await?)
+        let local = target.local_queues().await?;
+        Ok(sqlx::query_scalar(self.schema().sql("SELECT jobs.requeue_after_restore($1::json)")).bind(Json(&local)).fetch_one(self.pool()).await?)
+    }
+
+    async fn local_queues(&self) -> Result<LocalQueues, sqlx::Error> {
+        let Json(local) = sqlx::query_scalar(self.schema().sql("SELECT jobs.local_queues()")).fetch_one(self.pool()).await?;
+        Ok(local)
     }
 
     pub async fn delete_receipts(&self, target: &Self) -> Result<i64, JobsError> {
@@ -293,10 +318,6 @@ impl Schema {
     pub async fn append_records<'executor>(&self, executor: impl PgExecutor<'executor>, stream: &str) -> Result<i32, JobsError> {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.append_records($1)")).bind(stream).fetch_one(executor).await?)
     }
-
-    async fn local_queues<'executor>(&self, executor: impl PgExecutor<'executor>) -> Result<Box<RawValue>, sqlx::Error> {
-        sqlx::query_scalar(self.sql("SELECT jobs.local_queues()")).fetch_one(executor).await
-    }
 }
 
 // --- [CONFLICTS]
@@ -312,7 +333,9 @@ impl Postgres {
 
     pub async fn resolve_conflict(&self, queue: &str, id: uuid::Uuid, resolution: ConflictResolution) -> Result<bool, JobsError> {
         let resolve = self.schema().sql(match resolution {
-            ConflictResolution::Requeue => "UPDATE jobs.outbox SET conflicted_at = NULL, accepted_position = NULL WHERE queue = $1 AND id = $2 AND conflicted_at IS NOT NULL",
+            ConflictResolution::Requeue =>
+                "WITH requeued AS (UPDATE jobs.outbox SET conflicted_at = NULL, accepted_position = NULL WHERE queue = $1 AND id = $2 AND conflicted_at IS NOT NULL RETURNING queue)
+                 SELECT jobs.notify_relay(queue) FROM requeued",
             ConflictResolution::Discard => "DELETE FROM jobs.outbox WHERE queue = $1 AND id = $2 AND conflicted_at IS NOT NULL",
         });
         Ok(sqlx::query(resolve).bind(queue).bind(id).execute(self.pool()).await?.rows_affected() != 0)

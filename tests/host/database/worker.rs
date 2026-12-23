@@ -9,9 +9,10 @@ use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use futures::{StreamExt, TryStreamExt, stream};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions, PgSslMode};
 use tokio::time;
 use tokio::time::error::Elapsed;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::errors::Refusal;
 use zirbana::names::Name;
@@ -24,7 +25,7 @@ use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, DockerError, ImageReference, Project};
 use zirbana_jobs::dead_letters::{DeadLetterCause, Replay};
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema};
-use zirbana_jobs::postgres::{Expired, RelayOutcome};
+use zirbana_jobs::postgres::{Expired, OutboxRelay, RelayOutcome};
 use zirbana_jobs::{
     CancellationReason, CommitPolicy, DeadLetter, ErrorCode, HandlerResponse, InitialPosition, JobsError, NewJob, Outcome, Poll, PositiveDuration, Postgres, QueueKind, ScheduleError, Shutdown,
     Worker, WorkerConfig, WorkerEvent,
@@ -242,7 +243,7 @@ impl Store for Queued<'_> {
 
     async fn signal(&self, name: &str, payload: &serde_json::value::RawValue) -> Result<usize, JobsError> { self.database.signal(UPLOADS.name, name, &payload).await }
 
-    async fn dead(&self, limit: NonZero<u16>) -> Result<Vec<DeadLetter>, JobsError> { Schema::default().dead_letters(self.pool, UPLOADS.name, limit).await }
+    async fn dead_letters(&self, limit: NonZero<u16>) -> Result<Vec<DeadLetter>, JobsError> { Schema::default().dead_letters(self.pool, UPLOADS.name, limit).await }
 
     async fn replay(&self, id: &str) -> Result<Replay, JobsError> { Schema::default().replay(self.pool, id).await }
 }
@@ -417,6 +418,42 @@ async fn a_poll_leases_only_its_slots_and_hands_them_in_visibility_order(server:
 // --- [TRANSFERS]
 
 #[tokio::test]
+async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(), Failed> {
+    on("wake", async |server| {
+        let (api, media) = pair(server, 20).await?;
+        let [source, target] = [&api, &media].map(|pool| PgConnectOptions::clone(&pool.connect_options()));
+        let config = WorkerConfig { poll_interval: PositiveDuration::new(Duration::from_hours(1)), ..WorkerConfig::default() };
+        let worker = store(&media).with_notifications(target.clone()).queue(UPLOADS.name.to_owned(), config);
+        let mut other = PgListener::connect_with(&media).await?;
+        let channel = sqlx::query_scalar::<_, String>("SELECT jobs.channel('transcoded')").fetch_one(&media).await?;
+        other.listen(&channel).await?;
+        let shutdown = CancellationToken::new();
+        let relay = OutboxRelay::new(source, Schema::default());
+        let targets = [OutboxRelay::new(target, Schema::default())];
+        let sending = async {
+            for number in 1..=3 {
+                time::sleep(Duration::from_secs(2)).await;
+                sqlx::query("SELECT jobs.send('uploads', json_build_object('n', $1))").bind(number).execute(&api).await?;
+                let received = time::timeout(Duration::from_secs(2), work(&worker)).await??;
+                assert_eq!(received.decode::<Numbered>()?.number, i64::from(number), "an idle relay and an idle worker take the send without a poll");
+                completed(&worker, &received, Outcome::Completed).await?;
+            }
+            shutdown.cancel();
+            Ok::<_, Failed>(())
+        };
+        let (relayed, sent) = tokio::join!(relay.run(&targets, shutdown.clone()), sending);
+        sent?;
+        relayed?;
+        assert_matches!(other.next_buffered(), None, "another queue's channel stays silent");
+        assert_matches!(time::timeout(Duration::from_millis(100), other.recv()).await, Err(Elapsed { .. }), "another queue's channel stays silent");
+        let snapshot = store(&media).statistics().await?.ok_or_else(|| io::Error::other("the jobs schema is absent"))?;
+        assert_matches!(snapshot.queues.as_slice(), [queue] if queue.name == UPLOADS.name && (queue.ready, queue.leased, queue.oldest_ready) == (0, 0, None));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn concurrent_relays_deliver_each_source_record_once() -> Result<(), Failed> {
     let moved = on("concurrent-transfer", async |server| {
         let (api, media) = pair(server, 2).await?;
@@ -502,14 +539,14 @@ async fn schedule_enqueues_an_occurrence_only_past_the_last_one_its_queue_enqueu
         sqlx::query("SELECT jobs.define_queue('nightly', false, '7 days', '{}')").execute(pool).await?;
         let enqueued = stream::iter(OCCURRENCES)
             .then(async |(queue, due)| {
-                sqlx::query_scalar::<_, Option<String>>("SELECT jobs.enqueue_scheduled($1, $2::timestamptz)::text").bind(queue).bind(due).fetch_one(pool).await.map(|due| due.is_some())
+                sqlx::query_scalar::<_, bool>("SELECT jobs.enqueue_scheduled($1, $2::timestamptz, false) = $2::timestamptz").bind(queue).bind(due).fetch_one(pool).await
             })
             .try_collect::<Vec<_>>()
             .await?;
         Ok((enqueued, count(pool, "SELECT count(*) FROM jobs.job").await?))
     })
     .await?;
-    assert_eq!(enqueued, (vec![true, false, false, true, true], 3), "03:00 on `uploads`, again, 02:00 as a changed expression would name, 03:00 on `nightly`, and the next day's 03:00 on `uploads`");
+    assert_eq!(enqueued, (vec![true, true, false, true, true], 3), "03:00 on `uploads`, again, 02:00 as a changed expression would name, 03:00 on `nightly`, and the next day's 03:00 on `uploads`");
     Ok(())
 }
 

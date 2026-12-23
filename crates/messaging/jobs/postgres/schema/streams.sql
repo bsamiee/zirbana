@@ -36,7 +36,7 @@ begin
     get diagnostics given = row_count;
     update jobs.stream h set next_position = h.next_position + given where h.name = append_records.stream;
     if given > 0 then
-        perform jobs.notify_workers();
+        perform jobs.notify_workers(append_records.stream);
     end if;
     return given;
 end $$;

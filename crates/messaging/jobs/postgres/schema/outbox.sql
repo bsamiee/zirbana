@@ -75,6 +75,7 @@ begin
         elsif destination.stream then
             insert into jobs.stream_buffer (id, stream, payload, headers, sent_at)
                 values ((entry->>'id')::uuid, destination.name, entry->'message', (entry->'headers')::jsonb, (entry->>'sent_at')::timestamptz);
+            perform jobs.notify_relay(null);
             outcome := 'job';
         else
             holder := jobs.enqueue((entry->>'id')::uuid, destination.name, entry->'message', (entry->'headers')::jsonb, entry->>'key',

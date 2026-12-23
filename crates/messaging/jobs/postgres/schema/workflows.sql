@@ -104,7 +104,7 @@ begin
           and j.queue = deliver_signal.queue and j.state = 'waiting' and j.delivery is null;
     get diagnostics woken = row_count;
     if woken > 0 then
-        perform jobs.notify_workers();
+        perform jobs.notify_workers(deliver_signal.queue);
     end if;
     return woken;
 end $$;
@@ -124,5 +124,6 @@ begin
     insert into jobs.outbox (id, queue, message, signal, digest)
         values (operation, signal.queue, signal.payload, signal.name, jobs.digest(signal.queue, operation, signal.name, null, null, signal.payload, '{}'))
         on conflict do nothing;
+    perform jobs.notify_relay(signal.queue);
     return 0;
 end $$;

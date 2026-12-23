@@ -39,6 +39,15 @@ pub(super) enum Target {
     Stream(Box<ConsumerGroupMember>),
 }
 
+impl Target {
+    pub(super) fn name(&self) -> &str {
+        match self {
+            Self::Queue { name, version: _ } => name,
+            Self::Stream(group) => group.stream(),
+        }
+    }
+}
+
 #[derive(Debug, FromRow)]
 pub(super) struct Leased {
     id: uuid::Uuid,
@@ -78,7 +87,7 @@ impl QueueConsumer {
             }
             Request::Renew { at, leases, duration } => Ok(Response::Renewed { at, statuses: self.renew(leases, duration).await? }),
             Request::Settle { settlements } => self.settle(settlements).await.map(Response::Settled),
-            Request::EnqueueScheduled { slot } => self.enqueue_scheduled(slot).await.map(|()| Response::Scheduled { slot }),
+            Request::EnqueueScheduled { slot, first } => self.enqueue_scheduled(slot, first).await,
             Request::Release => self.release().await.map(|()| Response::Released),
         }
     }
@@ -142,14 +151,11 @@ impl QueueConsumer {
         }
     }
 
-    async fn enqueue_scheduled(&self, slot: Timestamp) -> Result<(), JobsError> {
-        let name = match &*self.target {
-            Target::Queue { name, version: _ } => name,
-            Target::Stream(group) => group.stream(),
-        };
-        let enqueued = sqlx::query(self.postgres.schema().sql("SELECT jobs.enqueue_scheduled($1, $2)")).bind(name).bind(jiff_sqlx::Timestamp::from(slot));
-        self.limits.run(self.postgres.pool(), async |connection| enqueued.execute(connection).await).await?;
-        Ok(())
+    async fn enqueue_scheduled(&self, slot: Timestamp, first: bool) -> Result<Response, JobsError> {
+        let enqueuing = sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(self.postgres.schema().sql("SELECT jobs.enqueue_scheduled($1, $2, $3)"));
+        let enqueuing = enqueuing.bind(self.target.name()).bind(jiff_sqlx::Timestamp::from(slot)).bind(first);
+        let last = self.limits.run(self.postgres.pool(), async |connection| enqueuing.fetch_one(connection).await).await?;
+        Ok(Response::Scheduled { last: last.to_jiff() })
     }
 
     pub(crate) async fn handle(&self, request: &HandlerRequest) -> Result<HandlerResponse, JobsError> {
@@ -193,17 +199,13 @@ impl Postgres {
     pub async fn pause(&self, queue: &str, paused: bool) -> Result<bool, JobsError> {
         let change = sqlx::query(self.schema().sql("UPDATE jobs.queue SET paused = $2 WHERE name = $1 AND remote_app IS NULL AND NOT stream AND paused IS DISTINCT FROM $2")).bind(queue).bind(paused);
         let changed = TimeLimits::default().run(self.pool(), async |connection| change.execute(connection).await).await?.rows_affected() != 0;
-        changed.then(|| self.notify());
+        changed.then(|| self.0.subscriptions.notify(queue));
         Ok(changed)
     }
 
     pub async fn dead_letters(&self, queue: &str, filter: impl Into<DeadLetterFilter>) -> Result<Vec<DeadLetter>, JobsError> { self.schema().dead_letters(self.pool(), queue, filter).await }
 
-    pub async fn replay(&self, id: &str) -> Result<Replay, JobsError> {
-        let replayed = self.schema().replay(self.pool(), id).await?;
-        (replayed == Replay::Queued).then(|| self.notify());
-        Ok(replayed)
-    }
+    pub async fn replay(&self, id: &str) -> Result<Replay, JobsError> { self.schema().replay(self.pool(), id).await }
 
     pub async fn discard_dead(&self, queue: &str, id: &str) -> Result<bool, JobsError> {
         let discard = sqlx::query(self.schema().sql("DELETE FROM jobs.job WHERE queue = $1 AND id = $2 AND state = 'dead'")).bind(queue).bind(parse_id(id)?);

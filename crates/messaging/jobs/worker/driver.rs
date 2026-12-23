@@ -81,10 +81,7 @@ impl Store {
                     }
                     Request::Renew { at, leases, duration } => Response::Renewed { at, statuses: memory.renew(leases, now, duration) },
                     Request::Settle { settlements } => Response::Settled(memory.settle(settlements, now, wall)),
-                    Request::EnqueueScheduled { slot } => {
-                        memory.enqueue_scheduled(slot, now, wall);
-                        Response::Scheduled { slot }
-                    }
+                    Request::EnqueueScheduled { slot, first } => Response::Scheduled { last: memory.enqueue_scheduled(slot, first, now, wall) },
                     Request::Release => Response::Released,
                 });
                 matches!(answer, Response::Settled(_) | Response::Scheduled { .. }).then(|| queue.changed.send_replace(()));

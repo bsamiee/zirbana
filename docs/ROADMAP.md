@@ -28,9 +28,6 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [16]   | Pinned Traefik and Zitadel images have published advisories                     | `deployment/services`                       | Pins with a published advisory are replaced                |
 |  [18]   | Hosted PostgreSQL applies roles and databases with no plan or removal           | `databases/postgres`                        | Hosted servers take the plan self-hosted ones take         |
 |  [19]   | Connection reserve and temporary file share are fixed                           | `databases/postgres`                        | Both are fields with a stated default                      |
-|  [20]   | One send wakes every worker of every queue, and the relay polls                 | `messaging/jobs`                            | Sends wake the workers and relay of their queue            |
-|  [21]   | Traces stop at a queue                                                          | `messaging/jobs`                            | Jobs hold the `traceparent` of their send                  |
-|  [22]   | Schedules enqueue the newest missed time alone                                  | `messaging/jobs`                            | Catch-up is a field: every missed time, the newest or none |
 |  [23]   | Telemetry queries decode every batch and hold every duration in memory          | `observability/telemetry`                   | Queries read columns, and durations are histograms         |
 |  [24]   | Partition size and message limits are fixed                                     | `messaging/jobs`, `observability/telemetry` | Each is a field with a stated default                      |
 |  [25]   | Containers with a lifetime of zero are accepted                                 | `containers/docker`                         | Zero is refused                                            |

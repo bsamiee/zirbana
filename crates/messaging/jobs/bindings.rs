@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 use crate::duration::PositiveDuration;
 use crate::retry::RetryPolicy;
-use crate::schedule::Cron;
+use crate::schedule::{Cron, MissedTimes};
 use crate::stream::InitialPosition;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -22,7 +22,12 @@ pub struct WorkerOptions {
 pub enum Source {
     Queue(Queue),
     Stream(Stream),
-    Schedule { cron: Cron, into: Queue },
+    Schedule {
+        cron: Cron,
+        #[serde(default)]
+        missed: MissedTimes,
+        into: Queue,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]

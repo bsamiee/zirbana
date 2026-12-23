@@ -5,6 +5,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use serde_with::{MapPreventDuplicates, serde_as};
 
 use crate::duration::PositiveDuration;
+use crate::propagation::current_headers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,7 +23,7 @@ pub struct NewJob {
 }
 
 impl NewJob {
-    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> { Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: BTreeMap::new() }) }
+    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> { Ok(Self { payload: to_raw_value(payload)?, key: None, delay: None, headers: current_headers() }) }
 
     #[must_use]
     pub fn with_key(mut self, key: String) -> Self {

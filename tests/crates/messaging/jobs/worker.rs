@@ -110,7 +110,7 @@ async fn timeout_cancels_a_handler_and_the_lease_remains_held_until_expiry() -> 
     assert_eq!((&again.lease.id, again.lease.attempt.get(), start.elapsed()), (&lapsing_id, 2, lease), "only the abandoned job becomes ready at lease expiry");
     assert_ne!(again.lease.delivery, lapsing.lease.delivery, "redelivery owns a fresh lease");
     completed(&worker, &again, Outcome::Completed).await?;
-    assert_matches!(queue.dead(NonZero::<u16>::MAX).as_slice(), [letter] if letter.id == inside_id && letter.cause == DeadLetterCause::Failed, "the settlement inside the lease still applies");
+    assert_matches!(queue.dead_letters(NonZero::<u16>::MAX).as_slice(), [letter] if letter.id == inside_id && letter.cause == DeadLetterCause::Failed, "the settlement inside the lease still applies");
     Ok(())
 }
 
@@ -143,7 +143,7 @@ async fn repeated_lease_expiry_buries_exhausted_work_and_allows_the_next_job() -
     assert_eq!((&next.lease.id, start.elapsed()), (&behind, available.get()), "the next due job bypasses exhausted work");
     completed(&worker, &next, Outcome::Completed).await?;
     assert_matches!(
-        queue.dead(NonZero::<u16>::MAX).as_slice(),
+        queue.dead_letters(NonZero::<u16>::MAX).as_slice(),
         [letter] if letter.id == exhausted && letter.attempt.get() == 2 && letter.cause == DeadLetterCause::Attempts && letter.payload.get() == "73",
         "dead letters count only the two deliveries handed to the worker and preserve the exhausted payload",
     );
@@ -302,7 +302,7 @@ async fn settling_during_grace_ends_the_worker_before_its_deadline(#[case] timeo
     assert_matches!(ended?, WorkerEvent::Shutdown, "settlement ends the open poll");
     assert_eq!(start.elapsed(), settles, "shutdown ends when the active delivery settles");
     assert_eq!(
-        queue.dead(NonZero::<u16>::MAX).iter().map(|letter| (&letter.id, letter.cause)).collect::<Vec<_>>(),
+        queue.dead_letters(NonZero::<u16>::MAX).iter().map(|letter| (&letter.id, letter.cause)).collect::<Vec<_>>(),
         timeout.map(|_| (&id, DeadLetterCause::Failed)).into_iter().collect::<Vec<_>>(),
         "grace preserves the actual settlement of both running and previously cancelled handlers",
     );

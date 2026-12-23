@@ -28,6 +28,7 @@ futures = { workspace = true, features = ["alloc"] }
 jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform"] }
 jiff-sqlx = { workspace = true, optional = true }
 md-5.workspace = true
+opentelemetry = { workspace = true, features = ["trace"] }
 schemars = { workspace = true, optional = true, features = ["derive", "raw_value", "std"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -38,6 +39,7 @@ thiserror.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
+tracing-opentelemetry.workspace = true
 uuid = { workspace = true, features = ["std", "v7"] }
 
 [lints]
