@@ -226,17 +226,6 @@ impl<'description> Bindings<'description> {
         }
         .map(|files| files.into_iter().map(|(path, source)| Artifact { path, source }).collect())
     }
-
-    pub fn render_all(&self, languages: impl IntoIterator<Item = Language>, version: &str) -> Result<Vec<(Language, Vec<Artifact>)>, NEVec<DeclarationError>> {
-        languages
-            .into_iter()
-            .map(|language| match self.render(language, version) {
-                Ok(files) => Validated::Good((language, files)),
-                Err(faults) => Validated::Fail(faults),
-            })
-            .collect::<Validated<Vec<_>, _>>()
-            .ok()
-    }
 }
 
 // --- [COMPILATION]

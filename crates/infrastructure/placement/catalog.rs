@@ -19,7 +19,7 @@ pub mod postgres;
 // --- [VALUES] --------------------------------------------------------------------------
 
 #[expect(clippy::expect_used, reason = "The bundled TOML inventory lists concrete OCI image pins")]
-static IMAGES: LazyLock<BTreeMap<String, ImageDigest>> = LazyLock::new(|| toml::from_str(include_str!("../../definition/project/images.toml")).expect("a pinned OCI image inventory"));
+static IMAGES: LazyLock<BTreeMap<String, ImageDigest>> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("a pinned OCI image inventory"));
 
 pub const REGION: &str = "us-east-1";
 const VALKEY_PORT: NonZero<u16> = NonZero::new(6379).unwrap();

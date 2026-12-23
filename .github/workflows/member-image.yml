@@ -201,7 +201,7 @@ jobs:
                   yq -p toml -o toml -i '
                     .postgres = strenv(NAME) + ":" + strenv(TAG) + "@" + strenv(DIGEST) |
                     .postgres_spatial = strenv(NAME) + ":" + strenv(TAG) + "-spatial@" + strenv(SPATIAL)
-                  ' crates/definition/project/images.toml
+                  ' crates/infrastructure/placement/images.toml
                   printf 'changed=%s\n' "$(git diff --name-only)" >>"$GITHUB_OUTPUT"
             - name: Open or update the pin pull request
               if: ${{ steps.pin.outputs.changed != '' }}

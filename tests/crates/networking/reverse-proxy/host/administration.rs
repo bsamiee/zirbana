@@ -34,7 +34,7 @@ impl Drop for Proxy {
 
 impl Proxy {
     fn start(routes: &[u8]) -> Outcome<Self> {
-        let mut images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../../crates/definition/project/images.toml"))?;
+        let mut images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../../crates/infrastructure/placement/images.toml"))?;
         let image = images.remove("traefik").ok_or("the catalog names no Traefik image")?;
         let proxy = Self { name: format!("zirbana-reverse-proxy-{}", process::id()), image };
         docker(&["network", "create", &proxy.name])?;
