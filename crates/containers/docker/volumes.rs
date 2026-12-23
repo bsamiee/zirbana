@@ -26,7 +26,7 @@ impl Docker {
             },
         };
         let matches = observed.name == name
-            && project.shares(Some(&observed.labels))
+            && project.namespace.admits(request.labels.as_ref(), Some(&observed.labels))
             && request.labels.iter().flatten().all(|(key, value)| observed.labels.get(key) == Some(value))
             && request.driver.as_deref().filter(|driver| !driver.is_empty()).is_none_or(|driver| observed.driver == driver)
             && request.driver_opts.iter().flatten().all(|(key, value)| observed.options.get(key) == Some(value));
