@@ -17,7 +17,7 @@ use crate::machines::MachineIdentity;
 use crate::machines::google::{OWNER_LABEL, Zone, has_owner, instances, labelled_owner, numeric, owned, submit, submitted, submitted_in};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Zone {
     pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
@@ -231,8 +231,6 @@ impl Zone {
 
     fn disk_path(&self, name: &str) -> String { format!("zones/{}/disks/{name}", self.name) }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn disks(client: &Client) -> Result<client::Disks, ProviderError> { client.open(async |credentials| client::Disks::builder().with_credentials(credentials).build().await).await }
 

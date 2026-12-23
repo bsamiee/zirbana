@@ -21,6 +21,46 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Assignment {
+    Assign { droplet_id: NonZero<u64> },
+    Unassign,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    #[serde(alias = "reserved_ipv6")]
+    reserved_ip: ReservedIp,
+    links: Option<Links>,
+}
+
+#[derive(Deserialize)]
+struct ReservedIp {
+    pub ip: IpAddr,
+    region: Option<RegionSlug>,
+    region_slug: Option<String>,
+    locked: Option<bool>,
+    droplet: Option<Assignee>,
+}
+
+#[derive(Deserialize)]
+struct Assignee {
+    id: NonZero<u64>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+impl ReservedIp {
+    fn region(&self) -> Option<&str> { self.region_slug.as_deref().or_else(|| self.region.as_ref().map(|region| region.slug.as_str())) }
+
+    fn owner(&self) -> Option<Uuid> { tagged_owner(&self.droplet.as_ref()?.tags, ADDRESS_TAG) }
+
+    fn assigned_to(&self) -> Option<NonZero<u64>> { self.droplet.as_ref().map(|droplet| droplet.id) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Region {
     pub(crate) async fn read_address(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
         let found = match lookup {
@@ -119,46 +159,6 @@ impl Region {
             .transpose()
     }
 }
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Assignment {
-    Assign { droplet_id: NonZero<u64> },
-    Unassign,
-}
-
-#[derive(Deserialize)]
-struct Answer {
-    #[serde(alias = "reserved_ipv6")]
-    reserved_ip: ReservedIp,
-    links: Option<Links>,
-}
-
-#[derive(Deserialize)]
-struct ReservedIp {
-    pub ip: IpAddr,
-    region: Option<RegionSlug>,
-    region_slug: Option<String>,
-    locked: Option<bool>,
-    droplet: Option<Assignee>,
-}
-
-#[derive(Deserialize)]
-struct Assignee {
-    id: NonZero<u64>,
-    #[serde(default)]
-    tags: Vec<String>,
-}
-
-impl ReservedIp {
-    fn region(&self) -> Option<&str> { self.region_slug.as_deref().or_else(|| self.region.as_ref().map(|region| region.slug.as_str())) }
-
-    fn owner(&self) -> Option<Uuid> { tagged_owner(&self.droplet.as_ref()?.tags, ADDRESS_TAG) }
-
-    fn assigned_to(&self) -> Option<NonZero<u64>> { self.droplet.as_ref().map(|droplet| droplet.id) }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 const fn address_path(address: IpAddr) -> &'static str {
     match address {

@@ -23,6 +23,39 @@ const PROVIDER: Provider = Provider::Incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[serde_as]
+#[derive(Debug, Clone, Deserialize)]
+struct StorageVolume {
+    name: String,
+    description: String,
+    config: BTreeMap<String, String>,
+    #[serde_as(as = "DefaultOnNull")]
+    #[serde(default)]
+    used_by: Vec<String>,
+}
+
+impl StorageVolume {
+    fn owner(&self) -> Option<Uuid> { self.config.get(OWNER_KEY).and_then(|value| value.parse().ok()) }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VolumeSnapshot {
+    name: String,
+    content_type: String,
+}
+
+impl VolumeSnapshot {
+    fn owner(&self) -> Option<Uuid> { self.name.strip_prefix("volume-").and_then(|attempt| attempt.parse().ok()) }
+}
+
+#[derive(Serialize)]
+struct VolumeUpdate {
+    config: BTreeMap<String, String>,
+    description: String,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Project {
     pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
         let pool = self.pool()?;
@@ -261,39 +294,6 @@ impl Project {
         })
     }
 }
-
-#[serde_as]
-#[derive(Debug, Clone, Deserialize)]
-struct StorageVolume {
-    name: String,
-    description: String,
-    config: BTreeMap<String, String>,
-    #[serde_as(as = "DefaultOnNull")]
-    #[serde(default)]
-    used_by: Vec<String>,
-}
-
-impl StorageVolume {
-    fn owner(&self) -> Option<Uuid> { self.config.get(OWNER_KEY).and_then(|value| value.parse().ok()) }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct VolumeSnapshot {
-    name: String,
-    content_type: String,
-}
-
-impl VolumeSnapshot {
-    fn owner(&self) -> Option<Uuid> { self.name.strip_prefix("volume-").and_then(|attempt| attempt.parse().ok()) }
-}
-
-#[derive(Serialize)]
-struct VolumeUpdate {
-    config: BTreeMap<String, String>,
-    description: String,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn if_match(request: reqwest::RequestBuilder, etag: Option<HeaderValue>) -> reqwest::RequestBuilder {
     match etag {

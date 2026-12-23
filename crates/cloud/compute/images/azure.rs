@@ -11,6 +11,19 @@ use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Image {
+    source_virtual_machine: Option<Reference>,
+    provisioning_state: Option<PollerStatus>,
+}
+
+impl Image {
+    fn captures(&self, machine: &str) -> bool { same_id(self.source_virtual_machine.as_ref().and_then(|source| source.id.as_deref()), Some(machine)) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl ResourceGroup {
     pub(crate) async fn read_image(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
         let found = match (lookup, machine) {
@@ -52,15 +65,4 @@ impl ResourceGroup {
             Some(_) => Err(ProviderError::configuration(Provider::Azure, &image.id, "the image has another owner")),
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Image {
-    source_virtual_machine: Option<Reference>,
-    provisioning_state: Option<PollerStatus>,
-}
-
-impl Image {
-    fn captures(&self, machine: &str) -> bool { same_id(self.source_virtual_machine.as_ref().and_then(|source| source.id.as_deref()), Some(machine)) }
 }

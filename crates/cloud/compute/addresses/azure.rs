@@ -19,6 +19,30 @@ use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+struct InterfaceChange {
+    url: Url,
+    body: Value,
+    etag: String,
+    interface: Resource<NetworkInterface>,
+    address: Resource<PublicIp>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PublicIp {
+    resource_guid: Option<String>,
+    provisioning_state: Option<PollerStatus>,
+    pub ip_address: Option<String>,
+    ip_configuration: Option<Reference>,
+    nat_gateway: Option<Reference>,
+    #[serde(rename = "publicIPAddressVersion")]
+    version: Option<String>,
+    #[serde(rename = "publicIPAllocationMethod")]
+    method: Option<String>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl ResourceGroup {
     pub(crate) async fn read_address(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
         let found = match lookup {
@@ -186,26 +210,4 @@ impl ResourceGroup {
         let response = self.client.mutate("change the Azure public address assignment", Method::Put, &change.url, Some(Revision::Match(&change.etag)), Some(request), Some(&body)).await?;
         submitted(&address.id, &change.url, &change.url, &response, true)
     }
-}
-
-struct InterfaceChange {
-    url: Url,
-    body: Value,
-    etag: String,
-    interface: Resource<NetworkInterface>,
-    address: Resource<PublicIp>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PublicIp {
-    resource_guid: Option<String>,
-    provisioning_state: Option<PollerStatus>,
-    pub ip_address: Option<String>,
-    ip_configuration: Option<Reference>,
-    nat_gateway: Option<Reference>,
-    #[serde(rename = "publicIPAddressVersion")]
-    version: Option<String>,
-    #[serde(rename = "publicIPAllocationMethod")]
-    method: Option<String>,
 }

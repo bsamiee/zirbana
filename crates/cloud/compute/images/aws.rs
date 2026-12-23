@@ -8,7 +8,7 @@ use crate::machines::MachineIdentity;
 use crate::machines::aws::{Effect, Operation, Region, is_ready, own_account, owner_tags, selection, tagged_owner, unique, without_retry};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Region {
     pub(crate) async fn read_image(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
@@ -58,8 +58,6 @@ impl Region {
         }
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn find(client: &Client, lookup: Lookup<'_>) -> Result<Option<Image>, ProviderError> {
     let operation = "observe the EC2 machine image";

@@ -21,6 +21,65 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SnapshotKind {
+    Droplet,
+    Volume,
+}
+
+#[serde_as]
+#[derive(Deserialize)]
+struct Volume {
+    id: Uuid,
+    size_gigabytes: Option<NonZero<u64>>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    droplet_ids: Vec<NonZero<u64>>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    tags: Vec<String>,
+    region: RegionSlug,
+}
+
+#[serde_as]
+#[derive(Deserialize)]
+pub(crate) struct Snapshot {
+    pub id: String,
+    pub name: String,
+    resource_type: SnapshotKind,
+    min_disk_size: Option<NonZero<u32>>,
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnNull")]
+    tags: Vec<String>,
+}
+
+impl Snapshot {
+    pub(crate) fn owner(&self) -> Option<Uuid> { tagged_owner(&self.tags, OWNER_TAG) }
+}
+
+#[derive(Deserialize)]
+struct VolumeAnswer {
+    volume: Volume,
+}
+
+#[derive(Deserialize)]
+struct Volumes {
+    volumes: Vec<Volume>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotAnswer {
+    snapshot: Snapshot,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Snapshots {
+    pub snapshots: Vec<Snapshot>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Region {
     pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
         let found = match lookup {
@@ -129,65 +188,6 @@ impl Region {
         Ok(Submitted::new(id, action))
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SnapshotKind {
-    Droplet,
-    Volume,
-}
-
-#[serde_as]
-#[derive(Deserialize)]
-struct Volume {
-    id: Uuid,
-    size_gigabytes: Option<NonZero<u64>>,
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    droplet_ids: Vec<NonZero<u64>>,
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    tags: Vec<String>,
-    region: RegionSlug,
-}
-
-#[serde_as]
-#[derive(Deserialize)]
-pub(crate) struct Snapshot {
-    pub id: String,
-    pub name: String,
-    resource_type: SnapshotKind,
-    min_disk_size: Option<NonZero<u32>>,
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    tags: Vec<String>,
-}
-
-impl Snapshot {
-    pub(crate) fn owner(&self) -> Option<Uuid> { tagged_owner(&self.tags, OWNER_TAG) }
-}
-
-#[derive(Deserialize)]
-struct VolumeAnswer {
-    volume: Volume,
-}
-
-#[derive(Deserialize)]
-struct Volumes {
-    volumes: Vec<Volume>,
-}
-
-#[derive(Deserialize)]
-struct SnapshotAnswer {
-    snapshot: Snapshot,
-}
-
-#[derive(Deserialize)]
-struct Snapshots {
-    snapshots: Vec<Snapshot>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn find_snapshot(client: &Client, id: &str, kind: SnapshotKind) -> Result<Option<Snapshot>, ProviderError> {
     let found = client.find::<SnapshotAnswer>(["snapshots", id]).await?;

@@ -18,7 +18,7 @@ use crate::machines::MachineIdentity;
 use crate::machines::aws::{Effect, OWNER_TAG, Operation, Region, attribute, is_ready, own_account, owner_tags, selection, tagged_owner, unique, without_retry};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Region {
     pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { find(&self.client, lookup).await?.map(|volume| self.describe_volume(&volume)).transpose() }
@@ -281,8 +281,6 @@ impl Region {
         Ok(Found::new(id, id, tagged_owner(volume.tags()), ready, Disk { bytes: Some(ByteSize::gib(gib).as_u64()), attached }))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [VOLUMES]
 

@@ -11,7 +11,7 @@ use crate::machines::MachineIdentity;
 use crate::machines::google::{OWNER_LABEL, Zone, instances, labelled_owner, numeric, owned, submit, submitted};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Zone {
     pub(crate) async fn read_image(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
@@ -51,7 +51,5 @@ impl Zone {
         submitted(&self.project, Location::Global, &image.id, Some(numeric(&image.immutable)?), request, answer)
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn images(client: &Client) -> Result<client::Images, ProviderError> { client.open(async |credentials| client::Images::builder().with_credentials(credentials).build().await).await }

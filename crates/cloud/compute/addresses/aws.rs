@@ -10,7 +10,7 @@ use crate::machines::MachineIdentity;
 use crate::machines::aws::{Effect, Operation, Region, is_ready, owner_tags, selection, tagged_owner, unique, without_retry};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Region {
     pub(crate) async fn read_address(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> { find(&self.client, lookup).await?.map(|address| describe(&address)).transpose() }
@@ -96,8 +96,6 @@ impl Region {
 
     async fn network_interface(&self, machine: MachineIdentity<'_>, requested: Option<&str>) -> Result<String, ProviderError> { interface_of(&self.instance(machine).await?, machine.id, requested) }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn find(client: &Client, lookup: Lookup<'_>) -> Result<Option<types::Address>, ProviderError> {
     let operation = "observe the EC2 Elastic IP";

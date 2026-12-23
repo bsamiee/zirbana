@@ -14,7 +14,7 @@ use crate::machines::MachineIdentity;
 use crate::machines::google::{OWNER_LABEL, Zone, instances, labelled_owner, numeric, owned, region, submit, submitted, submitted_in};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Zone {
     pub(crate) async fn read_address(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
@@ -138,8 +138,6 @@ impl Zone {
             .ok_or_else(|| ProviderError::configuration(Provider::Google, &address.id, "the address no longer has the recorded identity"))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn addresses(client: &Client) -> Result<client::Addresses, ProviderError> { client.open(async |credentials| client::Addresses::builder().with_credentials(credentials).build().await).await }
 

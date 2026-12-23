@@ -23,6 +23,34 @@ use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManagedDisk {
+    pub unique_id: Option<String>,
+    provisioning_state: Option<PollerStatus>,
+    #[serde(rename = "diskSizeGB")]
+    disk_size_gb: Option<i32>,
+    disk_size_bytes: Option<u64>,
+    creation_data: Option<CreationData>,
+}
+
+impl ManagedDisk {
+    fn is_ready(&self) -> bool { self.provisioning_state == Some(PollerStatus::Succeeded) }
+
+    fn copies(&self, disk: &str) -> bool {
+        self.creation_data.as_ref().is_some_and(|source| same_id(source.create_option.as_deref(), Some("Copy")) && same_id(source.source_resource_id.as_deref(), Some(disk)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreationData {
+    create_option: Option<String>,
+    source_resource_id: Option<String>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl ResourceGroup {
     pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
         let found = match lookup {
@@ -241,34 +269,6 @@ impl ResourceGroup {
         submitted(&disk.id, url, url, &response, true)
     }
 }
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ManagedDisk {
-    pub unique_id: Option<String>,
-    provisioning_state: Option<PollerStatus>,
-    #[serde(rename = "diskSizeGB")]
-    disk_size_gb: Option<i32>,
-    disk_size_bytes: Option<u64>,
-    creation_data: Option<CreationData>,
-}
-
-impl ManagedDisk {
-    fn is_ready(&self) -> bool { self.provisioning_state == Some(PollerStatus::Succeeded) }
-
-    fn copies(&self, disk: &str) -> bool {
-        self.creation_data.as_ref().is_some_and(|source| same_id(source.create_option.as_deref(), Some("Copy")) && same_id(source.source_resource_id.as_deref(), Some(disk)))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreationData {
-    create_option: Option<String>,
-    source_resource_id: Option<String>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn require_identity(found: &Resource<ManagedDisk>, expected: &Identity) -> Result<(), ProviderError> {
     (same_id(found.id.as_deref(), Some(&expected.id)) && same_id(found.properties.as_ref().and_then(|properties| properties.unique_id.as_deref()), Some(&expected.immutable)))

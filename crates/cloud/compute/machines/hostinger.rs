@@ -148,7 +148,7 @@ impl Machines {
         if prior.setup_started || server.state.as_deref() != Some("initial") || server.subscription_id.as_deref() != Some(subscription) {
             return Ok(discovered());
         }
-        let paid = self.client.get::<Vec<Subscription>>(["billing", "v1", "subscriptions"], &[]).await?;
+        let paid = self.client.subscriptions().await?;
         if !paid.iter().any(|held| held.id == subscription && held.status.as_deref().is_some_and(|state| state.eq_ignore_ascii_case("active"))) {
             return Ok(discovered());
         }
@@ -440,12 +440,6 @@ pub struct UpgradeEstimate {
     pub total: i64,
     pub credits_applied: i64,
     pub amount_due: i64,
-}
-
-#[derive(Deserialize)]
-struct Subscription {
-    id: String,
-    status: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

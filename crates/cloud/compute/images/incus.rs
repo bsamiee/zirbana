@@ -13,46 +13,6 @@ use crate::resource::{Found, Identity, Lookup, Operation, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-impl Project {
-    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
-        let found = match lookup {
-            Lookup::Id(id) => find(&self.client, id).await,
-            Lookup::Owner(owner) => recover(&self.client, &image_name(owner), owner).await,
-        }?;
-        Ok(found.map(|image| Found::new(&image.fingerprint, &image.fingerprint, image.owner(), true, ())))
-    }
-
-    pub(crate) async fn create_image(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        #[derive(Serialize)]
-        struct Capture<'instance> {
-            #[serde(rename = "type")]
-            kind: &'static str,
-            name: &'instance str,
-        }
-
-        #[derive(Serialize)]
-        struct Publication<'instance> {
-            source: Capture<'instance>,
-            aliases: [ImageAlias; 1],
-            properties: BTreeMap<&'static str, String>,
-        }
-
-        let (instance, _) = existing(&self.client, machine.id).await?;
-        owns(&instance, machine.owner(Provider::Incus)?)?;
-        (instance.uuid() == Some(machine.immutable) && instance.is_stopped())
-            .ok_or_else(|| ProviderError::configuration(Provider::Incus, machine.id, "an image is captured from the stopped recorded instance"))?;
-        let publication =
-            Publication { source: Capture { kind: "instance", name: machine.id }, aliases: [ImageAlias { name: image_name(owner) }], properties: BTreeMap::from([(OWNER_KEY, owner.to_string())]) };
-        let operation = self.client.start(self.client.request(Method::POST, &["images"])?.json(&publication)).await?;
-        Ok(Submitted { id: None, operation: Some(Operation::Incus(operation)) })
-    }
-
-    pub(crate) async fn delete_image(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        let operation = self.client.submit(self.client.request(Method::DELETE, &["images", &image.id])?).await?;
-        Ok(Submitted::new(&image.id, operation.map(Operation::Incus)))
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub enum ImageSource<'image> {
     Local(&'image str),
@@ -122,6 +82,46 @@ impl<'source> From<ImageSource<'source>> for Source<'source> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Project {
+    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
+        let found = match lookup {
+            Lookup::Id(id) => find(&self.client, id).await,
+            Lookup::Owner(owner) => recover(&self.client, &image_name(owner), owner).await,
+        }?;
+        Ok(found.map(|image| Found::new(&image.fingerprint, &image.fingerprint, image.owner(), true, ())))
+    }
+
+    pub(crate) async fn create_image(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        #[derive(Serialize)]
+        struct Capture<'instance> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            name: &'instance str,
+        }
+
+        #[derive(Serialize)]
+        struct Publication<'instance> {
+            source: Capture<'instance>,
+            aliases: [ImageAlias; 1],
+            properties: BTreeMap<&'static str, String>,
+        }
+
+        let (instance, _) = existing(&self.client, machine.id).await?;
+        owns(&instance, machine.owner(Provider::Incus)?)?;
+        (instance.uuid() == Some(machine.immutable) && instance.is_stopped())
+            .ok_or_else(|| ProviderError::configuration(Provider::Incus, machine.id, "an image is captured from the stopped recorded instance"))?;
+        let publication =
+            Publication { source: Capture { kind: "instance", name: machine.id }, aliases: [ImageAlias { name: image_name(owner) }], properties: BTreeMap::from([(OWNER_KEY, owner.to_string())]) };
+        let operation = self.client.start(self.client.request(Method::POST, &["images"])?.json(&publication)).await?;
+        Ok(Submitted { id: None, operation: Some(Operation::Incus(operation)) })
+    }
+
+    pub(crate) async fn delete_image(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
+        let operation = self.client.submit(self.client.request(Method::DELETE, &["images", &image.id])?).await?;
+        Ok(Submitted::new(&image.id, operation.map(Operation::Incus)))
+    }
+}
 
 pub(crate) async fn launch_image(client: &Client, source: ImageSource<'_>) -> Result<Option<Image>, ProviderError> {
     let (reference, held) = match source {
