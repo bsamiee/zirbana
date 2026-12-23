@@ -16,7 +16,7 @@ async fn the_remote_daemon_builds_and_runs_the_app_from_the_controllers_git_snap
     let proof = unique("node-resource");
     let module = format!("const proof = {proof:?};\n");
     let (tag, wanted, image) = Box::pin(served(&docker, "node", NODE, async |snapshot| {
-        let application = Application::new(node("./apps/portfolio"));
+        let application = Application::new("host-image".to_owned(), node("./apps/portfolio"));
         let inputs = read(&docker, &application, snapshot).await?;
         let content = ImageContent::Application { application: &application, inputs: &inputs, generated: Some(("apps/portfolio/zirbana/resources.js", &module)), served: None };
         Ok((ImageDefinition::try_from(&content)?, content.paths()))

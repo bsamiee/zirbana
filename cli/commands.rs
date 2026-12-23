@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use secrecy::SecretString;
 use zirbana::project::Document;
 use zirbana_deployment::continuity::{self, BackupError, Database};
-use zirbana_deployment::host::{Host, Run, STARTED, processors};
+use zirbana_deployment::host::{Engine, Host, Run, STARTED, processors};
 use zirbana_deployment::plan::{self, Target};
 use zirbana_deployment::rollback::{self, Rollback};
 use zirbana_deployment::rollout::{self, ApplyReport};
@@ -35,7 +35,7 @@ impl Project {
             root: fs_err::canonicalize(self.directory.unwrap_or_else(|| ".".into())).map_err(|source| CliError::Io { action: Action::Directory, source })?,
             home: self.home.ok_or(CliError::MissingHome)?.components().collect(),
             path: self.path,
-            engine: env::current_exe().map_err(|source| CliError::Io { action: Action::Engine, source })?,
+            engine: engine()?,
             auth_config: credential(zirbana::registry::DOCKER_AUTH_CONFIG),
             doppler_token: credential(zirbana_deployment::accounts::credentials::DOPPLER_TOKEN),
             started: self.started.unwrap_or_else(Timestamp::now),
@@ -71,6 +71,8 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }
         finished => finished,
     }
 }
+
+fn engine() -> Result<Engine, CliError> { env::current_exe().and_then(Engine::read).map_err(|source| CliError::Io { action: Action::Engine, source }) }
 
 fn regroup(started: Timestamp) -> io::Error {
     let grouped = env::current_exe().and_then(|engine| {

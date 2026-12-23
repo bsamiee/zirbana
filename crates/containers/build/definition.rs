@@ -118,7 +118,7 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
             ImageContent::Files { folder, generated } => return static_site::definition(folder, generated),
             ImageContent::Application { application, inputs, generated, served } => (application, inputs, generated, served),
         };
-        let Application { ecosystem, command, cache, cache_namespace, arguments } = application;
+        let Application { project, ecosystem, command, cache, arguments } = application;
         let normal = PathBuf::from(normalize(ecosystem.path()));
         let member = normal.strip_prefix(&inputs.root).map_err(|_| EcosystemError::Unlisted { folder: normal.clone(), root: PathBuf::from(&inputs.root) })?.display().to_string();
         let (folder, root) = (normalize(ecosystem.folder()), in_repository(&inputs.root));
@@ -132,11 +132,12 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
         };
         let staged = |entry: &String| copy("src", entry, &in_repository(entry));
         let write = |path: &str, text: &str| literal_file(text, |delimiter| format!("RUN install -D -m 0644 /dev/stdin {} <<'{delimiter}'", quote(path)));
+        let (manifests, prepared) = (inputs.manifests.iter().map(staged), steps.prepare.is_some());
         let sources = if custom { Either::Left(iter::once(copy("src", ".", &in_repository("")))) } else { Either::Right(inputs.sources.iter().map(staged)) };
         let builder = inputs.images.builder;
         let written = steps.outputs.iter().copied().map(str::to_owned).chain(cache.iter().map(|kept| in_repository(&normalize(kept)))).unique();
         let mounts = steps.stores.iter().copied().map(cache_mount).chain(written.map(|output| {
-            let id = hash([cache_namespace, &root, builder, &output].join("\0").as_bytes());
+            let id = hash([project, &root, builder, &output].join("\0").as_bytes());
             format!("{},id={}-$TARGETARCH,sharing=locked", cache_mount(&output), id.digest())
         }));
         let placeholders = inputs.placeholders.iter().filter(|_| !custom).map(|placeholder| write(&in_repository(placeholder), ""));
@@ -159,10 +160,12 @@ impl TryFrom<&ImageContent<'_>> for ImageDefinition {
             .chain(["ARG TARGETARCH".to_owned()])
             .chain(steps.prelude)
             .chain([format!("WORKDIR {root}")])
-            .chain(inputs.files.iter().chain(&inputs.manifests).map(staged))
+            .chain(inputs.files.iter().map(staged))
+            .chain(manifests.clone().filter(|_| !prepared))
             .chain(placeholders)
             .chain(steps.install)
             .chain(sources)
+            .chain(manifests.filter(|_| prepared))
             .chain(generated.map(|(path, text)| write(&in_repository(&path), text)))
             .chain(steps.prepare)
             .chain(arguments.keys().map(|name| format!("ARG {name}")))

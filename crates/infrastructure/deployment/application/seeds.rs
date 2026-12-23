@@ -1,12 +1,9 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use tokio::sync::OnceCell;
 use zirbana::app::App;
 use zirbana::app::process::{Once, Process};
-use zirbana::app::source::Source;
 use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
@@ -22,7 +19,7 @@ use zirbana_state::journal::{DatabaseIdentity, NativeReceipt, Operation, Operati
 use zirbana_state::record::Record;
 use zirbana_state::unit::Revision;
 
-use super::{LaunchFailure, image, plain, process};
+use super::{LaunchFailure, image, process};
 use crate::DeploymentError;
 use crate::host::Host;
 use crate::services::{database_identity, serving};
@@ -186,11 +183,11 @@ pub(crate) async fn repair(docker: &Docker, project: &Project, claim: &mut Claim
 }
 
 pub(super) async fn run(
-    target @ (docker, daemon, project): (&Docker, &Daemon, &Project),
+    target @ (docker, _, project): (&Docker, &Daemon, &Project),
     (document, host): (&Document, &Host),
     instances: &[Instance],
     record: &Record,
-    bound: NonZero<usize>,
+    image: &impl AsyncFn(&App) -> Result<image::Runnable, DeploymentError>,
     selected: &[Id<{ Kind::App }>],
 ) -> Result<Vec<LaunchFailure>, DeploymentError> {
     let mut seeds = requests(document).filter(|(app, ..)| selected.contains(&app.id)).peekable();
@@ -199,7 +196,6 @@ pub(super) async fn run(
     }
     claimed(document, host, async |claim| {
         let bindings = Bindings::new(instances);
-        let (apps, snapshot) = (document.apps.iter().filter(|app| selected.contains(&app.id)).collect::<Vec<_>>(), OnceCell::new());
         let values = serving(record);
         let proxy = instances.iter().find(|instance| instance.category == zirbana::service::ServiceKind::ReverseProxy).map(Instance::name);
         let mut blocked = BTreeSet::new();
@@ -216,11 +212,7 @@ pub(super) async fn run(
                 let seed = OperationTarget::Seed { app: app.id.clone(), process: name.clone(), database };
                 let operation = recorded(claim.state(), &seed).ok_or_else(|| failure(format!("{name} has no recorded intent for a newly created database")))?.0.clone();
                 let prepare = async {
-                    let input = match app.source {
-                        Source::Image(_) => None,
-                        Source::Base(_) | Source::Files(_) => Some(snapshot.get_or_try_init(|| image::input(host, &apps)).await?),
-                    };
-                    let image = image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound)).await?;
+                    let image = image(app).await?;
                     let variables = super::runtime_values(document, app, instances, &values, proxy)?;
                     Ok((image, variables))
                 };

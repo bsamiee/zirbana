@@ -154,7 +154,7 @@ async fn timer_effect_depends_on_native_state_and_both_unit_files(
     };
     let install = with_host(reply, async |host| {
         let services = ServiceManager { machine: Machine::from(host), ..services };
-        Ok(Installation::observe(&services, home, engine == Action::Write).await?)
+        Ok(Installation { version: env!("CARGO_PKG_VERSION").to_owned(), differs: engine == Action::Write, timer: services.plan_schedule(&timer(&services, home)?).await? })
     })
     .await?;
     let wanted = match expected {

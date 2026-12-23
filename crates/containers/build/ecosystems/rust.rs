@@ -169,11 +169,12 @@ pub(super) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u
 pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, binary: Option<&str>, custom: bool) -> Steps {
     const OUT: &str = "/out";
     const TARGET: &str = "/target";
+    const HOME: &str = "/cargo";
     let selected = binary.map_or_default(|named| format!(" --bin {}", quote(named)));
     let package = quote(if member.is_empty() { "." } else { member });
     Steps {
-        prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={TARGET}")),
-        stores: &["/usr/local/cargo/registry", "/usr/local/cargo/git"],
+        prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={TARGET} CARGO_HOME={HOME} CARGO_INSTALL_ROOT=/usr/local/cargo")),
+        stores: &[HOME],
         outputs: &[TARGET],
         build: Some(format!("cargo install --locked --no-track --path {package} --root {OUT} --target-dir {OUT}/target{selected}")),
         output: in_repository(folder),

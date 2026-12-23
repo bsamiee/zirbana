@@ -35,10 +35,9 @@ use zirbana_service_manager::plan::Change;
 use zirbana_service_manager::{Installed, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
 
 use crate::application::image::evaluator;
-use crate::development::guest;
-use crate::development::sessions::{self, VERSION};
-use crate::host::processors;
-use crate::machines::bootstrap::{content_version, current_engine, engine_path};
+use crate::development::{guest, sessions};
+use crate::host::{Engine, processors};
+use crate::machines::bootstrap::{current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of};
 use crate::ownership::{NAMESPACE, home_identity};
 use crate::{DeploymentError, DriverError};
@@ -50,12 +49,6 @@ pub struct Installation {
     pub version: String,
     pub differs: bool,
     pub timer: Change,
-}
-
-impl Installation {
-    pub async fn observe(services: &ServiceManager, home: EngineHome<'_>, differs: bool) -> Result<Self, ServiceError> {
-        Ok(Self { version: VERSION.to_owned(), differs, timer: services.plan_schedule(&timer(services, home)?).await? })
-    }
 }
 
 #[derive(Debug, Default)]
@@ -227,18 +220,18 @@ pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Schedule
     Ok(ScheduledService { id, schedule: Schedule::Interval(every), program: "/bin/sh".to_owned(), arguments, environment: BTreeMap::new(), working_directory: None, background: true })
 }
 
-pub async fn installations(home: &Path, executable: &Path, scopes: impl IntoIterator<Item = zirbana::daemon::Scope>) -> Result<Vec<Installation>, NEVec<ServiceError>> {
+pub async fn installations(home: &Path, engine: &Engine, scopes: impl IntoIterator<Item = zirbana::daemon::Scope>) -> Result<Vec<Installation>, NEVec<ServiceError>> {
     let scopes = scopes.into_iter().collect::<BTreeSet<_>>();
     if scopes.is_empty() {
         return Ok(Vec::new());
     }
     let services = manager(Machine::Local, home);
-    let version = content_version(executable).await.map_err(ServiceError::from)?;
     let planned = scopes.into_iter().map(async |scope| {
         let folder = EngineHome::new(scope, home);
-        let installed = fs_err::exists(folder.path(Location::Engine { version: &version }))?;
-        let selected = fs_err::read_link(current_engine(folder)).is_ok_and(|current| current.as_os_str() == version.as_str());
-        Ok::<_, ServiceError>(Installation { version: version.clone(), ..Installation::observe(&services, folder, !(installed && selected)).await? })
+        let installed = fs_err::exists(folder.path(Location::Engine { version: &engine.version }))?;
+        let selected = fs_err::read_link(current_engine(folder)).is_ok_and(|current| current.as_os_str() == engine.version.as_str());
+        let timer = services.plan_schedule(&timer(&services, folder)?).await?;
+        Ok::<_, ServiceError>(Installation { version: engine.version.clone(), differs: !(installed && selected), timer })
     });
     future::join_all(planned).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()
 }

@@ -214,8 +214,9 @@ impl<'plan> Index<'plan> {
         let taken = foreign.filter_map(|held| Some((held.name.clone().filter(|name| self.requests.contains_key(name))?, ConflictOwner::Network(short(held.id.as_ref())))));
         let requested = self.requests.iter().filter_map(|(name, request)| Some((name, request, *self.networks.get(name.as_str())?)));
         let endpoints = requested.clone().flat_map(|(name, _, held)| self.foreign_members(held).map(move |id| (name.clone(), ConflictOwner::ForeignEndpoint(id.clone()))));
-        let settings = requested
-            .filter_map(|(name, request, held)| NEVec::try_from_vec(networks::incompatible(self.project, request, held)).map(|settings| (name.clone(), ConflictOwner::NetworkSettings(settings))));
+        let settings = requested.filter_map(|(name, request, held)| {
+            NEVec::try_from_vec(networks::incompatible(&self.project.namespace, request, held)).map(|settings| (name.clone(), ConflictOwner::NetworkSettings(settings)))
+        });
         let attachments = self.names.iter().filter_map(|&name| Some((name, self.ours.get(name)?.network_settings.as_ref()?.networks.as_ref()?))).flat_map(|(container, attached)| {
             attached
                 .keys()

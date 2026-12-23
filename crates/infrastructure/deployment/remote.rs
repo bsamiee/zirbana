@@ -242,10 +242,12 @@ async fn deploy(
             if has_apps {
                 crate::application::ready_bridge(&outcome.docker, project).await?;
             }
-            let reached = outcome.connection.clone().into();
-            let mover = Box::pin(workers.daemon(id, &claim.state().record, machines::bootstrap::install_remote(&reached, id.name(), work.host, zirbana::daemon::Scope::System))).await?;
+            let mover = workers.daemon(id, &claim.state().record, &work.host.engine.version)?;
+            if mover.is_some() {
+                machines::bootstrap::install_remote(&outcome.connection.clone().into(), id.name(), &work.host.engine, zirbana::daemon::Scope::System).await?;
+            }
             let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
-            Box::pin(machines::daemons::reconcile(&outcome.connection, document, named, id, &desired, bound, work.host)).await?;
+            Box::pin(machines::daemons::reconcile(&outcome.connection, document, named, id, &desired, bound, &work.host.engine)).await?;
             let services = destination
                 .instances
                 .iter()

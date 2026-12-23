@@ -208,13 +208,14 @@ function evaluate(requests: readonly Request[], compilerRoot: string): readonly 
     using session = new DisposableStack();
     const compilers = new Map<string, Compiler>();
     return requests.map(request => answer(() => {
-        const { folder, configs } = request;
+        const { configs } = request;
+        const folder = resolve(request.folder);
         const javascript = configs.every(config => basename(config) === "jsconfig.json");
         const file = javascript ? "zirbana/resources.js" : "zirbana/resources.ts";
         const entry = find(folder, "typescript/sync") ?? find(compilerRoot, "typescript/sync");
         if (entry === undefined) throw new ProjectError({ kind: "unavailable", diagnostic: "No TypeScript compiler is available to evaluate " + configs.join(", ") });
         const opened = compilers.getOrInsertComputed(entry + file, () => compiler(entry, session));
-        const loaded = projects(request, opened, javascript);
+        const loaded = projects({ folder, configs }, opened, javascript);
         const resource = (root: string) => join(root, file);
         opened.generate([folder, ...loaded.values().flatMap(({ candidates }) => candidates)].map(root => resource(root)));
         return () => ({ path: placement(folder, loaded, opened, resource), javascript });

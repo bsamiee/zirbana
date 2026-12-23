@@ -18,14 +18,14 @@ use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Channels {
-    without_forwarding: AtomicBool,
+    without_forwarding: Arc<AtomicBool>,
     sessions: Arc<Semaphore>,
 }
 
 impl Default for Channels {
-    fn default() -> Self { Self { without_forwarding: AtomicBool::default(), sessions: Arc::new(Semaphore::new(8)) } }
+    fn default() -> Self { Self { without_forwarding: Arc::default(), sessions: Arc::new(Semaphore::new(8)) } }
 }
 
 impl Channels {

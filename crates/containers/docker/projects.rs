@@ -38,7 +38,11 @@ impl Namespace {
     }
 
     pub(crate) fn admits(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>) -> bool {
-        [Label::Project, Label::Home, Label::Session, Label::Engine].into_iter().all(|label| self.value(held, label).is_none_or(|owner| self.value(requested, label) == Some(owner)))
+        let owners = [Label::Home, Label::Session, Label::Engine];
+        let shared = owners.into_iter().all(|label| self.value(held, label).is_none());
+        let is_owner = |key: &String| owners.into_iter().any(|label| *key == self.key(label));
+        requested.into_iter().flatten().all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value) || shared && is_owner(key))
+            && owners.into_iter().chain([Label::Project]).all(|label| self.value(held, label).is_none() || self.value(requested, label).is_some())
     }
 }
 
@@ -132,10 +136,7 @@ impl Project {
         self.label(labels, Label::Project) == Some(&self.name)
     }
 
-    pub(crate) fn shares<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
-    where S: BuildHasher {
-        self.owns(labels) && self.scope().into_iter().all(|(label, expected)| self.label(labels, label).is_none_or(|held| Some(held) == expected))
-    }
+    pub(crate) fn shares(&self, labels: Option<&HashMap<String, String>>) -> bool { self.namespace.admits(Some(&self.labels()), labels) }
 
     pub(crate) fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {

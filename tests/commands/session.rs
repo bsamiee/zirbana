@@ -13,7 +13,7 @@ use sysexits::ExitCode;
 use tempfile::TempDir;
 use tiny_http::{Method, Request, Response, Server};
 use zirbana::host::paths::{EngineHome, Location};
-use zirbana_deployment::development::sessions::version;
+use zirbana_deployment::host::Engine;
 
 use super::{DEADLINE, Process, accepted, bounded, engine, receive};
 
@@ -75,7 +75,7 @@ fn serving(home: &Path, waits: &[&str]) -> io::Result<Process> {
     Ok(daemon)
 }
 
-fn located(home: &Path, location: fn(&str) -> Location<'_>) -> io::Result<PathBuf> { Ok(EngineHome::User(home).path(location(&version(Path::new(env!("CARGO_BIN_EXE_zirbana")))?))) }
+fn located(home: &Path, location: fn(&str) -> Location<'_>) -> io::Result<PathBuf> { Ok(EngineHome::User(home).path(location(&Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?.version))) }
 
 fn connected(home: &Path) -> io::Result<BufReader<UnixStream>> { Ok(BufReader::new(bounded(UnixStream::connect(located(home, |version| Location::Socket { version })?)?)?)) }
 

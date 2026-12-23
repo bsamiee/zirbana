@@ -27,10 +27,7 @@ struct SourceFile {
 }
 
 #[derive(Clone)]
-pub(super) struct FileTree {
-    entries: Arc<[SourceFile]>,
-    _snapshot: Snapshot,
-}
+pub(super) struct FileTree(Arc<[SourceFile]>);
 
 impl FileTree {
     pub(super) async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {
@@ -54,13 +51,13 @@ impl FileTree {
                 }
             }
             entries.sort_unstable_by(|left: &SourceFile, right| Path::new(&left.stat.path).cmp(Path::new(&right.stat.path)));
-            Ok(Self { entries: entries.into(), _snapshot: snapshot })
+            Ok(Self(entries.into()))
         });
         reading.await.map_err(io::Error::from)?
     }
 
     async fn open(&self, id: u32) -> Result<Vec<u8>, Status> {
-        let file = usize::try_from(id).ok().and_then(|index| self.entries.get(index)).and_then(|file| file.content.clone());
+        let file = usize::try_from(id).ok().and_then(|index| self.0.get(index)).and_then(|file| file.content.clone());
         let (repository, object) = file.ok_or_else(|| Status::invalid_argument(format!("no source file with ID {id}")))?;
         let reading = task::spawn_blocking(move || Ok::<_, gix::Error>(repository.to_thread_local().find_blob(object)?.take_data()));
         reading.await.map_err(|error| Status::internal(error.to_string()))?.map_err(|error| Status::data_loss(error.to_string()))
@@ -75,7 +72,7 @@ impl FileSync for FileTree {
     async fn diff_copy(&self, request: tonic::Request<Streaming<Packet>>) -> Result<Response<Self::DiffCopyStream>, Status> {
         let name = request.metadata().get("dir-name").and_then(|value| value.to_str().ok());
         (name == Some(CONTEXT)).ok_or_else(|| Status::not_found("no such source directory"))?;
-        let listing = Arc::clone(&self.entries);
+        let listing = Arc::clone(&self.0);
         let directory = self.clone();
         let stats = stream::unfold((listing, 0), async |(files, index)| {
             let file = files.get(index)?;

@@ -16,7 +16,7 @@ use validated::Validated;
 use crate::client::Docker;
 use crate::containers::{ContainerSpec, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
-use crate::projects::{Label, Project, filters, warn};
+use crate::projects::{Label, Namespace, Project, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -67,19 +67,13 @@ pub(crate) fn requested<'spec>(project: &Project, specs: impl IntoIterator<Item 
         .collect()
 }
 
-fn accepts_labels(project: &Project, wanted: Option<&HashMap<String, String>>, observed: Option<&HashMap<String, String>>) -> bool {
-    let scope = [Label::Session, Label::Home, Label::Engine].map(|label| project.namespace.key(label));
-    let shared = project.owns(wanted) && scope.iter().all(|key| observed.is_none_or(|labels| !labels.contains_key(key)));
-    wanted.into_iter().flatten().all(|(key, value)| shared && scope.contains(key) || observed.and_then(|labels| labels.get(key)) == Some(value))
-}
-
 fn canonical_ip(text: &str) -> Option<IpAddr> { text.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()) }
 
 fn agrees<T: PartialEq>(expected: Option<&String>, actual: Option<&String>, parse: impl Fn(&str) -> Option<T>) -> bool {
     expected.is_none_or(|expected| actual.is_some_and(|actual| actual == expected || parse(actual).zip(parse(expected)).is_some_and(|(actual, expected)| actual == expected)))
 }
 
-pub(crate) fn incompatible(project: &Project, wanted: &NetworkCreateRequest, observed: &Network) -> Vec<Setting> {
+pub(crate) fn incompatible(namespace: &Namespace, wanted: &NetworkCreateRequest, observed: &Network) -> Vec<Setting> {
     use Setting::{
         Attachable, ConfigSource, Driver, DriverOptions, Ingress, InterContainerCommunication, Internal, IpamDriver, IpamOptions, IpamRanges, Ipv4, Ipv4GatewayMode, Ipv6, Ipv6GatewayMode, Labels,
         Scope,
@@ -122,7 +116,7 @@ pub(crate) fn incompatible(project: &Project, wanted: &NetworkCreateRequest, obs
             IpamRanges,
         ),
         (requested_ipam_options.into_iter().flatten().any(|(key, value)| live_ipam_options.and_then(|options| options.get(key)) != Some(value)), IpamOptions),
-        (!accepts_labels(project, wanted.labels.as_ref(), observed.labels.as_ref()), Labels),
+        (!namespace.admits(wanted.labels.as_ref(), observed.labels.as_ref()), Labels),
         (expected_options.into_iter().flatten().any(|(key, value)| observed.options.as_ref().and_then(|options| options.get(key)) != Some(value)), DriverOptions),
         (!mentioned("com.docker.network.bridge.enable_icc") && bridge_option("com.docker.network.bridge.enable_icc") == Some("false"), InterContainerCommunication),
         (!mentioned("com.docker.network.bridge.gateway_mode_ipv4") && ipv4_mode.is_some_and(|mode| matches!(mode, "routed" | "isolated")), Ipv4GatewayMode),
@@ -192,15 +186,14 @@ pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectRespon
 impl Docker {
     pub async fn network(&self, name: &str) -> Result<Option<NetworkInspect>, DockerError> { found(self.api().inspect_network(name, None).await) }
 
-    pub async fn ensure_network(&self, project: &Project, request: NetworkCreateRequest) -> Result<String, DockerError> {
+    pub async fn ensure_network(&self, namespace: &Namespace, request: NetworkCreateRequest) -> Result<String, DockerError> {
         let name = &request.name;
         let checked = |observed: NetworkInspect| {
             let id = observed.id.clone().filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(name))?;
-            let (requested, held) = (request.labels.as_ref(), observed.labels.as_ref());
-            let owned = project.namespace.admits(requested, held) && accepts_labels(project, requested, held) && observed.name.as_ref().is_none_or(|actual| actual == name);
+            let owned = namespace.admits(request.labels.as_ref(), observed.labels.as_ref()) && observed.name.as_ref().is_none_or(|actual| actual == name);
             owned.ok_or_else(|| Conflict { name: name.clone(), owner: ConflictOwner::Network(Some(id.clone())) })?;
             let settings = incompatible(
-                project,
+                namespace,
                 &request,
                 &Network {
                     id: observed.id,

@@ -14,9 +14,9 @@ use zirbana_leases::server::Readiness;
 use zirbana_terminal::process::{detach, raise_file_limit, wait_for_signal};
 use zirbana_terminal::standard_streams::{Reader, Writer};
 
-use super::blocked;
+use super::{blocked, engine};
 use crate::arguments::{Internal, Project};
-use crate::errors::{Action, CliError};
+use crate::errors::CliError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -27,18 +27,17 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<(), CliErro
                 let home = project.home.ok_or(CliError::MissingHome)?;
                 detach()?;
                 raise_file_limit()?;
-                Ok::<_, CliError>(home)
+                Ok::<_, CliError>((home, engine()?))
             };
-            let home = prepared().inspect_err(unready)?;
+            let (home, engine) = prepared().inspect_err(unready)?;
             blocked(async {
                 let stopped = wait_for_signal([SignalKind::terminate(), SignalKind::hangup()]).map_err(CliError::from).inspect_err(unready)?;
-                let served = sessions::serve(&home, grace.unsigned_abs(), idle.unsigned_abs(), io::stdout(), stopped.map(|_| ())).await;
+                let served = sessions::serve(&home, &engine, grace.unsigned_abs(), idle.unsigned_abs(), io::stdout(), stopped.map(|_| ())).await;
                 Ok(served.map_err(DeploymentError::from)?)
             })
         }
         Internal::Hold => {
-            let engine = std::env::current_exe().map_err(|source| CliError::Io { action: Action::Engine, source })?;
-            let home = project.home.ok_or(CliError::MissingHome)?;
+            let (home, engine) = (project.home.ok_or(CliError::MissingHome)?, engine()?);
             blocked(async {
                 let holder = Process::caller().map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })?;
                 let streams = tokio::io::join(Reader::stdin()?, Writer::stdout()?);

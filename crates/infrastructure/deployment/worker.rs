@@ -2,7 +2,6 @@ use core::future::pending;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
@@ -11,6 +10,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, Scope};
+use zirbana::host::paths::{EngineHome, Location};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_jobs::postgres::OutboxRelay;
@@ -91,18 +91,18 @@ impl Routes {
 
     pub(crate) fn start(&self, record: &Record) -> Result<Maintenance, DeploymentError> { Maintenance::start(&self.bound(record)?) }
 
-    pub(crate) async fn daemon(
+    pub(crate) fn daemon(
         &self,
         machine: &Id<{ Kind::Machine }>,
         record: &Record,
-        engine: impl Future<Output = Result<PathBuf, DeploymentError>>,
+        version: &str,
     ) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>>, DeploymentError> {
         let encoded = self.bound(record)?;
         if encoded.is_empty() {
             return Ok(None);
         }
         let refused = |refusal| PlanError::Refused(NEVec::new(refusal));
-        let executable = engine.await?;
+        let executable = EngineHome::System.path(Location::Engine { version });
         let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse().map_err(refused)?;
         let work = serde_json::to_string(&encoded)?;
         let values = [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(refused)).collect::<Result<_, _>>()?;

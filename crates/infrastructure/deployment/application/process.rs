@@ -322,7 +322,7 @@ pub(super) async fn run(
             }
             (held, _) => {
                 for volume in volumes {
-                    docker.ensure_volume(project, volume).await?;
+                    docker.ensure_volume(&project.namespace, volume).await?;
                 }
                 let predecessor = match held {
                     Some(held) => Some(id_of(&held)?.to_owned()),

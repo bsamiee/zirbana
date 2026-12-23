@@ -57,16 +57,16 @@ impl Ecosystem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Application {
+    pub project: String,
     pub ecosystem: Ecosystem,
     pub command: Option<NEVec<String>>,
     pub cache: Vec<PathBuf>,
-    pub cache_namespace: String,
     pub arguments: BTreeMap<String, String>,
 }
 
 impl Application {
     #[must_use]
-    pub const fn new(ecosystem: Ecosystem) -> Self { Self { ecosystem, command: None, cache: Vec::new(), cache_namespace: String::new(), arguments: BTreeMap::new() } }
+    pub const fn new(project: String, ecosystem: Ecosystem) -> Self { Self { project, ecosystem, command: None, cache: Vec::new(), arguments: BTreeMap::new() } }
 
     pub async fn inputs<E>(&self, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
     where E: From<EcosystemError> {

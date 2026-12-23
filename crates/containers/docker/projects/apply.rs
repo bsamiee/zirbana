@@ -30,11 +30,11 @@ impl Docker {
 
     pub async fn apply_change(&self, project: &Project, change: Change, retention: Retention) -> Result<(), NEVec<DockerError>> {
         match change {
-            Change::CreateNetwork(request) => Ok(self.ensure_network(project, *request).await.map(drop)?),
+            Change::CreateNetwork(request) => Ok(self.ensure_network(&project.namespace, *request).await.map(drop)?),
             Change::RemoveNetwork { name, id } => Ok(self.remove_network(&name, &id).await?),
             Change::CreateVolume { name, mut body } => {
                 body.name = Some(name);
-                Ok(self.ensure_volume(project, *body).await.map(drop)?)
+                Ok(self.ensure_volume(&project.namespace, *body).await.map(drop)?)
             }
             Change::Create(spec) => self.install(&spec).await,
             Change::Replace(set) => Box::pin(set.apply(self)).await,

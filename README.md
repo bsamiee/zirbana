@@ -45,7 +45,7 @@ curl --data-binary 'Hello from the guestbook' http://127.0.0.1:8080/
 curl 'http://127.0.0.1:8080/?q=guestbook'
 ```
 
-`zirbana up` serves until interrupted, then deletes its containers and database.
+`zirbana up` serves until interrupted, then deletes its containers and keeps its database for the next run.
 
 `zirbana generate` writes the typed file and starts nothing. `pnpm exec tsc --project examples/guestbook` then checks the definition and the API together.
 

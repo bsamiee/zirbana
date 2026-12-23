@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, Mount, MountType, RestartPolicyNameEnum};
-use bollard::query_parameters::{CreateContainerOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
+use bollard::query_parameters::{CreateContainerOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::TryStreamExt;
 use hmac_sha256::Hash;
 use itertools::Itertools;
@@ -117,8 +117,19 @@ impl Docker {
     pub async fn stop(&self, container: &str) -> Result<(), DockerError> { found(self.api().stop_container(container, None).await).map(drop) }
 
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
+        const ANONYMOUS: &str = "com.docker.volume.anonymous";
+        let held = self.container(container).await?;
         self.stop(container).await?;
-        self.remove(container).await
+        self.remove(container).await?;
+        for name in held.iter().flat_map(|held| held.mounts.iter().flatten()).filter_map(|mount| mount.name.as_deref()) {
+            if self.volume(name).await?.is_some_and(|volume| volume.labels.contains_key(ANONYMOUS)) {
+                match found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await) {
+                    Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => (),
+                    removed => removed.map(drop)?,
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn remove(&self, container: &str) -> Result<(), DockerError> {

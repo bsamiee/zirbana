@@ -2,6 +2,7 @@ use core::fmt::Display;
 use core::num::NonZero;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::thread;
 
@@ -14,6 +15,7 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Signal};
 use zirbana::names::Name;
+use zirbana::project::Version;
 use zirbana::provider::ExistingBucket;
 use zirbana::quantities::Duration;
 use zirbana_filesystem::locks::{Access, Lock};
@@ -31,11 +33,28 @@ pub const STARTED: &str = "ZIRBANA_STARTED";
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+pub struct Engine {
+    pub path: PathBuf,
+    pub version: String,
+}
+
+impl Engine {
+    pub fn read(path: PathBuf) -> io::Result<Self> {
+        let file = fs_err::metadata(&path)?;
+        let version = match Version::VERSION {
+            source @ "0.0.0" => format!("{source}+{:x}.{:x}.{:x}", file.ino(), file.mtime(), file.mtime_nsec()),
+            released => released.to_owned(),
+        };
+        Ok(Self { path, version })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Host {
     pub root: PathBuf,
     pub home: PathBuf,
     pub path: OsString,
-    pub engine: PathBuf,
+    pub engine: Engine,
     pub auth_config: Option<SecretString>,
     pub doppler_token: Option<SecretString>,
     pub started: Timestamp,

@@ -218,11 +218,12 @@ sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp
 
 pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, custom: bool) -> Steps {
     const OUT: &str = "/out";
-    const PACKAGES: &[&str] = &["/root/.nuget/packages"];
+    const PACKAGES: &[&str] = &["/root/.nuget"];
     let output = if custom { in_repository(folder) } else { OUT.to_owned() };
     let project = quote(member);
     Steps {
         native: true,
+        prelude: Some("ENV NUGET_SCRATCH=/root/.nuget/scratch".to_owned()),
         install: Some(cached(PACKAGES, &format!("dotnet restore {project} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true" }))),
         stores: PACKAGES,
         build: Some(format!("dotnet publish {project} -a $TARGETARCH --self-contained -o {OUT}")),

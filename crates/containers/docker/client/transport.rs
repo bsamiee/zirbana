@@ -2,7 +2,7 @@ use core::fmt;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
@@ -29,15 +29,16 @@ impl Connection for Box<dyn Duplex> {
     fn connected(&self) -> Connected { Connected::new() }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct Dialer {
+    pub(super) host: Host,
     #[cfg(feature = "ssh")]
-    channels: crate::client::ssh::Channels,
+    pub(super) channels: crate::client::ssh::Channels,
 }
 
 impl Dialer {
-    pub(super) async fn dial(&self, host: &Host) -> Result<Box<dyn Duplex>, DockerError> {
-        match host {
+    pub(super) async fn dial(&self) -> Result<Box<dyn Duplex>, DockerError> {
+        match &self.host {
             Host::Socket(path) | Host::VirtualMachine(path) => {
                 let stream = UnixStream::connect(path).await.map_err(|source| DockerError::Unreachable { socket: path.to_path_buf(), source })?;
                 Ok(Box::new(stream))
@@ -48,13 +49,7 @@ impl Dialer {
     }
 }
 
-#[derive(Clone)]
-struct Connector {
-    host: Host,
-    dialer: Arc<Dialer>,
-}
-
-impl Service<Uri> for Connector {
+impl Service<Uri> for Dialer {
     type Response = TokioIo<Box<dyn Duplex>>;
     type Error = DialError;
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
@@ -62,8 +57,8 @@ impl Service<Uri> for Connector {
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), DialError>> { Poll::Ready(Ok(())) }
 
     fn call(&mut self, _: Uri) -> Self::Future {
-        let Self { host, dialer } = self.clone();
-        Box::pin(async move { dialer.dial(&host).await.map(TokioIo::new).map_err(DialError::new) })
+        let dialer = self.clone();
+        Box::pin(async move { dialer.dial().await.map(TokioIo::new).map_err(DialError::new) })
     }
 }
 
@@ -87,9 +82,9 @@ impl core::error::Error for DialError {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn connect(host: Host, dialer: Arc<Dialer>) -> Result<bollard::Docker, Error> {
-    let idle = if matches!(host, Host::Socket(_) | Host::VirtualMachine(_)) { usize::MAX } else { 0 };
-    let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(idle).build(Connector { host, dialer });
+pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
+    let idle = if matches!(dialer.host, Host::Socket(_) | Host::VirtualMachine(_)) { usize::MAX } else { 0 };
+    let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).pool_max_idle_per_host(idle).build(dialer);
     let send = move |request: BollardRequest| {
         let client = client.clone();
         async move {

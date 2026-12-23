@@ -25,7 +25,7 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::Access;
-use zirbana_leases::{Isolation, LeaseKey};
+use zirbana_leases::Isolation;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::postgres::installation::Installation;
 use zirbana_placement::catalog::postgres::{EngineRole, POOLER, engine_role};
@@ -66,8 +66,8 @@ enum Allocation {
 impl Lease {
     pub async fn acquire(
         docker: &Docker,
-        (home, version): (&Path, &str),
-        label: &LeaseKey,
+        home: EngineHome<'_>,
+        owner: &zirbana_docker::projects::Owner,
         root: &Path,
         asked: zirbana_leases::LeaseRequest<Request>,
         bound: NonZero<usize>,
@@ -79,7 +79,6 @@ impl Lease {
         }?;
         let (category, member) = (ServiceKind::RelationalDatabase, Member::Postgres);
         let (instance, machine) = (instance(category), requirements(category, member).ok_or(DeploymentError::Formless { category, member })?);
-        let engine = EngineHome::User(home);
         let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| {
             let folder = root.join(&*structure.folder);
             read(&folder).await.map_err(|error| DeploymentError::from(PostgresError::from(error)))
@@ -95,9 +94,8 @@ impl Lease {
             false if installation != Installation::default() => Some(template_name(&serde_jcs::to_vec(&installation)?, None)),
             false => None,
         };
-        let holder = ownership::session(engine, version, label.as_ref())?;
-        let project = ownership::fixture(holder.clone(), scope.as_deref());
-        let guarding = OptionFuture::from((!dedicated).then(|| lock(engine.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
+        let project = ownership::fixture(owner.clone(), scope.as_deref());
+        let guarding = OptionFuture::from((!dedicated).then(|| lock(home.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
         let unrecorded = || PlanError::Unrecorded { instance: instance.clone() };
         let reader = engine_role(&database, EngineRole::Reader);
         let provisioned = async |server| {
@@ -116,7 +114,7 @@ impl Lease {
         };
         let mut lease = Self { allocation: None, docker: docker.clone(), runtime, bound };
         let prepared = async {
-            let server = Box::pin(fixture_server(docker, (&project, &holder, &instance), (category, member, machine), &installation, bound, dedicated.then_some(&mut lease.allocation))).await?;
+            let server = Box::pin(fixture_server(docker, (&project, owner, &instance), (category, member, machine), &installation, bound, dedicated.then_some(&mut lease.allocation))).await?;
             if dedicated {
                 let server = provisioned(server).await?;
                 let login = |role| match server.shares.get(role) {
@@ -216,7 +214,7 @@ pub(crate) async fn source_root(home: &Path) -> io::Result<PathBuf> {
 
 async fn fixture_server(
     docker: &Docker,
-    (project, holder, instance): (&Project, &zirbana_docker::projects::Owner, &Name),
+    (project, owner, instance): (&Project, &zirbana_docker::projects::Owner, &Name),
     (category, member, machine): (ServiceKind, Member, Requirements),
     installation: &Installation,
     bound: NonZero<usize>,
@@ -272,7 +270,7 @@ async fn fixture_server(
         configure(services.first_mut(), installation, &BTreeMap::new()).map_err(|source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() })?;
         let held = vec![Formed { instance: instance.clone(), image: ImageReference::from(&pinned), category, member, services, ports: &stored.ports }];
         let (flags, upload) = crate::services::fronted(&held)?;
-        let staged = parts(project, held, &[], engine, &flags, &upload, PartLifetime::Session(holder))?;
+        let staged = parts(project, held, &[], engine, &flags, &upload, PartLifetime::Session(owner))?;
         let plan = Plan::new(project, &[], &staged, &live)?;
         allocation.take().into_iter().for_each(|slot| *slot = Some(Allocation::Server(project.clone())));
         Ok((record, Operations { images: plan.images([&pinned])?, plan, reloads: Vec::new(), volumes: Vec::new(), handovers: BTreeSet::new() }))

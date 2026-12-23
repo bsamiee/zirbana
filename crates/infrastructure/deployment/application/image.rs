@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::path::Path;
 
 use oci_spec::distribution::Reference;
@@ -12,7 +13,6 @@ use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
 use zirbana_build::{Application, Ecosystem, ImageBuild, ImageContent, ImageDefinition, WorkingTree, build};
-use zirbana_configuration::GeneratedFile;
 use zirbana_docker::images::{Image, ImageReference};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_registry::{AuthConfig, Client, PinnedImage};
@@ -27,14 +27,14 @@ use crate::plan::pulls;
 
 pub(crate) struct BuildInput {
     working: WorkingTree,
-    located: BTreeMap<Id<{ Kind::App }>, GeneratedFile>,
+    generated: BTreeMap<Id<{ Kind::App }>, (String, String)>,
     evaluator: Evaluator,
 }
 
 impl BuildInput {
-    pub(crate) fn identity(&self) -> (String, &Path) {
+    pub(crate) fn identity(&self) -> (String, &Path, &BTreeMap<Id<{ Kind::App }>, (String, String)>) {
         let (tree, prefix) = self.working.identity();
-        (tree.to_string(), prefix)
+        (tree.to_string(), prefix, &self.generated)
     }
 }
 
@@ -56,20 +56,16 @@ pub(crate) fn registry_client(config: Option<&SecretString>) -> Result<Client, D
 
 pub(crate) fn evaluator(home: EngineHome<'_>) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE) }
 
-pub(crate) async fn input(host: &Host, apps: &[&App]) -> Result<BuildInput, DeploymentError> {
+pub(crate) async fn input<'app>(host: &Host, apps: impl IntoIterator<Item = &'app App>) -> Result<BuildInput, DeploymentError> {
     let folder = fs_err::tokio::canonicalize(&host.root).await?;
     let home = EngineHome::User(&host.home);
-    let snapshots = home.path(Location::Directory(Directory::Snapshots));
-    let mut working = WorkingTree::capture(&snapshots, &folder).await?;
-    loop {
-        let located = source_tree(&folder, host).locate_all(apps.iter().copied()).await.map_err(DeploymentError::Resources)?;
-        let current = WorkingTree::capture(&snapshots, &folder).await?;
-        if current.identity() == working.identity() {
-            let located = located.into_iter().map(|(app, file)| (app.id.clone(), file)).collect();
-            break Ok(BuildInput { working, located, evaluator: evaluator(home) });
-        }
-        working = current;
-    }
+    let (snapshots, tree) = (home.path(Location::Directory(Directory::Snapshots)), source_tree(&folder, host));
+    let (working, located) = tokio::join!(WorkingTree::capture(&snapshots, &folder), tree.locate_all(apps));
+    let generated = located.map_err(DeploymentError::Resources)?.into_iter().map(|(app, file)| {
+        let path = file.path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidFilename, file.path.display().to_string()))?;
+        Ok((app.id.clone(), (path.to_owned(), file.render(app))))
+    });
+    Ok(BuildInput { generated: generated.collect::<io::Result<_>>()?, working: working?, evaluator: evaluator(home) })
 }
 
 pub(crate) async fn resident(docker: &Docker, digest: &Digest, platform: &Platform) -> Result<Option<Runnable>, DockerError> {
@@ -86,7 +82,7 @@ fn application(backend: &Name, base: &Base, arguments: BTreeMap<String, String>)
         Base::Rust(Crate { folder, bin, build, cache, .. }) => (Ecosystem::Rust { folder: folder.to_path_buf(), binary: bin.clone() }, build, cache),
         Base::Dotnet(Dotnet { project, build, cache, .. }) => (Ecosystem::Dotnet { project: project.to_path_buf() }, build, cache),
     };
-    Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), cache_namespace: backend.to_string(), arguments, ..Application::new(ecosystem) }
+    Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), arguments, ..Application::new(backend.to_string(), ecosystem) }
 }
 
 pub(crate) async fn image(
@@ -112,7 +108,7 @@ pub(crate) async fn image(
         Source::Base(base) => (Some(base), None),
         Source::Files(Files { folder, from }) => (from.as_ref(), Some(folder.as_path())),
     };
-    let BuildInput { working, located, evaluator } = input.ok_or_else(|| missing(app.id.to_string()))?;
+    let BuildInput { working, generated, evaluator } = input.ok_or_else(|| missing(app.id.to_string()))?;
     let arguments = base
         .into_iter()
         .flat_map(Base::environment)
@@ -123,9 +119,7 @@ pub(crate) async fn image(
                 .ok_or_else(|| DeploymentError::AppOption { app: app.id.name().clone(), reason: format!("build variable {variable} requires the plain setting `{key}`") })
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let unnamed = |path: &Path| std::io::Error::new(std::io::ErrorKind::InvalidFilename, path.display().to_string());
-    let rendered = located.get(&app.id).map(|file| (&file.path, file.render(app)));
-    let generated = rendered.as_ref().map(|(path, source)| Ok::<_, DeploymentError>((path.to_str().ok_or_else(|| unnamed(path))?, source.as_str()))).transpose()?;
+    let generated = generated.get(&app.id).map(|(path, text)| (path.as_str(), text.as_str()));
     let application = base.map(|base| application(backend, base, arguments));
     let inputs = match &application {
         Some(application) => Some(application.inputs(working.manifests().await?, async |evaluation| evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await?),

@@ -172,7 +172,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
         }
     };
     let made = async {
-        docker.ensure_network(&project, project.network()).await?;
+        docker.ensure_network(&project.namespace, project.network()).await?;
         let (gate, listening) = tokio::join!(Box::pin(docker.apply_change(&project, change, Retention::Remove)), serving);
         let first_start = listening?;
         let observed = docker.api().inspect_container(&spec.name, None).await?;

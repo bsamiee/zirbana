@@ -13,7 +13,7 @@ fn publish(plan: &[u8]) -> std::io::Result<()> {
 }
 ```
 
-`replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged. Locks end with the value or the process holding them.
+`replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged. Locks end with the value or the process holding them. An exclusive lock deletes its file when its value is dropped, and a waiter then locks a new one.
 
 | [INDEX] | [FEATURE]   | [ADDS]                                                                                                                   |
 | :-----: | :---------- | :----------------------------------------------------------------------------------------------------------------------- |

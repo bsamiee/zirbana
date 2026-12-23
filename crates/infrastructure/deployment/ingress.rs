@@ -172,7 +172,7 @@ impl<'deployment> Gateway<'deployment> {
             return Err(refused(self.owner.name(), format!("retained ingress state {identity} is missing")));
         }
         let labels = [NAMESPACE.key(Label::Name), NAMESPACE.key(WorkloadLabel::Ingress)].map(|label| (label, self.name.clone()));
-        self.docker.ensure_volume(self.project, VolumeCreateRequest { name: Some(identity.clone()), labels: Some(labels.into()), ..VolumeCreateRequest::default() }).await?;
+        self.docker.ensure_volume(&self.project.namespace, VolumeCreateRequest { name: Some(identity.clone()), labels: Some(labels.into()), ..VolumeCreateRequest::default() }).await?;
         let public = public
             .iter()
             .map(|address| match address {
