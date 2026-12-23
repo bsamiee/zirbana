@@ -68,8 +68,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
     let zones = environment.zone.iter().chain(environment.routes.iter().filter_map(|route| route.zone.as_ref()));
     let zones = zones.filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::from(zone.id()))));
     let edges = environment.routes.iter().filter_map(|route| match (route.visibility, route.edge.as_ref(), route.zone.as_ref().or(environment.zone.as_ref())) {
-        (Visibility::Public, Some(cloudflare::Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) =>
-            Some((Secret::credential(tunnel.credential.as_ref().or(zone.credential.as_ref()), CLOUDFLARE), Subject::from(&zone.id))),
+        (Visibility::Public, Some(cloudflare::Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) => Some((Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::from(&zone.id))),
         _ => None,
     });
     let backup = matches!(scope, Scope::Backup | Scope::Deploy(_));

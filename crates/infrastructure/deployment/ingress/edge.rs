@@ -160,13 +160,15 @@ pub(crate) async fn repair(named: &Environment, accounts: &Accounts, claim: &mut
 }
 
 async fn route_clients(zone: &DnsZone, tunnel: &cloudflare::Tunnel, accounts: &Accounts) -> Result<(Tunnels, CacheRules), DeploymentError> {
+    let refused = |reason: &str| DeploymentError::Destination { name: zone.id().to_string(), reason: reason.to_owned() };
+    let tunnels = Tunnels::connect(accounts.scope(tunnel.credential.as_ref()).cloudflare(zone.id())?).await?;
     let bound = accounts.zone_client(zone).await?;
     let ZoneIdentity::Cloudflare { account, zone: remote, .. } = &bound.zone().identity else {
-        return Err(DeploymentError::Destination { name: zone.id().to_string(), reason: "a Cloudflare tunnel needs a Cloudflare DNS zone".to_owned() });
+        return Err(refused("Cloudflare proxies a tunnel's hostname from a Cloudflare zone alone"));
     };
-    let account = account.parse().map_err(io::Error::other)?;
-    let client = accounts.scope(tunnel.credential.as_ref().or(zone.credential_scope())).cloudflare(zone.id())?;
-    Ok((Tunnels::new(client.clone(), account), CacheRules::new(client, remote.clone())))
+    (account.parse() == Ok(tunnels.account())).ok_or_else(|| refused("Cloudflare proxies a tunnel's hostname from a zone of the tunnel's own account alone"))?;
+    let rules = CacheRules::new(accounts.scope(zone.credential_scope()).cloudflare(zone.id())?, remote.clone());
+    Ok((tunnels, rules))
 }
 
 async fn allocated(tunnels: &Tunnels, id: Uuid, name: &str) -> Result<Tunnel, DeploymentError> {
