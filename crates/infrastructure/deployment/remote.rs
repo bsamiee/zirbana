@@ -153,11 +153,12 @@ async fn deploy(
     });
     let schemas = captured.digests().collect::<Vec<_>>();
     let scheduled = work.runs.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
-    let settings = document.apps.iter().filter(|app| scheduled.contains(&app.id)).map(|app| (&app.id, crate::application::plain(app, Some(named)))).collect::<Vec<_>>();
-    let zones = named.zone.iter().chain(named.routes.iter().filter_map(|route| route.zone.as_ref())).collect::<BTreeSet<_>>();
-    let policy = (&named.machine_assets, &named.networks, &named.ingress, zones, &named.postgres, &named.backup, &named.backup_policy);
+    let apps = document.apps.iter().filter(|app| scheduled.contains(&app.id)).collect::<Vec<_>>();
+    let processes = work.runs.iter().map(|run| (&run.process, &run.on)).collect::<Vec<_>>();
+    let services = instances.iter().filter_map(|instance| if let Hosting::Machine { on, .. } = &instance.placed.form { Some((instance.name(), on)) } else { None }).collect::<Vec<_>>();
     let digests = work.images.iter().map(|(reference, image)| (reference.to_string(), image.digest.to_string())).collect::<BTreeMap<_, _>>();
-    let intent = (plan.declaration()?, &policy, source, &schemas, settings, digests, named.telemetry.as_ref().or(document.telemetry.as_ref()));
+    let declared = (&document.schema, &document.backend, &document.forms, &document.network, &document.telemetry, apps, named);
+    let intent = (declared, processes, &services, &placement.ingress, source, &schemas, digests);
     let (mut release, operation) = claim
         .update(|state| {
             let release = Release::new((document, named), work.host, work.runs, &intent, work.secrets, state, input)?;
@@ -298,7 +299,7 @@ async fn deploy(
         }
     }
     let container_images = containers.iter().filter_map(|container| work.images.get(&container.image).map(|image| (&container.id, &image.digest))).collect::<Vec<_>>();
-    let guarded = (plan.protected_scope()?, &policy, &schemas, container_images, &attachments);
+    let guarded = (named, &services, &placement.ingress, &schemas, container_images, &attachments);
     let guard = claim
         .update(|state| {
             let actual = state.release_guard(&guarded)?;

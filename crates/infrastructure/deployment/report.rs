@@ -296,22 +296,6 @@ impl Plan {
         }
     }
 
-    pub(crate) fn protected_scope(&self) -> Result<Vec<u8>, serde_json::Error> {
-        let ingress = match &self.scope {
-            Scope::Named { scheduling, routes, ingress, private_paths, .. } => Some((scheduling, routes, ingress, private_paths)),
-            Scope::Local { .. } => None,
-        };
-        serde_json::to_vec(&(&self.instances, &self.containers, &self.daemons, ingress))
-    }
-
-    pub(crate) fn declaration(&self) -> Result<Vec<u8>, serde_json::Error> {
-        let deployment = match &self.scope {
-            Scope::Named { scheduling, routes, images, ingress, private_paths, .. } => Some((scheduling, routes, images, ingress, private_paths)),
-            Scope::Local { .. } => None,
-        };
-        serde_json::to_vec(&(&self.backend, &self.environment, &self.applications, &self.instances, &self.containers, &self.daemons, deployment))
-    }
-
     #[must_use]
     pub fn local(document: &Document, resources: &Resources, local: &Local, seen: Option<&Observation>) -> Self {
         let bindings = Bindings::new(&resources.instances);
