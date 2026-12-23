@@ -117,7 +117,7 @@ Expressions have five fields, in UTC unless `zone` names an IANA zone. `dst` is 
 |  [01]   | `selfHosted.mosquitto()` | Client certificate      | One server               |
 |  [02]   | `selfHosted.rmqtt()`     | Client certificate      | Cluster                  |
 |  [03]   | `aws.iotCore()`          | Registered certificate  | 128 KB payload, no QoS 2 |
-|  [04]   | `azure.eventGrid()`      | Certificate or CA       | 512 KB payload, no QoS 2 |
+|  [04]   | `azure.eventGrid()`      | Certificate or CA       | 1 MB message, no QoS 2   |
 |  [05]   | `hivemq.cloud()`         | Certificate or password | By plan                  |
 
 Certificate common names are the client IDs, and each device publishes and reads only topics holding its own. Listeners take TLS on 8883 through a TCP route that passes the handshake to the broker.

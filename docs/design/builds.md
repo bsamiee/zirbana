@@ -89,7 +89,7 @@ Environments with machines alone need no registry. The engine serves the image a
 |  [05]   | `github.containerRegistry()`                    | Job's `GITHUB_TOKEN`, or a personal token   | Job, or token |
 |  [06]   | `dockerHub()`, `digitalocean.registry()`        | Access token                                | Until revoked |
 
-- Hosted compute pulls for itself and needs `services.registry`. Cloud Run pulls from Artifact Registry and Docker Hub alone
+- Hosted compute pulls for itself and needs `services.registry`. Cloud Run pulls from Artifact Registry, and public images from Docker Hub and GitHub
 - Pulls are anonymous first and signed after a refusal. Docker Hub counts pulls, and a `HEAD` of a manifest is free
 - Pushes use `HEAD` per blob, mount blobs the registry holds under another repository, and write the tag last
 

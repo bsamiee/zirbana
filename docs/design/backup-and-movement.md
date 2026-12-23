@@ -46,14 +46,14 @@ Timers on the machine holding the data run copies and write straight to the dest
 
 Recovery windows of hosted suppliers, read from their API at plan:
 
-| [INDEX] | [SUPPLIER]            | [WINDOW]                                         | [RESTORES_INTO] |
-| :-----: | :-------------------- | :----------------------------------------------- | :-------------- |
-|  [01]   | RDS                   | 0 to 35 days, 1 when the API request states none | New instance    |
-|  [02]   | Cloud SQL             | 7 days, 35 on Enterprise Plus                    | New instance    |
-|  [03]   | Azure Flexible Server | 7 to 35 days                                     | New server      |
-|  [04]   | DigitalOcean          | 7 days                                           | New cluster     |
-|  [05]   | Neon                  | 6 hours Free, 7 days Launch, 30 days Scale       | Branch          |
-|  [06]   | Supabase              | By add-on, daily copies otherwise                | Same project    |
+| [INDEX] | [SUPPLIER]            | [WINDOW]                                         | [RESTORES_INTO]           |
+| :-----: | :-------------------- | :----------------------------------------------- | :------------------------ |
+|  [01]   | RDS                   | 0 to 35 days, 1 when the API request states none | New instance              |
+|  [02]   | Cloud SQL             | 7 days, 35 on Enterprise Plus                    | New instance              |
+|  [03]   | Azure Flexible Server | 7 to 35 days                                     | New server                |
+|  [04]   | DigitalOcean          | 7 days                                           | New cluster               |
+|  [05]   | Neon                  | 6 hours Free, 7 days Launch, 30 days Scale       | Branch                    |
+|  [06]   | Supabase              | By add-on, daily copies otherwise                | Same project, new project |
 
 `keep` sets the supplier's window up to its limit, and dumps in the destination cover the rest.
 

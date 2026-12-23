@@ -106,7 +106,7 @@ Containers take process fields. Daemons default to `restart: 'on-failure'`, syst
 - Lingering is never enabled, as it turns each login daemon into a boot daemon
 - Daemons in user scope run while their user has a session, on a machine as on a laptop
 - Working folders in Documents, Desktop and Downloads are refused on a Mac, which closes them to daemons
-- Replacement under launchd waits for its label to leave, as `launchctl bootout` returns before a job ends
+- Replacement under launchd waits for the old job to end through `launchctl bootout --wait`
 
 ## [07]-[SANDBOXES]
 
@@ -114,13 +114,13 @@ Containers take process fields. Daemons default to `restart: 'on-failure'`, syst
 resources: { runs: sandboxes({ image: 'python:3.15-slim', expires: '1h', egress: ['pypi.org'], warm: 5 }) }
 ```
 
-| [INDEX] | [SUPPLIER]            | [ISOLATION]                                   | [LIMIT]                                              |
-| :-----: | :-------------------- | :-------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | `selfHosted.gvisor()` | User-space kernel `runsc`, no `/dev/kvm`      | Restores into the container that made the checkpoint |
-|  [02]   | `selfHosted.kata()`   | Virtual machine per sandbox, needs `/dev/kvm` | Nested virtualization on rented machines             |
-|  [03]   | `e2b.sandboxes()`     | Virtual machine                               | 24 hours running, longer through a pause             |
-|  [04]   | `modal.sandboxes()`   | Virtual machine or gVisor                     | 24 hours                                             |
-|  [05]   | `daytona.sandboxes()` | Container or virtual machine                  | Pause on virtual machines alone                      |
+| [INDEX] | [SUPPLIER]            | [ISOLATION]                                   | [LIMIT]                                  |
+| :-----: | :-------------------- | :-------------------------------------------- | :--------------------------------------- |
+|  [01]   | `selfHosted.gvisor()` | User-space kernel `runsc`, no `/dev/kvm`      | Checkpoints restore into a new container |
+|  [02]   | `selfHosted.kata()`   | Virtual machine per sandbox, needs `/dev/kvm` | Nested virtualization on rented machines |
+|  [03]   | `e2b.sandboxes()`     | Virtual machine                               | 24 hours running, longer through a pause |
+|  [04]   | `modal.sandboxes()`   | Virtual machine or gVisor                     | 24 hours                                 |
+|  [05]   | `daytona.sandboxes()` | Container or virtual machine                  | Pause on virtual machines alone          |
 
 Sandboxes have no outgoing network beyond `egress`, no engine socket and no credential. Accepted connections and `exec` renew `expires`. At its deadline a sandbox pauses with memory and files where its supplier can, else it is removed. `warm` keeps that many paused ones ready.
 

@@ -52,7 +52,7 @@ environment('production', {
 | [INDEX] | [CREDENTIAL]               | [SUCCESSOR]                                             | [RETIRED_BY]                               |
 | :-----: | :------------------------- | :------------------------------------------------------ | :----------------------------------------- |
 |  [01]   | PostgreSQL login           | Second role with `IN ROLE`, same settings and `CONNECT` | `NOLOGIN`, then ending its sessions        |
-|  [02]   | Valkey user                | Second password in the user file, `ACL LOAD`            | Password removed, `ACL LOAD`               |
+|  [02]   | Valkey user                | Second password by `ACL SETUSER`, `ACL SAVE`            | Password removed, `ACL SAVE`               |
 |  [03]   | AWS access key             | Second key of one user, IAM's limit                     | Key deleted                                |
 |  [04]   | Provider token, SSH key    | New token or key with the same scope                    | Old one deleted                            |
 |  [05]   | Webhook or URL signing key | Second key ID, both verified                            | After the longest lifetime signed          |

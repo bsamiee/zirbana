@@ -67,13 +67,14 @@ ElastiCache maps `'second'` to asynchronous durability, which can lose 10 second
 
 ## [04]-[ACCESS]
 
-Each request is a user limited to `~<prefix>:* &<prefix>:*` with `+@all -@admin -@dangerous +info`:
+Each request is a user limited to `~<prefix>:* &<prefix>:*`:
 - `:` ends the prefix, which keeps `orders` from matching `orders2`
+- Users hold reads, writes, connections, transactions, scripts and pub/sub without `@dangerous`
+- Commands naming keys of other users are refused: `SCAN`, `RANDOMKEY`, `DBSIZE`, `PUBSUB` and tracking
 - `INFO` stays granted, since Valkey GLIDE refuses to connect and `ioredis` warns without it
-- Valkey users hold one ACL role per request kind, and `ACL DIGEST` detects drift in one comparison
-- Users are rendered into one file, written whole and loaded by `ACL LOAD`, which changes nothing when a line is malformed
-- Replication copies no ACL command, and each replica receives the file
-- Removed users are set `off`, then `CLIENT KILL USER` closes their connections
+- Plans compare `ACL LIST` with the wanted rules, and one transaction of `ACL SETUSER` ends in `ACL SAVE`
+- Replication copies no ACL command, and each replica receives the same transaction
+- `ACL DELUSER` removes a user and closes its connections
 - Rotation gives the user both passwords, replaces the variable in every process and removes the older password
 
 ## [05]-[OPERATIONS]

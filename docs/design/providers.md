@@ -16,15 +16,15 @@ environment('production', {
 });
 ```
 
-| [INDEX] | [PROVIDER]   | [CREDENTIAL]                               | [WITHOUT_A_STORED_KEY]            |
-| :-----: | :----------- | :----------------------------------------- | :-------------------------------- |
-|  [01]   | AWS          | SDK credential chain                       | OIDC role, instance profile       |
-|  [02]   | Google Cloud | Application Default Credentials            | Workload Identity Federation      |
-|  [03]   | Azure        | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`       | Federated token, managed identity |
-|  [04]   | DigitalOcean | `DIGITALOCEAN_ACCESS_TOKEN`                | None                              |
-|  [05]   | Cloudflare   | `CLOUDFLARE_API_TOKEN`                     | None                              |
-|  [06]   | Tailscale    | `TS_API_CLIENT_ID`, `TS_API_CLIENT_SECRET` | Workload identity federation      |
-|  [07]   | Incus        | Client certificate                         | OIDC                              |
+| [INDEX] | [PROVIDER]   | [CREDENTIAL]                                                 | [WITHOUT_A_STORED_KEY]            |
+| :-----: | :----------- | :----------------------------------------------------------- | :-------------------------------- |
+|  [01]   | AWS          | SDK credential chain                                         | OIDC role, instance profile       |
+|  [02]   | Google Cloud | Application Default Credentials                              | Workload Identity Federation      |
+|  [03]   | Azure        | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`                         | Federated token, managed identity |
+|  [04]   | DigitalOcean | `DIGITALOCEAN_ACCESS_TOKEN`                                  | None                              |
+|  [05]   | Cloudflare   | `CLOUDFLARE_API_TOKEN`                                       | None                              |
+|  [06]   | Tailscale    | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET` | Workload identity federation      |
+|  [07]   | Incus        | Client certificate                                           | OIDC                              |
 
 - Providers with one account need no entry. Their variables name it, and a token reaching more than one account is refused with the list
 - Second accounts at one provider read the same variables behind their name (`LABS_DIGITALOCEAN_ACCESS_TOKEN`)
@@ -51,7 +51,8 @@ environment('production', {
 |  [08]   | Hostinger    | None                                           | Stop, print the order and matching machines             |
 
 - Marks hold project, environment and address as AWS and Azure tags, Google Cloud labels, DigitalOcean tags or Incus `user.*` keys
-- Kinds without marks (Azure subnets, Route 53 records) are owned by their recorded ID. Names prove nothing
+- Kinds without marks (Route 53 records) are owned by their recorded ID. Names prove nothing
+- Azure subnets hold no tags, and a tag on their network names each owner
 - DigitalOcean reserved IPv4 addresses are created assigned to their Droplet, and its `address:<owner>` tag finds them after a lost reply
 - Secrets returned once are sealed by the operation receiving them. Losing one plans a replacement a person approves
 - Concurrency follows each account's quota. HTTP 429 holds every call of the scope that answered
@@ -67,12 +68,12 @@ environment('production', {
 |  [05]   | `adopt(id)`                      | Writes the owner's mark, records its fields, changes declared ones alone                  |
 |  [06]   | `existing(id)`                   | Reads outputs and never writes                                                            |
 |  [07]   | Declaration removed              | Deletes in reverse of recorded dependencies, after comparing owner and immutable ID       |
-|  [08]   | Removed resource holds data      | Keeps it until `destroy --delete` names it, and `inventory` lists its price                   |
+|  [08]   | Removed resource holds data      | Keeps it until `destroy --delete` names it, and `inventory` lists its price               |
 |  [09]   | Resource missing at the provider | Plans a create. Unreadable differs from missing and stops dependents                      |
 
 ## [04]-[CLIENTS]
 
-- AWS, Google Cloud, Fastly and Resend publish Rust SDKs. Every other client is generated from a pinned specification
+- AWS, Google Cloud, Fastly and Resend publish Rust SDKs, Azure for its data services alone. Other clients are generated from a pinned specification
 - Generation selects the operations a module calls, and a changed specification fails to compile where it is used
 - Generated calls return status, headers and typed body, since `Azure-AsyncOperation` and `ETag` arrive as headers
 - Providers with a protocol and no specification (APNs, ACME) have a client written from the protocol

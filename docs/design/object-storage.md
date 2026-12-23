@@ -69,7 +69,8 @@ S3 gateways are a role of the engine binary beside the environment's proxies. Th
 - Keys come from IAM users on S3, SeaweedFS and RustFS, scoped API tokens on R2, HMAC keys on Cloud Storage and application keys on B2
 - Bucket options change with the engine's administrator key alone
 - Retiring a key on SeaweedFS uses `UpdateAccessKey` with `Inactive`, since `SetUserStatus` is missing from later listings
-- Bucket names join project, environment and request with a hash of the account, cut to 63 characters, since S3, Cloud Storage and B2 names are global
+- Bucket names join project, environment and request with a hash of the account, cut to 63 characters
+- Names in Cloud Storage, B2 and S3's global namespace are unique across every customer
 - Lost replies to key creation leave an unrecorded key, which the next run deletes before creating another
 
 ## [05]-[PUBLIC_ADDRESSES]

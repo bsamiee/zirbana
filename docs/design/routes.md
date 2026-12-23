@@ -36,7 +36,7 @@ environment('production', {
 |  [02]   | `aws.route53`      | `ChangeResourceRecordSets`, atomic | Deletes name exact prior values            |
 |  [03]   | `google.cloudDns`  | `changes.create`, atomic           | Deletes name exact prior values            |
 |  [04]   | `azure.dns`        | One call per record set            | `If-Match`, `If-None-Match: *`             |
-|  [05]   | `cloudflare.dns`   | Batch, atomic                      | Read before write                          |
+|  [05]   | `cloudflare.dns`   | Batch, all or nothing              | Read before write                          |
 |  [06]   | `digitalocean.dns` | One call per record                | Read before write                          |
 |  [07]   | `external.dns`     | Printed for a person               | Read from authoritative servers            |
 

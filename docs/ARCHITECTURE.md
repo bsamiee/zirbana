@@ -123,31 +123,34 @@ Packages arriving with roadmap work, created with their first working operation:
 
 ## [05]-[DEPENDENCIES]
 
+Arrows point from a category to those that depend on it:
+
 ```mermaid
 flowchart BT
-    hosts --> networking
+    observability --> hosts
+    observability --> databases
     hosts --> containers
-    provisioning --> cloud
-    provisioning --> networking
-    provisioning --> databases
-    provisioning --> storage
     cloud --> networking
     cloud --> databases
     cloud --> storage
+    cloud --> security
+    project["definition/project"] --> placement["infrastructure/placement"]
+    project --> state["infrastructure/state"]
+    placement --> deployment
+    state --> deployment
     containers --> deployment
     networking --> deployment
     databases --> deployment
     storage --> deployment
+    security --> deployment
     messaging --> deployment
-    observability --> deployment
-    project["definition/project"] --> deployment
     deployment --> mcp
-    deployment --> cli
     mcp --> cli
 ```
 
 - Capability packages take plain values and never read the definition. The engine converts
-- `definition/project` depends on no other package. `bindings`, `configuration`, `deployment`, `mcp`, `cli` and `xtask` read it
+- `definition/project` depends on no other package. `bindings`, `configuration`, `placement`, `state`, `deployment`, `mcp`, `cli` and `xtask` read it
+- `infrastructure/provisioning` arrives below `cloud`, `networking`, `databases` and `storage`
 - Provider SDKs sit behind one feature per provider in the package of their field. Clients shared by more than one field sit in `cloud/accounts`
 - Provider clients come from the provider's maintained SDK, else are generated from its published specification
 - Exit statuses, messages and next steps are rendered in `cli/`. Libraries return typed failures

@@ -87,7 +87,8 @@ One role of the engine binary receives, delivers and sends, with its own databas
 ## [06]-[MODELS]
 
 - Apps call each provider's own API through `MODELS_URL` with a key of their own. Provider credentials stay at the gateway
-- `selfHosted.modelGateway`, OpenRouter, Cloudflare AI Gateway and Portkey route calls. Bedrock, Vertex AI and Azure Foundry are among providers
+- `selfHosted.modelGateway`, OpenRouter, Cloudflare AI Gateway and Portkey route calls
+- Providers include Amazon Bedrock, Gemini Enterprise Agent Platform and Microsoft Foundry
 - Fallbacks stay among models of one API, skip a model lacking a needed modality, and stop at the first byte of an answer
 - Each call reserves its highest price in a database row, then records reported usage. Calls past `budget` answer 429
 - `selfHosted.vllm({ model, on: trainer })` serves open weights over OpenAI's API, downloaded once per machine

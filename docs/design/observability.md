@@ -59,7 +59,7 @@ Node, Python and .NET images hold the language's automatic instrumentation unles
 |  [03]   | `selfHosted.clickstack()`     | ClickHouse         | ClickHouse   | ClickHouse     | ClickStack              |
 |  [04]   | `grafana.cloud()`             | Hosted Mimir       | Hosted Loki  | Hosted Tempo   | Hosted ruler            |
 |  [05]   | `datadog()`, `honeycomb()`    | Collector exporter | Same         | Same           | Monitors, triggers      |
-|  [06]   | `aws.cloudWatch()`            | EMF                | OTLP         | OTLP           | CloudWatch alarms       |
+|  [06]   | `aws.cloudWatch()`            | OTLP               | OTLP         | OTLP           | CloudWatch alarms       |
 |  [07]   | `otlp({ endpoint, headers })` | Any OTLP target    | Same         | Same           | Controller              |
 
 - VictoriaMetrics' family is the default: one binary and one disk limit for each signal, and PromQL rules a hosted Prometheus accepts
