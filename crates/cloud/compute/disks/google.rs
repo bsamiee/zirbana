@@ -14,7 +14,7 @@ use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Attachment, Disk, DiskProvider, gibibytes};
 use crate::machines::Instance;
-use crate::machines::google::{PROVIDER, Zone, found_as, labels, name_of, owned, refused, submit};
+use crate::machines::google::{PROVIDER, Zone, found_as, labelled_owner, labels, name_of, owned, refused, submit};
 use crate::resource::{Identity, Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -66,7 +66,7 @@ impl DiskProvider for Zone {
     async fn snapshot(&self, _: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         let answer = self.snapshots().await?.get().set_project(&self.project).set_snapshot(name_of("resource", lookup)).send().await;
         let found = owned(optional(answer, "read the Compute Engine snapshot")?, lookup, |found: &model::Snapshot| &found.labels)?;
-        found.map(|held| found_as(held.name, held.id, &held.labels, held.status == Some(snapshot::Status::Ready), ())).transpose()
+        found.map(|held| found_as(held.name, held.id, labelled_owner(&held.labels), held.status == Some(snapshot::Status::Ready), ())).transpose()
     }
 
     async fn create_snapshot(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -93,7 +93,7 @@ impl Zone {
         let bytes = held.size_gb.and_then(|size| u64::try_from(size).ok()).map(|size| ByteSize::gib(size).as_u64());
         let link = held.self_link.as_deref().map(|link| self.path(link));
         let attached = self.attachments(&held.users, |instance| instance.disks.iter().find(|disk| disk.source.as_deref().map(|source| self.path(source)) == link)?.device_name.clone()).await?;
-        found_as(held.name.clone(), held.id, &held.labels, held.status == Some(disk::Status::Ready), Disk { bytes, attached }).map(Some)
+        found_as(held.name.clone(), held.id, labelled_owner(&held.labels), held.status == Some(disk::Status::Ready), Disk { bytes, attached }).map(Some)
     }
 
     pub(crate) async fn attachments(&self, users: &[String], interface: impl Fn(&model::Instance) -> Option<String>) -> Result<Vec<Attachment>, ProviderError> {

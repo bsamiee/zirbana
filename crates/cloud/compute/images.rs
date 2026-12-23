@@ -5,7 +5,7 @@ use uuid::Uuid;
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use crate::machines::{Instance, MachineIdentity};
-use crate::resource::{Lookup, Observation, Scope, Submission, holder, removable};
+use crate::resource::{Lookup, Observation, Scope, Submission, holder};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -24,7 +24,7 @@ pub mod incus;
 
 #[async_trait(?Send)]
 pub trait ImageProvider: Scope {
-    async fn read(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Observation<()>>, ProviderError>;
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError>;
 
     async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError>;
 
@@ -44,18 +44,14 @@ impl Images {
     #[must_use]
     pub fn provider(&self) -> Provider { self.0.provider() }
 
-    pub async fn read(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Observation<()>>, ProviderError> { self.0.read(lookup, machine).await }
+    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> { self.0.read(lookup).await }
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.status(operation).await }
 
     pub async fn create(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submission, ProviderError> { self.0.create(&holder(&*self.0, machine).await?, owner).await }
 
     pub async fn delete(&self, image: &Observation<()>, request: Uuid) -> Result<Submission, ProviderError> {
-        let id = &image.identity.id;
-        let operation = match removable(self.provider(), self.read(Lookup::Id(id), None).await?, image)? {
-            Some(found) => self.0.delete(&found, request).await?,
-            None => None,
-        };
-        Ok(Submission::new(id, operation))
+        let current = self.read(Lookup::Id(&image.identity.id)).await?;
+        image.remove(self.provider(), current, async |found| self.0.delete(&found, request).await).await
     }
 }

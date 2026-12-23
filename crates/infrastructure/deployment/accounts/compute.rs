@@ -70,12 +70,12 @@ pub(crate) struct Assets<'definition> {
 impl Assets<'_> {
     pub(crate) fn is_same(&self, left: &str, right: &str) -> bool { provider(self.capacity).map_or(left == right, |provider| is_same(provider, left, right)) }
 
-    pub(crate) async fn read(&self, kind: AssetKind, lookup: Lookup<'_>, disk: Option<&Identity>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Observation<AssetDetails>>, AccountError> {
+    pub(crate) async fn read(&self, kind: AssetKind, lookup: Lookup<'_>, disk: Option<&Identity>) -> Result<Option<Observation<AssetDetails>>, AccountError> {
         Ok(match kind {
             AssetKind::Disk => self.disks().await?.read(lookup).await?.map(|found| found.map(AssetDetails::Disk)),
             AssetKind::Snapshot => self.disks().await?.read_snapshot(disk, lookup).await?.map(|found| found.map(|()| AssetDetails::Snapshot)),
             AssetKind::Address => self.addresses().await?.read(lookup).await?.map(|found| found.map(AssetDetails::Address)),
-            AssetKind::Image => self.images().await?.read(lookup, machine).await?.map(|found| found.map(|()| AssetDetails::Image)),
+            AssetKind::Image => self.images().await?.read(lookup).await?.map(|found| found.map(|()| AssetDetails::Image)),
         })
     }
 

@@ -9,6 +9,7 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
+use zirbana_accounts::azure::Resource;
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::{Attachment, Disk, DiskProvider, gibibytes};
@@ -25,12 +26,6 @@ struct ManagedDisk {
     provisioning_state: Option<PollerStatus>,
     #[serde(rename = "diskSizeGB")]
     disk_size_gb: Option<u64>,
-}
-
-struct Managed {
-    gibibytes: Option<u64>,
-    zones: Vec<String>,
-    users: Vec<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -73,7 +68,7 @@ impl DiskProvider for ResourceGroup {
     async fn delete(&self, disk: &Observation<Disk>, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.change(ResourceType::DISKS, Method::Delete, disk, request, None).await }
 
     async fn snapshot(&self, _: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
-        self.managed(ResourceType::SNAPSHOTS, lookup).await.map(|found| found.map(|(found, _)| found))
+        self.managed(ResourceType::SNAPSHOTS, lookup).await.map(|found| found.map(|found| found.map(drop)))
     }
 
     async fn create_snapshot(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -88,24 +83,23 @@ impl DiskProvider for ResourceGroup {
 }
 
 impl ResourceGroup {
-    async fn managed(&self, kind: ResourceType, lookup: Lookup<'_>) -> Result<Option<(Observation<()>, Managed)>, ProviderError> {
+    async fn managed(&self, kind: ResourceType, lookup: Lookup<'_>) -> Result<Option<Observation<Resource<ManagedDisk>>>, ProviderError> {
         let Some((id, native)) = self.find::<ManagedDisk>(kind, lookup).await? else { return Ok(None) };
-        let owner = tagged_owner(&native);
-        let disk = native.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?;
-        let immutable = disk.unique_id.ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?;
-        let found = Observation { revision: native.etag, ..Observation::new(id, immutable, owner, disk.provisioning_state == Some(PollerStatus::Succeeded), ()) };
-        Ok(Some((found, Managed { gibibytes: disk.disk_size_gb, zones: native.zones, users: native.managed_by.into_iter().chain(native.managed_by_extended).collect() })))
+        let disk = native.properties.as_ref().and_then(|disk| Some((disk.unique_id.clone()?, disk.provisioning_state == Some(PollerStatus::Succeeded))));
+        let (immutable, ready) = disk.ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?;
+        Ok(Some(Observation { revision: native.etag.clone(), ..Observation::new(id, immutable, tagged_owner(&native), ready, native) }))
     }
 
     pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Disk>>, ProviderError> {
-        let Some((found, Managed { gibibytes, zones, users })) = self.managed(ResourceType::DISKS, lookup).await? else { return Ok(None) };
-        self.location.zone.as_ref().is_none_or(|zone| zones.contains(zone)).ok_or_else(|| refused(lookup, "the disk is in another zone"))?;
-        let attached = join_all(users.into_iter().unique_by(|machine| machine.to_ascii_lowercase()).map(async |machine| {
-            let holder = self.instance(Lookup::Id(&machine)).await?;
+        let Some(found) = self.managed(ResourceType::DISKS, lookup).await? else { return Ok(None) };
+        self.location.zone.as_ref().is_none_or(|zone| found.observed.zones.contains(zone)).ok_or_else(|| refused(lookup, "the disk is in another zone"))?;
+        let users = found.observed.managed_by.iter().chain(&found.observed.managed_by_extended).unique_by(|machine| machine.to_ascii_lowercase());
+        let attached = join_all(users.map(async |machine| {
+            let holder = self.instance(Lookup::Id(machine)).await?;
             let held = holder.and_then(|holder| holder.observed.disks.into_iter().find(|disk| disk.id.as_deref().is_some_and(|id| is_same(PROVIDER, id, &found.identity.id))));
-            Ok(Attachment { machine, interface: held.and_then(|disk| disk.interface) })
+            Ok(Attachment { machine: machine.clone(), interface: held.and_then(|disk| disk.interface) })
         }));
         let attached = attached.await.into_iter().collect::<Result<Vec<_>, ProviderError>>()?;
-        Ok(Some(found.map(|()| Disk { bytes: gibibytes.map(|size| ByteSize::gib(size).as_u64()), attached })))
+        Ok(Some(found.map(|native| Disk { bytes: native.properties.and_then(|disk| disk.disk_size_gb).map(|size| ByteSize::gib(size).as_u64()), attached })))
     }
 }

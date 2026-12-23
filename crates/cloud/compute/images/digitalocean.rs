@@ -5,15 +5,15 @@ use zirbana_accounts::{Operation, ProviderError};
 
 use super::ImageProvider;
 use crate::disks::digitalocean::{Snapshot, Snapshots};
+use crate::machines::Instance;
 use crate::machines::digitalocean::{Region, unique};
-use crate::machines::{Instance, MachineIdentity};
 use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait(?Send)]
 impl ImageProvider for Region {
-    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Observation<()>>, ProviderError> {
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         match lookup {
             Lookup::Id(id) => self.find_snapshot(id, "droplet").await,
             Lookup::Owner(owner) => {

@@ -156,8 +156,7 @@ impl<'definition> AssetWork<'definition> {
         let lookup = known.or(declared).map(Lookup::Id).or_else(|| held.map(|(_, operation)| Lookup::Owner(operation.request())));
         let Some(lookup) = lookup else { return Ok(None) };
         let disk = self.source_identity(state)?;
-        let machine = managed(self.scope, state);
-        let found = self.api.read(self.kind(), lookup, disk.as_ref(), machine).await?;
+        let found = self.api.read(self.kind(), lookup, disk.as_ref()).await?;
         match &found {
             Some(found) if observed.is_some_and(|identity| !self.api.is_same(&identity.id, &found.identity.id) || !self.api.is_same(&identity.immutable, &found.identity.immutable)) =>
                 Err(self.refuse("the native resource identity changed")),
@@ -512,7 +511,7 @@ pub(crate) async fn remove(
         let gone = async || match work.progress(&submitted).await? {
             Progress::Pending => Err(WaitError::Pending),
             Progress::Finished | Progress::Expired => {
-                let left = work.api.read(work.kind(), Lookup::Id(&identity.id), source.as_ref(), managed(work.scope, claim.state())).await.map_err(DeploymentError::from)?;
+                let left = work.api.read(work.kind(), Lookup::Id(&identity.id), source.as_ref()).await.map_err(DeploymentError::from)?;
                 left.is_none().ok_or(WaitError::Pending)
             }
         };

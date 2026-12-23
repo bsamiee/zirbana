@@ -9,7 +9,7 @@ use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use crate::disks::Attachment;
 use crate::machines::{Instance, MachineIdentity};
-use crate::resource::{Identity, Lookup, Observation, Scope, Submission, holder, is_same, recorded, removable};
+use crate::resource::{Identity, Lookup, Observation, Scope, Submission, holder, is_same, recorded};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -109,18 +109,18 @@ impl Addresses {
     pub async fn delete(&self, address: &Observation<Address>, request: Uuid) -> Result<Submission, ProviderError> {
         let id = &address.identity.id;
         let current = self.read(Lookup::Id(id)).await?.map(|found| Observation { owner: found.owner.or_else(|| address.owner.filter(|_| !self.0.marks_owners())), ..found });
-        let operation = match removable(self.provider(), current, address)? {
-            None => None,
-            Some(found) if found.observed.assigned.is_empty() => self.0.delete(&found, request).await?,
-            Some(_) => return Err(ProviderError::configuration(self.provider(), id, "the address is still assigned")),
-        };
-        Ok(Submission::new(id, operation))
+        address
+            .remove(self.provider(), current, async |found| {
+                found.observed.assigned.is_empty().ok_or_else(|| ProviderError::configuration(self.provider(), id, "the address is still assigned"))?;
+                self.0.delete(&found, request).await
+            })
+            .await
     }
 
     async fn identified(&self, address: &Identity) -> Result<Observation<Address>, ProviderError> {
         let found = self.read(Lookup::Id(&address.id)).await?;
         let owner = found.as_ref().and_then(|found| found.owner);
-        recorded(self.provider(), found, MachineIdentity { id: &address.id, immutable: &address.immutable, owner })
+        recorded(self.provider(), found, (&address.id, &address.immutable), owner)
     }
 
     fn interface<'found>(&self, machine: &'found Observation<Instance>, requested: Option<&str>) -> Result<Option<&'found str>, ProviderError> {

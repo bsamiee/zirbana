@@ -11,7 +11,7 @@ use zirbana_accounts::{Operation, ProviderError};
 
 use super::ImageProvider;
 use crate::machines::incus::{OWNER_KEY, PROVIDER, Project, name_of, refused};
-use crate::machines::{Instance, MachineIdentity, PowerState};
+use crate::machines::{Instance, PowerState};
 use crate::resource::{Lookup, Observation, Submission};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -45,7 +45,7 @@ impl Image {
 
 #[async_trait(?Send)]
 impl ImageProvider for Project {
-    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Observation<()>>, ProviderError> {
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         match lookup {
             Lookup::Id(fingerprint) => self.image(fingerprint).await.map(|found| found.map(Image::describe)),
             Lookup::Owner(owner) => {

@@ -1,4 +1,3 @@
-use core::pin::pin;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -45,13 +44,8 @@ impl Client {
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
         let unusable = || ProviderError::configuration(self.provider, &self.endpoint, "a path segment names no resource of the API");
         let mut url = self.endpoint.clone();
-        let mut segments = url.path_segments_mut().map_err(|()| unusable())?;
-        segments.pop_if_empty();
-        for segment in path {
-            (!matches!(segment, "" | "." | "..")).ok_or_else(unusable)?;
-            segments.push(segment);
-        }
-        drop(segments);
+        let segments = path.into_iter().map(|segment| (!matches!(segment, "" | "." | "..")).then_some(segment).ok_or_else(unusable)).collect::<Result<Vec<_>, _>>()?;
+        url.path_segments_mut().map_err(|()| unusable())?.pop_if_empty().extend(segments);
         Ok(self.at(method, url))
     }
 
@@ -232,19 +226,12 @@ where
 
 pub async fn gather<T, Rows>(pages: impl Stream<Item = Result<Rows, ProviderError>>) -> (Vec<T>, Vec<String>)
 where Rows: IntoIterator<Item = Result<T, String>> {
-    let mut pages = pin!(pages);
     let mut rows = Vec::new();
-    let failure = loop {
-        match pages.try_next().await {
-            Ok(Some(page)) => rows.extend(page),
-            Ok(None) => break None,
-            Err(error) => break Some(Err(error.to_string())),
-        }
-    };
-    rows.into_iter().chain(failure).partition_result()
+    let read = pages.map_ok(|page| rows.extend(page)).try_collect::<()>().await;
+    rows.into_iter().chain(read.err().map(|error| Err(error.to_string()))).partition_result()
 }
 
-pub(crate) fn continuation(provider: Provider, current: &Url, link: &str) -> Result<Option<Url>, ProviderError> {
+pub fn continuation(provider: Provider, current: &Url, link: &str) -> Result<Option<Url>, ProviderError> {
     let refused = ProviderError::sdk(provider, "follow a pagination link");
     match link.trim() {
         "" => Ok(None),

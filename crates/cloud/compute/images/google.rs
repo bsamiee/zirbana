@@ -8,18 +8,18 @@ use zirbana_accounts::google::optional;
 use zirbana_accounts::{Operation, ProviderError};
 
 use super::ImageProvider;
-use crate::machines::google::{Zone, found_as, labels, name_of, owned, refused, submit};
-use crate::machines::{Instance, MachineIdentity};
+use crate::machines::Instance;
+use crate::machines::google::{Zone, found_as, labelled_owner, labels, name_of, owned, refused, submit};
 use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait(?Send)]
 impl ImageProvider for Zone {
-    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Observation<()>>, ProviderError> {
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> {
         let answer = self.images().await?.get().set_project(&self.project).set_image(name_of("resource", lookup)).send().await;
         let found = owned(optional(answer, "read the Compute Engine image")?, lookup, |found: &Image| &found.labels)?;
-        found.map(|held| found_as(held.name, held.id, &held.labels, held.status == Some(image::Status::Ready), ())).transpose()
+        found.map(|held| found_as(held.name, held.id, labelled_owner(&held.labels), held.status == Some(image::Status::Ready), ())).transpose()
     }
 
     async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {

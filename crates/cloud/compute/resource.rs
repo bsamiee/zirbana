@@ -56,6 +56,16 @@ impl<T> Observation<T> {
     }
 
     fn is(&self, provider: Provider, id: &str, immutable: &str) -> bool { is_same(provider, &self.identity.id, id) && is_same(provider, &self.identity.immutable, immutable) }
+
+    pub(crate) async fn remove(&self, provider: Provider, found: Option<Self>, delete: impl AsyncFnOnce(Self) -> Result<Option<Operation>, ProviderError>) -> Result<Submission, ProviderError> {
+        let Identity { id, immutable } = &self.identity;
+        let owner = self.owner.ok_or_else(|| ProviderError::configuration(provider, id, "deleting it requires its recorded owner"))?;
+        let operation = match found {
+            Some(found) => delete(recorded(provider, Some(found), (id, immutable), Some(owner))?).await?,
+            None => None,
+        };
+        Ok(Submission::new(id, operation))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,26 +88,20 @@ pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
     }
 }
 
-pub(crate) fn recorded<T>(provider: Provider, found: Option<Observation<T>>, expected: MachineIdentity<'_>) -> Result<Observation<T>, ProviderError> {
-    let refused = |reason| ProviderError::configuration(provider, expected.id, reason);
+pub(crate) fn recorded<T>(provider: Provider, found: Option<Observation<T>>, (id, immutable): (&str, &str), owner: Option<Uuid>) -> Result<Observation<T>, ProviderError> {
+    let refused = |reason| ProviderError::configuration(provider, id, reason);
     let found = found.ok_or_else(|| refused("it does not exist"))?;
-    found.is(provider, expected.id, expected.immutable).ok_or_else(|| refused("it no longer has its recorded identity"))?;
-    (found.owner == expected.owner).then_some(found).ok_or_else(|| refused("it has another owner"))
-}
-
-pub(crate) fn removable<T: PartialEq>(provider: Provider, found: Option<Observation<T>>, expected: &Observation<T>) -> Result<Option<Observation<T>>, ProviderError> {
-    let Identity { id, immutable } = &expected.identity;
-    let owner = expected.owner.ok_or_else(|| ProviderError::configuration(provider, id, "deleting it requires its recorded owner"))?;
-    found.map(|found| recorded(provider, Some(found), MachineIdentity { id, immutable, owner: Some(owner) })).transpose()
+    found.is(provider, id, immutable).ok_or_else(|| refused("it no longer has its recorded identity"))?;
+    (found.owner == owner).then_some(found).ok_or_else(|| refused("it has another owner"))
 }
 
 pub(crate) fn claimable<T>(provider: Provider, found: Option<Observation<T>>, (id, immutable): (&str, &str), owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> {
     match found {
         Some(found) if found.owner == Some(owner) && found.is(provider, id, immutable) => Ok(None),
-        found => recorded(provider, found, MachineIdentity { id, immutable, owner: None }).map(Some),
+        found => recorded(provider, found, (id, immutable), None).map(Some),
     }
 }
 
 pub(crate) async fn holder(scope: &dyn Scope, machine: MachineIdentity<'_>) -> Result<Observation<Instance>, ProviderError> {
-    recorded(scope.provider(), scope.instance(Lookup::Id(machine.id)).await?, machine)
+    recorded(scope.provider(), scope.instance(Lookup::Id(machine.id)).await?, (machine.id, machine.immutable), machine.owner)
 }

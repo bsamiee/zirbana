@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 use zirbana_accounts::azure::{Client, resource_url};
-use zirbana_accounts::http::{gather, pages, parse};
+use zirbana_accounts::http::{continuation, gather, pages, parse};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::{BillingProvider, Charge, Statement};
@@ -43,7 +43,7 @@ impl BillingProvider for BillingAccount {
             },
         }))
         .map_err(ProviderError::sdk(provider, "encode the Cost Management query"))?;
-        let pages = pages(provider, first.clone(), async |current: Url| {
+        let pages = pages(provider, first, async |current: Url| {
             let mut request = Request::new(current.clone(), Method::Post);
             request.insert_header(CONTENT_TYPE, "application/json");
             request.set_body(payload.clone());
@@ -58,14 +58,7 @@ impl BillingProvider for BillingAccount {
                 .enumerate()
                 .map(|(index, row)| charge(&answer.columns, row).ok_or_else(|| format!("Azure Cost Management returned an invalid or incomplete row {} at {current}", index + 1)))
                 .collect::<Vec<_>>();
-            let next = answer.next_link.as_deref().map(str::trim).filter(|next| !next.is_empty()).map(|next| match current.join(next) {
-                Ok(mut url) if url.path().eq_ignore_ascii_case(first.path()) => {
-                    url.set_fragment(None);
-                    Ok(url)
-                }
-                _ => Err(ProviderError::sdk(provider, "read the next Cost Management page")(next.to_owned())),
-            });
-            Ok((rows, next.transpose()?))
+            Ok((rows, continuation(provider, &current, answer.next_link.as_deref().unwrap_or_default())?))
         });
         Ok(Statement::new(provider, Some(self.subscription.clone()), period, gather(pages).await))
     }

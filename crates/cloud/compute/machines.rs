@@ -314,7 +314,7 @@ impl Machines {
 
     async fn owned(&self, machine: MachineIdentity<'_>) -> Result<Option<Observation<Instance>>, ProviderError> {
         self.owner(machine)?;
-        self.0.scope().instance(Lookup::Id(machine.id)).await?.map(|found| recorded(self.provider(), Some(found), machine)).transpose()
+        self.0.scope().instance(Lookup::Id(machine.id)).await?.map(|found| recorded(self.provider(), Some(found), (machine.id, machine.immutable), machine.owner)).transpose()
     }
 
     async fn check_disks(&self, found: &Observation<Instance>, machine: MachineIdentity<'_>, retention: DiskRetention) -> Result<(), ProviderError> {

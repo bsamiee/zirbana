@@ -43,17 +43,14 @@ pub(crate) async fn read(zone: &Zone, machine_type: &str, expected_accelerators:
                 && configuration.min_cpu_platform.is_none()
                 && row.resource_policies.is_empty()
                 && matches!(row.confidential_compute_type, None | Some(reservation::ConfidentialComputeType::Unspecified));
-            applicable
-                .then(|| {
-                    Some(Reservation {
-                        id: row.name?,
-                        account: zone.project.clone(),
-                        zone: zone.name.clone(),
-                        available: u32::try_from(held.assured_count?).ok()?.saturating_sub(u32::try_from(held.in_use_count?).ok()?),
-                        observed,
-                    })
-                })
-                .flatten()
+            applicable.then_some(())?;
+            Some(Reservation {
+                id: row.name?,
+                account: zone.project.clone(),
+                zone: zone.name.clone(),
+                available: u32::try_from(held.assured_count?).ok()?.saturating_sub(u32::try_from(held.in_use_count?).ok()?),
+                observed,
+            })
         })
         .collect())
 }

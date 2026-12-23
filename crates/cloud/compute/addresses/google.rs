@@ -10,7 +10,7 @@ use zirbana_accounts::{Operation, ProviderError};
 use super::{Address, AddressFamily, AddressProvider};
 use crate::disks::Attachment;
 use crate::machines::Instance;
-use crate::machines::google::{PROVIDER, Zone, found_as, labels, name_of, owned, refused, submit};
+use crate::machines::google::{PROVIDER, Zone, found_as, name_of, refused, submit};
 use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -26,14 +26,15 @@ impl AddressProvider for Zone {
         };
         let assigned = self.attachments(&held.users, holds).await?;
         let ready = matches!(held.status, Some(address::Status::Reserved | address::Status::InUse));
-        found_as(held.name.clone(), held.id, &held.labels, ready, Address { ip, assigned }).map(Some)
+        let owner = held.name.as_deref().and_then(|name| name.strip_prefix("resource-")?.parse().ok());
+        found_as(held.name, held.id, owner, ready, Address { ip, assigned }).map(Some)
     }
 
     async fn create(&self, family: AddressFamily, _: Option<&Observation<Instance>>, owner: Uuid) -> Result<Submission, ProviderError> {
         (family == AddressFamily::Ipv4).ok_or_else(|| refused("an external address", "an external IPv6 range needs a subnet and an endpoint type"))?;
         let region = self.region().await?;
         let name = name_of("resource", Lookup::Owner(owner));
-        let body = model::Address::new().set_name(&name).set_address_type(address::AddressType::External).set_ip_version(address::IpVersion::Ipv4).set_labels(labels(owner));
+        let body = model::Address::new().set_name(&name).set_address_type(address::AddressType::External).set_ip_version(address::IpVersion::Ipv4);
         let call = self.addresses().await?.insert().set_region(&region).set_body(body);
         let operation = submit!(self, Location::Region(region), call, owner, "reserve the Compute Engine address")?;
         Ok(Submission::new(name, operation))
@@ -66,7 +67,7 @@ impl AddressProvider for Zone {
 impl Zone {
     async fn native_address(&self, lookup: Lookup<'_>) -> Result<Option<model::Address>, ProviderError> {
         let answer = self.addresses().await?.get().set_project(&self.project).set_region(self.region().await?).set_address(name_of("resource", lookup)).send().await;
-        owned(optional(answer, "read the Compute Engine address")?, lookup, |found| &found.labels)
+        optional(answer, "read the Compute Engine address")
     }
 
     async fn addresses(&self) -> Result<client::Addresses, ProviderError> { self.client.open(async |credentials| client::Addresses::builder().with_credentials(credentials).build().await).await }

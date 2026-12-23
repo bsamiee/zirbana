@@ -9,7 +9,6 @@ use jiff::Timestamp;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use serde_with::{DisplayFromStr, serde_as};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::hostinger::Client;
@@ -96,7 +95,7 @@ impl Scope for Machines {
         match found.map(|found| found.state) {
             None => Ok(Progress::Expired),
             Some(Some(state)) if state == "success" => Ok(Progress::Finished),
-            Some(Some(state)) if state == "error" => Err(refused(&machine, "the action on the VPS failed")),
+            Some(Some(state)) if matches!(state.as_str(), "error" | "cancelled") => Err(refused(&machine, "the action on the VPS failed")),
             Some(_) => Ok(Progress::Pending),
         }
     }
@@ -136,12 +135,7 @@ impl MachineProvider for Machines {
         #[derive(Deserialize)]
         struct PurchaseAnswer {
             order: Option<Order>,
-            virtual_machine: Option<PurchaseAnswerServer>,
-        }
-
-        #[derive(Deserialize)]
-        struct PurchaseAnswerServer {
-            id: Option<NonZero<u64>>,
+            virtual_machine: Option<VirtualMachine>,
         }
 
         let launch = self.launch.as_ref().ok_or_else(|| refused(request.name, "ordering a VPS needs its launch settings"))?;
@@ -152,12 +146,14 @@ impl MachineProvider for Machines {
             fields.insert("payment_method_id".to_owned(), json!(method));
         }
         let response = self.client.send(self.client.request(Method::POST, SERVERS)?.json(&body)).await.map_err(ProviderError::mutation)?;
-        let is_accepted = response.status == StatusCode::ACCEPTED;
-        let PurchaseAnswer { order, virtual_machine } = response.decode().map_err(ProviderError::mutation)?;
-        let server = virtual_machine.and_then(|server| server.id);
-        (order.is_some() || server.is_some()).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the VPS order").unconfirmed())?;
-        let awaits_payment = is_accepted || server.is_none();
-        Ok(receipt(request.owner, server, Purchase { order, awaits_payment, setup_started: !awaits_payment }))
+        let PurchaseAnswer { order, virtual_machine } = match response.status {
+            StatusCode::ACCEPTED => response.decode().map(|order| PurchaseAnswer { order: Some(order), virtual_machine: None }),
+            _ => response.decode(),
+        }
+        .map_err(ProviderError::mutation)?;
+        (order.is_some() || virtual_machine.is_some()).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the VPS order").unconfirmed())?;
+        let awaits_payment = virtual_machine.is_none();
+        Ok(receipt(request.owner, virtual_machine.map(|server| server.id), Purchase { order, awaits_payment, setup_started: !awaits_payment }))
     }
 
     async fn find_creation(&self, owner: Uuid, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
@@ -320,18 +316,23 @@ pub struct Action {
 #[derive(Debug, Clone, Deserialize)]
 pub struct OngoingAction {
     #[serde(rename = "data")]
-    pub action: Option<Action>,
+    pub action: Option<RunningAction>,
     pub actions_lock: Option<String>,
 }
 
-#[serde_as]
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunningAction {
+    pub name: Option<String>,
+    pub action: Option<String>,
+    #[serde(rename = "time")]
+    pub estimated_seconds: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Snapshot {
     pub id: NonZero<u64>,
     pub restore_time: Option<u64>,
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub created_at: Option<Timestamp>,
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub expires_at: Option<Timestamp>,
 }
 

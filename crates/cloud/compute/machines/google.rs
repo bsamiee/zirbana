@@ -260,7 +260,7 @@ fn describe(native: &model::Instance) -> Result<Observation<Instance>, ProviderE
         interfaces: interfaces.collect(),
     };
     let ready = !matches!(observed.power, PowerState::Starting | PowerState::Unknown);
-    found_as(native.name.clone(), native.id, &native.labels, ready, observed)
+    found_as(native.name.clone(), native.id, labelled_owner(&native.labels), ready, observed)
 }
 
 pub(crate) fn last(link: Option<&str>) -> Option<String> { link?.rsplit('/').next().filter(|name| !name.is_empty()).map(str::to_owned) }
@@ -274,16 +274,16 @@ pub(crate) fn name_of(kind: &str, lookup: Lookup<'_>) -> String {
 
 pub(crate) fn labels(owner: Uuid) -> [(String, String); 1] { [(OWNER_LABEL.to_owned(), owner.to_string())] }
 
-fn labelled_owner(labels: &HashMap<String, String>) -> Option<Uuid> { labels.get(OWNER_LABEL)?.parse().ok() }
+pub(crate) fn labelled_owner(labels: &HashMap<String, String>) -> Option<Uuid> { labels.get(OWNER_LABEL)?.parse().ok() }
 
 pub(crate) fn owned<T>(found: Option<T>, lookup: Lookup<'_>, labels: impl FnOnce(&T) -> &HashMap<String, String>) -> Result<Option<T>, ProviderError> {
     let is_foreign = found.as_ref().is_some_and(|found| matches!(lookup, Lookup::Owner(owner) if labelled_owner(labels(found)) != Some(owner)));
     (!is_foreign).then_some(found).ok_or_else(|| refused(lookup, "the resource with the derived name has another owner"))
 }
 
-pub(crate) fn found_as<T>(name: Option<String>, id: Option<u64>, labels: &HashMap<String, String>, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
+pub(crate) fn found_as<T>(name: Option<String>, id: Option<u64>, owner: Option<Uuid>, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
     let (name, id) = name.zip(id).ok_or_else(|| ProviderError::incomplete(PROVIDER, "a Compute Engine resource"))?;
-    Ok(Observation::new(name, id.to_string(), labelled_owner(labels), ready, observed))
+    Ok(Observation::new(name, id.to_string(), owner, ready, observed))
 }
 
 pub(crate) fn refused(resource: impl core::fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }

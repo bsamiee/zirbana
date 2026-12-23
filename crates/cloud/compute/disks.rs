@@ -7,7 +7,7 @@ use uuid::Uuid;
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use crate::machines::{Instance, MachineIdentity};
-use crate::resource::{Identity, Lookup, Observation, Scope, Submission, claimable, holder, is_same, recorded, removable};
+use crate::resource::{Identity, Lookup, Observation, Scope, Submission, claimable, holder, is_same, recorded};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -132,13 +132,12 @@ impl Disks {
     }
 
     pub async fn delete(&self, disk: &Observation<Disk>, request: Uuid) -> Result<Submission, ProviderError> {
-        let id = &disk.identity.id;
-        let operation = match removable(self.provider(), self.read(Lookup::Id(id)).await?, disk)? {
-            None => None,
-            Some(found) if found.observed.attached.is_empty() => self.0.delete(&found, request).await?,
-            Some(_) => return Err(self.refused(&disk.identity, "it is attached to a machine")),
-        };
-        Ok(Submission::new(id, operation))
+        let current = self.read(Lookup::Id(&disk.identity.id)).await?;
+        disk.remove(self.provider(), current, async |found| {
+            found.observed.attached.is_empty().ok_or_else(|| self.refused(&disk.identity, "it is attached to a machine"))?;
+            self.0.delete(&found, request).await
+        })
+        .await
     }
 
     pub async fn read_snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> { self.0.snapshot(disk, lookup).await }
@@ -148,16 +147,12 @@ impl Disks {
     }
 
     pub async fn delete_snapshot(&self, disk: Option<&Identity>, snapshot: &Observation<()>, request: Uuid) -> Result<Submission, ProviderError> {
-        let id = &snapshot.identity.id;
-        let operation = match removable(self.provider(), self.read_snapshot(disk, Lookup::Id(id)).await?, snapshot)? {
-            Some(found) => self.0.delete_snapshot(&found, request).await?,
-            None => None,
-        };
-        Ok(Submission::new(id, operation))
+        let current = self.read_snapshot(disk, Lookup::Id(&snapshot.identity.id)).await?;
+        snapshot.remove(self.provider(), current, async |found| self.0.delete_snapshot(&found, request).await).await
     }
 
     async fn recorded(&self, disk: &Identity, owner: Option<Uuid>) -> Result<Observation<Disk>, ProviderError> {
-        recorded(self.provider(), self.read(Lookup::Id(&disk.id)).await?, MachineIdentity { id: &disk.id, immutable: &disk.immutable, owner })
+        recorded(self.provider(), self.read(Lookup::Id(&disk.id)).await?, (&disk.id, &disk.immutable), owner)
     }
 
     fn refused(&self, disk: &Identity, reason: &'static str) -> ProviderError { ProviderError::configuration(self.provider(), &disk.id, reason) }

@@ -6,14 +6,14 @@ use zirbana_accounts::{Operation, ProviderError};
 
 use super::ImageProvider;
 use crate::machines::aws::{Effect, PROVIDER, Region, once, own_account, owner_tags, refused, selection, tagged_owner, unique};
-use crate::machines::{Instance, MachineIdentity, PowerState};
+use crate::machines::{Instance, PowerState};
 use crate::resource::{Lookup, Observation, Submission};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait(?Send)]
 impl ImageProvider for Region {
-    async fn read(&self, lookup: Lookup<'_>, _: Option<MachineIdentity<'_>>) -> Result<Option<Observation<()>>, ProviderError> { self.read_image(lookup, false).await }
+    async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<()>>, ProviderError> { self.read_image(lookup, false).await }
 
     async fn create(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &machine.identity.id;
@@ -27,7 +27,7 @@ impl ImageProvider for Region {
 
     async fn delete(&self, image: &Observation<()>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &image.identity.id;
-        self.client.deregister_image().image_id(id).delete_associated_snapshots(false).send().await.map_err(write_error("deregister the EC2 image"))?;
+        self.client.deregister_image().image_id(id).delete_associated_snapshots(true).send().await.map_err(write_error("deregister the EC2 image"))?;
         Ok(Some(Effect::Delete.on(id)))
     }
 }

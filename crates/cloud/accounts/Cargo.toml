@@ -26,7 +26,7 @@ cloudflare = []
 digitalocean = ["derive_more/deref", "derive_more/from"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:tokio"]
 google-compute = ["dep:google-cloud-compute-v1", "google"]
-hostinger = ["dep:serde_with", "derive_more/deref", "derive_more/from"]
+hostinger = ["derive_more/deref", "derive_more/from"]
 incus = ["dep:uuid"]
 
 [dependencies]
@@ -52,7 +52,6 @@ reqwest = { workspace = true, features = ["form", "gzip", "http2", "json", "quer
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-serde_with = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"], optional = true }
 uuid = { workspace = true, features = ["serde"], optional = true }

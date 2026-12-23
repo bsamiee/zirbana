@@ -1,7 +1,6 @@
 use derive_more::{Deref, From};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, serde_as};
 
 use crate::errors::ProviderError;
 use crate::http;
@@ -18,7 +17,6 @@ impl Client {
     pub async fn subscriptions(&self) -> Result<Vec<Subscription>, ProviderError> { self.get(["billing", "v1", "subscriptions"], &[]).await }
 }
 
-#[serde_as]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Subscription {
     pub id: String,
@@ -30,11 +28,8 @@ pub struct Subscription {
     pub total_price: Option<i64>,
     pub renewal_price: Option<i64>,
     pub is_auto_renewed: Option<bool>,
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub created_at: Option<Timestamp>,
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub expires_at: Option<Timestamp>,
-    #[serde_as(as = "Option<DisplayFromStr>")]
     pub next_billing_at: Option<Timestamp>,
     pub upgrade_prices: Option<Vec<UpgradePrice>>,
 }

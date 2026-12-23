@@ -55,4 +55,6 @@ pub async fn droplet(token: &str, id: &str) -> Result<Option<Machine>, ProviderE
 - Azure machines take the ID of a network interface, or create one in the subnet of `CreateRequest::network`
 - Interfaces created with an Azure machine are deleted with it
 - DigitalOcean marks a reserved IPv4 address by a tag on the Droplet it was created for. Any other is owned by its recorded ID
+- Compute Engine takes no label on a new address, so the address's name holds its owner
+- Azure images are captured from a virtual machine generalized beforehand. Deleting an EC2 image deletes its snapshots
 - Compute Engine prices cover machine types billed by vCPU, memory and accelerator at a rate the catalog names

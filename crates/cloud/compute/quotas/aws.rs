@@ -4,6 +4,7 @@ use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{CapacityReservationState, CapacityReservationType, Filter, InstanceLifecycleType, InstanceStateName, InstanceType, Placement, Reservation, Tenancy};
 use aws_sdk_servicequotas::types::ServiceQuota;
 use futures::future;
+use itertools::Itertools;
 use rust_decimal::prelude::ToPrimitive;
 use zirbana_accounts::aws::read_error;
 use zirbana_accounts::{Provider, ProviderError};
@@ -49,13 +50,11 @@ async fn used(client: &Client, quotas: &[ServiceQuota], quota: &ServiceQuota, ac
         let count = if held.state() == Some(&CapacityReservationState::Active) { held.available_instance_count() } else { held.total_instance_count() };
         (held.instance_type(), count.and_then(|count| u64::try_from(count).ok()))
     });
-    let mut counts = BTreeMap::<&str, u64>::new();
-    for (name, count) in running.chain(reserved) {
+    let counted = running.chain(reserved).map(|(name, count)| {
         let (name, count) = name.zip(count).ok_or_else(|| missing("an instance or reservation omitted its type or count".to_owned()))?;
-        if on_demand(quotas, name)?.quota_code() == quota.quota_code() {
-            *counts.entry(name).or_default() += count;
-        }
-    }
+        Ok::<_, ProviderError>((on_demand(quotas, name)?.quota_code() == quota.quota_code()).then_some((name, count)))
+    });
+    let counts = counted.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?.into_iter().into_grouping_map().sum();
     let names = counts.keys().map(|&name| InstanceType::from(name)).collect::<Vec<_>>();
     let types = future::join_all(names.chunks(100).map(async |batch| {
         let types = client.describe_instance_types().set_instance_types(Some(batch.to_vec())).include_unsupported_in_region(true).send().await;

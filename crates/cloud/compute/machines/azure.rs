@@ -106,7 +106,7 @@ impl ResourceGroup {
 
     pub(crate) fn zones(&self) -> Vec<&str> { self.location.zone.iter().map(String::as_str).collect() }
 
-    async fn virtual_machine(&self, lookup: Lookup<'_>) -> Result<Option<Observation<(Instance, Resource<VirtualMachine>)>>, ProviderError> {
+    pub(crate) async fn virtual_machine(&self, lookup: Lookup<'_>) -> Result<Option<Observation<(Instance, Resource<VirtualMachine>)>>, ProviderError> {
         let mut url = self.url(ResourceType::VIRTUAL_MACHINES, lookup)?;
         let id = url.path().to_owned();
         url.query_pairs_mut().append_pair("$expand", "instanceView");
@@ -325,32 +325,20 @@ impl Machines {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct VirtualMachine {
+pub(crate) struct VirtualMachine {
     vm_id: Option<String>,
     provisioning_state: Option<PollerStatus>,
     hardware_profile: Option<HardwareProfile>,
     network_profile: Option<NetworkProfile>,
     storage_profile: Option<StorageProfile>,
-    instance_view: Option<InstanceView>,
+    pub instance_view: Option<InstanceView>,
 }
 
 impl VirtualMachine {
-    fn power_state(&self) -> Option<&str> { self.instance_view.as_ref()?.statuses.iter().find_map(|status| status.code.as_deref()?.strip_prefix("PowerState/")) }
+    fn power_state(&self) -> Option<&str> { self.instance_view.as_ref()?.power() }
 
     fn describe(&self) -> Option<Instance> {
         let storage = self.storage_profile.as_ref()?;
-        let retention = |option: Option<&str>| if option == Some("Delete") { DiskRetention::Delete } else { DiskRetention::Retain };
-        let boot = storage.os_disk.as_ref()?;
-        let boot = match &boot.diff_disk_settings {
-            Some(_) => MachineDisk { id: None, interface: None, retention: DiskRetention::Delete, boot: true },
-            None => MachineDisk { id: boot.managed_disk.as_ref()?.id.clone(), interface: None, retention: retention(boot.delete_option.as_deref()), boot: true },
-        };
-        let data = storage.data_disks.iter().map(|disk| MachineDisk {
-            id: disk.managed_disk.as_ref().and_then(|managed| managed.id.clone()),
-            interface: Some(disk.lun.to_string()),
-            retention: retention(disk.delete_option.as_deref()),
-            boot: false,
-        });
         let interfaces = self.network_profile.iter().flat_map(|profile| &profile.network_interfaces);
         let interfaces = interfaces
             .filter_map(|interface| Some(super::NetworkInterface { id: interface.id.clone()?, primary: interface.properties.as_ref().is_some_and(|settings| settings.primary == Some(true)) }));
@@ -365,7 +353,7 @@ impl VirtualMachine {
                 "deallocated" => PowerState::Stopped,
                 _ => PowerState::Unknown,
             },
-            disks: core::iter::once(boot).chain(data).collect(),
+            disks: core::iter::once(storage.os_disk.as_ref()?).chain(&storage.data_disks).map(AttachedDisk::describe).collect(),
             interfaces: interfaces.collect(),
         })
     }
@@ -389,13 +377,7 @@ struct SizeDetails {
 #[serde(rename_all = "camelCase")]
 struct NetworkProfile {
     #[serde(default)]
-    network_interfaces: Vec<InterfaceReference>,
-}
-
-#[derive(Deserialize)]
-struct InterfaceReference {
-    id: Option<String>,
-    properties: Option<InterfaceSettings>,
+    network_interfaces: Vec<Resource<InterfaceSettings>>,
 }
 
 #[derive(Deserialize)]
@@ -408,31 +390,46 @@ struct InterfaceSettings {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StorageProfile {
-    os_disk: Option<BootDisk>,
+    os_disk: Option<AttachedDisk>,
     #[serde(default)]
-    data_disks: Vec<DataDisk>,
+    data_disks: Vec<AttachedDisk>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BootDisk {
+struct AttachedDisk {
+    lun: Option<u32>,
     managed_disk: Option<Reference>,
     delete_option: Option<String>,
     diff_disk_settings: Option<Value>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DataDisk {
-    lun: i32,
-    managed_disk: Option<Reference>,
-    delete_option: Option<String>,
+impl AttachedDisk {
+    fn describe(&self) -> MachineDisk {
+        let is_ephemeral = self.diff_disk_settings.is_some();
+        MachineDisk {
+            id: self.managed_disk.as_ref().filter(|_| !is_ephemeral).and_then(|managed| managed.id.clone()),
+            interface: self.lun.map(|lun| lun.to_string()),
+            retention: if is_ephemeral || self.delete_option.as_deref() == Some("Delete") { DiskRetention::Delete } else { DiskRetention::Retain },
+            boot: self.lun.is_none(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
-struct InstanceView {
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InstanceView {
+    pub hyper_v_generation: Option<String>,
     #[serde(default)]
     statuses: Vec<InstanceStatus>,
+}
+
+impl InstanceView {
+    fn power(&self) -> Option<&str> { self.codes().find_map(|code| code.strip_prefix("PowerState/")) }
+
+    pub(crate) fn is_generalized(&self) -> bool { self.codes().contains("OSState/generalized") }
+
+    fn codes(&self) -> impl Iterator<Item = &str> { self.statuses.iter().filter_map(|status| status.code.as_deref()) }
 }
 
 #[derive(Deserialize)]

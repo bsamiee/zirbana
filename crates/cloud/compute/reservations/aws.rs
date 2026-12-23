@@ -35,17 +35,14 @@ pub(crate) async fn read(machines: &Machines, observed: Timestamp) -> Result<Vec
                 && row.outpost_arn().is_none()
                 && machines.region.zone.as_deref().is_none_or(|wanted| row.availability_zone() == Some(wanted) || row.availability_zone_id() == Some(wanted))
                 && row.instance_type() == Some(machines.instance_type.as_str());
-            applicable
-                .then(|| {
-                    Some(Reservation {
-                        id: row.capacity_reservation_id()?.to_owned(),
-                        account: row.owner_id()?.to_owned(),
-                        zone: zone.to_owned(),
-                        available: row.available_instance_count()?.try_into().ok()?,
-                        observed,
-                    })
-                })
-                .flatten()
+            applicable.then_some(())?;
+            Some(Reservation {
+                id: row.capacity_reservation_id()?.to_owned(),
+                account: row.owner_id()?.to_owned(),
+                zone: zone.to_owned(),
+                available: row.available_instance_count()?.try_into().ok()?,
+                observed,
+            })
         })
         .collect())
 }

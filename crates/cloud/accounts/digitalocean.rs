@@ -1,10 +1,11 @@
 use core::num::NonZero;
 
 use derive_more::{Deref, From};
-use futures::{TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::errors::ProviderError;
 use crate::http;
@@ -29,12 +30,13 @@ impl Client {
         items: impl Fn(T) -> Vec<Item>,
     ) -> Result<Vec<Item>, ProviderError>
     where
-        T: DeserializeOwned + 'static,
+        T: DeserializeOwned,
     {
         let query = query.into_iter().chain([("per_page", "200")]).collect::<Vec<_>>();
         let first = self.request(Method::GET, path)?.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request"))?;
-        self.follow(first.url().clone(), |page: &mut Page<T>| page.links.as_mut()?.pages.as_mut()?.next.take())
-            .map_ok(|page| stream::iter(items(page.data).into_iter().map(Ok)))
+        self.follow(first.url().clone(), |page: &mut Map<String, Value>| page.remove("links")?.pointer("/pages/next")?.as_str().map(str::to_owned))
+            .map(|page| serde_path_to_error::deserialize(Value::Object(page?)).map_err(ProviderError::sdk(PROVIDER, "decode a listing")))
+            .map_ok(|page| stream::iter(items(page).into_iter().map(Ok)))
             .try_flatten()
             .try_collect()
             .await
@@ -95,21 +97,4 @@ struct ActionAnswer {
 struct Action {
     id: NonZero<u64>,
     status: String,
-}
-
-#[derive(Deserialize)]
-struct Page<T> {
-    #[serde(flatten)]
-    data: T,
-    links: Option<Links>,
-}
-
-#[derive(Deserialize)]
-struct Links {
-    pages: Option<Next>,
-}
-
-#[derive(Deserialize)]
-struct Next {
-    next: Option<String>,
 }
