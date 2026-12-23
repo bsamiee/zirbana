@@ -189,7 +189,7 @@ impl Target {
         work.unsettled.insert(id.name().clone(), docker.clone());
         docker.recover_replacements(project).await?;
         if containers.iter().any(|unit| matches!(unit.lifetime, Lifetime::Expiring { .. })) {
-            bootstrap::install_remote(&reached.clone().into(), id.name(), &host.engine, zirbana::daemon::Scope::System).await?;
+            bootstrap::install_remote(&reached.clone().into(), id.name(), host, zirbana::daemon::Scope::System).await?;
         }
         let preserved = claim.state().record.clone();
         let drawing = async |engine: &Docker, machine: &Daemon, refused: &BTreeSet<NonZero<u16>>, previous: Record| {

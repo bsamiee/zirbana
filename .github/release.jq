@@ -4,15 +4,11 @@
 
 def engine:
     . as $target
-    | capture("^(?<arch>[^-]+)-[^-]+-(?<os>[^-]+)(?:-(?<abi>[^-]+))?$")
-    | select(.abi != "gnu") as {$arch, $os}
+    | capture("^(?<arch>[^-]+)-[^-]+-(?<os>[^-]+)") as {$arch, $os}
     | ({aarch64: "arm64", x86_64: "x64"}[$arch] // error({kind: "unsupported_arch", $arch, $target})) as $cpu
     | {
-        name: "\($os) \($cpu)",
+        platform: "\($os)-\($cpu)",
         $target,
-        $os,
-        $cpu,
-        rid: "\({darwin: "osx"}[$os] // $os)-\($cpu)",
         system: "\($arch)-\($os)",
         wheel: ({linux: "--zig --auditwheel check --compatibility manylinux2014 musllinux_1_2"}[$os] // "")
       };
@@ -36,31 +32,28 @@ def plan_emit($publish; $epoch):
           "engine-matrix=\({include} | tojson)"
         ] | join("\n")
       ),
-      "### Release plan\n\n| Field | Value |\n| --- | --- |\n| Version | `\(.version)` |\n| npm dist-tag | `\(.tag)` |\n| Publish | `\($publish)` |\n| `SOURCE_DATE_EPOCH` | `\($epoch)` |\n| Targets | `\(.include | map(.rid) | join(", "))` |";
+      "### Release plan\n\n| Field | Value |\n| --- | --- |\n| Version | `\(.version)` |\n| npm dist-tag | `\(.tag)` |\n| Publish | `\($publish)` |\n| `SOURCE_DATE_EPOCH` | `\($epoch)` |\n| Targets | `\(.include | map(.platform) | join(", "))` |";
 
 # --- [MANIFESTS]
 
-def package_manifests($version; $engines):
-    . as {$name, $license, $repository}
-    | ($engines | map({
-        rid,
-        platform: "\(.os)-\(.cpu)",
-        manifest: {
-          name: "@\($name)/cli-\(.os)-\(.cpu)",
-          $version,
-          description: "The \($name) engine for \(.os) on \(.cpu)",
-          $license,
-          $repository,
-          os: [.os],
-          cpu: [.cpu],
-          files: [$name]
-        }
-      })) as $platforms
-    | .exports[] |= sub("^\\./(?<entry>.+)\\.ts$"; "./dist/\(.entry).js")
+def platform_manifest($version; $platform):
+    ($platform | split("-")) as [$os, $cpu]
+    | {
+        name: "@\(.name)/cli-\($platform)",
+        $version,
+        description: "The \(.name) engine for \($os) on \($cpu)",
+        license,
+        repository,
+        os: [$os],
+        cpu: [$cpu],
+        files: [.name]
+      };
+
+def launcher_manifest($version; platforms):
+    .exports[] |= sub("^\\./(?<entry>.+)\\.ts$"; "./dist/\(.entry).js")
     | . + {
         $version,
-        bin: {($name): "dist/launcher.js"},
+        bin: {(.name): "dist/launcher.js"},
         files: ["dist/**/*.js", "dist/**/*.d.ts"],
-        optionalDependencies: ($platforms | map({(.manifest.name): $version}) | add)
-      }
-    | tojson, ($platforms[] | .rid, .platform, (.manifest | tojson));
+        optionalDependencies: ([platforms | {(.name): .version}] | add)
+      };

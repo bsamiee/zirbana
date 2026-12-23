@@ -173,8 +173,6 @@ pub(super) fn build_inputs(folder: &Path, package_files: &BTreeMap<String, Vec<u
     Ok(BuildInputs { root, files, manifests, sources, placeholders, installed: true, images: PIN })
 }
 
-// --- [STEPS]
-
 pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, binary: Option<&str>, custom: bool) -> Steps {
     const OUT: &str = "/out";
     const TARGET: &str = "/target";
@@ -182,7 +180,8 @@ pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, binary: Opt
     let package = quote(if member.is_empty() { "." } else { member });
     Steps {
         prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={TARGET}")),
-        mounts: &["/usr/local/cargo/registry", "/usr/local/cargo/git", TARGET],
+        stores: &["/usr/local/cargo/registry", "/usr/local/cargo/git"],
+        outputs: &[TARGET],
         build: Some(format!("cargo install --locked --no-track --path {package} --root {OUT} --target-dir {OUT}/target{selected}")),
         output: in_repository(folder),
         runtime: if custom { packaged(&in_repository(folder)) } else { copy("build", &format!("{OUT}/bin/"), "/usr/local/bin/") },

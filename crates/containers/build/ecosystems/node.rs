@@ -116,7 +116,8 @@ pub(crate) fn steps(Workspace { folder, member, root }: Workspace<'_>, inputs: &
     let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
     Steps {
         prelude: inputs.images.package_manager.as_ref().map(|manager| format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN npm install --global pnpm@{manager}")),
-        install: Some(cached(&[STORE], &format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}"))),
+        install: Some(cached(&[STORE], &format!("pnpm fetch --prefer-offline --store-dir {STORE}"))),
+        prepare: Some(cached(&[STORE], &format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}"))),
         build: Some(format!("pnpm --filter {filter} run --if-present build")),
         package: Some(cached(&[STORE], &format!("{package} --prefer-offline --store-dir {STORE}"))),
         output: in_repository(folder),

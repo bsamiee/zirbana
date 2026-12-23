@@ -112,7 +112,7 @@ fn assembled(
         },
         &flags,
         &upload,
-        PartLifetime::Session(EngineHome::User(home.path())),
+        PartLifetime::Session(&project.owner.clone().map_or_else(|| session(EngineHome::User(home.path()), env!("CARGO_PKG_VERSION"), PROJECT), Ok)?),
     ))
 }
 
@@ -237,16 +237,8 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
     let cache = parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
     let queue = parted(&home, "queue", nev![server()], &[(SERVED, 49157)], &[])??;
     let valkey = pinned(Member::Valkey.image());
-    let fingerprint = fingerprint(&home)?;
     let volume = |instance: &str| {
-        let identity = format!("container:{instance}");
-        let owner = labels([
-            ("zirbana.project", PROJECT),
-            ("zirbana.name", identity.as_str()),
-            ("zirbana.session", PROJECT),
-            ("zirbana.engine", env!("CARGO_PKG_VERSION")),
-            ("zirbana.home", fingerprint.as_str()),
-        ]);
+        let owner = labels([("zirbana.project", PROJECT), ("zirbana.name", &format!("container:{instance}"))]);
         Change::CreateVolume { name: format!("zirbana.tools.local.{instance}"), body: Box::new(VolumeCreateRequest { labels: Some(owner), ..VolumeCreateRequest::default() }) }
     };
     let first = super::pinned(IMAGE)?;
@@ -300,7 +292,7 @@ fn a_network_is_scoped_to_a_session_only_when_every_part_has_that_session() -> R
     let cache = parted(&home, "cache", nev![server()], &[(SERVED, 49155)], &[])??;
     let created = |plan| created_networks(plan).filter_map(|network| network.labels).collect::<Vec<_>>();
     let fingerprint = fingerprint(&home)?;
-    let (laptop, ports) = (fixture(session(EngineHome::User(home.path()), "laptop")?, None), kept(&[(SERVED, 49155)]));
+    let (laptop, ports) = (fixture(session(EngineHome::User(home.path()), env!("CARGO_PKG_VERSION"), "laptop")?, None), kept(&[(SERVED, 49155)]));
     let fixture_project = format!("fixture.laptop.{fingerprint}");
     let sessioned = |project, session| labels([("zirbana.project", project), ("zirbana.session", session), ("zirbana.engine", env!("CARGO_PKG_VERSION")), ("zirbana.home", fingerprint.as_str())]);
     let held = assembled(&home, &laptop, vec![formed("cache", ServiceKind::Cache, Member::Valkey, nev![server()], &ports)?], &[])??;

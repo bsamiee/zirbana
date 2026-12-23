@@ -196,8 +196,8 @@ impl Docker {
         let name = &request.name;
         let checked = |observed: NetworkInspect| {
             let id = observed.id.clone().filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(name))?;
-            let owned =
-                project.shares(observed.labels.as_ref()) && accepts_labels(project, request.labels.as_ref(), observed.labels.as_ref()) && observed.name.as_ref().is_none_or(|actual| actual == name);
+            let (requested, held) = (request.labels.as_ref(), observed.labels.as_ref());
+            let owned = project.namespace.admits(requested, held) && accepts_labels(project, requested, held) && observed.name.as_ref().is_none_or(|actual| actual == name);
             owned.ok_or_else(|| Conflict { name: name.clone(), owner: ConflictOwner::Network(Some(id.clone())) })?;
             let settings = incompatible(
                 project,

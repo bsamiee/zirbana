@@ -102,9 +102,8 @@ pub(super) async fn write_fixture(folder: &Path, files: &BTreeMap<String, Vec<u8
 }
 
 pub(crate) async fn read(docker: &Docker, application: &Application, manifests: &BTreeMap<String, Vec<u8>>) -> Result<BuildInputs, Trial> {
-    let home = TempDir::new()?;
     let platform = docker.daemon().await?.platform;
-    let evaluator = Evaluator::new(home.path().to_owned(), NAMESPACE);
+    let evaluator = Evaluator::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), NAMESPACE);
     application.inputs(manifests, async |evaluation: Evaluation<'_>| evaluator.run(docker, &platform, evaluation).await.map_err(Trial::from)).await
 }
 
@@ -162,34 +161,13 @@ struct PnpmProject {
     path: String,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PnpmManifest {
-    package_manager: String,
-}
-
 #[tokio::test]
 async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, snapshot, home) = (local_docker().await?, fixture("node", NODE).await?, TempDir::new()?);
     let read = read(&docker, &Application::new(node("./apps/portfolio")), &snapshot).await?;
     let checkout = home.path().join("workspace");
     write_fixture(&checkout, &snapshot).await?;
-    let manager = snapshot.get("package.json").ok_or_else(|| io::Error::other("the pnpm fixture lacks its package manager declaration"))?;
-    let manager = serde_json::from_slice::<PnpmManifest>(manager)?.package_manager;
-    let printed = ran(Command::new("npm").current_dir(&checkout).env("npm_config_cache", home.path().join("npm-cache")).args([
-        "exec",
-        "--yes",
-        &format!("--package={manager}"),
-        "--",
-        "pnpm",
-        "--filter",
-        "{./apps/portfolio}...",
-        "list",
-        "--json",
-        "--depth",
-        "-1",
-    ]))
-    .await?;
+    let printed = ran(Command::new("pnpm").current_dir(&checkout).args(["--filter", "{./apps/portfolio}...", "list", "--json", "--depth", "-1"])).await?;
     let projects = serde_json::from_str::<Vec<PnpmProject>>(&printed)?;
     let checkout = fs_err::tokio::canonicalize(checkout).await?;
     let listed = projects

@@ -24,4 +24,6 @@ async fn publish(docker: &Docker) -> Result<Digest, NEVec<BuildError>> {
 
 `WorkingTree` captures a Git or Jujutsu checkout, uncommitted changes and submodules included, without touching its index. For an application, `Application::inputs` lists the files its build reads. Python and .NET ask their own package managers, which an `Evaluator` runs in a pinned image and caches by input. `ImageDefinition::identity` is equal for equal inputs, so a caller can skip a build whose image exists.
 
+`Application::cache_namespace` names the project whose builds share compiled output between runs. Builds of one project take turns writing it, and projects never read each other's.
+
 Source files travel over the same connection as the build, so a remote engine needs no Git, registry or route back.

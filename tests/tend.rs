@@ -4,17 +4,18 @@ use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::thread;
 use std::time::SystemTime;
-use std::{io, thread};
 
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use serde_json::{Value, json};
-use tiny_http::{Method, Response, Server};
+use tiny_http::{Method, Server};
 use url::Url;
 use zirbana::container::Logs;
 use zirbana::host::Os;
@@ -160,7 +161,9 @@ fn pruning_removes_each_abandoned_session_of_this_home_and_leaves_active_and_for
                 _ => (404, json!({"message":"no such object"})),
             };
             let body = if matches!(status, 204 | 304) { String::new() } else { body.to_string() };
-            request.respond(Response::from_string(body).with_status_code(status))?;
+            let mut answer = request.into_writer();
+            write!(answer, "HTTP/1.1 {status} \r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+            answer.flush()?;
         }
         Ok(removed)
     });

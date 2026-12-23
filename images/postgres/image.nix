@@ -8,10 +8,8 @@
     lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       packages =
         let
-          inventory = builtins.fromTOML (builtins.readFile ../../crates/definition/project/images.toml);
-          pin = builtins.match "(.+):([0-9]+)@.+" inventory.postgres;
-          major = builtins.elemAt pin 1;
-          postgresql = pkgs."postgresql_${major}";
+          postgresql = pkgs.postgresql_19;
+          major = lib.versions.major postgresql.version;
           entrypoint = pkgs.fetchurl {
             url = "https://raw.githubusercontent.com/docker-library/postgres/5f4fd2610c1a678ef1bc7ec2962e39f32d895387/docker-entrypoint.sh";
             hash = "sha256-AeoDZS+hzeQp8ocOYnE9jzE3uwPzb/GyUi5QdL39OQU=";
@@ -158,7 +156,7 @@
           image =
             spatial:
             pkgs.dockerTools.streamLayeredImage {
-              name = builtins.head pin;
+              name = "postgres";
               tag = major + lib.optionalString spatial "-spatial";
               contents = [
                 pkgs.dockerTools.binSh

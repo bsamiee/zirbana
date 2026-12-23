@@ -216,8 +216,6 @@ sed -n '/^[[:space:]]*<!--[[:space:]]*$/,/^[[:space:]]*-->[[:space:]]*$/p' "$tmp
     Ok(BuildInputs { root: root.to_owned(), files, manifests: projects, sources, placeholders: BTreeSet::new(), installed: true, images })
 }
 
-// --- [STEPS]
-
 pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, custom: bool) -> Steps {
     const OUT: &str = "/out";
     const PACKAGES: &[&str] = &["/root/.nuget/packages"];
@@ -225,9 +223,8 @@ pub(crate) fn steps(Workspace { folder, member, .. }: Workspace<'_>, custom: boo
     let project = quote(member);
     Steps {
         native: true,
-        prelude: Some("ARG TARGETARCH".to_owned()),
         install: Some(cached(PACKAGES, &format!("dotnet restore {project} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true" }))),
-        mounts: PACKAGES,
+        stores: PACKAGES,
         build: Some(format!("dotnet publish {project} -a $TARGETARCH --self-contained -o {OUT}")),
         output: output.clone(),
         runtime: packaged(&output),

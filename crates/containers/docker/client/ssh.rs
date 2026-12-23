@@ -18,6 +18,7 @@ use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 pub(super) struct Channels {
     without_forwarding: AtomicBool,
     sessions: Arc<Semaphore>,

@@ -307,7 +307,7 @@ impl<'plan> Index<'plan> {
     fn missing_volumes(&self) -> impl Iterator<Item = Change> {
         let missing = self.volumes().filter(|(volume, _)| !self.observed.volumes.iter().any(|held| held.name == *volume)).unique_by(|(volume, _)| *volume);
         missing.map(|(volume, spec)| {
-            let mut labels = spec.project.labels();
+            let mut labels = self.project.labels();
             labels.insert(self.project.namespace.key(Label::Name), spec.identity.clone());
             Change::CreateVolume { name: volume.to_owned(), body: Box::new(VolumeCreateRequest { labels: Some(labels), ..VolumeCreateRequest::default() }) }
         })

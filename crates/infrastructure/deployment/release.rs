@@ -2,13 +2,13 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use zirbana::app::process::Once;
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
@@ -29,7 +29,7 @@ use crate::application::image::{self, BuildInput, Runnable};
 use crate::application::{LaunchFailure, plain};
 use crate::host::Host;
 
-// --- [RELEASE] --------------------------------------------------------------------------
+// --- [RELEASE] -------------------------------------------------------------------------
 
 pub(crate) struct Release<'definition> {
     document: &'definition Document,
@@ -89,106 +89,125 @@ impl<'definition> Release<'definition> {
         bound: NonZero<usize>,
         claim: &mut Claim<'_>,
     ) -> Result<Vec<(Name, DeploymentError)>, DeploymentError> {
-        let mut failures = Vec::new();
-        for app in &self.document.apps {
-            let settings = plain(app, Some(self.environment));
+        let artifacts = self.document.apps.iter().flat_map(|app| {
             let destinations = runs.iter().filter(|run| run.process.app == app.id).flat_map(|run| run.on.iter().map(|(machine, _)| machine)).collect::<BTreeSet<_>>();
-            let mut platforms: Vec<(&Platform, NEVec<(&Id<{ Kind::Machine }>, &Docker, &Daemon)>)> = Vec::new();
+            let mut platforms: Vec<(&App, &Platform, NEVec<(&Id<{ Kind::Machine }>, &Docker, &Daemon)>)> = Vec::new();
             for machine in destinations {
                 let Some((_, docker, daemon)) = engines.get(machine.name()) else { continue };
                 let machine = (machine, docker, daemon);
-                match platforms.iter_mut().find(|(platform, _)| **platform == daemon.platform) {
-                    Some((_, machines)) => machines.push(machine),
-                    None => platforms.push((&daemon.platform, NEVec::new(machine))),
+                match platforms.iter_mut().find(|(_, platform, _)| **platform == daemon.platform) {
+                    Some((_, _, machines)) => machines.push(machine),
+                    None => platforms.push((app, &daemon.platform, NEVec::new(machine))),
                 }
             }
-            for (platform, targets) in platforms {
-                let build = self.operation(OperationTarget::Artifact { app: app.id.clone(), platform: platform.clone() }, OperationAction::Build);
-                let recorded_digest = artifact(claim.state(), &build);
-                let replicas = targets
-                    .iter()
-                    .map(|&(machine, docker, daemon)| {
-                        let target = OperationTarget::ArtifactReplica { app: app.id.clone(), platform: platform.clone(), at: machine.name().clone() };
-                        let operation = self.operation(target, OperationAction::Adopt);
-                        let saved = artifact(claim.state(), &operation);
-                        (machine, docker, daemon, operation, saved)
-                    })
-                    .collect::<Vec<_>>();
-                let (_, builder, platform_host) = *targets.first();
-                claim.intend(&build, Timestamp::now(), None).await?;
-                let assembled = async {
-                    let evidence = replicas.iter().filter_map(|(_, docker, _, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
-                    match resident(platform, evidence).await? {
-                        Some(artifact) => Ok(artifact),
-                        None => {
-                            let image = image::image((builder, platform_host), host, &self.document.backend, app, self.input.as_ref(), &settings, (Some(images), bound)).await?;
-                            match recorded_digest.as_ref() {
-                                Some(digest) if digest != &image.reference.digest => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: digest.clone() }.into()),
-                                _ => Ok((builder, image)),
-                            }
-                        }
-                    }
-                }
-                .await;
-                let (source, image) = match assembled {
-                    Ok(artifact) => artifact,
-                    Err(error) => {
-                        failures.push((targets.first().0.name().clone(), app_failure(app, error)));
-                        continue;
-                    }
-                };
-                let digest = &image.reference.digest;
-                claim.complete(&build, NativeReceipt::Artifact { digest: recorded_digest.unwrap_or_else(|| digest.clone()) }, Timestamp::now()).await?;
-                for (machine, _, _, operation, _) in &replicas {
-                    claim.intend(operation, Timestamp::now(), Some((*machine).clone())).await?;
-                }
-                let (layout, platforms) = (OnceCell::new(), nev![platform.clone()]);
-                let replicated = stream::iter(replicas)
-                    .map(async |(machine, destination, daemon, operation, saved)| {
-                        let resident: Result<_, DockerError> = try {
-                            let known = OptionFuture::from(saved.as_ref().map(|expected| image::resident(destination, expected, platform))).await.transpose()?.flatten();
-                            let runnable = match (known, &app.source) {
-                                (Some(held), _) => held,
-                                (None, _) if core::ptr::eq(source, destination) => image.clone(),
-                                (None, Source::Image(declared)) => {
-                                    let reference = declared.reference();
-                                    let pinned = images.get(reference).ok_or_else(|| DockerError::Missing { subject: reference.to_string() })?;
-                                    destination.acquire(pinned, Some(platform)).await?.into()
-                                }
-                                (None, _) => {
-                                    let layout = layout.get_or_try_init(|| source.export_image(digest, &platforms, None)).await?;
-                                    destination.import_image(layout, daemon).await?.into()
-                                }
-                            };
-                            match saved {
-                                Some(expected) if runnable.reference.digest != expected => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: expected }),
-                                _ => Ok(runnable),
-                            }?
-                        };
-                        (machine, operation, resident)
-                    })
-                    .buffer_unordered(bound.get());
-                let mut replicated = std::pin::pin!(replicated);
-                let mut rejected = Vec::new();
-                while let Some((machine, operation, resident)) = replicated.next().await {
-                    match resident {
-                        Ok(runnable) => {
-                            claim.complete(&operation, NativeReceipt::Artifact { digest: runnable.reference.digest.clone() }, Timestamp::now()).await?;
-                            self.runnable.entry(machine.name().clone()).or_default().insert(app.id.clone(), runnable);
-                        }
-                        Err(error) => rejected.push((machine.name().clone(), app_failure(app, error.into()))),
-                    }
-                }
-                rejected.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-                failures.extend(rejected);
+            platforms
+        });
+        let (release, claim) = (&*self, Mutex::new(claim));
+        let acquired = stream::iter(artifacts)
+            .map(async |(app, platform, targets)| Box::pin(release.artifact(host, (app, platform), &targets, images, bound, &claim)).await.map(|held| (app, held)))
+            .buffered(bound.get())
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut failures = Vec::new();
+        for (app, machine, outcome) in acquired.into_iter().flat_map(|(app, held)| held.into_iter().map(move |(machine, outcome)| (app, machine, outcome))) {
+            match outcome {
+                Ok(runnable) => drop(self.runnable.entry(machine).or_default().insert(app.id.clone(), runnable)),
+                Err(error) => failures.push((machine, app_failure(app, error))),
             }
         }
         Ok(failures)
     }
+
+    async fn artifact(
+        &self,
+        host: &Host,
+        (app, platform): (&App, &Platform),
+        targets: &NEVec<(&Id<{ Kind::Machine }>, &Docker, &Daemon)>,
+        images: &HashMap<Reference, PinnedImage>,
+        bound: NonZero<usize>,
+        claim: &Mutex<&mut Claim<'_>>,
+    ) -> Result<Vec<(Name, Result<Runnable, DeploymentError>)>, DeploymentError> {
+        let build = self.operation(OperationTarget::Artifact { app: app.id.clone(), platform: platform.clone() }, OperationAction::Build);
+        let (recorded_digest, replicas) = {
+            let mut claim = claim.lock().await;
+            let replicas = targets
+                .iter()
+                .map(|&(machine, docker, daemon)| {
+                    let target = OperationTarget::ArtifactReplica { app: app.id.clone(), platform: platform.clone(), at: machine.name().clone() };
+                    let operation = self.operation(target, OperationAction::Adopt);
+                    let saved = artifact(claim.state(), &operation);
+                    (machine, docker, daemon, operation, saved)
+                })
+                .collect::<Vec<_>>();
+            let recorded_digest = artifact(claim.state(), &build);
+            claim.intend(&build, Timestamp::now(), None).await?;
+            (recorded_digest, replicas)
+        };
+        let (_, builder, platform_host) = *targets.first();
+        let assembled = async {
+            let evidence = replicas.iter().filter_map(|(_, docker, _, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
+            match resident(platform, evidence).await? {
+                Some(artifact) => Ok(artifact),
+                None => {
+                    let settings = plain(app, Some(self.environment));
+                    let image = image::image((builder, platform_host), host, &self.document.backend, app, self.input.as_ref(), &settings, (Some(images), bound)).await?;
+                    match recorded_digest.as_ref() {
+                        Some(digest) if digest != &image.reference.digest => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: digest.clone() }.into()),
+                        _ => Ok((builder, image)),
+                    }
+                }
+            }
+        }
+        .await;
+        let (source, image) = match assembled {
+            Ok(artifact) => artifact,
+            Err(error) => return Ok(vec![(targets.first().0.name().clone(), Err(error))]),
+        };
+        let digest = &image.reference.digest;
+        {
+            let mut claim = claim.lock().await;
+            claim.complete(&build, NativeReceipt::Artifact { digest: recorded_digest.unwrap_or_else(|| digest.clone()) }, Timestamp::now()).await?;
+            for (machine, _, _, operation, _) in &replicas {
+                claim.intend(operation, Timestamp::now(), Some((*machine).clone())).await?;
+            }
+        }
+        let (layout, platforms) = (OnceCell::new(), nev![platform.clone()]);
+        stream::iter(replicas)
+            .map(async |(machine, destination, daemon, operation, saved)| {
+                let resident: Result<_, DockerError> = try {
+                    let known = OptionFuture::from(saved.as_ref().map(|expected| image::resident(destination, expected, platform))).await.transpose()?.flatten();
+                    let runnable = match (known, &app.source) {
+                        (Some(held), _) => held,
+                        (None, _) if core::ptr::eq(source, destination) => image.clone(),
+                        (None, Source::Image(declared)) => {
+                            let reference = declared.reference();
+                            let pinned = images.get(reference).ok_or_else(|| DockerError::Missing { subject: reference.to_string() })?;
+                            destination.acquire(pinned, Some(platform)).await?.into()
+                        }
+                        (None, _) => {
+                            let layout = layout.get_or_try_init(|| source.export_image(digest, &platforms, None)).await?;
+                            destination.import_image(layout, daemon).await?.into()
+                        }
+                    };
+                    match saved {
+                        Some(expected) if runnable.reference.digest != expected => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: expected }),
+                        _ => Ok(runnable),
+                    }?
+                };
+                if let Ok(runnable) = &resident {
+                    claim.lock().await.complete(&operation, NativeReceipt::Artifact { digest: runnable.reference.digest.clone() }, Timestamp::now()).await?;
+                }
+                Ok((machine.name().clone(), resident.map_err(DeploymentError::from)))
+            })
+            .buffered(bound.get())
+            .try_collect()
+            .await
+    }
 }
 
 pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run]) -> Result<Option<BuildInput>, DeploymentError> {
-    if assigned(document, runs).any(|app| !matches!(app.source, Source::Image(_))) { image::input(&host.home, &host.root).await.map(Some) } else { Ok(None) }
+    let built = assigned(document, runs).filter(|app| !matches!(app.source, Source::Image(_))).collect::<Vec<_>>();
+    if built.is_empty() { Ok(None) } else { image::input(host, &built).await.map(Some) }
 }
 
 fn reusable_seed(state: &Snapshot, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {

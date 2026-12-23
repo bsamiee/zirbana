@@ -21,8 +21,10 @@ queue('invoices', { database: ledger });
 ";
 
 fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Failure> {
-    let output =
-        Command::new(Path::new(ROOT).join("node_modules/.bin/tsc")).args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--pretty", "false"]).arg(file).output()?;
+    let output = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"))
+        .args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--allowImportingTsExtensions", "--types", "node", "--pretty", "false"])
+        .arg(file)
+        .output()?;
     let printed = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let expected = [
         ("route({ port: 3000 });", "TS2345"),

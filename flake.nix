@@ -43,22 +43,7 @@
           # --- [SLICES]
 
           devEnvs.slices = {
-            base.packages = [ pkgs.bash ];
-            python = {
-              requires = [ "base" ];
-              python = { };
-              packages = [
-                pkgs.local.ruff
-                pkgs.local.ty
-              ];
-              variables = {
-                PYTHONPATH = "@root@/sdks/python/zirbana/python";
-                UV_CACHE_DIR = "@cache@/uv-abi";
-                UV_NO_INSTALL_WORKSPACE = "1";
-              };
-            };
             pack = {
-              requires = [ "base" ];
               node.packageManager = pkgs.local.pnpm;
               dotnet = { };
               packages = [
@@ -71,35 +56,35 @@
               packages = [ pkgs.local.uv ];
             };
             engine = {
-              requires = [ "base" ];
               python = { };
               rust = {
                 components = [ ];
                 targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
               };
-              compilerCache = { };
               packages = lib.optional isLinux pkgs.zig;
             };
-            pins = {
-              requires = [ "base" ];
-              packages = [
-                pkgs.gh-actions-lock
-                pkgs.jactionlint
-              ];
-            };
-            regctl = {
-              requires = [ "base" ];
-              packages = [ pkgs.regclient.regctl ];
-            };
+            pins.packages = [
+              pkgs.gh-actions-lock
+              pkgs.jactionlint
+            ];
+            regctl.packages = [ pkgs.regclient.regctl ];
             default = {
               requires = [
-                "python"
                 "pack"
                 "engine"
-                "regctl"
               ];
               rust.targets = [ ];
-              packages = [ pkgs.local.cargo-nextest ];
+              compilerCache = { };
+              packages = [
+                pkgs.local.cargo-nextest
+                pkgs.local.ruff
+                pkgs.local.ty
+              ];
+              variables = {
+                PYTHONPATH = "@root@/sdks/python/zirbana/python";
+                UV_CACHE_DIR = "@cache@/uv-abi";
+                UV_NO_INSTALL_WORKSPACE = "1";
+              };
             };
           };
 

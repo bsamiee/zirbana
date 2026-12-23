@@ -29,7 +29,6 @@ use zirbana_docker::{Docker, DockerError};
 use zirbana_filesystem::cache::Entry;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
-use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::WriteOptions;
 use zirbana_service_manager::plan::Change;
 use zirbana_service_manager::{Installed, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
@@ -38,7 +37,7 @@ use crate::application::image::evaluator;
 use crate::development::guest;
 use crate::development::sessions::{self, VERSION};
 use crate::host::processors;
-use crate::machines::bootstrap::{current_engine, engine_path};
+use crate::machines::bootstrap::{content_version, current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of};
 use crate::ownership::{NAMESPACE, home_identity};
 use crate::{DeploymentError, DriverError};
@@ -117,7 +116,7 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
     let caches = async {
         let (snapshots, readings, roots) = tokio::join!(
             WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), oldest),
-            async { evaluator(home).prune(oldest).await },
+            async { evaluator(home).prune(now - SignedDuration::from_hours(30 * 24)).await },
             zirbana_filesystem::cache::prune(home.path(Location::Directory(Directory::Roots)), oldest, root)
         );
         let (snapshots, unread) = snapshots.unwrap_or_else(|failure| (0, vec![failure.into()]));
@@ -231,13 +230,12 @@ pub async fn installations(home: &Path, executable: &Path, scopes: impl IntoIter
         return Ok(Vec::new());
     }
     let services = manager(Machine::Local, home);
-    let running = Machine::Local.digest(executable, Privilege::User).await.map_err(ServiceError::from)?;
-    let running = running.ok_or_else(|| ServiceError::from(io::Error::new(io::ErrorKind::NotFound, executable.display().to_string())))?;
+    let version = content_version(executable).await.map_err(ServiceError::from)?;
     let planned = scopes.into_iter().map(async |scope| {
         let folder = EngineHome::new(scope, home);
-        let held = Machine::Local.digest(&folder.path(Location::Engine { version: VERSION }), scope_of(scope).into()).await?;
-        let selected = fs_err::read_link(current_engine(folder)).is_ok_and(|version| version.as_os_str() == VERSION);
-        Installation::observe(&services, folder, held != Some(running) || !selected).await
+        let installed = fs_err::exists(folder.path(Location::Engine { version: &version }))?;
+        let selected = fs_err::read_link(current_engine(folder)).is_ok_and(|current| current.as_os_str() == version.as_str());
+        Ok::<_, ServiceError>(Installation { version: version.clone(), ..Installation::observe(&services, folder, !(installed && selected)).await? })
     });
     future::join_all(planned).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()
 }

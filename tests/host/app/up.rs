@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
+use zirbana_deployment::development::sessions::version;
 use zirbana_docker::Label;
 
 use crate::image::bases::ran;
@@ -203,7 +204,7 @@ process.exitCode = 23;
                 "all issued URLs reach the application's data with the appropriate role"
             );
             let refused = sqlx::query("UPDATE portfolio_probe SET value = 'wrong'").execute(&mut read).await;
-            assert!(matches!(&refused, Err(sqlx::Error::Database(refusal)) if refusal.code().as_deref() == Some("42501")), "the generated read endpoint's write outcome: {refused:?}");
+            assert!(matches!(&refused, Err(sqlx::Error::Database(refusal)) if refusal.code().as_deref() == Some("25006")), "the generated read endpoint's write outcome: {refused:?}");
             Ok::<_, sqlx::Error>(())
         })
         .await??;
@@ -251,7 +252,7 @@ process.exitCode = 23;
     assert_eq!(volumes.into_iter().map(|volume| volume.name).collect::<Vec<_>>(), [format!("zirbana.{project}.main-app-portfolio-db")]);
     let bound = timeout(Duration::from_secs(3), TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await?;
     assert!(matches!(&bound, Err(source) if source.kind() == io::ErrorKind::ConnectionRefused), "web listener after session release: {bound:?}");
-    let socket = home.path().join(format!(".zirbana/session/{}.sock", env!("CARGO_PKG_VERSION")));
+    let socket = home.path().join(format!(".zirbana/session/{}.sock", version(Path::new(env!("CARGO_BIN_EXE_zirbana")))?));
     assert!(!fs_err::tokio::try_exists(&socket).await?, "the session left its listener at {}", socket.display());
     cleaned.map_err(Into::into)
 }

@@ -36,6 +36,10 @@ impl Namespace {
     where S: BuildHasher {
         labels?.get(&self.key(label)).map(String::as_str)
     }
+
+    pub(crate) fn admits(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>) -> bool {
+        [Label::Project, Label::Home, Label::Session, Label::Engine].into_iter().all(|label| self.value(held, label).is_none_or(|owner| self.value(requested, label) == Some(owner)))
+    }
 }
 
 impl From<String> for Namespace {

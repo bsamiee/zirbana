@@ -228,7 +228,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let password = case.credential(PORTFOLIO)?;
     let retired_pool = sqlstate(login(address.pooler, PORTFOLIO, password, PORTFOLIO).await)?;
     let retired_direct = sqlstate(login(address.server, PORTFOLIO, password, PORTFOLIO).await)?;
-    assert_eq!((retired_pool.as_deref(), retired_direct.as_deref()), (Some("08P01"), Some("28000")));
+    assert_eq!((retired_pool.as_deref(), retired_direct.as_deref()), (Some("08P01"), Some("28P01")));
     timeout(Duration::from_secs(5), async {
         while sqlx::query_scalar::<_, bool>(live).bind(previous_pid).fetch_one(&mut admin).await? {
             sleep(Duration::from_millis(25)).await;

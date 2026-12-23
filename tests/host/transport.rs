@@ -50,7 +50,7 @@ async fn json_reply(peer: &mut UnixStream, status: &str, body: &str) -> io::Resu
 }
 
 #[tokio::test]
-async fn docker_requests_keep_their_origin_and_version_after_timeout_and_daemon_close() -> Result<(), Box<dyn core::error::Error>> {
+async fn docker_requests_share_a_kept_connection_and_dial_again_after_a_timeout_or_close() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let socket = home.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
@@ -59,8 +59,9 @@ async fn docker_requests_keep_their_origin_and_version_after_timeout_and_daemon_
         let (mut stalled, _) = docker_request(&listener, "GET /v1.57/containers/slow-inspection/json HTTP/1.1").await?;
         assert_eq!(stalled.read(&mut [0]).await?, 0, "the request deadline closes the unanswered connection");
         let (mut first, _) = docker_request(&listener, "GET /v1.57/_ping HTTP/1.1").await?;
-        first.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nOK").await?;
-        first.get_mut().shutdown().await?;
+        first.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK").await?;
+        assert_eq!(request_head(&mut first).await?.first().map(String::as_str), Some("GET /v1.57/containers/kept/json HTTP/1.1"), "the next request takes the idle connection");
+        json_reply(first.get_mut(), "200 OK", "{}").await?;
         let (mut second, _) = docker_request(&listener, "GET /v1.57/containers/trial-transport/json?size=true HTTP/1.1").await?;
         json_reply(second.get_mut(), "200 OK", r#"{"Id":"container-from-peer","SizeRw":19}"#).await
     };
@@ -69,6 +70,7 @@ async fn docker_requests_keep_their_origin_and_version_after_timeout_and_daemon_
         let stalled = deadline.api().inspect_container("slow-inspection", None).await.map_err(DockerError::from);
         assert_matches!(stalled, Err(DockerError::TimedOut { subject, .. }) if subject == "/v1.57/containers/slow-inspection/json");
         docker.api().ping().await.map_err(io::Error::other)?;
+        docker.api().inspect_container("kept", None).await.map_err(io::Error::other)?;
         docker.api().inspect_container("trial-transport", Some(InspectContainerOptions { size: true })).await.map_err(io::Error::other)
     };
     let ((), container) = time::timeout(Duration::from_secs(10), async { tokio::try_join!(serving, calling) }).await??;
