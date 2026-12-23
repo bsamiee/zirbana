@@ -8,7 +8,8 @@ use zirbana_machine::cloud_init::{self, CloudInit};
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{Installation, Membership};
 use zirbana_machine::facts::Host;
-use zirbana_machine::facts::storage::Filesystem;
+use zirbana_machine::facts::network::{Interface, Route};
+use zirbana_machine::facts::storage::{BlockDevice, Filesystem};
 use zirbana_machine::files::{Entry, WriteOptions};
 use zirbana_machine::{Machine, packages, sysctl};
 use zirbana_ssh_tests::Container;
@@ -51,6 +52,13 @@ async fn a_bare_host_reports_its_facts_and_takes_a_package_and_a_kernel_setting(
 
     packages::ensure_program(&machine, "tree", "tree").await?;
     assert_eq!(machine.find_programs("/usr/local/bin:/usr/bin".as_ref(), ["tree"], Privilege::User).await?, BTreeMap::from([("tree".to_owned(), PathBuf::from("/usr/bin/tree"))]));
+
+    packages::ensure_program(&machine, "ip", "iproute2").await?;
+    let interfaces = Interface::observe(&machine).await?;
+    let route = Route::to(&machine, "192.0.2.1".parse()?).await?;
+    let outward = interfaces.iter().find(|interface| interface.name == route.interface).ok_or("the default route leaves through a listed interface")?;
+    assert!(outward.routable_addresses().any(|address| Some(address) == route.source), "{interfaces:?} {route:?}");
+    assert!(!BlockDevice::observe(&machine).await?.is_empty(), "a privileged container lists the disks of its host");
 
     let settings = BTreeMap::from([("net.ipv4.ip_forward", "1".to_owned()), ("net.ipv4.ping_group_range", "0 100".to_owned())]);
     assert!(sysctl::reconcile(&machine, "example", &settings).await?);

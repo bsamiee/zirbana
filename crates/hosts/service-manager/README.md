@@ -26,7 +26,7 @@ A `Service` states its program, arguments, variables, limits, order, restart rul
 
 A prefix names the set of services one caller owns. `plan` compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for: launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone.
 
-A user service runs while its user has a session. The package never turns lingering on, which would start every service of that user at boot. A unit written while its user manager is stopped starts at the next login.
+User services run while their user has a session. The package never turns lingering on, which would start every service of that user at boot. A unit written while its user manager is stopped starts at the next login.
 
 ## Changes and recovery
 

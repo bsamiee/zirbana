@@ -104,6 +104,7 @@ Containers take process fields. Daemons default to `restart: 'on-failure'`, syst
 
 - Programs resolve along the supervisor's search path while planning. Uploads go to `/usr/local/sbin`, which SELinux lets systemd run
 - Lingering is never enabled, as it turns each login daemon into a boot daemon
+- Daemons in user scope run while their user has a session, on a machine as on a laptop
 - Working folders in Documents, Desktop and Downloads are refused on a Mac, which closes them to daemons
 - Replacement under launchd waits for its label to leave, as `launchctl bootout` returns before a job ends
 
