@@ -1,17 +1,69 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use hyper::body::Bytes;
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::{Entry, WriteOptions};
+use zirbana_machine::{Machine, MachineError};
 
 use crate::errors::{Field, ServiceError};
+use crate::launchd::Launchd;
+use crate::plan::Change;
+use crate::readiness::Readiness;
+use crate::schedule::{ScheduleStatus, ScheduledService};
 use crate::service::{File, FileKind, Scope, Service, ServiceId, Signal, Start};
-use crate::{launchd, systemd};
+use crate::status::{Observation, ServiceStatus};
+use crate::systemd::Systemd;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[async_trait]
+pub(crate) trait InitSystem: Sync {
+    fn default_path(&self) -> &'static str;
+
+    fn is_serial(&self) -> bool;
+
+    fn units(&self, home: &Path, scope: Scope) -> PathBuf;
+
+    fn unit_path(&self, manager: &ServiceManager, id: &ServiceId, start: Start) -> PathBuf;
+
+    fn native_paths(&self, manager: &ServiceManager, id: &ServiceId, scheduled: bool) -> Vec<PathBuf>;
+
+    fn files(&self, manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError>;
+
+    fn schedule_files(&self, manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError>;
+
+    fn command(&self, kind: FileKind, bytes: &[u8]) -> Option<BTreeSet<String>>;
+
+    fn is_schedule(&self, kind: FileKind, bytes: &[u8]) -> bool;
+
+    fn waits_outside(&self, readiness: &Readiness) -> bool;
+
+    fn refused(&self, manager: &ServiceManager, service: &Service, observation: &Observation) -> Vec<(Field, String)>;
+
+    fn log_command(&self, manager: &ServiceManager, id: &ServiceId, lines: &str, follow: bool) -> Result<Vec<String>, ServiceError>;
+
+    async fn is_running(&self, manager: &ServiceManager, scope: Scope) -> Result<bool, ServiceError>;
+
+    async fn status(&self, manager: &ServiceManager, scope: Scope, name: &str) -> Result<ServiceStatus, ServiceError>;
+
+    async fn observe(&self, manager: &ServiceManager, prefix: &str, services: &[Service], files: BTreeMap<PathBuf, Vec<u8>>, bound: NonZero<usize>) -> Result<Observation, NEVec<ServiceError>>;
+
+    async fn schedule_status(&self, manager: &ServiceManager, scope: Scope, name: &str) -> Result<Option<ScheduleStatus>, ServiceError>;
+
+    async fn apply(&self, manager: &ServiceManager, change: &Change) -> Result<(), ServiceError>;
+
+    async fn control(&self, manager: &ServiceManager, id: &ServiceId, action: Control) -> Result<(), ServiceError>;
+
+    async fn stop(&self, manager: &ServiceManager, id: &ServiceId, scheduled: bool) -> Result<(), ServiceError>;
+
+    async fn resume(&self, manager: &ServiceManager, id: &ServiceId, paths: &BTreeSet<PathBuf>, active: bool) -> Result<(), ServiceError>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Manager {
@@ -28,10 +80,12 @@ impl Manager {
     };
 
     #[must_use]
-    pub const fn default_path(self) -> &'static str {
+    pub fn default_path(self) -> &'static str { self.native().default_path() }
+
+    pub(crate) const fn native(self) -> &'static dyn InitSystem {
         match self {
-            Self::Launchd => "/usr/bin:/bin:/usr/sbin:/sbin",
-            Self::Systemd => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+            Self::Launchd => &Launchd,
+            Self::Systemd => &Systemd,
         }
     }
 }
@@ -64,7 +118,7 @@ pub enum Control {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Installed {
+pub struct InstalledService {
     pub service: ServiceId,
     pub path: PathBuf,
     pub command: Option<BTreeSet<String>>,
@@ -80,33 +134,23 @@ impl ServiceManager {
         Self { machine, manager, home, user, system }
     }
 
-    pub async fn control(&self, service: &ServiceId, action: Control) -> Result<(), ServiceError> {
-        match self.manager {
-            Manager::Launchd => launchd::control(self, service, action).await,
-            Manager::Systemd => systemd::control(self, service, action).await,
-        }
+    pub async fn control(&self, service: &ServiceId, action: Control) -> Result<(), ServiceError> { self.manager.native().control(self, service, action).await }
+
+    pub async fn logs(&self, service: &ServiceId, tail: usize, follow: bool) -> Result<BoxStream<'static, Result<Bytes, MachineError>>, ServiceError> {
+        Ok(self.machine.stream(self.manager.native().log_command(self, service, &tail.to_string(), follow)?, service.scope.into()).await?)
     }
 
-    pub fn files(&self, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
-        match self.manager {
-            Manager::Launchd => launchd::property_list::service(self, service),
-            Manager::Systemd => systemd::unit_file::service(self, service),
-        }
-    }
+    pub fn files(&self, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> { self.manager.native().files(self, service) }
 
-    pub async fn installed(&self, prefix: &str, scope: Scope) -> Result<Vec<Installed>, NEVec<ServiceError>> {
+    pub async fn installed(&self, prefix: &str, scope: Scope) -> Result<Vec<InstalledService>, NEVec<ServiceError>> {
         let folders = [self.units(scope), self.folders(scope).state.clone()].map(async |folder| self.read_folder(scope, &folder, prefix).await);
         let read = futures::future::join_all(folders).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
         Ok(read
             .into_iter()
             .flatten()
             .filter_map(|(path, bytes)| {
-                let command = match FileKind::of(&path)? {
-                    FileKind::PropertyList => launchd::property_list::command(&bytes),
-                    FileKind::Service => str::from_utf8(&bytes).ok().and_then(systemd::unit_file::command),
-                    FileKind::Timer | FileKind::Environment => Some(BTreeSet::new()),
-                };
-                Some(Installed { service: ServiceId::new(path.file_stem()?.to_str()?.to_owned(), scope), path, command })
+                let command = self.manager.native().command(FileKind::of(&path)?, &bytes);
+                Some(InstalledService { service: ServiceId::new(path.file_stem()?.to_str()?.to_owned(), scope), path, command })
             })
             .collect())
     }
@@ -119,23 +163,10 @@ impl ServiceManager {
         }
     }
 
-    pub(crate) fn units(&self, scope: Scope) -> PathBuf {
-        match (self.manager, scope) {
-            (Manager::Launchd, Scope::User) => self.home.join("Library/LaunchAgents"),
-            (Manager::Launchd, Scope::System) => PathBuf::from("/Library/LaunchDaemons"),
-            (Manager::Systemd, Scope::User) => self.home.join(".config/systemd/user"),
-            (Manager::Systemd, Scope::System) => PathBuf::from("/etc/systemd/system"),
-        }
-    }
+    pub(crate) fn units(&self, scope: Scope) -> PathBuf { self.manager.native().units(&self.home, scope) }
 
     #[must_use]
-    pub fn unit_path(&self, ServiceId { name, scope }: &ServiceId, start: Start) -> PathBuf {
-        match (self.manager, start) {
-            (Manager::Launchd, Start::Manual) => self.folders(*scope).state.join(format!("{name}.plist")),
-            (Manager::Launchd, Start::Boot | Start::Login) => self.units(*scope).join(format!("{name}.plist")),
-            (Manager::Systemd, _) => self.units(*scope).join(format!("{name}.service")),
-        }
-    }
+    pub fn unit_path(&self, id: &ServiceId, start: Start) -> PathBuf { self.manager.native().unit_path(self, id, start) }
 
     pub(crate) fn environment_path(&self, ServiceId { name, scope }: &ServiceId) -> PathBuf { self.folders(*scope).state.join(format!("{name}.env")) }
 
@@ -151,7 +182,7 @@ impl ServiceManager {
         let kept = |(path, entry): (PathBuf, Entry)| match entry {
             Entry::File(bytes) => Some((path, bytes)),
             Entry::Link(target) => {
-                let masked = self.manager == Manager::Systemd && target == Path::new("/dev/null") && matches!(FileKind::of(&path), Some(FileKind::Service | FileKind::Timer));
+                let masked = target == Path::new("/dev/null") && matches!(FileKind::of(&path), Some(FileKind::Service | FileKind::Timer));
                 masked.then(|| (path, Vec::new()))
             }
         };

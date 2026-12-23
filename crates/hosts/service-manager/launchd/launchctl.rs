@@ -93,9 +93,7 @@ pub(super) async fn bootout(manager: &ServiceManager, scope: Scope, target: &str
     time::timeout(within, leaving).await.map_err(|_| ServiceError::Stalled { action: format!("launchctl bootout {target}"), within })?
 }
 
-pub(crate) async fn stop(manager: &ServiceManager, id: &ServiceId) -> Result<(), ServiceError> { bootout(manager, id.scope, &target(manager, id).await?).await }
-
-pub(crate) async fn resume(manager: &ServiceManager, scope: Scope, list: &Path) -> Result<(), ServiceError> {
+pub(super) async fn resume(manager: &ServiceManager, scope: Scope, list: &Path) -> Result<(), ServiceError> {
     match manager.machine.read(list, scope.into()).await? {
         Some(_) => bootstrap(manager, scope, &domain(manager, scope).await?.0, list).await,
         None => Ok(()),
@@ -104,7 +102,7 @@ pub(crate) async fn resume(manager: &ServiceManager, scope: Scope, list: &Path) 
 
 // --- [STATUS]
 
-pub(crate) async fn services(manager: &ServiceManager, prefix: &str, bound: NonZero<usize>) -> Result<BTreeMap<ServiceId, ServiceStatus>, NEVec<ServiceError>> {
+pub(super) async fn services(manager: &ServiceManager, prefix: &str, bound: NonZero<usize>) -> Result<BTreeMap<ServiceId, ServiceStatus>, NEVec<ServiceError>> {
     let listed = async |scope: Scope| {
         let printed = match domain(manager, scope).await? {
             (_, Some(output)) => output,
@@ -118,7 +116,7 @@ pub(crate) async fn services(manager: &ServiceManager, prefix: &str, bound: NonZ
     read.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()
 }
 
-pub(crate) async fn status(manager: &ServiceManager, scope: Scope, name: &str) -> Result<ServiceStatus, ServiceError> {
+pub(super) async fn status(manager: &ServiceManager, scope: Scope, name: &str) -> Result<ServiceStatus, ServiceError> {
     let answer = run(manager, scope, &["list", name]).await?;
     decode(name, answer.status, &String::from_utf8_lossy(&answer.stdout))
 }
@@ -127,7 +125,7 @@ pub(crate) async fn status(manager: &ServiceManager, scope: Scope, name: &str) -
 
 fn decode(name: &str, exit: u32, output: &str) -> Result<ServiceStatus, ServiceError> {
     #[derive(Deserialize)]
-    struct Listed {
+    struct Job {
         #[serde(rename = "PID")]
         pid: Option<NonZero<u32>>,
         #[serde(rename = "LastExitStatus")]
@@ -136,7 +134,7 @@ fn decode(name: &str, exit: u32, output: &str) -> Result<ServiceStatus, ServiceE
     let output = output.trim_ascii_end();
     let process = match exit {
         112 | 113 => Some(ProcessState::NotLoaded),
-        0 => plist::from_reader_ascii(output.strip_suffix(';').unwrap_or(output).as_bytes()).ok().and_then(|Listed { pid, wait }| match (pid, wait) {
+        0 => plist::from_reader_ascii(output.strip_suffix(';').unwrap_or(output).as_bytes()).ok().and_then(|Job { pid, wait }| match (pid, wait) {
             (Some(pid), _) => Some(ProcessState::Running { pid }),
             (None, Some(wait)) => {
                 let exited = ExitStatus::from_raw(i32::from(wait));

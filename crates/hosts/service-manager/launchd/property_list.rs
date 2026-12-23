@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use itertools::Either;
 use serde::{Deserialize, Serialize};
 
+use super::Launchd;
 use super::calendar::{Calendar, rows};
 use crate::errors::{Field, ServiceError};
-use crate::manager::{Manager, ServiceManager};
+use crate::manager::{InitSystem, ServiceManager};
 use crate::schedule::{Schedule, ScheduledService};
 use crate::service::{File, FileKind, Restart, Scope, Service, ServiceId, Start};
 
@@ -77,7 +78,7 @@ enum KeepAlive {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
+pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
     let Service { id, program, arguments, environment, working_directory, user, limits, start, restart, stop, .. } = service;
     let name = &id.name;
     let keep_alive = match restart {
@@ -102,7 +103,7 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     Ok(BTreeMap::from([(manager.unit_path(id, *start), list.file()?)]))
 }
 
-pub(crate) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
+pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
     let ScheduledService { id, schedule, program, arguments, environment, working_directory, background } = scheduled;
     let name = &id.name;
     let (start_calendar_interval, start_interval) = match schedule {
@@ -128,7 +129,7 @@ pub(crate) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -
     Ok(BTreeMap::from([(manager.unit_path(id, Start::Login), list.file()?)]))
 }
 
-pub(crate) fn command(bytes: &[u8]) -> Option<BTreeSet<String>> {
+pub(super) fn command(bytes: &[u8]) -> Option<BTreeSet<String>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Launch {
@@ -139,10 +140,10 @@ pub(crate) fn command(bytes: &[u8]) -> Option<BTreeSet<String>> {
     Some(program.into_iter().chain(program_arguments.into_iter().flatten()).collect())
 }
 
-pub(crate) fn is_scheduled(bytes: &[u8]) -> bool { plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|file| file.contains_key("StartCalendarInterval") || file.contains_key("StartInterval")) }
+pub(super) fn is_scheduled(bytes: &[u8]) -> bool { plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|file| file.contains_key("StartCalendarInterval") || file.contains_key("StartInterval")) }
 
-pub(crate) fn runs_at_load(bytes: &[u8]) -> bool { plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|file| file.get("RunAtLoad").and_then(plist::Value::as_boolean) == Some(true)) }
+pub(super) fn runs_at_load(bytes: &[u8]) -> bool { plist::from_bytes::<plist::Dictionary>(bytes).is_ok_and(|file| file.get("RunAtLoad").and_then(plist::Value::as_boolean) == Some(true)) }
 
 fn variables(environment: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
-    iter::chain([("PATH", Manager::Launchd.default_path())], environment.iter().map(|(key, value)| (key.as_str(), value.as_str()))).collect()
+    iter::chain([("PATH", Launchd.default_path())], environment.iter().map(|(key, value)| (key.as_str(), value.as_str()))).collect()
 }

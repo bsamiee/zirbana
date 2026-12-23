@@ -7017,11 +7017,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
  "dyn-clone",
+ "jiff 0.2.46",
  "ref-cast",
  "schemars_derive",
  "serde",
  "serde_json",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -9520,7 +9522,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "serde_with",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -9658,7 +9659,6 @@ dependencies = [
  "serde_path_to_error",
  "shlex",
  "sqlx",
- "strum 0.28.0",
  "sysexits",
  "tempfile",
  "thiserror 2.0.21",
@@ -9671,13 +9671,10 @@ dependencies = [
  "url",
  "uuid",
  "zirbana",
- "zirbana-accounts",
- "zirbana-backup",
  "zirbana-bindings",
  "zirbana-build",
  "zirbana-configuration",
  "zirbana-deployment",
- "zirbana-dns",
  "zirbana-docker",
  "zirbana-jobs",
  "zirbana-jobs-tests",
@@ -9693,7 +9690,6 @@ dependencies = [
  "zirbana-project-tests",
  "zirbana-registry",
  "zirbana-reverse-proxy",
- "zirbana-secret-stores",
  "zirbana-service-manager",
  "zirbana-ssh",
  "zirbana-ssh-tests",
@@ -10145,27 +10141,19 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
- "http",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "nonempty-collections",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "strum 0.28.0",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "url",
- "uuid",
  "zirbana",
  "zirbana-deployment",
  "zirbana-leases",
- "zirbana-monitoring",
- "zirbana-state",
- "zirbana-telemetry",
  "zirbana-terminal",
 ]
 
@@ -10382,6 +10370,7 @@ dependencies = [
 name = "zirbana-service-manager"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "backon",
  "croner",
  "derive_more",

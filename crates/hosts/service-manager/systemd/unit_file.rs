@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use itertools::{Either, Itertools};
 
-use super::{TIMERS_TARGET, calendar, login_target};
+use super::{Systemd, TIMERS_TARGET, calendar, login_target};
 use crate::errors::{Field, ServiceError};
-use crate::manager::{Manager, ServiceManager};
+use crate::manager::{InitSystem, ServiceManager};
 use crate::readiness::Readiness;
 use crate::schedule::{Schedule, ScheduledService};
 use crate::service::{Attempts, File, FileKind, Limits, Restart, Service, ServiceId, Start, Stop};
@@ -31,7 +31,7 @@ enum Quote {
 
 // --- [WRITING]
 
-pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
+pub(super) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
     let Service { id: id @ ServiceId { name, scope }, program, arguments, upload: _, environment, working_directory, user, limits, after, start, restart, attempts, readiness, stop } = service;
     let Limits { memory, cpus, open_files } = limits;
     let Stop { signal, within } = stop;
@@ -81,7 +81,7 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     Ok(BTreeMap::from([(manager.unit_path(id, *start), unit), (held, variables(environment))]))
 }
 
-pub(crate) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
+pub(super) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
     let ScheduledService { id: id @ ServiceId { name, scope: _ }, schedule, program, arguments, environment, working_directory, background } = scheduled;
     let zone = match schedule {
         Schedule::Calendar { zone, .. } => zone.as_ref().map(|zone| zone.iana_name().ok_or_else(|| manager.unsupported(name, Field::TimeZone, format!("{zone:?}")))).transpose()?,
@@ -112,7 +112,7 @@ pub(crate) fn schedule(manager: &ServiceManager, scheduled: &ScheduledService) -
 
 fn variables(environment: &BTreeMap<String, String>) -> File {
     let stated = environment.iter().map(|(key, value)| (key.as_str(), value.as_str()));
-    let variables = iter::chain([("PATH", Manager::Systemd.default_path())], stated).collect::<BTreeMap<_, _>>();
+    let variables = iter::chain([("PATH", Systemd.default_path())], stated).collect::<BTreeMap<_, _>>();
     let lines = variables.into_iter().format_with("", |(key, value), emit| emit(&format_args!("{key}={}\n", word(value, Position::Variable))));
     File { kind: FileKind::Environment, bytes: lines.to_string().into_bytes() }
 }
@@ -144,7 +144,7 @@ fn word(text: &str, position: Position) -> String {
 
 // --- [READING]
 
-pub(crate) fn command(unit: &str) -> Option<BTreeSet<String>> {
+pub(super) fn command(unit: &str) -> Option<BTreeSet<String>> {
     const WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
     fn unquoted(line: &str) -> Option<Vec<String>> {
         let line = line.trim_start_matches(['@', '-', ':', '+', '!']);

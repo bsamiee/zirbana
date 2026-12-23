@@ -146,6 +146,8 @@ pub struct File {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn has_timer<'path>(paths: impl IntoIterator<Item = &'path PathBuf>) -> bool { paths.into_iter().any(|path| FileKind::of(path) == Some(FileKind::Timer)) }
+
 pub(crate) fn grouped<Key: Ord, Values: IntoIterator, Group: Default + Extend<Values::Item>>(pairs: impl IntoIterator<Item = (Key, Values)>) -> BTreeMap<Key, Group> {
     pairs.into_iter().fold(BTreeMap::new(), |mut groups, (key, values)| {
         groups.entry(key).or_default().extend(values);

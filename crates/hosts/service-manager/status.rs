@@ -10,9 +10,9 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 
 use crate::errors::ServiceError;
-use crate::manager::{Manager, ServiceManager};
+use crate::manager::ServiceManager;
 use crate::service::{Scope, Service, ServiceId};
-use crate::{launchd, systemd, transaction};
+use crate::transaction;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -74,12 +74,7 @@ pub struct Observation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
-    pub async fn status(&self, scope: Scope, name: &str) -> Result<ServiceStatus, ServiceError> {
-        match self.manager {
-            Manager::Launchd => launchd::launchctl::status(self, scope, name).await,
-            Manager::Systemd => systemd::manager::status(self, scope, name).await,
-        }
-    }
+    pub async fn status(&self, scope: Scope, name: &str) -> Result<ServiceStatus, ServiceError> { self.manager.native().status(self, scope, name).await }
 
     pub async fn observe(&self, prefix: &str, services: &[Service], bound: NonZero<usize>) -> Result<Observation, NEVec<ServiceError>> {
         let folders = Scope::ALL.into_iter().flat_map(|scope| [self.units(scope), self.folders(scope).state.clone()].map(|folder| (scope, folder)));
@@ -93,17 +88,13 @@ impl ServiceManager {
         let digests = digests.into_iter().collect::<Validated<Vec<_>, _>>();
         let listing = async {
             let files = folders_read.into_iter().collect::<Validated<Vec<_>, _>>().ok()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
-            let limited = services.iter().any(|service| service.id.scope == Scope::User && service.limits.open_files.is_some());
-            let (loaded, open_file_limit, offline) = match self.manager {
-                Manager::Launchd => (launchd::launchctl::services(self, prefix, bound).await?, None, BTreeSet::new()),
-                Manager::Systemd => systemd::manager::services(self, prefix, &files, limited).await?,
-            };
-            Ok::<_, NEVec<ServiceError>>((files, loaded, open_file_limit, offline))
+            self.manager.native().observe(self, prefix, services, files, bound).await
         };
-        validated(Box::pin(listing).await)
-            .map3(digests, validated(interrupted), |(files, loaded, open_file_limit, offline), digested, interrupted| {
-                let known = digested.into_iter().flatten().filter_map(|(path, digest)| Some((path, digest?))).collect();
-                Observation { files, services: loaded, digests: known, open_file_limit, offline, interrupted }
+        validated(listing.await)
+            .map3(digests, validated(interrupted), |observed, digested, interrupted| Observation {
+                digests: digested.into_iter().flatten().filter_map(|(path, digest)| Some((path, digest?))).collect(),
+                interrupted,
+                ..observed
             })
             .ok()
     }

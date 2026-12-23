@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -15,8 +16,8 @@ use zirbana_machine::commands::{CommandOutput, Privilege};
 use crate::errors::ServiceError;
 use crate::manager::{Manager, ServiceManager};
 use crate::schedule::ScheduleStatus;
-use crate::service::{FileKind, Scope, ServiceId};
-use crate::status::{ActiveState, ProcessState, ServiceStatus};
+use crate::service::{FileKind, Scope, Service, ServiceId};
+use crate::status::{ActiveState, Observation, ProcessState, ServiceStatus};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -46,7 +47,7 @@ pub(super) async fn call(manager: &ServiceManager, scope: Scope, arguments: &[&s
     if accepted.contains(&output.status) { Ok(()) } else { Ok(manager.machine.require_success(output, || command.join(" ")).map(drop)?) }
 }
 
-pub(crate) async fn is_running(manager: &ServiceManager, scope: Scope) -> Result<bool, ServiceError> {
+pub(super) async fn is_running(manager: &ServiceManager, scope: Scope) -> Result<bool, ServiceError> {
     let socket = match scope {
         Scope::User => r#"test -e "/run/user/$(id -u)/systemd/private""#,
         Scope::System => "test -e /run/systemd/system",
@@ -68,12 +69,8 @@ pub(super) async fn reset(manager: &ServiceManager, scope: Scope, unit: &str, al
 
 // --- [STATUS]
 
-pub(crate) async fn services(
-    manager: &ServiceManager,
-    prefix: &str,
-    files: &BTreeMap<PathBuf, Vec<u8>>,
-    limited: bool,
-) -> Result<(BTreeMap<ServiceId, ServiceStatus>, Option<u64>, BTreeSet<Scope>), NEVec<ServiceError>> {
+pub(super) async fn observe(manager: &ServiceManager, prefix: &str, services: &[Service], files: BTreeMap<PathBuf, Vec<u8>>) -> Result<Observation, NEVec<ServiceError>> {
+    let limited = services.iter().any(|service| service.id.scope == Scope::User && service.limits.open_files.is_some());
     let scoped = async |scope| {
         if !is_running(manager, scope).await? {
             return Ok::<_, ServiceError>((BTreeMap::new(), None, Some(scope)));
@@ -90,21 +87,24 @@ pub(crate) async fn services(
     };
     let (user, system) = future::join(Box::pin(scoped(Scope::User)), scoped(Scope::System)).await;
     Validated::from(user)
-        .map2(Validated::from(system), |(mut services, limit, user_offline), (others, _, system_offline)| {
-            services.extend(others);
-            (services, limit, [user_offline, system_offline].into_iter().flatten().collect())
+        .map2(Validated::from(system), |(loaded, open_file_limit, user_offline), (others, _, system_offline)| Observation {
+            files,
+            services: iter::chain(loaded, others).collect(),
+            open_file_limit,
+            offline: [user_offline, system_offline].into_iter().flatten().collect(),
+            ..Observation::default()
         })
         .ok()
 }
 
-pub(crate) async fn status(manager: &ServiceManager, scope: Scope, name: &str) -> Result<ServiceStatus, ServiceError> {
+pub(super) async fn status(manager: &ServiceManager, scope: Scope, name: &str) -> Result<ServiceStatus, ServiceError> {
     let unit = format!("{name}.service");
     let output = manager.machine.run(systemctl(scope, &["show", PROPERTIES, "--", &unit]), &[], Privilege::User).await?;
     let printed = if output.stdout.is_empty() { &output.stderr } else { &output.stdout };
     decode(name, output.status, &String::from_utf8_lossy(printed))
 }
 
-pub(crate) async fn schedule(manager: &ServiceManager, scope: Scope, name: &str) -> Result<Option<ScheduleStatus>, ServiceError> {
+pub(super) async fn schedule(manager: &ServiceManager, scope: Scope, name: &str) -> Result<Option<ScheduleStatus>, ServiceError> {
     #[derive(Default, Deserialize)]
     struct Elapse {
         next: Option<u64>,

@@ -30,7 +30,7 @@ use zirbana_leases::endpoint::Endpoint;
 use zirbana_machine::Machine;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_project_tests::decode;
-use zirbana_service_manager::{Installed, Manager, Scope, ServiceId, ServiceManager};
+use zirbana_service_manager::{InstalledService, Manager, Scope, ServiceId, ServiceManager};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -52,8 +52,8 @@ fn truncated(names: &[&str]) -> BTreeMap<String, BTreeSet<NonZero<u32>>> { names
 
 fn sized(logs: &[(&str, u64)]) -> BTreeMap<String, u64> { logs.iter().map(|&(file, length)| (file.to_owned(), length)).collect() }
 
-fn installed(name: &str, command: Option<&[&str]>) -> Installed {
-    Installed { service: ServiceId::new(name.to_owned(), Scope::User), path: PathBuf::from(name), command: command.map(|words| words.iter().map(|&word| word.to_owned()).collect()) }
+fn installed(name: &str, command: Option<&[&str]>) -> InstalledService {
+    InstalledService { service: ServiceId::new(name.to_owned(), Scope::User), path: PathBuf::from(name), command: command.map(|words| words.iter().map(|&word| word.to_owned()).collect()) }
 }
 
 fn limits(stated: &[(&str, Logs)]) -> LogLimits { LogLimits(stated.iter().map(|&(name, limits)| (name.to_owned(), limits)).collect()) }

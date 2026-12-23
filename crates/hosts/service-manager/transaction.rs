@@ -11,12 +11,11 @@ use validated::Validated;
 use zirbana_machine::files::WriteOptions;
 
 use crate::errors::ServiceError;
-use crate::manager::{Manager, ServiceManager};
+use crate::manager::ServiceManager;
 use crate::plan::{Action, Change, Plan, ServiceChange};
 use crate::readiness::wait;
-use crate::service::{FileKind, Scope, ServiceId, grouped};
+use crate::service::{Scope, ServiceId, grouped, has_timer};
 use crate::status::{ActiveState, ProcessState, ServiceStatus};
-use crate::{launchd, systemd};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,7 +29,6 @@ enum Stage {
 #[derive(Deserialize, Serialize)]
 struct Unit {
     active: bool,
-    timer: bool,
     paths: BTreeSet<PathBuf>,
 }
 
@@ -60,20 +58,16 @@ impl ServiceManager {
         let mut failures = Vec::new();
         for stage in &plan.stages {
             let reconcile = async |service| self.reconcile_service(&failed, service).await;
-            let outcomes = match self.manager {
-                Manager::Launchd => stream::iter(stage).map(reconcile).buffered(bound.get()).collect::<Vec<_>>().await,
-                Manager::Systemd => {
-                    let queues = grouped::<_, _, Vec<_>>(stage.iter().map(|service| (sole_scope(service), [service])));
-                    let (alone, both): (Vec<_>, Vec<_>) = queues.into_iter().partition(|(scope, _)| scope.is_some());
-                    stream::iter(alone)
-                        .map(async |(_, services)| stream::iter(services).then(reconcile).collect::<Vec<_>>().await)
-                        .buffered(bound.get())
-                        .flat_map(stream::iter)
-                        .chain(stream::iter(both.into_iter().flat_map(|(_, services)| services)).then(reconcile))
-                        .collect::<Vec<_>>()
-                        .await
-                }
-            };
+            let lane = |position, service| if self.manager.native().is_serial() { sole_scope(service).map(|scope| scope as usize) } else { Some(position) };
+            let lanes = grouped::<_, _, Vec<_>>(stage.iter().enumerate().map(|(position, service)| (lane(position, service), [service])));
+            let (alone, both): (Vec<_>, Vec<_>) = lanes.into_iter().partition(|(place, _)| place.is_some());
+            let outcomes = stream::iter(alone)
+                .map(async |(_, services)| stream::iter(services).then(reconcile).collect::<Vec<_>>().await)
+                .buffered(bound.get())
+                .flat_map(stream::iter)
+                .chain(stream::iter(both.into_iter().flat_map(|(_, services)| services)).then(reconcile))
+                .collect::<Vec<_>>()
+                .await;
             outcomes.into_iter().filter_map(Result::err).for_each(|(name, errors)| {
                 failed.insert(name);
                 failures.extend(errors);
@@ -108,25 +102,22 @@ impl ServiceManager {
         if matches!(change.action, Action::Unchanged) {
             return Ok(());
         }
-        let timer = change.paths().any(|path| FileKind::of(path) == Some(FileKind::Timer));
-        let before = match (self.manager, timer) {
-            (Manager::Systemd, true) => systemd::manager::schedule(self, *scope, name).await?.map(|schedule| ServiceStatus {
+        let native = self.manager.native();
+        let before = if has_timer(change.paths()) {
+            native.schedule_status(self, *scope, name).await?.map(|schedule| ServiceStatus {
                 process: schedule.last_run,
                 active: Some(if schedule.active { ActiveState::Active } else { ActiveState::Inactive }),
                 ..ServiceStatus::default()
-            }),
-            (Manager::Systemd, false) if !systemd::manager::is_running(self, *scope).await? => None,
-            (Manager::Launchd, _) | (Manager::Systemd, false) => Some(self.status(*scope, name).await?),
+            })
+        } else {
+            OptionFuture::from(native.is_running(self, *scope).await?.then(|| self.status(*scope, name))).await.transpose()?
         };
         let before = before.map(|status| (change.service.clone(), status)).into_iter().collect();
         self.reconcile(name, core::slice::from_ref(change), &before).await
     }
 
     async fn enact(&self, change: &Change) -> Result<(), ServiceError> {
-        match self.manager {
-            Manager::Launchd => launchd::apply(self, change).await?,
-            Manager::Systemd => systemd::apply(self, change).await?,
-        }
+        self.manager.native().apply(self, change).await?;
         match &change.readiness {
             Some(readiness) => wait(&self.machine, change.service.scope, &change.service.name, readiness).await,
             None => Ok(()),
@@ -152,19 +143,11 @@ impl ServiceManager {
             .into_iter()
             .map(|(scope, stated)| {
                 let id = ServiceId::new(name.to_owned(), scope);
-                let active = loaded.get(&id).is_some_and(|status| match (status.active, self.manager) {
-                    (Some(_), _) => status.is_active(),
-                    (None, Manager::Launchd) => status.process != ProcessState::NotLoaded,
-                    (None, Manager::Systemd) => matches!(status.process, ProcessState::Running { .. }),
-                });
-                let timer = stated.iter().any(|path| FileKind::of(path) == Some(FileKind::Timer));
-                let extras = match (self.manager, timer) {
-                    (Manager::Systemd, true) => systemd::timer_paths(self, &id).into_iter().chain([self.environment_path(&id)]).collect(),
-                    (Manager::Systemd, false) => vec![systemd::enabled_link(self, &id)],
-                    (Manager::Launchd, _) => Vec::new(),
-                };
-                let paths = stated.into_iter().chain(extras).chain([self.uploads(&id)]).collect();
-                (scope, Unit { active, timer, paths })
+                let active = loaded.get(&id).is_some_and(|status| status.active.map_or(status.process != ProcessState::NotLoaded, |_| status.is_active()));
+                let mut paths = stated;
+                paths.extend(self.manager.native().native_paths(self, &id, has_timer(&paths)));
+                paths.insert(self.uploads(&id));
+                (scope, Unit { active, paths })
             })
             .collect::<BTreeMap<_, _>>();
         let Some((&owner, _)) = units.last_key_value() else { return Ok(()) };
@@ -226,27 +209,19 @@ impl ServiceManager {
     }
 
     async fn settle(&self, journal: &Journal, file: &Path, owner: Scope) -> Result<(), NEVec<ServiceError>> {
+        let native = self.manager.native();
         let backups = async |step: Backup| each(&journal.units, async |scope, unit| self.back_up(step, scope, owner, &unit.paths).await).await;
         match journal.stage {
             Stage::Applying => {
                 each(&journal.units, async |scope, unit| {
                     let id = ServiceId::new(journal.name.clone(), scope);
-                    match self.manager {
-                        Manager::Launchd => launchd::launchctl::stop(self, &id).await,
-                        Manager::Systemd => systemd::stop(self, &id, unit.timer).await,
-                    }
+                    native.stop(self, &id, has_timer(&unit.paths)).await
                 })
                 .await?;
                 backups(Backup::Restore).await?;
                 each(&journal.units, async |scope, unit| {
                     let id = ServiceId::new(journal.name.clone(), scope);
-                    match self.manager {
-                        Manager::Launchd => {
-                            let list = unit.paths.iter().find(|path| FileKind::of(path) == Some(FileKind::PropertyList)).filter(|_| unit.active);
-                            OptionFuture::from(list.map(|list| launchd::launchctl::resume(self, scope, list))).await.transpose().map(drop)
-                        }
-                        Manager::Systemd => systemd::resume(self, &id, unit.timer, unit.active).await,
-                    }
+                    native.resume(self, &id, &unit.paths, unit.active).await
                 })
                 .await?;
             }
@@ -317,10 +292,7 @@ fn is_connection_lost(errors: &NEVec<ServiceError>) -> bool { errors.iter().any(
 
 impl ServiceManager {
     pub async fn recover(&self, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
-        let parallel = match self.manager {
-            Manager::Systemd => 1,
-            Manager::Launchd => bound.get(),
-        };
+        let parallel = if self.manager.native().is_serial() { 1 } else { bound.get() };
         let failed = stream::iter(journals(self, prefix).await?)
             .map(async |(file, bytes, owner)| self.settle(&self.decode(&file, &bytes)?, &file, owner).await)
             .buffered(parallel)

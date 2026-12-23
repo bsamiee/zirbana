@@ -14,11 +14,10 @@ use jiff::tz::TimeZone;
 use nonempty_collections::NEVec;
 
 use crate::errors::{Field, ServiceError};
-use crate::manager::{Manager, ServiceManager};
+use crate::manager::ServiceManager;
 use crate::plan::{Action, Change, action};
 use crate::service::{File, FileKind, Scope, ServiceId, Start, grouped};
 use crate::status::ProcessState;
-use crate::{launchd, systemd};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -145,48 +144,29 @@ impl Recurrence {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
-    pub fn schedule_files(&self, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> {
-        match self.manager {
-            Manager::Launchd => launchd::property_list::schedule(self, scheduled),
-            Manager::Systemd => systemd::unit_file::schedule(self, scheduled),
-        }
-    }
+    pub fn schedule_files(&self, scheduled: &ScheduledService) -> Result<BTreeMap<PathBuf, File>, ServiceError> { self.manager.native().schedule_files(self, scheduled) }
 
     pub async fn plan_schedule(&self, scheduled: &ScheduledService) -> Result<Change, ServiceError> {
         let files = self.schedule_files(scheduled)?;
-        let environment = (self.manager == Manager::Systemd).then(|| self.environment_path(&scheduled.id));
-        let (held, status) = self.observe_schedule(&scheduled.id, files.keys().map(PathBuf::as_path).chain(environment.as_deref())).await?;
+        let paths = self.manager.native().native_paths(self, &scheduled.id, true);
+        let (held, status) = self.observe_schedule(&scheduled.id, files.keys().chain(&paths).map(PathBuf::as_path)).await?;
         let stale = held.keys().any(|path| !files.contains_key(path) && FileKind::of(path) == Some(FileKind::Environment));
         let changed = stale || files.iter().any(|(path, file)| held.get(path) != Some(&file.bytes));
         Ok(Change { service: scheduled.id.clone(), action: action(Start::Login, status.map(|status| status.is_armed()), changed, files), upload: None, readiness: None })
     }
 
     pub async fn plan_schedule_removal(&self, id: ServiceId) -> Result<Change, ServiceError> {
-        let paths = match self.manager {
-            Manager::Launchd => BTreeSet::from([self.unit_path(&id, Start::Login)]),
-            Manager::Systemd => systemd::timer_paths(self, &id).into_iter().chain([self.environment_path(&id)]).collect(),
-        };
+        let paths = BTreeSet::from_iter(self.manager.native().native_paths(self, &id, true));
         let (held, status) = self.observe_schedule(&id, paths.iter().map(PathBuf::as_path)).await?;
         let present = !held.is_empty() || status.is_some_and(|status| status.active || status.enabled == Some(true) || status.last_run != ProcessState::NotLoaded);
         Ok(Change { service: id, action: if present { Action::Remove(paths) } else { Action::Unchanged }, upload: None, readiness: None })
     }
 
-    pub async fn schedule_status(&self, scope: Scope, name: &str) -> Result<Option<ScheduleStatus>, ServiceError> {
-        match self.manager {
-            Manager::Launchd => {
-                let last_run = self.status(scope, name).await?.process;
-                Ok(Some(ScheduleStatus { active: last_run != ProcessState::NotLoaded, last_run, ..ScheduleStatus::default() }))
-            }
-            Manager::Systemd => systemd::manager::schedule(self, scope, name).await,
-        }
-    }
+    pub async fn schedule_status(&self, scope: Scope, name: &str) -> Result<Option<ScheduleStatus>, ServiceError> { self.manager.native().schedule_status(self, scope, name).await }
 
     #[must_use]
     pub fn schedule_paths(&self, id: &ServiceId) -> Vec<PathBuf> {
-        match self.manager {
-            Manager::Launchd => vec![self.unit_path(id, Start::Login)],
-            Manager::Systemd => systemd::timer_paths(self, id).into(),
-        }
+        self.manager.native().native_paths(self, id, true).into_iter().filter(|path| FileKind::of(path) != Some(FileKind::Environment)).collect()
     }
 
     async fn observe_schedule(&self, id: &ServiceId, paths: impl IntoIterator<Item = &Path>) -> Result<(BTreeMap<PathBuf, Vec<u8>>, Option<ScheduleStatus>), ServiceError> {

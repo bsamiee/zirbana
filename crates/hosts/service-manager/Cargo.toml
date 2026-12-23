@@ -23,8 +23,9 @@ name = "host"
 path = "../../../tests/crates/hosts/service-manager/host/main.rs"
 
 [dependencies]
-croner.workspace = true
+async-trait.workspace = true
 backon.workspace = true
+croner.workspace = true
 derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["alloc"] }
 hmac-sha256.workspace = true

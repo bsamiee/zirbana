@@ -7,12 +7,11 @@ use petgraph::Direction;
 use petgraph::algo::{tarjan_scc, toposort};
 use petgraph::graphmap::DiGraphMap;
 
-use crate::errors::{Field, ServiceError};
-use crate::manager::{Manager, ServiceManager};
+use crate::errors::ServiceError;
+use crate::manager::ServiceManager;
 use crate::readiness::Readiness;
-use crate::service::{Attempts, File, FileKind, Limits, Restart, Scope, Service, ServiceId, Signal, Start, Stop, grouped};
+use crate::service::{File, FileKind, Restart, Scope, Service, ServiceId, Start, grouped};
 use crate::status::{ActiveState, Observation, ProcessState, ServiceStatus};
-use crate::{launchd, systemd};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -80,7 +79,7 @@ impl Plan {
     pub fn interrupted(&self) -> impl Iterator<Item = &Path> { self.interrupted.iter().map(PathBuf::as_path) }
 }
 
-struct Wanted<'service> {
+struct UnitSpec<'service> {
     service: &'service Service,
     files: BTreeMap<PathBuf, File>,
 }
@@ -90,9 +89,9 @@ struct Wanted<'service> {
 impl ServiceManager {
     pub fn plan(&self, prefix: &str, services: &[Service], observation: &Observation) -> Result<Plan, NEVec<ServiceError>> {
         let Observation { files: held, services: loaded, digests, offline, interrupted, .. } = observation;
-        let refused = services.iter().flat_map(|service| self.refused(service, observation));
+        let refused = services.iter().flat_map(|service| self.manager.native().refused(self, service, observation).into_iter().map(|(field, found)| self.unsupported(&service.id.name, field, found)));
         let duplicates = services.iter().map(|service| &service.id.name).duplicates().map(|name| ServiceError::Duplicate { service: name.clone() });
-        let (wanted, failed): (BTreeMap<_, _>, Vec<_>) = services.iter().map(|service| self.files(service).map(|files| (service.id.name.as_str(), Wanted { service, files }))).partition_result();
+        let (wanted, failed): (BTreeMap<_, _>, Vec<_>) = services.iter().map(|service| self.files(service).map(|files| (service.id.name.as_str(), UnitSpec { service, files }))).partition_result();
         NEVec::try_from_vec(refused.chain(failed).chain(duplicates).collect()).map_or(Ok(()), Err)?;
 
         let timers = self.timers(prefix, held);
@@ -109,7 +108,7 @@ impl ServiceManager {
             let before = changes.iter().filter_map(|change| loaded.get(&change.service).cloned().map(|status| (change.service.clone(), status))).collect();
             ServiceChange { name, changes, after, before }
         };
-        let ranked = wanted.into_iter().map(|(name, Wanted { service, files })| {
+        let ranked = wanted.into_iter().map(|(name, UnitSpec { service, files })| {
             let mut changes = removals.remove(name).unwrap_or_default();
             let cleared = changes.iter().any(|change| change.service == service.id);
             let status = loaded.get(&service.id).filter(|_| !cleared);
@@ -124,12 +123,7 @@ impl ServiceManager {
                 (None, Start::Boot | Start::Login, Some(false), Some(true)) if !differs => Action::Start(files),
                 (None, start, _, running) => action(start, running, differs, files),
             };
-            let waits = match (self.manager, &service.readiness) {
-                (Manager::Systemd, Some(Readiness::Check { runner, .. })) => runner.is_empty(),
-                (Manager::Systemd, _) => false,
-                (Manager::Launchd, _) => true,
-            };
-            let readiness = service.readiness.clone().filter(|_| waits).map(Box::new);
+            let readiness = service.readiness.as_ref().filter(|readiness| self.manager.native().waits_outside(readiness)).cloned().map(Box::new);
             let (upload, readiness) = match &action {
                 Action::Start(_) | Action::Restart(_) => (upload, readiness),
                 Action::Install(_) => (upload, None),
@@ -144,32 +138,6 @@ impl ServiceManager {
         Ok(Plan { stages: core::iter::once(retired).chain(stages).filter(|stage| !stage.is_empty()).collect(), interrupted: interrupted.clone() })
     }
 
-    fn refused(&self, service: &Service, observation: &Observation) -> impl Iterator<Item = ServiceError> {
-        let Service { working_directory, limits: Limits { memory, cpus, open_files }, after, attempts, readiness, stop: Stop { signal, .. }, .. } = service;
-        let stated = match self.manager {
-            Manager::Launchd => {
-                let guarded = working_directory.as_deref().filter(|folder| ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name))));
-                vec![
-                    guarded.map(|folder| (Field::WorkingDirectory, folder.display().to_string())),
-                    memory.map(|bytes| (Field::Memory, bytes.to_string())),
-                    cpus.map(|count| (Field::Cpus, count.to_string())),
-                    (!after.is_empty()).then(|| (Field::After, after.iter().join(", "))),
-                    match attempts {
-                        Attempts::Unlimited => None,
-                        Attempts::Count(count) => Some((Field::Attempts, count.to_string())),
-                    },
-                    matches!(readiness, Some(Readiness::Notify { .. })).then(|| (Field::Readiness, "notify".to_owned())),
-                    signal.filter(|signal| *signal != Signal::Term).map(|signal| (Field::StopSignal, format!("SIG{signal}"))),
-                ]
-            }
-            Manager::Systemd => {
-                let limit = observation.open_file_limit.filter(|_| service.id.scope == Scope::User);
-                vec![open_files.filter(|files| limit.is_some_and(|limit| u64::from(files.get()) > limit)).map(|files| (Field::OpenFiles, files.to_string()))]
-            }
-        };
-        stated.into_iter().flatten().map(|(field, found)| self.unsupported(&service.id.name, field, found))
-    }
-
     fn owner(&self, prefix: &str, path: &Path) -> Option<(ServiceId, FileKind)> {
         let name = path.file_stem()?.to_str()?;
         let parent = path.parent()?;
@@ -181,18 +149,13 @@ impl ServiceManager {
         held.iter()
             .filter_map(|(path, bytes)| {
                 let (id, kind) = self.owner(prefix, path)?;
-                let scheduled = match (self.manager, kind) {
-                    (Manager::Systemd, FileKind::Timer) => true,
-                    (Manager::Launchd, FileKind::PropertyList) => launchd::property_list::is_scheduled(bytes),
-                    _ => false,
-                };
-                scheduled.then(|| (id, path.clone()))
+                self.manager.native().is_schedule(kind, bytes).then(|| (id, path.clone()))
             })
             .collect()
     }
 
-    fn overrides(&self, Wanted { service, files }: &Wanted<'_>, loaded: &BTreeMap<ServiceId, ServiceStatus>, timers: &BTreeMap<ServiceId, PathBuf>) -> Option<NEVec<PathBuf>> {
-        let status = loaded.get(&service.id).filter(|_| self.manager == Manager::Systemd);
+    fn overrides(&self, UnitSpec { service, files }: &UnitSpec<'_>, loaded: &BTreeMap<ServiceId, ServiceStatus>, timers: &BTreeMap<ServiceId, PathBuf>) -> Option<NEVec<PathBuf>> {
+        let status = loaded.get(&service.id);
         let folder = format!("{}.service.d", service.id.name);
         let native = status.into_iter().flat_map(|status| {
             let drop_ins = status.drop_ins.iter().filter(|path| path.parent().and_then(Path::file_name).is_some_and(|name| name == folder.as_str())).cloned();
@@ -202,14 +165,10 @@ impl ServiceManager {
         NEVec::try_from_vec(native.chain(timers.get(&service.id).cloned()).unique().collect())
     }
 
-    fn removals(&self, prefix: &str, wanted: &BTreeMap<&str, Wanted<'_>>, observation: &Observation, kept: impl Fn(&ServiceId) -> bool) -> BTreeMap<String, Vec<Change>> {
+    fn removals(&self, prefix: &str, wanted: &BTreeMap<&str, UnitSpec<'_>>, observation: &Observation, kept: impl Fn(&ServiceId) -> bool) -> BTreeMap<String, Vec<Change>> {
         let filed = observation.files.keys().filter_map(|path| {
             let (id, kind) = self.owner(prefix, path)?;
-            let carries = match self.manager {
-                Manager::Systemd => matches!(kind, FileKind::Service | FileKind::Environment),
-                Manager::Launchd => kind == FileKind::PropertyList,
-            };
-            carries.then(|| (id, Some(path.clone())))
+            (kind != FileKind::Timer).then(|| (id, Some(path.clone())))
         });
         let listed = observation.services.keys().filter(|id| id.name.strip_prefix(prefix).is_some_and(is_label)).map(|id| (id.clone(), None));
         let present = grouped::<_, _, BTreeSet<PathBuf>>(filed.chain(listed));
@@ -217,19 +176,19 @@ impl ServiceManager {
             let own = wanted.get(id.name.as_str()).filter(|wanted| wanted.service.id.scope == id.scope);
             let stray = paths.into_iter().filter(|path| own.is_none_or(|owned| !owned.files.contains_key(path))).collect::<BTreeSet<_>>();
             (own.is_none() || !stray.is_empty()).then(|| {
-                let gone = stray.into_iter().chain((self.manager == Manager::Systemd).then(|| systemd::enabled_link(self, &id))).collect();
+                let gone = stray.into_iter().chain(self.manager.native().native_paths(self, &id, false)).collect();
                 (id.name.clone(), [Change { service: id, action: Action::Remove(gone), upload: None, readiness: None }])
             })
         }))
     }
 }
 
-fn dependencies<'service>(wanted: &BTreeMap<&'service str, Wanted<'service>>) -> Result<DiGraphMap<&'service str, ()>, ServiceError> {
+fn dependencies<'service>(wanted: &BTreeMap<&'service str, UnitSpec<'service>>) -> Result<DiGraphMap<&'service str, ()>, ServiceError> {
     let mut graph = DiGraphMap::new();
     wanted.keys().for_each(|&name| {
         graph.add_node(name);
     });
-    wanted.values().for_each(|Wanted { service, .. }| {
+    wanted.values().for_each(|UnitSpec { service, .. }| {
         service.after.iter().filter(|before| wanted.contains_key(before.as_str())).for_each(|before| {
             graph.add_edge(before.as_str(), service.id.name.as_str(), ());
         });

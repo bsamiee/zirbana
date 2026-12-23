@@ -29,7 +29,7 @@ use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_machine::files::WriteOptions;
 use zirbana_service_manager::plan::Change;
-use zirbana_service_manager::{Installed, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::{InstalledService, Manager, Schedule, ScheduledService, ServiceError, ServiceId, ServiceManager};
 
 use crate::application::image::evaluator;
 use crate::development::{guest, sessions};
@@ -57,7 +57,7 @@ pub struct Installation {
 pub struct EngineFiles {
     pub engines: BTreeMap<String, PathBuf>,
     pub current: Option<PathBuf>,
-    pub services: Vec<Installed>,
+    pub services: Vec<InstalledService>,
     pub logs: BTreeMap<String, u64>,
     pub log_limits: LogLimits,
 }
