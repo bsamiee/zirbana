@@ -25,4 +25,4 @@ fn orders(backend: SocketAddr) -> Result<Vec<u8>, RouteError> {
 - `traefik::runtime::LoadedConfiguration` decodes `Administration::configuration_url`. Traffic moves once `Routes::are_loaded` holds
 - `Routes::with_upstreams` moves every backend to another address and keeps its scheme, path and query
 - `traefik::configuration` holds the file's own types for routers, middlewares and services beyond a route
-- `certificates::Certificate::cover` takes the answer of `Administration::certificates_url` and names the longest valid certificate for each host
+- `traefik::certificates::Certificate::cover` takes the answer of `Administration::certificates_url` and names the longest valid certificate for each host

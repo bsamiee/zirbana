@@ -322,7 +322,7 @@ fn repository(error: &RepositoryError) -> ExitCode {
 
 const fn routes(error: &RouteError) -> ExitCode {
     match error {
-        RouteError::Encode(_) | RouteError::Rule(_) => ExitCode::Software,
+        RouteError::Encode(_) => ExitCode::Software,
         RouteError::Decode(_) => ExitCode::Protocol,
         _ => ExitCode::DataErr,
     }

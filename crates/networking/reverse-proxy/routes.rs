@@ -32,6 +32,4 @@ pub enum RouteError {
     Encode(#[from] toml::ser::Error),
     #[error("could not read a Traefik configuration as TOML")]
     Decode(#[from] toml::de::Error),
-    #[error("could not encode a Traefik rule")]
-    Rule(#[from] serde_json::Error),
 }

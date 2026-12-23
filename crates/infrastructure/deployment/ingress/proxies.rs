@@ -29,16 +29,13 @@ pub fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, NonZero
     Ok((flags.into_iter().flatten().collect(), http.render()?))
 }
 
-pub fn overwritable_buckets<'route>(buckets: impl IntoIterator<Item = (&'route Name, &'route str)>) -> Result<Http, RouteError> {
-    let routers = buckets
-        .into_iter()
-        .map(|(front, bucket)| {
-            let front = front.to_string();
-            let router = Router { entry_points: BTreeSet::from([front.clone()]), rule: segment_rule(&format!("/{bucket}"))?, priority: 3, service: front.clone(), ..Router::default() };
-            Ok((format!("{front}{BUCKET}{bucket}"), router))
-        })
-        .collect::<Result<_, RouteError>>()?;
-    Ok(Http { routers, ..Http::default() })
+pub fn overwritable_buckets<'route>(buckets: impl IntoIterator<Item = (&'route Name, &'route str)>) -> Http {
+    let routers = buckets.into_iter().map(|(front, bucket)| {
+        let front = front.to_string();
+        let router = Router { entry_points: BTreeSet::from([front.clone()]), rule: segment_rule(&format!("/{bucket}")), priority: 3, service: front.clone(), ..Router::default() };
+        (format!("{front}{BUCKET}{bucket}"), router)
+    });
+    Http { routers: routers.collect(), ..Http::default() }
 }
 
 #[must_use]

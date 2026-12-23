@@ -172,7 +172,7 @@ pub(crate) async fn review(
         ShareRequests::Traefik(unlocked) => {
             let proxy = container(project, instance, None)?;
             let held = read_file(docker, &proxy, BUCKETS).await.map_err(DriverError::from)?;
-            let wanted = overwritable_buckets(unlocked.iter().map(|(front, spelling)| (front, spelling.as_str()))).map_err(DriverError::from)?;
+            let wanted = overwritable_buckets(unlocked.iter().map(|(front, spelling)| (front, spelling.as_str())));
             let rendered = wanted.render().map_err(DriverError::from)?;
             let update = match held.as_deref() != Some(rendered.as_slice()) {
                 true => Some(rendered),

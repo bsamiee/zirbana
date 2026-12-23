@@ -10,8 +10,8 @@ use super::Failure;
 #[test]
 fn removing_a_bucket_exemption_waits_for_the_file_provider_to_drop_its_route() -> Result<(), Failure> {
     let front = Name::try_new("object-storage")?;
-    let media = overwritable_buckets([(&front, "media")])?;
-    let empty = overwritable_buckets([])?;
+    let media = overwritable_buckets([(&front, "media")]);
+    let empty = overwritable_buckets([]);
     assert!(empty.render()?.is_empty(), "an absent configuration leaves no router");
 
     let active = |status, listener, service: &str, middlewares: &[&str]| {

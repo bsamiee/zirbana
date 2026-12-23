@@ -8,6 +8,7 @@ use crate::routes::{Listener, Route, RouteError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod certificates;
 pub mod configuration;
 pub mod runtime;
 
@@ -52,15 +53,15 @@ impl Routes {
             (!path.contains('?')).ok_or_else(|| RouteError::Query { host: host.to_owned(), path: path.to_owned() })?;
             let scope = match path {
                 "/" => String::new(),
-                path if path.ends_with('/') => format!(" && PathPrefix({})", literal(path)?),
-                path => format!(" && ({})", segment_rule(path)?),
+                path if path.ends_with('/') => format!(" && PathPrefix({})", literal(path)),
+                path => format!(" && ({})", segment_rule(path)),
             };
             let id = format!("{}{}", router_prefix(entry_point, host), hex::encode(hmac_sha256::Hash::hash(path.as_bytes())));
             let limit = response_timeout.and_then(|timeout| i64::try_from(timeout.as_nanos()).ok()).map(|nanos| format!("{nanos}ns"));
             let transport = format!("response-{}", limit.as_deref().unwrap_or("unlimited"));
             let rule = Router {
                 entry_points: BTreeSet::from([entry_point.to_owned()]),
-                rule: format!("Host({}){scope}", literal(host)?),
+                rule: format!("Host({}){scope}", literal(host)),
                 priority: path.len(),
                 service: id.clone(),
                 middlewares: Vec::new(),

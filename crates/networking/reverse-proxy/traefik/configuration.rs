@@ -2,6 +2,7 @@ use core::net::{IpAddr, SocketAddr};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use url::{Host, Url};
 
 use crate::routes::RouteError;
@@ -105,9 +106,10 @@ impl Http {
     pub fn render(&self) -> Result<Vec<u8>, RouteError> { Ok(toml::to_string(&Document { http: (*self != Self::default()).then_some(self) })?.into_bytes()) }
 }
 
-pub(super) fn literal(value: &str) -> Result<String, RouteError> { Ok(serde_json::to_string(value)?.replace('{', r"\u007b").replace('}', r"\u007d")) }
+pub(super) fn literal(value: &str) -> String { Value::from(value).to_string().replace('{', r"\u007b").replace('}', r"\u007d") }
 
-pub fn segment_rule(path: &str) -> Result<String, RouteError> { Ok(format!("Path({}) || PathPrefix({})", literal(path)?, literal(&format!("{path}/"))?)) }
+#[must_use]
+pub fn segment_rule(path: &str) -> String { format!("Path({}) || PathPrefix({})", literal(path), literal(&format!("{path}/"))) }
 
 // --- [UPSTREAMS]
 

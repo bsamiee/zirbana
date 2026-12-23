@@ -1,4 +1,3 @@
-pub mod certificates;
 mod routes;
 pub mod traefik;
 
