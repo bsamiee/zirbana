@@ -11,7 +11,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use tokio::time::{sleep, timeout};
-use zirbana::service::ServiceKind;
+use zirbana::service::{Part, ServiceKind};
 use zirbana_deployment::DriverError;
 use zirbana_deployment::record::Instance;
 use zirbana_docker::DockerError;
@@ -20,7 +20,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::hazards::HazardKind;
 
 use super::server::{login, sqlstate};
-use crate::support::services::{LocalServices, credential, driver, endpoints};
+use crate::support::services::{LocalServices, credential, driver, endpoints, shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -62,12 +62,12 @@ async fn ended(admin: &mut PgConnection, pid: i32) -> Result<(), Box<dyn Error>>
 #[tokio::test]
 async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-grants").await?;
-    let sql = case.host.root.join("sql");
-    fs_err::create_dir(&sql)?;
+    let sql = case.host.root.join("portfolio/sql");
+    fs_err::create_dir_all(&sql)?;
     fs_err::write(sql.join("note.sql"), "CREATE TABLE note (body text NOT NULL);")?;
     fs_err::write(sql.join("item.sql"), "CREATE TABLE item (id bigserial PRIMARY KEY, name text); CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';")?;
     fs_err::write(sql.join("README.md"), "not a SQL declaration")?;
-    let both = async |allow: &[&str]| case.apply(json!({"portfolio": portfolio(allow), "shop": shop()}), json!({})).await;
+    let both = async |allow: &[&str]| case.apply(json!({"portfolio": portfolio(allow), "shop": shop()}), shared(Part::Postgres, &[])).await;
     both(&[]).await?;
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;
@@ -77,7 +77,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let mut admin = login(address.server, "postgres", address.password, "postgres").await?;
     let basis = "SELECT datname::text, oid::text, pg_get_userbyid(datdba)::text FROM pg_database WHERE datname IN ('portfolio_db','shop_db') ORDER BY datname";
     let databases = sqlx::query_as::<_, (String, String, String)>(basis).fetch_all(&mut admin).await?;
-    assert_matches!(&databases[..], [(portfolio, _, owner), (shop, _, shop_owner)] if portfolio == PORTFOLIO && owner == "portfolio_db_owner" && shop == SHOP && shop_owner == SHOP);
+    assert_matches!(databases.as_slice(), [(portfolio, _, owner), (shop, _, shop_owner)] if portfolio == PORTFOLIO && owner == "portfolio_db_owner" && shop == SHOP && shop_owner == SHOP);
     let roles = "SELECT rolname::text, oid::text, rolpassword FROM pg_authid WHERE rolname IN ('portfolio_db','portfolio_db_read','portfolio_db_owner','shop_db','shop_db_read') ORDER BY rolname";
     let authority = sqlx::query_as::<_, (String, String, String)>(roles).fetch_all(&mut admin).await?;
     assert_eq!(authority.len(), 5);
@@ -141,31 +141,31 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
         let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut client).await?;
         Ok::<_, sqlx::Error>((client, pid))
     };
-    let mut pooled = timeout(Duration::from_secs(20), stream::iter(0..limit - direct).then(async |_| open(pooler, "BEGIN").await).try_collect::<Vec<_>>()).await??;
-    pooled.extend(stream::iter(0..direct).then(async |_| open(address.server, "SELECT 1").await).try_collect::<Vec<_>>().await?);
+    let mut sessions = timeout(Duration::from_secs(20), stream::iter(0..limit - direct).then(async |_| open(pooler, "BEGIN").await).try_collect::<Vec<_>>()).await??;
+    sessions.extend(stream::iter(0..direct).then(async |_| open(address.server, "SELECT 1").await).try_collect::<Vec<_>>().await?);
     let past = sqlstate(login(address.server, SHOP, key, SHOP).await)?;
     let watched = "SELECT pid FROM pg_stat_activity WHERE usename = 'shop_db'";
     let active = sqlx::query_scalar::<_, i32>(watched).fetch_all(&mut admin).await?.into_iter().collect::<BTreeSet<_>>();
-    assert_eq!((active, past.as_deref()), (pooled.iter().map(|(_, pid)| *pid).collect(), Some("53300")));
-    let (closed, closed_pid) = pooled.pop().ok_or("no direct connection to release")?;
+    assert_eq!((active, past.as_deref()), (sessions.iter().map(|(_, pid)| *pid).collect(), Some("53300")));
+    let (closed, closed_pid) = sessions.pop().ok_or("no direct connection to release")?;
     closed.close().await?;
     ended(&mut admin, closed_pid).await?;
     let mut replacement = login(address.server, SHOP, key, SHOP).await?;
     assert_eq!(sqlx::query_scalar::<_, i32>("SELECT amount FROM sale").fetch_one(&mut replacement).await?, 19);
-    stream::iter(pooled.into_iter().map(|(client, _)| client).chain([replacement])).then(async |session| session.close().await).try_collect::<()>().await?;
+    stream::iter(sessions.into_iter().map(|(client, _)| client).chain([replacement])).then(async |session| session.close().await).try_collect::<()>().await?;
 
     let mut previous = login(address.server, PORTFOLIO, secret, PORTFOLIO).await?;
     let previous_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut previous).await?;
-    case.apply(json!({"shop": shop()}), json!({})).await?;
+    case.apply(json!({"shop": shop()}), shared(Part::Postgres, &[])).await?;
     let retired_pool = sqlstate(login(pooler, PORTFOLIO, secret, PORTFOLIO).await)?;
     let retired_direct = sqlstate(login(address.server, PORTFOLIO, secret, PORTFOLIO).await)?;
     assert_eq!((retired_pool.as_deref(), retired_direct.as_deref()), (Some("08P01"), Some("28P01")));
     ended(&mut admin, previous_pid).await?;
     assert_eq!(sqlx::query_as::<_, (String, String, String)>(basis).fetch_all(&mut admin).await?, databases);
     both(&[]).await?;
-    let mut runtime = login(pooler, PORTFOLIO, secret, PORTFOLIO).await?;
-    assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM note").fetch_one(&mut runtime).await?, "kept");
-    runtime.close().await?;
+    let mut returned = login(pooler, PORTFOLIO, secret, PORTFOLIO).await?;
+    assert_eq!(sqlx::query_scalar::<_, String>("SELECT body FROM note").fetch_one(&mut returned).await?, "kept");
+    returned.close().await?;
     sqlx::query("ALTER ROLE portfolio_db PASSWORD 'different from the recorded credential'").execute(&mut admin).await?;
     assert_eq!(sqlstate(login(address.server, PORTFOLIO, secret, PORTFOLIO).await)?.as_deref(), Some("28P01"));
     both(&[]).await?;
@@ -202,11 +202,11 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
 #[tokio::test]
 async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the_repaired_structure() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-folder").await?;
-    let sql = case.host.root.join("sql");
-    fs_err::create_dir(&sql)?;
+    let sql = case.host.root.join("blog/sql");
+    fs_err::create_dir_all(&sql)?;
     fs_err::write(sql.join("half.sql"), "CREATE TABLE half (x int);")?;
     fs_err::write(sql.join("wrong.sql"), "CREATE TABLE unresolvable (x nonexistent_type);")?;
-    let blog = async || case.apply(json!({"blog": {"db": {"postgres": {"extensions": ["postgis"], "structure": {"folder": "sql"}}}}}), json!({})).await;
+    let blog = async || case.apply(json!({"blog": {"db": {"postgres": {"extensions": ["postgis"], "structure": {"folder": "sql"}}}}}), shared(Part::Postgres, &[])).await;
     let failed = driver(blog().await);
     assert_matches!(
         failed.as_ref().map(NEVec::split_first),

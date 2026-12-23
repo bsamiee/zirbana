@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::names::Name;
 use zirbana::project::Project as Definition;
-use zirbana::service::ServiceKind;
+use zirbana::service::{Part, ServiceKind};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::ownership::checkout;
@@ -17,7 +17,7 @@ use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::{Instance, Record};
 use zirbana_deployment::{DeploymentError, DriverError, rollout};
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_placement::catalog::Generated;
+use zirbana_placement::catalog::{Generated, Member, instance};
 use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
 
@@ -67,29 +67,34 @@ impl LocalServices {
     pub(crate) async fn stored(&self, category: ServiceKind) -> io::Result<Instance> {
         let store = EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name });
         let mut record = zirbana_state::file::read::<Record>(&store, &self.backend).await.map_err(io::Error::other)?;
-        let name = zirbana_placement::catalog::instance(category);
+        let name = instance(category);
         record.instances.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
     }
 
-    pub(crate) fn container(&self, category: ServiceKind) -> String { self.project.container_name(zirbana_placement::catalog::instance(category)) }
+    pub(crate) fn container(&self, category: ServiceKind) -> String { self.project.container_name(instance(category)) }
 
     pub(crate) async fn closed(self) -> io::Result<()> { self.cleanup.closed().await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn recorded_port(instance: &Instance, port: NonZero<u16>) -> io::Result<NonZero<u16>> {
-    instance.ports.get(&port).copied().ok_or_else(|| io::Error::other(format!("no loopback port recorded for {port}")))
+pub(crate) fn shared(part: Part, members: &[Member]) -> Value {
+    let members = members.iter().map(ToString::to_string).collect::<Vec<_>>();
+    json!({"members": members, "instances": [{"part": part, "id": format!("instance:{}", instance(part.into()))}]})
 }
 
-pub(crate) fn secret(instance: &Instance, word: Generated) -> io::Result<&SecretString> { instance.secrets.get(&word).ok_or_else(|| io::Error::other(format!("no {word} recorded"))) }
-
-pub(crate) fn credential<'record>(instance: &'record Instance, share: &str, word: Generated) -> io::Result<&'record SecretString> {
-    instance.share_secret(share, word).ok_or_else(|| io::Error::other(format!("no {word} recorded for {share}")))
+pub(crate) fn recorded_port(held: &Instance, port: NonZero<u16>) -> io::Result<NonZero<u16>> {
+    held.ports.get(&port).copied().ok_or_else(|| io::Error::other(format!("no loopback port recorded for {port}")))
 }
 
-pub(crate) fn endpoints(instance: &Instance) -> io::Result<Endpoints<'_>> {
-    Ok(Endpoints { server: recorded_port(instance, PORT)?, pooler: Some(recorded_port(instance, POOLER_PORT)?), password: secret(instance, Generated::Password)?, .. })
+pub(crate) fn secret(held: &Instance, word: Generated) -> io::Result<&SecretString> { held.secrets.get(&word).ok_or_else(|| io::Error::other(format!("no {word} recorded"))) }
+
+pub(crate) fn credential<'record>(held: &'record Instance, share: &str, word: Generated) -> io::Result<&'record SecretString> {
+    held.share_secret(share, word).ok_or_else(|| io::Error::other(format!("no {word} recorded for {share}")))
+}
+
+pub(crate) fn endpoints(held: &Instance) -> io::Result<Endpoints<'_>> {
+    Ok(Endpoints { server: recorded_port(held, PORT)?, pooler: Some(recorded_port(held, POOLER_PORT)?), password: secret(held, Generated::Password)?, .. })
 }
 
 pub(crate) fn driver(outcome: Result<(), Box<dyn Error>>) -> Option<NEVec<DriverError>> {

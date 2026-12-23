@@ -64,8 +64,8 @@ fn reconcile((docker, scope): (Docker, Scope)) {
                     };
                     Docker::connect(host)
                 };
-                let docker = timeout(DEADLINE, connect).await?.map_err(io::Error::other)?;
-                released(&docker, &scope).await
+                let reconnected = timeout(DEADLINE, connect).await?.map_err(io::Error::other)?;
+                released(&reconnected, &scope).await
             })
         })
         .and_then(|worker| worker.join().map_err(|_| io::Error::other("host fixture cleanup thread terminated")))
@@ -107,9 +107,9 @@ async fn released(docker: &Docker, scope: &Scope) -> io::Result<()> {
                 async {
                     match images {
                         Some(prefix) => {
-                            let filters = Some([("reference".to_owned(), vec![format!("{prefix}*")])].into());
-                            listed(docker.api().list_images(Some(ListImagesOptions { filters, ..ListImagesOptions::default() })), |images| {
-                                images.into_iter().flat_map(|image| image.repo_tags).filter(|tag| tag.starts_with(prefix)).collect()
+                            let references = Some([("reference".to_owned(), vec![format!("{prefix}*")])].into());
+                            listed(docker.api().list_images(Some(ListImagesOptions { filters: references, ..ListImagesOptions::default() })), |held| {
+                                held.into_iter().flat_map(|image| image.repo_tags).filter(|tag| tag.starts_with(prefix)).collect()
                             })
                             .await
                         }
@@ -124,10 +124,7 @@ async fn released(docker: &Docker, scope: &Scope) -> io::Result<()> {
             Scope::Labelled { label, value, .. } => docker.volume(name).await?.is_some_and(|volume| labelled(Some(&volume.labels), *label) == Some(value.as_str())),
             Scope::Named(_) => true,
         };
-        match owned {
-            true => missing_ok(docker.api().remove_volume(name, None::<RemoveVolumeOptions>).await),
-            false => Ok(()),
-        }
+        if owned { missing_ok(docker.api().remove_volume(name, None::<RemoveVolumeOptions>).await) } else { Ok(()) }
     };
     let image_options = RemoveImageOptions { noprune: true, ..RemoveImageOptions::default() };
     let (networks, volumes, images) = tokio::join!(

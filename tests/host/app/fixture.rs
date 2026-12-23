@@ -92,10 +92,8 @@ pub(super) async fn native(arguments: &[&str]) -> io::Result<String> { String::f
 
 pub(super) async fn native_output(arguments: &[&str]) -> io::Result<Output> {
     let output = Command::new("docker").args(arguments).env_remove("DOCKER_CONTEXT").env("DOCKER_HOST", docker_host()?).stdin(Stdio::null()).kill_on_drop(true).output().await?;
-    match output.status.success() {
-        true => Ok(output),
-        false => Err(io::Error::other(format!("docker {arguments:?} exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr)))),
-    }
+    output.status.success().ok_or_else(|| io::Error::other(format!("docker {arguments:?} exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
+    Ok(output)
 }
 
 pub(super) fn id(container: &ContainerInspectResponse) -> Result<&str, io::Error> {

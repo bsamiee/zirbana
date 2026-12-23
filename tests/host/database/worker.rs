@@ -145,6 +145,7 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
     let published = [(binding.clone(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) }]))].into();
     let project = Project::new(NAMESPACE, name.clone());
     let body = ContainerCreateBody {
+        cmd: Some(["postgres", "-c", "listen_addresses=*"].map(str::to_owned).into()),
         env: Some(vec![format!("POSTGRES_PASSWORD={PASSWORD}")]),
         host_config: Some(HostConfig { port_bindings: Some(published), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
@@ -158,7 +159,7 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
         .network_settings
         .and_then(|settings| settings.ports)
         .and_then(|mut ports| ports.remove(&binding).flatten())
-        .and_then(|bindings| bindings.into_iter().find_map(|binding| binding.host_port))
+        .and_then(|bindings| bindings.into_iter().find_map(|bound| bound.host_port))
         .ok_or_else(|| io::Error::other(format!("Docker published no port for {binding}")))?
         .parse()?;
     let server = Served { container: name, port };
@@ -272,12 +273,13 @@ async fn a_lapsed_lease_no_other_delivery_took_completes_nothing_in_its_callers_
         assert_eq!(replayed, id);
         assert_ne!(retry, delivery);
         let settle = async |amount, commit| {
-            let mut attempt = media.begin().await?;
-            Schema::default().complete(&mut *attempt, &id, &retry).await?;
-            sqlx::query("INSERT INTO charge VALUES ($1)").bind(amount).execute(&mut *attempt).await?;
-            match commit {
-                true => attempt.commit().await?,
-                false => attempt.rollback().await?,
+            let mut settling = media.begin().await?;
+            Schema::default().complete(&mut *settling, &id, &retry).await?;
+            sqlx::query("INSERT INTO charge VALUES ($1)").bind(amount).execute(&mut *settling).await?;
+            if commit {
+                settling.commit().await?
+            } else {
+                settling.rollback().await?
             }
             Ok::<(), Failed>(())
         };
@@ -329,7 +331,7 @@ async fn one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_
 async fn handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal(server: &Served) -> Result<(), Failed> {
     const SIBLINGS: usize = 50;
     stored(server, "held", async |pool| {
-        let sends = store(&pool);
+        let sends = store(pool);
         let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig { lease: const { PositiveDuration::new(Duration::from_secs(8)).unwrap() }, ..WorkerConfig::default() });
         stream::iter((0..=SIBLINGS).map(Ok))
             .try_for_each(async |index| {
@@ -346,10 +348,10 @@ async fn handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal(se
         let polled = cancelled(time::timeout(Duration::from_secs(16), queue.poll(NONE)).await??);
         let after = sqlx::query_as::<_, (String, String, String)>(deadlines).bind(&holder.lease.id).fetch_all(pool).await?;
         stepping.rollback().await?;
-        assert_eq!(polled, Some((holder.lease.id.clone(), CancellationReason::Lost)));
-        assert_eq!((before.len(), after.len()), (SIBLINGS, SIBLINGS));
+        assert_eq!(polled, Some((holder.lease.id.clone(), CancellationReason::Lost)), "the held lease alone is lost");
+        assert_eq!((before.len(), after.len()), (SIBLINGS, SIBLINGS), "every sibling keeps a live lease");
         assert!(
-            before.iter().zip(&after).all(|((id, delivery, initial), (renewed, held, deadline))| id == renewed && delivery == held && deadline > initial),
+            before.iter().zip(&after).all(|((id, delivery, initial), (renewed, kept, deadline))| id == renewed && delivery == kept && deadline > initial),
             "each sibling renewed its original delivery"
         );
         Ok(())
@@ -359,7 +361,7 @@ async fn handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal(se
 
 async fn completion_whose_row_another_transaction_holds_lets_other_work_go_out(server: &Served) -> Result<(), Failed> {
     stored(server, "busy", async |pool| {
-        let sends = store(&pool);
+        let sends = store(pool);
         let queue = sends.queue(UPLOADS.name.to_owned(), WorkerConfig::default());
         Schema::default().send(pool, "uploads", &decoded(r#"{"payload":{"n":1}}"#)?).await?;
         let held = work(&queue).await?;
@@ -368,21 +370,21 @@ async fn completion_whose_row_another_transaction_holds_lets_other_work_go_out(s
         let mut completing = core::pin::pin!(completed(&queue, &held, Outcome::Completed));
         let sibling = Schema::default().send(pool, "uploads", &decoded(r#"{"payload":{"n":2}}"#)?).await?;
         let handed = tokio::select! {
-            result = &mut completing => panic!("completion returned while its transaction held the row: {result:?}"),
+            result = &mut completing => return Err(io::Error::other(format!("completion returned while its transaction held the row: {result:?}")).into()),
             handed = time::timeout(Duration::from_secs(20), work(&queue)) => handed??,
         };
         let state = "SELECT state::text FROM jobs.job WHERE id = $1::uuid";
-        assert_eq!(handed.lease.id, sibling);
+        assert_eq!(handed.lease.id, sibling, "the sibling goes out");
         tokio::select! {
-            result = &mut completing => panic!("completion returned while its sibling settled separately: {result:?}"),
+            result = &mut completing => return Err(io::Error::other(format!("completion returned while its sibling settled separately: {result:?}")).into()),
             result = time::timeout(Duration::from_secs(5), completed(&queue, &handed, Outcome::Completed)) => result??,
         }
         let waiting = sqlx::query_scalar::<_, String>(state).bind(&held.lease.id).fetch_one(pool).await?;
         let done = sqlx::query_scalar::<_, String>(state).bind(&handed.lease.id).fetch_one(pool).await?;
-        assert_eq!((waiting.as_str(), done.as_str()), ("waiting", "done"));
+        assert_eq!((waiting.as_str(), done.as_str()), ("waiting", "done"), "the held completion waits alone");
         stepping.rollback().await?;
         completing.await?;
-        assert_eq!(sqlx::query_scalar::<_, String>(state).bind(&held.lease.id).fetch_one(pool).await?, "done");
+        assert_eq!(sqlx::query_scalar::<_, String>(state).bind(&held.lease.id).fetch_one(pool).await?, "done", "the completion follows the rollback");
         Ok(())
     })
     .await
@@ -390,7 +392,7 @@ async fn completion_whose_row_another_transaction_holds_lets_other_work_go_out(s
 
 async fn a_poll_leases_only_its_slots_and_hands_them_in_visibility_order(server: &Served) -> Result<(), Failed> {
     stored(server, "lease-order", async |pool| {
-        let queue = store(&pool).queue(UPLOADS.name.to_owned(), WorkerConfig::default());
+        let queue = store(pool).queue(UPLOADS.name.to_owned(), WorkerConfig::default());
         sqlx::query("SELECT count(jobs.send('uploads', json_build_object('n', g))) FROM generate_series(1, 5) g").execute(pool).await?;
         let reversed = "UPDATE jobs.job j SET visible_at = clock_timestamp() - interval '1 min' + s.n * interval '1 s' \
              FROM (SELECT id, row_number() OVER (ORDER BY message->>'n' DESC) AS n FROM jobs.job) s WHERE j.id = s.id";
@@ -421,7 +423,7 @@ async fn a_poll_leases_only_its_slots_and_hands_them_in_visibility_order(server:
 
 #[tokio::test]
 async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(), Failed> {
-    on("wake", async |server| {
+    Box::pin(on("wake", async |server| {
         let (api, media) = pair(server, 20).await?;
         let [source, target] = [&api, &media].map(|pool| PgConnectOptions::clone(&pool.connect_options()));
         let config = WorkerConfig { poll_interval: const { PositiveDuration::new(Duration::from_hours(1)).unwrap() }, ..WorkerConfig::default() };
@@ -451,7 +453,7 @@ async fn a_send_wakes_the_relay_and_the_workers_of_its_queue_alone() -> Result<(
         let snapshot = Schema::default().statistics(&media).await?;
         assert_matches!(snapshot.queues.as_slice(), [queue] if queue.name == UPLOADS.name && (queue.ready, queue.leased, queue.oldest_ready) == (0, 0, None));
         Ok(())
-    })
+    }))
     .await
 }
 
@@ -629,7 +631,8 @@ async fn a_wait_and_a_signal_of_one_name_serialize_and_an_early_signal_is_kept()
             waiting.commit().await?;
             Ok::<_, Failed>(())
         };
-        let (woken, ()) = tokio::try_join!(emission, releasing)?;
+        let (woken, released) = tokio::join!(emission, releasing);
+        let ((), woken) = (released?, woken?);
         let visible = count(&media, "SELECT count(*) FROM jobs.job WHERE visible_at <= clock_timestamp() AND delivery IS NULL").await?;
         let (_, again) = leased(&media, "uploads", "1 min").await?;
         let replayed = answered(&media, FIRST, &id, &again).await?;
@@ -763,7 +766,7 @@ async fn task_renews_a_lease_past_a_renewal_its_lock_wait_ended_and_keeps_its_de
 
 async fn schedule_copies_enqueue_each_slot_once_and_a_queue_stored_elsewhere_is_refused_at_its_lease(server: &Served) -> Result<(), Failed> {
     let slots = stored(server, "schedule", async |pool| {
-        let database = store(&pool);
+        let database = store(pool);
         let config = WorkerConfig { schedule: Some("0 3 * * *".parse()?), ..WorkerConfig::default() };
         let (first, copy) = (database.queue(UPLOADS.name.to_owned(), config.clone()), database.queue(UPLOADS.name.to_owned(), config));
         let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
@@ -859,7 +862,7 @@ async fn a_record_whose_lease_lapses_goes_to_another_replica_under_a_fresh_deliv
 
 #[tokio::test]
 async fn a_stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_reports_the_gap() -> Result<(), Failed> {
-    streamed("stream-trim", async |events| {
+    Box::pin(streamed("stream-trim", async |events| {
         let reader = feed(events);
         let first = work(&reader).await?;
         let location = QueueLocation::Local { retention: ACTIVITY.retention, senders: Vec::new() };
@@ -883,7 +886,7 @@ async fn a_stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_rep
         assert_eq!(work(&reader).await?.position, Some(20));
         assert_eq!(count(events, "SELECT dropped_records FROM jobs.consumer_group").await?, 19, "the group's next read reports the records it never read");
         Ok(())
-    })
+    }))
     .await
 }
 
@@ -972,7 +975,7 @@ async fn a_listening_worker_sleeps_until_the_next_job_is_due() -> Result<(), Fai
 
 #[tokio::test]
 async fn a_queue_defined_after_its_messages_receives_them_at_once() -> Result<(), Failed> {
-    on("late-queue", async |server| {
+    Box::pin(on("late-queue", async |server| {
         let api = server.database("late_api", &[], &[(UPLOADS.name, "media", None)]).await?;
         let media = server.database("late_media", &[TRANSCODED], &[]).await?;
         sqlx::query("SELECT jobs.send('uploads', '{\"n\":1}')").execute(&api).await?;
@@ -996,7 +999,7 @@ async fn a_queue_defined_after_its_messages_receives_them_at_once() -> Result<()
         let (relayed, received) = tokio::join!(source.run(&targets, shutdown.clone()), defining);
         relayed?;
         received
-    })
+    }))
     .await
 }
 
@@ -1057,7 +1060,7 @@ async fn worker_contracts_share_postgresql_with_separate_databases() -> Result<(
 
     on("contracts", async |server| {
         let shared = Case::ALL.iter().map(|&case| {
-            let trial = stored(server, case.name(), async move |pool| Ok(case.run(&Queued { pool, database: store(&pool) }).await?));
+            let trial = stored(server, case.name(), async move |pool| Ok(case.run(&Queued { pool, database: store(pool) }).await?));
             (case.name(), trial.boxed_local())
         });
         let native = [

@@ -118,7 +118,7 @@ createServer(async ({ url }, response) => {
 
     let mut session = session(home.path()).await?;
     let diagnostics = home.path().join("up.stderr");
-    let mut up = run(&["up"]).stdout(Stdio::piped()).stderr(std::fs::File::create(&diagnostics)?).spawn()?;
+    let mut up = run(&["up"]).stdout(Stdio::piped()).stderr(fs_err::File::create(&diagnostics)?.into_parts().0).spawn()?;
     let outcome = async {
         let mut lines = BufReader::new(up.stdout.take().ok_or("up has no stdout")?).lines();
         let ready = format!("process `web` of `app:portfolio` ready at 127.0.0.1:{port} (");
@@ -183,7 +183,7 @@ process.exitCode = 23;
         .await??;
         assert_eq!(output.status.code(), Some(23), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(output.stderr, b"portfolio command reached");
-        let [direct, pool, reader, setting] = serde_json::from_slice::<[String; 4]>(&output.stdout)?;
+        let [direct, pool, reader, setting] = zirbana::decoding::read::<[String; 4]>(&output.stdout)?;
         assert_eq!(setting, "notice");
         let addresses = [&direct, &pool, &reader].map(|value| Url::parse(value));
         let [direct_address, pool_address, read_address] = addresses;
@@ -194,11 +194,12 @@ process.exitCode = 23;
         assert_ne!(direct_address.port(), pool_address.port());
 
         timeout(Duration::from_mins(1), async {
-            let (mut writer, mut transaction, mut read) = tokio::try_join!(PgConnection::connect(&direct), PgConnection::connect(&pool), PgConnection::connect(&reader))?;
+            let (writer, transaction, read) = tokio::join!(PgConnection::connect(&direct), PgConnection::connect(&pool), PgConnection::connect(&reader));
+            let (mut writer, mut transaction, mut read) = (writer?, transaction?, read?);
             sqlx::raw_sql("CREATE TABLE portfolio_probe (value text NOT NULL); INSERT INTO portfolio_probe VALUES ('indigo')").execute(&mut writer).await?;
             let read_back = async |client: &mut PgConnection| sqlx::query_as::<_, (String, String)>("SELECT current_user::text, value FROM portfolio_probe").fetch_one(client).await;
-            let (direct_row, pooled_row, reader_row) = tokio::try_join!(read_back(&mut writer), read_back(&mut transaction), read_back(&mut read))?;
-            let actual = [direct_row, pooled_row, reader_row];
+            let (direct_row, pooled_row, reader_row) = tokio::join!(read_back(&mut writer), read_back(&mut transaction), read_back(&mut read));
+            let actual = [direct_row?, pooled_row?, reader_row?];
             assert_eq!(
                 actual.each_ref().map(|(role, value)| (role.as_str(), value.as_str())),
                 [("portfolio_db", "indigo"), ("portfolio_db", "indigo"), ("portfolio_db_read", "indigo")],
@@ -234,7 +235,7 @@ process.exitCode = 23;
     };
     drop(up);
     let released = async {
-        let ids = outcome.as_ref().map(|ids| ids.to_vec()).unwrap_or_default();
+        let ids = outcome.as_ref().map_or_default(Vec::clone);
         removed(&docker, ids).await?;
         let ended = timeout(Duration::from_secs(30), session.wait()).await??;
         let (containers, networks, volumes) =
@@ -247,9 +248,9 @@ process.exitCode = 23;
     let diagnostic = || fs_err::read_to_string(&diagnostics).unwrap_or_else(|source| source.to_string());
     outcome.map_err(|source| format!("{source}\nup termination: {interrupted:?}\nreap: {reaped:?}\nstderr: {}", diagnostic()))?;
     assert!(interrupted?.success(), "up should exit successfully on SIGINT: {}", diagnostic());
-    let (ended, containers, networks, volumes) = released?;
+    let (ended, left, networks, volumes) = released?;
     assert!(ended.success(), "the idle session should terminate successfully");
-    assert!(containers.is_empty() && networks.is_empty(), "the session left Docker resources: {containers:?}, {networks:?}");
+    assert!(left.is_empty() && networks.is_empty(), "the session left Docker resources: {left:?}, {networks:?}");
     assert_eq!(volumes.into_iter().map(|volume| volume.name).collect::<Vec<_>>(), [format!("zirbana.{project}.main-app-portfolio-db")]);
     let bound = timeout(Duration::from_secs(3), TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await?;
     assert!(matches!(&bound, Err(source) if source.kind() == io::ErrorKind::ConnectionRefused), "web listener after session release: {bound:?}");

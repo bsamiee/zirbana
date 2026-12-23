@@ -13,7 +13,7 @@ use crate::support::removed;
 
 #[tokio::test]
 async fn apply_changes_only_declared_containers_and_converges_to_an_empty_project() -> Result<(), Box<dyn Error>> {
-    trial("apply", async |case| {
+    Box::pin(trial("apply", async |case| {
         let search = |revision| {
             json!({
                 "id":"container:search", "image":BASE,
@@ -33,20 +33,22 @@ async fn apply_changes_only_declared_containers_and_converges_to_an_empty_projec
         ]);
         let next = json!([search("indigo"), cache("never")]);
         case.apply(first).await?;
-        let (search, cache, old, temp) = tokio::try_join!(case.inspect("search"), case.inspect("cache"), case.inspect("old"), case.inspect("temp"))?;
+        let (serving, manual, old, temp) = tokio::join!(case.inspect("search"), case.inspect("cache"), case.inspect("old"), case.inspect("temp"));
+        let (serving, manual, old, temp) = (serving?, manual?, old?, temp?);
         let policy = |held: &ContainerInspectResponse| held.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()).and_then(|policy| policy.name);
-        assert_eq!([&search, &cache, &old, &temp].map(running), [Some(true), Some(false), Some(true), Some(false)]);
-        assert_eq!(policy(&cache), Some(RestartPolicyNameEnum::UNLESS_STOPPED));
+        assert_eq!([&serving, &manual, &old, &temp].map(running), [Some(true), Some(false), Some(true), Some(false)]);
+        assert_eq!(policy(&manual), Some(RestartPolicyNameEnum::UNLESS_STOPPED));
         assert_eq!(temp.host_config.as_ref().and_then(|host| host.auto_remove), Some(true));
-        assert_eq!(native(&["exec", id(&search)?, "cat", "/tmp/loaded"]).await?, "amber");
+        assert_eq!(native(&["exec", id(&serving)?, "cat", "/tmp/loaded"]).await?, "amber");
         case.docker.api().start_container(id(&temp)?, None).await?;
 
         case.apply(next.clone()).await?;
-        let (replacement, updated) = tokio::try_join!(case.inspect("search"), case.inspect("cache"))?;
-        assert_eq!((id(&updated)?, running(&updated), policy(&updated)), (id(&cache)?, Some(false), Some(RestartPolicyNameEnum::NO)));
-        assert_ne!(id(&replacement)?, id(&search)?);
+        let (replacement, updated) = tokio::join!(case.inspect("search"), case.inspect("cache"));
+        let (replacement, updated) = (replacement?, updated?);
+        assert_eq!((id(&updated)?, running(&updated), policy(&updated)), (id(&manual)?, Some(false), Some(RestartPolicyNameEnum::NO)));
+        assert_ne!(id(&replacement)?, id(&serving)?);
         assert_eq!(native(&["exec", id(&replacement)?, "cat", "/tmp/loaded"]).await?, "indigo");
-        removed(&case.docker, [&search, &old, &temp].into_iter().map(|held| id(held).map(str::to_owned)).collect::<Result<_, _>>()?).await?;
+        removed(&case.docker, [&serving, &old, &temp].into_iter().map(|held| id(held).map(str::to_owned)).collect::<Result<_, _>>()?).await?;
         let (search_name, cache_name) = (case.name("search"), case.name("cache"));
         assert_eq!(case.containers().await?, BTreeSet::from([search_name.clone(), cache_name.clone()]));
 
@@ -57,22 +59,22 @@ async fn apply_changes_only_declared_containers_and_converges_to_an_empty_projec
         assert!(changes.iter().any(|change| matches!(change, Change::Probe { spec, id: target } if spec.name == search_name && replacement.id.as_ref() == Some(target))), "{plan:?}");
         assert!(changes.iter().any(|change| matches!(change, Change::Unchanged { name } if name == &cache_name)), "{plan:?}");
         case.execute(plan).await.map_err(|errors| format!("{errors:?}"))?;
-        let (serving, stopped) = tokio::try_join!(case.inspect("search"), case.inspect("cache"))?;
-        assert_eq!((id(&serving)?, id(&stopped)?), (id(&replacement)?, id(&cache)?));
+        let (kept, stopped) = tokio::join!(case.inspect("search"), case.inspect("cache"));
+        assert_eq!((id(&kept?)?, id(&stopped?)?), (id(&replacement)?, id(&manual)?));
 
         case.apply(json!([])).await?;
-        let plan = case.plan(json!([])).await?;
-        assert!(images(&plan)?.is_empty() && super::fixture::changes(&plan).is_empty() && case.containers().await?.is_empty(), "{plan:?}");
+        let empty = case.plan(json!([])).await?;
+        assert!(images(&empty)?.is_empty() && super::fixture::changes(&empty).is_empty() && case.containers().await?.is_empty(), "{empty:?}");
         let bridge = case.docker.api().inspect_network(&case.bridge(), None).await;
         assert!(matches!(bridge, Err(DockerResponseServerError { status_code: 404, .. })), "the retired project's bridge: {bridge:?}");
         Ok(())
-    })
+    }))
     .await
 }
 
 #[tokio::test]
 async fn a_failed_readiness_gate_stops_new_work_preserves_the_predecessor_and_allows_a_sibling() -> Result<(), Box<dyn Error>> {
-    trial("apply-unready", async |case| {
+    Box::pin(trial("apply-unready", async |case| {
         let original = json!({"id":"container:serving","image":BASE,"command":["sh","-c","printf amber >/tmp/revision; exec sleep 3600"]});
         let sibling = json!({"id":"container:sibling","image":BASE,"command":["sleep","3600"]});
         case.apply(json!([original])).await?;
@@ -95,7 +97,8 @@ async fn a_failed_readiness_gate_stops_new_work_preserves_the_predecessor_and_al
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         assert_eq!(refused, BTreeMap::from([(case.name("serving"), (37, "candidate-unavailable")), (case.name("new"), (42, "initialization-pending"))]));
-        let (serving, new, available) = tokio::try_join!(case.inspect("serving"), case.inspect("new"), case.inspect("sibling"))?;
+        let (serving, new, available) = tokio::join!(case.inspect("serving"), case.inspect("new"), case.inspect("sibling"));
+        let (serving, new, available) = (serving?, new?, available?);
         assert_eq!((id(&serving)?, [&serving, &new, &available].map(running)), (id(&predecessor)?, [Some(true), Some(false), Some(true)]));
         assert_eq!(native(&["exec", id(&serving)?, "cat", "/tmp/revision"]).await?, "amber");
         assert_eq!(case.containers().await?, BTreeSet::from(["serving", "new", "sibling"].map(|name| case.name(name))), "the rejected candidate leaves no staging container");
@@ -106,11 +109,12 @@ async fn a_failed_readiness_gate_stops_new_work_preserves_the_predecessor_and_al
             sibling
         ]))
         .await?;
-        let (serving, recovered, independent) = tokio::try_join!(case.inspect("serving"), case.inspect("new"), case.inspect("sibling"))?;
-        assert_eq!([&serving, &recovered, &independent].map(running), [Some(true); 3]);
-        assert_eq!((id(&serving)?, id(&independent)?), (id(&predecessor)?, id(&available)?));
+        let (retained, recovered, independent) = tokio::join!(case.inspect("serving"), case.inspect("new"), case.inspect("sibling"));
+        let (retained, recovered, independent) = (retained?, recovered?, independent?);
+        assert_eq!([&retained, &recovered, &independent].map(running), [Some(true); 3]);
+        assert_eq!((id(&retained)?, id(&independent)?), (id(&predecessor)?, id(&available)?));
         Ok(())
-    })
+    }))
     .await
 }
 
@@ -127,7 +131,7 @@ async fn acquisition_rejects_a_pulled_image_that_lacks_the_planned_digest() -> R
 
 #[tokio::test]
 async fn a_stale_plan_recreates_an_auto_removed_container_and_leaves_its_deleted_sibling_gone() -> Result<(), Box<dyn Error>> {
-    trial("apply-gone", async |case| {
+    Box::pin(trial("apply-gone", async |case| {
         let row = |name, revision| {
             json!({
                 "id":format!("container:{name}"), "image":BASE, "command":["true"], "env":{"REVISION":revision}, "lifetime":"ephemeral"
@@ -136,7 +140,8 @@ async fn a_stale_plan_recreates_an_auto_removed_container_and_leaves_its_deleted
         case.apply(json!([row("changed", "amber"), row("dropped", "violet")])).await?;
         let declaration = json!([row("changed", "indigo")]);
         let plan = case.plan(declaration.clone()).await?;
-        let (changed, dropped) = tokio::try_join!(case.inspect("changed"), case.inspect("dropped"))?;
+        let (changed, dropped) = tokio::join!(case.inspect("changed"), case.inspect("dropped"));
+        let (changed, dropped) = (changed?, dropped?);
         let (changed_id, dropped_id) = (id(&changed)?, id(&dropped)?);
         assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Recreate { id, .. } if id == changed_id)), "{plan:?}");
         assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Remove { id, .. } if id == dropped_id)), "{plan:?}");
@@ -154,6 +159,6 @@ async fn a_stale_plan_recreates_an_auto_removed_container_and_leaves_its_deleted
         let retry = case.plan(declaration).await?;
         assert!(matches!(changes(&retry).as_slice(), [Change::Unchanged { name }] if name == &case.name("changed")), "{retry:?}");
         Ok(())
-    })
+    }))
     .await
 }

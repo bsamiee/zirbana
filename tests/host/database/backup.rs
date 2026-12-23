@@ -8,7 +8,7 @@ use bollard::query_parameters::CreateContainerOptions;
 use serde_json::json;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
-use zirbana::service::ServiceKind;
+use zirbana::service::{Part, ServiceKind};
 use zirbana_deployment::continuity::schedule::VARIABLE;
 use zirbana_deployment::record::Record;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
@@ -17,7 +17,7 @@ use zirbana_registry::PinnedImage;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::docker_host;
-use crate::support::services::LocalServices;
+use crate::support::services::{LocalServices, shared};
 use crate::support::unique;
 
 const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
@@ -25,7 +25,7 @@ const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secr
 #[tokio::test]
 async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_copies() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-archive").await?;
-    case.apply(json!({"docs": {"db": {"postgres": {}}}}), json!({})).await?;
+    case.apply(json!({"docs": {"db": {"postgres": {}}}}), shared(Part::Postgres, &[])).await?;
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let name = zirbana_placement::catalog::instance(ServiceKind::RelationalDatabase);
 
@@ -76,8 +76,12 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
     };
     let outcome = async {
         let [_, second, third] = [archived().await?, archived().await?, archived().await?];
-        let mut kept =
-            storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).await?.iter().filter_map(|held| Some(held.key()?.rsplit_once('/')?.1.to_owned())).collect::<Vec<_>>();
+        let mut kept = storage
+            .list_objects("archives", &format!("{}/{environment}/backups/", case.backend))
+            .await?
+            .iter()
+            .filter_map(|object| Some(object.key()?.rsplit_once('/')?.1.to_owned()))
+            .collect::<Vec<_>>();
         let mut newest = vec![second, third];
         kept.sort_unstable();
         newest.sort_unstable();

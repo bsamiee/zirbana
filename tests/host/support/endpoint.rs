@@ -16,7 +16,7 @@ pub(crate) fn docker_host() -> io::Result<String> {
         DockerError::Stopped { socket } => Ok(socket),
         failure => Err(io::Error::other(failure)),
     }?;
-    socket.to_str().map(|path| format!("unix://{path}")).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("Docker cannot receive socket path {socket:?} through DOCKER_HOST")))
+    socket.to_str().map(|path| format!("unix://{path}")).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("Docker cannot receive socket path {} through DOCKER_HOST", socket.display())))
 }
 
 pub(crate) async fn local_docker() -> io::Result<Docker> {

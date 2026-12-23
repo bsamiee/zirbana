@@ -8,22 +8,23 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana::service::ServiceKind;
+use zirbana::service::{Part, ServiceKind};
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{InitialPosition, Outcome, Poll, Postgres, WorkerEvent};
+use zirbana_jobs::{InitialPosition, Outcome, Poll, Postgres, Shutdown, WorkerConfig, WorkerEvent};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_postgres::Endpoints;
 
 use super::server::{login, options, sqlstate};
 use super::worker::relay;
-use crate::support::services::{LocalServices, credential, endpoints};
+use crate::support::services::{LocalServices, credential, endpoints, shared};
 
 #[tokio::test]
 async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_destination() -> Result<(), Box<dyn Error>> {
-    let mut document = json!({
-        "schema": env!("CARGO_PKG_VERSION"), "backend": "upload-receipts",
+    let case = LocalServices::new("host-queue").await?;
+    let document = json!({
+        "schema": env!("CARGO_PKG_VERSION"), "backend": case.backend, "local": shared(Part::Postgres, &[]),
         "apps": [
             {
                 "id":"app:api", "source":{"node":{"folder":"./apps/api"}},
@@ -33,8 +34,6 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
             {"id":"app:notify", "source":{"node":{"folder":"./apps/notify"}}, "needs":{"uploads":{"queue":{"name":"uploads", "retention":"3d"}}}}
         ]
     });
-    let case = LocalServices::new("host-queue").await?;
-    document["backend"] = json!(case.backend);
     case.apply_document(&document).await?;
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let address = endpoints(&held)?;
@@ -56,7 +55,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     let committed = sqlx::query_scalar::<_, Uuid>("SELECT jobs.send('uploads', '{\"id\":17}'::json, 'receipt-17')").fetch_one(&mut *together).await?;
     let event = sqlx::query_scalar::<_, Uuid>("SELECT jobs.send('api_events', '{\"kind\":\"uploaded\",\"id\":17}'::json)").fetch_one(&mut *together).await?;
     let uploads = "SELECT id FROM upload ORDER BY id";
-    assert!(sqlx::query_scalar::<_, i32>(uploads).fetch_all(&mut observer).await?.is_empty());
+    assert_eq!(sqlx::query_scalar::<_, i32>(uploads).fetch_all(&mut observer).await?, Vec::<i32>::new());
     assert_eq!((relay(source.pool(), home.pool()).await?, relay(source.pool(), log.pool()).await?), (Vec::new(), Vec::new()));
     together.commit().await?;
     let mut undone = api.begin().await?;
@@ -105,7 +104,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
         shutdown.cancel();
         completion
     };
-    let (completion, served, appended) = timeout(Duration::from_secs(35), async { tokio::join!(monitor, serve(), append()) }).await?;
+    let (completion, served, appended) = timeout(Duration::from_secs(35), async { tokio::join!(Box::pin(monitor), Box::pin(serve()), Box::pin(append())) }).await?;
     served?;
     appended?;
     completion??;
@@ -118,13 +117,13 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     let senders = sqlx::query_scalar::<_, Vec<String>>("SELECT senders FROM jobs.queue WHERE name = 'uploads'").fetch_one(&mut media).await?;
     assert_eq!(senders, ["notify_uploads"]);
     let events = PgPoolOptions::new().max_connections(1).connect_with(options(address.server, "api_events", password("api_events")?, "api_events")).await?;
-    let reader = Postgres::new(events.clone(), Schema::default()).stream("api_events".to_owned(), "api/notifications".to_owned(), InitialPosition::Start, Default::default());
+    let reader = Postgres::new(events.clone(), Schema::default()).stream("api_events".to_owned(), "api/notifications".to_owned(), InitialPosition::Start, WorkerConfig::default());
     let WorkerEvent::Work(entry) = timeout(Duration::from_secs(5), reader.poll(Poll { slots: 1 })).await?? else {
         return Err(io::Error::other("the event stream supplied no entry").into());
     };
     assert_eq!((entry.position, entry.decode::<serde_json::Value>()?), (Some(0), json!({"kind":"uploaded","id":17})));
     reader.complete(entry.lease.completion(Outcome::Completed)).await?;
-    reader.shutdown(Default::default());
+    reader.shutdown(Shutdown::default());
     assert!(matches!(timeout(Duration::from_secs(5), reader.poll(Poll { slots: 0 })).await??, WorkerEvent::Shutdown));
     let groups = Schema::default().statistics(log.pool()).await?.consumer_groups;
     assert!(matches!(groups.as_slice(), [group] if group.name == "api/notifications" && (group.position, group.leased) == (1, 0)));

@@ -1,6 +1,6 @@
-use core::assert_matches;
 use core::panic::AssertUnwindSafe;
 use core::time::Duration;
+use core::{assert_matches, iter};
 use std::io;
 use std::panic::resume_unwind;
 use std::process::Stdio;
@@ -87,7 +87,7 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         timeout(DEADLINE, command.output()).await?
     };
 
-    let attempted = AssertUnwindSafe(async {
+    let attempted = AssertUnwindSafe(Box::pin(async {
         let claims = tokio::join!(store.open::<Deployed>(&environment, &ann), store.open::<Deployed>(&environment, &bob));
         let (mut previous, winner, refused) = match claims {
             (Ok(held), Err(other)) => (held, &ann, other),
@@ -111,8 +111,8 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         assert_eq!((removed.status.code(), removed.stdout.as_slice(), removed.stderr.as_slice()), (Some(0), expected.as_bytes(), &[][..]));
 
         let absent = unlocking().await?;
-        let expected = format!("claim on {environment}: absent\n");
-        assert_eq!((absent.status.code(), absent.stdout.as_slice(), absent.stderr.as_slice()), (Some(0), expected.as_bytes(), &[][..]));
+        let unclaimed = format!("claim on {environment}: absent\n");
+        assert_eq!((absent.status.code(), absent.stdout.as_slice(), absent.stderr.as_slice()), (Some(0), unclaimed.as_bytes(), &[][..]));
 
         let mut next = store.open::<Deployed>(&environment, winner).await?;
         assert_eq!(next.state().contents.hosts.get(&host).map(String::as_str), Some("predecessor"), "{environment} state after the CLI cleared its claim");
@@ -121,7 +121,7 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
             Err(StateFailure::Changed { at: StateLocation::Object { object, .. } }) if object == state_key);
         assert_matches!(previous.release().await, Err(StateFailure::Changed { at: StateLocation::Object { object, .. } }) if object == state_key);
         let after = native.head_object().bucket(&bucket).key(&state_key).send().await?;
-        assert_matches!((before.e_tag(), after.e_tag()), (Some(expected), Some(found)) if found == expected, "stale claim changed {state_key}");
+        assert_matches!((before.e_tag(), after.e_tag()), (Some(prior), Some(found)) if found == prior, "stale claim changed {state_key}");
         assert_matches!(store.open::<Deployed>(&environment, &bob).await,
             Err(StateFailure::Held { backend: named, environment: held, holder }) if named == backend && held == environment && *holder == *winner);
 
@@ -131,25 +131,27 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         assert_eq!(held.state.as_ref().and_then(|state| state.contents.hosts.get(&host)).map(String::as_str), Some("successor"), "{environment} state after release");
         assert_eq!((held.revisions, held.holder), (revisions.into_iter().rev().collect::<Vec<_>>(), None), "{environment} revision order");
 
-        let head = native.get_object().bucket(&bucket).key(&state_key).send().await?;
-        let stored = timeout(DEADLINE, head.body.collect()).await??.into_bytes();
-        let envelope = serde_json::from_slice::<Value>(&stored)?;
+        let object = native.get_object().bucket(&bucket).key(&state_key).send().await?;
+        let stored = timeout(DEADLINE, object.body.collect()).await??.into_bytes();
+        let envelope = zirbana::decoding::read::<Value>(&stored)?;
         assert_eq!(envelope.get("claim"), Some(&Value::Null), "{state_key} after release");
         let sealed = envelope.get("state").and_then(Value::as_str).ok_or_else(|| io::Error::other(format!("{state_key} holds no sealed state")))?;
-        serde_json::from_slice::<Snapshot<Deployed>>(&age::decrypt(&key, &BASE64_STANDARD.decode(sealed)?)?)?;
+        zirbana::decoding::read::<Snapshot<Deployed>>(&age::decrypt(&key, &BASE64_STANDARD.decode(sealed)?)?)?;
         for revision in revisions {
             let history = native.get_object().bucket(&bucket).key(history_key(revision)).send().await?;
             let raw = timeout(DEADLINE, history.body.collect()).await??.into_bytes();
-            assert_eq!(serde_json::from_slice::<Snapshot<Deployed>>(&age::decrypt(&key, &raw)?)?.applied().map(|applied| applied.revision), Some(revision), "native history object for {revision}");
+            assert_eq!(zirbana::decoding::read::<Snapshot<Deployed>>(&age::decrypt(&key, &raw)?)?.applied().map(|applied| applied.revision), Some(revision), "native history object for {revision}");
         }
         Ok::<_, Box<dyn core::error::Error>>(())
-    })
+    }))
     .catch_unwind()
     .await;
 
-    let keys = [state_key].into_iter().chain(revisions.map(history_key));
-    let removed = stream::iter(keys).then(async |key| native.delete_object().bucket(&bucket).key(key).send().await).collect::<Vec<_>>().await;
+    let keys = iter::once(state_key).chain(revisions.map(history_key));
+    let removed = stream::iter(keys).then(async |object| native.delete_object().bucket(&bucket).key(object).send().await).collect::<Vec<_>>().await;
     attempted.unwrap_or_else(|panic| resume_unwind(panic))?;
-    removed.into_iter().try_for_each(|answer| answer.map(drop))?;
+    for answer in removed {
+        answer?;
+    }
     Ok(())
 }

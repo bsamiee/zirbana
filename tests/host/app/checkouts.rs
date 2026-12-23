@@ -29,9 +29,10 @@ async fn resources(docker: &Docker, project: &Project) -> Result<Resources, Box<
     let listed = docker.api().list_containers(Some(ListContainersOptions { all: true, filters: filters(), ..ListContainersOptions::default() })).await?;
     let volumes = docker.api().list_volumes(Some(ListVolumesOptions { filters: filters() })).await?.volumes.unwrap_or_default();
     let folder = |labels: &std::collections::HashMap<String, String>| labels.get("zirbana.folder").cloned();
+    let ports = listed.iter().flat_map(|held| held.ports.iter().flatten().filter_map(|port| port.public_port)).collect();
     Ok(Resources {
-        ports: listed.iter().flat_map(|held| held.ports.iter().flatten().filter_map(|port| port.public_port)).collect(),
         containers: listed.into_iter().filter_map(|held| Some((held.id?, held.labels.as_ref().and_then(folder)))).collect(),
+        ports,
         volumes: volumes.into_iter().map(|volume| (volume.name, folder(&volume.labels))).collect(),
     })
 }
@@ -63,7 +64,9 @@ async fn folders_of_one_backend_run_side_by_side_and_a_deleted_one_leaves_its_vo
     };
     let outcome = async {
         let [one, two] = folders.each_ref();
-        tokio::try_join!(run(one, "apply"), run(two, "apply"))?;
+        let (applied, sibling) = tokio::join!(run(one, "apply"), run(two, "apply"));
+        applied?;
+        sibling?;
         let (kept, left) = (resources(&docker, &first).await?, resources(&docker, &second).await?);
         for (folder, held) in [(one, &kept), (two, &left)] {
             let label = Some(folder.display().to_string());

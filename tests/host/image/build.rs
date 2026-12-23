@@ -68,8 +68,8 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
         let manifest = inspected.descriptor.and_then(|descriptor| descriptor.digest);
         let expected = matches!(daemon.store, ImageStore::Containerd).then(|| exported.to_string());
         assert_eq!(manifest, expected, "{name} has the exported descriptor in Docker's containerd store");
-        let labels = inspected.config.and_then(|config| config.labels).ok_or_else(|| io::Error::other(format!("Docker states no image labels for {name}")))?;
-        let read_label = |key: &str| labels.get(key).cloned().ok_or_else(|| io::Error::other(format!("Docker states no {key} label for {name}")));
+        let stated = inspected.config.and_then(|config| config.labels).ok_or_else(|| io::Error::other(format!("Docker states no image labels for {name}")))?;
+        let read_label = |key: &str| stated.get(key).cloned().ok_or_else(|| io::Error::other(format!("Docker states no {key} label for {name}")));
         let created = inspected.created.ok_or_else(|| io::Error::other(format!("Docker states no creation time for {name}")))?.parse::<jiff::Timestamp>().map_err(io::Error::other)?.as_second();
         let container = Temporary::create(&docker, ContainerCreateBody { image: Some(name.to_owned()), ..ContainerCreateBody::default() }, None).await?;
         let stat = async |path: &str| docker.api().get_container_archive_info(container.id(), Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await;
@@ -82,11 +82,11 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
             stat("/public/notes.txt"),
         );
         container.close().await?;
-        let (document, record, plain, executable, link, excluded) = files;
+        let (document, binary, plain, executable, link, excluded) = files;
         assert_eq!(document?.as_deref(), Some(body), "Docker exposes the original bytes of the captured input for {name}");
-        let record = record?.ok_or_else(|| io::Error::other(format!("Docker omitted the binary input for {name}")))?;
-        let first_difference = record.iter().zip(&many_bytes).position(|(received, expected)| received != expected);
-        assert_eq!((record.len(), first_difference), (many_bytes.len(), None), "Docker exposes every part of the binary input for {name}");
+        let received = binary?.ok_or_else(|| io::Error::other(format!("Docker omitted the binary input for {name}")))?;
+        let first_difference = received.iter().zip(&many_bytes).position(|(byte, wanted)| byte != wanted);
+        assert_eq!((received.len(), first_difference), (many_bytes.len(), None), "Docker exposes every part of the binary input for {name}");
         assert_eq!((plain?.file_mode & 0o777, executable?.file_mode & 0o777), (0o644, 0o755), "plain and executable modes survive the context transfer");
         assert_eq!(Path::new(&link?.link_target).file_name().and_then(|file| file.to_str()), Some("index.html"), "the link survives the context transfer");
         assert_matches!(excluded, Err(Error::DockerResponseServerError { status_code: 404, .. }), "the sibling outside the selected folder never reaches the image");
@@ -95,7 +95,7 @@ async fn an_image_depends_on_its_declared_inputs_across_checkout_revisions() -> 
             inspected.id.ok_or_else(|| io::Error::other(format!("Docker states no image ID for {name}")))?.parse::<Digest>().map_err(io::Error::other)?,
             definition.identity(source, platform, platform),
             read_label("fixture.tree")?,
-            labels.get(ANNOTATION_REVISION).cloned(),
+            stated.get(ANNOTATION_REVISION).cloned(),
             created,
         ))
     };
@@ -147,8 +147,8 @@ async fn a_refused_build_preserves_buildkit_s_cause_and_publishes_no_tag() -> Re
     cleanup.closed().await?;
     assert_matches!(
         &refused,
-        Err(BuildError::Solve { name: wanted, output, source })
-            if wanted == &name && source.message().contains("exit code: 17") && output.as_ref() == "fixture refused the build",
+        Err(BuildError::Solve { name: wanted, output, source: cause })
+            if wanted == &name && cause.message().contains("exit code: 17") && output.as_ref() == "fixture refused the build",
         "the command's exit and its standard error reach the caller"
     );
     assert_matches!(named, Err(Error::DockerResponseServerError { status_code: 404, .. }), "Docker must report the failed build's tag absent");

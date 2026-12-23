@@ -126,10 +126,7 @@ pub(crate) async fn served(
     let cache = root.path().join("snapshots");
     let working = WorkingTree::capture(&cache, &repository).await?;
     let (definition, inputs) = define(working.manifests().await?).await?;
-    let paths = inputs.iter().map(|path| match path.as_os_str().is_empty() {
-        true => Path::new("."),
-        false => path.as_path(),
-    });
+    let paths = inputs.iter().map(|path| if path.as_os_str().is_empty() { Path::new(".") } else { path.as_path() });
     let tree = git_tree(&repository, &root.path().join("build-index"), paths).await?;
     let source = working.scope(inputs).await?;
     let tag = format!("{}:{case}", unique("host-base"));
@@ -168,7 +165,7 @@ async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Resul
     let checkout = home.path().join("workspace");
     write_fixture(&checkout, &snapshot).await?;
     let printed = ran(Command::new("pnpm").current_dir(&checkout).args(["--filter", "{./apps/portfolio}...", "list", "--json", "--depth", "-1"])).await?;
-    let projects = serde_json::from_str::<Vec<PnpmProject>>(&printed)?;
+    let projects = zirbana::decoding::read::<Vec<PnpmProject>>(printed.as_bytes())?;
     let checkout = fs_err::tokio::canonicalize(checkout).await?;
     let listed = projects
         .into_iter()
@@ -193,11 +190,13 @@ async fn an_evaluation_reuses_identical_inputs_across_callers_and_cache_reopenin
         evaluator.run(&docker, &platform, evaluation).await.map_err(Trial::from)
     };
     let evaluator = Evaluator::new(home.path().to_owned(), NAMESPACE);
-    let (first, joined) = tokio::try_join!(run(&evaluator, b"alpha\n", "/repo", "first"), run(&evaluator, b"alpha\n", "/repo", "first"))?;
+    let (first, joined) = tokio::join!(run(&evaluator, b"alpha\n", "/repo", "first"), run(&evaluator, b"alpha\n", "/repo", "first"));
+    let (first, joined) = (first?, joined?);
     drop(evaluator);
     let reopened = Evaluator::new(home.path().to_owned(), NAMESPACE);
     let repeated = run(&reopened, b"alpha\n", "/repo", "first").await?;
-    let (changed, moved, renamed) = tokio::try_join!(run(&reopened, b"bravo\n", "/repo", "first"), run(&reopened, b"alpha\n", "/", "first"), run(&reopened, b"alpha\n", "/repo", "renamed"),)?;
+    let (changed, moved, renamed) = tokio::join!(run(&reopened, b"bravo\n", "/repo", "first"), run(&reopened, b"alpha\n", "/", "first"), run(&reopened, b"alpha\n", "/repo", "renamed"));
+    let (changed, moved, renamed) = (changed?, moved?, renamed?);
     let read_draw = |printed: &[u8], expected: &[u8]| {
         let tail = printed.strip_prefix(expected).ok_or_else(|| io::Error::other(format!("expected {} before the nonce, got {}", expected.escape_ascii(), printed.escape_ascii())))?;
         let draw = core::str::from_utf8(tail).map_err(io::Error::other)?.split_ascii_whitespace().collect::<String>();
@@ -253,15 +252,14 @@ async fn dropping_an_evaluation_releases_its_running_container_without_a_cache_r
         let mut ticks = interval(Duration::from_millis(100));
         loop {
             ticks.tick().await;
-            match evaluator_container(&docker, &marker).await? {
-                Some(ContainerSummary { id: Some(id), state: Some(ContainerSummaryStateEnum::RUNNING), .. }) => break Ok::<_, bollard::errors::Error>(id),
-                _ => (),
+            if let Some(ContainerSummary { id: Some(id), state: Some(ContainerSummaryStateEnum::RUNNING), .. }) = evaluator_container(&docker, &marker).await? {
+                break Ok::<_, bollard::errors::Error>(id);
             }
         }
     };
     let id = tokio::select! {
         found = timeout(Duration::from_mins(2), running) => found.map_err(|_| io::Error::other(format!("Docker never started {marker}")))??,
-        ended = &mut pending => Err(io::Error::other(format!("{marker} finished before cancellation: {ended:?}")))?,
+        ended = &mut pending => return Err(io::Error::other(format!("{marker} finished before cancellation: {ended:?}")).into()),
     };
     let cleanup = Cleanup::containers(&docker, vec![id.clone()]);
     drop(pending);

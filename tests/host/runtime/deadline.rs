@@ -64,7 +64,7 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
             let images = plan.images([&image])?;
             docker.apply_plan(&project, plan, images, &BTreeSet::new(), NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
             let listed = docker.project_containers(&project).await?;
-            let current = listed.into_iter().find(|container| project.runs_currently(container)).ok_or_else(|| io::Error::other(format!("Docker lists no {name}")))?;
+            let current = listed.into_iter().find(|candidate| project.runs_currently(candidate)).ok_or_else(|| io::Error::other(format!("Docker lists no {name}")))?;
             Ok::<_, Box<dyn core::error::Error>>(current)
         };
         let first = apply("first", now, &BTreeMap::new()).await?;
@@ -93,8 +93,8 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
         let mut answer = BufReader::new(host.stdout.take().ok_or_else(|| io::Error::other("host client has no reply stream"))?).lines();
         input.write_all(b"PING\r\n").await?;
         assert_eq!(timeout(window, answer.next_line()).await??.as_deref(), Some("+PONG"), "the host connection is open before the baseline");
-        let baseline = docker.renew(&NAMESPACE, &deadlines, &first, now.checked_add(5.minutes())?).await.map_err(super::diagnostics)?;
-        assert_matches!(baseline, Some(Deadline { at, .. }) if at == original);
+        let renewed = docker.renew(&NAMESPACE, &deadlines, &first, now.checked_add(5.minutes())?).await.map_err(super::diagnostics)?;
+        assert_matches!(renewed, Some(Deadline { at, .. }) if at == original);
         let baseline = Deadline::read(&file).await?.ok_or_else(|| io::Error::other("the first observation wrote no deadline record"))?;
         input.write_all(b"PING\r\n").await?;
         assert_eq!(timeout(window, answer.next_line()).await??.as_deref(), Some("+PONG"), "the same host connection carries further traffic");
@@ -105,11 +105,11 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
             None,
             "loopback and traffic on the existing host connection leave the deadline alone"
         );
-        let ping = async |network: &str, address: &str| {
+        let ping = async |network: &str, target: &str| {
             let output = timeout(
                 window,
                 Command::new("docker")
-                    .args(["run", "--rm", "--label", &label, "--network", network, &image.reference, "valkey-cli", "-e", "-h", address, "ping"])
+                    .args(["run", "--rm", "--label", &label, "--network", network, &image.reference, "valkey-cli", "-e", "-h", target, "ping"])
                     .env("DOCKER_HOST", docker_host()?)
                     .stderr(Stdio::inherit())
                     .kill_on_drop(true)

@@ -43,7 +43,7 @@ async fn attach(engine: &Path, home: &Path) -> Result<(Child, LeaseKey), Box<dyn
         .spawn()?;
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("attach opened no acknowledgement stream"))?;
     let line = time::timeout(WAIT, BufReader::new(stdout).lines().next_line()).await??.ok_or_else(|| io::Error::other("attach exited before returning a lease"))?;
-    match serde_json::from_str::<Response<'_, LeaseKey>>(&line)? {
+    match zirbana::decoding::read::<Response<'_, LeaseKey>>(line.as_bytes())? {
         Response { jsonrpc: Some(TwoPointZero), id: Id::Number(0), payload: ResponsePayload::Success(label), .. } => Ok((child, label.into_owned())),
         response => Err(io::Error::other(format!("session attach returned an invalid hold acknowledgement: {response:?}")).into()),
     }
@@ -101,9 +101,8 @@ async fn release(docker: &Docker, name: &str, anonymous: &str) -> Result<(), Box
     time::timeout(WAIT, async {
         loop {
             interval.tick().await;
-            match present(docker, name, anonymous).await? {
-                [false, false, false, false] => break Ok::<_, Error>(()),
-                _ => (),
+            if present(docker, name, anonymous).await? == [false; 4] {
+                break Ok::<_, Error>(());
             }
         }
     })
@@ -119,9 +118,8 @@ async fn lease_state(observer: &mut Client<UnixStream>, label: &LeaseKey, expect
         loop {
             interval.tick().await;
             last = observer.status().await?.leases.remove(label);
-            match expected(last.as_ref()) {
-                true => break Ok::<_, zirbana_leases::LeaseError>(()),
-                false => (),
+            if expected(last.as_ref()) {
+                break Ok::<_, zirbana_leases::LeaseError>(());
             }
         }
     })
@@ -157,7 +155,7 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
         let holders = |holders| LeaseState::Held { holders, expires_in_ms: None };
         let status = time::timeout(WAIT, observer.status()).await??;
         assert_eq!(status.leases, BTreeMap::from([(label.clone(), holders(2)), (peer_label.clone(), holders(1))]));
-        let labels = |home, label: &LeaseKey| ownership::session(home, &version, label.as_ref()).map(|owner| owner.labels(&NAMESPACE));
+        let labels = |owner_home, key: &LeaseKey| ownership::session(owner_home, &version, key.as_ref()).map(|owner| owner.labels(&NAMESPACE));
         let marks = labels(session_home, &label)?;
         let versioned = marks.clone().into_iter().chain([(NAMESPACE.key(Label::Engine), "0.0.1-trial".to_owned())]).collect();
         let peer_marks = labels(session_home, &peer_label)?;

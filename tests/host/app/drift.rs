@@ -27,7 +27,7 @@ async fn recreated(case: &Trial, change: impl FnOnce(&mut ContainerCreateBody)) 
     let predecessor = id(&initial)?.to_owned();
     let config = initial.config.ok_or("Docker omitted runtime config")?;
     let endpoints = initial.network_settings.and_then(|settings| settings.networks).ok_or("Docker omitted the network attachments")?;
-    let endpoints_config = endpoints.into_iter().map(|(name, endpoint)| (name, EndpointSettings { aliases: endpoint.aliases, ..EndpointSettings::default() })).collect();
+    let endpoints_config = endpoints.into_iter().map(|(network, endpoint)| (network, EndpointSettings { aliases: endpoint.aliases, ..EndpointSettings::default() })).collect();
     let mut body = ContainerCreateBody {
         cmd: config.cmd,
         entrypoint: config.entrypoint,
@@ -49,14 +49,14 @@ async fn recreated(case: &Trial, change: impl FnOnce(&mut ContainerCreateBody)) 
     let created = case.docker.api().create_container(Some(CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() }), body).await?;
     case.docker.api().start_container(&created.id, None).await?;
     let held = case.docker.api().inspect_container(&created.id, None).await?;
-    assert_eq!((id(&held)?, running(&held)), (created.id.as_str(), Some(true)));
-    assert_ne!(id(&held)?, predecessor);
+    assert_eq!((id(&held)?, running(&held)), (created.id.as_str(), Some(true)), "the altered container runs");
+    assert_ne!(id(&held)?, predecessor, "the altered container replaced the first");
     Ok(held)
 }
 
 #[tokio::test]
 async fn copied_receipts_cannot_hide_an_extra_runtime_variable() -> Result<(), Box<dyn Error>> {
-    trial("drift-env", async |case| {
+    Box::pin(trial("drift-env", async |case| {
         let desired = declaration();
         let target = case.name("search");
         case.apply(desired.clone()).await?;
@@ -66,7 +66,7 @@ async fn copied_receipts_cannot_hide_an_extra_runtime_variable() -> Result<(), B
         let config = drifted.config.as_ref().ok_or("Docker omitted runtime config")?;
         assert_eq!(config.labels, original.labels);
         let expected = original.env.into_iter().flatten().collect::<BTreeSet<_>>();
-        let env = |config: &ContainerConfig| config.env.iter().flatten().cloned().collect::<BTreeSet<_>>();
+        let env = |observed: &ContainerConfig| observed.env.iter().flatten().cloned().collect::<BTreeSet<_>>();
         assert_eq!(env(config), expected.iter().cloned().chain([extra.to_owned()]).collect());
         assert_eq!(native(&["exec", id(&drifted)?, "printenv", "EXTRA"]).await?, "manual");
 
@@ -79,13 +79,13 @@ async fn copied_receipts_cannot_hide_an_extra_runtime_variable() -> Result<(), B
         assert_eq!(env(&restored.config.ok_or("Docker omitted the restored environment")?), expected);
         unchanged(&case.plan(desired).await?, &target);
         Ok(())
-    })
+    }))
     .await
 }
 
 #[tokio::test]
 async fn a_foreign_container_keeps_its_name_and_network_attachment_when_a_plan_refuses_it() -> Result<(), Box<dyn Error>> {
-    trial("drift-foreign-container", async |case| {
+    Box::pin(trial("drift-foreign-container", async |case| {
         let desired = declaration();
         let target = case.name("search");
         let bridge = case.bridge();
@@ -108,7 +108,7 @@ async fn a_foreign_container_keeps_its_name_and_network_attachment_when_a_plan_r
         let networks = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()).ok_or("Docker omitted the attachment")?;
         assert_eq!((id(&held)?, running(&held), networks.contains_key(&bridge)), (foreign, Some(true), true));
         Ok(cleanup.closed().await?)
-    })
+    }))
     .await
 }
 
@@ -122,7 +122,7 @@ async fn docker_logs_include_the_workload_identity_and_the_declared_retention() 
                    "command":["sh","-c",format!("echo '{name}:375'; echo '{name}:376' >&2; exec sleep 3600")]})
         };
         let mut retained = workload("retained");
-        retained["logs"] = json!({"maxSize":"7 MB","maxFiles":3});
+        retained.as_object_mut().ok_or("the workload is no object")?.insert("logs".to_owned(), json!({"maxSize":"7 MB","maxFiles":3}));
         let desired = json!([workload("default"), retained]);
         case.apply(desired).await?;
         for (name, size, files) in [("default", "50000000", "1"), ("retained", "7000000", "3")] {

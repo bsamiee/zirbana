@@ -3,8 +3,8 @@ use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::path::Path;
+use std::{io, slice};
 
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::http::HttpResponse;
@@ -26,19 +26,17 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use zirbana::app::process::Ready;
-use zirbana::service::ServiceKind;
+use zirbana::service::{Part, ServiceKind};
 use zirbana_deployment::DriverError;
 use zirbana_docker::DockerError;
 use zirbana_placement::catalog::{Generated, Member, REGION};
 use zirbana_valkey::ValkeyError;
 
-use crate::support::services::{LocalServices, credential, driver, recorded_port, secret};
+use crate::support::services::{LocalServices, credential, driver, recorded_port, secret, shared};
 
 const REDIS: NonZero<u16> = NonZero::new(6379).unwrap();
 
 const S3: NonZero<u16> = NonZero::new(8333).unwrap();
-
-fn members(member: Member) -> Value { json!({"members": [member.to_string()]}) }
 
 async fn restarted(case: &LocalServices, category: ServiceKind, member: Member, port: NonZero<u16>, password: &SecretString) -> Result<(), Box<dyn Error>> {
     case.docker.api().restart_container(&case.container(category), None).await?;
@@ -79,7 +77,7 @@ async fn logged(port: NonZero<u16>, user: &str, password: &SecretString) -> Resu
 async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Member::Redis, Member::Valkey)] member: Member) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-cache").await?;
     let [owner, peer] = ["portfolio_cache", "shop_cache"];
-    let grant = async |apps: &[&str]| case.apply(apps.iter().map(|app| ((*app).to_owned(), json!({"cache": "cache"}))).collect(), members(member)).await;
+    let grant = async |apps: &[&str]| case.apply(apps.iter().map(|app| ((*app).to_owned(), json!({"cache": "cache"}))).collect(), shared(Part::Cache, &[member])).await;
     let both = ["portfolio", "shop"];
     grant(&both).await?;
     let held = case.stored(ServiceKind::Cache).await?;
@@ -195,8 +193,8 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
     command(&case, ServiceKind::Cache, &["chmod", str::from_utf8(&mode)?.trim(), directory], None).await?;
     assert_matches!(
         unsaved.as_ref().map(NEVec::split_first),
-        Some((DriverError::Valkey(ValkeyError::Command { user, command: "ACL SAVE", source }), []))
-            if user == "default" && source.code() == Some("ERR"),
+        Some((DriverError::Valkey(ValkeyError::Command { user: login, command: "ACL SAVE", source }), []))
+            if login == "default" && source.code() == Some("ERR"),
         "deployment attributes only the failed native ACL SAVE after the retirement",
     );
     assert!(!logged(port, peer, peer_password).await?, "the in-memory retirement already took effect");
@@ -215,7 +213,7 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
     let case = LocalServices::new("host-key-value").await?;
     let user = "portfolio_sessions";
     let key = format!("{user}:lock");
-    let apply = async || case.apply(json!({"portfolio": {"sessions": "kv"}}), members(member)).await;
+    let apply = async || case.apply(json!({"portfolio": {"sessions": "kv"}}), shared(Part::Kv, &[member])).await;
     apply().await?;
     let held = case.stored(ServiceKind::KeyValue).await?;
     let port = recorded_port(&held, REDIS)?;
@@ -270,11 +268,11 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
         (aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).build()), aws_sdk_iam::Client::new(&shared))
     }
 
-    fn refusal<O, E: ProvideErrorMetadata + core::fmt::Debug>(reply: Result<O, SdkError<E, HttpResponse>>) -> (u16, Option<String>)
+    fn refusal<O, E: ProvideErrorMetadata + core::fmt::Debug>(reply: Result<O, SdkError<E, HttpResponse>>) -> Option<(u16, Option<String>)>
     where O: core::fmt::Debug {
         match reply {
-            Err(SdkError::ServiceError(context)) => (context.raw().status().as_u16(), context.err().code().map(str::to_owned)),
-            other => panic!("expected a native service refusal, received {other:?}"),
+            Err(SdkError::ServiceError(context)) => Some((context.raw().status().as_u16(), context.err().code().map(str::to_owned))),
+            _ => None,
         }
     }
 
@@ -283,7 +281,7 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
     let apply = async |portfolio: Option<Value>| {
         let shop = json!({"files": {"bucket": {"lock": true}}});
         let needs = [("shop", Some(shop)), ("portfolio", portfolio.map(|bucket| json!({"files": {"bucket": bucket}})))];
-        case.apply(needs.into_iter().filter_map(|(app, needs)| Some((app.to_owned(), needs?))).collect(), json!({})).await
+        case.apply(needs.into_iter().filter_map(|(app, needs)| Some((app.to_owned(), needs?))).collect(), shared(Part::Bucket, &[])).await
     };
     apply(Some(json!({"lock": true}))).await?;
     let held = case.stored(ServiceKind::ObjectStorage).await?;
@@ -312,15 +310,15 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
     put(&share, owner, expected).await?;
     put(&other, peer, shop).await?;
     assert_eq!(get(&share, owner).await?.as_ref(), expected);
-    let forbidden = (403, Some("AccessDenied".to_owned()));
+    let forbidden = Some((403, Some("AccessDenied".to_owned())));
     assert_eq!(refusal(share.get_object().bucket(peer).key(object).send().await), forbidden, "a peer object's contents are outside this identity's grants");
     assert_eq!(refusal(put(&share, peer, b"foreign write").await), forbidden);
     assert_eq!(refusal(share.delete_bucket().bucket(owner).send().await), forbidden, "object access cannot delete the bucket");
     let forbidden_identity = refusal(iam.create_user().user_name("intruder").send().await);
-    assert_matches!(forbidden_identity, (403, Some(code)) if matches!(code.as_str(), "AccessDenied" | "AccessDeniedException"));
+    assert_matches!(forbidden_identity, Some((403, Some(code))) if matches!(code.as_str(), "AccessDenied" | "AccessDeniedException"));
     assert_eq!(get(&other, peer).await?.as_ref(), shop);
 
-    let conditional = (412, Some("PreconditionFailed".to_owned()));
+    let conditional = Some((412, Some("PreconditionFailed".to_owned())));
     assert_eq!(refusal(put(&share, owner, b"protected before routing").await), conditional);
     apply(Some(json!({}))).await?;
     let revised = b"portfolio contents after the route change";
@@ -350,16 +348,16 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
         )
     };
     let archived = ("archive/".to_owned(), Some(91), ExpirationStatus::Enabled);
-    assert_eq!(expiration().await?, [archived.clone()]);
+    assert_eq!(expiration().await?, slice::from_ref(&archived));
     apply(Some(json!({"expire": "11d"}))).await?;
     let mut effective = expiration().await?;
-    effective.sort_by(|a, b| a.0.cmp(&b.0));
+    effective.sort_by(|(left, ..), (right, ..)| left.cmp(right));
     assert_eq!(effective, [(String::new(), Some(11), ExpirationStatus::Enabled), archived.clone()]);
 
     apply(None).await?;
     assert_eq!(keys(owner).await?, [(Some(key.expose_secret().to_owned()), Some(StatusType::Inactive))], "the same IAM key remains present and inactive");
     assert_eq!(keys(peer).await?, [(Some(peer_key.expose_secret().to_owned()), Some(StatusType::Active))]);
-    assert_eq!(refusal(put(&share, owner, b"retired key write").await), (403, Some("InvalidAccessKeyId".to_owned())));
+    assert_eq!(refusal(put(&share, owner, b"retired key write").await), Some((403, Some("InvalidAccessKeyId".to_owned()))));
     assert_eq!(expiration().await?, [archived], "retirement leaves the independently configured lifecycle rule");
     assert_eq!(get(&admin, owner).await?.as_ref(), revised);
     assert_eq!(get(&other, peer).await?.as_ref(), shop);

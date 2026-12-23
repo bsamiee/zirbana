@@ -96,7 +96,8 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
     let image = found.remove(&public).ok_or_else(|| io::Error::other(format!("missing observation of {public}")))??.image;
     assert_eq!(image, PinnedImage::parse(&format!("{GHCR_PUBLIC}@{GHCR_DIGEST}"))?, "{public}");
 
-    for (reference, result) in found {
+    for reference in [&github, &hub, &absent] {
+        let result = found.remove(reference).ok_or_else(|| io::Error::other(format!("missing observation of {reference}")))?;
         let expected = Host::from(reference);
         match written {
             None => assert_matches!(result, Err(RegistryError::Unauthorized { reference: named, host }) if named == reference.whole() && host == expected, "{reference}"),

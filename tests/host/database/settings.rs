@@ -94,16 +94,16 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
     on("extensions", async |server| {
         let password = SecretString::from(PASSWORD);
         let endpoints = Endpoints { server: NonZero::new(server.port).ok_or_else(|| io::Error::other("no published port"))?, password: &password, .. };
-        let server = Server { endpoints, owner: "trial", reserved_schemas: &[], concurrency: const { NonZero::new(2).unwrap() } };
+        let administered = Server { endpoints, owner: "trial", reserved_schemas: &[], concurrency: const { NonZero::new(2).unwrap() } };
         let roles = RoleNames { writer: "maps".to_owned(), reader: "maps_read".to_owned(), owner: "maps_owner".to_owned(), additional: Vec::new() };
         let credentials = roles.runtime().into_iter().map(|role| (role.to_owned(), &password)).collect::<BTreeMap<_, _>>();
         let failed = |errors: NEVec<PostgresError>| io::Error::other(format!("{errors:?}"));
         let converge = async |extensions: &BTreeMap<String, Option<String>>, settings: &BTreeMap<String, String>| {
             let databases = [DatabaseSpec { name: "maps", roles: &roles, extensions, settings, schema: None, replicas: 1, .. }];
             let spec = ServerSpec { databases: &databases, logins: &[], recorded: const { &BTreeMap::new() }, .. };
-            let observed = server.observe(&spec, &credentials).await.map_err(failed)?;
-            let plan = spec.plan(&observed, server.concurrency).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
-            let outcomes = server.apply(&plan.changes, &|_| Some(&password)).await;
+            let observed = administered.observe(&spec, &credentials).await.map_err(failed)?;
+            let plan = spec.plan(&observed, administered.concurrency).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+            let outcomes = administered.apply(&plan.changes, &|_| Some(&password)).await;
             let failures = outcomes.into_values().filter_map(|outcome| outcome.failure).map(|failure| match failure {
                 ApplyError::Failed(error) => Report::new(error).to_string(),
                 ApplyError::Blocked { role } => role,
@@ -125,23 +125,23 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
         let (_, again) = converge(&extensions, &settings).await?;
         assert_eq!(again.changes, []);
 
-        let extensions = BTreeMap::from([("citext".to_owned(), None)]);
-        let (_, updated) = converge(&extensions, &BTreeMap::new()).await?;
-        assert_matches!(&updated.changes[..], [DatabaseChange::UpdateExtensions { .. }, DatabaseChange::Configure { .. }, DatabaseChange::GrantPrivileges { .. }]);
+        let unpinned = BTreeMap::from([("citext".to_owned(), None)]);
+        let (_, updated) = converge(&unpinned, &BTreeMap::new()).await?;
+        assert_matches!(updated.changes.as_slice(), [DatabaseChange::UpdateExtensions { .. }, DatabaseChange::Configure { .. }, DatabaseChange::GrantPrivileges { .. }]);
         let current = "SELECT extversion = default_version FROM pg_extension JOIN pg_available_extensions ON name = extname WHERE extname = 'citext'";
         assert!(sqlx::query_scalar::<_, bool>(current).fetch_one(&mut reader).await?);
 
-        let refused = async |extensions: &BTreeMap<String, Option<String>>, settings: &BTreeMap<String, String>| {
-            let databases = [DatabaseSpec { name: "maps", roles: &roles, extensions, settings, schema: None, replicas: 1, .. }];
+        let refused = async |stated: &BTreeMap<String, Option<String>>, parameters: &BTreeMap<String, String>| {
+            let databases = [DatabaseSpec { name: "maps", roles: &roles, extensions: stated, settings: parameters, schema: None, replicas: 1, .. }];
             let spec = ServerSpec { databases: &databases, logins: &[], recorded: const { &BTreeMap::new() }, .. };
-            server.observe(&spec, &credentials).await.err().map(|errors| errors.iter().map(|error| Report::new(error).to_string()).collect::<Vec<_>>().join("; "))
+            administered.observe(&spec, &credentials).await.err().map(|errors| errors.iter().map(|error| Report::new(error).to_string()).collect::<Vec<_>>().join("; "))
         };
         let missing =
             refused(&BTreeMap::from([("absent".to_owned(), None), ("citext".to_owned(), Some("0.1".to_owned()))]), &owned(&[("role", "postgres"), ("transaction_isolation", "serializable")]))
                 .await
                 .unwrap_or_default();
         assert!(["extension absent is unavailable", "extension citext has no update path", "cannot hold settings role, transaction_isolation"].iter().all(|part| missing.contains(part)), "{missing}");
-        let invalid = refused(&extensions, &owned(&[("hnsw.ef_search", "many")])).await.unwrap_or_default();
+        let invalid = refused(&unpinned, &owned(&[("hnsw.ef_search", "many")])).await.unwrap_or_default();
         assert!(invalid.contains("hnsw.ef_search"), "{invalid}");
         Ok(())
     })

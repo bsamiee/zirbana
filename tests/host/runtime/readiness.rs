@@ -9,6 +9,7 @@ use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, RestartPolicy
 use bollard::query_parameters::{CreateContainerOptions, EventsOptions, ListContainersOptions};
 use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
+use nonempty_collections::NEVec;
 use rstest::rstest;
 use tokio::time;
 use zirbana::project;
@@ -53,8 +54,8 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     };
     let document =
         format!(r#"{{"schema":"{}","backend":"{backend}","local":{{"containers":[{{"id":"container:search","image":"{image}","keep":{{"ready":{stated}}}}}]}}}}"#, env!("CARGO_PKG_VERSION"));
-    let project = project::Project::from_json(document.as_bytes())?;
-    let resources = resolved(project.document(), SYSTEM).map_err(super::diagnostics)?;
+    let definition = project::Project::from_json(document.as_bytes())?;
+    let resources = resolved(definition.document(), SYSTEM).map_err(super::diagnostics)?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
     let project = Project::new(NAMESPACE, backend.clone());
     let pinned = PinnedImage::parse(image)?;
@@ -86,7 +87,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     let cleanup = Cleanup::named(docker, names, vec![project.network().name], Vec::new(), Vec::new());
     let change = Change::Create(Box::new(spec.clone()));
     let additional = spec.probe.runs_in_helper().then(probe_image).into_iter().chain(listener.then(|| PinnedImage::parse(SOCAT))).collect::<Result<Vec<_>, _>>()?;
-    stream::iter(iter::once(&pinned).chain(&additional)).map(async |image| docker.acquire(image, None).await).buffer_unordered(3).try_collect::<Vec<_>>().await?;
+    stream::iter(iter::once(&pinned).chain(&additional)).map(async |needed| docker.acquire(needed, None).await).buffer_unordered(3).try_collect::<Vec<_>>().await?;
     let since = docker.api().info().await?.system_time.ok_or_else(|| io::Error::other("Docker reported no system time"))?;
     let since = since.parse::<Timestamp>().map_err(io::Error::other)?.as_second().to_string();
     let event = async |action: &str, selected: &str| {
@@ -154,9 +155,10 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
             }
             Fixture::Running | Fixture::Exits => Ok(None),
             Fixture::Listener { after_failure, command } => {
-                match after_failure {
-                    true => drop(attempted("9006").await?),
-                    false => event("start", &spec.name).await?,
+                if after_failure {
+                    drop(attempted("9006").await?);
+                } else {
+                    event("start", &spec.name).await?;
                 }
                 let server = ContainerCreateBody {
                     image: Some(SOCAT.to_owned()),
@@ -192,7 +194,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     cleaned?;
     let state = state.ok_or_else(|| io::Error::other(format!("Docker omitted the runtime state of {}", spec.name)))?;
     assert_eq!(left, Vec::<String>::new(), "probe helpers still attached to {}", spec.name);
-    let failed = gate.as_ref().err().map(|failures| failures.split_first());
+    let failed = gate.as_ref().err().map(NEVec::split_first);
     match expected {
         Expected::Ready => assert_matches!(gate, Ok(()), "readiness of {stated}"),
         Expected::Refused { command: program, argument, status: exit } => assert_matches!(
@@ -206,7 +208,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
                     if name == &spec.name && command.split_whitespace().next() == Some(entry) && *status == exit,
                 "the selected container reports its own native exit before the probe {stated} passed",
             );
-            assert_eq!(state.exit_code, Some(exit));
+            assert_eq!(state.exit_code, Some(exit), "Docker keeps the native exit of {stated}");
         }
     }
     assert_eq!(state.running, Some(matches!(expected, Expected::Ready)), "Docker state after applying the gate {stated}");

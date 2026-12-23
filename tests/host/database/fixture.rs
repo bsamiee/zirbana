@@ -67,7 +67,7 @@ impl Console {
 
     async fn answer<T: DeserializeOwned>(&mut self) -> Result<T, Box<dyn Error>> {
         let line = timeout(DEADLINE, self.output.next_line()).await??.ok_or_else(|| io::Error::other("the peer closed before replying"))?;
-        Ok(serde_json::from_str(&line)?)
+        Ok(zirbana::decoding::read(line.as_bytes())?)
     }
 }
 
@@ -91,21 +91,22 @@ impl Attached {
             .kill_on_drop(true)
             .spawn()?;
         let mut console = Console::new(&mut child)?;
-        let label = serde_json::from_value(Self::result(console.answer().await?, 0)?)?;
+        let label = Self::result(&console.answer().await?, 0)?;
         Ok((Self { child, console, id: 0 }, label))
     }
 
-    fn result(answer: Value, id: u64) -> Result<Value, Box<dyn Error>> {
-        assert_eq!((&answer["jsonrpc"], &answer["id"]), (&json!("2.0"), &json!(id)));
+    fn result<T: DeserializeOwned>(answer: &Value, id: u64) -> Result<T, Box<dyn Error>> {
+        assert_eq!((answer.get("jsonrpc"), answer.get("id")), (Some(&json!("2.0")), Some(&json!(id))), "the session answered another request");
         assert!(answer.get("error").is_none(), "session refused request {id}: {:?}", answer.get("error"));
-        Ok(answer.get("result").cloned().ok_or_else(|| io::Error::other(format!("session response {id} omitted result")))?)
+        let result = answer.get("result").ok_or_else(|| io::Error::other(format!("session response {id} omitted result")))?;
+        Ok(zirbana::decoding::read(result.to_string().as_bytes())?)
     }
 
     async fn ask<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T, Box<dyn Error>> {
         self.id += 1;
         let line = json!({ "jsonrpc": "2.0", "id": self.id, "method": method, "params": params });
         self.console.input.write_all(format!("{line}\n").as_bytes()).await?;
-        Ok(serde_json::from_value(Self::result(self.console.answer().await?, self.id)?)?)
+        Self::result(&self.console.answer().await?, self.id)
     }
 
     async fn fixture(&mut self, request: &Value, instance: &str) -> Result<Given, Box<dyn Error>> { self.ask("fixture", json!({ "request": request, "instance": instance })).await }
@@ -165,14 +166,15 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
     let socket = EngineHome::User(home.path()).path(Location::Socket { version: &Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?.version });
     let mut holder = Client::new(UnixStream::connect(socket).await?);
     timeout(DEADLINE, holder.hold(&label)).await??;
-    let (one, two) = tokio::try_join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"))?;
+    let (one, two) = tokio::join!(first.fixture(&request, "shared"), second.fixture(&request, "shared"));
+    let (one, two) = (one?, two?);
     let (one_names, two_names) = (&one.values, &two.values);
     assert_ne!(one_names.database, two_names.database);
-    assert_eq!((&one_names.host[..], &one_names.port, &one_names.tls[..]), ("127.0.0.1", &two_names.port, "false"));
+    assert_eq!((one_names.host.as_str(), &one_names.port, one_names.tls.as_str()), ("127.0.0.1", &two_names.port, "false"));
     let options: PgConnectOptions = one_names.url.parse()?;
     assert_eq!(
         (options.get_host(), options.get_port().to_string(), options.get_username(), options.get_database()),
-        (&one_names.host[..], one_names.port.clone(), &one_names.user[..], Some(&one_names.database[..]))
+        (one_names.host.as_str(), one_names.port.clone(), one_names.user.as_str(), Some(one_names.database.as_str()))
     );
     let servers = listed(&docker, &scope, label.as_ref()).await?;
     assert_eq!(servers.len(), 2);
@@ -185,9 +187,9 @@ async fn shared_fixtures_copy_extensions_and_defaults_and_the_last_holder_releas
         assert_eq!(identity(&data.pool_url).await?, expected);
     }
     let insert = "INSERT INTO notes (body, embedding) VALUES ($1, '[1,2,3]') RETURNING id, embedding <-> '[1,2,7]'::vector";
-    let own = sqlx::query_as::<_, (i64, f64)>(insert).bind("private").fetch_one(&mut mine).await?;
+    let private = sqlx::query_as::<_, (i64, f64)>(insert).bind("private").fetch_one(&mut mine).await?;
     let sibling = sqlx::query_as::<_, (i64, f64)>(insert).bind("sibling").fetch_one(&mut other).await?;
-    assert_eq!((own, sibling), ((1, 4.0), (1, 4.0)), "both copies have independent identity sequences and the extension operator");
+    assert_eq!((private, sibling), ((1, 4.0), (1, 4.0)), "both copies have independent identity sequences and the extension operator");
     let grantees =
         sqlx::query_scalar::<_, String>("SELECT DISTINCT pg_get_userbyid(a.grantee)::text FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE c.oid = 'notes'::regclass ORDER BY 1")
             .fetch_all(&mut mine)
