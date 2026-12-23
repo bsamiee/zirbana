@@ -77,6 +77,10 @@
 
     "oxc.configPath": ".config/oxlint.json",
 
+    // --- [RUFF] ------------------------------------------------------------------------
+
+    "ruff.path": ["${workspaceFolder}/.cache/editor-tools/bin/ruff"],
+
     // --- [SEARCH] ----------------------------------------------------------------------
 
     "search.exclude": {

@@ -15,8 +15,6 @@
         nix-index-database.follows = "";
         disko.follows = "";
         llm-agents.follows = "";
-        nixos-apple-silicon.follows = "";
-        nixos-wsl.follows = "";
         opnix.follows = "";
       };
     };
@@ -45,15 +43,15 @@
           # --- [SLICES]
 
           devEnvs.slices = {
-            base = {
-              packages = [ pkgs.bash ] ++ lib.optionals isLinux [ pkgs.perl pkgs.pkg-config ];
-              variables = lib.optionalAttrs isLinux {
-                PKG_CONFIG_PATH = lib.makeSearchPath "lib/pkgconfig" [ pkgs.openssl.dev ];
-              };
-            };
+            base.packages = [ pkgs.bash ];
             python = {
               requires = [ "base" ];
-              python.sdk = null;
+              python = { };
+              packages = [
+                pkgs.local.ruff
+                pkgs.local.ty
+              ];
+              variables.UV_CACHE_DIR = "@cache@/uv-abi";
             };
             pack = {
               requires = [ "base" ];
@@ -61,12 +59,13 @@
               dotnet = { };
               packages = [ pkgs.jq ];
             };
-            install.requires = [
-              "python"
-              "pack"
-            ];
+            publish = {
+              requires = [ "pack" ];
+              packages = [ pkgs.local.uv ];
+            };
             engine = {
-              requires = [ "python" ];
+              requires = [ "base" ];
+              python = { };
               rust = {
                 components = [ ];
                 targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
@@ -87,17 +86,16 @@
             };
             default = {
               requires = [
-                "install"
+                "python"
+                "pack"
+                "engine"
                 "regctl"
               ];
-              rust = { };
-              compilerCache = { };
+              rust.targets = [ ];
               packages = [
                 pkgs.local.cargo-nextest
-                pkgs.local.ty
-                pkgs.local.cargo-zigbuild
-                pkgs.zig
-              ];
+              ]
+              ++ lib.optional isLinux pkgs.local.cargo-zigbuild;
             };
           };
 

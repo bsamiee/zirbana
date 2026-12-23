@@ -241,7 +241,7 @@ jobs:
                     uses: bsamiee/Parametric_Forge/.github/actions/nix-env@main
                     timeout-minutes: 15
                     with:
-                        dev-shell: ci-install
+                        dev-shell: ci-publish
                   - name: Download packages
                     uses: actions/download-artifact@v8.0.2
                     timeout-minutes: *net
