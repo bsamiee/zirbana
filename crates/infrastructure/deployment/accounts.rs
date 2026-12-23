@@ -20,7 +20,8 @@ pub(crate) mod compute;
 mod costs;
 pub mod credentials;
 mod databases;
-mod dns;
+pub(crate) mod dns;
+mod edge;
 mod networks;
 mod object_storage;
 pub mod requirements;
@@ -137,7 +138,7 @@ impl Accounts {
                     [None, None, None, None] if self.is_native() => azure::Credential::Environment,
                     _ => return Err(self.missing(credentials::AZURE, target)),
                 };
-                Ok(azure::Client::connect(credential, None)?)
+                Ok(azure::Client::connect(credential, Some(self.value(credentials::AZURE_AUTHORITY_HOST).unwrap_or_default()))?)
             })
             .cloned()
     }

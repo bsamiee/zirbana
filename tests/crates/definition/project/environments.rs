@@ -248,6 +248,10 @@ fn place_row_breaking_a_rule_is_refused_by_its_row(#[case] fields: &str, #[case]
     r#""settings":[{"app":"app:portfolio","values":{}},{"app":"app:portfolio","values":{"logLevel":"error"}}]"#,
     &["`environment:production` settings[1] <- `environment:production` settings[0]"]
 )]
+#[case::certificate_directory_over_http(
+    r#""machines":[@web],"ingress":{"machine":"machine:web","certificates":{"email":"ops@example.com","directory":"http://ca.example.com/directory"}}"#,
+    &["`environment:production` ingress.certificates.directory"]
+)]
 fn reference_breaking_a_rule_is_refused_by_what_names_it(#[case] fields: &str, #[case] want: &[&str]) -> Result<(), DocumentError> {
     assert_refused(checked(&production(fields))?, want, "an app, a queue, an instance, or an override, refused once by what names it");
     Ok(())

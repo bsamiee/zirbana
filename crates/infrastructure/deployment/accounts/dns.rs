@@ -20,3 +20,5 @@ impl Accounts {
 
     pub async fn zone_client(&self, zone: &DnsZone) -> Result<ZoneClient, AccountError> { Ok(self.zones(zone).await?.open(zone.id().domain.as_ref()).await?) }
 }
+
+pub(crate) const fn chooses_ttl(zone: &DnsZone) -> bool { matches!(zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }) }

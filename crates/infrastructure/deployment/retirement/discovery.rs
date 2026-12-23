@@ -41,12 +41,13 @@ impl<'definition> Inputs<'definition> {
         let named = crate::plan::environment(document, environment)?;
         let desired = match (selection, named.machines.as_slice()) {
             (Selection::Obsolete { .. }, []) if named.routes.is_empty() && named.daemons.is_empty() => Desired::default(),
-            (Selection::Obsolete { .. }, []) => return Err(RemovalError::Routed.into()),
-            (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::WorkloadsOnly.into()),
+            (Selection::Obsolete { .. }, []) => return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
+            (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::refused("workload retirement cannot retire a provider machine").into()),
             (Selection::Obsolete { .. } | Selection::Workloads, _) => {
                 let placed = zirbana_placement::placement::placed(document, named).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) })?;
                 match selection {
-                    Selection::Workloads if !placed.routes.is_empty() || !placed.resources.daemons.is_empty() => return Err(RemovalError::Routed.into()),
+                    Selection::Workloads if !placed.routes.is_empty() || !placed.resources.daemons.is_empty() =>
+                        return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
                     Selection::Obsolete { .. } | Selection::Workloads => (),
                 }
                 Desired {
@@ -89,7 +90,7 @@ impl Inputs<'_> {
                     let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), crate::ingress::live_backends(&docker, project));
                     let engine = identity
                         .map_err(|error| DeploymentError::from(DriverError::from(error)))
-                        .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::UnknownEngine.into()));
+                        .and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(|| RemovalError::refused("Docker engine did not provide an identity").into()));
                     Validated::from(engine)
                         .map3(Validated::from(view.map_err(DeploymentError::from)), Validated::from(live), |engine, view, live| Runtime {
                             docker,
@@ -110,7 +111,7 @@ impl Inputs<'_> {
         let (machines, mut outcomes): (BTreeMap<_, _>, Vec<_>) = reached.into_iter().partition_map(|(machine, runtime)| {
             let runtime = runtime.and_then(|runtime| match counts.get(&runtime.engine) {
                 Some(1) => Ok(runtime),
-                _ => Err(RemovalError::RepeatedEngine(runtime.engine).into()),
+                _ => Err(RemovalError::refused(format!("several machines resolve to Docker engine {}", runtime.engine)).into()),
             });
             match runtime {
                 Ok(runtime) => itertools::Either::Left((machine, runtime)),
@@ -122,7 +123,7 @@ impl Inputs<'_> {
                 .map(async |(domain, retirement)| {
                     let proposal = async {
                         let Some(publication) = retirement? else { return Ok(None) };
-                        let docker = &machines.get(&publication.owner).ok_or(RemovalError::UnknownIngress)?.docker;
+                        let docker = &machines.get(&publication.owner).ok_or_else(|| RemovalError::refused("the ingress machine is unavailable for DNS retirement"))?.docker;
                         let proposal = publication.proposal(recorded, docker, project, accounts, state).await?;
                         let records = proposal
                             .changes()
@@ -141,7 +142,11 @@ impl Inputs<'_> {
                 .collect::<Vec<_>>(),
             stream::iter(named.retire_machines.iter().filter(|request| !provider::is_retired(request, state)))
                 .map(async |request| {
-                    let probe = if named.machines.iter().any(|machine| machine.id == request.machine) { Err(RemovalError::Assigned.into()) } else { provider::observe(request, accounts, state).await };
+                    let probe = if named.machines.iter().any(|machine| machine.id == request.machine) {
+                        Err(RemovalError::refused("the environment still assigns capacity to this machine").into())
+                    } else {
+                        provider::observe(request, accounts, state).await
+                    };
                     (request.machine.clone(), probe)
                 })
                 .buffered(bound.get())
@@ -195,7 +200,7 @@ impl Inputs<'_> {
             prior
                 .difference(&declared)
                 .filter(|machine| named.retire_machines.iter().all(|request| request.machine.name() != **machine))
-                .map(|machine| unavailable(Location::Machine((*machine).clone()), RemovalError::UndeclaredMachine)),
+                .map(|machine| unavailable(Location::Machine((*machine).clone()), RemovalError::refused("the prior allocation needs a machine declaration or a transfer before retirement"))),
         );
         outcomes.extend(declared.union(&prior).filter(|machine| !retiring.contains(**machine)).map(|machine| Outcome::Retained { machine: (*machine).clone(), resource: Retained::Machine }));
         Ok(Discovery { machines, actions, outcomes, proposals })

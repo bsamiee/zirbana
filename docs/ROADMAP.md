@@ -16,9 +16,7 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [02]   | DigitalOcean machines answer the internet on every port, SSH included                           | `networking/virtual-networks`  | Cloud firewalls accept what the plan lists            |
 |  [03]   | Docker requests fail after 2 minutes without an answer, whatever the command's deadline         | `containers/docker`            | Operations bound their requests by their own deadline |
 |  [04]   | Large schemas fail to plan or apply, as their helper container ends after five minutes          | `deployment/services/postgres` | Helpers end at the command's deadline                 |
-|  [05]   | ACME directories are accepted over `http`, which RFC 8555 forbids                               | `definition/project`           | Directories take `https` alone                        |
-|  [06]   | Accounts of different Azure clouds cannot share a definition, as one variable selects the cloud | `cloud/accounts`               | Each account states its cloud                         |
-|  [07]   | Plans lack prices of shared-core, C2, M1, M2 and custom N1 machines on Compute Engine           | `cloud/compute`                | Each size the plan orders has a price                 |
+|  [05]   | Plans lack prices of shared-core, C2, M1, M2 and custom N1 machines on Compute Engine           | `cloud/compute`                | Each size the plan orders has a price                 |
 
 ## [02]-[FOUNDATION]
 

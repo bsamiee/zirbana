@@ -23,6 +23,7 @@ impl CredentialSets {
 pub const AWS: CredentialSets = CredentialSets(&[&["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]]);
 pub const AWS_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
 
+pub const AZURE_AUTHORITY_HOST: &str = "AZURE_AUTHORITY_HOST";
 pub const AZURE_ACCESS_TOKEN: &str = "AZURE_ACCESS_TOKEN";
 pub const AZURE_CLIENT_ID: &str = "AZURE_CLIENT_ID";
 pub const AZURE_CLIENT_SECRET: &str = "AZURE_CLIENT_SECRET";
@@ -107,7 +108,7 @@ impl Secret {
     pub fn ambient_capable(&self) -> bool { matches!(self, Self::Credential { scope: None, sets } if [AWS, AZURE, GOOGLE].contains(sets)) }
 
     pub fn ancillary_variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
-        const ANCILLARY: [(CredentialSets, &str); 4] = [(AWS, AWS_SESSION_TOKEN), (R2, R2_SESSION_TOKEN), (INCUS, INCUS_SERVER_CA), (S3, S3_SESSION_TOKEN)];
+        const ANCILLARY: [(CredentialSets, &str); 5] = [(AWS, AWS_SESSION_TOKEN), (AZURE, AZURE_AUTHORITY_HOST), (R2, R2_SESSION_TOKEN), (INCUS, INCUS_SERVER_CA), (S3, S3_SESSION_TOKEN)];
         match self {
             Self::Credential { scope, sets } => ANCILLARY.into_iter().find(|(provider, _)| sets == provider).map(|(_, variable)| credential_variable(scope.as_ref(), variable)),
             Self::Named(_) => None,

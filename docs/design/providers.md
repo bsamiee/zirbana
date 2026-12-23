@@ -28,7 +28,7 @@ environment('production', {
 
 - Providers with one account need no entry. Their variables name it, and a token reaching more than one account is refused with the list
 - Second accounts at one provider read the same variables behind their name (`LABS_DIGITALOCEAN_ACCESS_TOKEN`)
-- Azure Government and China are selected by `AZURE_AUTHORITY_HOST`, AWS partitions by the region
+- Azure Government and China are selected by `AZURE_AUTHORITY_HOST` of each account, AWS partitions by the region
 - Credentials for a different account `id` stop the plan before any read of resources
 - Account credentials stay until every resource recorded under them is deleted
 

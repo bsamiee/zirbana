@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io;
@@ -54,52 +55,28 @@ pub struct Applied {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemovalError {
-    #[error("could not read retirement plan at {path}")]
-    Read { path: PathBuf, source: io::Error },
-    #[error("could not save retirement plan at {path}")]
-    Save { path: PathBuf, source: io::Error },
+    #[error("could not use the retirement plan at {path}")]
+    File { path: PathBuf, source: io::Error },
     #[error("invalid retirement plan at {path}")]
     Invalid { path: PathBuf, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("this retirement plan belongs to backend {expected}, current backend is {actual}")]
-    Backend { expected: Name, actual: Name },
     #[error("the environment has unfinished deployment {0}")]
     Deploying(Revision),
-    #[error("the environment still declares routes or supervisor jobs")]
-    Routed,
-    #[error("workload retirement cannot retire a provider machine")]
-    WorkloadsOnly,
-    #[error("Docker engine did not provide an identity")]
-    UnknownEngine,
-    #[error("several machines resolve to Docker engine {0}")]
-    RepeatedEngine(String),
     #[error("Docker engine changed from {expected} to {actual}")]
     DifferentEngine { expected: String, actual: String },
     #[error("the observed dependencies or ownership changed")]
     Drift,
-    #[error("the prior allocation needs a machine declaration or a transfer before retirement")]
-    UndeclaredMachine,
-    #[error("cannot retire a service while another workload could still be using it")]
-    Clients,
-    #[error("an attached container could not be retired")]
-    Attachment,
-    #[error("the ingress machine is unavailable for DNS retirement")]
-    UnknownIngress,
-    #[error("the provider does not expose retirement of this machine")]
-    Provider,
-    #[error("the machine has no matching native allocation or adoption record for this account and location")]
-    ProviderIdentity,
-    #[error("the environment still assigns capacity to this machine")]
-    Assigned,
-    #[error("the provider deletes the root disk when retiring this machine")]
-    RootStorage,
-    #[error("retirement would erase durable storage for {owners:?}")]
-    DurableStorage { owners: BTreeSet<Name> },
     #[error("the provider has yet to establish that the machine is retired")]
     ProviderPending,
+    #[error("{0}")]
+    Refused(Cow<'static, str>),
     #[error(transparent)]
     Account(#[from] AccountError),
     #[error(transparent)]
     Docker(#[from] DockerError),
+}
+
+impl RemovalError {
+    pub(crate) fn refused(reason: impl Into<Cow<'static, str>>) -> Self { Self::Refused(reason.into()) }
 }
 
 impl From<zirbana_accounts::ProviderError> for RemovalError {
@@ -112,12 +89,12 @@ impl From<RemovalError> for DeploymentError {
 
 impl Retirement {
     pub async fn load(path: &Path) -> Result<Self, DeploymentError> {
-        let bytes = fs_err::tokio::read(path).await.map_err(|source| RemovalError::Read { path: path.to_owned(), source })?;
+        let bytes = fs_err::tokio::read(path).await.map_err(|source| RemovalError::File { path: path.to_owned(), source })?;
         zirbana::decoding::read(&bytes).map_err(|source| RemovalError::Invalid { path: path.to_owned(), source }.into())
     }
 
     pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
-        let write = |source| RemovalError::Save { path: path.to_owned(), source };
+        let write = |source| RemovalError::File { path: path.to_owned(), source };
         let contents = serde_json::to_vec_pretty(self).map_err(|error| write(io::Error::from(error)))?;
         zirbana_filesystem::replace(path, 0o600, contents.as_slice()).map_err(|source| write(source).into())
     }
@@ -130,7 +107,9 @@ impl Retirement {
     pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
 
     pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
-        (document.backend == self.backend).then_some(()).ok_or_else(|| RemovalError::Backend { expected: self.backend.clone(), actual: document.backend.clone() })?;
+        (document.backend == self.backend)
+            .then_some(())
+            .ok_or_else(|| RemovalError::refused(format!("this retirement plan belongs to backend {}, current backend is {}", self.backend, document.backend)))?;
         let inputs = run.bounded(async || Inputs::read(document, &self.environment, host, &self.selection).await).await?;
         let storage = run.bounded(async || environment_store(document, host, &inputs.held).await).await?;
         let holder = host.claimant(format_args!("{} {}", OperationAction::Retire, self.environment))?;
@@ -195,7 +174,7 @@ impl Retirement {
                             .then_some(())
                             .ok_or(RemovalError::Drift)?;
                         let blocked = clients || outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
-                        (!blocked || current.power.is_none()).then_some(()).ok_or(RemovalError::Clients)?;
+                        (!blocked || current.power.is_none()).then_some(()).ok_or_else(|| RemovalError::refused("cannot retire a service while another workload could still be using it"))?;
                         let request = inputs.named.retire_machines.iter().find(|request| &request.machine == machine).ok_or(RemovalError::Drift)?;
                         Ok(Outcome::Removed(provider::remove(request, accounts, current, &mut Provisioning { claim, revision: self.revision, deadline: Some(deadline) }).await?))
                     }
@@ -219,8 +198,12 @@ impl Retirement {
                             (None, Effect::Docker(step)) => {
                                 let approved = matches!(current, Some(Effect::Docker(found)) if step == found);
                                 (approved || !present(&view.view, identity)).then_some(()).ok_or(RemovalError::Drift)?;
-                                (!step.dependencies.iter().any(|id| failed.contains(&(machine, id.as_str())))).then_some(()).ok_or(RemovalError::Attachment)?;
-                                (!clients || matches!(step.stage, Stage::Workload | Stage::Network)).then_some(()).ok_or(RemovalError::Clients)?;
+                                (!step.dependencies.iter().any(|id| failed.contains(&(machine, id.as_str()))))
+                                    .then_some(())
+                                    .ok_or_else(|| RemovalError::refused("an attached container could not be retired"))?;
+                                (!clients || matches!(step.stage, Stage::Workload | Stage::Network))
+                                    .then_some(())
+                                    .ok_or_else(|| RemovalError::refused("cannot retire a service while another workload could still be using it"))?;
                                 let id = operation(claim.state(), target, self.revision);
                                 claim.intend(&id, Timestamp::now(), Some(machine.clone())).await?;
                                 if network { docker.remove_owned_network(project, identity).await } else { docker.remove_owned_container(project, identity).await }.map_err(RemovalError::from)?;

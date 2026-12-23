@@ -12,18 +12,17 @@ use zirbana::environment::Environment;
 use zirbana::names::{Domain, Name};
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Id, Kind};
-use zirbana_accounts::Provider;
 use zirbana_dns::changes::RecordPlan;
 use zirbana_dns::propagation::propagation;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient};
 use zirbana_docker::{Docker, Project};
-use zirbana_edge::CacheRules;
 use zirbana_state::environment::{Claim, Snapshot};
 use zirbana_state::journal::{NativeReceipt, Operation, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
+use crate::accounts::dns::chooses_ttl;
 use crate::record::Deployed;
 
 // --- [EVIDENCE] ------------------------------------------------------------------------
@@ -295,11 +294,10 @@ async fn rejected(claim: &mut Claim<'_, Deployed>, operation: &OperationId) -> R
 }
 
 async fn retire_cache(zone: &DnsZone, authority: &Zone, host: &Domain, owner: &str, records: &[RecordSet], accounts: &Accounts) -> Result<(), DeploymentError> {
-    let is_tunneled = records.iter().filter(|set| set.is_proxied()).flat_map(RecordSet::values).any(|value| value.to_string().ends_with(".cfargotunnel.com."));
-    if authority.provider == Some(Provider::Cloudflare) && is_tunneled {
-        CacheRules::new(accounts.scope(zone.credential_scope()).cloudflare(zone.id())?, authority.id.clone()).delete(host.as_ref(), owner).await?;
+    match accounts.cache_rules(zone, authority)?.filter(|_| records.iter().any(RecordSet::is_proxied)) {
+        Some(rules) => Ok(rules.delete(host.as_ref(), owner).await?),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 async fn serving<'environment>(named: &'environment Environment, accounts: &Accounts, authority: &Zone) -> Result<(&'environment DnsZone, ZoneClient), DeploymentError> {
@@ -336,7 +334,7 @@ fn addresses(host: &Domain, zone: &DnsZone, origins: &[IpAddr], ttl: Option<NonZ
     let ttl_of = |set: &RecordSet| {
         ttl.map(|value| Ttl::Seconds(value.get()))
             .or_else(|| previous.iter().find(|held| held.key() == set.key()).map(RecordSet::ttl))
-            .or_else(|| matches!(zone, DnsZone::Cloudflare(_) | DnsZone::External { .. }).then_some(Ttl::Automatic))
+            .or_else(|| chooses_ttl(zone).then_some(Ttl::Automatic))
             .ok_or_else(|| super::refused(owner, format!("new records of {} require a DNS TTL", set.key())))
     };
     let sets = RecordSet::addresses(host.as_ref(), Ttl::Automatic, origins.iter().copied())?;

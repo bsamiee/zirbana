@@ -1,0 +1,26 @@
+use zirbana::provider::{DnsZone, cloudflare};
+use zirbana_accounts::Provider;
+use zirbana_dns::zones::Zone;
+use zirbana_edge::{CacheRules, Tunnels};
+
+use super::{AccountError, Accounts};
+use crate::DeploymentError;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Accounts {
+    pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &cloudflare::Tunnel) -> Result<(Tunnels, CacheRules), DeploymentError> {
+        let refused = |reason: &str| DeploymentError::Destination { name: zone.id().to_string(), reason: reason.to_owned() };
+        let tunnels = Tunnels::connect(self.scope(tunnel.credential.as_ref()).cloudflare(zone.id())?).await?;
+        let bound = self.zone_client(zone).await?;
+        let rules = self.cache_rules(zone, bound.zone())?.ok_or_else(|| refused("Cloudflare proxies a tunnel's hostname from a Cloudflare zone alone"))?;
+        (bound.zone().account.as_deref().and_then(|account| account.parse().ok()) == Some(tunnels.account()))
+            .ok_or_else(|| refused("Cloudflare proxies a tunnel's hostname from a zone of the tunnel's own account alone"))?;
+        Ok((tunnels, rules))
+    }
+
+    pub(crate) fn cache_rules(&self, zone: &DnsZone, authority: &Zone) -> Result<Option<CacheRules>, AccountError> {
+        let client = (authority.provider == Some(Provider::Cloudflare)).then(|| self.scope(zone.credential_scope()).cloudflare(zone.id())).transpose()?;
+        Ok(client.map(|client| CacheRules::new(client, authority.id.clone())))
+    }
+}

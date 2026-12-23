@@ -345,6 +345,10 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
         .as_ref()
         .filter(|ingress| !has_machine(&ingress.machine))
         .map(|ingress| root.keys(&["ingress", "machine"]).refuse(format!("`{}` holds no `{}`", environment.id, ingress.machine)));
+    let directories = environment.ingress.iter().filter_map(|stated| stated.certificates.as_ref()?.directory.as_ref());
+    let directory = directories
+        .filter(|directory| directory.as_ref().scheme() != "https")
+        .map(|directory| root.keys(&["ingress", "certificates", "directory"]).refuse(format!("`{directory}` answers over `http`, where ACME takes `https` alone")));
     let retiring = root.key("retireMachines");
     let retirements = environment.retire_machines.iter().enumerate().filter_map(|(index, retired)| {
         let at = retiring.index(index);
@@ -363,6 +367,7 @@ fn check_environment(document: &Document, environment: &Environment, declared: &
         .chain(endpoints("service", |scrape| scrape.service.to_string()))
         .chain(endpoints("endpoint", |scrape| scrape.endpoint.to_string()))
         .chain(ingress)
+        .chain(directory)
         .chain(listed(&retiring, environment.retire_machines.iter().map(|retired| &retired.machine)))
         .chain(retirements)
         .chain(environment.machines.iter().filter_map(|machine| machine.check(environment)))

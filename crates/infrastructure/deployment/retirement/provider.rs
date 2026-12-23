@@ -1,6 +1,7 @@
 use core::cell::Cell;
 use std::collections::BTreeSet;
 
+use itertools::Itertools;
 use jiff::Timestamp;
 use zirbana::environment::Environment;
 use zirbana::machine::{Retirement, StorageDisposition};
@@ -21,22 +22,26 @@ use crate::remote::server::{located, provider_scope};
 
 pub(super) async fn observe(request: &Retirement, accounts: &Accounts, state: &Snapshot<Deployed>) -> Result<ProviderImpact, DeploymentError> {
     let (target, origin) = owned(request, state)?;
-    let provider = provider(&request.capacity).ok_or(RemovalError::Provider)?;
+    let provider = provider(&request.capacity).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
     let storage = request.storage;
-    (!is_ordered(&request.capacity)).ok_or(RemovalError::Provider)?;
+    (!is_ordered(&request.capacity)).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
     let volumes = state.contents.volumes.iter().filter(|(_, machine)| *machine == request.machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
     let machines = accounts.machines(&request.capacity, None).await?;
     let power = if machines.is_deleted(target).await? {
         None
     } else {
-        (!serving(request, state, origin) && !crate::ingress::occupied(state, &request.machine)?).then_some(()).ok_or(RemovalError::Clients)?;
+        (!serving(request, state, origin) && !crate::ingress::occupied(state, &request.machine)?)
+            .then_some(())
+            .ok_or_else(|| RemovalError::refused("cannot retire a service while another workload could still be using it"))?;
         match storage {
-            StorageDisposition::Retain if deletes_boot_disk(&request.capacity) => return Err(RemovalError::RootStorage.into()),
-            StorageDisposition::Delete if !volumes.is_empty() => return Err(RemovalError::DurableStorage { owners: volumes }.into()),
+            StorageDisposition::Retain if deletes_boot_disk(&request.capacity) => return Err(RemovalError::refused("the provider deletes the root disk when retiring this machine").into()),
+            StorageDisposition::Delete if !volumes.is_empty() => return Err(RemovalError::refused(format!("retirement would erase durable storage for {}", volumes.iter().join(", "))).into()),
             _ => (),
         }
         let instance = located(accounts, &request.capacity, target.id).await?;
-        (instance.id == target.immutable && machines.is_adopted(target).await?).then_some(()).ok_or(RemovalError::ProviderIdentity)?;
+        (instance.id == target.immutable && machines.is_adopted(target).await?)
+            .then_some(())
+            .ok_or_else(|| RemovalError::refused("the machine has no matching native allocation or adoption record for this account and location"))?;
         Some(instance.power)
     };
     Ok(ProviderImpact { provider, id: target.id.to_owned(), immutable_id: target.immutable.to_owned(), storage, volumes, power })
@@ -88,7 +93,10 @@ async fn advance(request: &Retirement, machines: &Machines, owned: MachineIdenti
                 return Ok(None);
             }
             let found = machines.read(owned.id).await?;
-            found.as_ref().is_none_or(|found| found.id == owned.immutable).ok_or(RemovalError::ProviderIdentity)?;
+            found
+                .as_ref()
+                .is_none_or(|found| found.id == owned.immutable)
+                .ok_or_else(|| RemovalError::refused("the machine has no matching native allocation or adoption record for this account and location"))?;
             Ok(found)
         },
         |found, _| match id.action {
@@ -142,15 +150,21 @@ pub(super) fn is_retired(request: &Retirement, state: &Snapshot<Deployed>) -> bo
 
 fn owned<'state>(request: &Retirement, state: &'state Snapshot<Deployed>) -> Result<(MachineIdentity<'state>, Timestamp), DeploymentError> {
     let Retirement { machine, capacity, provider_id, .. } = request;
-    let record = state.contents.servers.get(machine.name()).ok_or(RemovalError::ProviderIdentity)?;
-    let (id, immutable_id) = record.id.as_deref().zip(record.immutable_id.as_deref()).ok_or(RemovalError::ProviderIdentity)?;
-    (record.scope.is_some() && record.scope == provider_scope(capacity)? && id == provider_id).then_some(()).ok_or(RemovalError::ProviderIdentity)?;
+    let record = state.contents.servers.get(machine.name()).ok_or_else(|| RemovalError::refused("the machine has no matching native allocation or adoption record for this account and location"))?;
+    let (id, immutable_id) = record
+        .id
+        .as_deref()
+        .zip(record.immutable_id.as_deref())
+        .ok_or_else(|| RemovalError::refused("the machine has no matching native allocation or adoption record for this account and location"))?;
+    (record.scope.is_some() && record.scope == provider_scope(capacity)? && id == provider_id)
+        .then_some(())
+        .ok_or_else(|| RemovalError::refused("the machine has no matching native allocation or adoption record for this account and location"))?;
     let origin = record
         .operation
         .as_ref()
         .filter(|source| matches!(source.action, OperationAction::Create | OperationAction::Adopt) && matches!(&source.target, OperationTarget::Machine(owner) if owner == machine))
         .and_then(|source| state.journal().get(source))
         .filter(|operation| operation.outcome() == Some(&OperationOutcome::Applied))
-        .ok_or(RemovalError::ProviderIdentity)?;
+        .ok_or_else(|| RemovalError::refused("the machine has no matching native allocation or adoption record for this account and location"))?;
     Ok((MachineIdentity { id, immutable: immutable_id, owner: Some(origin.request()) }, origin.completed_at().unwrap_or(origin.at())))
 }
