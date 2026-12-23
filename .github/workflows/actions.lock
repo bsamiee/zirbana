@@ -8,19 +8,19 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
-        - 'bsamiee/parametric_forge@a4c4c751bd90bdfb9b2b1bc4d08f75c6d21de0a8'
-        - 'mic92/niks3-action@53fc4d8be8e7f3693e1a6be91eede40590b0d1d2'
+        - 'bsamiee/parametric_forge@main'
+        - 'mic92/niks3-action@v1.12.0'
     '.github/workflows/release.yml':
         - 'actions/attest@v4.2.2'
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
-        - 'bsamiee/parametric_forge@a4c4c751bd90bdfb9b2b1bc4d08f75c6d21de0a8'
+        - 'bsamiee/parametric_forge@main'
         - 'nuget/login@v1.2.0'
     '.github/workflows/update-pins.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/create-github-app-token@v3.4.0'
-        - 'bsamiee/parametric_forge@a4c4c751bd90bdfb9b2b1bc4d08f75c6d21de0a8'
+        - 'bsamiee/parametric_forge@main'
 dependencies:
     'actions/attest@v4.2.2':
         ref: 'v4.2.2'
@@ -52,15 +52,15 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'bsamiee/parametric_forge@a4c4c751bd90bdfb9b2b1bc4d08f75c6d21de0a8':
+    'bsamiee/parametric_forge@main':
         ref: 'main'
-        commit: 'sha1-a4c4c751bd90bdfb9b2b1bc4d08f75c6d21de0a8'
+        commit: 'sha1-a62982981f14d6be087b30286881cd244c53da59'
         owner_id: 155845508
         repo_id: 1044457900
         uses:
             - 'actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3'
             - 'nixos/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78'
-    'mic92/niks3-action@53fc4d8be8e7f3693e1a6be91eede40590b0d1d2':
+    'mic92/niks3-action@v1.12.0':
         ref: 'v1.12.0'
         commit: 'sha1-53fc4d8be8e7f3693e1a6be91eede40590b0d1d2'
         owner_id: 96200
