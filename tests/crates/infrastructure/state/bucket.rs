@@ -70,8 +70,8 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
     let store = ClaimStore::Bucket { store, root: Arc::new(StateKey::generate()) };
     let holder = ann()?;
     let contender = Holder { user: "bob".into(), ..holder.clone() };
-    let claim = json!({"id":"5d9c2f0e-9a0b-4c53-8d1c-7a3a3d0f6a11", "holder":holder});
-    let body = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8", "claim":claim, "state":null, "archive":null, "history":[]});
+    let active = json!({"id":"5d9c2f0e-9a0b-4c53-8d1c-7a3a3d0f6a11", "holder":holder});
+    let body = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8", "claim":active, "state":null, "archive":null, "history":[]});
     let peer = tokio::task::spawn_blocking(move || {
         let request = server.recv_timeout(Duration::from_secs(15))?.ok_or_else(|| io::Error::other("S3 peer received no request for the active record"))?;
         assert_eq!(
