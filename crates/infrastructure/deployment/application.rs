@@ -50,7 +50,6 @@ pub struct LaunchFailure {
 struct Requested<'document> {
     app: &'document App,
     rows: Vec<(&'document Name, &'document Process, Option<NonZero<usize>>)>,
-    plain: BTreeMap<&'document Key, &'document str>,
     configuration: Result<(Vec<String>, Option<Vec<u8>>), DeploymentError>,
 }
 
@@ -97,13 +96,21 @@ pub(crate) async fn launched(
                         .map(|site| (Vec::new(), Some(site))),
                     Source::Base(_) | Source::Image(_) => runtime_values(document, app, instances, &serving, proxy).map(|variables| (variables, None)),
                 };
-                (&app.id, Requested { app, rows, plain, configuration })
+                (&app.id, Requested { app, rows, configuration })
             })
         })
         .collect::<BTreeMap<_, _>>();
     if !document.apps.is_empty() {
         docker.ensure_network(&project.namespace, project.network()).await?;
     }
+    let input = OnceCell::new();
+    let image = async |app: &App| {
+        let input = match app.source {
+            Source::Image(_) => None,
+            Source::Base(_) | Source::Files(_) => Some(input.get_or_try_init(|| image::input(host, &document.apps)).await?),
+        };
+        image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound)).await
+    };
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in schedule.waves {
         wave.retain(|app| match missing_producer(app, schedule.needs.get(app), &started) {
@@ -113,11 +120,11 @@ pub(crate) async fn launched(
             }
             None => true,
         });
-        let seed_failures = seeds::run((docker, daemon, project), (document, host), instances, record, bound, &wave).await?;
+        let seed_failures = seeds::run((docker, daemon, project), (document, host), instances, record, &image, &wave).await?;
         wave.retain(|app| !seed_failures.iter().any(|failed| failed.app == *app.name()));
         rejected.extend(seed_failures);
         let current = wave.iter().filter_map(|app| requested.remove(app)).collect();
-        let (running, failures) = reconciled((docker, daemon, project), host, &document.backend, current, process::Mode::Session, None, bound).await?;
+        let (running, failures) = reconciled((docker, daemon, project), host, current, process::Mode::Session, &image, bound).await?;
         rejected.extend(failures);
         started.extend(running);
     }
@@ -156,12 +163,13 @@ pub(crate) async fn deployed(
                 let plain = plain(app, Some(environment));
                 let provided = runtime.values.get(&app.id).map_or_else(Vec::new, Clone::clone);
                 let configuration = deployment_configuration(app, &plain, provided);
-                Requested { app, rows, plain, configuration }
+                Requested { app, rows, configuration }
             })
         })
         .collect();
     let mode = process::Mode::Release { runtime, document, environment };
-    reconciled(target, host, &document.backend, requests, mode, Some(runtime.images), bound).await
+    let image = async |app: &App| Ok(runtime.images.get(&app.id).cloned().ok_or_else(|| DockerError::Missing { subject: app.id.to_string() })?);
+    reconciled(target, host, requests, mode, image, bound).await
 }
 
 pub(crate) fn missing_producer(app: &Id<{ Kind::App }>, needed: Option<&BTreeSet<ProcessReference>>, started: &[Launch]) -> Option<LaunchFailure> {
@@ -178,33 +186,23 @@ pub(crate) async fn ready_bridge(docker: &Docker, project: &Project) -> Result<(
 async fn reconciled(
     (docker, daemon, project): (&Docker, &Daemon, &Project),
     host: &Host,
-    backend: &Name,
     requested: Vec<Requested<'_>>,
     mode: process::Mode<'_>,
-    images: Option<&BTreeMap<Id<{ Kind::App }>, image::Runnable>>,
+    image: impl AsyncFn(&App) -> Result<image::Runnable, DeploymentError>,
     bound: NonZero<usize>,
 ) -> Result<(Vec<Launch>, Vec<LaunchFailure>), DeploymentError> {
     if requested.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let (snapshot, probes, starting) = (OnceCell::new(), OnceCell::new(), Semaphore::new(bound.get()));
+    let (probes, starting) = (OnceCell::new(), Semaphore::new(bound.get()));
     let desired_names = requested.iter().flat_map(|Requested { app, rows, .. }| rows.iter().map(move |(name, _, replica)| process_name(project, app.id.name(), name, *replica))).collect();
-    let requesting = requested.iter().map(|Requested { app, .. }| *app).collect::<Vec<_>>();
-    let app_results = requested.into_iter().map(async |Requested { app, rows, plain, configuration }| {
+    let app_results = requested.into_iter().map(async |Requested { app, rows, configuration }| {
         let attempt = async {
             let rows = rows.into_iter().map(|(name, row, replica)| process::settings(app, (name, row)).map(|settings| (name, row, replica, settings))).collect::<Result<Vec<_>, _>>()?;
             let (variables, site) = configuration?;
-            let image = match images {
-                Some(images) => images.get(&app.id).cloned().ok_or_else(|| DockerError::Missing { subject: app.id.to_string() })?,
-                None => {
-                    let _loading = starting.acquire().await.map_err(std::io::Error::other)?;
-                    let input = match app.source {
-                        Source::Image(_) => None,
-                        Source::Base(_) | Source::Files(_) => Some(snapshot.get_or_try_init(|| image::input(host, &requesting)).await?),
-                    };
-                    image::image((docker, daemon), host, backend, app, input, &plain, (None, bound)).await?
-                }
-            };
+            let loading = starting.acquire().await.map_err(std::io::Error::other)?;
+            let image = image(app).await?;
+            drop(loading);
             let prepared = rows.into_iter().map(|(name, row, replica, settings)| process::wanted(project, daemon, app, (name, row, settings), (mode, replica), &image, (&variables, site.as_deref())));
             let (once, continuous): (Vec<_>, Vec<_>) = prepared.collect::<Result<Vec<_>, _>>()?.into_iter().partition(|process| process.once);
             let retained = matches!(mode, process::Mode::Release { .. });

@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -8,7 +9,7 @@ use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell, Semaphore};
 use zirbana::app::process::Once;
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
@@ -103,8 +104,10 @@ impl<'definition> Release<'definition> {
             platforms
         });
         let (release, claim) = (&*self, Mutex::new(claim));
+        let builders =
+            engines.iter().map(|(name, (_, _, daemon))| (name, Semaphore::new(daemon.info.ncpu.and_then(|count| usize::try_from(count).ok()).unwrap_or(1).max(1)))).collect::<BTreeMap<_, _>>();
         let acquired = stream::iter(artifacts)
-            .map(async |(app, platform, targets)| Box::pin(release.artifact(host, (app, platform), &targets, images, bound, &claim)).await.map(|held| (app, held)))
+            .map(async |(app, platform, targets)| Box::pin(release.artifact(host, (app, platform), &targets, &builders, images, bound, &claim)).await.map(|held| (app, held)))
             .buffered(bound.get())
             .try_collect::<Vec<_>>()
             .await?;
@@ -123,6 +126,7 @@ impl<'definition> Release<'definition> {
         host: &Host,
         (app, platform): (&App, &Platform),
         targets: &NEVec<(&Id<{ Kind::Machine }>, &Docker, &Daemon)>,
+        builders: &BTreeMap<&Name, Semaphore>,
         images: &HashMap<Reference, PinnedImage>,
         bound: NonZero<usize>,
         claim: &Mutex<&mut Claim<'_>>,
@@ -143,12 +147,13 @@ impl<'definition> Release<'definition> {
             claim.intend(&build, Timestamp::now(), None).await?;
             (recorded_digest, replicas)
         };
-        let (_, builder, platform_host) = *targets.first();
+        let (machine, builder, platform_host) = *targets.first();
         let assembled = async {
             let evidence = replicas.iter().filter_map(|(_, docker, _, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
             match resident(platform, evidence).await? {
                 Some(artifact) => Ok(artifact),
                 None => {
+                    let _building = OptionFuture::from(builders.get(machine.name()).map(Semaphore::acquire)).await.transpose().map_err(io::Error::other)?;
                     let settings = plain(app, Some(self.environment));
                     let image = image::image((builder, platform_host), host, &self.document.backend, app, self.input.as_ref(), &settings, (Some(images), bound)).await?;
                     match recorded_digest.as_ref() {
@@ -207,7 +212,7 @@ impl<'definition> Release<'definition> {
 
 pub(crate) async fn capture(document: &Document, host: &Host, runs: &[Run]) -> Result<Option<BuildInput>, DeploymentError> {
     let built = assigned(document, runs).filter(|app| !matches!(app.source, Source::Image(_))).collect::<Vec<_>>();
-    if built.is_empty() { Ok(None) } else { image::input(host, &built).await.map(Some) }
+    if built.is_empty() { Ok(None) } else { image::input(host, built).await.map(Some) }
 }
 
 fn reusable_seed(state: &Snapshot, runs: &[Run], resumed: bool, (id, entry): (&OperationId, &Operation), (app, process): (&Id<{ Kind::App }>, &Name)) -> bool {
