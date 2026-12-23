@@ -26,6 +26,8 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
 
 Replacement starts the new container beside the old one when their ports, storage, devices and addresses allow it, and stops the old one first otherwise. `Docker::replace` accepts one container or a set that changes together. `Retention` states whether the old containers go at once or stay until `complete_handover` or `roll_back_handover`. Each step is recorded in container names, and `recover_replacements` finishes or reverses whatever a stopped process left.
 
+Requests wait for the engine to answer. A deadline of the caller ends them, or `Docker::with_request_timeout` where each request has its own.
+
 `Docker::api` returns the Bollard client for any Engine operation this package leaves out. The rest covers bounded commands, interactive exec streams, files, logs, readiness, image transfer between engines and expiring containers.
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                 |

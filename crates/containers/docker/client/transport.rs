@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
 use futures::future::BoxFuture;
-use http::{Method, Uri};
+use http::Uri;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -89,12 +89,7 @@ pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
         let client = client.clone();
         async move {
             let uri = request.uri().clone();
-            let limit = request.extensions().get::<Duration>().copied().or_else(|| {
-                let operation = uri.path().rsplit('/').next();
-                let upload = request.method() == Method::PUT && operation == Some("archive");
-                (!upload && !matches!(operation, Some("wait" | "events" | "stop" | "load" | "build"))).then_some(Duration::from_mins(2))
-            });
-            let response = match limit {
+            let response = match request.extensions().get::<Duration>().copied() {
                 Some(limit) => timeout(limit, client.request(request)).await.map_err(|source| io::Error::other(DockerError::TimedOut { subject: uri.path().to_owned(), source }))?,
                 None => client.request(request).await,
             };

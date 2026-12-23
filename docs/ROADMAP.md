@@ -12,8 +12,7 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 
 | [INDEX] | [BEHAVIOR]                                                                                      | [HOME]                         | [CORRECT_BEHAVIOR]                                    |
 | :-----: | :---------------------------------------------------------------------------------------------- | :----------------------------- | :---------------------------------------------------- |
-|  [01]   | Docker requests fail after 2 minutes without an answer, whatever the command's deadline         | `containers/docker`            | Operations bound their requests by their own deadline |
-|  [02]   | Plans lack prices of shared-core, C2, M1, M2 and custom N1 machines on Compute Engine           | `cloud/compute`                | Each size the plan orders has a price                 |
+|  [01]   | Plans lack prices of shared-core, C2, M1, M2 and custom N1 machines on Compute Engine           | `cloud/compute`                | Each size the plan orders has a price                 |
 
 ## [02]-[FOUNDATION]
 
