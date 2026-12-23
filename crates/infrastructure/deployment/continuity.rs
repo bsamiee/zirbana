@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana::environment::{BackupPolicy, Environment};
-use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::ExistingBucket;
@@ -26,6 +25,7 @@ use zirbana_state::unit::Revision;
 
 use crate::accounts::{Accounts, Secrets};
 use crate::development::guest;
+use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
 use crate::ownership::{checkout, project};
 use crate::plan::Target;

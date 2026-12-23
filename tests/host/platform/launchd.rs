@@ -10,11 +10,11 @@ use std::process::{Command, Output, Stdio};
 use plist::{Dictionary, Value};
 use serde_json::json;
 use tokio::time;
-use zirbana::host::Os;
 use zirbana::names::Name;
 use zirbana_deployment::machines::daemons::{manager, service, service_prefix};
 use zirbana_deployment::ownership::project;
 use zirbana_machine::Machine;
+use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::{Action, Plan};
 use zirbana_service_manager::{ProcessState, Scope, ServiceManager};
 

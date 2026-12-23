@@ -7,7 +7,6 @@ use itertools::Itertools;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::errors::Refusal;
-use zirbana::host::Os;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Owner};
 use zirbana::resource::connection::Property;
@@ -15,7 +14,7 @@ use zirbana::service::ServiceKind;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{InstancePort, Member};
 use zirbana_placement::connection::{Access, Bindings, Connection, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls, outputs};
-use zirbana_placement::resources::resolved;
+use zirbana_placement::resources::{Os, resolved};
 
 use crate::fixtures::decode;
 use crate::solutions::{observed, solved};

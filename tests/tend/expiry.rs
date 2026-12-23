@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::time::timeout;
-use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, home_identity};
 use zirbana_docker::expiry::{Deadline, Observation};
 use zirbana_docker::{Docker, DockerError, Host};

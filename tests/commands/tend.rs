@@ -5,8 +5,8 @@ use std::process::Output;
 
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::literal;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::checkout;
 
 use super::{Process, engine};

@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use oci_spec::image::Arch;
 use zirbana::daemon::{Daemon, Scope};
-use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana_filesystem::locks::Access;
@@ -16,6 +15,7 @@ use zirbana_machine::files::WriteOptions;
 use super::daemons::{manager, scope_of};
 use crate::DeploymentError;
 use crate::development::cleanup::{self, Installation};
+use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Engine, Host, lock};
 
 // --- [VALUES] --------------------------------------------------------------------------

@@ -33,7 +33,6 @@ use tiny_http::{Method, Response, Server};
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::Container;
 use zirbana::errors::Refusal;
-use zirbana::host::Os;
 use zirbana::names::Name;
 use zirbana::project::DocumentError;
 use zirbana_deployment::DeploymentError;
@@ -46,7 +45,7 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Docker, DockerError, Gateway, ImageReference, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::resources::resolved;
+use zirbana_placement::resources::{Os, resolved};
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, Host, PinnedImage, RegistryError};
 

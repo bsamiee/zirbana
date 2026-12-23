@@ -24,12 +24,12 @@ use zirbana::app::process::{Restart, Start, Supervision};
 #[cfg(target_os = "macos")]
 use zirbana::daemon::{Daemon, Scope};
 #[cfg(target_os = "macos")]
-use zirbana::host::Os;
-#[cfg(target_os = "macos")]
 use zirbana::project::{DocumentError, Project, Version};
 use zirbana_docker::{Docker, DockerError};
 use zirbana_leases::LeaseError;
 use zirbana_leases::server::wait_ready;
+#[cfg(target_os = "macos")]
+use zirbana_placement::resources::Os;
 #[cfg(target_os = "macos")]
 use zirbana_placement::resources::resolved;
 #[cfg(target_os = "macos")]

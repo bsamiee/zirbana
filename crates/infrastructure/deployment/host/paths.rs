@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use hmac_sha256::Hash;
-
-use crate::daemon::Scope;
+use zirbana::daemon::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,7 +20,6 @@ pub enum Directory {
     Checkouts,
     Lima,
     Bin,
-    Lib,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -90,7 +88,6 @@ pub enum Location<'name> {
     Guest,
     GuestLock,
     Limactl,
-    Install,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -136,7 +133,6 @@ impl EngineHome<'_> {
             Location::Guest => joined(Directory::Lima).join(LIMA_INSTANCE),
             Location::GuestLock => joined(Directory::Lima).join("start.lock"),
             Location::Limactl => joined(Directory::Bin).join("limactl"),
-            Location::Install => joined(Directory::Lib).join("install.sh"),
         }
     }
 }

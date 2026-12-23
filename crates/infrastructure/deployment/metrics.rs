@@ -29,11 +29,11 @@ use zirbana_telemetry::Batch;
 use zirbana_telemetry::prometheus::{ScrapeError, scrape};
 use zirbana_telemetry::resources::resource_metrics;
 
+use crate::host::paths::EngineHome;
 use crate::observation::telemetry::APPLICATION;
 
 mod snapshot;
 use snapshot::Snapshot;
-use zirbana::host::paths::EngineHome;
 
 use crate::host::{Host, Run, processors};
 use crate::plan::Target;

@@ -13,10 +13,10 @@ use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use serde_json::json;
 use tokio::runtime::Builder;
-use zirbana::host::Os;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::{ContainerSpec, ImageReference};
+use zirbana_placement::resources::Os;
 use zirbana_registry::PinnedImage;
 
 use super::{Failure, IMAGE, PROJECT, SEARCH, owned, pinned, row, search, spec_of, tools};

@@ -36,7 +36,7 @@ impl Project {
             home: self.home.ok_or(CliError::MissingHome)?.components().collect(),
             path: self.path,
             engine: engine()?,
-            auth_config: credential(zirbana::registry::DOCKER_AUTH_CONFIG),
+            auth_config: credential(zirbana_registry::AuthConfig::VARIABLE),
             doppler_token: credential(zirbana_deployment::accounts::credentials::DOPPLER_TOKEN),
             started: self.started.unwrap_or_else(Timestamp::now),
         })

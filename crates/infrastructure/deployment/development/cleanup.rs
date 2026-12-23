@@ -21,8 +21,6 @@ use validated::Validated;
 use zirbana::container::Logs;
 use zirbana::daemon::Daemon;
 use zirbana::errors::grouped;
-use zirbana::host::HOUSEKEEPING_MINUTES;
-use zirbana::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME, path_digest};
 use zirbana::quantities::Size;
 use zirbana_build::{BuildError, WorkingTree};
 use zirbana_docker::projects::removal::Scope;
@@ -35,11 +33,16 @@ use zirbana_service_manager::{Installed, Manager, Schedule, ScheduledService, Se
 
 use crate::application::image::evaluator;
 use crate::development::{guest, sessions};
+use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME, path_digest};
 use crate::host::{Engine, processors};
 use crate::machines::bootstrap::{current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of, service_prefix};
 use crate::ownership::{NAMESPACE, home_identity};
 use crate::{DeploymentError, DriverError};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const INTERVAL_MINUTES: u32 = 15;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -99,7 +102,7 @@ async fn collect_garbage(home: EngineHome<'_>, bound: NonZero<usize>) -> Result<
     });
     let Some(_holding) = holding.await.map_err(io::Error::from)?? else { return Ok(()) };
     let now = Timestamp::now();
-    let oldest = now - SignedDuration::from_mins(HOUSEKEEPING_MINUTES.into());
+    let oldest = now - SignedDuration::from_mins(INTERVAL_MINUTES.into());
     let services = async {
         let prunable = plan(home, &observe(home).await?);
         let Prunable { engines, rotated, removed } = &prunable;
@@ -194,7 +197,7 @@ async fn collect_expired(docker: &Docker, home: EngineHome<'_>, identity: &str, 
         .partition_result();
     seen.deadlines.extend(renewed.into_iter().flatten());
     seen.unread.extend(unrenewed.iter().map(|(id, _)| id.clone()));
-    let expired = seen.expired(&NAMESPACE, now, now - SignedDuration::from_mins(HOUSEKEEPING_MINUTES.into()));
+    let expired = seen.expired(&NAMESPACE, now, now - SignedDuration::from_mins(INTERVAL_MINUTES.into()));
     tracing::info!(containers = expired.containers.len(), deadlines = expired.deadlines.len(), "removing expired containers");
     let removed = docker.remove_expired(&NAMESPACE, identity, &deadlines, expired, now, bound).await;
     let failures = unread.into_iter().chain(unrenewed.into_iter().flat_map(|(_, failures)| failures)).chain(removed.err().into_iter().flatten()).collect();
@@ -245,7 +248,7 @@ pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Schedule
     };
     let paths = owned.iter().map(PathBuf::as_path).chain([engine_path(home).as_path()]).map(text).collect::<Result<Vec<_>, _>>()?;
     let arguments = ["-c".to_owned(), script, id.name.clone()].into_iter().chain(paths).chain(["prune".to_owned()]).chain(selection).collect();
-    let every = core::time::Duration::from_mins(HOUSEKEEPING_MINUTES.into());
+    let every = core::time::Duration::from_mins(INTERVAL_MINUTES.into());
     Ok(ScheduledService { id, schedule: Schedule::Interval(every), program: "/bin/sh".to_owned(), arguments, environment: BTreeMap::new(), working_directory: None, background: true })
 }
 

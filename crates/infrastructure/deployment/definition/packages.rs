@@ -43,7 +43,7 @@ pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, Deplo
             .env("PATH", &host.path)
             .env_remove(crate::delivery::triggers::TOKEN)
             .env_remove(DOPPLER_TOKEN)
-            .env_remove(zirbana::registry::DOCKER_AUTH_CONFIG)
+            .env_remove(zirbana_registry::AuthConfig::VARIABLE)
             .stdin(Stdio::null())
             .stdout(std::io::stderr());
         environment.into_iter().for_each(|folder| {

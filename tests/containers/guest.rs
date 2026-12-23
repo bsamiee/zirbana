@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use zirbana::machine::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::development::guest::configuration;
+use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use zirbana_lima::{Change, Instance, Lima, LimaError};
 use zirbana_machine::docker::RELEASE;
 

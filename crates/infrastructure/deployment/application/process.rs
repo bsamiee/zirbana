@@ -19,7 +19,6 @@ use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::environment::Environment;
-use zirbana::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, ProcessReference};
@@ -40,6 +39,7 @@ use super::image::Runnable;
 use super::{LaunchFailure, Runtime};
 use crate::DeploymentError;
 use crate::containers::spec;
+use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use crate::observation::telemetry::{Instrumentation, RESOURCE_ATTRIBUTES, release_attributes};
 use crate::ownership::{NAMESPACE, WorkloadLabel, has_same_owner, labelled};
 

@@ -7,13 +7,12 @@ use cargo_metadata::Metadata;
 use futures::{StreamExt, TryStreamExt, stream};
 use oci_spec::distribution::Reference;
 use toml_edit::{DocumentMut, value};
-use zirbana::registry::DOCKER_AUTH_CONFIG;
 use zirbana_registry::{AuthConfig, Client};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box<dyn Error>> {
-    let client = Client::new(env::var(DOCKER_AUTH_CONFIG).map_or_else(|_| Ok(AuthConfig::default()), |text| text.parse()))?;
+    let client = Client::new(env::var(AuthConfig::VARIABLE).map_or_else(|_| Ok(AuthConfig::default()), |text| text.parse()))?;
     let catalogs = workspace.workspace_packages().into_iter().map(|package| package.manifest_path.with_file_name("images.toml").into_std_path_buf());
     let catalogs = catalogs
         .filter_map(|path| match fs_err::read_to_string(&path) {

@@ -97,6 +97,10 @@ pub struct AuthConfig {
     pub auths: BTreeMap<Host, Credential>,
 }
 
+impl AuthConfig {
+    pub const VARIABLE: &str = "DOCKER_AUTH_CONFIG";
+}
+
 impl FromStr for AuthConfig {
     type Err = CredentialError;
 

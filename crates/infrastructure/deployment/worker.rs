@@ -10,7 +10,6 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, Scope};
-use zirbana::host::paths::{EngineHome, Location};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_jobs::postgres::OutboxRelay;
@@ -23,6 +22,7 @@ use zirbana_postgres::Endpoints;
 use zirbana_state::record::Record;
 
 use crate::host::Run;
+use crate::host::paths::{EngineHome, Location};
 use crate::shares::RecordError;
 use crate::{DeploymentError, DriverError};
 

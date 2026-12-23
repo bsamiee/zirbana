@@ -6,13 +6,12 @@ use serde_json::{Value, json};
 use zirbana::app::process::{Attempts, Ready, Restart, Start, Stop, Supervision};
 use zirbana::daemon::{Scope, Supervisor};
 use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::host::Os;
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Duration;
 use zirbana::reference::{Id, Kind};
 use zirbana_placement::placement::{Candidates, Placement, placed};
-use zirbana_placement::resources::{Resources, resolved};
+use zirbana_placement::resources::{Os, Resources, resolved};
 
 use crate::fixtures::{decode, thing};
 

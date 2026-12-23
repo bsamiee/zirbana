@@ -16,7 +16,6 @@ use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
-use zirbana::host::paths::EngineHome;
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Owner, ProcessReference};
@@ -32,6 +31,7 @@ use zirbana_state::unit::Revision;
 use crate::DeploymentError;
 use crate::accounts::credentials::{Secret, app_variable};
 use crate::host::Host;
+use crate::host::paths::EngineHome;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
 
 pub(crate) mod image;

@@ -7,11 +7,12 @@ use std::path::{Component, Path, PathBuf};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use zirbana::errors::Refusal;
-use zirbana::host::paths::{Directory, EngineHome, Location, path_digest};
 use zirbana::names::Name;
 use zirbana::reference::LOCAL;
 use zirbana_docker::projects::{Namespace, Owner};
 use zirbana_docker::{Label, Project};
+
+use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

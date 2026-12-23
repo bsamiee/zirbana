@@ -8,14 +8,13 @@ use zirbana::app::process::{Attempts, Probe, Ready, Restart, Signal, Start, Stop
 use zirbana::container::{Lifetime, Renew};
 use zirbana::daemon::{Binary, Scope};
 use zirbana::errors::{Refusal, Subject};
-use zirbana::host::Os;
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::service::ServiceKind;
 use zirbana::service::self_hosted::SelfHosted;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
-use zirbana_placement::resources::resolved;
+use zirbana_placement::resources::{Os, resolved};
 
 use crate::fixtures::decode;
 use crate::{Failure, process};

@@ -7,10 +7,9 @@ use nonempty_collections::NEVec;
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, Program, Scope};
 use zirbana::errors::{Refusal, Subject};
-use zirbana::host::Os;
 use zirbana_deployment::machines::daemons::{manager, resolve_programs, service};
 use zirbana_machine::Machine;
-use zirbana_placement::resources::resolved;
+use zirbana_placement::resources::{Os, resolved};
 use zirbana_service_manager::{Manager, ServiceManager};
 
 use crate::fixtures::decode;

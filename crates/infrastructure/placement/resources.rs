@@ -13,7 +13,6 @@ use zirbana::daemon::Supervisor::Docker;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::environment::Environment;
 use zirbana::errors::{By, Field, Refusal, Subject, repeated};
-use zirbana::host::Os;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
@@ -27,6 +26,12 @@ use crate::placement::{Candidates, landing, overrides};
 use crate::services::{Instance, collisions, connection_copies, front, landed, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Macos,
+    Linux,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resources<M = (), P = Member> {

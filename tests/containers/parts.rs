@@ -11,13 +11,12 @@ use tempfile::TempDir;
 use zirbana::app::process::{Http, HttpPath, Probe, Ready, Restart, Signal, Start, Stop, Supervision};
 use zirbana::container::Container;
 use zirbana::errors::{Refusal, Rule, Subject};
-use zirbana::host::Os;
-use zirbana::host::paths::EngineHome;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::Kind;
 use zirbana::service::ServiceKind;
 use zirbana_deployment::containers::pinned;
+use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::ingress::proxies::listeners;
 use zirbana_deployment::ownership::{fixture, home_identity, session};
 use zirbana_deployment::services::assembly::{Formed, PartLifetime, fronts, parts};
@@ -32,6 +31,7 @@ use zirbana_docker::projects::plan::{Change, Dependencies, Plan};
 use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Daemon, DockerError, Gateway, ImageReference, ImageStore, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, InstancePort, Member};
+use zirbana_placement::resources::Os;
 
 use super::{BRIDGE, Failure, IMAGE, PROJECT, holding, labels, owned, platform, row, search, tools};
 

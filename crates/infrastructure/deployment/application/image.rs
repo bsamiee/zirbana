@@ -8,7 +8,6 @@ use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::App;
 use zirbana::app::source::{Base, Crate, Dotnet, Files, Package, Source};
-use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
@@ -20,6 +19,7 @@ use zirbana_registry::{AuthConfig, Client, PinnedImage};
 
 use crate::DeploymentError;
 use crate::host::Host;
+use crate::host::paths::{Directory, EngineHome, Location};
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::plan::pulls;
 

@@ -2,13 +2,12 @@ use itertools::Itertools;
 use nonempty_collections::nebts;
 use rstest::rstest;
 use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::host::Os;
 use zirbana::provider::aws;
 use zirbana::reference::{Kind, Owner};
 use zirbana::service::{Form, ServiceKind};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
-use zirbana_placement::resources::resolved;
+use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::services::Hosting;
 
 use super::{ONE, app, document, planned, realized};

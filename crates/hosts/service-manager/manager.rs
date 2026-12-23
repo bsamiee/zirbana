@@ -27,7 +27,8 @@ impl Manager {
         _ => Self::Systemd,
     };
 
-    pub(crate) const fn default_path(self) -> &'static str {
+    #[must_use]
+    pub const fn default_path(self) -> &'static str {
         match self {
             Self::Launchd => "/usr/bin:/bin:/usr/sbin:/sbin",
             Self::Systemd => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",

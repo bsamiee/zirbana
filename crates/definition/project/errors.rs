@@ -12,7 +12,6 @@ use crate::daemon::{FILE_NAME_LENGTH, PATH_LENGTH, Supervisor};
 use crate::machine::AssetKey;
 use crate::names::{DOMAIN_LENGTH, Domain, Key, LABEL_LENGTH, Name};
 use crate::reference::{Id, Kind, Owner, ProcessReference, ZoneId, reserved};
-use crate::registry::HUB_KEY;
 use crate::resource::postgres::SettingsError;
 use crate::route::Visibility;
 use crate::service::{Form, Served, Thing};
@@ -75,8 +74,6 @@ pub enum Rule {
          optional `@<algorithm>:<digest>`"
     )]
     Image,
-    #[display("a registry host: a domain, `localhost`, or an address, with an optional `:<port>`, keyed `{HUB_KEY}` for Docker Hub")]
-    Registry,
     #[display("a zone: `zone:` and {}", Rule::Domain)]
     Zone,
     #[display(
@@ -162,10 +159,6 @@ pub enum Subject {
     Folder(PathBuf),
     #[display("program `{_0}`")]
     Program(String),
-    #[display("image `{_0}`")]
-    Image(String),
-    #[display("registry `{_0}`")]
-    Registry(String),
     #[display("{_0}")]
     Row(Box<Row>),
     #[display("{_0}")]

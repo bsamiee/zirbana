@@ -13,7 +13,6 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
 use zirbana::app::process::Ready;
-use zirbana::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use zirbana::resource::Request;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_leases::endpoint::Endpoint;
@@ -22,6 +21,7 @@ use zirbana_leases::{Client, LeaseKey, LeaseRequest, Process};
 
 use crate::development::fixtures::{Lease, source_root};
 use crate::development::guest;
+use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, processors};
 use crate::ownership::{NAMESPACE, home_identity, session};
 use crate::{DeploymentError, Exchange};

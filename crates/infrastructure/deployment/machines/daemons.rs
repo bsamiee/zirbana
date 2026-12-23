@@ -10,8 +10,6 @@ use validated::Validated;
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start, Supervision};
 use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope, Supervisor};
 use zirbana::errors::{By, Field, Refusal, Rule, Subject, grouped};
-use zirbana::host::Os;
-use zirbana::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::Project;
@@ -21,6 +19,7 @@ use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId
 
 use super::bootstrap::{destination, engine_path};
 use crate::DeploymentError;
+use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -210,7 +209,7 @@ pub(crate) async fn reconcile(
     let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();
     let host = Machine::from(connection.clone());
     let (home, _) = destination(&host, machine.name()).await?;
-    let found = find_programs(&host, Os::Linux.default_path().as_ref(), &wanted, bound).await?;
+    let found = find_programs(&host, Manager::Systemd.default_path().as_ref(), &wanted, bound).await?;
     let wanted = resolve_programs(wanted, &found, &subject).map_err(refused)?;
     let services = wanted.iter().map(|daemon| service(&prefix, daemon, &home)).collect::<Vec<_>>();
     let manager = manager(host.clone(), &home);

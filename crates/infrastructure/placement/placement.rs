@@ -9,7 +9,6 @@ use zirbana::app::App;
 use zirbana::daemon::Scope;
 use zirbana::environment::{Environment, Scheduling};
 use zirbana::errors::{By, Field, Refusal, Row, Subject, grouped, repeated};
-use zirbana::host::Os;
 use zirbana::names::{Domain, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference, ZoneId};
@@ -20,7 +19,7 @@ use zirbana::service::{On, Place, Served, ServiceKind, Thing};
 use crate::catalog::{Member, engines, interface};
 use crate::keep::kept;
 use crate::network::{PrivatePath, Routes};
-use crate::resources::{Resources, Run, processes, twice};
+use crate::resources::{Os, Resources, Run, processes, twice};
 use crate::scheduling::{Compute, Workload};
 use crate::services::{Placed, collisions, connection_copies, instances, requested};
 

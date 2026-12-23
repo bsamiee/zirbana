@@ -13,14 +13,14 @@ use tempfile::TempDir;
 use tiny_http::{Method, Response, Server};
 use tokio::net::TcpStream;
 use tokio::time;
-use zirbana::host::Os;
-use zirbana::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use zirbana::machine::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::development::guest::{configuration, connect, provision};
+use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use zirbana_lima::installation::install;
 use zirbana_lima::{Configuration, Lima};
 use zirbana_machine::docker::INSTALLER;
+use zirbana_service_manager::Manager;
 
 use crate::support::{home, unique};
 
@@ -38,7 +38,7 @@ impl GuestHome {
 
     fn command(&self) -> Command {
         let mut command = Command::new(self.runner());
-        command.env("LIMA_HOME", EngineHome::User(self.path()).path(Location::Directory(Directory::Lima))).env("PATH", Os::Macos.default_path()).stdin(Stdio::null());
+        command.env("LIMA_HOME", EngineHome::User(self.path()).path(Location::Directory(Directory::Lima))).env("PATH", Manager::Launchd.default_path()).stdin(Stdio::null());
         command
     }
 
@@ -59,7 +59,7 @@ impl GuestHome {
     async fn apply(&self, wanted: &Docker, installer: &str) -> io::Result<()> {
         let folder = fs_err::canonicalize(self.path())?;
         let home = EngineHome::User(&folder);
-        let lima = Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), OsStr::new(Os::Macos.default_path())).map_err(io::Error::other)?;
+        let lima = Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), OsStr::new(Manager::Launchd.default_path())).map_err(io::Error::other)?;
         let configuration = Configuration { provision: provision(installer.to_owned()), ..configuration(wanted) };
         let observed = time::timeout(Duration::from_secs(30), lima.instance(LIMA_INSTANCE)).await?.map_err(io::Error::other)?;
         let change = configuration.change(LIMA_INSTANCE, observed.as_ref()).map_err(io::Error::other)?;

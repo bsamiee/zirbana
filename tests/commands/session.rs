@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tiny_http::{Method, Request, Response, Server};
-use zirbana::host::paths::{EngineHome, Location};
 use zirbana::literal;
 use zirbana_deployment::host::Engine;
+use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::checkout;
 
 use super::{DEADLINE, Process, accepted, bounded, engine, receive};

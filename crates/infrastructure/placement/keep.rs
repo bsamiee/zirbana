@@ -10,8 +10,9 @@ use zirbana::container::{Container, Lifetime};
 use zirbana::daemon::Supervisor::{Docker, Launchd, Systemd};
 use zirbana::daemon::{Daemon, Limits, Scope, Supervisor};
 use zirbana::errors::{By, Field, Refusal, Subject, grouped};
-use zirbana::host::Os;
 use zirbana::service::Thing;
+
+use crate::resources::Os;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

@@ -5,7 +5,6 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::host::Os;
 use zirbana::names::{Folder, Name};
 use zirbana::reference::{Id, Owner};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
@@ -13,7 +12,7 @@ use zirbana::service::ServiceKind;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::resources::{Resources, resolved};
+use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::{Home, Share, ShareKind, Work};
 
 use super::app;

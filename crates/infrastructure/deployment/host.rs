@@ -14,23 +14,33 @@ use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Signal};
-use zirbana::host::paths::{EngineHome, Location};
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana::provider::ExistingBucket;
 use zirbana::quantities::Duration;
 use zirbana_docker::Project;
 use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_placement::resources::Os;
 use zirbana_state::bucket::Store;
 use zirbana_state::errors::StateFailure;
 use zirbana_state::unit::Holder;
 
 use crate::accounts::credentials::Secret;
+use crate::host::paths::{EngineHome, Location};
 use crate::{Cancel, DeploymentError, Operation};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub mod paths;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const STARTED: &str = "ZIRBANA_STARTED";
+
+pub const SYSTEM: Os = cfg_select! {
+    target_os = "macos" => Os::Macos,
+    target_os = "linux" => Os::Linux,
+};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

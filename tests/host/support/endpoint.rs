@@ -2,8 +2,8 @@ use std::env;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 
-use zirbana::host::paths::EngineHome;
 use zirbana_deployment::development::guest::{connect, stopped};
+use zirbana_deployment::host::paths::EngineHome;
 use zirbana_docker::{Docker, DockerError};
 
 fn user_home() -> io::Result<PathBuf> {

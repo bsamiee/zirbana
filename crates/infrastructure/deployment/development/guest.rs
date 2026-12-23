@@ -6,8 +6,6 @@ use std::path::PathBuf;
 
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::OptionFuture;
-use zirbana::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
-use zirbana::host::{Os, SYSTEM};
 use zirbana::machine::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
@@ -19,10 +17,13 @@ use zirbana_lima::instances::start;
 use zirbana_lima::{Change, Configuration, Lima, LimaError};
 use zirbana_machine::Machine;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
+use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::{Attempts, Limits, Observation, ProcessState, Restart, Scope, Service, ServiceId, Start, Stop};
+use zirbana_service_manager::{Attempts, Limits, Manager, Observation, ProcessState, Restart, Scope, Service, ServiceId, Start, Stop};
 
 use crate::development::cleanup::collect_if_due;
+use crate::host::SYSTEM;
+use crate::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use crate::machines::daemons::{manager, service_name};
 use crate::{DeploymentError, DriverError};
 
@@ -207,7 +208,7 @@ pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>
 
 pub fn login_service(home: EngineHome<'_>) -> Result<Service, DeploymentError> {
     let folders = home.path(Location::Directory(Directory::Lima));
-    let lima = lima(home, OsStr::new(Os::Macos.default_path()))?;
+    let lima = lima(home, OsStr::new(Manager::Launchd.default_path()))?;
     let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(std::io::Error::from(std::io::ErrorKind::InvalidFilename)));
     let arguments = ["-k".to_owned(), text(home.path(Location::GuestLock).as_os_str())?, text(home.path(Location::Limactl).as_os_str())?];
     Ok(Service {

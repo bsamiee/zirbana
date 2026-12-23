@@ -13,7 +13,6 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana::host::paths::EngineHome;
 use zirbana::literal;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
@@ -34,6 +33,7 @@ use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{ExitStatus, Output};
 
 use crate::application::process::process_name;
+use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
 use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};

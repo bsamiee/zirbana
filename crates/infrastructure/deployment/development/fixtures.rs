@@ -12,7 +12,6 @@ use rand::rngs::SysRng;
 use secrecy::SecretString;
 use tokio::runtime::Handle;
 use validated::Validated;
-use zirbana::host::paths::{Directory, EngineHome, Location, path_digest};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::Owner;
@@ -37,6 +36,7 @@ use zirbana_postgres::template_databases::{CloneSpec, TemplateState, template_na
 use zirbana_state::record::{CredentialKind, Instance, Record, ShareCredentials, assign_ports, draw, draw_credentials};
 
 use crate::host::lock;
+use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::services::assembly::{Formed, PartLifetime, parts};
 use crate::services::definitions::postgres::{PASSWORD, configure};
 use crate::services::definitions::{ServiceMode, services};

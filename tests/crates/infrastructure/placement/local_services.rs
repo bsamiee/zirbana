@@ -6,7 +6,6 @@ use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana::environment::Local;
 use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::host::Os;
 use zirbana::names::{Folder, Key, Name};
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
@@ -15,7 +14,7 @@ use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
 use zirbana::service::ServiceKind;
 use zirbana::service::self_hosted::SelfHosted;
 use zirbana_placement::catalog::Member;
-use zirbana_placement::resources::{Resources, resolved};
+use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::{BucketPolicy, Home, Instance, InstanceIdentity, Share, ShareKind, Work};
 
 use crate::refusals::checked;
