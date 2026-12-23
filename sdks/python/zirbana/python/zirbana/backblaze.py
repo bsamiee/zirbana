@@ -1,12 +1,12 @@
 # --- [DECLARATIONS] --------------------------------------------------------------------
 
 from types import EllipsisType
-from zirbana import definition
+import zirbana
 import zirbana.values
 
 __all__ = ["b2"]
 
-def b2(bucket: str, /, *, credential: str | None | EllipsisType = ...) -> definition.BucketBackblazeB2:
+def b2(bucket: str, /, *, credential: str | None | EllipsisType = ...) -> zirbana.BucketBackblazeB2:
     """A bucket of Backblaze B2, which holds a backup alone and serves no app's object storage.
 
     Args:

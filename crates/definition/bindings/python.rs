@@ -1,7 +1,7 @@
 use core::{iter, slice};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use genco::lang::python;
 use genco::quote;
@@ -378,9 +378,9 @@ fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>, versi
 // --- [MODULES]
 
 pub(crate) fn modules(read: &Bindings<'_>, version: &str) -> Result<Vec<(PathBuf, String)>, NEVec<DeclarationError>> {
-    fn file(read: &Bindings<'_>, module: &Module<'_>, builders: &[Builder<'_>], version: &str) -> Result<Vec<(PathBuf, String)>, NEVec<DeclarationError>> {
-        let identity_names = || read.identities.values().filter(|kind| home(read, kind.shape) == Some(module)).map(|kind| identity(kind.word));
-        let identities = identity_names().map(|name| {
+    fn file(read: &Bindings<'_>, module: &Module<'_>, builders: &[Builder<'_>], version: &str) -> Result<(PathBuf, String), NEVec<DeclarationError>> {
+        let identities = read.identities.values().filter(|kind| home(read, kind.shape) == Some(module)).map(|kind| {
+            let name = identity(kind.word);
             let declared = quote!($(&name) = $(python::import("typing", "NewType"))($(quoted(&name)), str));
             (vec![name], Vec::new(), declared)
         });
@@ -390,11 +390,8 @@ pub(crate) fn modules(read: &Bindings<'_>, version: &str) -> Result<Vec<(PathBuf
         });
         let functions = functions.collect::<Validated<Vec<_>, _>>().ok()?;
         let declared = identities.chain(shapes(read, module)).chain(functions).collect::<Vec<_>>();
-        let submodules = || read.modules.keys().filter(|vendor| vendor.package == module.package && vendor.segments.split_last().is_some_and(|(_, within)| within == module.segments));
-        let vendors = submodules().map(|vendor| {
-            let (path, last) = dotted(vendor);
-            (last.to_owned(), quote!($(python::import(path, last))))
-        });
+        let submodules = read.modules.keys().filter(|vendor| vendor.package == module.package && vendor.segments.split_last().is_some_and(|(_, within)| within == module.segments));
+        let vendors = submodules.filter_map(dotted).map(|(path, last)| (last.to_owned(), quote!($(python::import(path, last)))));
         let exported = declared.iter().flat_map(|(names, _, _)| names.iter().map(|name| (name.clone(), quote!($name)))).chain(vendors).collect::<Vec<_>>();
         let private = declared.iter().flat_map(|(_, aliases, _)| aliases);
         let bound = iter::chain(exported.iter().map(|(name, _)| name), private).collect::<Vec<_>>();
@@ -406,46 +403,24 @@ pub(crate) fn modules(read: &Bindings<'_>, version: &str) -> Result<Vec<(PathBuf
             .map(|name| DeclarationError::Name { name: name.to_owned(), fault: NameFault::Unspelled });
         NEVec::try_from_vec(twice.chain(shadowed).chain(unspelled).collect()).map_or(Ok(()), Err)?;
         let exported = exported.into_iter().collect::<BTreeMap<_, _>>();
-        let generated_path = match &module.segments {
-            [] => Path::new("python").join(module.package).join("definition.py"),
-            segments => iter::chain(["python", module.package], segments.iter().copied()).collect::<PathBuf>().with_extension("py"),
-        };
         let declarations: python::Tokens = quote! {
-            $(if !module.segments.is_empty() =>
-                __all__ = [$(for name in exported.values() join (, ) => $(quoted(name)))]
-                $['\n']
-            )
+            __all__ = [$(for name in exported.values() join (, ) => $(quoted(name)))]
+            $['\n']
             $(for (_, _, item) in &declared join ($['\n']) => $item)
         };
-        let public = module.segments.is_empty().then(|| {
-            let path = Path::new("python").join(module.package).join("__init__.py");
-            let shapes = read.shapes.iter().filter_map(|(&name, (owner, _))| (owner == module).then_some(name.to_owned()));
-            let builder_names = builders.iter().map(|builder| spelled(builder.name));
-            let modules = submodules().map(|vendor| dotted(vendor).1.to_owned()).sorted().collect::<Vec<_>>();
-            let imported = shapes.chain(identity_names()).chain(builder_names).sorted_by_cached_key(|name| name.to_lowercase()).collect::<Vec<_>>();
-            let names = iter::chain(&imported, &modules).sorted().collect::<Vec<_>>();
-            let exports = quote! {
-                $(docstring(["Builders of a definition, and the shapes they return."]))
-                $['\n']
-                from $(module.package).definition import (
-                    $(for name in &imported => $name,$['\r'])
-                )
-                $(if !modules.is_empty() => from $(module.package) import $(for name in &modules join (, ) => $name))
-                $['\n']
-                __all__ = [
-                    $(for name in names => $(quoted(name)),$['\r'])
-                ]
-            };
-            (path, exports)
-        });
-        iter::once((generated_path, declarations)).chain(public).map(|(file, tokens)| Ok((file, [Language::Python.header(), &formatted(&tokens)].concat()))).collect()
+        let folder = iter::chain(["python", module.package], module.segments.iter().copied()).collect::<PathBuf>();
+        let (path, summary) = match &module.segments {
+            [] => (folder.join("__init__.py"), "\"\"\"Builders of a definition, and the shapes they return.\"\"\"\n\n"),
+            _ => (folder.with_extension("py"), ""),
+        };
+        Ok((path, [Language::Python.header(), summary, &formatted(&declarations)].concat()))
     }
 
     let files = read.modules.iter().map(|(module, builders)| match file(read, module, builders, version) {
         Ok(written) => Validated::Good(written),
         Err(refused) => Validated::Fail(refused),
     });
-    files.collect::<Validated<Vec<_>, _>>().ok().map(|files| files.into_iter().flatten().collect())
+    files.collect::<Validated<_, _>>().ok()
 }
 
 // --- [NAMES]
@@ -476,16 +451,17 @@ fn home<'read, 'description>(read: &'read Bindings<'description>, name: &str) ->
     Some(home)
 }
 
-fn dotted<'description>(module: &Module<'description>) -> (String, &'description str) {
-    match &module.segments {
-        [] => (module.package.to_owned(), "definition"),
-        [within @ .., last] => (iter::chain([module.package], within.iter().copied()).collect::<Vec<_>>().join("."), *last),
-    }
+fn dotted<'description>(module: &Module<'description>) -> Option<(String, &'description str)> {
+    let (last, within) = module.segments.split_last()?;
+    Some((iter::chain([module.package], within.iter().copied()).join("."), *last))
 }
 
 fn named(module: &Module<'_>, home: Option<&Module<'_>>, name: String) -> python::Tokens {
-    match home.filter(|&other| other != module).map(dotted) {
-        Some((path, last)) => quote!($(python::import(path, last)).$name),
+    match home.filter(|&other| other != module) {
+        Some(other) => match dotted(other) {
+            Some((path, last)) => quote!($(python::import(path, last)).$name),
+            None => quote!($(python::import(other.package, name).qualified())),
+        },
         None => quote!($name),
     }
 }

@@ -10,7 +10,7 @@ testpaths = ["tests/sdks/python"]
 cache-dir = ".cache/.build/ruff"
 extend = ".cache/lint/ruff/ruff.toml" # Forge lint baseline of the locked revision, linked by the shell entry
 extend-exclude = [
-    "sdks/python/zirbana/python/zirbana/{__init__,definition,aws,azure,backblaze,cloudflare,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py", # genco writes these builders
+    "sdks/python/zirbana/python/zirbana/{__init__,aws,azure,backblaze,cloudflare,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py", # genco writes these builders
     "tests/host/fixtures",
 ]
 

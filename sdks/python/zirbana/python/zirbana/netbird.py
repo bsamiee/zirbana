@@ -1,10 +1,10 @@
 # --- [DECLARATIONS] --------------------------------------------------------------------
 
 from types import EllipsisType
-from zirbana import definition
+import zirbana
 import zirbana.values
 
 __all__ = ["network"]
 
-def network(endpoint: str, /, *, credential: str | None | EllipsisType = ...) -> definition.NetworkNetbirdNetwork:
+def network(endpoint: str, /, *, credential: str | None | EllipsisType = ...) -> zirbana.NetworkNetbirdNetwork:
     return zirbana.values.written({"netbird.network": {"endpoint": endpoint, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
