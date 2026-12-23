@@ -6,10 +6,9 @@ use uuid::Uuid;
 use zirbana_accounts::aws::{account_id, read_error, write_error};
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Pair, PeeringLink, PeeringProvider, PeeringState};
-use crate::networks::Network;
-use crate::networks::aws::{Networks, PROVIDER, filter, is_owned, missing, once, owner_tags, refused};
-use crate::outcome::Outcome;
+use super::{Networks, PROVIDER, filter, is_owned, missing, owner_tags, refused};
+use crate::networks::{Network, Outcome};
+use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -27,9 +26,9 @@ impl PeeringProvider for Pair<Networks> {
             }
             _ => {
                 let [(requester, local), (accepter, remote)] = &self.sides;
-                let creation = requester.client.create_vpc_peering_connection().vpc_id(&local.id).peer_vpc_id(&remote.id).peer_region(self.region(accepter)?);
+                let creation = requester.once.create_vpc_peering_connection().vpc_id(&local.id).peer_vpc_id(&remote.id).peer_region(self.region(accepter)?);
                 let creation = creation.peer_owner_id(account_id(&accepter.config).await?).tag_specifications(owner_tags(&self.name, ResourceType::VpcPeeringConnection, request));
-                creation.customize().config_override(once()).send().await.map_err(write_error("request the VPC peering"))?.vpc_peering_connection
+                creation.send().await.map_err(write_error("request the VPC peering"))?.vpc_peering_connection
             }
         };
         native.ok_or_else(|| missing(&self.name)).and_then(|native| self.link(&native)).map(Outcome::Ready).map_err(ProviderError::unconfirmed)

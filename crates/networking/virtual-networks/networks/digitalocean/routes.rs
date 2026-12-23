@@ -6,15 +6,13 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Operation, Provider, ProviderError};
 
-use super::{Machine, NextHop, Route, RouteProvider, RouteTable, TableIdentity};
-use crate::networks::digitalocean::{Networks, PROVIDER, refused};
-use crate::networks::{Network, NetworkProvider};
+use super::{DROPLET, Networks, PROVIDER, refused};
+use crate::networks::Network;
+use crate::routes::{Machine, NextHop, Route, RouteProvider, RouteTable, TableIdentity};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const MACHINE: &str = "do:droplet:";
 
 const NAT_GATEWAY: &str = "do:nat_gateway:";
 
@@ -31,7 +29,7 @@ struct Native {
 impl From<Native> for Route {
     fn from(native: Native) -> Self {
         let next_hop = native.target_urns.iter().exactly_one().ok().and_then(|urn| {
-            let machine = urn.strip_prefix(MACHINE).map(|id| NextHop::Machine(id.to_owned()));
+            let machine = urn.strip_prefix(DROPLET).map(|id| NextHop::Machine(id.to_owned()));
             machine.or_else(|| urn.strip_prefix(NAT_GATEWAY).map(|id| NextHop::NatGateway(id.to_owned())))
         });
         Self { destination: native.destination_cidr.into(), id: native.id.clone(), identity: native.id, revision: None, next_hop, managed: native.modifiable == Some(true), ready: true }
@@ -39,7 +37,7 @@ impl From<Native> for Route {
 }
 
 #[derive(Debug)]
-pub(crate) struct SubnetRoutes {
+pub(super) struct SubnetRoutes {
     pub networks: Networks,
     pub network: String,
     pub subnet: String,
@@ -55,8 +53,6 @@ impl RouteProvider for SubnetRoutes {
 
     fn attaches(&self) -> bool { false }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.networks.status(operation).await }
-
     async fn read(&self) -> Result<RouteTable, ProviderError> {
         #[derive(Deserialize)]
         struct Listing {
@@ -69,7 +65,7 @@ impl RouteProvider for SubnetRoutes {
 
     async fn put(&self, _: Option<&TableIdentity>, current: Option<&Route>, destination: IpNet, next_hop: &NextHop, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let target = match next_hop {
-            NextHop::Machine(id) => format!("{MACHINE}{id}"),
+            NextHop::Machine(id) => format!("{DROPLET}{id}"),
             NextHop::NatGateway(id) => format!("{NAT_GATEWAY}{id}"),
             NextHop::Address(_) | NextHop::Interface(_) | NextHop::Peering(_) => return Err(self.refused("a route needs a machine or NAT gateway")),
         };

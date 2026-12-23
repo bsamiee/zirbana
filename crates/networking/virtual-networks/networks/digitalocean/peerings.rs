@@ -5,9 +5,9 @@ use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Pair, PeeringLink, PeeringProvider, PeeringState};
-use crate::networks::digitalocean::{Networks, unique};
-use crate::outcome::Outcome;
+use super::{Networks, unique};
+use crate::networks::Outcome;
+use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

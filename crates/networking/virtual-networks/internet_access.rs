@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -7,16 +8,16 @@ use zirbana_accounts::{Operation, ProviderError};
 
 use crate::networks::{Network, NetworkSpec, Networks};
 
-// --- [MODULES] -------------------------------------------------------------------------
-
-#[cfg(feature = "aws")]
-mod aws;
-#[cfg(feature = "azure")]
-mod azure;
-#[cfg(feature = "google")]
-mod google;
-
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[async_trait(?Send)]
+pub trait IngressProvider {
+    async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError>;
+
+    async fn open(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+
+    async fn close(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[display("{protocol} {port} from {source}")]
@@ -51,10 +52,10 @@ impl InternetAccess {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Networks {
-    pub async fn internet_access(&self, network: Option<&Network>, spec: &NetworkSpec, owner: &str) -> Result<Option<InternetAccess>, ProviderError> {
+    pub async fn internet_access(&self, network: Option<&Network>, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         match network {
             Some(network) => self.0.internet_access(network, spec, owner).await,
-            None => Ok(self.0.filters_traffic().then(InternetAccess::default)),
+            None => Ok(InternetAccess::default()),
         }
     }
 

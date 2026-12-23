@@ -84,7 +84,7 @@ impl AddressProvider for Region {
         let (path, body) = match (family, machine) {
             (AddressFamily::Ipv4, Some(machine)) => {
                 let droplet = &machine.identity.id;
-                self.mark(&format!("{ADDRESS_TAG}{owner}"), "droplet", droplet).await?;
+                self.client.tag(&format!("{ADDRESS_TAG}{owner}"), "droplet", [droplet.as_str()]).await?;
                 ("reserved_ips", json!({ "droplet_id": droplet.parse::<u64>().map_err(ProviderError::sdk(PROVIDER, "decode the Droplet ID"))? }))
             }
             (AddressFamily::Ipv4, None) => ("reserved_ips", json!({ "region": self.slug()? })),

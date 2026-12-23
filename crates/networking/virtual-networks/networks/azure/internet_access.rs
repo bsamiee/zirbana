@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use azure_core::http::Url;
 use azure_core::http::poller::PollerStatus;
 use serde::Deserialize;
@@ -8,9 +9,9 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, Revision};
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{IngressRule, InternetAccess};
-use crate::networks::azure::{Networks, is_ready, missing, refused};
-use crate::networks::{Network, prefix_name};
+use super::{Networks, is_ready, missing, refused};
+use crate::internet_access::{IngressProvider, IngressRule, InternetAccess};
+use crate::networks::{Network, NetworkSpec, prefix_name};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,15 +41,16 @@ struct SecurityRule {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Networks {
-    pub(crate) async fn read_internet_access(&self, network: &Network, owner: &str) -> Result<InternetAccess, ProviderError> {
+#[async_trait(?Send)]
+impl IngressProvider for Networks {
+    async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let Some(group) = self.security_group(&self.security_group_url(owner)?, owner).await? else { return Ok(InternetAccess::default()) };
         let ingress = ingress(&group, owner)?;
         let ready = ingress.is_some() && self.subnets(network).await?.iter().all(is_secured);
         Ok(InternetAccess { ready, ingress: ingress.unwrap_or_default(), unmanaged: BTreeSet::new() })
     }
 
-    pub(crate) async fn admit(&self, network: &Network, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn open(&self, network: &Network, _: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let url = self.security_group_url(owner)?;
         let held = self.security_group(&url, owner).await?;
         let group = match &held {
@@ -85,12 +87,14 @@ impl Networks {
         Ok(None)
     }
 
-    pub(crate) async fn remove_security_group(&self, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn close(&self, _: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let url = self.security_group_url(owner)?;
         let Some(group) = self.security_group(&url, owner).await? else { return Ok(None) };
         self.submit(&url, None, Revision::Match(group.etag.as_deref().ok_or_else(|| missing(owner))?), request).await
     }
+}
 
+impl Networks {
     async fn security_group(&self, url: &Url, owner: &str) -> Result<Option<Resource<SecurityGroup>>, ProviderError> {
         let found = self.client.resource::<SecurityGroup>(url).await?;
         found.as_ref().is_none_or(|group| group.tag("owner") == Some(owner)).ok_or_else(|| refused(owner, "the network security group has another owner"))?;

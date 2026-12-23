@@ -1,6 +1,7 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_trait::async_trait;
 use futures::TryStreamExt;
 use google_cloud_compute_v1::client::Firewalls;
 use google_cloud_compute_v1::model::Firewall;
@@ -12,8 +13,8 @@ use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path};
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{IngressRule, InternetAccess};
-use crate::networks::google::{Networks, PROVIDER};
+use super::{Networks, PROVIDER};
+use crate::internet_access::{IngressProvider, IngressRule, InternetAccess};
 use crate::networks::{Network, NetworkSpec, prefix_name};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -22,8 +23,9 @@ type Traffic = (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Networks {
-    pub(crate) async fn read_internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
+#[async_trait(?Send)]
+impl IngressProvider for Networks {
+    async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let held = self.rules(&self.firewalls().await?, network).await?;
         let internal = internal_name(owner);
         let is_internal = |rule: &Firewall| rule.name.as_ref() == Some(&internal);
@@ -33,7 +35,7 @@ impl Networks {
         Ok(InternetAccess { ready, ingress: ingress(managed), unmanaged: ingress(unmanaged) })
     }
 
-    pub(crate) async fn admit(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn open(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let firewalls = self.firewalls().await?;
         let mut held = self.rules(&firewalls, network).await?.into_iter().filter(|rule| is_owned(rule, owner)).filter_map(|rule| Some((rule.name.clone()?, rule))).collect::<BTreeMap<_, _>>();
         let public = ingress.iter().map(|rule| (rule.source, (rule.protocol.to_string(), rule.port.to_string()))).into_group_map();
@@ -57,12 +59,14 @@ impl Networks {
         self.delete_rule(&firewalls, held.into_keys().next(), request).await
     }
 
-    pub(crate) async fn remove_firewall_rule(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn close(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let firewalls = self.firewalls().await?;
         let held = self.rules(&firewalls, network).await?.into_iter().find(|rule| is_owned(rule, owner));
         self.delete_rule(&firewalls, held.and_then(|rule| rule.name), request).await
     }
+}
 
+impl Networks {
     async fn rules(&self, firewalls: &Firewalls, network: &Network) -> Result<Vec<Firewall>, ProviderError> {
         let listed = firewalls.list().set_project(&self.project).by_item().into_stream().try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(PROVIDER, "list the network's firewall rules"))?;
         Ok(listed.into_iter().filter(|rule| rule.network.as_deref().is_some_and(|link| resource_path(link) == network.id)).collect())

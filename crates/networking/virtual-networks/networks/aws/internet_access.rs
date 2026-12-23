@@ -1,15 +1,16 @@
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use aws_sdk_ec2::types::{AttributeBooleanValue, InternetGateway, IpPermission, IpRange, Ipv6Range, ResourceType, RouteState, SecurityGroupRule};
 use futures::future::join4;
 use ipnet::IpNet;
 use uuid::Uuid;
-use zirbana_accounts::ProviderError;
 use zirbana_accounts::aws::{read_error, write_error};
+use zirbana_accounts::{Operation, ProviderError};
 
-use super::{IngressRule, InternetAccess};
-use crate::networks::Network;
-use crate::networks::aws::{Networks, filter, missing, once, owner_tags};
+use super::{Networks, filter, missing, owner_tags};
+use crate::internet_access::{IngressProvider, IngressRule, InternetAccess};
+use crate::networks::{Network, NetworkSpec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,15 +35,16 @@ struct Admission {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Networks {
-    pub(crate) async fn read_internet_access(&self, network: &Network, owner: &str) -> Result<InternetAccess, ProviderError> {
+#[async_trait(?Send)]
+impl IngressProvider for Networks {
+    async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<InternetAccess, ProviderError> {
         let Observation { gateway, route, rules, unassigned, .. } = self.observe(network, owner).await?;
         let admitted = |managed| rules.iter().filter(|held| held.managed == managed).filter_map(|held| held.rule).collect();
         let ready = gateway.is_some() && route.as_ref().is_some_and(|state| *state != RouteState::Blackhole) && unassigned.is_empty() && rules.iter().all(|held| !held.managed || held.rule.is_some());
         Ok(InternetAccess { ready, ingress: admitted(true), unmanaged: admitted(false) })
     }
 
-    pub(crate) async fn admit(&self, network: &Network, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<(), ProviderError> {
+    async fn open(&self, network: &Network, _: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let Observation { gateway, table, route, group, rules, unassigned } = self.observe(network, owner).await?;
         let gateway = match gateway {
             Some(attached) => attached,
@@ -71,10 +73,10 @@ impl Networks {
             let changed = self.client.modify_subnet_attribute().subnet_id(subnet).map_public_ip_on_launch(enabled).send().await;
             changed.map_err(write_error("assign public addresses in the subnet"))?;
         }
-        Ok(())
+        Ok(None)
     }
 
-    pub(crate) async fn remove_internet_gateways(&self, network: &Network, owner: &str) -> Result<(), ProviderError> {
+    async fn close(&self, network: &Network, owner: &str, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         for gateway in self.internet_gateways("tag:owner", owner).await? {
             if gateway.attachments().iter().any(|attachment| attachment.vpc_id() == Some(&network.id)) {
                 let detached = self.client.detach_internet_gateway().set_internet_gateway_id(gateway.internet_gateway_id.clone()).vpc_id(&network.id).send().await;
@@ -82,9 +84,11 @@ impl Networks {
             }
             self.client.delete_internet_gateway().set_internet_gateway_id(gateway.internet_gateway_id).send().await.map_err(write_error("delete the internet gateway"))?;
         }
-        Ok(())
+        Ok(None)
     }
+}
 
+impl Networks {
     async fn observe(&self, network: &Network, owner: &str) -> Result<Observation, ProviderError> {
         let within = || filter("vpc-id", &network.id);
         let (gateways, tables, groups, subnets) = join4(
@@ -122,7 +126,7 @@ impl Networks {
         let gateway = match self.internet_gateways("tag:owner", owner).await?.into_iter().find(|gateway| gateway.attachments().is_empty()) {
             Some(created) => identified(created)?,
             None => {
-                let created = self.client.create_internet_gateway().tag_specifications(owner_tags(owner, ResourceType::InternetGateway, request)).customize().config_override(once()).send().await;
+                let created = self.once.create_internet_gateway().tag_specifications(owner_tags(owner, ResourceType::InternetGateway, request)).send().await;
                 created.map_err(write_error("create the internet gateway"))?.internet_gateway.ok_or_else(|| missing(owner)).and_then(identified).map_err(ProviderError::unconfirmed)?
             }
         };

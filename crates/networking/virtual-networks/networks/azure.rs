@@ -12,16 +12,20 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{Client, NETWORK_API, Reference, Resource, Revision, is_pending, resource_url};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{Lookup, Network, NetworkProvider, NetworkSpec, SubnetSpec};
-use crate::internet_access::{IngressRule, InternetAccess};
-use crate::outcome::Outcome;
+use self::routes::SubnetRoutes;
+use super::{Lookup, Network, NetworkProvider, NetworkSpec, Outcome, SubnetSpec};
 use crate::peerings::{Pair, PeeringProvider};
 use crate::routes::RouteProvider;
-use crate::routes::azure::SubnetRoutes;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod internet_access;
+mod peerings;
+mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const PROVIDER: Provider = Provider::Azure;
+const PROVIDER: Provider = Provider::Azure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,8 +40,6 @@ pub struct Networks {
 #[async_trait(?Send)]
 impl NetworkProvider for Networks {
     fn provider(&self) -> Provider { PROVIDER }
-
-    fn repeats_creation(&self) -> bool { true }
 
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> { if spec.prefixes.is_empty() { Err(refused("a virtual network", "creating it needs an address range")) } else { Ok(()) } }
 
@@ -61,7 +63,7 @@ impl NetworkProvider for Networks {
     async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
         let body = json!({ "location": self.region, "tags": { "owner": owner, "request": request }, "properties": { "addressSpace": { "addressPrefixes": spec.prefixes } } });
         let operation = self.submit(&self.network_url(owner)?, Some(&body), Revision::New, request).await?;
-        Outcome::of(PROVIDER, owner, operation, async || self.read(Lookup::Owner(owner)).await).await
+        outcome(owner, operation, async || self.read(Lookup::Owner(owner)).await).await
     }
 
     async fn delete(&self, network: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.submit(&self.network_url(&network.id)?, None, matching(network)?, request).await }
@@ -86,7 +88,7 @@ impl NetworkProvider for Networks {
         self.client.tag(&self.network_url(&spec.parent.id)?, "Merge", &json!({ owner: "subnet" }), request).await?;
         let body = json!({ "properties": { "addressPrefix": spec.prefix } });
         let operation = self.submit(&self.subnet_url(&spec.parent.id, owner)?, Some(&body), Revision::New, request).await?;
-        Outcome::of(PROVIDER, owner, operation, async || self.read_subnet(spec, Lookup::Owner(owner)).await).await
+        outcome(owner, operation, async || self.read_subnet(spec, Lookup::Owner(owner)).await).await
     }
 
     async fn delete_subnet(&self, spec: &SubnetSpec<'_>, subnet: &Network, request: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -102,28 +104,17 @@ impl NetworkProvider for Networks {
 
     // --- [CAPABILITIES]
 
-    async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<Option<InternetAccess>, ProviderError> { self.read_internet_access(network, owner).await.map(Some) }
-
-    async fn open(&self, network: &Network, _: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.admit(network, ingress, owner, request).await
-    }
-
-    async fn close(&self, _: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.remove_security_group(owner, request).await }
-
     fn routes(&self, _: &Network, subnet: &Network, owner: &str) -> Arc<dyn RouteProvider> { Arc::new(SubnetRoutes { networks: self.clone(), subnet: subnet.id.clone(), owner: owner.to_owned() }) }
 
-    fn peering(&self, name: &str, local: &Network, (remote, network): (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> {
-        let sides = [(self.clone(), local.clone()), (remote.downcast_ref::<Self>()?.clone(), network.clone())];
-        Some(Arc::new(Pair { sides, name: name.to_owned() }))
-    }
+    fn peering(&self, name: &str, local: &Network, remote: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> { Pair::of(name, (self, local), remote) }
 }
 
 impl Networks {
-    pub(crate) fn network_url(&self, network: &str) -> Result<Url, ProviderError> { self.url("virtualNetworks", network, None) }
+    fn network_url(&self, network: &str) -> Result<Url, ProviderError> { self.url("virtualNetworks", network, None) }
 
-    pub(crate) fn subnet_url(&self, network: &str, subnet: &str) -> Result<Url, ProviderError> { self.url("virtualNetworks", network, Some(("subnets", subnet))) }
+    fn subnet_url(&self, network: &str, subnet: &str) -> Result<Url, ProviderError> { self.url("virtualNetworks", network, Some(("subnets", subnet))) }
 
-    pub(crate) fn url(&self, kind: &str, resource: &str, child: Option<(&str, &str)>) -> Result<Url, ProviderError> {
+    fn url(&self, kind: &str, resource: &str, child: Option<(&str, &str)>) -> Result<Url, ProviderError> {
         let name = |id: &'_ str| id.rsplit('/').next().unwrap_or_default().to_owned();
         let (resource_name, child_name) = (name(resource), child.map(|(_, id)| name(id)));
         let path = ["resourceGroups", &self.resource_group, "providers", "Microsoft.Network", kind, &resource_name];
@@ -135,11 +126,11 @@ impl Networks {
         Ok(url)
     }
 
-    pub(crate) async fn submit(&self, url: &Url, body: Option<&Value>, revision: Revision<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn submit(&self, url: &Url, body: Option<&Value>, revision: Revision<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.client.change("change the network resource", body.map_or(Method::Delete, |_| Method::Put), url, Some(revision), request, body).await
     }
 
-    pub(crate) async fn edit(&self, url: &Url, request: Uuid, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<Option<Operation>, ProviderError> {
+    async fn edit(&self, url: &Url, request: Uuid, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<Option<Operation>, ProviderError> {
         let mut body = self.client.get::<Value>(url.clone()).await?;
         let etag = body.get("etag").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| missing(url.path()))?;
         change(body.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| missing(url.path()))?);
@@ -164,21 +155,28 @@ struct AddressSpace {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Subnet {
-    pub provisioning_state: Option<PollerStatus>,
+struct Subnet {
+    provisioning_state: Option<PollerStatus>,
     address_prefix: Option<IpNet>,
     #[serde(default)]
     address_prefixes: Vec<IpNet>,
-    pub route_table: Option<Reference>,
+    route_table: Option<Reference>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn canonical(url: &Url) -> String { url.path().to_ascii_lowercase() }
+async fn outcome<T>(resource: &str, operation: Option<Operation>, read: impl AsyncFnOnce() -> Result<Option<T>, ProviderError>) -> Result<Outcome<T>, ProviderError> {
+    match operation {
+        Some(operation) => Ok(Outcome::Pending { resource: resource.to_owned(), operation }),
+        None => read().await.and_then(|found| found.ok_or_else(|| missing(resource))).map(Outcome::Ready).map_err(ProviderError::unconfirmed),
+    }
+}
+
+fn canonical(url: &Url) -> String { url.path().to_ascii_lowercase() }
 
 fn matching(network: &Network) -> Result<Revision<'_>, ProviderError> { network.revision.as_deref().map(Revision::Match).ok_or_else(|| missing(&network.id)) }
 
-pub(crate) fn is_ready(resource: &str, state: Option<&PollerStatus>) -> Result<bool, ProviderError> {
+fn is_ready(resource: &str, state: Option<&PollerStatus>) -> Result<bool, ProviderError> {
     match state {
         Some(PollerStatus::Succeeded) => Ok(true),
         Some(state) if is_pending(state) => Ok(false),
@@ -187,6 +185,6 @@ pub(crate) fn is_ready(resource: &str, state: Option<&PollerStatus>) -> Result<b
     }
 }
 
-pub(crate) fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
+fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
 
-pub(crate) fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }

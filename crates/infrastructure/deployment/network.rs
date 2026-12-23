@@ -147,7 +147,7 @@ impl<'deployment> Topology<'deployment> {
 
     pub(crate) async fn admit_operators<'plan>(&self, planned: impl Iterator<Item = (&'plan Name, &'plan Network)>, run: &mut Provisioning<'_, '_>) -> Result<(), DeploymentError> {
         for (name, network) in planned {
-            let Some(InternetAccess::Provider { desired, .. }) = network.internet_access.as_ref().filter(|access| !access.admits_operators()) else { continue };
+            let Some(InternetAccess { desired, .. }) = network.internet_access.as_ref().filter(|access| !access.admits_operators()) else { continue };
             let Some((vpc, instance)) = self.open(self.declared(name)?).await?.zip(network.instance.as_ref().filter(|instance| instance.ready)) else { continue };
             internet_access::reconcile(&vpc, instance, desired, run).await?;
         }
@@ -168,7 +168,7 @@ impl<'deployment> Topology<'deployment> {
             }));
         }
         settled(failures)?;
-        if let Some(InternetAccess::Provider { desired, .. }) = planned.and_then(|planned| planned.internet_access.as_ref()) {
+        if let Some(InternetAccess { desired, .. }) = planned.and_then(|planned| planned.internet_access.as_ref()) {
             internet_access::reconcile(&vpc, &instance, desired, run).await?;
         }
         Ok(attachments)

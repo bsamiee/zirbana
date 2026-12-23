@@ -15,16 +15,25 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{Lookup, Network, NetworkProvider, NetworkSpec, SubnetSpec};
+use self::routes::SubnetRoutes;
+use super::{Lookup, Network, NetworkProvider, NetworkSpec, Outcome, SubnetSpec};
 use crate::nat_gateways::{NatGateway, NatGatewayProvider, NatGateways, NatSpec, NatState, Placement, TimeoutSeconds};
-use crate::outcome::Outcome;
 use crate::peerings::{Pair, PeeringProvider};
 use crate::routes::RouteProvider;
-use crate::routes::digitalocean::SubnetRoutes;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod internet_access;
+mod peerings;
+mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const PROVIDER: Provider = Provider::Digitalocean;
+const PROVIDER: Provider = Provider::Digitalocean;
+
+const DROPLET: &str = "do:droplet:";
+
+const SUBNET_RANGE: &str = "a subnet beside the default one needs a private IPv4 range between /16 and /24";
 
 const NAT_PATH: &str = "vpc_nat_gateways";
 
@@ -44,9 +53,13 @@ impl NetworkProvider for Networks {
 
     fn matches(&self, spec: &NetworkSpec, network: &Network) -> bool { !network.prefixes.is_empty() && network.prefixes.iter().all(|prefix| spec.prefixes.iter().any(|range| range.contains(prefix))) }
 
-    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> { default_prefix(spec).map(drop) }
+    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
+        let default = IpNet::from(default_prefix(spec)?);
+        let is_usable = spec.subnets.iter().filter(|range| **range != default).all(is_subnet);
+        is_usable.ok_or_else(|| refused(spec.subnets.iter().format(", "), SUBNET_RANGE))
+    }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.firewall_progress(operation).await }
 
     async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> {
         #[derive(Deserialize)]
@@ -100,7 +113,7 @@ impl NetworkProvider for Networks {
     }
 
     async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
-        (!self.is_default_subnet(spec) && spec.prefix.addr().is_ipv4()).ok_or_else(|| refused(owner, "a subnet needs an IPv4 range apart from the network's default one"))?;
+        (!self.is_default_subnet(spec) && is_subnet(&spec.prefix)).ok_or_else(|| refused(owner, SUBNET_RANGE))?;
         let body = json!({ "name": format!("{owner}-{:.20}", request.simple().to_string()), "ip_range": spec.prefix });
         let created: SingleSubnet = self.client.write(Method::POST, ["vpcs", &spec.parent.id, "subnets"], &body).await?;
         self.network(created.vpc_subnet).map(Outcome::Ready).map_err(ProviderError::unconfirmed)
@@ -110,18 +123,13 @@ impl NetworkProvider for Networks {
         self.client.delete(["vpcs", &spec.parent.id, "subnets", &subnet.id]).await.map(|()| None)
     }
 
-    fn filters_traffic(&self) -> bool { false }
-
     fn nat_gateways(&self) -> Option<NatGateways> { Some(self.clone().into()) }
 
     fn routes(&self, network: &Network, subnet: &Network, _: &str) -> Arc<dyn RouteProvider> {
         Arc::new(SubnetRoutes { networks: self.clone(), network: network.id.clone(), subnet: subnet.id.clone() })
     }
 
-    fn peering(&self, name: &str, local: &Network, (remote, network): (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> {
-        let sides = [(self.clone(), local.clone()), (remote.downcast_ref::<Self>()?.clone(), network.clone())];
-        Some(Arc::new(Pair { sides, name: name.to_owned() }))
-    }
+    fn peering(&self, name: &str, local: &Network, remote: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> { Pair::of(name, (self, local), remote) }
 }
 
 impl Networks {
@@ -315,10 +323,10 @@ fn default_prefix(spec: &NetworkSpec) -> Result<Ipv4Net, ProviderError> {
     usable.min().ok_or_else(|| refused(ranges.iter().format(", "), "the default subnet must use a private IPv4 range between /16 and /28"))
 }
 
+fn is_subnet(range: &IpNet) -> bool { matches!(range, IpNet::V4(prefix) if (16..=24).contains(&prefix.prefix_len()) && prefix.network().is_private()) }
+
 fn is_request(suffix: &str) -> bool { suffix.len() == 20 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) }
 
-pub(crate) fn unique<T>(resource: impl fmt::Display, found: impl Iterator<Item = T>) -> Result<Option<T>, ProviderError> {
-    found.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, resource))
-}
+fn unique<T>(resource: impl fmt::Display, found: impl Iterator<Item = T>) -> Result<Option<T>, ProviderError> { found.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, resource)) }
 
-pub(crate) fn refused(resource: impl fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: impl fmt::Display, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }

@@ -74,7 +74,9 @@ impl DiskProvider for Region {
         self.client.write::<VolumeAnswer>(Method::POST, ["volumes"], &body).await.map(|answer| Submission::new(answer.volume.id, None))
     }
 
-    async fn adopt(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.mark(&owner_tag(owner), "volume", &disk.identity.id).await.map(|()| None) }
+    async fn adopt(&self, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.tag(&owner_tag(owner), "volume", [disk.identity.id.as_str()]).await.map(|()| None)
+    }
 
     async fn grow(&self, disk: &Observation<Disk>, bytes: NonZero<u64>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         self.change(disk, &json!({ "type": "resize", "size_gigabytes": gibibytes(PROVIDER, bytes)? })).await

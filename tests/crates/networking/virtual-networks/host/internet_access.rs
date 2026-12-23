@@ -25,7 +25,7 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     let network = ready(networks.create(&spec, OWNER, Uuid::new_v4()).await?)?;
     let subnet_spec = SubnetSpec { parent: &network, prefix: "10.20.1.0/24".parse()?, location: Some("us-west-2a") };
     let subnet = ready(networks.create_subnet(&subnet_spec, "shop-1", Uuid::new_v4()).await?)?;
-    let access = async || networks.internet_access(Some(&network), &spec, OWNER).await.map(Option::unwrap_or_default);
+    let access = async || networks.internet_access(Some(&network), &spec, OWNER).await;
     let open = async |ingress: &BTreeSet<IngressRule>| networks.enable_internet_access(&network, &spec, ingress, OWNER, Uuid::new_v4()).await;
 
     let first = BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?]);

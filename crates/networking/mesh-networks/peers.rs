@@ -39,7 +39,7 @@ pub struct EnrollmentKeySpec<'key> {
 }
 
 impl EnrollmentKeySpec<'_> {
-    pub(crate) fn seconds(&self, provider: Provider) -> Result<NonZero<u64>, ProviderError> {
+    pub fn seconds(&self, provider: Provider) -> Result<NonZero<u64>, ProviderError> {
         let seconds = self.lifetime.as_secs().saturating_add(u64::from(self.lifetime.subsec_nanos() != 0));
         NonZero::new(seconds).ok_or_else(|| ProviderError::configuration(provider, self.description, "an enrollment key needs a lifetime"))
     }

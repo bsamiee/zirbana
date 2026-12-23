@@ -7,17 +7,16 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Operation, Provider, ProviderError};
 
-use super::{IpForwarding, Machine, NextHop, Route, RouteProvider, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
-use crate::networks::aws::{Networks, PROVIDER, filter, is_owned, missing, once, owner_tags, refused};
-use crate::networks::{Network, NetworkProvider};
-use crate::outcome::Outcome;
+use super::{Networks, PROVIDER, filter, is_owned, missing, owner_tags, refused};
+use crate::networks::{Network, Outcome};
+use crate::routes::{IpForwarding, Machine, NextHop, Route, RouteProvider, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub(crate) struct SubnetRoutes {
+pub(super) struct SubnetRoutes {
     pub networks: Networks,
     pub network: String,
     pub subnet: String,
@@ -45,8 +44,6 @@ impl RouteProvider for SubnetRoutes {
     fn subnet(&self) -> &str { &self.subnet }
 
     fn has_tables(&self) -> bool { true }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.networks.status(operation).await }
 
     async fn read(&self) -> Result<RouteTable, ProviderError> {
         let tables = self.tables().await?;
@@ -88,8 +85,8 @@ impl RouteProvider for SubnetRoutes {
             Some(gateway) => self.write(&tables, table, held.destination, Target::InternetGateway(gateway.to_owned())).await,
             None => {
                 let (v4, v6) = blocks(held.destination);
-                let request = self.networks.client.delete_route().route_table_id(table).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
-                request.customize().config_override(once()).send().await.map(drop).map_err(write_error("delete the subnet route"))
+                let request = self.networks.once.delete_route().route_table_id(table).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
+                request.send().await.map(drop).map_err(write_error("delete the subnet route"))
             }
         }
         .map(|()| None)
@@ -122,20 +119,20 @@ impl RouteProvider for SubnetRoutes {
                 self.write(&tables, id, destination, Target::InternetGateway(gateway.to_owned())).await?;
             }
         }
-        let request = self.networks.client.associate_route_table().route_table_id(id).subnet_id(&self.subnet);
-        let associated = request.customize().config_override(once()).send().await.map_err(write_error("associate the subnet's route table"))?;
+        let request = self.networks.once.associate_route_table().route_table_id(id).subnet_id(&self.subnet);
+        let associated = request.send().await.map_err(write_error("associate the subnet's route table"))?;
         let is_associated = associated.association_state().and_then(|state| state.state()) == Some(&RouteTableAssociationStateCode::Associated);
         Ok(Outcome::Ready(TableAttachment { identity: associated.association_id.ok_or_else(|| missing(&self.subnet).unconfirmed())?, table: id.clone(), ready: is_associated }))
     }
 
     async fn detach_table(&self, held: &TableAttachment, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let request = self.networks.client.disassociate_route_table().association_id(&held.identity);
-        request.customize().config_override(once()).send().await.map(|_| None).map_err(write_error("detach the route table from the subnet"))
+        let request = self.networks.once.disassociate_route_table().association_id(&held.identity);
+        request.send().await.map(|_| None).map_err(write_error("detach the route table from the subnet"))
     }
 
     async fn delete_table(&self, table: &TableIdentity, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let request = self.networks.client.delete_route_table().route_table_id(&table.id);
-        request.customize().config_override(once()).send().await.map(|_| None).map_err(write_error("delete the managed route table"))
+        let request = self.networks.once.delete_route_table().route_table_id(&table.id);
+        request.send().await.map(|_| None).map_err(write_error("delete the managed route table"))
     }
 
     // --- [NEXT_HOPS]
@@ -182,17 +179,16 @@ impl SubnetRoutes {
             Target::Peering(id) => (None, Some(id), None),
             Target::InternetGateway(id) => (None, None, Some(id)),
         };
-        let client = &self.networks.client;
         let held = tables.0.iter().filter(|held| held.route_table_id() == Some(table)).flat_map(types::RouteTable::routes);
         let is_held = held.map(|native| self::destination(native, table)).collect::<Result<Vec<_>, _>>()?.contains(&Some(destination));
         if is_held {
-            let request = client.replace_route().route_table_id(table).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
+            let request = self.networks.client.replace_route().route_table_id(table).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
             let request = request.set_network_interface_id(interface).set_vpc_peering_connection_id(peering).set_gateway_id(gateway);
             request.send().await.map(drop).map_err(write_error("replace the subnet route"))
         } else {
-            let request = client.create_route().route_table_id(table).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
+            let request = self.networks.once.create_route().route_table_id(table).set_destination_cidr_block(v4).set_destination_ipv6_cidr_block(v6);
             let request = request.set_network_interface_id(interface).set_vpc_peering_connection_id(peering).set_gateway_id(gateway);
-            request.customize().config_override(once()).send().await.map(drop).map_err(write_error("create the subnet route"))
+            request.send().await.map(drop).map_err(write_error("create the subnet route"))
         }
     }
 

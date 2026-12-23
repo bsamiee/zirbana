@@ -1,11 +1,9 @@
 use core::any::Any;
 use core::error;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
-use aws_sdk_ec2::config::Builder;
 use aws_sdk_ec2::config::retry::RetryConfig;
 use aws_sdk_ec2::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_ec2::types::{Filter, ResourceType, SubnetCidrBlockStateCode, SubnetState, Tag, TagSpecification, Vpc, VpcCidrBlockStateCode, VpcState};
@@ -16,28 +14,36 @@ use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{Lookup, Network, NetworkProvider, NetworkSpec, SubnetSpec};
-use crate::internet_access::{IngressRule, InternetAccess};
-use crate::outcome::Outcome;
+use self::routes::SubnetRoutes;
+use super::{Lookup, Network, NetworkProvider, NetworkSpec, Outcome, SubnetSpec};
 use crate::peerings::{Pair, PeeringProvider};
 use crate::routes::RouteProvider;
-use crate::routes::aws::SubnetRoutes;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod internet_access;
+mod peerings;
+mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const PROVIDER: Provider = Provider::Aws;
+const PROVIDER: Provider = Provider::Aws;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Networks {
-    pub(crate) client: Client,
-    pub(crate) config: Arc<SdkConfig>,
+    client: Client,
+    once: Client,
+    config: Arc<SdkConfig>,
 }
 
 impl Networks {
     #[must_use]
-    pub fn new(config: SdkConfig) -> Self { Self { client: Client::new(&config), config: Arc::new(config) } }
+    pub fn new(config: SdkConfig) -> Self {
+        let once = Client::new(&config.to_builder().retry_config(RetryConfig::disabled()).build());
+        Self { client: Client::new(&config), once, config: Arc::new(config) }
+    }
 }
 
 #[async_trait(?Send)]
@@ -61,12 +67,10 @@ impl NetworkProvider for Networks {
 
     async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
         let submitted = self
-            .client
+            .once
             .create_vpc()
             .cidr_block(network_range(spec)?.to_string())
             .tag_specifications(owner_tags(owner, ResourceType::Vpc, request))
-            .customize()
-            .config_override(once())
             .send()
             .await
             .map_err(write_error("create the VPC"))?;
@@ -74,7 +78,7 @@ impl NetworkProvider for Networks {
     }
 
     async fn delete(&self, network: &Network, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match self.client.delete_vpc().vpc_id(&network.id).customize().config_override(once()).send().await {
+        match self.once.delete_vpc().vpc_id(&network.id).send().await {
             Ok(_) => Ok(None),
             Err(error) => absent(error, "InvalidVpcID.NotFound", "delete the VPC"),
         }
@@ -105,13 +109,11 @@ impl NetworkProvider for Networks {
             .ok()
             .and_then(|available| available.zone_id())
             .ok_or_else(|| missing(zone))?;
-        let operation = self.client.create_subnet().vpc_id(&spec.parent.id).availability_zone_id(zone).tag_specifications(owner_tags(owner, ResourceType::Subnet, request));
+        let operation = self.once.create_subnet().vpc_id(&spec.parent.id).availability_zone_id(zone).tag_specifications(owner_tags(owner, ResourceType::Subnet, request));
         let submitted = match spec.prefix {
             IpNet::V4(prefix) => operation.cidr_block(prefix.to_string()),
             IpNet::V6(prefix) => operation.ipv6_cidr_block(prefix.to_string()).ipv6_native(true),
         }
-        .customize()
-        .config_override(once())
         .send()
         .await
         .map_err(write_error("create the subnet"))?;
@@ -119,7 +121,7 @@ impl NetworkProvider for Networks {
     }
 
     async fn delete_subnet(&self, _: &SubnetSpec<'_>, network: &Network, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match self.client.delete_subnet().subnet_id(&network.id).customize().config_override(once()).send().await {
+        match self.once.delete_subnet().subnet_id(&network.id).send().await {
             Ok(_) => Ok(None),
             Err(error) => absent(error, "InvalidSubnetID.NotFound", "delete the subnet"),
         }
@@ -127,22 +129,11 @@ impl NetworkProvider for Networks {
 
     // --- [CAPABILITIES]
 
-    async fn internet_access(&self, network: &Network, _: &NetworkSpec, owner: &str) -> Result<Option<InternetAccess>, ProviderError> { self.read_internet_access(network, owner).await.map(Some) }
-
-    async fn open(&self, network: &Network, _: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.admit(network, ingress, owner, request).await.map(|()| None)
-    }
-
-    async fn close(&self, network: &Network, owner: &str, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.remove_internet_gateways(network, owner).await.map(|()| None) }
-
     fn routes(&self, network: &Network, subnet: &Network, owner: &str) -> Arc<dyn RouteProvider> {
         Arc::new(SubnetRoutes { networks: self.clone(), network: network.id.clone(), subnet: subnet.id.clone(), owner: owner.to_owned() })
     }
 
-    fn peering(&self, name: &str, local: &Network, (remote, network): (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> {
-        let sides = [(self.clone(), local.clone()), (remote.downcast_ref::<Self>()?.clone(), network.clone())];
-        Some(Arc::new(Pair { sides, name: name.to_owned() }))
-    }
+    fn peering(&self, name: &str, local: &Network, remote: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> { Pair::of(name, (self, local), remote) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -179,14 +170,14 @@ fn subnet(found: &aws_sdk_ec2::types::Subnet, subject: &str) -> Result<Network, 
 
 // --- [OWNERSHIP]
 
-pub(crate) fn owner_tags(owner: &str, kind: ResourceType, request: Uuid) -> TagSpecification {
+fn owner_tags(owner: &str, kind: ResourceType, request: Uuid) -> TagSpecification {
     TagSpecification::builder()
         .resource_type(kind)
         .set_tags(Some([("owner", owner), ("request", &request.to_string()), ("Name", owner)].into_iter().map(|(key, value)| Tag::builder().key(key).value(value).build()).collect()))
         .build()
 }
 
-pub(crate) fn is_owned(tags: &[Tag], owner: &str) -> bool { tags.iter().any(|tag| tag.key() == Some("owner") && tag.value() == Some(owner)) }
+fn is_owned(tags: &[Tag], owner: &str) -> bool { tags.iter().any(|tag| tag.key() == Some("owner") && tag.value() == Some(owner)) }
 
 // --- [REQUESTS]
 
@@ -197,8 +188,6 @@ fn network_range(spec: &NetworkSpec) -> Result<Ipv4Net, ProviderError> {
     }
 }
 
-pub(crate) fn once() -> Builder { Builder::new().retry_config(RetryConfig::disabled()) }
-
 fn selection(id_filter: &str, lookup: Lookup<'_>) -> Filter {
     match lookup {
         Lookup::Id(id) => filter(id_filter, id),
@@ -206,7 +195,7 @@ fn selection(id_filter: &str, lookup: Lookup<'_>) -> Filter {
     }
 }
 
-pub(crate) fn filter(name: &str, value: &str) -> Filter { Filter::builder().name(name).values(value).build() }
+fn filter(name: &str, value: &str) -> Filter { Filter::builder().name(name).values(value).build() }
 
 fn absent<E>(error: SdkError<E>, code: &str, operation: &'static str) -> Result<Option<Operation>, ProviderError>
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
@@ -216,6 +205,6 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     }
 }
 
-pub(crate) fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
+fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
 
-pub(crate) fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }

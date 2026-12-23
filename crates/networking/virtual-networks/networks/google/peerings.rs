@@ -7,10 +7,9 @@ use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path};
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Pair, PeeringLink, PeeringProvider, PeeringState};
-use crate::networks::Network;
-use crate::networks::google::{Networks, PROVIDER, refused};
-use crate::outcome::Outcome;
+use super::{Networks, PROVIDER, refused};
+use crate::networks::{Network, Outcome};
+use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

@@ -8,10 +8,9 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{Reference, Resource, Revision, is_pending};
 use zirbana_accounts::{Operation, ProviderError};
 
-use super::{Pair, PeeringLink, PeeringProvider, PeeringState};
-use crate::networks::Network;
-use crate::networks::azure::{Networks, PROVIDER, canonical, missing, refused};
-use crate::outcome::Outcome;
+use super::{Networks, canonical, missing, outcome, refused};
+use crate::networks::{Network, Outcome};
+use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +37,7 @@ impl PeeringProvider for Pair<Networks> {
         let url = self.url(local)?;
         let body = json!({ "properties": { "remoteVirtualNetwork": { "id": remote.id }, "allowVirtualNetworkAccess": true } });
         let operation = local.0.submit(&url, Some(&body), Revision::New, Uuid::new_v5(&request, url.path().as_bytes())).await?;
-        Outcome::of(PROVIDER, &self.name, operation, async || self.link(local, remote).await).await
+        outcome(&self.name, operation, async || self.link(local, remote).await).await
     }
 
     async fn disconnect(&self, side: usize, _: &PeeringLink, request: Uuid) -> Result<Option<Operation>, ProviderError> {

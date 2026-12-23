@@ -13,12 +13,11 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, resource_path};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Operation, Provider, ProviderError};
 
-use super::{Machine, NextHop, Route, RouteProvider, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
-use crate::networks::google::{Networks, PROVIDER, missing, refused};
-use crate::networks::{Network, NetworkProvider};
-use crate::outcome::Outcome;
+use super::{Networks, PROVIDER, missing, refused};
+use crate::networks::{Network, Outcome};
+use crate::routes::{Machine, NextHop, Route, RouteProvider, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -27,7 +26,7 @@ const DEFAULT_PRIORITY: u32 = 1_000;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub(crate) struct SubnetRoutes {
+pub(super) struct SubnetRoutes {
     pub networks: Networks,
     pub network: String,
     pub subnet: String,
@@ -40,8 +39,6 @@ impl RouteProvider for SubnetRoutes {
     fn provider(&self) -> Provider { PROVIDER }
 
     fn subnet(&self) -> &str { &self.subnet }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.networks.status(operation).await }
 
     async fn read(&self) -> Result<RouteTable, ProviderError> {
         let groups = self.candidates().await?.into_iter().map(|(route, _)| (route.destination, route)).into_group_map();

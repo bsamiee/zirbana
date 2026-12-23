@@ -1,3 +1,4 @@
+use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
 
@@ -6,12 +7,12 @@ use bytesize::MIB;
 use futures::future::join;
 use itertools::Itertools;
 use jiff::Timestamp;
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::Client;
+use zirbana_accounts::digitalocean::{Client, network_tag};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
 use super::{CreateRequest, DiskRetention, Instance, Machine, MachineDisk, MachineProvider, PowerState, Receipt};
@@ -58,14 +59,6 @@ impl Region {
         };
         let is_foreign = found.as_ref().zip(self.slug.as_deref()).is_some_and(|(droplet, slug)| droplet.region.slug != slug);
         (!is_foreign).then_some(found).ok_or_else(|| refused(lookup, "the Droplet is in another region"))
-    }
-
-    pub(crate) async fn mark(&self, tag: &str, kind: &str, id: &str) -> Result<(), ProviderError> {
-        match self.client.submit(Method::POST, ["tags"], Some(&json!({ "name": tag }))).await {
-            Err(error) if error.status() == Some(StatusCode::CONFLICT) => Ok(()),
-            result => result,
-        }?;
-        self.client.submit(Method::POST, ["tags", tag, "resources"], Some(&json!({ "resources": [{ "resource_id": id, "resource_type": kind }] }))).await
     }
 }
 
@@ -121,7 +114,7 @@ impl MachineProvider for Machines {
             "region": self.region.slug()?,
             "size": self.size,
             "image": launch.image.parse::<u64>().map_or_else(|_| json!(launch.image), |id| json!(id)),
-            "tags": [owner_tag(request.owner)],
+            "tags": iter::once(owner_tag(request.owner)).chain(vpc.as_deref().map(network_tag)).collect::<Vec<_>>(),
             "ipv6": launch.ipv6,
             "user_data": user_data("root", request.public_key)
         });
@@ -134,7 +127,7 @@ impl MachineProvider for Machines {
     }
 
     async fn adopt(&self, machine: &Observation<Instance>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.region.mark(&owner_tag(owner), "droplet", &machine.identity.id).await.map(|()| None)
+        self.region.client.tag(&owner_tag(owner), "droplet", [machine.identity.id.as_str()]).await.map(|()| None)
     }
 
     async fn set_power(&self, machine: &Observation<Instance>, running: bool, _: Uuid) -> Result<Option<Operation>, ProviderError> {

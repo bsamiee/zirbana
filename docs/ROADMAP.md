@@ -13,10 +13,9 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 | [INDEX] | [BEHAVIOR]                                                                                      | [HOME]                         | [CORRECT_BEHAVIOR]                                    |
 | :-----: | :---------------------------------------------------------------------------------------------- | :----------------------------- | :---------------------------------------------------- |
 |  [01]   | Changes to a project are refused while one of its containers restarts                           | `containers/docker`            | Endpoints of the project's own containers are its     |
-|  [02]   | DigitalOcean machines answer the internet on every port, SSH included                           | `networking/virtual-networks`  | Cloud firewalls accept what the plan lists            |
-|  [03]   | Docker requests fail after 2 minutes without an answer, whatever the command's deadline         | `containers/docker`            | Operations bound their requests by their own deadline |
-|  [04]   | Large schemas fail to plan or apply, as their helper container ends after five minutes          | `deployment/services/postgres` | Helpers end at the command's deadline                 |
-|  [05]   | Plans lack prices of shared-core, C2, M1, M2 and custom N1 machines on Compute Engine           | `cloud/compute`                | Each size the plan orders has a price                 |
+|  [02]   | Docker requests fail after 2 minutes without an answer, whatever the command's deadline         | `containers/docker`            | Operations bound their requests by their own deadline |
+|  [03]   | Large schemas fail to plan or apply, as their helper container ends after five minutes          | `deployment/services/postgres` | Helpers end at the command's deadline                 |
+|  [04]   | Plans lack prices of shared-core, C2, M1, M2 and custom N1 machines on Compute Engine           | `cloud/compute`                | Each size the plan orders has a price                 |
 
 ## [02]-[FOUNDATION]
 

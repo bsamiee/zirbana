@@ -1,5 +1,4 @@
 use core::any::Any;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,16 +13,20 @@ use zirbana_accounts::compute_engine::{Location, resource_path, submitted};
 use zirbana_accounts::google::{Client, optional, write_error};
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use super::{Lookup, Network, NetworkProvider, NetworkSpec, SubnetSpec};
-use crate::internet_access::{IngressRule, InternetAccess};
-use crate::outcome::Outcome;
+use self::routes::SubnetRoutes;
+use super::{Lookup, Network, NetworkProvider, NetworkSpec, Outcome, SubnetSpec};
 use crate::peerings::{Pair, PeeringProvider};
 use crate::routes::RouteProvider;
-use crate::routes::google::SubnetRoutes;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod internet_access;
+mod peerings;
+mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const PROVIDER: Provider = Provider::Google;
+const PROVIDER: Provider = Provider::Google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,8 +39,6 @@ pub struct Networks {
 #[async_trait(?Send)]
 impl NetworkProvider for Networks {
     fn provider(&self) -> Provider { PROVIDER }
-
-    fn repeats_creation(&self) -> bool { true }
 
     fn matches(&self, _: &NetworkSpec, network: &Network) -> bool { network.prefixes.is_empty() }
 
@@ -106,36 +107,23 @@ impl NetworkProvider for Networks {
 
     // --- [CAPABILITIES]
 
-    async fn internet_access(&self, network: &Network, spec: &NetworkSpec, owner: &str) -> Result<Option<InternetAccess>, ProviderError> {
-        self.read_internet_access(network, spec, owner).await.map(Some)
-    }
-
-    async fn open(&self, network: &Network, spec: &NetworkSpec, ingress: &BTreeSet<IngressRule>, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.admit(network, spec, ingress, owner, request).await
-    }
-
-    async fn close(&self, network: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> { self.remove_firewall_rule(network, owner, request).await }
-
     fn routes(&self, network: &Network, subnet: &Network, owner: &str) -> Arc<dyn RouteProvider> {
         Arc::new(SubnetRoutes { networks: self.clone(), network: network.id.clone(), subnet: subnet.id.clone(), owner: owner.to_owned(), tag: format!("n-{}", subnet.identity) })
     }
 
-    fn peering(&self, name: &str, local: &Network, (remote, network): (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> {
-        let sides = [(self.clone(), local.clone()), (remote.downcast_ref::<Self>()?.clone(), network.clone())];
-        Some(Arc::new(Pair { sides, name: name.to_owned() }))
-    }
+    fn peering(&self, name: &str, local: &Network, remote: (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> { Pair::of(name, (self, local), remote) }
 }
 
 impl Networks {
-    pub(crate) async fn vpcs(&self) -> Result<client::Networks, ProviderError> { self.client.open(async |credentials| client::Networks::builder().with_credentials(credentials).build().await).await }
+    async fn vpcs(&self) -> Result<client::Networks, ProviderError> { self.client.open(async |credentials| client::Networks::builder().with_credentials(credentials).build().await).await }
 
     async fn subnetworks(&self) -> Result<client::Subnetworks, ProviderError> { self.client.open(async |credentials| client::Subnetworks::builder().with_credentials(credentials).build().await).await }
 
-    pub(crate) fn submitted(&self, location: &Location, answer: Result<model::Operation, Error>, action: &'static str) -> Result<Operation, ProviderError> {
+    fn submitted(&self, location: &Location, answer: Result<model::Operation, Error>, action: &'static str) -> Result<Operation, ProviderError> {
         answer.map_err(write_error(action)).and_then(|answer| submitted(&self.project, location, answer))
     }
 
-    pub(crate) fn name<'id>(&self, id: &'id str, collection: &str) -> Result<&'id str, ProviderError> {
+    fn name<'id>(&self, id: &'id str, collection: &str) -> Result<&'id str, ProviderError> {
         match resource_path(id).rsplit_once('/') {
             None => Ok(id),
             Some((parent, name)) => (parent == format!("projects/{}/{collection}", self.project)).then_some(name).ok_or_else(|| refused(id, "the resource belongs to another project or region")),
@@ -158,6 +146,6 @@ fn check_owner(lookup: Lookup<'_>, description: Option<&str>) -> Result<(), Prov
     (!is_foreign).ok_or_else(|| refused(lookup.subject(), "the resource with the matching name has another owner"))
 }
 
-pub(crate) fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
+fn missing(resource: &str) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
 
-pub(crate) fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }
+fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::configuration(PROVIDER, resource, reason) }

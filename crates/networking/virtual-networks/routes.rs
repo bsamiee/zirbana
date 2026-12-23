@@ -10,19 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use crate::networks::{Network, Networks};
-use crate::outcome::Outcome;
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-#[cfg(feature = "aws")]
-pub(crate) mod aws;
-#[cfg(feature = "azure")]
-pub(crate) mod azure;
-#[cfg(feature = "digitalocean")]
-pub(crate) mod digitalocean;
-#[cfg(feature = "google")]
-pub(crate) mod google;
+use crate::networks::{Network, Networks, Outcome};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -101,8 +89,6 @@ pub trait RouteProvider: Debug + Send + Sync {
 
     fn attaches(&self) -> bool { true }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError>;
-
     async fn read(&self) -> Result<RouteTable, ProviderError>;
 
     async fn put(&self, table: Option<&TableIdentity>, current: Option<&Route>, destination: IpNet, next_hop: &NextHop, request: Uuid) -> Result<Option<Operation>, ProviderError>;
@@ -136,47 +122,50 @@ pub trait RouteProvider: Debug + Send + Sync {
 }
 
 #[derive(Debug, Clone)]
-pub struct Routes(Arc<dyn RouteProvider>);
+pub struct Routes {
+    networks: Networks,
+    provider: Arc<dyn RouteProvider>,
+}
 
 impl Routes {
     #[must_use]
-    pub fn of(networks: &Networks, network: &Network, subnet: &Network, owner: &str) -> Self { Self(networks.0.routes(network, subnet, owner)) }
+    pub fn of(networks: &Networks, network: &Network, subnet: &Network, owner: &str) -> Self { Self { networks: networks.clone(), provider: networks.0.routes(network, subnet, owner) } }
 
     #[must_use]
-    pub fn provider(&self) -> Provider { self.0.provider() }
+    pub fn provider(&self) -> Provider { self.networks.provider() }
 
     #[must_use]
-    pub fn repeats_creation(&self) -> bool { self.0.repeats_creation() }
+    pub fn repeats_creation(&self) -> bool { self.provider.repeats_creation() }
 
     #[must_use]
-    pub fn has_tables(&self) -> bool { self.0.has_tables() }
+    pub fn has_tables(&self) -> bool { self.provider.has_tables() }
 
     #[must_use]
-    pub fn attaches(&self) -> bool { self.0.attaches() }
+    pub fn attaches(&self) -> bool { self.provider.attaches() }
 
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.0.status(operation).await }
+    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.networks.status(operation).await }
 
-    pub async fn read(&self) -> Result<RouteTable, ProviderError> { self.0.read().await }
+    pub async fn read(&self) -> Result<RouteTable, ProviderError> { self.provider.read().await }
 
     pub fn check(&self, table: &RouteTable, destinations: &BTreeSet<IpNet>) -> Result<(), ProviderError> {
         let is_kept = match (&table.attached, &table.managed) {
             (Some(held), managed) => managed.as_ref().is_some_and(|managed| managed.id == held.table),
             (None, _) => !self.has_tables() || table.inherited.iter().all(|route| destinations.contains(&route.destination)),
         };
-        is_kept.ok_or_else(|| self.0.refused("the subnet's existing route table or inherited routes would be replaced"))
+        is_kept.ok_or_else(|| self.provider.refused("the subnet's existing route table or inherited routes would be replaced"))
     }
 
     pub async fn update(&self, table: Option<&TableIdentity>, change: RouteChange<'_>, request: Uuid) -> Result<Outcome<Option<Route>>, ProviderError> {
         let RouteChange { destination, next_hop, previous } = change;
         let current = self.find(destination).await?;
-        (current.as_ref() == previous).ok_or_else(|| self.0.refused("the route changed before the request"))?;
-        current.as_ref().is_none_or(|route| route.managed).ok_or_else(|| self.0.refused("the route belongs to another owner or to the network itself"))?;
-        (!self.has_tables() || table.is_some()).ok_or_else(|| self.0.refused("the route needs a managed route table"))?;
+        (current.as_ref() == previous).ok_or_else(|| self.provider.refused("the route changed before the request"))?;
+        current.as_ref().is_none_or(|route| route.managed).ok_or_else(|| self.provider.refused("the route belongs to another owner or to the network itself"))?;
+        (!self.has_tables() || table.is_some()).ok_or_else(|| self.provider.refused("the route needs a managed route table"))?;
         let operation = match (&current, next_hop) {
             (None, None) => return Ok(Outcome::Ready(None)),
             (Some(route), Some(hop)) if route.ready && route.next_hop.as_ref() == Some(hop) => return Ok(Outcome::Ready(current)),
-            (Some(route), None) => self.0.remove(table, route, request).await?,
-            (current, Some(hop)) => self.0.put(table, current.as_ref(), destination, hop, request).await?,
+            (Some(route), None) => self.provider.remove(table, route, request).await?,
+            (current, Some(hop)) => self.provider.put(table, current.as_ref(), destination, hop, request).await?,
         };
         match operation {
             Some(operation) => Ok(Outcome::Pending { resource: destination.to_string(), operation }),
@@ -186,24 +175,30 @@ impl Routes {
 
     async fn find(&self, destination: IpNet) -> Result<Option<Route>, ProviderError> {
         let found = self.read().await?.routes.into_iter().filter(|route| route.destination == destination).at_most_one();
-        found.map_err(|_| ProviderError::ambiguous(self.provider(), format_args!("{destination} of {}", self.0.subnet())))
+        found.map_err(|_| ProviderError::ambiguous(self.provider(), format_args!("{destination} of {}", self.provider.subnet())))
     }
 
-    pub async fn next_hop(&self, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<NextHop, ProviderError> { self.0.next_hop(machine, gateway, destination).await }
+    pub async fn next_hop(&self, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<NextHop, ProviderError> { self.provider.next_hop(machine, gateway, destination).await }
 
     // --- [ATTACHMENTS]
 
-    pub async fn create_table(&self, request: Uuid) -> Result<Outcome<TableIdentity>, ProviderError> { self.0.create_table(request).await }
+    pub async fn create_table(&self, request: Uuid) -> Result<Outcome<TableIdentity>, ProviderError> {
+        match self.read().await?.managed {
+            Some(held) => Ok(Outcome::Ready(held)),
+            None => self.provider.create_table(request).await,
+        }
+    }
 
-    pub async fn attachment(&self, table: &RouteTable, machines: &[Machine<'_>]) -> Result<Option<TableAttachment>, ProviderError> { self.0.attachment(table, machines).await }
+    pub async fn attachment(&self, table: &RouteTable, machines: &[Machine<'_>]) -> Result<Option<TableAttachment>, ProviderError> { self.provider.attachment(table, machines).await }
 
     pub async fn attach(&self, table: Option<&TableIdentity>, machines: &[Machine<'_>], request: Uuid) -> Result<Outcome<TableAttachment>, ProviderError> {
         let before = self.read().await?;
-        (!self.has_tables() || table.is_some() && table.map(|known| &known.id) == before.managed.as_ref().map(|held| &held.id)).ok_or_else(|| self.0.refused("the managed route table changed"))?;
+        (!self.has_tables() || table.is_some() && table.map(|known| &known.id) == before.managed.as_ref().map(|held| &held.id))
+            .ok_or_else(|| self.provider.refused("the managed route table changed"))?;
         match (before.attached, table) {
             (Some(held), Some(table)) if held.table == table.id => Ok(Outcome::Ready(held)),
-            (Some(_), _) => Err(self.0.refused("the subnet already has another route table")),
-            (None, _) => self.0.attach(table, machines, request).await,
+            (Some(_), _) => Err(self.provider.refused("the subnet already has another route table")),
+            (None, _) => self.provider.attach(table, machines, request).await,
         }
     }
 
@@ -211,8 +206,8 @@ impl Routes {
         let observed = self.read().await?;
         match (observed.attached, observed.managed) {
             (None, _) => Ok(None),
-            (Some(held), Some(TableIdentity { id, .. })) if held == *attachment && id == held.table => self.0.detach_table(&held, request).await,
-            _ => Err(self.0.refused("the managed route table attachment changed")),
+            (Some(held), Some(TableIdentity { id, .. })) if held == *attachment && id == held.table => self.provider.detach_table(&held, request).await,
+            _ => Err(self.provider.refused("the managed route table attachment changed")),
         }
     }
 
@@ -220,14 +215,14 @@ impl Routes {
         let observed = self.read().await?;
         match (observed.managed, observed.attached) {
             (None, _) => Ok(None),
-            (Some(held), None) if (&held.id, &held.identity) == (&table.id, &table.identity) => self.0.delete_table(&held, request).await,
-            _ => Err(self.0.refused("the managed route table changed or remains attached")),
+            (Some(held), None) if (&held.id, &held.identity) == (&table.id, &table.identity) => self.provider.delete_table(&held, request).await,
+            _ => Err(self.provider.refused("the managed route table changed or remains attached")),
         }
     }
 
     // --- [GATEWAYS]
 
-    pub async fn ip_forwarding(&self, machine: Machine<'_>) -> Result<Option<IpForwarding>, ProviderError> { self.0.ip_forwarding(machine).await }
+    pub async fn ip_forwarding(&self, machine: Machine<'_>) -> Result<Option<IpForwarding>, ProviderError> { self.provider.ip_forwarding(machine).await }
 
     pub async fn set_ip_forwarding(&self, machine: Machine<'_>, expected: &IpForwarding, enabled: bool) -> Result<IpForwarding, ProviderError> {
         let refused = |reason| ProviderError::configuration(self.provider(), machine.id, reason);
@@ -235,7 +230,7 @@ impl Routes {
         if before.enabled == enabled {
             return Ok(before);
         }
-        self.0.set_ip_forwarding(machine, &before, enabled).await?;
+        self.provider.set_ip_forwarding(machine, &before, enabled).await?;
         self.ip_forwarding(machine).await.and_then(|after| after.ok_or_else(|| refused("the interface is gone"))).map_err(ProviderError::unconfirmed)
     }
 }
@@ -243,7 +238,7 @@ impl Routes {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-fn gateway_prefix(routes: &dyn RouteProvider, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<IpNet, ProviderError> {
+pub(crate) fn gateway_prefix(routes: &dyn RouteProvider, machine: Machine<'_>, gateway: &Network, destination: IpNet) -> Result<IpNet, ProviderError> {
     let refused = |reason| ProviderError::configuration(routes.provider(), machine.id, reason);
     (gateway.ready && gateway.id != routes.subnet()).ok_or_else(|| refused("the gateway must sit in another ready subnet"))?;
     let of_family = gateway.prefixes.iter().copied().filter(|prefix| prefix.addr().is_ipv4() == destination.addr().is_ipv4());

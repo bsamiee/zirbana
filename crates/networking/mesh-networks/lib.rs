@@ -1,5 +1,3 @@
-#![cfg(any(feature = "netbird", feature = "tailscale"))]
-
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "netbird")]

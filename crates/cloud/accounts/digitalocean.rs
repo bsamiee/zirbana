@@ -2,10 +2,10 @@ use core::num::NonZero;
 
 use derive_more::{Deref, From};
 use futures::{StreamExt, TryStreamExt, stream};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::errors::ProviderError;
 use crate::http;
@@ -48,6 +48,17 @@ impl Client {
             account: Account,
         }
         self.get::<Answer>(["account"], &[]).await.map(|answer| answer.account)
+    }
+
+    pub async fn tag<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<(), ProviderError> {
+        match self.submit(Method::POST, ["tags"], Some(&json!({ "name": tag }))).await {
+            Err(error) if error.status() == Some(StatusCode::CONFLICT) => Ok(()),
+            answered => answered,
+        }?;
+        match ids.into_iter().map(|id| json!({ "resource_id": id, "resource_type": kind })).collect::<Vec<_>>().as_slice() {
+            [] => Ok(()),
+            resources => self.submit(Method::POST, ["tags", tag, "resources"], Some(&json!({ "resources": resources }))).await,
+        }
     }
 
     pub async fn act<'path>(&self, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<Operation, ProviderError> {
@@ -98,3 +109,8 @@ struct Action {
     id: NonZero<u64>,
     status: String,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn network_tag(network: &str) -> String { format!("vpc:{network}") }

@@ -93,7 +93,7 @@ impl ZoneProvider for Zones {
             },
             |row, key| {
                 let properties = row.properties.as_ref().ok_or_else(|| ProviderError::incomplete(PROVIDER, key))?;
-                let is_plain = [&properties.target_resource, &properties.traffic_management_profile].into_iter().flatten().all(|target| target.as_object().is_some_and(Map::is_empty));
+                let is_plain = properties.target_resource.as_ref().is_none_or(|target| target.as_object().is_some_and(Map::is_empty));
                 let value = (is_plain && is_supported(key.kind)).then(|| properties.decode(key)).transpose()?;
                 Ok((value, properties.metadata.get("owner").cloned(), json!({ "etag": row.etag, "metadata": properties.metadata })))
             },
@@ -154,7 +154,6 @@ struct RecordProperties {
     #[serde_as(deserialize_as = "DefaultOnNull")]
     metadata: BTreeMap<String, String>,
     target_resource: Option<Value>,
-    traffic_management_profile: Option<Value>,
     #[serde(flatten)]
     records: BTreeMap<String, Value>,
 }

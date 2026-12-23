@@ -1,3 +1,4 @@
+use core::any::Any;
 use core::fmt::Debug;
 use std::sync::Arc;
 
@@ -8,19 +9,7 @@ use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::{Operation, Progress, ProviderError};
 
-use crate::networks::{Lookup, Network, Networks};
-use crate::outcome::Outcome;
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-#[cfg(feature = "aws")]
-mod aws;
-#[cfg(feature = "azure")]
-mod azure;
-#[cfg(feature = "digitalocean")]
-mod digitalocean;
-#[cfg(feature = "google")]
-mod google;
+use crate::networks::{Lookup, Network, Networks, Outcome};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,9 +43,20 @@ pub(crate) struct Pair<T> {
     pub name: String,
 }
 
+impl<T> Pair<T>
+where
+    T: Clone + 'static,
+    Self: PeeringProvider + 'static,
+{
+    pub(crate) fn of(name: &str, (source, local): (&T, &Network), (target, remote): (&dyn Any, &Network)) -> Option<Arc<dyn PeeringProvider>> {
+        let sides = [(source.clone(), local.clone()), (target.downcast_ref::<T>()?.clone(), remote.clone())];
+        Some(Arc::new(Self { sides, name: name.to_owned() }))
+    }
+}
+
 #[cfg(any(feature = "azure", feature = "google"))]
 impl<T> Pair<T> {
-    const fn direction(&self, side: usize) -> (&(T, Network), &Network) {
+    pub(crate) const fn direction(&self, side: usize) -> (&(T, Network), &Network) {
         let [left, right] = &self.sides;
         if side == 0 { (left, &right.1) } else { (right, &left.1) }
     }
@@ -105,9 +105,7 @@ impl Peerings {
     pub async fn create(&self, request: Uuid) -> Result<Outcome<Peering>, ProviderError> {
         let [(source, local), (target, remote)] = &self.sides;
         let (first, second) = join(source.read(Lookup::Id(&local.id)), target.read(Lookup::Id(&remote.id))).await;
-        let is_unchanged = |expected: &Network, current: Option<Network>| {
-            current.is_some_and(|current| current.ready && (&current.id, &current.identity, &current.prefixes) == (&expected.id, &expected.identity, &expected.prefixes))
-        };
+        let is_unchanged = |expected: &Network, current: Option<Network>| current.is_some_and(|current| current.ready && current.is_same(expected));
         (is_unchanged(local, first?) && is_unchanged(remote, second?)).ok_or_else(|| self.refused("a peered network changed or is still being provisioned"))?;
         let mut links = self.links().await?;
         let side = match links.iter().position(|link| link.as_ref().is_none_or(|link| link.state == PeeringState::PendingAcceptance)) {

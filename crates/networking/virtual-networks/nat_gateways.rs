@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Provider, ProviderError};
 
-use crate::networks::{Lookup, Networks};
+use crate::networks::{Lookup, Networks, unchanged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -130,8 +130,7 @@ impl NatGateways {
 
     async fn unchanged(&self, known: &NatGateway) -> Result<Option<NatGateway>, ProviderError> {
         let current = self.read(Lookup::Id(&known.id)).await?;
-        let is_changed = current.as_ref().is_some_and(|current| current != known && current.state != NatState::Deleting);
-        (!is_changed).then_some(current).ok_or_else(|| self.refused(known, "the NAT gateway changed after it was observed"))
+        unchanged(self.0.provider(), &known.name, current, |current| current == known || current.state == NatState::Deleting)
     }
 
     fn refused(&self, known: &NatGateway, reason: &'static str) -> ProviderError { ProviderError::configuration(self.0.provider(), &known.name, reason) }

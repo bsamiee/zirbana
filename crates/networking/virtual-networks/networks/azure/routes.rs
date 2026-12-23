@@ -10,17 +10,16 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Reference, Resource, Revision, identified_url};
-use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
+use zirbana_accounts::{Operation, Provider, ProviderError};
 
-use super::{Machine, NextHop, Route, RouteProvider, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
-use crate::networks::azure::{Networks, PROVIDER, Subnet, canonical, is_ready, missing, refused};
-use crate::networks::{Network, NetworkProvider, prefix_name};
-use crate::outcome::Outcome;
+use super::{Networks, PROVIDER, Subnet, canonical, is_ready, missing, outcome, refused};
+use crate::networks::{Network, Outcome, prefix_name};
+use crate::routes::{Machine, NextHop, Route, RouteProvider, RouteTable, TableAttachment, TableIdentity, gateway_prefix};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub(crate) struct SubnetRoutes {
+pub(super) struct SubnetRoutes {
     pub networks: Networks,
     pub subnet: String,
     pub owner: String,
@@ -33,8 +32,6 @@ impl RouteProvider for SubnetRoutes {
     fn subnet(&self) -> &str { &self.subnet }
 
     fn has_tables(&self) -> bool { true }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.networks.status(operation).await }
 
     async fn read(&self) -> Result<RouteTable, ProviderError> {
         let subnet_url = self.subnet_url()?;
@@ -71,14 +68,14 @@ impl RouteProvider for SubnetRoutes {
     async fn create_table(&self, request: Uuid) -> Result<Outcome<TableIdentity>, ProviderError> {
         let body = json!({ "location": self.networks.region, "tags": { "owner": self.owner, "request": request } });
         let operation = self.networks.submit(&self.networks.url("routeTables", &self.owner, None)?, Some(&body), Revision::New, request).await?;
-        Outcome::of(PROVIDER, &self.owner, operation, async || Ok(self.table().await?.map(|(held, ..)| held))).await
+        outcome(&self.owner, operation, async || Ok(self.table().await?.map(|(held, ..)| held))).await
     }
 
     async fn attach(&self, table: Option<&TableIdentity>, _: &[Machine<'_>], request: Uuid) -> Result<Outcome<TableAttachment>, ProviderError> {
         let (table, _, native) = self.table().await?.filter(|(held, ..)| held.ready).zip(table).map(|(held, _)| held).ok_or_else(|| missing(&self.owner))?;
         native.subnets.is_empty().ok_or_else(|| self.refused("the route table is associated with another subnet"))?;
         let operation = self.networks.edit(&self.subnet_url()?, request, |properties| drop(properties.insert("routeTable".to_owned(), json!({ "id": table.id })))).await?;
-        Outcome::of(PROVIDER, &self.subnet, operation, async || self.read().await.map(|observed| observed.attached)).await
+        outcome(&self.subnet, operation, async || self.read().await.map(|observed| observed.attached)).await
     }
 
     async fn detach_table(&self, _: &TableAttachment, request: Uuid) -> Result<Option<Operation>, ProviderError> {

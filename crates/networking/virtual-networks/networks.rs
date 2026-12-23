@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::{Operation, Progress, Provider, ProviderError};
 
-use crate::internet_access::{IngressRule, InternetAccess};
+use crate::internet_access::IngressProvider;
 use crate::nat_gateways::NatGateways;
-use crate::outcome::Outcome;
 use crate::peerings::PeeringProvider;
 use crate::routes::RouteProvider;
 
@@ -40,6 +39,10 @@ pub struct Network {
     pub ready: bool,
 }
 
+impl Network {
+    pub(crate) fn is_same(&self, other: &Self) -> bool { (&self.id, &self.identity, &self.prefixes) == (&other.id, &other.identity, &other.prefixes) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkSpec {
     pub prefixes: Vec<IpNet>,
@@ -51,6 +54,12 @@ pub struct SubnetSpec<'network> {
     pub parent: &'network Network,
     pub prefix: IpNet,
     pub location: Option<&'network str>,
+}
+
+#[derive(Debug)]
+pub enum Outcome<T> {
+    Ready(T),
+    Pending { resource: String, operation: Operation },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,10 +78,8 @@ impl<'network> Lookup<'network> {
 // --- [PROVIDERS]
 
 #[async_trait(?Send)]
-pub trait NetworkProvider: Any + Debug + Send + Sync {
+pub trait NetworkProvider: IngressProvider + Any + Debug + Send + Sync {
     fn provider(&self) -> Provider;
-
-    fn repeats_creation(&self) -> bool { false }
 
     fn routes_peerings(&self) -> bool { false }
 
@@ -98,14 +105,6 @@ pub trait NetworkProvider: Any + Debug + Send + Sync {
 
     async fn forget_subnet(&self, _: &SubnetSpec<'_>, _: &str, _: Uuid) -> Result<(), ProviderError> { Ok(()) }
 
-    fn filters_traffic(&self) -> bool { true }
-
-    async fn internet_access(&self, _: &Network, _: &NetworkSpec, _: &str) -> Result<Option<InternetAccess>, ProviderError> { Ok(None) }
-
-    async fn open(&self, _: &Network, _: &NetworkSpec, _: &BTreeSet<IngressRule>, _: &str, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
-
-    async fn close(&self, _: &Network, _: &str, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
-
     fn nat_gateways(&self) -> Option<NatGateways> { None }
 
     fn routes(&self, network: &Network, subnet: &Network, owner: &str) -> Arc<dyn RouteProvider>;
@@ -127,9 +126,6 @@ impl Networks {
     pub fn provider(&self) -> Provider { self.0.provider() }
 
     #[must_use]
-    pub fn repeats_creation(&self) -> bool { self.0.repeats_creation() }
-
-    #[must_use]
     pub fn routes_peerings(&self) -> bool { self.0.routes_peerings() }
 
     #[must_use]
@@ -141,7 +137,12 @@ impl Networks {
 
     pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> { self.0.read(lookup).await }
 
-    pub async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> { self.0.create(spec, owner, request).await }
+    pub async fn create(&self, spec: &NetworkSpec, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
+        match self.read(Lookup::Owner(owner)).await? {
+            Some(held) => Ok(Outcome::Ready(held)),
+            None => self.0.create(spec, owner, request).await,
+        }
+    }
 
     pub async fn delete(&self, expected: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let Some(current) = self.unchanged(self.read(Lookup::Owner(owner)).await?, expected, owner)? else { return Ok(None) };
@@ -156,7 +157,12 @@ impl Networks {
 
     pub async fn read_subnet(&self, spec: &SubnetSpec<'_>, lookup: Lookup<'_>) -> Result<Option<Network>, ProviderError> { self.0.read_subnet(spec, lookup).await }
 
-    pub async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> { self.0.create_subnet(spec, owner, request).await }
+    pub async fn create_subnet(&self, spec: &SubnetSpec<'_>, owner: &str, request: Uuid) -> Result<Outcome<Network>, ProviderError> {
+        match self.read_subnet(spec, Lookup::Owner(owner)).await? {
+            Some(held) => Ok(Outcome::Ready(held)),
+            None => self.0.create_subnet(spec, owner, request).await,
+        }
+    }
 
     pub async fn delete_subnet(&self, spec: &SubnetSpec<'_>, expected: &Network, owner: &str, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         (!self.is_default_subnet(spec)).ok_or_else(|| ProviderError::configuration(self.provider(), owner, "the network's default subnet is deleted with it"))?;
@@ -167,14 +173,15 @@ impl Networks {
     }
 
     fn unchanged(&self, current: Option<Network>, expected: &Network, owner: &str) -> Result<Option<Network>, ProviderError> {
-        let is_changed = current.as_ref().is_some_and(|current| {
-            (&current.id, &current.identity, &current.prefixes) != (&expected.id, &expected.identity, &expected.prefixes) || expected.revision.is_some() && current.revision != expected.revision
-        });
-        (!is_changed).then_some(current).ok_or_else(|| ProviderError::configuration(self.provider(), owner, "its identity, prefixes or revision changed"))
+        unchanged(self.provider(), owner, current, |current| current.is_same(expected) && (expected.revision.is_none() || current.revision == expected.revision))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn unchanged<T>(provider: Provider, resource: &str, current: Option<T>, is_same: impl FnOnce(&T) -> bool) -> Result<Option<T>, ProviderError> {
+    current.as_ref().is_none_or(is_same).then_some(current).ok_or_else(|| ProviderError::configuration(provider, resource, "it changed after it was read"))
+}
 
 #[must_use]
 pub fn prefix_name(owner: &str, prefix: IpNet) -> String {
