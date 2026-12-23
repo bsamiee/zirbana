@@ -1,7 +1,6 @@
 # --- [TESTS] ----------------------------------------------------------------------------
 
 [tool.pytest]
-pythonpath = ["sdks/python/zirbana/python"]
 strict = true # An unknown marker, an unregistered configuration key, and an `xfail` that passes each fail the run
 testpaths = ["tests/sdks/python"]
 
@@ -24,7 +23,7 @@ no-lines-before = ["third-party", "first-party"] # Imports form one block, as ge
 
 [tool.ty]
 analysis = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true }  # ty reads no shared baseline, so each ty project states it
-environment = { python-version = "3.15", root = ["sdks/python/zirbana/python"] }  # The lowest release `requires-python` accepts, where the shell's newest interpreter is one ty cannot read
+environment = { python-version = "3.15" }  # The lowest release `requires-python` accepts, where the shell's newest interpreter is one ty cannot read
 rules = { all = "error" }
 
 [tool.ty.src]

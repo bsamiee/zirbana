@@ -201,9 +201,7 @@ def serialize(value: object, root: Path, /) -> tuple[object, list[_Position]]:
                 active.add(identity)
                 try:
                     return (
-                        frozendict((key, walk(item, (*path, key))) for key, item in node.items())
-                        if isinstance(node, Mapping)
-                        else tuple(walk(item, (*path, index)) for index, item in enumerate(node))
+                        frozendict((key, walk(item, (*path, key))) for key, item in node.items()) if isinstance(node, Mapping) else tuple(walk(item, (*path, index)) for index, item in enumerate(node))
                     )
                 finally:
                     active.remove(identity)

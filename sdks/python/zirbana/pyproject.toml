@@ -17,11 +17,10 @@ Repository = "https://github.com/bsamiee/zirbana"
 dev = ["pyright>=1.1.414", "pytest>=9.2.0"]
 
 [tool.uv]
-package = false
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "README.md" },
-    { file = "python/**/*.py" },
+    { file = "python/**/*.{py,typed}" },
     { file = "../../../Cargo.toml" },
     { file = "../../../Cargo.lock" },
     { file = "../../../rust-toolchain.toml" },
@@ -33,6 +32,7 @@ cache-keys = [
 [tool.maturin]
 bindings = "bin"
 profile = "dist"
+editable-profile = "dev"
 locked = true
 manifest-path = "../../../cli/Cargo.toml"
 python-source = "python"

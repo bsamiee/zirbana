@@ -51,7 +51,11 @@
                 pkgs.local.ruff
                 pkgs.local.ty
               ];
-              variables.UV_CACHE_DIR = "@cache@/uv-abi";
+              variables = {
+                PYTHONPATH = "@root@/sdks/python/zirbana/python";
+                UV_CACHE_DIR = "@cache@/uv-abi";
+                UV_NO_INSTALL_WORKSPACE = "1";
+              };
             };
             pack = {
               requires = [ "base" ];

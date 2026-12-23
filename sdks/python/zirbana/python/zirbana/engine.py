@@ -18,10 +18,7 @@ def _executable() -> Path:
         recorded = files(name) or ()
     except PackageNotFoundError:
         recorded = ()
-    return next(
-        (Path(str(file.locate())) for file in recorded if file.name == name),
-        Path(get_path("scripts"), name),
-    )
+    return next((Path(str(file.locate())) for file in recorded if file.name == name), Path(get_path("scripts"), name))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -37,12 +34,4 @@ class Engine:
         binary = self.executable if self.executable is not None else _executable()
         inherited = {**os.environ, **(self.environment or {})}
         path = os.pathsep.join(filter(None, (str(Path(sys.executable).parent), inherited.get("PATH"))))
-        return run(
-            (binary, *arguments),
-            cwd=self.directory,
-            env={**inherited, "PATH": path},
-            stdin=DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
-        )
+        return run((binary, *arguments), cwd=self.directory, env={**inherited, "PATH": path}, stdin=DEVNULL, capture_output=True, check=False, timeout=timeout)

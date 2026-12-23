@@ -8,7 +8,6 @@ import sys
 from textwrap import dedent
 import tomllib
 import pytest
-import zirbana
 
 # --- [FIXTURES] -------------------------------------------------------------------------
 
@@ -16,9 +15,8 @@ RELEASE = tomllib.loads((Path(__file__).resolve().parents[4] / "Cargo.toml").rea
 
 
 @pytest.fixture
-def project(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Write the requested files into an isolated project whose programs import this SDK."""
-    monkeypatch.setenv("PYTHONPATH", str(Path(zirbana.__file__).parents[1]))
+def project(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    """Write the requested files into an isolated project."""
     folder = tmp_path / "project"
     for name, source in request.param.items():
         file = folder / name
@@ -73,19 +71,14 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                     retained = container("retained", image="busybox:1.37.0", command=None, env=env)
                     studio = backend("studio", apps=UserList([shop, preview]), local=MappingProxyType({"containers": [scratch, retained], "daemons": [ingest, finish]}))
                     selected = studio
-                    """,
+                    """
             },
             {
                 "backend": "studio",
                 "apps": [
                     {
                         "id": "app:shop",
-                        "source": {
-                            "files": {
-                                "folder": "dist",
-                                "from": {"node": {"folder": "./catalog", "env": {"PRIMARY": "catalogToken", "FALLBACK": "spareToken", "INLINE": "secret"}}},
-                            },
-                        },
+                        "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./catalog", "env": {"PRIMARY": "catalogToken", "FALLBACK": "spareToken", "INLINE": "secret"}}}}},
                         "processes": {"web": {"entry": ["node", "serve.js"], "port": 8080}},
                         "settings": {"catalogToken": "secret", "spareToken": "secret"},
                     },
@@ -101,10 +94,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
                         {"id": "container:scratch", "image": "busybox:1.37.0", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0, "restart": None}, "lifetime": "ephemeral"},
                         {"id": "container:retained", "image": "busybox:1.37.0", "command": None, "env": {"MODE": ""}},
                     ],
-                    "daemons": [
-                        {"id": "daemon:ingest", "command": ["import-feed", "daily"], "env": {}},
-                        {"id": "daemon:finish", "command": ["publish-feed"], "after": ["daemon:ingest"]},
-                    ],
+                    "daemons": [{"id": "daemon:ingest", "command": ["import-feed", "daily"], "env": {}}, {"id": "daemon:finish", "command": ["publish-feed"], "after": ["daemon:ingest"]}],
                 },
             },
             [
@@ -158,12 +148,7 @@ def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProces
     ],
     indirect=["project"],
 )
-def test_definition_writes_document_and_customer_source_locations(
-    project: Path,
-    document: dict[str, object],
-    sites: list[tuple[tuple[str | int, ...], str, int]],
-    stdout: str,
-) -> None:
+def test_definition_writes_document_and_customer_source_locations(project: Path, document: dict[str, object], sites: list[tuple[tuple[str | int, ...], str, int]], stdout: str) -> None:
     """Relate every emitted source location to its original declaration line."""
     before = set(project.rglob("*"))
     result, written = evaluate(project, "backend.py")
@@ -195,7 +180,7 @@ def test_definition_writes_document_and_customer_source_locations(
                     from zirbana import backend
                     studio = backend("studio")
                     preview = backend("preview")
-                    """,
+                    """
             },
             ("backend.py",),
             "`backend.py` declares 2 backends, `studio`, `preview`, where a definition declares one",
@@ -208,7 +193,7 @@ def test_definition_writes_document_and_customer_source_locations(
                     shop = app("shop", node("./shop"))
                     studio = backend("studio", apps=[shop])
                     shop["settings"] = {"loop": studio}
-                    """,
+                    """
             },
             ("backend.py",),
             "`backend.py` declares a backend JSON cannot hold: the value at `['apps'][0]['settings']['loop']` holds itself",
@@ -228,33 +213,20 @@ def test_runner_refuses_the_specific_definition_without_publishing_either_file(p
     ("project", "cause", "status"),
     [
         pytest.param(
-            {
-                "backend.py": 'from tasks import publish\nprint("running export")\npublish()\n',
-                "tasks.py": 'def publish():\n    raise RuntimeError("catalog export failed")\n',
-            },
+            {"backend.py": 'from tasks import publish\nprint("running export")\npublish()\n', "tasks.py": 'def publish():\n    raise RuntimeError("catalog export failed")\n'},
             "RuntimeError: catalog export failed",
             1,
             id="imported-handler-throws-after-buffered-output",
         ),
-        pytest.param(
-            {"backend.py": "from zirbana import machines\n"},
-            "ImportError: cannot import name 'machines'",
-            1,
-            id="unavailable-sdk-import",
-        ),
-        pytest.param(
-            {"backend.py": 'from zirbana import backend\nstudio = backend("studio"\n'},
-            "SyntaxError: '(' was never closed",
-            1,
-            id="cannot-compile-backend-source",
-        ),
+        pytest.param({"backend.py": "from zirbana import machines\n"}, "ImportError: cannot import name 'machines'", 1, id="unavailable-sdk-import"),
+        pytest.param({"backend.py": 'from zirbana import backend\nstudio = backend("studio"\n'}, "SyntaxError: '(' was never closed", 1, id="cannot-compile-backend-source"),
         pytest.param(
             {
                 "backend.py": """\
                     import sys
                     sys.excepthook = lambda kind, error, _: print(f"reported {kind.__name__}: {error}", file=sys.stderr)
                     raise RuntimeError("catalog export failed")
-                    """,
+                    """
             },
             "reported RuntimeError: catalog export failed",
             1,
@@ -279,16 +251,7 @@ def test_failed_definition_preserves_native_python_status_and_output(project: Pa
     """Preserve the native exit status and diagnostic when a definition fails."""
     before = set(project.rglob("*"))
     result, written = evaluate(project, "backend.py")
-    native = subprocess.run(
-        (sys.executable, "-B", "backend.py"),
-        cwd=project,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        timeout=15,
-        check=False,
-    )
+    native = subprocess.run((sys.executable, "-B", "backend.py"), cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=15, check=False)
 
     assert (native.returncode, result.returncode) == (status, status), result.stdout
     assert result.stdout == native.stdout
