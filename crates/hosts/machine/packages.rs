@@ -4,9 +4,10 @@ use crate::machine::Machine;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn ensure_program(machine: &Machine, program: &str, package: &str) -> Result<(), MachineError> {
-    const PRESENT: &str = r#"PATH="/usr/sbin:/sbin${PATH:+:$PATH}" command -v -- "$1""#;
-    const INSTALL: &str = r#"
+impl Machine {
+    pub async fn ensure_program(&self, program: &str, package: &str) -> Result<(), MachineError> {
+        const PRESENT: &str = r#"PATH="/usr/sbin:/sbin${PATH:+:$PATH}" command -v -- "$1""#;
+        const INSTALL: &str = r#"
         export PATH="/usr/sbin:/sbin${PATH:+:$PATH}"
         command -v -- "$1" >/dev/null && exit 0
         manager=$(command -v apt-get || command -v dnf || command -v yum || command -v apk || command -v zypper || command -v pacman)
@@ -19,13 +20,14 @@ pub async fn ensure_program(machine: &Machine, program: &str, package: &str) -> 
             *) printf 'no supported package manager for %s\n' "$2" >&2; exit 127;;
         esac
     "#;
-    let present = machine.run(["sh", "-c", PRESENT, "sh", program], &[], Privilege::User).await?;
-    match present.status {
-        0 => Ok(()),
-        1 | 127 => {
-            machine.exec(["sh", "-c", INSTALL, "sh", program, package], &[], Privilege::Root).await?;
-            machine.exec(["sh", "-c", PRESENT, "sh", program], &[], Privilege::User).await.map(drop)
+        let present = self.run(["sh", "-c", PRESENT, "sh", program], &[], Privilege::User).await?;
+        match present.status {
+            0 => Ok(()),
+            1 | 127 => {
+                self.exec(["sh", "-c", INSTALL, "sh", program, package], &[], Privilege::Root).await?;
+                self.exec(["sh", "-c", PRESENT, "sh", program], &[], Privilege::User).await.map(drop)
+            }
+            _ => self.require_success(present, || format!("locate program `{program}`")).map(drop),
         }
-        _ => machine.require_success(present, || format!("locate program `{program}`")).map(drop),
     }
 }

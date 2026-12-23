@@ -11,7 +11,7 @@ use zirbana_machine::facts::Host;
 use zirbana_machine::facts::network::{Interface, Route};
 use zirbana_machine::facts::storage::{BlockDevice, Filesystem};
 use zirbana_machine::files::{Entry, WriteOptions};
-use zirbana_machine::{Machine, packages, sysctl};
+use zirbana_machine::{Machine, sysctl};
 use zirbana_ssh_tests::Container;
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -69,10 +69,10 @@ async fn a_bare_host_reports_its_facts_and_takes_a_package_and_a_kernel_setting(
     assert_eq!(cloud_init::wait(&mut machine, core::time::Duration::from_secs(10)).await?, CloudInit::Absent);
     assert_matches!(Installation::observe(&machine, "docker").await?, Installation { release: None, reachable: false, cli: false, service_active: false, membership: Membership::Absent });
 
-    packages::ensure_program(&machine, "tree", "tree").await?;
+    machine.ensure_program("tree", "tree").await?;
     assert_eq!(machine.find_programs("/usr/local/bin:/usr/bin".as_ref(), ["tree"], Privilege::User).await?, BTreeMap::from([("tree".to_owned(), PathBuf::from("/usr/bin/tree"))]));
 
-    packages::ensure_program(&machine, "ip", "iproute2").await?;
+    machine.ensure_program("ip", "iproute2").await?;
     let interfaces = Interface::observe(&machine).await?;
     let route = Route::to(&machine, "192.0.2.1".parse()?).await?;
     let outward = interfaces.iter().find(|interface| interface.name == route.interface).ok_or("the default route leaves through a listed interface")?;

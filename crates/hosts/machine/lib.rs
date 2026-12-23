@@ -7,7 +7,7 @@ mod errors;
 pub mod facts;
 pub mod files;
 mod machine;
-pub mod packages;
+mod packages;
 #[cfg(feature = "opentelemetry")]
 mod statistics;
 pub mod sysctl;
