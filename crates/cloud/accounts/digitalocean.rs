@@ -3,7 +3,7 @@ use core::num::NonZero;
 
 use futures::{TryStreamExt, stream};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, RequestBuilder, StatusCode, Url};
+use reqwest::{Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +29,7 @@ impl Client {
     pub fn connect(token: &str) -> Result<Self, ProviderError> { Ok(Self { http: http::client()?, authorization: http::bearer(PROVIDER, token)? }) }
 
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
-        Ok(self.http.request(method, endpoint(path)?).header(AUTHORIZATION, self.authorization.clone()))
+        Ok(self.http.request(method, http::address(PROVIDER, ENDPOINT, path)?).header(AUTHORIZATION, self.authorization.clone()))
     }
 
     pub async fn get<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, query: &[(&str, &str)]) -> Result<T, ProviderError>
@@ -51,7 +51,7 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        let mut url = endpoint(path)?;
+        let mut url = http::address(PROVIDER, ENDPOINT, path)?;
         url.query_pairs_mut().extend_pairs(query).append_pair("per_page", "200");
         http::pages(PROVIDER, &self.http, Some(&self.authorization), url, |page: &mut Page<T>| page.links.as_mut()?.pages.as_mut()?.next.take().filter(|link| !link.is_empty()))
             .map_ok(|page| stream::iter(items(page.data).into_iter().map(Ok)))
@@ -66,18 +66,18 @@ impl Client {
     }
 
     pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<(), ProviderError> {
-        let request = self.request(method.clone(), path)?;
+        let request = self.request(method, path)?;
         let request = match body {
             Some(body) => request.json(body),
             None => request,
         };
         match http::send(PROVIDER, request).await.map_err(ProviderError::mutation)? {
-            response if response.status.is_success() || method == Method::DELETE && response.status == StatusCode::NOT_FOUND => Ok(()),
+            response if response.status.is_success() => Ok(()),
             response => Err(response.refused().mutation()),
         }
     }
 
-    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> { self.submit(Method::DELETE, path, None::<&()>).await }
+    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, path)?).await }
 
     pub async fn account(&self) -> Result<Account, ProviderError> {
         #[derive(Deserialize)]
@@ -157,7 +157,5 @@ struct Next {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub fn endpoint<'path>(path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> { http::address(PROVIDER, ENDPOINT, path) }
 
 pub fn omitted(operation: &'static str, field: impl Display) -> ProviderError { ProviderError::sdk(PROVIDER, operation)(format!("the provider omitted {field}")) }

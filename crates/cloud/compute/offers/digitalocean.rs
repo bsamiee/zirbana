@@ -5,7 +5,7 @@ use futures::future;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::digitalocean::{Account, endpoint};
+use zirbana_accounts::digitalocean::{Account, Client};
 use zirbana_accounts::{Provider, ProviderError, http};
 
 use super::{Availability, Charge, Location, LocationKind, Offer, Period, Price, Storage};
@@ -106,7 +106,7 @@ pub(super) async fn read(machines: &Machines, _at: Timestamp) -> Result<Offer, P
         Some("g5") => Some("Dedicated"),
         _ => None,
     };
-    let ((quota, quota_warnings), prices) = future::join(quotas::digitalocean::read(client, identity.as_ref().ok().and_then(Account::team), kind, resource), prices(&size, v5)).await;
+    let ((quota, quota_warnings), prices) = future::join(quotas::digitalocean::read(client, identity.as_ref().ok().and_then(Account::team), kind, resource), prices(client, &size, v5)).await;
     let locked = identity.as_ref().is_ok_and(|owner| owner.status == "locked");
     let (mut prices, mut price_warnings) = prices.unwrap_or_else(|error| (Vec::new(), vec![error.to_string()]));
     if prices.is_empty() && v5.is_none() {
@@ -171,21 +171,20 @@ pub(super) async fn read(machines: &Machines, _at: Timestamp) -> Result<Offer, P
     })
 }
 
-async fn prices(size: &Size, v5: Option<&str>) -> Result<(Vec<Price>, Vec<String>), ProviderError> {
-    let client = http::client()?;
-    let (url, filters) = match v5 {
+async fn prices(client: &Client, size: &Size, v5: Option<&str>) -> Result<(Vec<Price>, Vec<String>), ProviderError> {
+    let (path, filters) = match v5 {
         Some(cpu) => (
-            endpoint(["catalog", "product-groups", "droplet-v5", "skus"])?,
+            &["catalog", "product-groups", "droplet-v5", "skus"][..],
             vec![format!("cpu_type={cpu}"), format!("vcpu={}", size.vcpus), format!("memory_gb={}", Decimal::from(size.memory) / Decimal::from(GIB / MIB)), format!("disk_gb={}", size.disk)],
         ),
-        None => (endpoint(["catalog", "skus"])?, vec![format!("size_slug={}", size.slug)]),
+        None => (&["catalog", "skus"][..], vec![format!("size_slug={}", size.slug)]),
     };
     let filters = filters.iter().map(|filter| ("filter", filter.as_str())).collect::<Vec<_>>();
     let provider = Provider::Digitalocean;
     Ok(http::collect_pages(provider, None, async |token: Option<String>| {
         let cursor = token.as_deref().map(|token| ("page_token", token));
         let query = filters.iter().copied().chain(cursor).collect::<Vec<_>>();
-        let page = http::read::<CatalogPage>(provider, client.get(url.clone()).query(&query)).await?;
+        let page = client.get::<CatalogPage>(path.iter().copied(), &query).await?;
         let quotes = page
             .skus
             .into_iter()
