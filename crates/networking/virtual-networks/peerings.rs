@@ -64,8 +64,6 @@ impl<T> Pair<T> {
 
 #[async_trait(?Send)]
 pub trait PeeringProvider: Debug + Send + Sync {
-    fn repeats_creation(&self) -> bool { true }
-
     async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError>;
 
     async fn connect(&self, side: usize, pending: Option<&PeeringLink>, request: Uuid) -> Result<Outcome<PeeringLink>, ProviderError>;
@@ -93,9 +91,6 @@ impl Peerings {
 
     #[must_use]
     pub fn with_recorded(self, peering: &Peering) -> Self { Self { recorded: peering.identities.clone(), ..self } }
-
-    #[must_use]
-    pub fn repeats_creation(&self) -> bool { self.pair.repeats_creation() }
 
     #[must_use]
     pub fn matches_recorded(&self, observed: &Peering) -> bool { self.recorded == observed.identities }

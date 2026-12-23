@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
 use uuid::Uuid;
-use zirbana::machine::{AssetKey, StorageDisposition};
+use zirbana::machine::AssetKey;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind};
 
@@ -226,12 +226,6 @@ pub enum NativeReceipt {
         identity: String,
         receipt: serde_json::Value,
     },
-    Retirement {
-        identity: String,
-        storage: StorageDisposition,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        allocation: Option<Uuid>,
-    },
     Task {
         container: String,
         exit: Option<i64>,
@@ -279,7 +273,6 @@ impl NativeReceipt {
             Self::Machine { .. } => (matches!(target, OperationTarget::Machine(_)), true),
             Self::ProviderOperation { .. } => (target.provider(), false),
             Self::ProviderAllocation { .. } => (target.provider(), true),
-            Self::Retirement { .. } => (matches!(target, OperationTarget::Machine(_) | OperationTarget::Retirement(_)), matches!(target, OperationTarget::Retirement(_))),
             Self::Task { exit, .. } => (matches!(target, OperationTarget::Task { .. } | OperationTarget::Seed { .. }), *exit == Some(0)),
             Self::Process { .. } => (matches!(target, OperationTarget::Process { .. }), true),
             Self::Preview { .. } => (matches!(target, OperationTarget::Preview { .. }), true),
@@ -295,10 +288,7 @@ impl NativeReceipt {
     fn follows(&self, previous: &Self) -> bool {
         match (previous, self) {
             (Self::Task { container: held, exit: None }, Self::Task { container: identity, exit: Some(_) })
-            | (
-                Self::Machine { identity: held } | Self::ProviderAllocation { identity: held, .. } | Self::Retirement { identity: held, .. },
-                Self::Machine { identity } | Self::ProviderAllocation { identity, .. },
-            ) => held == identity,
+            | (Self::Machine { identity: held } | Self::ProviderAllocation { identity: held, .. }, Self::Machine { identity } | Self::ProviderAllocation { identity, .. }) => held == identity,
             (_, Self::Removed)
             | (Self::Task { exit: None, .. }, Self::Task { exit: None, .. })
             | (Self::ReleaseGuard { .. }, Self::ReleaseGuard { .. })

@@ -49,8 +49,6 @@ impl RouteProvider for SubnetRoutes {
 
     fn subnet(&self) -> &str { &self.subnet }
 
-    fn repeats_creation(&self) -> bool { false }
-
     fn attaches(&self) -> bool { false }
 
     async fn read(&self) -> Result<RouteTable, ProviderError> {

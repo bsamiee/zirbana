@@ -83,8 +83,6 @@ pub trait RouteProvider: Debug + Send + Sync {
 
     fn subnet(&self) -> &str;
 
-    fn repeats_creation(&self) -> bool { true }
-
     fn has_tables(&self) -> bool { false }
 
     fn attaches(&self) -> bool { true }
@@ -133,9 +131,6 @@ impl Routes {
 
     #[must_use]
     pub fn provider(&self) -> Provider { self.networks.provider() }
-
-    #[must_use]
-    pub fn repeats_creation(&self) -> bool { self.provider.repeats_creation() }
 
     #[must_use]
     pub fn has_tables(&self) -> bool { self.provider.has_tables() }

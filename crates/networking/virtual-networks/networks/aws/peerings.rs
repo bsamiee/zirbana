@@ -14,8 +14,6 @@ use crate::peerings::{Pair, PeeringLink, PeeringProvider, PeeringState};
 
 #[async_trait(?Send)]
 impl PeeringProvider for Pair<Networks> {
-    fn repeats_creation(&self) -> bool { false }
-
     async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> { self.find().await?.map(|(native, _)| self.link(&native)).transpose().map(|link| vec![link]) }
 
     async fn connect(&self, _: usize, pending: Option<&PeeringLink>, request: Uuid) -> Result<Outcome<PeeringLink>, ProviderError> {

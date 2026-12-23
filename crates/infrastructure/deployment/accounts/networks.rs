@@ -11,7 +11,7 @@ use super::{AccountError, Accounts};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub async fn networks(&self, provider: &Provider, target: impl fmt::Display) -> Result<Networks, AccountError> {
+    pub(crate) async fn networks(&self, provider: &Provider, target: impl fmt::Display) -> Result<Networks, AccountError> {
         let account = self.scope(provider.credential_scope());
         Ok(match provider {
             Provider::Aws { region, .. } => aws::Networks::new(account.aws(region, target).await?).into(),
@@ -22,7 +22,7 @@ impl Accounts {
         })
     }
 
-    pub fn mesh_peers(&self, mesh: &Mesh) -> Result<Peers, AccountError> {
+    pub(crate) fn mesh_peers(&self, mesh: &Mesh) -> Result<Peers, AccountError> {
         let account = self.scope(mesh.credential_scope());
         Ok(match mesh {
             Mesh::Netbird { endpoint, .. } => netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?.into(),

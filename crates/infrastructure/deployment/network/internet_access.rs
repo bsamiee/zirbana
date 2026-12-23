@@ -32,8 +32,7 @@ pub struct InternetAccess {
 }
 
 impl InternetAccess {
-    #[must_use]
-    pub fn admits_operators(&self) -> bool { self.desired.iter().filter(|rule| self.operators.contains(&rule.source)).all(|rule| self.admits(rule)) }
+    pub(crate) fn admits_operators(&self) -> bool { self.desired.iter().filter(|rule| self.operators.contains(&rule.source)).all(|rule| self.admits(rule)) }
 
     fn admits(&self, rule: &IngressRule) -> bool { self.observed.ingress.contains(rule) || self.observed.unmanaged.contains(rule) }
 }
@@ -65,7 +64,7 @@ pub(super) async fn observe(topology: &Topology<'_>, vpc: &ProviderNetwork<'_>, 
     let everyone = [IpNet::V4(Ipv4Net::default()), IpNet::V6(Ipv6Net::default())];
     let public = crate::ingress::public_ports(topology.environment, vpc.declared).into_iter().cartesian_product(everyone);
     let desired = ssh.iter().copied().cartesian_product(operators.iter().copied()).chain(public).map(|(port, source)| IngressRule { protocol: Protocol::Tcp, port, source });
-    Ok(Some(InternetAccess { desired: desired.collect(), operators, observed }))
+    Ok(Some(InternetAccess { operators, desired: desired.collect(), observed }))
 }
 
 fn ssh_ports(environment: &Environment, network: &Vpc) -> BTreeSet<u16> {

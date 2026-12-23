@@ -96,22 +96,20 @@ impl Accounts {
         Self { names: Arc::new(names.clone()), native, prefix: None, clients, scopes }
     }
 
-    #[must_use]
-    pub fn scope(&self, prefix: Option<&VariableName>) -> Self {
+    pub(crate) fn scope(&self, prefix: Option<&VariableName>) -> Self {
         let clients = Arc::clone(self.scopes.lock().unwrap_or_else(PoisonError::into_inner).entry(prefix.cloned()).or_default());
         Self { prefix: prefix.cloned(), clients, ..self.clone() }
     }
 
-    #[must_use]
-    pub const fn prefix(&self) -> Option<&VariableName> { self.prefix.as_ref() }
+    pub(crate) const fn prefix(&self) -> Option<&VariableName> { self.prefix.as_ref() }
 
-    pub fn keys<const N: usize>(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<[&str; N], AccountError> {
+    pub(crate) fn keys<const N: usize>(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<[&str; N], AccountError> {
         sets.iter().filter_map(|names| <&[&str; N]>::try_from(names).ok()).find_map(|names| names.try_map(|name| self.value(name))).ok_or_else(|| self.missing(sets, target))
     }
 
-    pub fn token(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<&str, AccountError> { self.keys(sets, target).map(|[token]| token) }
+    pub(crate) fn token(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<&str, AccountError> { self.keys(sets, target).map(|[token]| token) }
 
-    pub async fn aws(&self, region: &str, target: impl fmt::Display) -> Result<SdkConfig, AccountError> { self.aws_in(Some(region), target).await }
+    pub(crate) async fn aws(&self, region: &str, target: impl fmt::Display) -> Result<SdkConfig, AccountError> { self.aws_in(Some(region), target).await }
 
     async fn aws_in(&self, region: Option<&str>, target: impl fmt::Display) -> Result<SdkConfig, AccountError> {
         let slot = Arc::clone(self.clients.aws.lock().unwrap_or_else(PoisonError::into_inner).entry(region.map(str::to_owned)).or_default());
@@ -128,7 +126,7 @@ impl Accounts {
         .cloned()
     }
 
-    pub fn azure(&self, target: impl fmt::Display) -> Result<azure::Client, AccountError> {
+    pub(crate) fn azure(&self, target: impl fmt::Display) -> Result<azure::Client, AccountError> {
         self.clients
             .azure
             .get_or_try_init(|| {
@@ -143,15 +141,15 @@ impl Accounts {
             .cloned()
     }
 
-    pub fn cloudflare(&self, target: impl fmt::Display) -> Result<cloudflare::Client, AccountError> {
+    pub(crate) fn cloudflare(&self, target: impl fmt::Display) -> Result<cloudflare::Client, AccountError> {
         self.clients.cloudflare.get_or_try_init(|| Ok(cloudflare::Client::connect(self.token(credentials::CLOUDFLARE, target)?)?)).cloned()
     }
 
-    pub fn digitalocean(&self, target: impl fmt::Display) -> Result<digitalocean::Client, AccountError> {
+    pub(crate) fn digitalocean(&self, target: impl fmt::Display) -> Result<digitalocean::Client, AccountError> {
         self.clients.digitalocean.get_or_try_init(|| Ok(digitalocean::Client::connect(self.token(credentials::DIGITALOCEAN, target)?)?)).cloned()
     }
 
-    pub fn google(&self, target: impl fmt::Display) -> Result<google::Client, AccountError> {
+    pub(crate) fn google(&self, target: impl fmt::Display) -> Result<google::Client, AccountError> {
         self.clients
             .google
             .get_or_try_init(|| {
@@ -166,11 +164,11 @@ impl Accounts {
             .cloned()
     }
 
-    pub fn hostinger(&self, target: impl fmt::Display) -> Result<hostinger::Client, AccountError> {
+    pub(crate) fn hostinger(&self, target: impl fmt::Display) -> Result<hostinger::Client, AccountError> {
         self.clients.hostinger.get_or_try_init(|| Ok(hostinger::Client::connect(self.token(credentials::HOSTINGER, target)?)?)).cloned()
     }
 
-    pub fn incus(&self, spec: &provider::incus::Machine) -> Result<incus::Client, AccountError> {
+    pub(crate) fn incus(&self, spec: &provider::incus::Machine) -> Result<incus::Client, AccountError> {
         let slot = Arc::clone(self.clients.incus.lock().unwrap_or_else(PoisonError::into_inner).entry((spec.endpoint.clone(), spec.project.clone())).or_default());
         slot.get_or_try_init(|| match &spec.endpoint {
             Endpoint::Unix(socket) => Ok(incus::Client::unix(socket, &spec.project)?),

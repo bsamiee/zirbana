@@ -11,13 +11,12 @@ use super::{AccountError, Accounts};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub async fn database_offer(&self, form: &Form, major: Option<NonZero<u16>>, at: Timestamp) -> Result<Option<Offer>, AccountError> {
+    pub(crate) async fn database_offer(&self, form: &Form, major: Option<NonZero<u16>>, at: Timestamp) -> Result<Option<Offer>, AccountError> {
         let accounts = self.scope(form.credential_scope());
         let (offers, size): (Box<dyn OfferProvider>, _) = match form {
             Form::AwsRds(spec) => (Box::new(aws::Offers { config: accounts.aws(&spec.region, form).await? }), &spec.class),
-            Form::AzurePostgres(spec) => {
-                (Box::new(azure::Offers { client: accounts.azure(form)?, subscription: spec.subscription.clone(), region: spec.region.clone(), tier: spec.tier.clone() }), &spec.size)
-            }
+            Form::AzurePostgres(spec) =>
+                (Box::new(azure::Offers { client: accounts.azure(form)?, subscription: spec.subscription.clone(), region: spec.region.clone(), tier: spec.tier.clone() }), &spec.size),
             Form::GoogleCloudSql(spec) => (Box::new(google::Offers { client: accounts.google(form)?, project: spec.project.clone(), region: spec.region.clone() }), &spec.tier),
             Form::DigitaloceanPostgres(spec) => (Box::new(digitalocean::Offers { client: accounts.digitalocean(form)?, region: spec.region.clone(), at }), &spec.size),
             Form::AwsObjectStorage(_) | Form::DigitaloceanSpaces(_) | Form::CloudflareR2 | Form::DopplerProject => return Ok(None),

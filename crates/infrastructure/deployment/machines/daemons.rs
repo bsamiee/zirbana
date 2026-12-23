@@ -25,8 +25,7 @@ use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
 
 // --- [NAMES]
 
-#[must_use]
-pub fn service_name(word: &str) -> String { format!("{RESOURCE_PREFIX}{word}") }
+pub(crate) fn service_name(word: &str) -> String { format!("{RESOURCE_PREFIX}{word}") }
 
 #[must_use]
 pub fn service_prefix(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.") }

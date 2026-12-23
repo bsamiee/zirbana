@@ -23,8 +23,6 @@ struct VpcPeering {
 
 #[async_trait(?Send)]
 impl PeeringProvider for Pair<Networks> {
-    fn repeats_creation(&self) -> bool { false }
-
     async fn links(&self) -> Result<Vec<Option<PeeringLink>>, ProviderError> {
         #[derive(Deserialize)]
         struct Listing {

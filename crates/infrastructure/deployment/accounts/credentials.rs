@@ -73,8 +73,7 @@ impl Secret {
     #[must_use]
     pub fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
 
-    #[must_use]
-    pub fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> {
+    pub(crate) fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> {
         let sets = match capacity {
             Capacity::Ssh(_) | Capacity::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. }) => return None,
             Capacity::Aws(_) => AWS,
@@ -87,8 +86,7 @@ impl Secret {
         Some(Self::credential(scope.or(capacity.credential_scope()), sets))
     }
 
-    #[must_use]
-    pub fn of_zone(zone: &DnsZone) -> Option<Self> {
+    pub(crate) fn of_zone(zone: &DnsZone) -> Option<Self> {
         let sets = match zone {
             DnsZone::External { .. } => return None,
             DnsZone::Aws(_) => AWS,
@@ -104,10 +102,9 @@ impl Secret {
 
     pub fn satisfied_by(&self, held: impl Fn(&str) -> bool) -> bool { self.groups().any(|mut group| group.all(|name| held(&name))) }
 
-    #[must_use]
-    pub fn ambient_capable(&self) -> bool { matches!(self, Self::Credential { scope: None, sets } if [AWS, AZURE, GOOGLE].contains(sets)) }
+    pub(crate) fn ambient_capable(&self) -> bool { matches!(self, Self::Credential { scope: None, sets } if [AWS, AZURE, GOOGLE].contains(sets)) }
 
-    pub fn ancillary_variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
+    pub(crate) fn ancillary_variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
         const ANCILLARY: [(CredentialSets, &str); 5] = [(AWS, AWS_SESSION_TOKEN), (AZURE, AZURE_AUTHORITY_HOST), (R2, R2_SESSION_TOKEN), (INCUS, INCUS_SERVER_CA), (S3, S3_SESSION_TOKEN)];
         match self {
             Self::Credential { scope, sets } => ANCILLARY.into_iter().find(|(provider, _)| sets == provider).map(|(_, variable)| credential_variable(scope.as_ref(), variable)),
@@ -187,17 +184,17 @@ impl fmt::Display for Secret {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
-pub fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> { scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}"))) }
+pub(crate) fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> {
+    scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}")))
+}
 
-#[must_use]
-pub fn app_variable(app: &Id<{ Kind::App }>, key: &Key) -> VariableName { variable(format!("{APP_VARIABLE_PREFIX}{}__{}", AsShoutySnakeCase(app.name().as_ref()), AsShoutySnakeCase(key.as_ref()))) }
+pub(crate) fn app_variable(app: &Id<{ Kind::App }>, key: &Key) -> VariableName {
+    variable(format!("{APP_VARIABLE_PREFIX}{}__{}", AsShoutySnakeCase(app.name().as_ref()), AsShoutySnakeCase(key.as_ref())))
+}
 
-#[must_use]
-pub fn is_app_variable(name: &OsStr) -> bool { name.as_encoded_bytes().starts_with(APP_VARIABLE_PREFIX.as_bytes()) }
+pub(crate) fn is_app_variable(name: &OsStr) -> bool { name.as_encoded_bytes().starts_with(APP_VARIABLE_PREFIX.as_bytes()) }
 
-#[must_use]
-pub fn machine_variable(machine: &Id<{ Kind::Machine }>) -> VariableName { variable(format!("ZIRBANA_MACHINE_{}_KEY", AsShoutySnakeCase(machine.name().as_ref()))) }
+pub(crate) fn machine_variable(machine: &Id<{ Kind::Machine }>) -> VariableName { variable(format!("ZIRBANA_MACHINE_{}_KEY", AsShoutySnakeCase(machine.name().as_ref()))) }
 
 #[expect(clippy::expect_used, reason = "A name or key in upper snake case after `ZIRBANA_` is a variable name")]
 fn variable(text: String) -> VariableName { VariableName::try_new(text).expect("a variable name") }

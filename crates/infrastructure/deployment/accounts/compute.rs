@@ -34,7 +34,7 @@ impl AssetDetails {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub async fn machines(&self, capacity: &Capacity, server: Option<&Server>) -> Result<Machines, AccountError> {
+    pub(crate) async fn machines(&self, capacity: &Capacity, server: Option<&Server>) -> Result<Machines, AccountError> {
         let account = self.scope(capacity.credential_scope());
         Ok(match (capacity, server) {
             (Capacity::Ssh(_), _) => return Err(AccountError::Unavailable { target: capacity.to_string(), missing: "a provider account" }),
@@ -104,7 +104,7 @@ impl Accounts {
         })
     }
 
-    pub async fn offer(&self, capacity: &Capacity, at: Timestamp) -> Result<Option<Offer>, AccountError> {
+    pub(crate) async fn offer(&self, capacity: &Capacity, at: Timestamp) -> Result<Option<Offer>, AccountError> {
         match capacity {
             Capacity::Ssh(_) => Ok(None),
             _ => Ok(Some(self.machines(capacity, None).await?.offer(at).await?)),
