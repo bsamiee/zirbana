@@ -17,6 +17,10 @@ Start from the package a caller imports. Follow each input back to its source an
 
 When a sibling crate combines private steps to do work an outside caller needs, the owning crate exposes that operation. Capabilities stay public without a local caller.
 
+- Show the first use in the README: construct, act, handle a failure. Imports it needs are the entry points, and other public items justify themselves
+- Give every package one shape: a primary type at the root, operations as methods on it, failures beside them
+- Keep a public module for a subject a caller browses. A module one caller reaches through is private
+
 ## [02]-[INPUTS]
 
 - Put an operation on the value holding the state it reads, changes or consumes, named for its result

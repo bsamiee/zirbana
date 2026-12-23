@@ -51,30 +51,30 @@ Every provider and service added before this phase is written twice.
 
 Outside companies install Zirbana and run a public app with recovery and delivery.
 
-| [INDEX] | [WORK]                                                                     | [HOME]                                          | [FINISHED_WHEN]                                                       |
-| :-----: | :------------------------------------------------------------------------- | :---------------------------------------------- | :-------------------------------------------------------------------- |
-|  [01]   | Released engine, npm, PyPI, NuGet and crates.io packages, `init`           | `sdks`, `cli`, `.github/workflows`              | One command installs it on each platform                              |
-|  [02]   | Controller and machine agent                                               | `deployment/controller`, `deployment/agent`     | Closing the client changes nothing that runs                          |
-|  [03]   | Certificates ordered by the engine through DNS, renewed by the controller  | `networking/certificates`                       | New hostnames answer over TLS on the first apply, on every proxy      |
-|  [04]   | Firewall rules, gateways and interfaces derived from routes and access     | `networking/virtual-networks`, `hosts/machine`  | Machines created on each provider are reachable with no console       |
-|  [05]   | WAL archive and physical backup on the data's host, restore into service   | `databases/postgres`, `storage/backup`          | Databases return to a chosen second and the app continues             |
-|  [06]   | Safe schema apply: lock limits, hazards per change, renames, backfills     | `databases/postgres/schema`                     | Blocked changes yield to traffic, and hosted databases take a schema  |
-|  [07]   | Shared proxy per machine, more than one public machine, health, drain      | `networking/reverse-proxy`, `deployment/routes` | Losing a machine loses no route                                       |
-|  [08]   | Rolling, weighted, blue-green releases with analysis, promotion            | `deployment/releases`                           | One artifact set advances between environments and returns on failure |
-|  [09]   | Rollback across release tasks and compatible schemas                       | `deployment/releases`                           | Older releases serve again, or the plan names what blocks them        |
-|  [10]   | Pipelines with a pinned engine, workload identity, status and previews     | `delivery/code-hosts`, `deployment/previews`    | Merges deliver from a clean runner on GitHub, GitLab and Forgejo      |
-|  [11]   | Telemetry, dashboards, objectives and alerts with the first machine        | `observability/telemetry`                       | Failures reach a person with no client running                        |
-|  [12]   | Encrypted secret store, cloud secret managers, rotation                    | `security/secret-stores`                        | Rotating a credential interrupts no app                               |
-|  [13]   | Drift per field, import, inventory, cost per operation, policy             | `deployment/planning`, `cloud/costs`            | Existing accounts become a definition with an empty plan              |
-|  [14]   | Local session: per-process start, file sync, checkout identity, dashboard  | `deployment/development`                        | Checkouts run side by side and an edit restarts one process           |
-|  [15]   | Reachable buckets: public, signed and browser uploads, real object lock    | `storage/object-storage`, `deployment/routes`   | Browsers upload files and a locked object survives an overwrite       |
-|  [16]   | Scheduled tasks on every compute supplier, daemon schedules                | `deployment/releases`, `hosts/service-manager`  | Each due time runs once and its result is recorded                    |
-|  [17]   | Hung replicas leave traffic and restart                                    | `deployment/agent`, `containers/docker`         | Requests avoid a hung replica within its probe interval               |
-|  [18]   | Hosted registries, promotion by digest, retention, missing layers over SSH | `containers/registry`                           | Machines receive the layers they lack and no others                   |
-|  [19]   | Builders per platform, hosted builders, remote build caches                | `containers/build`                              | Clean runners reuse the last build of each platform                   |
-|  [20]   | Limits, order and restart counts under launchd                             | `hosts/service-manager`                         | Daemons behave alike on macOS and Linux                               |
-|  [21]   | State moved between stores, readers added and removed                      | `infrastructure/state`                          | Former readers open no later record                                   |
-|  [22]   | Verified restores on a schedule, destinations with retention locks         | `storage/backup`, `deployment/controller`       | Unrestorable backups raise an alert before they are needed            |
+| [INDEX] | [WORK]                                                                     | [HOME]                                             | [FINISHED_WHEN]                                                       |
+| :-----: | :------------------------------------------------------------------------- | :------------------------------------------------- | :-------------------------------------------------------------------- |
+|  [01]   | Released engine, npm, PyPI, NuGet and crates.io packages, `init`           | `sdks`, `cli`, `.github/workflows`                 | One command installs it on each platform                              |
+|  [02]   | Controller and machine agent                                               | `deployment/controller`, `deployment/agent`        | Closing the client changes nothing that runs                          |
+|  [03]   | Certificates ordered by the engine through DNS, renewed by the controller  | `networking/certificates`                          | New hostnames answer over TLS on the first apply, on every proxy      |
+|  [04]   | Firewall rules, gateways and interfaces derived from routes and access     | `networking/virtual-networks`, `hosts/machine`     | Machines created on each provider are reachable with no console       |
+|  [05]   | WAL archive and physical backup on the data's host, restore into service   | `databases/postgres`, `storage/backup`             | Databases return to a chosen second and the app continues             |
+|  [06]   | Safe schema apply: lock limits, hazards per change, renames, backfills     | `databases/postgres/schema`                        | Blocked changes yield to traffic, and hosted databases take a schema  |
+|  [07]   | Shared proxy per machine, more than one public machine, health, drain      | `networking/reverse-proxy`, `deployment/routes`    | Losing a machine loses no route                                       |
+|  [08]   | Rolling, weighted, blue-green releases with analysis, promotion            | `deployment/releases`                              | One artifact set advances between environments and returns on failure |
+|  [09]   | Rollback across release tasks and compatible schemas                       | `deployment/releases`                              | Older releases serve again, or the plan names what blocks them        |
+|  [10]   | Pipelines with a pinned engine, workload identity, status and previews     | `infrastructure/code-hosts`, `deployment/previews` | Merges deliver from a clean runner on GitHub, GitLab and Forgejo      |
+|  [11]   | Telemetry, dashboards, objectives and alerts with the first machine        | `observability/{telemetry,monitoring}`             | Failures reach a person with no client running                        |
+|  [12]   | Encrypted secret store, cloud secret managers, rotation                    | `security/secret-stores`                           | Rotating a credential interrupts no app                               |
+|  [13]   | Drift per field, import, inventory, cost per operation, policy             | `deployment/planning`, `cloud/costs`               | Existing accounts become a definition with an empty plan              |
+|  [14]   | Local session: per-process start, file sync, checkout identity, dashboard  | `deployment/development`                           | Checkouts run side by side and an edit restarts one process           |
+|  [15]   | Reachable buckets: public, signed and browser uploads, real object lock    | `storage/object-storage`, `deployment/routes`      | Browsers upload files and a locked object survives an overwrite       |
+|  [16]   | Scheduled tasks on every compute supplier, daemon schedules                | `deployment/releases`, `hosts/service-manager`     | Each due time runs once and its result is recorded                    |
+|  [17]   | Hung replicas leave traffic and restart                                    | `deployment/agent`, `containers/docker`            | Requests avoid a hung replica within its probe interval               |
+|  [18]   | Hosted registries, promotion by digest, retention, missing layers over SSH | `containers/registry`                              | Machines receive the layers they lack and no others                   |
+|  [19]   | Builders per platform, hosted builders, remote build caches                | `containers/build`                                 | Clean runners reuse the last build of each platform                   |
+|  [20]   | Limits, order and restart counts under launchd                             | `hosts/service-manager`                            | Daemons behave alike on macOS and Linux                               |
+|  [21]   | State moved between stores, readers added and removed                      | `infrastructure/state`                             | Former readers open no later record                                   |
+|  [22]   | Verified restores on a schedule, destinations with retention locks         | `storage/backup`, `deployment/controller`          | Unrestorable backups raise an alert before they are needed            |
 
 ## [04]-[LANGUAGES]
 
@@ -119,13 +119,13 @@ Outside companies install Zirbana and run a public app with recovery and deliver
 | :-----: | :------------------------------------------------------------------- | :------------------------------------------------ | :--------------------------------------------------------- |
 |  [01]   | Event gateway: verified events in, signed webhooks out, replay       | `messaging/webhooks`                              | Repeated and missed events reach the app once              |
 |  [02]   | Mail with domain records, suppression and events. SMS and push       | `messaging/notifications`                         | Sends commit with app data and report their delivery       |
-|  [03]   | Payment events, meters and catalog                                   | `commerce/payments`                               | Billing agrees with recorded usage after a restore         |
+|  [03]   | Payment events, meters and catalog                                   | `messaging/webhooks`, `cloud/accounts`            | Billing agrees with recorded usage after a restore         |
 |  [04]   | Directory with SSO, SCIM, organizations, machine and device identity | `security/identity`                               | Tenants connect their identity provider with no app change |
 |  [05]   | Relationship store and model rollout                                 | `security/authorization`                          | Model changes that strand a relation are refused           |
 |  [06]   | API keys, limits and metering beside every proxy                     | `security/api-keys`                               | Revoked keys fail on every machine within a stated bound   |
 |  [07]   | Route limits, WAF, bans, image scanning and signatures               | `networking/reverse-proxy`, `containers/registry` | Flagged images never start and abusive clients are refused |
 |  [08]   | Audit of operators, directory and apps                               | `deployment/access`, `storage/object-storage`     | Every access and change has an actor and cannot be altered |
-|  [09]   | Model routing, budgets and self-hosted serving                       | `ai/model-gateway`                                | Failing providers fall back within their budget            |
+|  [09]   | Model routing, budgets and self-hosted serving                       | `networking/model-gateway`                        | Failing providers fall back within their budget            |
 |  [10]   | Feature flags served over OpenFeature                                | `deployment/services`                             | Flags change with no release                               |
 
 ## [07]-[SCALE]

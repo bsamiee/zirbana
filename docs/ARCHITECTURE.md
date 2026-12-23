@@ -66,7 +66,7 @@ One convergence loop, one recovery and one removal order serve every resource ki
 
 ## [04]-[PACKAGES]
 
-Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`.
+Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`. Each package is a product someone installs alone. Categories are fields holding more than one product, and carry no manifest or code.
 
 | [INDEX] | [CATEGORY]       | [PACKAGE]           | [OWNS]                                                                       |
 | :-----: | :--------------- | :------------------ | :--------------------------------------------------------------------------- |
@@ -92,7 +92,7 @@ Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`
 |  [20]   | `storage`        | `object-storage`    | Buckets, access, lifecycle and transfers on any store                        |
 |  [21]   | `storage`        | `backup`            | Archives, retention, verification and copies                                 |
 |  [22]   | `messaging`      | `jobs`              | Queues, streams, schedules and workflows                                     |
-|  [23]   | `observability`  | `telemetry`         | Signals, export, receipt, storage, objectives and alerts                     |
+|  [23]   | `observability`  | `telemetry`         | Signals, export, receipt, storage and queries                                |
 |  [24]   | `security`       | `secret-stores`     | Read, write and rotate secrets in a store                                    |
 |  [25]   | `containers`     | `docker`            | Docker Engine client planning and applying containers, networks and images   |
 |  [26]   | `containers`     | `registry`          | References, platforms, manifests, credentials, layouts and signatures        |
@@ -104,7 +104,8 @@ Packages sit at `crates/<category>/<package>` and publish as `zirbana-<package>`
 |  [32]   | `hosts`          | `filesystem`        | Atomic replacement, locks, verified downloads, caches                        |
 |  [33]   | `hosts`          | `leases`            | Resources held by connections or for a time, cleaned after the last holder   |
 |  [34]   | `hosts`          | `lima`              | Linux virtual machine on a Mac                                               |
-|  [35]   | `delivery`       | `code-hosts`        | Commits, change requests, status and pipelines of code hosts                 |
+|  [35]   | `infrastructure` | `code-hosts`        | Commits, change requests, status and pipelines of code hosts                 |
+|  [36]   | `observability`  | `monitoring`        | Probes, objectives, alerts, incidents and status pages                       |
 
 Packages arriving with roadmap work, created with their first working operation:
 
@@ -116,8 +117,7 @@ Packages arriving with roadmap work, created with their first working operation:
 |  [04]   | `messaging/webhooks`, `messaging/notifications`                    | Signed events in and out. Mail, SMS and push                   |
 |  [05]   | `security/identity`, `security/authorization`, `security/api-keys` | Directories, relationship stores, customer keys and metering   |
 |  [06]   | `containers/kubernetes`, `containers/k3s`, `containers/sandboxes`  | Workloads on any cluster, K3s installation, isolated execution |
-|  [07]   | `commerce/payments`                                                | Products, meters and event endpoints of payment providers      |
-|  [08]   | `ai/model-gateway`                                                 | Model routing, budgets and serving                             |
+|  [07]   | `networking/model-gateway`                                         | Model routing, budgets and serving                             |
 
 `cli/` holds the binary, `sdks/<language>/` the published language packages, `xtask/` repository maintenance, `tests/crates/<category>/<package>` the suites and `images/` the container images built here. The workspace root holds no package.
 

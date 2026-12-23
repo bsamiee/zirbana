@@ -7,6 +7,8 @@ Start with the operation an outside caller needs. Each package is a complete pro
 Packages exist for someone outside this repository who installs one alone. Workspace members share build settings and a lockfile.
 
 - Place packages at `crates/<category>/<package>`, the category naming a field a caller searches for
+- Open a category for more than one product, present or on the roadmap. A lone package joins the field its caller already searches
+- Never split a package to fill a category, or move code between packages without a caller who installs one alone
 - Name packages in kebab case. Cargo derives the crate identifier with underscores. The registry prefix `zirbana-` belongs to the package name alone
 - Keep formats, algorithms and optional backends of one model together. A backend with a large dependency tree is a feature
 - Merge siblings that exchange private state, repeat each other's types or force a caller to assemble one operation across packages
