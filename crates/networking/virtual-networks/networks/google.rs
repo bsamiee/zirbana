@@ -6,7 +6,7 @@ use google_cloud_gax::error::Error;
 use google_cloud_gax::options::RequestOptionsBuilder;
 use ipnet::IpNet;
 use uuid::Uuid;
-use zirbana_accounts::google::{Client, Location, optional, resource_path};
+use zirbana_accounts::google::{Client, Location, optional, resource_path, write_error};
 use zirbana_accounts::{Progress, Provider, ProviderError, google};
 
 use super::{Lookup, Network, NetworkSpec, SubnetSpec, ipv4, is_same};
@@ -116,7 +116,7 @@ impl Networks {
     async fn subnetworks(&self) -> Result<client::Subnetworks, ProviderError> { self.client.open(async |credentials| client::Subnetworks::builder().with_credentials(credentials).build().await).await }
 
     pub(crate) fn submitted(&self, location: Location, resource: &str, request: Uuid, answer: Result<model::Operation, Error>, action: &'static str) -> Result<(Operation, bool), ProviderError> {
-        let answer = answer.map_err(ProviderError::sdk(PROVIDER, action)).map_err(ProviderError::mutation)?;
+        let answer = answer.map_err(write_error(action))?;
         google::Operation::submitted(&self.project, location, resource, request, answer).map(|(operation, finished)| (Operation::Google(operation), finished))
     }
 

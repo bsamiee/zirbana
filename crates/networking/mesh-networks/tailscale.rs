@@ -8,7 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ipnet::IpNet;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use reqwest::{Method, RequestBuilder, StatusCode, Url};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,7 @@ impl Client {
             Authorization::AccessToken(header) => header.clone(),
             Authorization::OauthClient(client) => client.header(&self.http).await?,
         };
-        Ok((self.http.request(method, endpoint(path)?).header(AUTHORIZATION, authorization.clone()), authorization))
+        Ok((self.http.request(method, http::address(PROVIDER, ENDPOINT, path)?).header(AUTHORIZATION, authorization.clone()), authorization))
     }
 
     async fn checked<T>(&self, used: &HeaderValue, outcome: Result<T, ProviderError>) -> Result<T, ProviderError> {
@@ -105,7 +105,7 @@ impl OauthClient {
             return Ok(grant.authorization.clone());
         }
         let fields = [("grant_type", "client_credentials"), ("client_id", self.id.as_str()), ("client_secret", self.secret.expose_secret())];
-        let Answer { access_token, expires_in } = http::read(PROVIDER, client.post(endpoint(["oauth", "token"])?).form(&fields)).await?;
+        let Answer { access_token, expires_in } = http::read(PROVIDER, client.post(http::address(PROVIDER, ENDPOINT, ["oauth", "token"])?).form(&fields)).await?;
         let lifetime = expires_in.get();
         let refresh_at = now.checked_add(Duration::from_secs(lifetime - (lifetime / 10).max(1))).ok_or_else(|| ProviderError::sdk(PROVIDER, "read the OAuth token lifetime")(lifetime.to_string()))?;
         let authorization = http::bearer(PROVIDER, access_token.expose_secret())?;
@@ -194,12 +194,4 @@ struct Device {
     hostname: String,
     addresses: BTreeSet<IpAddr>,
     connected_to_control: Option<bool>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn endpoint<'path>(path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
-    let mut url = Url::parse(ENDPOINT).map_err(ProviderError::sdk(PROVIDER, "address the management API"))?;
-    url.path_segments_mut().map_err(|()| ProviderError::sdk(PROVIDER, "address the management API")("expected a hierarchical URL"))?.pop_if_empty().extend(path);
-    Ok(url)
 }

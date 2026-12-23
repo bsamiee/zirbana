@@ -62,9 +62,7 @@ impl Client {
     pub(crate) async fn delete_key(&self, id: &str) -> Result<(), ProviderError> { http::delete(PROVIDER, self.request(Method::DELETE, ["setup-keys", id])?).await }
 
     fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
-        let mut url = self.endpoint.clone();
-        url.path_segments_mut().map_err(|()| ProviderError::sdk(PROVIDER, "address the management API")("expected a hierarchical URL"))?.pop_if_empty().extend(path);
-        Ok(self.http.request(method, url).header(AUTHORIZATION, self.authorization.clone()))
+        Ok(self.http.request(method, http::address(PROVIDER, self.endpoint.as_str(), path)?).header(AUTHORIZATION, self.authorization.clone()))
     }
 }
 

@@ -8,7 +8,7 @@ use google_cloud_dns_v1::model::{Change, ManagedZone, ResourceRecordSet, managed
 use google_cloud_gax::options::RequestOptionsBuilder;
 use google_cloud_gax::paginator::ItemPaginator;
 use uuid::Uuid;
-use zirbana_accounts::google::{Client, optional};
+use zirbana_accounts::google::{Client, optional, write_error};
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
 use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named, other_zone};
@@ -71,16 +71,8 @@ impl ZoneProvider for Zones {
         serving.iter().all(|zone| zone.visibility == Some(managed_zone::Visibility::Private)).ok_or_else(|| DnsError::OccupiedZone(domain.to_owned()))?;
         let request = request.to_string();
         let body = ManagedZone::new().set_name(&self.managed_zone).set_dns_name(name).set_description(&request).set_visibility(managed_zone::Visibility::Public);
-        let found = client
-            .create()
-            .set_project(&self.project)
-            .set_body(body)
-            .set_client_operation_id(request)
-            .with_idempotency(true)
-            .send()
-            .await
-            .map_err(ProviderError::sdk(PROVIDER, "create a public Cloud DNS zone"))
-            .map_err(ProviderError::mutation)?;
+        let found =
+            client.create().set_project(&self.project).set_body(body).set_client_operation_id(request).with_idempotency(true).send().await.map_err(write_error("create a public Cloud DNS zone"))?;
         let unconfirmed = |source: DnsError| ProviderError::sdk(PROVIDER, "identify the new Cloud DNS zone")(source).unconfirmed();
         let zone = self.zone(domain, &found).map_err(unconfirmed)?;
         (zone.visibility == Some(Visibility::Public)).ok_or_else(|| unconfirmed(DnsError::OccupiedZone(domain.to_owned())))?;
@@ -157,8 +149,7 @@ impl RecordProvider for Records {
             .set_body(Change::new().set_deletions(deletes).set_additions(creates))
             .send()
             .await
-            .map_err(ProviderError::sdk(PROVIDER, "change Cloud DNS record sets"))
-            .map_err(ProviderError::mutation)?;
+            .map_err(write_error("change Cloud DNS record sets"))?;
         let id = result.id.filter(|id| !id.is_empty()).ok_or_else(|| ProviderError::sdk(PROVIDER, "identify the Cloud DNS change")("missing change receipt").unconfirmed())?;
         Ok(vec![ChangeId::CloudDns(id)])
     }
