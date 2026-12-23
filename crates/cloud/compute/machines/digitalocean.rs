@@ -26,6 +26,20 @@ const PROVIDER: Provider = Provider::Digitalocean;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+pub struct Region {
+    pub client: Client,
+    pub slug: Option<String>,
+}
+
+impl Region {
+    pub(crate) fn slug(&self, resource: &str) -> Result<&str, ProviderError> {
+        self.slug.as_deref().filter(|slug| !slug.is_empty()).ok_or_else(|| ProviderError::configuration(PROVIDER, resource, "creating it needs a region"))
+    }
+
+    pub(crate) async fn status(&self, action: &ActionId) -> Result<Progress, ProviderError> { self.client.action(*action).await }
+}
+
+#[derive(Debug, Clone)]
 pub struct Machines {
     pub(crate) client: Client,
     pub(crate) region: Option<String>,
@@ -211,7 +225,7 @@ pub(crate) struct Droplet {
     id: NonZero<u64>,
     name: String,
     status: String,
-    region: Region,
+    region: RegionSlug,
     size_slug: String,
     size: Option<Size>,
     vcpus: Option<u32>,
@@ -227,13 +241,13 @@ struct Size {
 }
 
 #[derive(Deserialize)]
-struct Region {
-    slug: String,
+pub(crate) struct RegionSlug {
+    pub slug: String,
 }
 
 #[derive(Deserialize)]
-struct Gpus {
-    count: Option<u32>,
+pub(crate) struct Gpus {
+    pub count: Option<u32>,
 }
 
 #[derive(Deserialize)]

@@ -6,9 +6,10 @@ use azure_core::http::{Method, RawResponse, Request, StatusCode, Url};
 use futures::future::{join, join_all};
 use itertools::Itertools;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, Client, NETWORK_API, NetworkInterface, Operation, Reference, Resource, Revision, identified_url, resource_url};
+use zirbana_accounts::azure::{COMPUTE_API, Client, DISK_API, NETWORK_API, NetworkInterface, Operation, Reference, Resource, Revision, identified_url, resource_url};
 use zirbana_accounts::http::parse;
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
@@ -26,7 +27,29 @@ const INTERFACE_API: &str = "2022-11-01";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MACHINES]
+// --- [SCOPE]
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResourceType {
+    namespace: &'static str,
+    name: &'static str,
+    version: &'static str,
+}
+
+impl ResourceType {
+    pub(crate) const DISKS: Self = Self { namespace: "Microsoft.Compute", name: "disks", version: DISK_API };
+    pub(crate) const IMAGES: Self = Self { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API };
+    pub(crate) const NETWORK_INTERFACES: Self = Self { namespace: "Microsoft.Network", name: "networkInterfaces", version: NETWORK_API };
+    pub(crate) const PUBLIC_ADDRESSES: Self = Self { namespace: "Microsoft.Network", name: "publicIPAddresses", version: NETWORK_API };
+    pub(crate) const SNAPSHOTS: Self = Self { namespace: "Microsoft.Compute", name: "snapshots", version: DISK_API };
+    pub(crate) const VIRTUAL_MACHINES: Self = Self { namespace: "Microsoft.Compute", name: "virtualMachines", version: COMPUTE_API };
+
+    pub(crate) fn url(self, location: &Location, id: &str) -> Result<Url, ProviderError> { identified_url(&location.subscription, id, self.namespace, self.name, self.version) }
+
+    fn owned_url(self, location: &Location, resource_group: &str, owner: Uuid) -> Result<Url, ProviderError> {
+        resource_url(&location.subscription, &["resourceGroups", resource_group, "providers", self.namespace, self.name, &format!("resource-{}", owner.simple())], self.version)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
@@ -34,6 +57,35 @@ pub struct Location {
     pub region: String,
     pub zone: Option<String>,
 }
+
+#[derive(Debug, Clone)]
+pub struct ResourceGroup {
+    pub client: Client,
+    pub location: Location,
+    pub name: String,
+}
+
+impl ResourceGroup {
+    pub(crate) fn url(&self, kind: ResourceType, id: &str) -> Result<Url, ProviderError> { kind.url(&self.location, id) }
+
+    pub(crate) fn owned_url(&self, kind: ResourceType, owner: Uuid) -> Result<Url, ProviderError> { kind.owned_url(&self.location, &self.name, owner) }
+
+    pub(crate) async fn recover<P: DeserializeOwned>(&self, kind: ResourceType, owner: Uuid, is_related: impl FnOnce(&P) -> bool) -> Result<Option<Resource<P>>, ProviderError> {
+        let url = self.owned_url(kind, owner)?;
+        let found: Option<Resource<P>> = self.client.find(&url).await?;
+        found
+            .map(|found| {
+                (owns(&url, owner, &found) && found.properties.as_ref().is_some_and(is_related))
+                    .then_some(found)
+                    .ok_or_else(|| ProviderError::configuration(Provider::Azure, url.path(), "it has a different owner or source"))
+            })
+            .transpose()
+    }
+
+    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Progress::from_operation(operation.is_finished(&self.client).await) }
+}
+
+// --- [MACHINES]
 
 #[derive(Debug, Clone)]
 pub struct Machines {
@@ -98,7 +150,7 @@ impl Machines {
         let public = related(
             "read virtual machine public IP resources",
             public.into_iter().unique_by(|identifier| identifier.to_ascii_lowercase()).map(async |identifier| {
-                let url = identified_url(&self.location.subscription, &identifier, "Microsoft.Network", "publicIPAddresses", NETWORK_API)?;
+                let url = ResourceType::PUBLIC_ADDRESSES.url(&self.location, &identifier)?;
                 let address = self.client.get::<Resource<addresses::azure::PublicIp>>(url).await?;
                 address.properties.and_then(|properties| properties.ip_address).as_deref().map(parse_ip).transpose()
             }),
@@ -120,7 +172,7 @@ impl Machines {
 
     pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Receipt, ProviderError> {
         let &CreateRequest { name, owner, network, .. } = request;
-        let url = self.owned_url(launch, owner)?;
+        let url = ResourceType::VIRTUAL_MACHINES.owned_url(&self.location, &launch.resource_group, owner)?;
         let interfaces = self.interfaces(launch, owner, network).await?;
         let image = match &launch.image {
             Image::Id(id) => json!({ "id": id }),
@@ -158,7 +210,7 @@ impl Machines {
 
     pub(crate) async fn recover(&self, launch: &Launch, request: &CreateRequest<'_>, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
         let owner = request.owner;
-        let url = self.owned_url(launch, owner)?;
+        let url = ResourceType::VIRTUAL_MACHINES.owned_url(&self.location, &launch.resource_group, owner)?;
         let found = self
             .client
             .find::<Resource<VirtualMachine>>(&url)
@@ -335,9 +387,7 @@ impl Machines {
         submitted(url.path(), url, url, &response, true)
     }
 
-    async fn interface(&self, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> {
-        self.client.get(identified_url(&self.location.subscription, id, "Microsoft.Network", "networkInterfaces", NETWORK_API)?).await
-    }
+    async fn interface(&self, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> { self.client.get(ResourceType::NETWORK_INTERFACES.url(&self.location, id)?).await }
 
     async fn interfaces(&self, launch: &Launch, owner: Uuid, network: Option<&NetworkAttachment>) -> Result<Value, ProviderError> {
         match (&launch.network_interface, network) {
@@ -407,7 +457,7 @@ impl Machines {
             let ids = core::iter::once(Some((boot_id, from_image))).chain(storage.data_disks.iter().map(|disk| disk.id().map(|data| (data, false))));
             join_all(ids.map(async |disk| {
                 let (disk, created_with_machine) = disk.ok_or_else(|| error(format!("{id} has an attachment without a reported managed disk ID")))?;
-                let held = disks::azure::get(&self.client, &self.location.subscription, disk).await?;
+                let held = self.client.get::<Resource<disks::azure::ManagedDisk>>(ResourceType::DISKS.url(&self.location, disk)?).await?;
                 (same_id(held.id.as_deref(), Some(disk))
                     && same_id(held.managed_by.as_deref(), Some(id))
                     && held.managed_by_extended.iter().all(|attached| attached.eq_ignore_ascii_case(id))
@@ -420,10 +470,6 @@ impl Machines {
             .collect::<Result<Vec<_>, _>>()?;
         }
         Ok(storage)
-    }
-
-    fn owned_url(&self, launch: &Launch, owner: Uuid) -> Result<Url, ProviderError> {
-        resource_url(&self.location.subscription, &["resourceGroups", &launch.resource_group, "providers", "Microsoft.Compute", "virtualMachines", &machine_name(owner)], COMPUTE_API)
     }
 }
 
@@ -539,7 +585,7 @@ struct InstanceStatus {
 
 // --- [VIRTUAL_MACHINES]
 
-pub(crate) fn machine_url(location: &Location, id: &str) -> Result<Url, ProviderError> { identified_url(&location.subscription, id, "Microsoft.Compute", "virtualMachines", COMPUTE_API) }
+pub(crate) fn machine_url(location: &Location, id: &str) -> Result<Url, ProviderError> { ResourceType::VIRTUAL_MACHINES.url(location, id) }
 
 fn machine_name(owner: Uuid) -> String { format!("vm-{}", owner.simple()) }
 

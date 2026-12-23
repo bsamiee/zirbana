@@ -1,32 +1,21 @@
-use azure_core::http::Url;
 use azure_core::http::poller::PollerStatus;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, Client, Operation, Reference, Resource, identified_url, resource_url};
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::azure::{Reference, Resource};
+use zirbana_accounts::{Provider, ProviderError};
 
 use crate::machines::MachineIdentity;
-use crate::machines::azure::{Location, OWNER_TAG, create_resource, delete_resource, omitted, owned, owns, recovered, require_region, same_id, tagged_owner};
+use crate::machines::azure::{OWNER_TAG, ResourceGroup, ResourceType, create_resource, delete_resource, omitted, owned, owns, recovered, require_region, same_id, tagged_owner};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Images {
-    client: Client,
-    location: Location,
-    resource_group: String,
-}
-
-impl Images {
-    #[must_use]
-    pub const fn new(client: Client, location: Location, resource_group: String) -> Self { Self { client, location, resource_group } }
-
-    pub(crate) async fn read(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
+impl ResourceGroup {
+    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
         let found = match (lookup, machine) {
-            (Lookup::Id(id), _) => self.client.find(&self.url(id)?).await,
-            (Lookup::Owner(owner), Some(machine)) => self.recover(machine.id, owner).await,
+            (Lookup::Id(id), _) => self.client.find(&self.url(ResourceType::IMAGES, id)?).await,
+            (Lookup::Owner(owner), Some(machine)) => self.recover(ResourceType::IMAGES, owner, |image: &Image| image.captures(machine.id)).await,
             (Lookup::Owner(_), None) => Ok(None),
         }?;
         found
@@ -39,10 +28,10 @@ impl Images {
             .transpose()
     }
 
-    pub(crate) async fn create(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create_image(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
         owned(&self.client, &self.location, machine).await?;
-        let url = self.owned_url(owner)?;
-        match self.recover(machine.id, owner).await? {
+        let url = self.owned_url(ResourceType::IMAGES, owner)?;
+        match self.recover(ResourceType::IMAGES, owner, |image: &Image| image.captures(machine.id)).await? {
             Some(current) => require_region(current.location.as_deref(), &self.location.region).map(|()| recovered(&url)),
             None => {
                 let settings = json!({
@@ -55,35 +44,13 @@ impl Images {
         }
     }
 
-    pub(crate) async fn delete(&self, image: &Identity, owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
-        let url = self.url(&image.id)?;
+    pub(crate) async fn delete_image(&self, image: &Identity, owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
+        let url = self.url(ResourceType::IMAGES, &image.id)?;
         match self.client.find::<Resource<Image>>(&url).await? {
             None => Ok(Submitted::unchanged(&image.id)),
             Some(held) if owns(&url, owner, &held) => delete_resource(&self.client, &image.id, &url, held.etag.as_deref(), request).await,
             Some(_) => Err(ProviderError::configuration(Provider::Azure, &image.id, "the image has another owner")),
         }
-    }
-
-    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Progress::from_operation(operation.is_finished(&self.client).await) }
-
-    async fn recover(&self, machine: &str, owner: Uuid) -> Result<Option<Resource<Image>>, ProviderError> {
-        let url = self.owned_url(owner)?;
-        let found: Option<Resource<Image>> = self.client.find(&url).await?;
-        found
-            .map(|found| {
-                let source = found.properties.as_ref().and_then(|image| image.source_virtual_machine.as_ref()?.id.as_deref());
-                (owns(&url, owner, &found) && same_id(source, Some(machine)))
-                    .then_some(found)
-                    .ok_or_else(|| ProviderError::sdk(Provider::Azure, "recover the Azure machine image")(format!("{} has a different owner or source", url.path())))
-            })
-            .transpose()
-    }
-
-    fn url(&self, id: &str) -> Result<Url, ProviderError> { identified_url(&self.location.subscription, id, "Microsoft.Compute", "images", COMPUTE_API) }
-
-    fn owned_url(&self, owner: Uuid) -> Result<Url, ProviderError> {
-        let name = format!("resource-{}", owner.simple());
-        resource_url(&self.location.subscription, &["resourceGroups", &self.resource_group, "providers", "Microsoft.Compute", "images", &name], COMPUTE_API)
     }
 }
 
@@ -92,4 +59,8 @@ impl Images {
 struct Image {
     source_virtual_machine: Option<Reference>,
     provisioning_state: Option<PollerStatus>,
+}
+
+impl Image {
+    fn captures(&self, machine: &str) -> bool { same_id(self.source_virtual_machine.as_ref().and_then(|source| source.id.as_deref()), Some(machine)) }
 }

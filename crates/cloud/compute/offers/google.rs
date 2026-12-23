@@ -34,9 +34,9 @@ struct Catalog(Arc<[Sku]>);
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
-    let client = &machines.client;
+    let client = &machines.zone.client;
     let provider = Provider::Google;
-    let described = machine_type(client, &machines.zone, &machines.machine_type);
+    let described = machine_type(&machines.zone, &machines.machine_type);
     let zone = async {
         let zones = client.open(async |credentials| Zones::builder().with_credentials(credentials).build().await).await?;
         zones.get().set_project(&machines.zone.project).set_zone(&machines.zone.name).send().await.map_err(ProviderError::sdk(provider, "read the Compute Engine zone"))
@@ -75,9 +75,9 @@ pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
     let (applied, reservations, price) = match (account, region) {
         _ if availability == Availability::Unavailable => (Ok(Vec::new()), Ok(Vec::new()), Ok(None)),
         (Some((held, confirmed)), Some(region)) => {
-            let place = Zone { project: confirmed.to_owned(), name: machines.zone.name.clone() };
+            let place = Zone { project: confirmed.to_owned(), ..machines.zone.clone() };
             let applied = quotas::google::read(client, held, confirmed, region, &found, at);
-            future::join3(applied, reservations::google::read(client, &place, name, &found.accelerators, at), async { price(client, &found, &hardware, region).await.map(Some) }).await
+            future::join3(applied, reservations::google::read(&place, name, &found.accelerators, at), async { price(client, &found, &hardware, region).await.map(Some) }).await
         }
         _ => {
             let unread = ProviderError::sdk(provider, "read quotas and prices")("the provider did not confirm the project ID and the zone's region");
@@ -163,8 +163,8 @@ async fn price(client: &Client, machine: &MachineType, hardware: &Hardware, regi
     Ok(Price::public(product, CURRENCY.to_owned(), parts.iter().map(|(count, (_, amount)): &(Decimal, _)| *count * *amount).sum(), Charge::Usage, Period::Hour))
 }
 
-pub(crate) async fn machine_type(client: &Client, zone: &Zone, name: &str) -> Result<Option<MachineType>, ProviderError> {
-    let types = client.open(async |credentials| MachineTypes::builder().with_credentials(credentials).build().await).await?;
+pub(crate) async fn machine_type(zone: &Zone, name: &str) -> Result<Option<MachineType>, ProviderError> {
+    let types = zone.client.open(async |credentials| MachineTypes::builder().with_credentials(credentials).build().await).await?;
     optional(types.get().set_project(&zone.project).set_zone(&zone.name).set_machine_type(name).send().await, "read the Compute Engine machine type")
 }
 

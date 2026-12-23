@@ -10,46 +10,36 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Client, DISK_API, Operation, Resource, Revision, identified_url, resource_url};
+use zirbana_accounts::azure::{Resource, Revision};
 use zirbana_accounts::http::parse;
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Attachment, Disk, Slot, gibibytes};
 use crate::machines::MachineIdentity;
 use crate::machines::azure::{
-    DataDisk, Location, OWNER_TAG, VirtualMachine, create_resource, delete_resource, machine_url, omitted, owned, owns, recovered, require_region, same_id, submitted, tagged_owner,
+    DataDisk, OWNER_TAG, ResourceGroup, ResourceType, VirtualMachine, create_resource, delete_resource, machine_url, omitted, owned, recovered, require_region, same_id, submitted, tagged_owner,
 };
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Disks {
-    client: Client,
-    location: Location,
-    resource_group: String,
-}
-
-impl Disks {
-    #[must_use]
-    pub const fn new(client: Client, location: Location, resource_group: String) -> Self { Self { client, location, resource_group } }
-
-    pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
+impl ResourceGroup {
+    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
         let found = match lookup {
-            Lookup::Id(id) => self.client.find(&self.url("disks", id)?).await,
-            Lookup::Owner(owner) => self.recover("disks", owner, |_| true).await,
+            Lookup::Id(id) => self.client.find(&self.url(ResourceType::DISKS, id)?).await,
+            Lookup::Owner(owner) => self.recover(ResourceType::DISKS, owner, |_: &ManagedDisk| true).await,
         }?;
         match found {
-            Some(found) => self.describe(found).await.map(Some),
+            Some(found) => self.describe_disk(found).await.map(Some),
             None => Ok(None),
         }
     }
 
-    pub(crate) async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create_disk(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
         let size = size(bytes)?;
-        let url = self.owned_url("disks", owner)?;
+        let url = self.owned_url(ResourceType::DISKS, owner)?;
         let kind = snapshot.map_or("Empty", |_| "Copy");
-        if let Some(current) = self.recover("disks", owner, |_| true).await? {
+        if let Some(current) = self.recover(ResourceType::DISKS, owner, |_: &ManagedDisk| true).await? {
             let properties = current.properties.as_ref();
             let source = properties.and_then(|properties| properties.creation_data.as_ref());
             return (same_id(current.location.as_deref(), Some(&self.location.region))
@@ -61,7 +51,7 @@ impl Disks {
             .ok_or_else(|| ProviderError::sdk(Provider::Azure, "recover the managed disk")(format!("{} has another region, zone, size or source", url.path())));
         }
         if let Some(snapshot) = snapshot {
-            require_identity(&self.client.get(self.url("snapshots", &snapshot.id)?).await?, snapshot)?;
+            require_identity(&self.client.get(self.url(ResourceType::SNAPSHOTS, &snapshot.id)?).await?, snapshot)?;
         }
         let mut settings = json!({
             "location": self.location.region,
@@ -74,8 +64,8 @@ impl Disks {
         create_resource(&self.client, &url, &settings, owner).await
     }
 
-    pub(crate) async fn adopt(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> {
-        let url = self.url("disks", &disk.id)?;
+    pub(crate) async fn adopt_disk(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> {
+        let url = self.url(ResourceType::DISKS, &disk.id)?;
         let (held, etag) = self.inspect(&url, disk).await?;
         let wanted = owner.to_string();
         match held.tag(OWNER_TAG) {
@@ -89,8 +79,8 @@ impl Disks {
         }
     }
 
-    pub(crate) async fn grow(&self, disk: &Identity, bytes: NonZero<u64>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
-        let url = self.url("disks", &disk.id)?;
+    pub(crate) async fn grow_disk(&self, disk: &Identity, bytes: NonZero<u64>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
+        let url = self.url(ResourceType::DISKS, &disk.id)?;
         let (held, etag) = self.inspect_owned(&url, disk, owner).await?;
         let current = held.properties.and_then(|properties| properties.disk_size_gb).ok_or_else(|| ProviderError::sdk(Provider::Azure, "read the managed disk size")(disk.id.clone()))?;
         let size = size(bytes)?;
@@ -101,7 +91,7 @@ impl Disks {
         }
     }
 
-    pub(crate) async fn attach(&self, disk: &Identity, machine: MachineIdentity<'_>, slot: Option<&Slot>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn attach_disk(&self, disk: &Identity, machine: MachineIdentity<'_>, slot: Option<&Slot>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
         let error = ProviderError::sdk(Provider::Azure, "attach the managed data disk");
         let unit = match slot {
             Some(Slot::Lun(unit)) => Some(logical_unit(*unit)?),
@@ -125,7 +115,7 @@ impl Disks {
         }
     }
 
-    pub(crate) async fn detach(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn detach_disk(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
         let unit = interface.map(|unit| unit.parse().map_err(ProviderError::sdk(Provider::Azure, "read the logical unit number")).and_then(logical_unit)).transpose()?;
         match self.data_disks(disk, machine, owner).await?.iter().find(|current| same_id(current.id(), Some(&disk.id))) {
             None => Ok(Submitted::unchanged(&disk.id)),
@@ -135,8 +125,8 @@ impl Disks {
         }
     }
 
-    pub(crate) async fn delete(&self, disk: &Identity, owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
-        let url = self.url("disks", &disk.id)?;
+    pub(crate) async fn delete_disk(&self, disk: &Identity, owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
+        let url = self.url(ResourceType::DISKS, &disk.id)?;
         let (held, etag) = self.inspect_owned(&url, disk, Some(owner)).await?;
         (held.managed_by.is_none() && held.managed_by_extended.is_empty()).ok_or_else(|| ProviderError::configuration(Provider::Azure, &disk.id, "the managed disk is attached"))?;
         delete_resource(&self.client, &disk.id, &url, etag.as_deref(), request).await
@@ -144,8 +134,8 @@ impl Disks {
 
     pub(crate) async fn read_snapshot(&self, disk: Option<&Identity>, lookup: Lookup<'_>) -> Result<Option<Found<()>>, ProviderError> {
         let found = match (lookup, disk) {
-            (Lookup::Id(id), _) => self.client.find(&self.url("snapshots", id)?).await,
-            (Lookup::Owner(owner), Some(disk)) => self.recover("snapshots", owner, |snapshot| snapshot.copies(&disk.id)).await,
+            (Lookup::Id(id), _) => self.client.find(&self.url(ResourceType::SNAPSHOTS, id)?).await,
+            (Lookup::Owner(owner), Some(disk)) => self.recover(ResourceType::SNAPSHOTS, owner, |snapshot: &ManagedDisk| snapshot.copies(&disk.id)).await,
             (Lookup::Owner(_), None) => Ok(None),
         }?;
         found
@@ -160,11 +150,11 @@ impl Disks {
     }
 
     pub(crate) async fn create_snapshot(&self, disk: &Identity, disk_owner: Option<Uuid>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        let url = self.owned_url("snapshots", owner)?;
-        match self.recover("snapshots", owner, |snapshot| snapshot.copies(&disk.id)).await? {
+        let url = self.owned_url(ResourceType::SNAPSHOTS, owner)?;
+        match self.recover(ResourceType::SNAPSHOTS, owner, |snapshot: &ManagedDisk| snapshot.copies(&disk.id)).await? {
             Some(current) => require_region(current.location.as_deref(), &self.location.region).map(|()| recovered(&url)),
             None => {
-                self.inspect_owned(&self.url("disks", &disk.id)?, disk, disk_owner).await?;
+                self.inspect_owned(&self.url(ResourceType::DISKS, &disk.id)?, disk, disk_owner).await?;
                 let settings = json!({
                     "location": self.location.region,
                     "tags": { (OWNER_TAG): owner },
@@ -176,14 +166,12 @@ impl Disks {
     }
 
     pub(crate) async fn delete_snapshot(&self, snapshot: &Identity, owner: Uuid, request: Uuid) -> Result<Submitted, ProviderError> {
-        let url = self.url("snapshots", &snapshot.id)?;
+        let url = self.url(ResourceType::SNAPSHOTS, &snapshot.id)?;
         let (_, etag) = self.inspect_owned(&url, snapshot, Some(owner)).await?;
         delete_resource(&self.client, &snapshot.id, &url, etag.as_deref(), request).await
     }
 
-    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Progress::from_operation(operation.is_finished(&self.client).await) }
-
-    async fn describe(&self, held: Resource<ManagedDisk>) -> Result<Found<Disk>, ProviderError> {
+    async fn describe_disk(&self, held: Resource<ManagedDisk>) -> Result<Found<Disk>, ProviderError> {
         require_region(held.location.as_deref(), &self.location.region)?;
         self.location
             .zone
@@ -213,7 +201,7 @@ impl Disks {
     }
 
     async fn data_disks(&self, disk: &Identity, machine: MachineIdentity<'_>, owner: Option<Uuid>) -> Result<Vec<DataDisk>, ProviderError> {
-        let url = self.url("disks", &disk.id)?;
+        let url = self.url(ResourceType::DISKS, &disk.id)?;
         let (found, held) = futures::join!(owned(&self.client, &self.location, machine), self.inspect_owned(&url, disk, owner));
         let found = found?;
         held?;
@@ -252,25 +240,6 @@ impl Disks {
         let response = self.client.mutate("update the managed disk", Method::Patch, url, etag.map(Revision::Match), Some(request), Some(update)).await?;
         submitted(&disk.id, url, url, &response, true)
     }
-
-    async fn recover(&self, kind: &str, owner: Uuid, is_related: impl FnOnce(&ManagedDisk) -> bool) -> Result<Option<Resource<ManagedDisk>>, ProviderError> {
-        let url = self.owned_url(kind, owner)?;
-        let found: Option<Resource<ManagedDisk>> = self.client.find(&url).await?;
-        found
-            .map(|found| {
-                (owns(&url, owner, &found) && found.properties.as_ref().is_some_and(is_related))
-                    .then_some(found)
-                    .ok_or_else(|| ProviderError::sdk(Provider::Azure, "recover the managed disk or snapshot")(format!("{} has a different owner or source", url.path())))
-            })
-            .transpose()
-    }
-
-    fn url(&self, kind: &str, id: &str) -> Result<Url, ProviderError> { identified_url(&self.location.subscription, id, "Microsoft.Compute", kind, DISK_API) }
-
-    fn owned_url(&self, kind: &str, owner: Uuid) -> Result<Url, ProviderError> {
-        let name = format!("resource-{}", owner.simple());
-        resource_url(&self.location.subscription, &["resourceGroups", &self.resource_group, "providers", "Microsoft.Compute", kind, &name], DISK_API)
-    }
 }
 
 #[derive(Deserialize)]
@@ -300,10 +269,6 @@ struct CreationData {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) async fn get(client: &Client, subscription: &str, id: &str) -> Result<Resource<ManagedDisk>, ProviderError> {
-    client.get(identified_url(subscription, id, "Microsoft.Compute", "disks", DISK_API)?).await
-}
 
 fn require_identity(found: &Resource<ManagedDisk>, expected: &Identity) -> Result<(), ProviderError> {
     (same_id(found.id.as_deref(), Some(&expected.id)) && same_id(found.properties.as_ref().and_then(|properties| properties.unique_id.as_deref()), Some(&expected.immutable)))

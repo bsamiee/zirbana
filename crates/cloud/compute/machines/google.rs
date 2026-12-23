@@ -36,8 +36,9 @@ macro_rules! submit {
 
 pub(crate) use submit;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Zone {
+    pub client: Client,
     pub project: String,
     pub name: String,
 }
@@ -47,25 +48,25 @@ impl Zone {
         let path = resource_path(link);
         path.strip_prefix("projects/").and_then(|path| path.split_once('/')).filter(|(project, _)| *project == self.project).map_or(path, |(_, path)| path)
     }
+
+    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Progress::from_operation(operation.is_finished(&self.client).await) }
 }
 
 #[derive(Debug, Clone)]
 pub struct Machines {
-    pub(crate) client: Client,
     pub(crate) zone: Zone,
     pub(crate) machine_type: String,
 }
 
 impl Machines {
     #[must_use]
-    pub const fn new(client: Client, zone: Zone, machine_type: String) -> Self { Self { client, zone, machine_type } }
+    pub const fn new(zone: Zone, machine_type: String) -> Self { Self { zone, machine_type } }
 
     pub(crate) fn matches_size(&self, machine: &Machine) -> bool { self.machine_type == machine.size }
 
     pub(crate) async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> {
         let provider = Provider::Google;
-        let project = &self.zone.project;
-        let Some(found) = describe(&instances(&self.client).await?, &self.zone, id).await? else { return Ok(None) };
+        let Some(found) = describe(&instances(&self.zone.client).await?, &self.zone, id).await? else { return Ok(None) };
         let missing = |field| ProviderError::sdk(provider, "read Compute Engine instance details")(format!("{id} has no {field}"));
         let name = |link: Option<&str>| link?.rsplit('/').next().filter(|name| !name.is_empty()).map(str::to_owned);
         let zone = name(found.zone.as_deref()).ok_or_else(|| missing("zone"))?;
@@ -73,8 +74,8 @@ impl Machines {
         let size = name(found.machine_type.as_deref()).ok_or_else(|| missing("machine type"))?;
         let status = found.status.as_ref().ok_or_else(|| missing("status"))?;
         let state = status.name().ok_or_else(|| missing("status name"))?.to_owned();
-        let location = Zone { project: project.clone(), name: zone.clone() };
-        let (region, machine_type) = join(region(&self.client, &location), offers::google::machine_type(&self.client, &location, &size)).await;
+        let location = Zone { name: zone.clone(), ..self.zone.clone() };
+        let (region, machine_type) = join(region(&location), offers::google::machine_type(&location, &size)).await;
         let external = found
             .network_interfaces
             .iter()
@@ -140,7 +141,7 @@ impl Machines {
                 ]))
                 .set_disks([boot])
                 .set_network_interfaces([interface]);
-        let answer = submit!(instances(&self.client).await?.insert().set_project(&self.zone.project).set_zone(&self.zone.name).set_body(body), owner, "insert the Compute Engine instance")?;
+        let answer = submit!(instances(&self.zone.client).await?.insert().set_project(&self.zone.project).set_zone(&self.zone.name).set_body(body), owner, "insert the Compute Engine instance")?;
         self.inserted(name, owner, answer)
     }
 
@@ -153,7 +154,7 @@ impl Machines {
     pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
         let owner = request.owner;
         let name = instance_name(owner);
-        let found = match describe(&instances(&self.client).await?, &self.zone, &name).await? {
+        let found = match describe(&instances(&self.zone.client).await?, &self.zone, &name).await? {
             Some(instance) => {
                 require_owner(&instance, &name, owner)?;
                 Some(Receipt { id: name, owner, immutable: instance.id.map(|id| id.to_string()), operation: None })
@@ -172,7 +173,7 @@ impl Machines {
             Progress::Finished => Ok(true),
             Progress::Pending => Ok(false),
             Progress::Expired => {
-                let Some(found) = describe(&instances(&self.client).await?, &self.zone, &creation.id).await? else { return Ok(false) };
+                let Some(found) = describe(&instances(&self.zone.client).await?, &self.zone, &creation.id).await? else { return Ok(false) };
                 creation.immutable.as_deref().map(|immutable| require_identity(&found, &creation.id, immutable)).transpose()?;
                 require_owner(&found, &creation.id, creation.owner)?;
                 Ok(matches!(found.status, Some(Status::Running | Status::Terminated | Status::Stopped | Status::Suspended)))
@@ -183,7 +184,7 @@ impl Machines {
     pub(crate) async fn adopt(&self, machine: MachineIdentity<'_>, request: Uuid) -> Result<Submitted, ProviderError> {
         let id = machine.id;
         let owner = machine.owner(Provider::Google)?.to_string();
-        let client = instances(&self.client).await?;
+        let client = instances(&self.zone.client).await?;
         let current = existing(&client, &self.zone, machine).await?;
         match current.labels.get(OWNER_LABEL) {
             Some(label) if label == &owner => Ok(Submitted::unchanged(id)),
@@ -209,7 +210,7 @@ impl Machines {
 
     pub(crate) async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
         let owner = machine.owner(Provider::Google)?;
-        existing(&instances(&self.client).await?, &self.zone, machine).await.map(|current| labelled_owner(&current.labels) == Some(owner))
+        existing(&instances(&self.zone.client).await?, &self.zone, machine).await.map(|current| labelled_owner(&current.labels) == Some(owner))
     }
 
     pub(crate) async fn update(&self, machine: MachineIdentity<'_>, change: Change, request: Uuid) -> Result<Submitted, ProviderError> {
@@ -223,7 +224,7 @@ impl Machines {
 
     async fn power(&self, machine: MachineIdentity<'_>, running: bool, request: Uuid) -> Result<Submitted, ProviderError> {
         let id = machine.id;
-        let client = instances(&self.client).await?;
+        let client = instances(&self.zone.client).await?;
         let current = owned(&client, &self.zone, machine).await?;
         let answer = match (current.status, running) {
             (Some(Status::Running | Status::Provisioning | Status::Staging), true) | (Some(Status::Terminated | Status::Stopped | Status::Stopping | Status::PendingStop), false) =>
@@ -247,7 +248,7 @@ impl Machines {
 
     async fn resize(&self, machine: MachineIdentity<'_>, request: Uuid) -> Result<Submitted, ProviderError> {
         let id = machine.id;
-        let client = instances(&self.client).await?;
+        let client = instances(&self.zone.client).await?;
         let current = owned(&client, &self.zone, machine).await?;
         let desired = self.machine_type_path();
         match (current.machine_type.as_deref().map(|link| self.zone.path(link)), current.status) {
@@ -266,7 +267,7 @@ impl Machines {
 
     async fn retain_disks(&self, machine: MachineIdentity<'_>, retention: DiskRetention, request: Uuid) -> Result<Submitted, ProviderError> {
         let id = machine.id;
-        let client = instances(&self.client).await?;
+        let client = instances(&self.zone.client).await?;
         let Some(current) = describe(&client, &self.zone, id).await? else { return Ok(Submitted::unchanged(id)) };
         require(&current, machine)?;
         let delete = retention == DiskRetention::Delete;
@@ -283,7 +284,7 @@ impl Machines {
 
     pub(crate) async fn delete(&self, machine: MachineIdentity<'_>, retention: DiskRetention, request: Uuid) -> Result<Submitted, ProviderError> {
         let id = machine.id;
-        let client = instances(&self.client).await?;
+        let client = instances(&self.zone.client).await?;
         let Some(current) = describe(&client, &self.zone, id).await? else { return Ok(Submitted::unchanged(id)) };
         require(&current, machine)?;
         match current.status {
@@ -304,13 +305,13 @@ impl Machines {
 
     pub(crate) async fn is_deleted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
         machine.owner(Provider::Google)?;
-        match describe(&instances(&self.client).await?, &self.zone, machine.id).await? {
+        match describe(&instances(&self.zone.client).await?, &self.zone, machine.id).await? {
             None => Ok(true),
             Some(current) => require(&current, machine).map(|()| false),
         }
     }
 
-    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Progress::from_operation(operation.is_finished(&self.client).await) }
+    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.zone.status(operation).await }
 
     fn machine_type_path(&self) -> String { format!("zones/{}/machineTypes/{}", self.zone.name, self.machine_type) }
 
@@ -326,7 +327,7 @@ impl Machines {
     }
 
     async fn find_insert(&self, name: &str, owner: Uuid) -> Result<Option<Receipt>, ProviderError> {
-        let operations = self.client.open(async |credentials| ZoneOperations::builder().with_credentials(credentials).build().await).await?;
+        let operations = self.zone.client.open(async |credentials| ZoneOperations::builder().with_credentials(credentials).build().await).await?;
         let request = owner.to_string();
         let target = format!("zones/{}/instances/{name}", self.zone.name);
         let found = operations
@@ -368,7 +369,7 @@ impl Machines {
             .collect::<Result<Vec<_>, ProviderError>>()?;
         if retention == DiskRetention::Delete {
             let owner = machine.owner(Provider::Google)?;
-            let client = disks::google::disks(&self.client).await?;
+            let client = disks::google::disks(&self.zone.client).await?;
             let prefix = format!("zones/{}/disks/", self.zone.name);
             join_all(attached.iter().map(async |PersistentDisk { source, .. }| {
                 let name = self.zone.path(source).strip_prefix(&prefix).filter(|name| !name.contains('/')).ok_or_else(|| error(format!("{source} is outside the configured project and zone")))?;
@@ -463,8 +464,8 @@ pub(crate) fn labelled_owner(labels: &HashMap<String, String>) -> Option<Uuid> {
 
 pub(crate) fn has_owner(labels: &HashMap<String, String>, expected: Option<Uuid>) -> bool { labels.get(OWNER_LABEL) == expected.map(|owner| owner.to_string()).as_ref() }
 
-pub(crate) async fn region(client: &Client, zone: &Zone) -> Result<String, ProviderError> {
-    let zones = client.open(async |credentials| Zones::builder().with_credentials(credentials).build().await).await?;
+pub(crate) async fn region(zone: &Zone) -> Result<String, ProviderError> {
+    let zones = zone.client.open(async |credentials| Zones::builder().with_credentials(credentials).build().await).await?;
     let found = zones.get().set_project(&zone.project).set_zone(&zone.name).send().await.map_err(ProviderError::sdk(Provider::Google, "read the Compute Engine zone"))?;
     found
         .region

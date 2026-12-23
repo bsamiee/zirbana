@@ -10,7 +10,7 @@ use zirbana_accounts::{Provider, ProviderError, http};
 
 use super::{Availability, Charge, Location, LocationKind, Offer, Period, Price, Storage};
 use crate::hardware::{Hardware, architecture};
-use crate::machines::digitalocean::Machines;
+use crate::machines::digitalocean::{Gpus, Machines};
 use crate::quotas;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -47,11 +47,6 @@ struct Size {
     disk_info: Vec<Disk>,
     price_hourly: Option<Decimal>,
     price_monthly: Option<Decimal>,
-}
-
-#[derive(Deserialize)]
-struct Gpus {
-    count: Option<u32>,
 }
 
 #[derive(Deserialize)]

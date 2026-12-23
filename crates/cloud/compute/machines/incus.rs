@@ -33,6 +33,16 @@ const MEMORY_LIMIT: &str = "limits.memory";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+pub struct Project {
+    pub client: Client,
+    pub pool: Option<String>,
+}
+
+impl Project {
+    pub(crate) async fn status(&self, operation: &OperationId) -> Result<Progress, ProviderError> { self.client.operation(*operation).await }
+}
+
+#[derive(Debug, Clone)]
 pub struct Machines {
     pub(crate) client: Client,
     pub(crate) limits: Limits,

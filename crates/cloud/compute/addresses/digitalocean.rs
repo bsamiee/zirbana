@@ -5,14 +5,13 @@ use itertools::Itertools;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{ActionId, Client, omitted};
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::digitalocean::omitted;
+use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Address, AddressFamily};
 use crate::disks::Attachment;
-use crate::disks::digitalocean::Region;
 use crate::machines::MachineIdentity;
-use crate::machines::digitalocean::{Links, assign_tag, droplet_id, existing, owner_tag, owns, start_action, tagged_owner};
+use crate::machines::digitalocean::{Links, Region, RegionSlug, assign_tag, droplet_id, existing, owner_tag, owns, start_action, tagged_owner};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -22,20 +21,11 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Addresses {
-    client: Client,
-    region: Option<String>,
-}
-
-impl Addresses {
-    #[must_use]
-    pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, region } }
-
-    pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
+impl Region {
+    pub(crate) async fn read_address(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> {
         let found = match lookup {
-            Lookup::Id(id) => self.find(id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the reserved IP"))?).await?,
-            Lookup::Owner(owner) => self.recover(owner).await?,
+            Lookup::Id(id) => self.find_ip(id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the reserved IP"))?).await?,
+            Lookup::Owner(owner) => self.marked_ip(owner).await?,
         };
         Ok(found.map(|found| {
             let owner = found.owner();
@@ -45,8 +35,8 @@ impl Addresses {
         }))
     }
 
-    pub(crate) async fn create(&self, family: AddressFamily, machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
-        let region = self.region.as_deref().ok_or_else(|| ProviderError::configuration(PROVIDER, "a reserved IP", "the machine has no selected region"))?;
+    pub(crate) async fn create_address(&self, family: AddressFamily, machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        let region = self.slug("a reserved IP")?;
         let (path, body) = match (family, machine) {
             (AddressFamily::Ipv4, Some(machine)) => {
                 let id = droplet_id(machine)?;
@@ -63,43 +53,41 @@ impl Addresses {
         (address_path(ip) == path).then(|| Submitted::new(ip.to_string(), action)).ok_or_else(|| omitted("reserve an address", "an address of the requested family").unconfirmed())
     }
 
-    pub(crate) async fn assign(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn assign_address(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
         interface.is_none().ok_or_else(|| ProviderError::configuration(PROVIDER, &address.id, "DigitalOcean assigns reserved IPs to a Droplet"))?;
-        let (found, droplet_id) = (self.existing(address).await?, droplet_id(machine)?);
+        let (found, droplet_id) = (self.reserved_ip(address).await?, droplet_id(machine)?);
         match found.assigned_to() {
-            None => self.start(&found, address, Assignment::Assign { droplet_id }).await,
+            None => self.change_ip(&found, address, Assignment::Assign { droplet_id }).await,
             Some(held) if held == droplet_id => Ok(Submitted::unchanged(&address.id)),
             Some(_) => Err(ProviderError::configuration(PROVIDER, &address.id, "the reserved IP is assigned to another Droplet")),
         }
     }
 
-    pub(crate) async fn unassign(&self, address: &Identity, machine: MachineIdentity<'_>, _interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
-        let (found, droplet_id) = (self.existing(address).await?, droplet_id(machine)?);
+    pub(crate) async fn unassign_address(&self, address: &Identity, machine: MachineIdentity<'_>, _interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
+        let (found, droplet_id) = (self.reserved_ip(address).await?, droplet_id(machine)?);
         match found.assigned_to() {
             None => Ok(Submitted::unchanged(&address.id)),
             Some(held) if held == droplet_id => {
                 if let Some(owner) = found.owner() {
                     self.client.delete(["tags", &format!("{ADDRESS_TAG}{owner}")]).await?;
                 }
-                self.start(&found, address, Assignment::Unassign).await
+                self.change_ip(&found, address, Assignment::Unassign).await
             }
             Some(_) => Err(ProviderError::configuration(PROVIDER, &address.id, "the reserved IP is no longer assigned to the recorded Droplet")),
         }
     }
 
-    pub(crate) async fn delete(&self, address: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
-        let ip = self.existing(address).await?.ip;
+    pub(crate) async fn delete_address(&self, address: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
+        let ip = self.reserved_ip(address).await?.ip;
         self.client.delete([address_path(ip), &address.id]).await.map(|()| Submitted::unchanged(&address.id))
     }
 
-    pub(crate) async fn status(&self, action: &ActionId) -> Result<Progress, ProviderError> { self.client.action(*action).await }
-
-    async fn start(&self, found: &ReservedIp, address: &Identity, assignment: Assignment) -> Result<Submitted, ProviderError> {
+    async fn change_ip(&self, found: &ReservedIp, address: &Identity, assignment: Assignment) -> Result<Submitted, ProviderError> {
         let action = start_action(&self.client, &[address_path(found.ip), &found.ip.to_string(), "actions"], &assignment).await?;
         Ok(Submitted::new(&address.id, Some(action)))
     }
 
-    async fn recover(&self, owner: Uuid) -> Result<Option<ReservedIp>, ProviderError> {
+    async fn marked_ip(&self, owner: Uuid) -> Result<Option<ReservedIp>, ProviderError> {
         #[derive(Deserialize)]
         struct Reserved {
             reserved_ips: Vec<ReservedIp>,
@@ -110,19 +98,19 @@ impl Addresses {
         marked.at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, format_args!("the reserved IP of {owner}")))
     }
 
-    async fn existing(&self, address: &Identity) -> Result<ReservedIp, ProviderError> {
+    async fn reserved_ip(&self, address: &Identity) -> Result<ReservedIp, ProviderError> {
         let decode = |id: &str| id.parse::<IpAddr>().map_err(ProviderError::sdk(PROVIDER, "decode the reserved IP"));
         let ip = decode(&address.id)?;
         (ip == decode(&address.immutable)?).ok_or_else(|| ProviderError::configuration(PROVIDER, ip, "the reserved IP differs from its recorded identity"))?;
-        self.find(ip).await?.ok_or_else(|| ProviderError::configuration(PROVIDER, ip, "the reserved IP does not exist"))
+        self.find_ip(ip).await?.ok_or_else(|| ProviderError::configuration(PROVIDER, ip, "the reserved IP does not exist"))
     }
 
-    async fn find(&self, ip: IpAddr) -> Result<Option<ReservedIp>, ProviderError> {
+    async fn find_ip(&self, ip: IpAddr) -> Result<Option<ReservedIp>, ProviderError> {
         let found = self.client.find::<Answer>([address_path(ip), &ip.to_string()]).await?.map(|answer| answer.reserved_ip);
         found
             .map(|address| {
                 (address.ip == ip).ok_or_else(|| omitted("observe the reserved address", ip))?;
-                self.region
+                self.slug
                     .as_deref()
                     .is_none_or(|region| address.region() == Some(region))
                     .then_some(address)
@@ -149,7 +137,7 @@ struct Answer {
 #[derive(Deserialize)]
 struct ReservedIp {
     pub ip: IpAddr,
-    region: Option<Region>,
+    region: Option<RegionSlug>,
     region_slug: Option<String>,
     locked: Option<bool>,
     droplet: Option<Assignee>,

@@ -1,31 +1,21 @@
 use aws_sdk_ec2::types::{DomainType, Instance, ResourceType};
 use aws_sdk_ec2::{Client, types};
-use aws_types::SdkConfig;
 use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Address, AddressFamily};
 use crate::disks::Attachment;
 use crate::machines::MachineIdentity;
-use crate::machines::aws::{Effect, Operation, is_ready, machine_for, owner_tags, selection, tagged_owner, unique, without_retry};
+use crate::machines::aws::{Effect, Operation, Region, is_ready, owner_tags, selection, tagged_owner, unique, without_retry};
 use crate::resource::{Found, Identity, Lookup, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Addresses {
-    client: Client,
-    zone: Option<String>,
-}
+impl Region {
+    pub(crate) async fn read_address(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> { find(&self.client, lookup).await?.map(|address| describe(&address)).transpose() }
 
-impl Addresses {
-    #[must_use]
-    pub fn new(config: &SdkConfig, zone: Option<String>) -> Self { Self { client: Client::new(config), zone } }
-
-    pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Address>>, ProviderError> { find(&self.client, lookup).await?.map(|address| describe(&address)).transpose() }
-
-    pub(crate) async fn create(&self, family: AddressFamily, _machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create_address(&self, family: AddressFamily, _machine: Option<MachineIdentity<'_>>, owner: Uuid) -> Result<Submitted, ProviderError> {
         (family == AddressFamily::Ipv4).ok_or_else(|| ProviderError::configuration(Provider::Aws, "an Elastic IP", "Elastic IP allocation supplies IPv4"))?;
         let created = self
             .client
@@ -39,49 +29,47 @@ impl Addresses {
             .map_err(write_error("reserve the EC2 Elastic IP"))?;
         created
             .allocation_id()
-            .map(|id| Submitted::new(id, Some(Operation::new(id, Effect::Create(owner)))))
+            .map(|id| Operation::submitted(id, Effect::Create(owner)))
             .ok_or_else(|| ProviderError::sdk(Provider::Aws, "read the Elastic IP allocation")("the provider omitted the allocation ID").unconfirmed())
     }
 
-    pub(crate) async fn assign(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
-        let interface = &self.interface(machine, interface).await?;
+    pub(crate) async fn assign_address(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
+        let interface = &self.network_interface(machine, interface).await?;
         let allocation = address.id.as_str();
         let provider = Provider::Aws;
-        let held = self.existing(allocation).await?;
+        let held = self.elastic_ip(allocation).await?;
         match (held.association_id(), held.network_interface_id()) {
             (Some(_), Some(assigned)) if assigned == interface => Ok(Submitted::unchanged(allocation)),
             (None, None) => {
                 let associate = self.client.associate_address().allocation_id(allocation).network_interface_id(interface).allow_reassociation(false);
                 associate.customize().config_override(without_retry()).send().await.map_err(write_error("associate the EC2 Elastic IP"))?;
-                Ok(Submitted::new(allocation, Some(Operation::new(allocation, Effect::Assign(interface.clone())))))
+                Ok(Operation::submitted(allocation, Effect::Assign(interface.clone())))
             }
             (association, assigned) => Err(ProviderError::sdk(provider, "associate the EC2 Elastic IP")(format!("{allocation} is already associated as {association:?} with {assigned:?}"))),
         }
     }
 
-    pub(crate) async fn unassign(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
-        let interface = &self.interface(machine, interface).await?;
+    pub(crate) async fn unassign_address(&self, address: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, _request: Uuid) -> Result<Submitted, ProviderError> {
+        let interface = &self.network_interface(machine, interface).await?;
         let allocation = address.id.as_str();
         let provider = Provider::Aws;
-        let held = self.existing(allocation).await?;
+        let held = self.elastic_ip(allocation).await?;
         match (held.association_id(), held.network_interface_id()) {
             (None, None) => Ok(Submitted::unchanged(allocation)),
             (Some(association), Some(assigned)) if assigned == interface => {
                 self.client.disassociate_address().association_id(association).customize().config_override(without_retry()).send().await.map_err(write_error("disassociate the EC2 Elastic IP"))?;
-                Ok(Submitted::new(allocation, Some(Operation::new(allocation, Effect::Unassign))))
+                Ok(Operation::submitted(allocation, Effect::Unassign))
             }
             _ => Err(ProviderError::sdk(provider, "disassociate the EC2 Elastic IP")(format!("{allocation} is no longer assigned to {interface}"))),
         }
     }
 
-    pub(crate) async fn delete(&self, address: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn delete_address(&self, address: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
         self.client.release_address().allocation_id(&address.id).send().await.map_err(write_error("release the Elastic IP"))?;
-        Ok(Submitted::new(&address.id, Some(Operation::new(&address.id, Effect::Delete))))
+        Ok(Operation::submitted(&address.id, Effect::Delete))
     }
 
-    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.is_finished(operation).await.map(Progress::from) }
-
-    async fn is_finished(&self, operation: &Operation) -> Result<bool, ProviderError> {
+    pub(crate) async fn has_changed_address(&self, operation: &Operation) -> Result<bool, ProviderError> {
         let id = operation.id.as_str();
         match &operation.effect {
             Effect::Create(owner) => match find(&self.client, Lookup::Id(id)).await? {
@@ -89,26 +77,24 @@ impl Addresses {
                 None => Ok(false),
             },
             Effect::Assign(interface) => {
-                let address = self.existing(id).await?;
+                let address = self.elastic_ip(id).await?;
                 match address.network_interface_id() {
                     Some(actual) if actual != interface =>
                         Err(ProviderError::sdk(Provider::Aws, "observe the Elastic IP operation")(format!("{id} is associated with {actual}, expected {interface}"))),
                     held => Ok(held.is_some() && address.association_id().is_some()),
                 }
             }
-            Effect::Unassign => self.existing(id).await.map(|address| address.association_id().is_none() && address.network_interface_id().is_none()),
+            Effect::Unassign => self.elastic_ip(id).await.map(|address| address.association_id().is_none() && address.network_interface_id().is_none()),
             Effect::Delete => find(&self.client, Lookup::Id(id)).await.map(|found| found.is_none()),
             _ => Err(operation.foreign()),
         }
     }
 
-    async fn existing(&self, id: &str) -> Result<types::Address, ProviderError> {
+    async fn elastic_ip(&self, id: &str) -> Result<types::Address, ProviderError> {
         find(&self.client, Lookup::Id(id)).await?.ok_or_else(|| ProviderError::configuration(Provider::Aws, id, "the Elastic IP does not exist"))
     }
 
-    async fn interface(&self, machine: MachineIdentity<'_>, requested: Option<&str>) -> Result<String, ProviderError> {
-        interface_of(&machine_for(&self.client, self.zone.as_deref(), machine).await?, machine.id, requested)
-    }
+    async fn network_interface(&self, machine: MachineIdentity<'_>, requested: Option<&str>) -> Result<String, ProviderError> { interface_of(&self.instance(machine).await?, machine.id, requested) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

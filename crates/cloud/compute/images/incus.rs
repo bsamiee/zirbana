@@ -4,25 +4,17 @@ use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Client, OperationId};
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::incus::Client;
+use zirbana_accounts::{Provider, ProviderError};
 
 use crate::machines::MachineIdentity;
-use crate::machines::incus::{OWNER_KEY, existing, owns};
+use crate::machines::incus::{OWNER_KEY, Project, existing, owns};
 use crate::resource::{Found, Identity, Lookup, Operation, Submitted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Images {
-    client: Client,
-}
-
-impl Images {
-    #[must_use]
-    pub const fn new(client: Client) -> Self { Self { client } }
-
-    pub(crate) async fn read(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
+impl Project {
+    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
         let found = match lookup {
             Lookup::Id(id) => find(&self.client, id).await,
             Lookup::Owner(owner) => recover(&self.client, &image_name(owner), owner).await,
@@ -30,7 +22,7 @@ impl Images {
         Ok(found.map(|image| Found::new(&image.fingerprint, &image.fingerprint, image.owner(), true, ())))
     }
 
-    pub(crate) async fn create(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create_image(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
         #[derive(Serialize)]
         struct Capture<'instance> {
             #[serde(rename = "type")]
@@ -55,12 +47,10 @@ impl Images {
         Ok(Submitted { id: None, operation: Some(Operation::Incus(operation)) })
     }
 
-    pub(crate) async fn delete(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn delete_image(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
         let operation = self.client.submit(self.client.request(Method::DELETE, &["images", &image.id])?).await?;
         Ok(Submitted::new(&image.id, operation.map(Operation::Incus)))
     }
-
-    pub(crate) async fn status(&self, operation: &OperationId) -> Result<Progress, ProviderError> { self.client.operation(*operation).await }
 }
 
 #[derive(Debug, Clone, Copy)]
