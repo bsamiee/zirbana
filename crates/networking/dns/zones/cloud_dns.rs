@@ -11,7 +11,7 @@ use uuid::Uuid;
 use zirbana_accounts::google::{Client, optional};
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
-use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named};
+use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named, other_zone};
 use crate::changes::{Capabilities, ChangeId, Concurrency, ProviderRecord, RecordChange, RecordProvider, exact_rows, keep_native, remote_key};
 use crate::errors::DnsError;
 use crate::records::presentation::{exact_set, presentation};
@@ -46,11 +46,7 @@ impl Zones {
         named(domain, PROVIDER, found.dns_name.as_deref().ok_or_else(|| missing("the DNS name"))?)?;
         let id = found.id.map(|id| id.to_string());
         let name = found.name.clone().filter(|name| !name.is_empty()).or_else(|| id.clone()).ok_or_else(|| missing("the name"))?;
-        (name == self.managed_zone || id.as_deref() == Some(self.managed_zone.as_str())).ok_or_else(|| DnsError::OtherZone {
-            provider: PROVIDER,
-            expected: self.managed_zone.clone(),
-            actual: name.clone(),
-        })?;
+        (name == self.managed_zone || id.as_deref() == Some(self.managed_zone.as_str())).ok_or_else(|| other_zone(PROVIDER, &self.managed_zone, &name))?;
         let visibility = match &found.visibility {
             Some(managed_zone::Visibility::Public) => Some(Visibility::Public),
             Some(managed_zone::Visibility::Private) => Some(Visibility::Private),

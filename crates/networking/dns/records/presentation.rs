@@ -21,7 +21,7 @@ pub(crate) fn parse_value(key: &RecordKey, value: &str, bare_txt: bool) -> Resul
         RecordType::TXT => txt(value).map(RData::TXT),
         RecordType::CAA => parse_caa(value),
         kind if supported(kind) => RData::try_from_str(kind, value).map_err(DnsError::protocol("decode DNS record data")).and_then(absolute_data),
-        _ => Err(DnsError::Unsupported(key.clone())),
+        _ => Err(DnsError::unsupported(key)),
     }
 }
 
@@ -83,10 +83,9 @@ fn caa_bytes(flags: u8, tag: &str, value: &[u8]) -> Result<RData, DnsError> {
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-pub(crate) fn read_set<'record>(key: &RecordKey, ttl: super::Ttl, proxied: bool, values: impl IntoIterator<Item = &'record str>, bare_txt: bool) -> Result<super::RecordSet, DnsError> {
-    let values = values.into_iter().map(|value| parse_value(key, value, bare_txt)).collect::<Result<Vec<_>, _>>()?;
-    let result = super::RecordSet::new(key.name.clone(), ttl, values)?;
-    if proxied { result.proxied() } else { Ok(result) }
+pub(crate) fn read_set<'record>(key: &RecordKey, ttl: super::Ttl, values: impl IntoIterator<Item = &'record str>) -> Result<super::RecordSet, DnsError> {
+    let values = values.into_iter().map(|value| parse_value(key, value, false)).collect::<Result<Vec<_>, _>>()?;
+    super::RecordSet::new(key.name.clone(), ttl, values)
 }
 
 #[cfg(any(feature = "aws", feature = "google"))]
@@ -94,7 +93,7 @@ pub(crate) fn exact_set<'record>(key: &RecordKey, simple: bool, ttl: Option<u32>
     (simple && supported(key.kind))
         .then(|| {
             let ttl = ttl.ok_or_else(|| DnsError::Incomplete(key.clone()))?;
-            read_set(key, super::Ttl::Seconds(ttl), false, data, false)
+            read_set(key, super::Ttl::Seconds(ttl), data)
         })
         .transpose()
 }

@@ -28,8 +28,8 @@ impl ZoneClient {
     async fn challenge(&self, owner: &str, proof: &RecordSet, step: Step) -> Result<RecordPlan, DnsError> {
         let capabilities = self.records.capabilities();
         let key = proof.key();
-        self.zone().apex()?.zone_of(&key.name).ok_or_else(|| DnsError::OutsideZone(key.clone()))?;
-        (key.kind == RecordType::TXT && capabilities.accepts(proof.ttl())).ok_or_else(|| DnsError::Unsupported(key.clone()))?;
+        self.zone().holding(key)?;
+        (key.kind == RecordType::TXT && capabilities.accepts(proof.ttl())).ok_or_else(|| DnsError::unsupported(key))?;
         let keys = BTreeSet::from([key.clone()]);
         let expected = self.records.observe(&keys).await?;
         let rows = expected.iter().filter(|record| &record.key == key);

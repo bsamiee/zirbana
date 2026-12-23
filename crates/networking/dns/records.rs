@@ -28,7 +28,7 @@ impl Ttl {
     pub(crate) fn seconds(self, key: &RecordKey) -> Result<u32, DnsError> {
         match self {
             Self::Seconds(seconds) => Ok(seconds),
-            Self::Automatic => Err(DnsError::Unsupported(key.clone())),
+            Self::Automatic => Err(DnsError::unsupported(key)),
         }
     }
 }
@@ -78,14 +78,14 @@ impl RecordSet {
     pub fn new(name: Name, ttl: Ttl, values: impl IntoIterator<Item = RData>) -> Result<Self, DnsError> {
         let name = name.append_domain(&Name::root()).map(|name| name.to_lowercase()).map_err(DnsError::protocol("make the record name absolute"))?;
         let values = values.into_iter().map(absolute_data).collect::<Result<BTreeSet<_>, _>>()?;
-        let kind = values.first().ok_or_else(|| DnsError::Empty(name.clone()))?.record_type();
+        let kind = values.first().ok_or_else(|| DnsError::refused(&name, "a record set needs a value"))?.record_type();
         let key = RecordKey { name, kind };
-        values.iter().all(|value| value.record_type() == kind).ok_or_else(|| DnsError::Mixed(key.clone()))?;
+        values.iter().all(|value| value.record_type() == kind).ok_or_else(|| DnsError::refused(&key, "its values conflict"))?;
         match kind {
-            RecordType::CNAME if values.len() != 1 => Err(DnsError::Mixed(key.clone())),
-            RecordType::TXT if values.iter().any(|value| matches!(value, RData::TXT(chars) if chars.txt_data.is_empty())) => Err(DnsError::Unsupported(key.clone())),
+            RecordType::CNAME if values.len() != 1 => Err(DnsError::refused(&key, "its values conflict")),
+            RecordType::TXT if values.iter().any(|value| matches!(value, RData::TXT(chars) if chars.txt_data.is_empty())) => Err(DnsError::unsupported(&key)),
             kind if supported(kind) => Ok(()),
-            _ => Err(DnsError::Unsupported(key.clone())),
+            _ => Err(DnsError::unsupported(&key)),
         }?;
         Ok(Self { key, ttl, proxied: false, values })
     }
@@ -93,7 +93,7 @@ impl RecordSet {
     pub fn proxied(self) -> Result<Self, DnsError> {
         match self.key.kind {
             RecordType::A | RecordType::AAAA | RecordType::CNAME => Ok(Self { ttl: Ttl::Automatic, proxied: true, ..self }),
-            _ => Err(DnsError::Unsupported(self.key)),
+            _ => Err(DnsError::unsupported(&self.key)),
         }
     }
 

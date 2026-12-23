@@ -1,8 +1,7 @@
-use core::error;
+use core::{error, fmt};
 
-use hickory_resolver::proto::rr::Name;
 use reqwest::StatusCode;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::ProviderError;
 
 #[cfg(feature = "reconciliation")]
 use crate::changes::ChangeId;
@@ -16,34 +15,16 @@ pub enum DnsError {
     Provider(#[from] ProviderError),
     #[error("could not {operation}: {source}")]
     Protocol { operation: &'static str, source: Box<dyn error::Error + Send + Sync> },
-    #[error("DNS zone {0} is managed outside the selected providers")]
-    External(String),
+    #[error("{subject} is refused: {reason}")]
+    Refused { subject: String, reason: &'static str },
     #[error("DNS zone {0} is absent from the selected account")]
     MissingZone(String),
-    #[error("DNS zone {0} needs an explicit provider account for creation")]
-    MissingZoneAccount(String),
     #[error("DNS zone {0} is already present in the selected account")]
     OccupiedZone(String),
-    #[error("more than one zone of the selected account serves {0}")]
-    AmbiguousZone(String),
-    #[error("{provider} returned zone `{actual}` where `{expected}` was requested")]
-    OtherZone { provider: Provider, expected: String, actual: String },
-    #[error("the zone serving {0} changed after planning")]
-    ZoneChanged(String),
-    #[error("the record set above {0} is empty")]
-    Empty(Name),
-    #[error("record set {0} has conflicting values")]
-    Mixed(RecordKey),
-    #[error("record set {0} occurs more than once")]
-    Duplicate(RecordKey),
-    #[error("the zone's provider does not support record set {0}")]
-    Unsupported(RecordKey),
-    #[error("record set {0} is outside the selected zone")]
-    OutsideZone(RecordKey),
     #[error("record set {0} has another owner or was changed elsewhere")]
     Conflict(RecordKey),
-    #[error("record set {0} changed after planning")]
-    Stale(RecordKey),
+    #[error("{0} changed after planning")]
+    Stale(String),
     #[error("record set {0} is missing its provider identity or data")]
     Incomplete(RecordKey),
     #[cfg(feature = "reconciliation")]
@@ -56,6 +37,10 @@ impl DnsError {
     where E: Into<Box<dyn error::Error + Send + Sync>> {
         move |source| Self::Protocol { operation, source: source.into() }
     }
+
+    pub(crate) fn refused(subject: impl fmt::Display, reason: &'static str) -> Self { Self::Refused { subject: subject.to_string(), reason } }
+
+    pub(crate) fn unsupported(key: &RecordKey) -> Self { Self::refused(key, "the provider does not support the record set") }
 
     #[must_use]
     pub const fn rejected(&self) -> bool {

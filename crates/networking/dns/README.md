@@ -37,7 +37,7 @@ pub async fn point(token: &str, host: Name) -> Result<bool, DnsError> {
 
 - `ZoneClient::plan` takes the owner, the record sets last applied and the desired ones. Pass `resumed` when an earlier apply may have reached the provider
 - `RecordPlan::concurrency` states whether the provider applies the plan under a condition or after a read
-- `ZoneClient::apply` returns the provider's change IDs. `DnsError::Partial` holds the changes finished before a failure
+- `ZoneClient::apply` returns the provider's change IDs. `DnsError::Partial` holds the changes finished before a failure, `Stale` asks for a new plan and `Conflict` names a record another owner holds
 - `present_challenge` and `clean_up_challenge` add and remove one TXT value beside others of its name, as ACME needs
 
 ## Propagation

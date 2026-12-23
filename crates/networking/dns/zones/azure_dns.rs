@@ -13,7 +13,7 @@ use zirbana_accounts::azure::{Client, Page, Resource, Revision, resource_url};
 use zirbana_accounts::http::parse;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named};
+use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named, other_zone};
 use crate::changes::{Capabilities, ChangeId, Concurrency, ObservedRecord, ProviderRecord, RecordChange, RecordProvider, relevant, sequence};
 use crate::errors::DnsError;
 use crate::records::presentation::{caa, caa_text, read_set};
@@ -94,7 +94,7 @@ impl Records {
         let relative = relative(&key.name, &self.apex)?;
         let endpoint = self.address(&[key.kind.into(), &relative])?;
         let etag = match (change, current) {
-            (RecordChange::Delete(_), None) => return Err(DnsError::Stale(key.clone())),
+            (RecordChange::Delete(_), None) => return Err(DnsError::Stale(key.to_string())),
             (_, Some(row)) => Some(row.etag.clone().ok_or_else(|| DnsError::Incomplete(key.clone()))?),
             (_, None) => None,
         };
@@ -131,7 +131,7 @@ impl Records {
                                     .map_err(ProviderError::sdk(PROVIDER, "encode Azure DNS TXT strings"))?;
                                 properties.txt_records.push(TxtRecord { value });
                             }
-                            _ => return Err(DnsError::Unsupported(key.clone())),
+                            _ => return Err(DnsError::unsupported(key)),
                         }
                         Ok(properties)
                     })
@@ -218,10 +218,10 @@ impl RecordProvider for Records {
             let (method, revision) = match (body.as_ref(), prior.as_deref()) {
                 (Some(_), prior) => (Method::Put, prior.map_or(Revision::New, Revision::Match)),
                 (None, Some(etag)) => (Method::Delete, Revision::Match(etag)),
-                (None, None) => return Err(DnsError::Stale(key)),
+                (None, None) => return Err(DnsError::Stale(key.to_string())),
             };
             let response = self.client.mutate("change the DNS record set", method, &endpoint, Some(revision), None, body.as_ref()).await.map_err(|source| match source.status() {
-                Some(status) if status.as_u16() == u16::from(StatusCode::PreconditionFailed) => DnsError::Stale(key),
+                Some(status) if status.as_u16() == u16::from(StatusCode::PreconditionFailed) => DnsError::Stale(key.to_string()),
                 _ => source.into(),
             })?;
             let etag = response.headers().get_optional_str(&ETAG).filter(|etag| !etag.is_empty()).map(str::to_owned).or_else(|| match method {
@@ -341,7 +341,7 @@ fn zone(domain: &str, endpoint: &Url, found: &Resource<ZoneProperties>) -> Resul
     let missing = |field| ProviderError::Incomplete { provider: PROVIDER, resource: format!("{field} of {expected}") };
     let resource = found.id.as_ref().ok_or_else(|| missing("the resource ID"))?;
     named(domain, PROVIDER, found.name.as_deref().ok_or_else(|| missing("the name"))?)?;
-    resource.eq_ignore_ascii_case(expected).ok_or_else(|| DnsError::OtherZone { provider: PROVIDER, expected: expected.to_owned(), actual: resource.clone() })?;
+    resource.eq_ignore_ascii_case(expected).ok_or_else(|| other_zone(PROVIDER, expected, resource))?;
     let properties = found.properties.as_ref().ok_or_else(|| missing("the properties"))?;
     let visibility = properties.kind.as_deref().and_then(|kind| match kind {
         "Public" => Some(Visibility::Public),
@@ -363,9 +363,9 @@ fn decode_set(key: &RecordKey, properties: &RecordProperties) -> Result<RecordSe
         RecordType::NS => decode(properties.ns_records.iter().map(|record| target(&record.nsdname).map(|host| RData::NS(NS(host)))).collect()),
         RecordType::PTR => decode(properties.ptr_records.iter().map(|record| target(&record.ptrdname).map(|host| RData::PTR(PTR(host)))).collect()),
         RecordType::SRV => decode(properties.srv_records.iter().map(|record| target(&record.target).map(|host| RData::SRV(SRV::new(record.priority, record.weight, record.port, host)))).collect()),
-        RecordType::A => read_set(key, ttl, false, properties.a_records.iter().map(|value| value.ipv4_address.as_str()), false),
-        RecordType::AAAA => read_set(key, ttl, false, properties.aaaa_records.iter().map(|value| value.ipv6_address.as_str()), false),
-        RecordType::CNAME => read_set(key, ttl, false, properties.cname_record.iter().map(|value| value.cname.as_str()), false),
+        RecordType::A => read_set(key, ttl, properties.a_records.iter().map(|value| value.ipv4_address.as_str())),
+        RecordType::AAAA => read_set(key, ttl, properties.aaaa_records.iter().map(|value| value.ipv6_address.as_str())),
+        RecordType::CNAME => read_set(key, ttl, properties.cname_record.iter().map(|value| value.cname.as_str())),
         RecordType::TXT => {
             let records = properties
                 .txt_records
@@ -375,6 +375,6 @@ fn decode_set(key: &RecordKey, properties: &RecordProperties) -> Result<RecordSe
                 .map_err(ProviderError::sdk(PROVIDER, "decode Azure DNS TXT strings"))?;
             RecordSet::new(key.name.clone(), ttl, records)
         }
-        _ => Err(DnsError::Unsupported(key.clone())),
+        _ => Err(DnsError::unsupported(key)),
     }
 }

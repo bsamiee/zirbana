@@ -145,13 +145,13 @@ impl ZoneClient {
         let desired = index(desired)?;
         let keys: BTreeSet<_> = previous.keys().chain(desired.keys()).cloned().collect();
         keys.iter().try_for_each(|key| {
-            apex.zone_of(&key.name).ok_or_else(|| DnsError::OutsideZone(key.clone()))?;
-            (supported(key.kind) && !capabilities.unsupported.contains(&key.kind)).ok_or_else(|| DnsError::Unsupported(key.clone()))
+            self.zone().holding(key)?;
+            (supported(key.kind) && !capabilities.unsupported.contains(&key.kind)).ok_or_else(|| DnsError::unsupported(key))
         })?;
         desired.values().try_for_each(|set| {
             let key = set.key();
             let shadowed = key.kind == RecordType::CNAME && (key.name == apex && !capabilities.proxies || desired.keys().any(|other| other.name == key.name && other.kind != key.kind));
-            (!shadowed && capabilities.accepts(set.ttl()) && (capabilities.proxies || !set.is_proxied())).ok_or_else(|| DnsError::Unsupported(key.clone()))
+            (!shadowed && capabilities.accepts(set.ttl()) && (capabilities.proxies || !set.is_proxied())).ok_or_else(|| DnsError::unsupported(key))
         })?;
         let expected = self.records.observe(&keys).await?;
         let by_name = expected.iter().into_group_map_by(|record| &record.key.name);
@@ -188,7 +188,7 @@ impl ZoneClient {
     }
 
     pub async fn apply(&self, plan: &RecordPlan) -> Result<Vec<ChangeId>, DnsError> {
-        self.zone().is_same(&plan.zone).ok_or_else(|| DnsError::ZoneChanged(plan.zone.domain.clone()))?;
+        self.zone().is_same(&plan.zone).ok_or_else(|| DnsError::Stale(format!("the zone serving {}", plan.zone.domain)))?;
         self.records.apply(plan).await
     }
 
@@ -202,7 +202,7 @@ fn index(sets: &[RecordSet]) -> Result<BTreeMap<RecordKey, &RecordSet>, DnsError
         .into_iter()
         .map(|(key, sets)| match sets.as_slice() {
             [set] => Ok((key, *set)),
-            _ => Err(DnsError::Duplicate(key)),
+            _ => Err(DnsError::refused(key, "it occurs more than once")),
         })
         .collect()
 }
@@ -245,7 +245,7 @@ pub(crate) fn unchanged<T>(expected: &[ObservedRecord], held: &[ProviderRecord<T
         .merge_join_by(&observed, Ord::cmp)
         .find_map(|pair| match pair {
             EitherOrBoth::Both(..) => None,
-            EitherOrBoth::Left(record) | EitherOrBoth::Right(record) => Some(DnsError::Stale(record.key.clone())),
+            EitherOrBoth::Left(record) | EitherOrBoth::Right(record) => Some(DnsError::Stale(record.key.to_string())),
         })
         .map_or(Ok(()), Err)
 }

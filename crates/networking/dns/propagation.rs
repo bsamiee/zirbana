@@ -79,9 +79,8 @@ pub async fn withdrawal(zone: &Zone, records: &RecordSet, limit: Duration) -> Re
 impl ZoneClient {
     pub async fn private_resolution(&self, resolver: SocketAddr, records: &RecordSet, limit: Duration) -> Result<Answer, DnsError> {
         let zone = self.zone();
-        let apex = zone.apex()?;
         let key = records.key();
-        apex.zone_of(&key.name).ok_or_else(|| DnsError::OutsideZone(key.clone()))?;
+        let apex = zone.holding(key)?;
         let unresolved = "resolve a private DNS record";
         (zone.visibility == Some(Visibility::Private)).ok_or_else(|| DnsError::protocol(unresolved)("the zone is public"))?;
         let deadline = Instant::now() + limit;
@@ -93,9 +92,8 @@ impl ZoneClient {
 
 async fn observe(zone: &Zone, records: &RecordSet, published: bool, limit: Duration) -> Result<Propagation, DnsError> {
     let read_name = |name| absolute(name).map_err(DnsError::protocol("read an authoritative DNS name"));
-    let apex = zone.apex()?;
     let key = records.key();
-    apex.zone_of(&key.name).ok_or_else(|| DnsError::OutsideZone(key.clone()))?;
+    let apex = zone.holding(key)?;
     (zone.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::protocol("observe public DNS propagation")("the zone is private"))?;
     let resolver = resolver()?;
     let names = zone.name_servers.iter().map(|name| read_name(name)).collect::<Result<BTreeSet<_>, _>>()?;

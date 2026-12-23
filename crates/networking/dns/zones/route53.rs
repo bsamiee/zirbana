@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zirbana_accounts::aws::{read_error, write_error};
 use zirbana_accounts::{Progress, Provider, ProviderError};
 
-use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named};
+use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named, other_zone};
 use crate::changes::{Capabilities, ChangeId, Concurrency, ProviderRecord, RecordChange, RecordProvider, exact_rows, keep_native, sequence};
 use crate::errors::DnsError;
 use crate::records::presentation::{exact_set, presentation};
@@ -44,7 +44,7 @@ impl Zones {
         let found = answer.hosted_zone.ok_or_else(|| ProviderError::Incomplete { provider: PROVIDER, resource: format!("hosted zone {id}") })?;
         named(domain, PROVIDER, found.name())?;
         let actual = identifier(found.id());
-        (actual == id).ok_or_else(|| DnsError::OtherZone { provider: PROVIDER, expected: id.to_owned(), actual: actual.to_owned() })?;
+        (actual == id).ok_or_else(|| other_zone(PROVIDER, id, actual))?;
         let visibility = match (found.config().map(HostedZoneConfig::private_zone), &answer.delegation_set, answer.vpcs.as_deref()) {
             (Some(true), ..) | (None, None, Some([_, ..])) => Some(Visibility::Private),
             (Some(false), ..) | (None, Some(_), _) => Some(Visibility::Public),
@@ -80,7 +80,7 @@ impl Zones {
         match zones.as_slice() {
             [] => Ok(None),
             [found] => Ok(Some(identifier(found.id()).to_owned())),
-            _ => Err(DnsError::AmbiguousZone(domain.to_owned())),
+            _ => Err(ProviderError::ambiguous(PROVIDER, domain).into()),
         }
     }
 }

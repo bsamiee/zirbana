@@ -223,7 +223,7 @@ fn project(error: &ProjectError) -> ExitCode {
 fn account(error: &AccountError) -> ExitCode {
     match error {
         _ if matches!(error.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => ExitCode::NoPerm,
-        AccountError::MissingCredential { .. } | AccountError::Unavailable { .. } | AccountError::Dns(DnsError::MissingZoneAccount(_)) => ExitCode::Config,
+        AccountError::MissingCredential { .. } | AccountError::Unavailable { .. } => ExitCode::Config,
         AccountError::Provider(source) | AccountError::Secrets(SecretStoreError::Provider(source)) | AccountError::Dns(DnsError::Provider(source)) => provider(source),
         AccountError::Dns(DnsError::Incomplete(_)) => ExitCode::Protocol,
         AccountError::Dns(DnsError::Protocol { .. } | DnsError::Partial { .. }) => ExitCode::Unavailable,

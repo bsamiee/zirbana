@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named};
+use super::{CreatedZone, FoundZone, Visibility, Zone, ZoneIdentity, ZoneProvider, named, other_zone};
 use crate::changes::{Capabilities, ChangeId, Concurrency, ProviderRecord, RecordChange, RecordProvider, exact_rows, record_changes, remote_key, sequence};
 use crate::errors::DnsError;
 use crate::records::presentation::{caa, caa_text, parse_value, presentation};
@@ -45,7 +45,7 @@ impl Zones {
         let mut serving = zones.into_iter().filter(|zone| zone.name.eq_ignore_ascii_case(domain) && account.is_none_or(|expected| zone.account.id == expected));
         match (serving.next(), serving.next()) {
             (found, None) => Ok(found),
-            (_, Some(_)) => Err(DnsError::AmbiguousZone(domain.to_owned())),
+            (_, Some(_)) => Err(ProviderError::ambiguous(PROVIDER, domain).into()),
         }
     }
 }
@@ -64,12 +64,12 @@ impl ZoneProvider for Zones {
             kind: &'static str,
         }
 
-        let account = self.account.as_deref().ok_or_else(|| DnsError::MissingZoneAccount(domain.to_owned()))?;
+        let account = self.account.as_deref().ok_or_else(|| ProviderError::configuration(PROVIDER, domain, "creating a zone needs the account ID"))?;
         let body = PublicZone { name: domain, account: Account { id: account.to_owned() }, kind: "full" };
         let found = self.client.write::<RemoteZone>(self.client.request(Method::POST, ["zones"])?.json(&body)).await?;
         let unconfirmed = |source: DnsError| ProviderError::sdk(PROVIDER, "identify the new Cloudflare zone")(source).unconfirmed();
         named(domain, PROVIDER, &found.name).map_err(unconfirmed)?;
-        (found.account.id == account).ok_or_else(|| unconfirmed(DnsError::ZoneChanged(domain.to_owned())))?;
+        (found.account.id == account).ok_or_else(|| unconfirmed(other_zone(PROVIDER, account, &found.account.id)))?;
         Ok(CreatedZone { zone: found.zone(domain), change: None })
     }
 

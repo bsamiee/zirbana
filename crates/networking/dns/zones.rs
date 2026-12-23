@@ -6,15 +6,13 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 #[cfg(feature = "reconciliation")]
-use zirbana_accounts::{Progress, Provider};
+use zirbana_accounts::{Progress, Provider, ProviderError};
 
 #[cfg(feature = "reconciliation")]
 use crate::changes::{Capabilities, ChangeId, Concurrency, ObservedRecord, RecordPlan, RecordProvider};
 use crate::delegation::name_servers;
 use crate::errors::DnsError;
-#[cfg(feature = "reconciliation")]
-use crate::records::RecordKey;
-use crate::records::absolute;
+use crate::records::{RecordKey, absolute};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -80,6 +78,11 @@ impl Zone {
     }
 
     pub(crate) fn apex(&self) -> Result<Name, DnsError> { absolute(&self.domain).map(|name| name.to_lowercase()).map_err(DnsError::protocol("read the zone name")) }
+
+    pub(crate) fn holding(&self, key: &RecordKey) -> Result<Name, DnsError> {
+        let apex = self.apex()?;
+        if apex.zone_of(&key.name) { Ok(apex) } else { Err(DnsError::refused(key, "it is outside the selected zone")) }
+    }
 
     #[must_use]
     pub fn is_same(&self, other: &Self) -> bool {
@@ -148,10 +151,10 @@ macro_rules! providers {
             pub async fn open(&self, domain: &str) -> Result<ZoneClient, DnsError> {
                 match self {
                     Self::External => external(domain).await.map(|zone| ZoneClient {
- zone,
- #[cfg(feature = "reconciliation")]
- records: Records::External(domain.to_owned()),
- }),
+                        zone,
+                        #[cfg(feature = "reconciliation")]
+                        records: Records::External(domain.to_owned()),
+                    }),
                     $(#[cfg(feature = $feature)] Self::$variant(zones) => zones.open(domain).await.map(|(zone, records)| ZoneClient { zone, records: Records::$variant(records) }),)+
                 }
             }
@@ -159,7 +162,7 @@ macro_rules! providers {
             #[cfg(feature = "reconciliation")]
             async fn submit(&self, domain: &str, request: Uuid) -> Result<CreatedZone, DnsError> {
                 match self {
-                    Self::External => Err(DnsError::External(domain.to_owned())),
+                    Self::External => Err(external_zone(domain)),
                     $(#[cfg(feature = $feature)] Self::$variant(zones) => zones.create(domain, request).await,)+
                 }
             }
@@ -182,14 +185,14 @@ macro_rules! providers {
 
             pub(crate) async fn observe(&self, keys: &BTreeSet<RecordKey>) -> Result<Vec<ObservedRecord>, DnsError> {
                 match self {
-                    Self::External(domain) => Err(DnsError::External(domain.clone())),
+                    Self::External(domain) => Err(external_zone(domain)),
                     $(#[cfg(feature = $feature)] Self::$variant(records) => records.observe(keys).await,)+
                 }
             }
 
             pub(crate) async fn apply(&self, plan: &RecordPlan) -> Result<Vec<ChangeId>, DnsError> {
                 match self {
-                    Self::External(domain) => Err(DnsError::External(domain.clone())),
+                    Self::External(domain) => Err(external_zone(domain)),
                     $(#[cfg(feature = $feature)] Self::$variant(records) => records.apply(plan).await,)+
                 }
             }
@@ -253,5 +256,13 @@ async fn external(domain: &str) -> Result<Zone, DnsError> {
 
 #[cfg(feature = "reconciliation")]
 pub(crate) fn named(domain: &str, provider: Provider, actual: &str) -> Result<(), DnsError> {
-    actual.trim_end_matches('.').eq_ignore_ascii_case(domain).ok_or_else(|| DnsError::OtherZone { provider, expected: domain.to_owned(), actual: actual.to_owned() })
+    actual.trim_end_matches('.').eq_ignore_ascii_case(domain).ok_or_else(|| other_zone(provider, domain, actual))
 }
+
+#[cfg(feature = "reconciliation")]
+pub(crate) fn other_zone(provider: Provider, expected: &str, actual: &str) -> DnsError {
+    ProviderError::configuration(provider, format_args!("zone {actual} in place of {expected}"), "the account answered with another zone").into()
+}
+
+#[cfg(feature = "reconciliation")]
+fn external_zone(domain: &str) -> DnsError { DnsError::refused(domain, "its records are managed outside the selected providers") }
