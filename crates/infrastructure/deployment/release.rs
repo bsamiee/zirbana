@@ -195,7 +195,7 @@ impl<'definition> Release<'definition> {
                             destination.acquire(pinned, Some(platform)).await?.into()
                         }
                         (None, _) => {
-                            let layout = layout.get_or_try_init(|| source.export_image(digest, &platforms, None)).await?;
+                            let layout = layout.get_or_try_init(|| source.export_image(digest, &platforms)).await?;
                             destination.import_image(layout, daemon).await?.into()
                         }
                     };

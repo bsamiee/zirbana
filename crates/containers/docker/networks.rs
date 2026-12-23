@@ -12,7 +12,7 @@ use validated::Validated;
 use crate::client::Docker;
 use crate::containers::comparison::agrees;
 use crate::containers::{ContainerSpec, summary_id};
-use crate::errors::{Conflict, ConflictOwner, DockerError, found};
+use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
 use crate::projects::{Label, Namespace, Project, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -88,7 +88,7 @@ impl Docker {
                 (!id.is_empty()).ok_or_else(|| DockerError::missing(name))?;
                 checked(self.api().inspect_network(&id, None).await?)
             }
-            Err(source) => match found(self.api().inspect_network(name, None).await) {
+            Err(source) => match self.network(name).await {
                 Ok(Some(observed)) => checked(observed),
                 _ => Err(source.into()),
             },
@@ -109,7 +109,7 @@ impl Docker {
     pub(crate) async fn remove_network(&self, name: &str, id: &str) -> Result<(), DockerError> {
         let Some(members) = self.endpoints(id).await? else { return Ok(()) };
         let attached = members.into_iter().map(|container| Conflict { name: name.to_owned(), owner: ConflictOwner::ForeignEndpoint(container) }).collect();
-        NEVec::try_from_vec(attached).map_or(Ok(()), |attached| Err(DockerError::Conflict(attached)))?;
+        unclaimed(attached)?;
         found(self.api().remove_network(id).await).map(drop)
     }
 
@@ -136,7 +136,7 @@ impl Docker {
     }
 
     async fn endpoints(&self, network: &str) -> Result<Option<BTreeSet<String>>, DockerError> {
-        let Some(held) = found(self.api().inspect_network(network, None).await)? else { return Ok(None) };
+        let Some(held) = self.network(network).await? else { return Ok(None) };
         let id = held.id.filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing(network))?;
         let listed = self.containers(filters("network", vec![id])).await?;
         let members = listed.iter().map(|container| summary_id(container).map(str::to_owned));

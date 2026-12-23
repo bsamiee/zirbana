@@ -9,9 +9,11 @@ pub mod temporary;
 use core::fmt;
 use std::collections::HashMap;
 
+use bollard::container::StartContainerResult;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, Mount, MountType, RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountType,
+    RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{CreateContainerOptions, InspectImageOptions, ListContainersOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::TryStreamExt;
@@ -77,7 +79,7 @@ impl ContainerSpec {
         Ok(self.body.labels.iter().flatten().map(|(key, value)| (key.clone(), value.clone())).chain(self.project.labels()).chain(derived).collect())
     }
 
-    pub fn networks(&self) -> impl Iterator<Item = (&String, &EndpointSettings)> { self.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flatten()) }
+    pub(crate) fn networks(&self) -> impl Iterator<Item = (&String, &EndpointSettings)> { self.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flatten()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -119,6 +121,10 @@ impl Docker {
         }
     }
 
+    pub(crate) async fn launch(&self, id: &str) -> Result<StartContainerResult, DockerError> { Ok(self.api().start_container(id, None).await?) }
+
+    pub(crate) async fn update(&self, id: &str, body: ContainerUpdateBody) -> Result<(), DockerError> { Ok(self.api().update_container(id, body).await?) }
+
     pub async fn stop(&self, container: &str) -> Result<(), DockerError> { found(self.api().stop_container(container, None).await).map(drop) }
 
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
@@ -155,12 +161,14 @@ impl Docker {
     pub async fn remove_owned_container(&self, project: &Project, id: &str) -> Result<(), DockerError> {
         match self.container(id).await? {
             None => Ok(()),
-            Some(held) if held.id.as_deref() == Some(id) && project.owns(labels(&held)) && project.label(labels(&held), Label::Session).is_none() => {
-                self.stop_and_remove(id).await?;
-                self.container(id).await?.is_none().ok_or_else(|| DockerError::NotRemoved { subject: id.to_owned() })
-            }
+            Some(held) if held.id.as_deref() == Some(id) && project.owns(labels(&held)) && project.label(labels(&held), Label::Session).is_none() => self.remove_confirmed(id).await,
             Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Container(held.id) }.into()),
         }
+    }
+
+    pub(crate) async fn remove_confirmed(&self, id: &str) -> Result<(), DockerError> {
+        self.stop_and_remove(id).await?;
+        self.container(id).await?.is_none().ok_or_else(|| DockerError::NotRemoved { subject: id.to_owned() })
     }
 }
 
@@ -193,8 +201,9 @@ pub(crate) fn summary_id(held: &ContainerSummary) -> Result<&str, DockerError> {
 #[must_use]
 pub fn is_running(held: &ContainerInspectResponse) -> bool { held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true)) }
 
-#[must_use]
-pub fn is_active(held: &ContainerInspectResponse) -> bool { held.state.as_ref().is_some_and(|state| state.running == Some(true) || state.restarting == Some(true) || state.paused == Some(true)) }
+pub(crate) fn is_active(held: &ContainerInspectResponse) -> bool {
+    held.state.as_ref().is_some_and(|state| state.running == Some(true) || state.restarting == Some(true) || state.paused == Some(true))
+}
 
 #[must_use]
 pub fn is_completed(held: &ContainerInspectResponse) -> bool {

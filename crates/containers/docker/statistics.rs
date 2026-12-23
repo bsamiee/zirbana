@@ -3,7 +3,6 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
 
-use bollard::Docker;
 use bollard::models::{ContainerBlkioStatEntry, ContainerInspectResponse, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum};
 use bollard::query_parameters::StatsOptions;
 use futures::TryStreamExt;
@@ -12,10 +11,12 @@ use jiff::Timestamp;
 use serde::{Serialize, Serializer};
 use tokio::time::{Instant, timeout_at};
 
+use crate::client::Docker;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
-pub struct Observation {
+pub struct ContainerUsage {
     #[serde(serialize_with = "outcome")]
     pub container: Result<ContainerState, SampleError>,
     #[serde(serialize_with = "outcome")]
@@ -86,27 +87,30 @@ pub enum SampleError {
 
 // --- [SAMPLING]
 
-pub async fn observe(docker: &Docker, id: &str, deadline: Instant) -> Observation {
-    let now = Instant::now();
-    let sampling = now + deadline.saturating_duration_since(now) / 2;
-    let read = async |one_shot, limit| {
-        timeout_at(limit, docker.stats(id, Some(StatsOptions { stream: false, one_shot })).try_next())
-            .await
-            .map_err(SampleError::SampleDeadline)?
-            .map(Option::unwrap_or_default)
-            .map_err(SampleError::from)
-    };
-    let frame = read(false, sampling).await;
-    let container = timeout_at(deadline, docker.inspect_container(id, None)).await.map_err(SampleError::InspectionDeadline).and_then(|inspection| ContainerState::new(inspection?, Timestamp::now()));
-    let blank = matches!(&frame, Ok(frame) if instant(frame.read.as_deref()).is_ok_and(|time| time.is_none()));
-    let direct = OptionFuture::from((blank && !stopped(container.as_ref().ok()) && Instant::now() < deadline).then(|| read(true, deadline))).await;
-    let build = |sample| Measurements::new(sample, container.as_ref().ok());
-    let sample = match (direct, frame.and_then(build)) {
-        (Some(Ok(one_shot)), _) => build(one_shot),
-        (Some(Err(error)), Err(SampleError::NoSample)) => Err(error),
-        (_, sample) => sample,
-    };
-    Observation { container, sample }
+impl Docker {
+    pub async fn statistics(&self, id: &str, deadline: Instant) -> ContainerUsage {
+        let now = Instant::now();
+        let sampling = now + deadline.saturating_duration_since(now) / 2;
+        let read = async |one_shot, limit| {
+            timeout_at(limit, self.api().stats(id, Some(StatsOptions { stream: false, one_shot })).try_next())
+                .await
+                .map_err(SampleError::SampleDeadline)?
+                .map(Option::unwrap_or_default)
+                .map_err(SampleError::from)
+        };
+        let frame = read(false, sampling).await;
+        let container =
+            timeout_at(deadline, self.api().inspect_container(id, None)).await.map_err(SampleError::InspectionDeadline).and_then(|inspection| ContainerState::new(inspection?, Timestamp::now()));
+        let blank = matches!(&frame, Ok(frame) if instant(frame.read.as_deref()).is_ok_and(|time| time.is_none()));
+        let direct = OptionFuture::from((blank && !stopped(container.as_ref().ok()) && Instant::now() < deadline).then(|| read(true, deadline))).await;
+        let build = |sample| Measurements::new(sample, container.as_ref().ok());
+        let sample = match (direct, frame.and_then(build)) {
+            (Some(Ok(one_shot)), _) => build(one_shot),
+            (Some(Err(error)), Err(SampleError::NoSample)) => Err(error),
+            (_, sample) => sample,
+        };
+        ContainerUsage { container, sample }
+    }
 }
 
 impl ContainerState {
@@ -207,7 +211,7 @@ fn instant(text: Option<&str>) -> Result<Option<Timestamp>, SampleError> { Ok(te
 
 // --- [PRESENTATION]
 
-impl fmt::Display for Observation {
+impl fmt::Display for ContainerUsage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.container {
             Ok(held) => {

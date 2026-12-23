@@ -11,9 +11,9 @@ use crate::client::Docker;
 use crate::containers::comparison::{Difference, live_update};
 use crate::containers::health::probe_image;
 use crate::containers::{ContainerSpec, auto_removes, id_of, labels, name_of, owns_volume, ports, volume_mounts};
-use crate::errors::{Conflict, ConflictOwner, DockerError, found};
+use crate::errors::{Conflict, ConflictOwner, DockerError, unclaimed};
 use crate::networks;
-use crate::projects::replacement::{ServiceSet, Transactions};
+use crate::projects::replacement::Transactions;
 use crate::projects::{Label, Observation, Project};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -31,7 +31,7 @@ pub enum Change {
     RemoveNetwork { name: String, id: String },
     CreateVolume { name: String, body: Box<VolumeCreateRequest> },
     Create(Box<ContainerSpec>),
-    Replace(ServiceSet),
+    Replace { name: String, members: NEVec<Self> },
     Recreate { id: String, spec: Box<ContainerSpec>, reasons: NEVec<Difference> },
     Start { id: String, spec: Box<ContainerSpec>, update: Option<Box<ContainerUpdateBody>> },
     Update { name: String, id: String, body: Box<ContainerUpdateBody> },
@@ -41,22 +41,20 @@ pub enum Change {
 }
 
 impl Change {
-    #[must_use]
-    pub fn resource(&self) -> Resource {
+    pub(crate) fn resource(&self) -> Resource {
         match self {
             Self::CreateNetwork(request) => Resource::Network(request.name.clone()),
             Self::RemoveNetwork { name, .. } => Resource::Network(name.clone()),
             Self::CreateVolume { name, .. } => Resource::Volume(name.clone()),
-            Self::Replace(set) => Resource::Container(set.name().to_owned()),
             Self::Create(spec) | Self::Recreate { spec, .. } | Self::Start { spec, .. } | Self::Probe { spec, .. } => Resource::Container(spec.name.clone()),
-            Self::Update { name, .. } | Self::Unchanged { name } | Self::Remove { name, .. } => Resource::Container(name.clone()),
+            Self::Replace { name, .. } | Self::Update { name, .. } | Self::Unchanged { name } | Self::Remove { name, .. } => Resource::Container(name.clone()),
         }
     }
 
     #[must_use]
     pub fn members(&self) -> &[Self] {
         match self {
-            Self::Replace(set) => set.members(),
+            Self::Replace { members, .. } => members.as_ref(),
             other => slice::from_ref(other),
         }
     }
@@ -95,8 +93,7 @@ pub struct Plan {
 impl Plan {
     pub fn new(project: &Project, containers: &[ContainerSpec], sets: &[NEVec<ContainerSpec>], observed: &Observation) -> Result<Self, DockerError> {
         let index = Index::new(project, containers.iter().chain(sets.iter().flatten()).collect(), observed);
-        let conflicts = index.conflicts();
-        NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts)))?;
+        unclaimed(index.conflicts())?;
         let mut changes = Vec::new();
         let mut previous = BTreeMap::new();
         for spec in containers {
@@ -174,7 +171,7 @@ impl<'plan> Index<'plan> {
         };
         index.networks = observed.networks.iter().filter(|held| !index.is_foreign_network(held.labels.as_ref())).filter_map(|held| Some((held.name.as_deref()?, held))).collect();
         index.ours = observed.containers.iter().filter(|held| !index.is_foreign(labels(held))).filter_map(|held| Some((name_of(held)?, held))).collect();
-        index.transactions = Transactions::read(project, index.ours.iter().map(|(&address, held)| (address, labels(held))));
+        index.transactions = Transactions::read(project, index.ours.iter().map(|(&address, held)| (address, held.id.as_deref(), labels(held))));
         index
     }
 
@@ -263,9 +260,9 @@ impl<'plan> Index<'plan> {
     }
 
     fn set(&self, specs: &NEVec<&ContainerSpec>) -> Result<Change, DockerError> {
-        let name = &specs.first().name;
-        let members = NEVec::try_from_vec(self.actions(specs, true)?).ok_or_else(|| DockerError::missing(name))?;
-        Ok(Change::Replace(ServiceSet::new(self.project, name, members)))
+        let name = specs.first().name.clone();
+        let members = NEVec::try_from_vec(self.actions(specs, true)?).ok_or_else(|| DockerError::missing(&name))?;
+        Ok(Change::Replace { name, members })
     }
 
     fn is_separate(&self, held: &ContainerInspectResponse) -> bool {
@@ -283,19 +280,18 @@ impl<'plan> Index<'plan> {
             .collect()
     }
 
-    fn departing(&self, changes: &[Change], orphans: &[Change]) -> BTreeMap<&'plan str, String> {
-        let id_at = |address: &str| self.ours.get(address).and_then(|held| held.id.as_deref());
+    fn departing(&self, changes: &[Change], orphans: &[Change]) -> BTreeMap<String, String> {
         let retired = orphans.iter().filter_map(|change| match change {
-            Change::Remove { name, .. } => Some((id_at(name)?, name.clone())),
+            Change::Remove { name, id } => Some((id.clone(), name.clone())),
             _ => None,
         });
         let replaced = changes.iter().flat_map(|change| {
             change.members().iter().filter_map(move |member| match (member, change.resource()) {
-                (Change::Recreate { id, .. }, Resource::Container(name)) => Some((self.observed.containers.iter().find_map(|held| held.id.as_deref().filter(|held| held == id))?, name)),
+                (Change::Recreate { id, .. }, Resource::Container(name)) => Some((id.clone(), name)),
                 _ => None,
             })
         });
-        let settled = self.names.iter().flat_map(|name| self.transactions.replaced(name).map(move |address| (address, *name))).filter_map(|(address, name)| Some((id_at(address)?, name.to_owned())));
+        let settled = self.names.iter().flat_map(|&name| self.transactions.replaced(name).map(|id| (id.to_owned(), name.to_owned())));
         retired.chain(replaced).chain(settled).collect()
     }
 
@@ -328,7 +324,7 @@ impl<'plan> Index<'plan> {
             .collect()
     }
 
-    fn port_holders(&self, changes: &[Change], departing: &BTreeMap<&str, String>) -> BTreeMap<String, BTreeSet<String>> {
+    fn port_holders(&self, changes: &[Change], departing: &BTreeMap<String, String>) -> BTreeMap<String, BTreeSet<String>> {
         let bound = |held: &'plan ContainerInspectResponse| -> [Option<&'plan PortMap>; 2] {
             [held.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()), held.host_config.as_ref().and_then(|config| config.port_bindings.as_ref())]
         };
@@ -362,7 +358,7 @@ impl<'plan> Index<'plan> {
 impl Docker {
     pub async fn plan_container(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<Change, DockerError> {
         spec.project.matches(labels(held)).ok_or_else(|| Conflict { name: spec.name.clone(), owner: ConflictOwner::Container(held.id.clone()) })?;
-        let networks = future::join_all(spec.networks().map(async |(name, _)| match found(self.api().inspect_network(name, None).await)? {
+        let networks = future::join_all(spec.networks().map(async |(name, _)| match self.network(name).await? {
             Some(network) if spec.project.shares(network.labels.as_ref()) => Ok(Some((name.as_str(), network.id.ok_or_else(|| DockerError::missing(name))?))),
             Some(network) => Err(DockerError::from(Conflict { name: name.clone(), owner: ConflictOwner::Network(network.id) })),
             None => Ok(None),

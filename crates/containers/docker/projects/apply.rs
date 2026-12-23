@@ -37,16 +37,16 @@ impl Docker {
                 Ok(self.ensure_volume(&project.namespace, *body).await.map(drop)?)
             }
             Change::Create(spec) => self.install(&spec).await,
-            Change::Replace(set) => Box::pin(set.apply(self)).await,
+            Change::Replace { name, members } => Box::pin(self.replace_set(project, &name, members)).await,
             Change::Recreate { id, spec, .. } => Box::pin(self.recreate(&spec, &id, retention)).await,
             Change::Start { id, spec, update } => {
                 if let Some(body) = update {
-                    self.api().update_container(&id, *body).await.map_err(DockerError::from)?;
+                    self.update(&id, *body).await?;
                 }
                 self.upload(&id, &spec.uploads).await?;
                 self.start(&spec, &id).await
             }
-            Change::Update { id, body, .. } => Ok(self.api().update_container(&id, *body).await.map_err(DockerError::from)?),
+            Change::Update { id, body, .. } => Ok(self.update(&id, *body).await?),
             Change::Probe { id, spec } => self.wait_ready(&spec, &id).await,
             Change::Unchanged { .. } => Ok(()),
             Change::Remove { id, .. } => Ok(self.stop_and_remove(&id).await?),

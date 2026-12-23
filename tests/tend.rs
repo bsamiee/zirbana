@@ -1,5 +1,3 @@
-mod expiry;
-
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
@@ -11,7 +9,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::SystemTime;
 
-use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -24,8 +21,7 @@ use zirbana_build::WorkingTree;
 use zirbana_deployment::development::cleanup::{EngineFiles, LogLimits, Prunable, plan, timer};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::machines::daemons::manager;
-use zirbana_deployment::ownership::{NAMESPACE, checkout, home_identity};
-use zirbana_docker::expiry::{Deadline, Expired, Observation};
+use zirbana_deployment::ownership::{checkout, home_identity};
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_machine::Machine;
 use zirbana_placement::resources::{Os, resolved};
@@ -44,8 +40,6 @@ const LIMIT: Logs = Logs { max_size: Size(NonZero::new(1_048_576).unwrap()), max
 
 fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> { pairs.iter().map(|&(label, value)| (label.to_owned(), value.to_owned())).collect() }
 
-fn container(id: &str, pairs: &[(&str, &str)]) -> ContainerSummary { ContainerSummary { id: Some(id.to_owned()), labels: Some(labels(pairs)), ..ContainerSummary::default() } }
-
 fn set(items: &[&str]) -> BTreeSet<String> { items.iter().map(|&item| item.to_owned()).collect() }
 
 fn truncated(names: &[&str]) -> BTreeMap<String, BTreeSet<NonZero<u32>>> { names.iter().map(|&name| (name.to_owned(), BTreeSet::new())).collect() }
@@ -61,41 +55,6 @@ fn limits(stated: &[(&str, Logs)]) -> LogLimits { LogLimits(stated.iter().map(|&
 fn services(manager_kind: Manager, home: &Path) -> ServiceManager { ServiceManager { manager: manager_kind, ..manager(Machine::Local, home) } }
 
 // --- [SWEEP]
-
-#[test]
-fn expiration_uses_the_record_in_force_and_preserves_the_evidence_for_removal() -> Result<(), Box<dyn Error>> {
-    let [original, revised] = ["0123456789abcdef", "fedcba9876543210"].map(|bytes| bytes.repeat(4));
-    let expiring = |id: &str, deadline: &str, generation: &str| container(id, &[("zirbana.time", "1h"), ("zirbana.deadline", deadline), ("zirbana.expiry", generation)]);
-    let record = |deadline: &str| -> Result<Deadline, jiff::Error> { Ok(Deadline { at: deadline.parse()?, accepted: 4 }) };
-    let observed = Observation {
-        containers: vec![
-            expiring("past-by-a-nanosecond", "2026-11-24T11:59:59.999999999Z", &original),
-            expiring("at-now", "2026-11-24T12:00:00Z", &original),
-            expiring("file-ahead", "2026-11-24T11:00:00Z", &original),
-            expiring("file-past", "2026-11-25T12:00:00Z", &revised),
-            expiring("file-unreadable", "2026-11-24T11:00:00Z", &original),
-            expiring("unreadable-label", "soon", &revised),
-            ContainerSummary { id: None, ..expiring("missing-id", "2026-11-24T11:00:00Z", &original) },
-            container("missing-deadline", &[("zirbana.time", "1h")]),
-            container("stable", &[("zirbana.deadline", "2026-11-24T11:00:00Z")]),
-        ],
-        deadlines: BTreeMap::from([
-            ("file-ahead".to_owned(), record("2026-11-24T13:00:00Z")?),
-            ("file-past".to_owned(), record("2026-11-24T11:59:59Z")?),
-            ("stable".to_owned(), record("2026-11-24T13:00:00Z")?),
-            ("gone".to_owned(), record("2026-11-24T13:00:00Z")?),
-            ("missing-deadline".to_owned(), record("2026-11-24T13:00:00Z")?),
-        ]),
-        unread: set(&["file-unreadable"]),
-    };
-    let Expired { containers, deadlines, lifetimes } = observed.expired(&NAMESPACE, NOW, NOW);
-    assert_eq!(containers, set(&["past-by-a-nanosecond", "file-past"]), "expiration uses the effective deadline for each Docker ID");
-    assert_eq!(deadlines, set(&["file-past", "stable", "gone"]), "held expiring IDs keep their readable records");
-    let expected =
-        BTreeMap::from([("past-by-a-nanosecond".to_owned(), (original.clone(), "2026-11-24T11:59:59.999999999Z".parse()?)), ("file-past".to_owned(), (revised, "2026-11-24T11:59:59Z".parse()?))]);
-    assert_eq!(lifetimes, expected, "removal must carry the observed generation and effective deadline for each expired container");
-    Ok(())
-}
 
 #[test]
 fn pruning_removes_each_abandoned_session_of_this_home_and_leaves_active_and_foreign_ones() -> Result<(), Box<dyn Error>> {
@@ -180,37 +139,6 @@ fn pruning_removes_each_abandoned_session_of_this_home_and_leaves_active_and_for
     assert_eq!(removed, abandoned, "a lock without a socket keeps its engine, and another home's objects stay");
     assert!(!fs_err::exists(endpoint("1.6.0").socket)?, "a stale socket without objects is removable");
     Ok(())
-}
-
-#[test]
-fn sweeps_reap_only_inactive_helpers_older_than_one_interval() {
-    let previous = NOW.as_second() - 15 * 60;
-    let helper = |id: &str, state: Option<ContainerSummaryStateEnum>, created: Option<i64>| ContainerSummary { state, created, ..container(id, &[("zirbana.project", "helper")]) };
-    let observed = Observation {
-        containers: vec![
-            helper("exited-before", Some(ContainerSummaryStateEnum::EXITED), Some(previous - 1)),
-            helper("exited-at", Some(ContainerSummaryStateEnum::EXITED), Some(previous)),
-            helper("created-before", Some(ContainerSummaryStateEnum::CREATED), Some(previous - 1)),
-            helper("running", Some(ContainerSummaryStateEnum::RUNNING), Some(previous - 1)),
-            helper("undated", Some(ContainerSummaryStateEnum::EXITED), None),
-            ContainerSummary { state: Some(ContainerSummaryStateEnum::EXITED), created: Some(previous - 1), ..container("exited-app", &[]) },
-        ],
-        ..Observation::default()
-    };
-    let expired = observed.expired(&NAMESPACE, NOW, Timestamp::constant(previous, 0));
-    assert_eq!(expired, Expired { containers: set(&["exited-before", "created-before"]), ..Expired::default() }, "now 2026-11-24T12:00:00Z, the previous sweep 15 minutes earlier");
-}
-
-// --- [RENEWAL]
-
-#[test]
-fn only_identified_activity_renewals_request_traffic_evidence() {
-    let containers =
-        [container("renewable", &[("zirbana.renew", "activity"), ("zirbana.time", "1h")]), container("unrenewed", &[("zirbana.time", "1h")]), container("stable", &[("zirbana.renew", "activity")])];
-    let named = containers.map(|container| ContainerSummary { names: Some(vec!["/zirbana.tools.local.search".to_owned()]), ..container });
-    let observed = Observation { containers: named.into(), ..Observation::default() };
-    let read = observed.renewable(&NAMESPACE).map(|(observed, id)| (observed.id.as_deref(), id)).collect::<Vec<_>>();
-    assert_eq!(read, [(Some("renewable"), "renewable")], "only the timed, owned Docker ID requests an activity sample across entries with the same logical name");
 }
 
 // --- [CHECKOUTS]

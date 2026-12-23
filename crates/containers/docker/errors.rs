@@ -1,5 +1,4 @@
 use core::fmt;
-use core::net::AddrParseError;
 use core::num::NonZero;
 use std::error::Report;
 use std::io;
@@ -32,26 +31,21 @@ pub enum ConflictOwner {
     ForeignEndpoint(String),
     ForeignNetwork { container: String },
     Volume,
-    VolumeUser(String),
     Replacement,
 }
 
 impl fmt::Display for Conflict {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { name, owner } = self;
-        let holder = match owner {
-            ConflictOwner::Container(id) => ("container", id.as_deref()),
-            ConflictOwner::Network(id) => ("network", id.as_deref()),
-            _ => ("volume", None),
-        };
+        let mut outside =
+            |kind: &str, id: Option<&String>| write!(out, "the name `{name}` belongs to a {kind}{} outside this project: remove or rename it", id.map_or_default(|id| format!(" `{id}`")));
         match owner {
-            ConflictOwner::Container(_) | ConflictOwner::Network(_) | ConflictOwner::Volume => {
-                write!(out, "the name `{name}` belongs to a {}{} outside this project: remove or rename it", holder.0, holder.1.map_or_default(|id| format!(" `{id}`")))
-            }
+            ConflictOwner::Container(id) => outside("container", id.as_ref()),
+            ConflictOwner::Network(id) => outside("network", id.as_ref()),
+            ConflictOwner::Volume => outside("volume", None),
             ConflictOwner::NetworkSettings(settings) => write!(out, "network `{name}` differs in {}", settings.iter().format(", ")),
             ConflictOwner::ForeignEndpoint(id) => write!(out, "network `{name}` has an endpoint of container `{id}` outside this change"),
             ConflictOwner::ForeignNetwork { container } => write!(out, "container `{container}` is attached to network `{name}`, which this project does not own"),
-            ConflictOwner::VolumeUser(id) => write!(out, "volume `{name}` is attached to container `{id}`"),
             ConflictOwner::Replacement => write!(out, "an interrupted replacement of `{name}` holds containers no recovery explains"),
         }
     }
@@ -77,8 +71,8 @@ pub enum DockerError {
     TimedOut { subject: String, source: tokio::time::error::Elapsed },
     #[error("Docker reported no value for `{subject}`")]
     Missing { subject: String },
-    #[error("Docker reported an invalid address for `{subject}`")]
-    Address { subject: String, source: AddrParseError },
+    #[error("Docker reported a malformed {subject}")]
+    Malformed { subject: String, source: Box<dyn core::error::Error + Send + Sync> },
     #[error("`{subject}` holds JSON of another shape")]
     Decode { subject: String, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("could not encode a container configuration as JSON")]
@@ -95,8 +89,8 @@ pub enum DockerError {
     NotReady { name: String, reason: NotReady },
     #[error("`{command}` in container `{container}` exited {status}{}", fmt::from_fn(|out| if stderr.is_empty() { Ok(()) } else { write!(out, ": {stderr}") }))]
     Exited { container: String, command: String, status: i64, stderr: String },
-    #[error("Docker could not wait for container `{container}`")]
-    Wait { container: String, source: Error },
+    #[error("Docker could not {operation} `{subject}`")]
+    Operation { operation: &'static str, subject: String, source: Error },
     #[error("output of container `{container}` exceeded {limit} bytes")]
     OutputLimit { container: String, limit: usize },
     #[error("`{path}` names no file inside a container")]
@@ -109,22 +103,12 @@ pub enum DockerError {
     SharedUpload { name: String, path: String },
     #[error("network namespace of container `{container}` is shared, so its connections are not its own")]
     SharedNetwork { container: String },
-    #[error("container `{container}` reported a TCP socket table of another form")]
-    SocketTable { container: String },
-    #[error("the deadline of container `{container}` moved to {at}")]
-    Renewed { container: String, at: jiff::Timestamp },
     #[error("a deadline falls outside the range of a timestamp")]
     Deadline(#[from] jiff::Error),
-    #[error("Docker could not pull `{image}`")]
-    Pull { image: String, source: Error },
-    #[error("Docker could not push `{image}`")]
-    Push { image: String, source: Error },
     #[error("`{image}` is not the image {digest}")]
     ImageChanged { image: String, digest: Digest },
     #[error("Docker has no runnable image {digest}")]
     ImageMissing { digest: Digest },
-    #[error("Docker could not transfer image {digest}")]
-    Transfer { digest: Digest, source: Error },
     #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
     Cleanup {
         #[source]
@@ -142,6 +126,16 @@ pub enum DockerError {
 
 impl DockerError {
     pub(crate) fn missing(subject: impl Into<String>) -> Self { Self::Missing { subject: subject.into() } }
+
+    pub(crate) fn malformed(subject: impl Into<String>, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Self { Self::Malformed { subject: subject.into(), source: source.into() } }
+
+    pub(crate) fn operation(operation: &'static str, subject: impl fmt::Display) -> impl FnOnce(Error) -> Self {
+        let subject = subject.to_string();
+        move |source| match Self::from(source) {
+            Self::Engine(source) => Self::Operation { operation, subject, source },
+            other => other,
+        }
+    }
 
     pub(crate) fn cleaned<T>(result: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
         match (result, cleanup) {
@@ -182,6 +176,8 @@ pub(crate) fn found<T>(answer: Result<T, Error>) -> Result<Option<T>, DockerErro
 }
 
 pub(crate) fn all(failures: Vec<DockerError>) -> Result<(), NEVec<DockerError>> { NEVec::try_from_vec(failures).map_or(Ok(()), Err) }
+
+pub(crate) fn unclaimed(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, DockerError> {
     serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|source| DockerError::Decode { subject: subject.to_owned(), source })

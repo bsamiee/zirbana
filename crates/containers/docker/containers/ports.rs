@@ -32,7 +32,7 @@ fn fixed_ports(ports: Option<&PortMap>) -> impl Iterator<Item = (PortSummaryType
 pub(crate) fn conflict(left: Option<&PortMap>, right: Option<&PortMap>) -> bool {
     fixed_ports(left).any(|(left_protocol, left_port, left_host)| {
         fixed_ports(right)
-            .any(|(right_protocol, right_port, right_host)| left_protocol == right_protocol && left_port == right_port && left_host.zip(right_host).is_none_or(|(ports, conflicts)| ports == conflicts))
+            .any(|(right_protocol, right_port, right_host)| left_protocol == right_protocol && left_port == right_port && left_host.zip(right_host).is_none_or(|(one, other)| one == other))
     })
 }
 
@@ -70,9 +70,9 @@ impl Docker {
         const SYSTEM: ExplicitSystemInfo = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 0, page_size: 0, is_little_endian: cfg!(target_endian = "little") };
         let command = ["cat", "/proc/net/tcp", "/proc/net/tcp6"].map(str::to_owned).into();
         let output = self.output(container, ExecConfig { cmd: Some(command), ..ExecConfig::default() }).await?;
-        let invalid = || DockerError::SocketTable { container: container.to_owned() };
-        let tables = str::from_utf8(&output).map_err(|_| invalid())?.split(HEADING).skip(1);
-        let sockets = tables.map(|table| TcpNetEntries::from_buf_read(table.as_bytes(), &SYSTEM)).collect::<Result<Vec<_>, _>>().map_err(|_| invalid())?;
+        let subject = || format!("TCP socket table of container {container}");
+        let tables = str::from_utf8(&output).map_err(|source| DockerError::malformed(subject(), source))?.split(HEADING).skip(1);
+        let sockets = tables.map(|table| TcpNetEntries::from_buf_read(table.as_bytes(), &SYSTEM)).collect::<Result<Vec<_>, _>>().map_err(|source| DockerError::malformed(subject(), source))?;
         let established = sockets.into_iter().flat_map(|TcpNetEntries(entries)| entries).filter(|socket| socket.state == TcpState::Established);
         Ok(established.map(|socket| SocketAddr::new(socket.remote_address.ip().to_canonical(), socket.remote_address.port())).collect())
     }

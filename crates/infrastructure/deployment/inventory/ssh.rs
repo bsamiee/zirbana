@@ -290,7 +290,7 @@ async fn collect(
             }
         };
         let accelerators = OptionFuture::from((!workloads.0.is_empty()).then(async || {
-            let observed = zirbana_docker::devices::Accelerators::observe(engine.api(), &host, info.discovered_devices.as_deref(), bound, |container| workloads.predecessor(project, container)).await;
+            let observed = zirbana_docker::devices::Accelerators::observe(engine, &host, info.discovered_devices.as_deref(), bound, |container| workloads.predecessor(project, container)).await;
             match observed {
                 Ok(inventory) => Accelerators::Available { assignable: inventory.available(&workloads.requests()), inventory },
                 Err(error) => Accelerators::Unavailable { error: Report::new(error).to_string() },

@@ -31,7 +31,7 @@ ssh = ["dep:zirbana-ssh"]
 [dependencies]
 backon.workspace = true
 bollard.workspace = true
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true

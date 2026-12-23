@@ -163,8 +163,8 @@ fn actions(acquisitions: &[PinnedImage], Plan { create, levels, remove, .. }: &P
     let row = |kind, name, change| Effect { kind, name, change };
     let changes = create.iter().chain(levels.iter().flatten()).chain(remove).map(|change| {
         let (kind, name, act) = match change {
-            Change::Replace(group) if group.members().iter().all(|unit| matches!(unit, Change::Create(_))) => (Resource::Service, group.name(), Action::Create),
-            Change::Replace(group) => (Resource::Service, group.name(), Action::Replace),
+            Change::Replace { name, members } if members.iter().all(|unit| matches!(unit, Change::Create(_))) => (Resource::Service, name.as_str(), Action::Create),
+            Change::Replace { name, .. } => (Resource::Service, name.as_str(), Action::Replace),
             Change::CreateNetwork(network) => (Resource::Network, network.name.as_str(), Action::Create),
             Change::RemoveNetwork { name, .. } => (Resource::Network, name.as_str(), Action::Remove),
             Change::CreateVolume { name, .. } => (Resource::Volume, name.as_str(), Action::Create),

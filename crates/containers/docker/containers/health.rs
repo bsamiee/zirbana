@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerState, ExecConfig, HealthConfig, HealthStatusEnum, HostConfig, HostConfigLogConfig};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerState, ExecConfig, HealthConfig, HealthStatusEnum, HostConfig};
 use bollard::query_parameters::EventsOptions;
 use futures::{StreamExt, future, stream};
 use itertools::Itertools;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
@@ -22,8 +22,9 @@ use zirbana_registry::{PinnedImage, RegistryError};
 use crate::client::{Docker, Host};
 use crate::containers::exec::Limits;
 use crate::containers::temporary::Temporary;
-use crate::containers::{ContainerSpec, id_of, labels, name_of};
+use crate::containers::{ContainerSpec, id_of, is_running, labels, name_of};
 use crate::errors::{DockerError, decode};
+use crate::expiry::helper_labels;
 use crate::projects::{Label, Namespace, Project};
 
 static_toml::static_toml! {
@@ -53,8 +54,7 @@ impl Probe {
 }
 
 impl Check {
-    #[must_use]
-    pub fn command(&self, address: IpAddr, left: Duration) -> NEVec<String> {
+    fn command(&self, address: IpAddr, left: Duration) -> NEVec<String> {
         let limit = seconds(left);
         let words = |program: &str, arguments: &[&str]| NEVec::from((program.to_owned(), arguments.iter().copied().map(str::to_owned).collect()));
         match self {
@@ -99,25 +99,18 @@ impl fmt::Display for NotReady {
 pub fn probe_image() -> Result<PinnedImage, RegistryError> { PinnedImage::parse(IMAGES.curl) }
 
 fn helper(namespace: &Namespace, network: String, left: Duration) -> Result<ContainerCreateBody, DockerError> {
-    let deadline = Timestamp::now().checked_add(SignedDuration::try_from(left)?)?;
-    let mut labels = Project::helper(namespace.clone()).labels();
-    labels.insert(namespace.key(Label::Deadline), deadline.to_string());
     Ok(ContainerCreateBody {
         image: Some(IMAGES.curl.to_owned()),
         entrypoint: Some(vec!["sleep".to_owned()]),
         cmd: Some(vec![seconds(left)]),
-        healthcheck: Some(unchecked()),
-        labels: Some(labels),
-        host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(network), log_config: Some(unlogged()), ..HostConfig::default() }),
+        labels: Some(helper_labels(namespace, left)?),
+        host_config: Some(HostConfig { auto_remove: Some(true), network_mode: Some(network), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     })
 }
 
 #[must_use]
 pub fn unchecked() -> HealthConfig { HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() } }
-
-#[must_use]
-pub fn unlogged() -> HostConfigLogConfig { HostConfigLogConfig { typ: Some("none".to_owned()), config: None } }
 
 fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
 
@@ -136,7 +129,7 @@ impl Docker {
         }
         let helper = Temporary::create(self, helper(&project.namespace, project.network().name, window.saturating_mul(2))?, None).await?;
         let outcome = async {
-            self.api().start_container(helper.id(), None).await?;
+            self.launch(helper.id()).await?;
             Ok::<_, DockerError>(self.reachable_from(helper.id(), endpoints, bound, window).await)
         }
         .await;
@@ -172,12 +165,8 @@ impl Docker {
 
     pub(crate) async fn wait_probe(&self, project: &Project, name: &str, container: &str, probe: &Probe) -> Result<(), NEVec<DockerError>> {
         let mut waiting = Waiting { docker: self, namespace: &project.namespace, name, probe, ends: Instant::now() + probe.within, helper: None, last: NotReady::Unprobed };
-        let outcome = waiting.run(container).await;
-        let closed = match waiting.helper {
-            Some(helper) => helper.close().await,
-            None => Ok(()),
-        };
-        Validated::from(outcome).map2(Validated::from(closed), |(), ()| ()).ok()
+        let outcome = Box::pin(waiting.run(container)).await;
+        Validated::from(outcome).map2(Validated::from(waiting.close_helper().await), |(), ()| ()).ok()
     }
 }
 
@@ -216,11 +205,7 @@ impl Waiting<'_> {
                         }
                         if self.passes(&id, &held).await? {
                             let current = self.inspect(&id).await?;
-                            let same_run = current
-                                .state
-                                .as_ref()
-                                .is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true) && &state.started_at == started_at);
-                            if !same_run {
+                            if !(is_running(&current) && current.state.as_ref().is_some_and(|state| &state.started_at == started_at)) {
                                 held = current;
                                 continue;
                             }
@@ -232,8 +217,7 @@ impl Waiting<'_> {
                     }
                     Some(ContainerState { oom_killed: Some(true), .. }) => return Err(self.failed(NotReady::OutOfMemory)),
                     Some(ContainerState { exit_code: Some(status), .. }) => {
-                        let output = self.docker.tail_logs(&id, 8, 8192, retry).await.ok().filter(|text| !text.is_empty());
-                        return Err(self.failed(NotReady::Failed { command: process(&held), status: *status, output }));
+                        return Err(self.exited(&id, process(&held), *status, retry).await);
                     }
                     _ => return Err(self.failed(NotReady::Exited)),
                 }
@@ -253,14 +237,16 @@ impl Waiting<'_> {
         match (outcome, restarted) {
             (Ok(outcome), _) => outcome,
             (Err(_), None) => Err(self.failed(self.last.clone())),
-            (Err(_), Some((command, status))) => {
-                let output = self.docker.tail_logs(&id, 8, 8192, retry).await.ok().filter(|text| !text.is_empty());
-                Err(self.failed(NotReady::Failed { command, status, output }))
-            }
+            (Err(_), Some((command, status))) => Err(self.exited(&id, command, status, retry).await),
         }
     }
 
     fn failed(&self, reason: NotReady) -> DockerError { DockerError::NotReady { name: self.name.to_owned(), reason } }
+
+    async fn exited(&self, id: &str, command: String, status: i64, within: Duration) -> DockerError {
+        let output = self.docker.tail_logs(id, 8, 8192, within).await.ok().filter(|text| !text.is_empty());
+        self.failed(NotReady::Failed { command, status, output })
+    }
 
     async fn inspect(&self, container: &str) -> Result<ContainerInspectResponse, DockerError> { self.docker.container(container).await?.ok_or_else(|| self.failed(NotReady::Exited)) }
 
@@ -342,7 +328,7 @@ fn address(held: &ContainerInspectResponse) -> Result<Option<IpAddr>, DockerErro
     }
     let networks = held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::values));
     let stated = networks.clone().filter_map(|endpoint| endpoint.ip_address.as_deref()).chain(networks.filter_map(|endpoint| endpoint.global_ipv6_address.as_deref())).find(|text| !text.is_empty());
-    stated.map(|text| text.parse().map_err(|source| DockerError::Address { subject: format!("container {}", name_of(held).unwrap_or_default()), source })).transpose()
+    stated.map(|text| text.parse().map_err(|source| DockerError::malformed(format!("address of container {}", name_of(held).unwrap_or_default()), source))).transpose()
 }
 
 async fn run(docker: &Docker, container: &str, words: &NEVec<String>, within: Duration) -> Result<Option<(i64, String)>, DockerError> {
@@ -364,7 +350,7 @@ async fn publishes(id: &str, held: &ContainerInspectResponse, ends: Instant) -> 
     let answers = bindings.map(async |binding| {
         let Some(port) = binding.and_then(|binding| binding.host_port.as_deref()).and_then(|port| port.parse::<NonZero<u16>>().ok()) else { return Ok(false) };
         let stated = binding.and_then(|binding| binding.host_ip.as_deref()).filter(|ip| !ip.is_empty());
-        let address = stated.map(str::parse::<IpAddr>).transpose().map_err(|source| DockerError::Address { subject: format!("published port {port} of container {id}"), source })?;
+        let address = stated.map(str::parse::<IpAddr>).transpose().map_err(|source| DockerError::malformed(format!("address of port {port} of container {id}"), source))?;
         let address = match address {
             Some(IpAddr::V6(address)) if address.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
             Some(address) if !address.is_unspecified() => address,

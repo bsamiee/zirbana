@@ -2,12 +2,13 @@ use core::pin::pin;
 
 use bollard::container::AttachContainerResults;
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfigLogConfig};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
 use tokio::time::timeout;
 
 use crate::client::{Docker, joined};
 use crate::containers::exec::{Exit, Limits, Output, collect};
+use crate::containers::health::unchecked;
 use crate::errors::DockerError;
 use crate::projects::warn;
 
@@ -22,6 +23,8 @@ pub struct Temporary {
 
 impl Temporary {
     pub async fn create(docker: &Docker, body: ContainerCreateBody, platform: Option<String>) -> Result<Self, DockerError> {
+        let mut body = ContainerCreateBody { healthcheck: body.healthcheck.or_else(|| Some(unchecked())), ..body };
+        body.host_config.get_or_insert_default().log_config.get_or_insert_with(|| HostConfigLogConfig { typ: Some("none".to_owned()), config: None });
         let docker = docker.clone();
         let creating = tokio::spawn(async move {
             let options = CreateContainerOptions { platform: platform.unwrap_or_default(), ..CreateContainerOptions::default() };
@@ -40,14 +43,14 @@ impl Temporary {
         timeout(limits.within, async {
             let options = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
             let AttachContainerResults { output, input: _ } = self.docker.api().attach_container(id, Some(options)).await?;
-            let mut start = pin!(async { self.docker.api().start_container(id, None).await.map_err(DockerError::from) });
+            let mut start = pin!(self.docker.launch(id));
             let mut reading = pin!(collect(output, id, limits.bytes));
             let captured = tokio::select! {
                 settled = &mut start => { settled?; reading.await? }
                 captured = &mut reading => { let captured = captured?; start.await?; captured }
             };
             match self.docker.wait_exit(id, None).await? {
-                Exit { status, message: Some(error) } => Err(DockerError::Wait { container: id.to_owned(), source: Error::DockerContainerWaitError { error, code: status } }),
+                Exit { status, message: Some(error) } => Err(DockerError::operation("wait for container", id)(Error::DockerContainerWaitError { error, code: status })),
                 Exit { status, .. } => Ok(Output { status, ..captured }),
             }
         })

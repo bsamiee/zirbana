@@ -11,11 +11,11 @@ use opentelemetry_semantic_conventions::metric::{
 };
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 
-use crate::statistics::{ContainerState, Measurements, Observation, device};
+use crate::statistics::{ContainerState, ContainerUsage, Measurements, device};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Observation {
+impl ContainerUsage {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
         let container = self.container.as_ref().ok();
         container.into_iter().flat_map(ContainerState::metrics).chain(self.sample.iter().flatten().flat_map(move |sample| sample.metrics(container)))

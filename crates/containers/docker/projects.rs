@@ -136,7 +136,7 @@ impl Project {
         }
     }
 
-    pub fn label<'held, S>(&self, labels: Option<&'held HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&'held str>
+    pub(crate) fn label<'held, S>(&self, labels: Option<&'held HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&'held str>
     where S: BuildHasher {
         self.namespace.value(labels, label)
     }

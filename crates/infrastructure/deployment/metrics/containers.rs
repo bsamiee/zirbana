@@ -12,7 +12,7 @@ use serde::{Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 use zirbana::reference::ProcessReference;
 use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::statistics::{Observation, observe};
+use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Member};
@@ -50,7 +50,7 @@ pub(super) struct ContainerSample {
     redis: Option<Box<ValkeySample>>,
     pooler: Option<Box<PoolerSample>>,
     #[serde(flatten)]
-    status: Observation,
+    status: ContainerUsage,
 }
 
 #[serde_as]
@@ -138,7 +138,7 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     let pooler = OptionFuture::from(
         pool.filter(|_| running).map(async |(_, stored)| sampling.within("sample PgBouncer", pool_sample(docker, stored)).await.map(Box::new).map_err(|error| failure("PgBouncer", error))),
     );
-    let (status, server, pooler) = tokio::join!(observe(docker.api(), id, sampling.deadline()), server, pooler);
+    let (status, server, pooler) = tokio::join!(docker.statistics(id, sampling.deadline()), server, pooler);
     let (server, pooler) = (server.transpose(), pooler.transpose());
     let mut failures = Vec::new();
     let mut answered = |failed| failures.push(failed);

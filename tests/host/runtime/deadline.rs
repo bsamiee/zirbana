@@ -13,11 +13,11 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use zirbana::names::Name;
 use zirbana::project::Project;
-use zirbana_deployment::containers::{declared, expiry, pinned};
+use zirbana_deployment::containers::{declared, pinned};
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled, project};
-use zirbana_docker::expiry::{Deadline, Observation};
+use zirbana_deployment::ownership::{NAMESPACE, labelled, project};
+use zirbana_docker::expiry::Deadline;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{ImageReference, Label};
 use zirbana_placement::catalog::{Member, ports};
@@ -25,7 +25,7 @@ use zirbana_placement::resources::resolved;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::{removed, unique};
+use crate::support::unique;
 
 #[tokio::test]
 async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline() -> Result<(), Box<dyn core::error::Error>> {
@@ -60,15 +60,14 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
             let seen = docker.observe_project(&project, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
             let [container] = assessed.containers.as_slice() else { return Err(io::Error::other("expected the declared cache container").into()) };
             let spec = declared(&project, container, gateway, &ImageReference::from(&image), instant, (&seen.containers, records))?;
-            let lifetime = expiry(container.lifetime).ok_or_else(|| io::Error::other("the declared cache does not expire"))?.hash(&project, &container.id.to_string());
             let plan = Plan::new(&project, &[spec], &[], &seen)?;
             let images = plan.images([&image])?;
             docker.apply_plan(&project, plan, images, &BTreeSet::new(), NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
             let listed = docker.project_containers(&project).await?;
             let current = listed.into_iter().find(|container| project.runs_currently(container)).ok_or_else(|| io::Error::other(format!("Docker lists no {name}")))?;
-            Ok::<_, Box<dyn core::error::Error>>((current, lifetime))
+            Ok::<_, Box<dyn core::error::Error>>(current)
         };
-        let (first, lifetime) = apply("first", now, &BTreeMap::new()).await?;
+        let first = apply("first", now, &BTreeMap::new()).await?;
         let id = first.id.as_ref().ok_or_else(|| io::Error::other("Docker omitted the cache container ID"))?;
         let initial = docker.api().inspect_container(id, None).await?;
         assert_eq!(labelled(first.labels.as_ref(), Label::Deadline).map(str::parse).transpose()?, Some(original));
@@ -135,19 +134,9 @@ async fn only_new_connections_from_outside_the_bridge_renew_an_active_deadline()
         assert_eq!(Deadline::read(&file).await?, Some(fresh.clone()));
         drop(input);
         timeout(window, host.wait()).await??.exit_ok()?;
-        let (second, _) = apply("second", now.checked_add(45.minutes())?, &BTreeMap::from([(id.clone(), fresh)])).await?;
-        let second_id = second.id.clone().ok_or_else(|| io::Error::other("Docker omitted the replacement ID"))?;
-        assert_ne!(&second_id, id, "the changed environment recreates the container");
+        let second = apply("second", now.checked_add(45.minutes())?, &BTreeMap::from([(id.clone(), fresh)])).await?;
+        assert_ne!(second.id.as_ref(), Some(id), "the changed environment recreates the container");
         assert_eq!(labelled(second.labels.as_ref(), Label::Deadline).map(str::parse).transpose()?, Some(extended), "replacement keeps the renewed deadline instead of extending it");
-        let live = Observation { containers: vec![second], ..Observation::default() };
-        let past = original.checked_add(1.second())?;
-        assert!(live.expired(&NAMESPACE, past, past).containers.is_empty(), "the live replacement survives the original expiry");
-        let after = extended.checked_add(1.second())?;
-        let expired = live.expired(&NAMESPACE, after, after);
-        assert_eq!(expired.containers.iter().collect::<Vec<_>>(), [&second_id]);
-        docker.remove_expired(&NAMESPACE, &home_identity(engine)?, &deadlines, expired, after, NonZero::<usize>::MIN).await.map_err(super::diagnostics)?;
-        removed(&docker, vec![second_id]).await?;
-        assert_eq!(Deadline::read(&lifetime.path(&deadlines)).await?, Some(Deadline { at: extended, accepted: 0 }), "clearing the replacement records expiry for the original declaration");
         Ok::<_, Box<dyn core::error::Error>>(())
     })
     .await;

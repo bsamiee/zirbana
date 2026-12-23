@@ -428,18 +428,17 @@ pub(crate) async fn container_plan(
         zirbana_docker::Host::Ssh(_) => EngineHome::System,
         _ => EngineHome::User(&host.home),
     };
-    let expiring = containers
+    let folder = home.path(Location::Directory(Directory::Deadlines));
+    let expired = containers
         .iter()
-        .filter_map(|container| expiry(container.lifetime).map(|lifetime| (project.container_name(container.id.name()), lifetime.hash(project, &container.id.to_string()))))
+        .filter_map(|container| expiry(container.lifetime).map(|lifetime| (project.container_name(container.id.name()), lifetime.record(project, &container.id.to_string(), &folder))))
         .collect::<BTreeMap<_, _>>();
     let current = held
         .iter()
-        .filter(|container| name_of(container).is_some_and(|name| expiring.contains_key(name)))
+        .filter(|container| name_of(container).is_some_and(|name| expired.contains_key(name)))
         .filter_map(|container| container.id.as_deref())
         .map(|id| (home.path(Location::Deadline { id }), id))
         .collect::<BTreeMap<_, _>>();
-    let folder = home.path(Location::Directory(Directory::Deadlines));
-    let expired = expiring.into_iter().map(|(name, hash)| (name, hash.path(&folder))).collect::<BTreeMap<_, _>>();
     let read = read_deadlines(docker.host(), current.keys().chain(expired.values()).collect(), bound).await?;
     let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
     let has_expired = |container: &Container<Supervision<Start, Restart, NonZero<u16>>>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));

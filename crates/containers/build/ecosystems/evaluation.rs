@@ -10,7 +10,6 @@ use oci_spec::image::Platform;
 use validated::Validated;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::File;
-use zirbana_docker::containers::health::{unchecked, unlogged};
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, Namespace, Project};
 use zirbana_filesystem::Cache;
@@ -64,9 +63,8 @@ impl Evaluator {
             image: Some(id.to_string()),
             cmd: Some(command.clone()),
             working_dir: Some(folder),
-            healthcheck: Some(unchecked()),
             labels: Some(Project::helper(self.namespace.clone()).labels()),
-            host_config: Some(HostConfig { network_mode: Some("none".to_owned()), log_config: Some(unlogged()), ..HostConfig::default() }),
+            host_config: Some(HostConfig { network_mode: Some("none".to_owned()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let container = Temporary::create(docker, body, Some(platforms::display(platform).to_string())).await.map_err(BuildError::from)?;

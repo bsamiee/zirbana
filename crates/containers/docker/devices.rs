@@ -1,14 +1,14 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::Docker;
-use bollard::errors::Error;
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, DeviceInfo, DeviceRequest, RestartPolicyNameEnum};
-use bollard::query_parameters::ListContainersOptions;
 use futures::{StreamExt, TryStreamExt, future, stream};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_machine::{Machine, MachineError};
+
+use crate::client::Docker;
+use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,7 +36,7 @@ pub enum DeviceError {
     #[error(transparent)]
     Machine(#[from] MachineError),
     #[error(transparent)]
-    Docker(#[from] Error),
+    Docker(#[from] DockerError),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -54,15 +54,10 @@ impl Accelerators {
         const PROCESSES: &str = "exec nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader";
         let host = machine.host();
         let malformed = |subject: &str, source: Option<Box<dyn core::error::Error + Send + Sync>>| MachineError::Malformed { host: host.clone().into_owned(), subject: subject.to_owned(), source };
-        let offered = discovered
-            .into_iter()
-            .flatten()
-            .filter_map(|device| {
-                let name = device.id.as_deref()?;
-                (name.starts_with("nvidia.com/gpu=")).then_some(name)
-            })
-            .collect::<BTreeSet<_>>();
-        let Some(_) = offered.first() else { return Ok(Self::default()) };
+        let offered = discovered.into_iter().flatten().filter_map(|device| device.id.as_deref()).filter(|name| name.starts_with("nvidia.com/gpu=")).collect::<BTreeSet<_>>();
+        if offered.is_empty() {
+            return Ok(Self::default());
+        }
         let probes = machine.batch([SPECIFICATION, GROUPS, PROCESSES], [""; 0]);
         let (containers, probes) = future::join(inspected(docker, bound), probes).await;
         let (containers, [specification, groups, processes]) = (containers?, probes?);
@@ -213,17 +208,10 @@ fn specified(machine: &Machine, report: &[u8]) -> Result<BTreeMap<String, BTreeS
         .collect())
 }
 
-async fn inspected(docker: &Docker, bound: NonZero<usize>) -> Result<BTreeMap<String, ContainerInspectResponse>, Error> {
-    let listed = docker.list_containers(Some(ListContainersOptions { all: true, ..ListContainersOptions::default() })).await?;
-    stream::iter(listed.into_iter().filter_map(|container| container.id))
-        .map(async |id| match docker.inspect_container(&id, None).await {
-            Err(Error::DockerResponseServerError { status_code: 404, .. }) => Ok(None),
-            inspected => inspected.map(|container| Some((id, container))),
-        })
-        .buffer_unordered(bound.get())
-        .try_filter_map(async |container| Ok(container))
-        .try_collect()
-        .await
+async fn inspected(docker: &Docker, bound: NonZero<usize>) -> Result<BTreeMap<String, ContainerInspectResponse>, DockerError> {
+    let listed = docker.containers(HashMap::new()).await?;
+    let inspected = stream::iter(listed.into_iter().filter_map(|container| container.id)).map(async |id| Ok(docker.container(&id).await?.map(|container| (id, container))));
+    inspected.buffer_unordered(bound.get()).try_filter_map(async |container| Ok(container)).try_collect().await
 }
 
 impl Accelerators {

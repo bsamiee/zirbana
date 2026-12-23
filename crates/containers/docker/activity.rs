@@ -4,18 +4,18 @@ use std::collections::{BTreeSet, HashMap};
 use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig};
 use ipnet::IpNet;
 use itertools::Itertools;
-use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use zirbana_registry::{PinnedImage, platforms};
 
 use crate::client::Docker;
 use crate::containers::exec::Limits;
-use crate::containers::health::{IMAGES, unchecked, unlogged};
+use crate::containers::health::IMAGES;
 use crate::containers::is_running;
 use crate::containers::temporary::Temporary;
 use crate::errors::{DockerError, decode};
-use crate::projects::{Label, Namespace, Project};
+use crate::expiry::helper_labels;
+use crate::projects::Namespace;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,16 +56,12 @@ impl Docker {
         let image = self.acquire(&PinnedImage::parse(IMAGES.kube_proxy)?, Some(&platform)).await?;
         let networks = target.network_settings.and_then(|settings| settings.networks).unwrap_or_default();
         let limits = Limits { within: Duration::from_secs(30), bytes: 64 * 1024 };
-        let deadline = Timestamp::now().checked_add(SignedDuration::try_from(limits.within)?)?;
-        let mut labels = Project::helper(namespace.clone()).labels();
-        labels.insert(namespace.key(Label::Deadline), deadline.to_string());
         let body = ContainerCreateBody {
             image: Some(image.id.to_string()),
             env: Some(vec![format!("RULES={}", rules(id, &networks)?)]),
             entrypoint: Some(["sh", "-c", COUNT].map(str::to_owned).to_vec()),
-            healthcheck: Some(unchecked()),
-            labels: Some(labels),
-            host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), cap_add: Some(vec!["NET_ADMIN".to_owned()]), log_config: Some(unlogged()), ..HostConfig::default() }),
+            labels: Some(helper_labels(namespace, limits.within)?),
+            host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), cap_add: Some(vec!["NET_ADMIN".to_owned()]), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let helper = Temporary::create(self, body, Some(platforms::display(&platform).to_string())).await?;

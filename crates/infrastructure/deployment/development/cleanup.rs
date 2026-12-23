@@ -9,8 +9,8 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use futures::future;
 use futures::future::OptionFuture;
-use futures::{StreamExt, future, stream};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
@@ -23,8 +23,9 @@ use zirbana::daemon::Daemon;
 use zirbana::errors::grouped;
 use zirbana::quantities::Size;
 use zirbana_build::{BuildError, WorkingTree};
+use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::removal::Scope;
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::{Docker, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
 use zirbana_machine::files::WriteOptions;
@@ -177,30 +178,11 @@ where DriverError: From<E> {
 
 async fn collect_docker(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let identity = home_identity(home).map_err(DriverError::from)?;
-    let (expired, sessions) = future::join(collect_expired(docker, home, &identity, now, bound), collect_sessions(docker, home, &identity, bound)).await;
-    let failures = expired.err().into_iter().flatten().map(DriverError::from).chain(sessions.err().into_iter().flatten()).collect();
-    NEVec::try_from_vec(failures).map_or(Ok(()), Err)
-}
-
-async fn collect_expired(docker: &Docker, home: EngineHome<'_>, identity: &str, now: Timestamp, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
     let deadlines = home.path(Location::Directory(Directory::Deadlines));
-    let (mut seen, unread) = docker.observe_expiring(&NAMESPACE, identity, &deadlines, bound).await?;
-    let (renewed, unrenewed): (Vec<_>, Vec<_>) = stream::iter(seen.renewable(&NAMESPACE).filter(|(_, id)| !seen.unread.contains(*id)))
-        .map(async |(container, id)| match docker.renew(&NAMESPACE, &deadlines, container, now).await {
-            Ok(deadline) => Ok(deadline.map(|deadline| (id.to_owned(), deadline))),
-            Err(failures) => Err((id.to_owned(), failures)),
-        })
-        .buffered(bound.get())
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .partition_result();
-    seen.deadlines.extend(renewed.into_iter().flatten());
-    seen.unread.extend(unrenewed.iter().map(|(id, _)| id.clone()));
-    let expired = seen.expired(&NAMESPACE, now, now - SignedDuration::from_mins(INTERVAL_MINUTES.into()));
-    tracing::info!(containers = expired.containers.len(), deadlines = expired.deadlines.len(), "removing expired containers");
-    let removed = docker.remove_expired(&NAMESPACE, identity, &deadlines, expired, now, bound).await;
-    let failures = unread.into_iter().chain(unrenewed.into_iter().flat_map(|(_, failures)| failures)).chain(removed.err().into_iter().flatten()).collect();
+    let helpers_before = now - SignedDuration::from_mins(INTERVAL_MINUTES.into());
+    let sweep = Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before, bound };
+    let (expired, sessions) = future::join(docker.remove_expired(sweep), collect_sessions(docker, home, &identity, bound)).await;
+    let failures = expired.err().into_iter().flatten().map(DriverError::from).chain(sessions.err().into_iter().flatten()).collect();
     NEVec::try_from_vec(failures).map_or(Ok(()), Err)
 }
 

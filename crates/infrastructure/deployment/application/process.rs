@@ -17,7 +17,7 @@ use zirbana_docker::containers::health::probe_image;
 use zirbana_docker::containers::ports::bindings;
 use zirbana_docker::containers::{id_of, is_completed, is_running, labels};
 use zirbana_docker::projects::plan::Change;
-use zirbana_docker::projects::replacement::{Failure, Member, Replaced, Retention};
+use zirbana_docker::projects::replacement::{Failure, Member, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label};
 
 use super::LaunchFailure;
@@ -114,7 +114,7 @@ impl Launcher<'_> {
         }
     }
 
-    async fn place(&self, process: &ProcessContainer, activated: &mut Option<String>) -> Result<(String, bool), DeploymentError> {
+     async fn place(&self, process: &ProcessContainer, activated: &mut Option<String>) -> Result<(String, bool), DeploymentError> {
         let (docker, ProcessContainer { reference, volumes, spec, instrumented, .. }) = (self.docker, process);
         let (project, name) = (&spec.project, spec.name.as_str());
         let mut preparing = Some(self.starting.acquire().await.map_err(std::io::Error::other)?);
@@ -160,7 +160,7 @@ impl Launcher<'_> {
         };
         let launch = instrumented.map_or(Cow::Borrowed(spec.as_ref()), |revision| Cow::Owned(attributed(spec, revision)));
         let replaced = Box::pin(docker.replace(project, name, nev![Member { spec: &launch, predecessor }], Retention::Keep, prepare, ready)).await;
-        let Replaced { containers, .. } = replaced.map_err(|Failure { cause, recovery }| unrecovered(reference, cause, recovery.map_err(DeploymentError::from)))?;
+        let containers = replaced.map_err(|Failure { cause, recovery }| unrecovered(reference, cause, recovery.map_err(DeploymentError::from)))?;
         let candidate = containers.into_iter().next().ok_or_else(|| missing(name))?;
         *activated = Some(candidate.clone());
         Ok((candidate, true))

@@ -10,7 +10,7 @@ use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
 use serde_json::{Value, json};
 use tiny_http::{Method, Response, Server};
 use tokio::time::Instant;
-use zirbana_docker::statistics::{ContainerState, Measurements, Observation, SampleError, observe};
+use zirbana_docker::statistics::{ContainerState, ContainerUsage, Measurements, SampleError};
 use zirbana_docker::{Docker, Host};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -54,7 +54,7 @@ fn sampled(container: Option<&ContainerState>) -> Result<Measurements, Box<dyn c
     Measurements::new(frame, container)?.ok_or_else(|| "Docker supplied a timestamped sample".into())
 }
 
-fn exported(observation: &Observation, name: &str) -> Result<Vec<Point>, Unexpected> {
+fn exported(observation: &ContainerUsage, name: &str) -> Result<Vec<Point>, Unexpected> {
     observation.metrics().filter(|metric| metric.name == name).filter_map(|metric| metric.data).try_fold(Vec::new(), |mut exported_points, data| {
         let points = match data {
             metric::Data::Sum(sum) => sum.data_points,
@@ -97,7 +97,7 @@ fn a_running_sample_combines_its_own_counters_with_declared_limits_and_native_ti
     );
     let interfaces = active.networks.as_ref().ok_or("two container-owned interfaces")?;
     assert_eq!((interfaces["eth0"].tx_errors, interfaces["eth1"].rx_dropped), (None, Some(3)));
-    let observation = Observation { container: Ok(container), sample: Ok(Some(active)) };
+    let observation = ContainerUsage { container: Ok(container), sample: Ok(Some(active)) };
     let (started, window) = (1_797_678_000_000_000_000, 1_797_678_478_123_456_789);
     let count =
         |attributes: &[(&str, &str)], value, start| (attributes.iter().copied().map(|(key, label)| (key.to_owned(), label.to_owned())).collect(), Some(number_data_point::Value::AsInt(value)), start);
@@ -172,8 +172,8 @@ async fn docker_stats_and_inspection_keep_their_independent_results() -> Result<
             .collect::<io::Result<Vec<_>>>()
     });
     let sampler_calls = async {
-        let exited = observe(docker.api(), "collector-exited", Instant::now() + deadline).await;
-        let retired = observe(docker.api(), "collector-retired", Instant::now() + deadline).await;
+        let exited = docker.statistics("collector-exited", Instant::now() + deadline).await;
+        let retired = docker.statistics("collector-retired", Instant::now() + deadline).await;
         (exited, retired)
     };
     let ((exited, retired), observed) = tokio::join!(sampler_calls, sampler);
@@ -211,7 +211,7 @@ fn a_stopped_container_retains_its_exit_and_health_without_fake_resource_measure
     )?;
     let running = inspected(&json!({"Status": "running"}), &json!({}))?;
     assert_matches!((blank(Some(&exited)), blank(Some(&running)), blank(None)), (Ok(None), Err(SampleError::NoSample), Err(SampleError::NoSample)));
-    let observation = Observation { sample: blank(Some(&exited)), container: Ok(exited) };
+    let observation = ContainerUsage { sample: blank(Some(&exited)), container: Ok(exited) };
     let wire = serde_json::to_value(&observation)?;
     assert_eq!(wire.get("sample"), Some(&Value::Null));
     assert_eq!(

@@ -135,14 +135,15 @@ impl Machine<'_> {
         let identity = running.and_then(|held| held.id.as_deref()).filter(|_| config.and_then(|body| body.cmd.as_ref()).is_some_and(|args| args.iter().any(|word| word == ARGUMENT)));
         let digest = image.digest.to_string();
         let running_manifest = running.and_then(|held| held.image_manifest_descriptor.as_ref()?.digest.as_deref());
+        let holds = async |name: &str| self.docker.image(name, None).await.map(|held| held.is_some_and(|held| held.has_digest(&image.digest)));
         let native = async {
             match (member, running_manifest, running_image.as_deref()) {
                 (Member::Postgres, Some(manifest), _) if manifest == digest => Ok(true),
-                (Member::Postgres, _, Some(image_id)) => self.docker.image(image_id, None).await.map(|held| held.is_some_and(|held| held.has_digest(&image.digest))),
+                (Member::Postgres, _, Some(image_id)) => holds(image_id).await,
                 _ => Ok(false),
             }
         };
-        let (cached, compatible) = tokio::join!(self.docker.has_image(&image), native);
+        let (cached, compatible) = tokio::join!(holds(&image.reference), native);
         let mut unavailable = Vec::new();
         let known = stored.filter(|_| answer(compatible.map(Some), &mut unavailable) == Some(true));
         let requests = databases.iter().map(|(database, _, (extensions, settings))| (*database, ExtensionRequest { extensions, settings })).collect();
