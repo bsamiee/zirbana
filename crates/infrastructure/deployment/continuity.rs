@@ -189,7 +189,7 @@ pub async fn backup(run: &mut Run, document: &Document, environment: &Name, host
             let accounts = Accounts::new(&held.names, native);
             let project = project(&document.backend, environment);
             let archive = ArchiveSource { project: &project, environment: named, held: &held, accounts: &accounts, storage: &storage, deadline };
-            Box::pin(saved(requested, &storage, named.backup_policy, async |database| archive.save(database, &mut claim).await)).await
+            Box::pin(saved(requested, &storage, named.backup_policy, async |database| Box::pin(archive.save(database, &mut claim)).await)).await
         })
         .await;
     crate::host::released(claim, result).await
@@ -296,8 +296,8 @@ impl ArchiveSource<'_> {
                 let connection = remote::server::observe(&connections, declared, claim.state()).await?.connected(&machine)?;
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 let stored = claim.state().contents.record.stored(&database.instance)?;
-                let target = ServiceTarget { docker: &docker, project: self.project, stored, bound: processors()? };
-                let (captured, file) = postgres::capture(target, &database.name, self.deadline).await?;
+                let service = ServiceTarget { docker: &docker, project: self.project, stored, bound: processors()? };
+                let (captured, file) = Box::pin(postgres::capture(service, &database.name, self.deadline)).await?;
                 let id = match existing {
                     Some(id) => {
                         claim.require_current().await?;
@@ -384,8 +384,8 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.contents.record, auth)
             }
         };
-        let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: processors()? };
-        let (captured, file) = postgres::capture(target, &database.name, deadline).await?;
+        let service = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: processors()? };
+        let (captured, file) = Box::pin(postgres::capture(service, &database.name, deadline)).await?;
         postgres::restore(&docker, &database, &captured, &file, deadline, auth.as_ref()).await
     })
     .await

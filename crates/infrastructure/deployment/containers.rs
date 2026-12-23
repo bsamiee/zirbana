@@ -24,6 +24,7 @@ use crate::ownership::NAMESPACE;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
 pub fn pinned(image: &ImageDigest) -> PinnedImage { PinnedImage::new(&image.reference, image.digest.clone(), None) }
 
 pub fn declared(
@@ -54,7 +55,7 @@ pub(crate) fn spec<I>(
     let Supervision { start, restart, attempts, ready, stop: Stop { signal, within: stop } } = keep;
     let name = project.container_name(id.name());
     let probe = match ready {
-        None => Default::default(),
+        None => zirbana_docker::containers::health::Probe::default(),
         Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into() },
         Some(Ready::Notify) => return Err(DeploymentError::Unsupported { target: id.name().clone(), reason: "a container cannot announce readiness through `notify`".to_owned() }),
     };
@@ -65,8 +66,7 @@ pub(crate) fn spec<I>(
         Gateway::Native => None,
     };
     let is_replaced = |entry: &str| gateway.is_some() && entry.split_once(':').is_some_and(|(alias, _)| alias == HOST_ALIAS);
-    let hosts = host.extra_hosts.take().into_iter().flatten().filter(|entry| !is_replaced(entry)).collect::<Vec<_>>();
-    let hosts = hosts.into_iter().chain(gateway).collect::<Vec<_>>();
+    let hosts = host.extra_hosts.take().into_iter().flatten().filter(|entry| !is_replaced(entry)).chain(gateway.clone()).collect::<Vec<_>>();
     let policy = match restart {
         Restart::Never => RestartPolicyNameEnum::NO,
         Restart::OnFailure => RestartPolicyNameEnum::ON_FAILURE,
@@ -97,6 +97,7 @@ pub(crate) fn spec<I>(
     Ok(ContainerSpec { project: project.clone(), name, identity: id.to_string(), image: image.clone(), body, started: matches!(start, Start::Boot), probe, .. })
 }
 
+#[must_use]
 pub fn expiry(lifetime: Lifetime) -> Option<zirbana_docker::expiry::Lifetime> {
     match lifetime {
         Lifetime::Expiring { time, renew } => Some(zirbana_docker::expiry::Lifetime { time: *time.as_ref(), renews_on_activity: renew.is_some() }),

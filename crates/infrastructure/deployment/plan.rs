@@ -431,7 +431,7 @@ pub(crate) async fn container_plan(
     let folder = home.path(Location::Directory(Directory::Deadlines));
     let expired = containers
         .iter()
-        .filter_map(|container| expiry(container.lifetime).map(|lifetime| (project.container_name(container.id.name()), lifetime.record(project, &container.id.to_string(), &folder))))
+        .filter_map(|container| expiry(container.lifetime).map(|expiring| (project.container_name(container.id.name()), expiring.record(project, &container.id.to_string(), &folder))))
         .collect::<BTreeMap<_, _>>();
     let current = held
         .iter()

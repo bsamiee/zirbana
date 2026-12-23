@@ -34,7 +34,7 @@ fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Value {
 }
 
 fn change(stated: &Docker, printed: Option<&Value>) -> Result<Change, Box<dyn core::error::Error>> {
-    let held = printed.map(|printed| serde_json::from_value::<Instance>(printed.clone())).transpose()?;
+    let held = printed.map(|printed| zirbana::decoding::read::<Instance>(printed.to_string().as_bytes())).transpose()?;
     Ok(configuration(stated).change(LIMA_INSTANCE, held.as_ref())?)
 }
 
@@ -96,7 +96,7 @@ fn guest_is_made_started_or_edited_for_what_its_listing_lacks(
 #[test]
 fn a_guest_still_installing_cannot_be_reconfigured_or_started() {
     let printed = listed("Installing", 2, 2_147_483_648, &RELEASE.to_string());
-    let refused = change(&Docker::default(), Some(&printed)).map_err(|failure| failure.downcast::<LimaError>());
+    let refused = change(&Docker::default(), Some(&printed)).map_err(<dyn core::error::Error>::downcast::<LimaError>);
     assert_matches!(refused, Err(Ok(failure)) if matches!(failure.as_ref(), LimaError::Installing { instance } if instance == "zirbana"));
 }
 
@@ -132,9 +132,9 @@ async fn an_unsuccessful_lima_edit_restarts_the_predecessor_and_retains_the_edit
     let outcome = tokio::time::timeout(Duration::from_secs(10), machine.apply(LIMA_INSTANCE, &configuration(&declared), &planned)).await?;
     match restart {
         0 => assert_matches!(outcome, Err(LimaError::Ended { status, command, .. }) if status.code() == Some(23) && command.contains("\"edit\"")),
-        _ => assert_matches!(outcome, Err(LimaError::Restart { failure, restart })
+        _ => assert_matches!(outcome, Err(LimaError::Restart { failure, restart: refused })
             if matches!(failure.as_ref(), LimaError::Ended { status, command, .. } if status.code() == Some(23) && command.contains("\"edit\""))
-                && matches!(restart.as_ref(), LimaError::Ended { status, command, .. } if status.code() == Some(37) && command.contains("\"start\""))),
+                && matches!(refused.as_ref(), LimaError::Ended { status, command, .. } if status.code() == Some(37) && command.contains("\"start\""))),
     }
     assert_eq!(fs_err::read_to_string(lima.join("arguments"))?, "stop\nzirbana\nedit\n--tty=false\n--set\n.cpus = 1\nzirbana\nstart\n--tty=false\nzirbana\n");
     Ok(())

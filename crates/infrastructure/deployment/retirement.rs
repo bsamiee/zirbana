@@ -3,8 +3,6 @@ use core::fmt;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::io;
-use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -55,10 +53,6 @@ pub struct Applied {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RemovalError {
-    #[error("could not use the retirement plan at {path}")]
-    File { path: PathBuf, source: io::Error },
-    #[error("invalid retirement plan at {path}")]
-    Invalid { path: PathBuf, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("the environment has unfinished deployment {0}")]
     Deploying(Revision),
     #[error("Docker engine changed from {expected} to {actual}")]
@@ -88,17 +82,6 @@ impl From<RemovalError> for DeploymentError {
 }
 
 impl Retirement {
-    pub async fn load(path: &Path) -> Result<Self, DeploymentError> {
-        let bytes = fs_err::tokio::read(path).await.map_err(|source| RemovalError::File { path: path.to_owned(), source })?;
-        zirbana::decoding::read(&bytes).map_err(|source| RemovalError::Invalid { path: path.to_owned(), source }.into())
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
-        let write = |source| RemovalError::File { path: path.to_owned(), source };
-        let contents = serde_json::to_vec_pretty(self).map_err(|error| write(io::Error::from(error)))?;
-        zirbana_filesystem::replace(path, 0o600, contents.as_slice()).map_err(|source| write(source).into())
-    }
-
     pub fn actions(&self) -> impl Iterator<Item = (&OperationTarget, &Effect)> { self.actions.iter().map(|(target, effect)| (target, effect)) }
 
     #[must_use]

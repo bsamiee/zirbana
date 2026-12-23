@@ -1,6 +1,6 @@
+use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures::{StreamExt, TryStreamExt};
@@ -188,9 +188,9 @@ impl Cluster<'_> {
         let pools = futures::stream::iter(&databases).then(async |&DatabaseSpec { name: database, .. }| {
             let size = sizes.get(database).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| refuse(name, "invalid pool size"))?;
             let pool = servers.apply_pool(cluster, attempt, &PoolSpec { database, user: database, size, private: false }).await?;
-            let (host, port) = endpoint(name, &pool.endpoint)?;
-            Endpoints { host: &pool.endpoint.host, server: port, ..endpoints }.verify_login(database, stored.credential(database, Generated::Password)?, &pool.database).await?;
-            Ok::<_, DeploymentError>((database.to_owned(), BTreeMap::from([(database.to_owned(), NamedPool { host, port, database: pool.database })])))
+            let (pool_host, pool_port) = endpoint(name, &pool.endpoint)?;
+            Endpoints { host: &pool.endpoint.host, server: pool_port, ..endpoints }.verify_login(database, stored.credential(database, Generated::Password)?, &pool.database).await?;
+            Ok::<_, DeploymentError>((database.to_owned(), BTreeMap::from([(database.to_owned(), NamedPool { host: pool_host, port: pool_port, database: pool.database })])))
         });
         Ok((host, port, pools.try_collect().await?))
     }
@@ -279,9 +279,9 @@ pub(crate) async fn remove(accounts: &Accounts, target: &OperationTarget, claim:
             _ => Ok(None),
         },
         |found, _| found.is_none(),
-        async |found, _| {
-            if let Some(((servers, (_, owner), _), found)) = held.as_ref().zip(found) {
-                servers.delete(&found.id, *owner).await?;
+        async |live, _| {
+            if let Some(((servers, (_, owner), _), server)) = held.as_ref().zip(live) {
+                servers.delete(&server.id, *owner).await?;
             }
             Ok(submission(None, None))
         },

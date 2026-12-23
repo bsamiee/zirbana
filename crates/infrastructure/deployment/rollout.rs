@@ -198,7 +198,7 @@ pub(crate) async fn applied_services(
 
 pub async fn apply(run: &mut Run, document: &Document, environment: &Target, parallel: Option<NonZero<usize>>, host: &Host) -> Result<Applied, DeploymentError> {
     if let Target::Named(name) = environment {
-        return crate::plan::Proposal::prepare(run, document, name, host, parallel).await?.apply(run, None).await;
+        return Box::pin(crate::plan::Proposal::prepare(run, document, name, host, parallel).await?.apply(run, None)).await;
     }
     let bound = parallel.map_or_else(processors, Ok)?;
     run.bounded(async || {

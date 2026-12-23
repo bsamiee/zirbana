@@ -276,7 +276,7 @@ async fn deploy(
             let desired = daemons.iter().cloned().chain(mover).collect::<Vec<_>>();
             Box::pin(machines::daemons::reconcile(&outcome.connection, project, target, id, &desired, bound)).await?;
             crate::continuity::schedule::schedule((&outcome.connection, id.name()), (&document.backend, target), archived, &claim.state().contents.record, work.secrets).await?;
-            let services = destination
+            let published_services = destination
                 .instances
                 .iter()
                 .flat_map(|instance| {
@@ -289,7 +289,7 @@ async fn deploy(
                     })
                 })
                 .collect();
-            let report = MachineApplied { host: outcome.connection.host().to_owned(), services, processes: Vec::new() };
+            let report = MachineApplied { host: outcome.connection.host().to_owned(), services: published_services, processes: Vec::new() };
             Ok(Some((outcome, report)))
         }
         .await;
@@ -364,7 +364,7 @@ async fn deploy(
                 failures.push((id.name().clone(), DeploymentError::Applications(rejected)));
             }
         }
-        let failed_tasks = tasks(work, wave, &release, &targets, &prepared, claim, &mut failures).await?;
+        let failed_tasks = Box::pin(tasks(work, wave, &release, &targets, &prepared, claim, &mut failures)).await?;
         let empty = BTreeMap::new();
         let wave_hosts = named
             .machines
@@ -465,8 +465,8 @@ async fn deploy(
                             }
                         }
                         crate::application::promote(&outcome.docker, project, &report.processes, bound).await?;
-                        let declared = targets.get(id.name()).into_iter().flat_map(|resident| resident.containers.iter().map(|container| &container.id)).collect();
-                        container_scope(id.name()).completed(&outcome.docker, project, &declared).await?;
+                        let kept = targets.get(id.name()).into_iter().flat_map(|resident| resident.containers.iter().map(|container| &container.id)).collect();
+                        container_scope(id.name()).completed(&outcome.docker, project, &kept).await?;
                         let active = release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply);
                         let native =
                             outcome.docker.api().info().await.map_err(zirbana_docker::DockerError::from)?.id.ok_or_else(|| zirbana_docker::DockerError::Missing { subject: id.to_string() })?;

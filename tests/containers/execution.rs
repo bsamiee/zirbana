@@ -70,7 +70,7 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
         });
         stage_changes.collect::<Vec<_>>()
     });
-    let plan = Plan { create: built.next().unwrap_or_default(), remove: built.next_back().unwrap_or_default(), levels: built.collect(), ..Plan::default() };
+    let changes = Plan { create: built.next().unwrap_or_default(), remove: built.next_back().unwrap_or_default(), levels: built.collect(), ..Plan::default() };
     let walk = Walk { planned, ended: Mutex::new(Vec::new()) };
     let contained = async |change| {
         let name = match change {
@@ -85,7 +85,7 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
             Kind::Unchanged | Kind::Made => Ok(()),
         }
     };
-    let outcome = Builder::new_current_thread().build()?.block_on(plan.execute(Vec::new(), async |_: PinnedImage| Ok::<(), NEVec<FixtureFailure<Step>>>(()), contained, bound));
+    let outcome = Builder::new_current_thread().build()?.block_on(changes.execute(Vec::new(), async |_: PinnedImage| Ok::<(), NEVec<FixtureFailure<Step>>>(()), contained, bound));
     let mut ended = walk.ended.into_inner();
     ended.sort_unstable();
     Ok(Walked { steps, outcome, ended })

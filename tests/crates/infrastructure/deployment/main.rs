@@ -256,7 +256,7 @@ proptest! {
                 prop_assert!(lost.is_empty(), "lost {:?}", lost);
                 held.iter().filter(|&(name, _)| !wanted.contains_key(name)).try_for_each(|(name, kept)| -> Result<(), proptest::test_runner::TestCaseError> {
                     prop_assert_eq!(after.instances.get(&Name::try_new(name)?).map(plain), Some(plain(kept)), "unwanted `{}` unchanged", name);
-Ok(())
+                    Ok(())
                 })?;
                 wanted.iter().try_for_each(|(name, slots)| -> Result<(), proptest::test_runner::TestCaseError> {
                     let before = held.get(name).map_or_default(plain);
@@ -266,7 +266,7 @@ Ok(())
                     prop_assert_eq!(added.keys().copied().collect::<BTreeSet<_>>(), lacked(name, slots), "`{}` draws each secret it lacked alone", name);
                     prop_assert!(added.iter().all(|(&secret, text)| formed(secret, text)), "`{}` draws each in its form: {:?}", name, added);
                     prop_assert_eq!((kept, ports, shares), (held_secrets, held_ports, held_shares), "`{}` keeps each secret it held, its ports, and its shares", name);
-Ok(())
+                    Ok(())
                 })?;
                 let names = held.keys().chain(wanted.keys()).map(String::as_str).collect::<BTreeSet<_>>();
                 prop_assert_eq!(after.instances.keys().map(AsRef::<str>::as_ref).collect::<BTreeSet<&str>>(), names, "held and wanted, no other");
@@ -293,7 +293,7 @@ fn a_file_server_publishes_no_password_and_refuses_a_secret_setting() -> Result<
     assert_eq!(published, BTreeMap::from([("ZIRBANA_DB_HOST".to_owned(), "db.internal".to_owned()), ("ZIRBANA_TITLE".to_owned(), "public website".to_owned())]));
 
     let closed = declared(r#""privateKey":"secret""#)?;
-    let app = closed.apps.first().ok_or("the docs app")?;
-    assert_matches!(site_configuration(app, None, values()?), Err(DeploymentError::AppOption { app, .. }) if app.as_ref() == "docs");
+    let refused = closed.apps.first().ok_or("the docs app")?;
+    assert_matches!(site_configuration(refused, None, values()?), Err(DeploymentError::AppOption { app: named, .. }) if named.as_ref() == "docs");
     Ok(())
 }

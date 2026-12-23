@@ -101,10 +101,7 @@ impl Launcher<'_> {
         };
         match Box::pin(settled).await {
             Ok((outcome, id)) => {
-                let predecessor = match self.retains_previous {
-                    true => docker.predecessors(project, name).await?.into_iter().next(),
-                    false => docker.complete_handover(project, name).await.map(|()| None)?,
-                };
+                let predecessor = if self.retains_previous { docker.predecessors(project, name).await?.into_iter().next() } else { docker.complete_handover(project, name).await.map(|()| None)? };
                 Ok(launch(process, Some(id), predecessor, outcome))
             }
             Err(failure) => {
@@ -114,7 +111,7 @@ impl Launcher<'_> {
         }
     }
 
-     async fn place(&self, process: &ProcessContainer, activated: &mut Option<String>) -> Result<(String, bool), DeploymentError> {
+    async fn place(&self, process: &ProcessContainer, activated: &mut Option<String>) -> Result<(String, bool), DeploymentError> {
         let (docker, ProcessContainer { reference, volumes, spec, instrumented, .. }) = (self.docker, process);
         let (project, name) = (&spec.project, spec.name.as_str());
         let mut preparing = Some(self.starting.acquire().await.map_err(std::io::Error::other)?);

@@ -75,8 +75,8 @@ impl Reload {
             (previous == bytes && loaded).ok_or_else(|| io::Error::other(format!("replacement PostgreSQL container {current} does not hold the planned configuration of {name}")))?;
             return reconnect().await;
         }
-        let load = async |bytes: &[u8]| {
-            write_file(docker, &id, CONFIG, USER, bytes).await?;
+        let load = async |contents: &[u8]| {
+            write_file(docker, &id, CONFIG, USER, contents).await?;
             SETTINGS_FILE.reload(session(&PostgresTools::running(docker, &id), &password), Duration::from(Ready::within())).await
         };
         let source = match load(&bytes).await {

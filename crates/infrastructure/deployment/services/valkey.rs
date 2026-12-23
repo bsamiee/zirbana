@@ -27,10 +27,10 @@ pub(super) struct Valkey {
 
 impl Service for Valkey {
     fn containers(&self, ContainerRequest { category, secrets, .. }: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
-        let member = self.member;
         const VOLUME: &str = "/data";
         const ACL: &str = "/data/users.acl";
         const BOOTSTRAP: &str = "/tmp/users.acl";
+        let member = self.member;
         let settings: &[(&str, &str)] = match category {
             ServiceKind::KeyValue => &[("maxmemory-policy", "noeviction"), ("appendonly", "yes"), ("appendfsync", "everysec")],
             _ => &[("maxmemory-policy", "allkeys-lru"), ("appendonly", "no")],

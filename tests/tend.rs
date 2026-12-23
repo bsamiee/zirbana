@@ -61,7 +61,7 @@ fn pruning_removes_each_abandoned_session_of_this_home_and_leaves_active_and_for
     let (home, foreign) = (tempfile::TempDir::new_in("/tmp")?, tempfile::TempDir::new_in("/tmp")?);
     let directory = EngineHome::User(home.path());
     let (scope, foreign) = (home_identity(directory)?, home_identity(EngineHome::User(foreign.path()))?);
-    let held = |engine: &str, directory: &str| labels(&[("zirbana.session", "tools.local"), ("zirbana.engine", engine), ("zirbana.home", directory)]);
+    let held = |engine: &str, owner: &str| labels(&[("zirbana.session", "tools.local"), ("zirbana.engine", engine), ("zirbana.home", owner)]);
     let groups = [
         ("abandoned", held("1.4.2", &scope)),
         ("active", held("1.5.0", &scope)),
@@ -95,7 +95,7 @@ fn pruning_removes_each_abandoned_session_of_this_home_and_leaves_active_and_for
                 .unwrap_or_default();
             let (stated, attached) = (filters.remove("label").unwrap_or_default(), filters.contains_key("network"));
             let matching = groups.iter().filter(|(_, marks)| {
-                !attached && stated.iter().all(|label| label.split_once('=').map_or_else(|| marks.contains_key(label), |(key, value)| marks.get(key).is_some_and(|held| held == value)))
+                !attached && stated.iter().all(|label| label.split_once('=').map_or_else(|| marks.contains_key(label), |(key, value)| marks.get(key).is_some_and(|mark| mark == value)))
             });
             let listed = |kind: &str| matching.clone().filter(|(id, _)| !removed.contains(&format!("{id}-{kind}"))).map(|(id, marks)| (format!("{id}-{kind}"), marks)).collect::<Vec<_>>();
             let segments = url.path().trim_start_matches('/').split('/').skip_while(|segment| segment.starts_with('v') && *segment != "volumes").collect::<Vec<_>>();
@@ -340,15 +340,16 @@ async fn snapshot_cleanup_preserves_published_worktrees_and_the_full_staging_win
         fs_err::File::open(path)?.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
     })?;
     fs_err::write(cache.join(".ordinary-file"), b"unrelated")?;
-    let remaining = || -> io::Result<BTreeSet<String>> { fs_err::read_dir(&cache)?.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned())).collect() };
+    let remaining =
+        || -> io::Result<BTreeSet<String>> { fs_err::read_dir(&cache)?.map(|entry| entry?.file_name().into_string().map_err(|name| io::Error::other(name.display().to_string()))).collect() };
     let (removed, failures) = WorkingTree::prune(cache.clone(), NOW - retention).await?;
     assert_eq!(
         (removed, failures.len(), remaining()?),
         (2, 0, set(&[".ordinary-file", "active", "boundary", "future", "new"])),
         "published roots use reachability, staging keeps its whole write window"
     );
-    let (removed, failures) = WorkingTree::prune(cache.clone(), NOW - retention + SignedDuration::from_nanos(1)).await?;
-    assert_eq!((removed, failures.len(), remaining()?), (1, 0, set(&[".ordinary-file", "active", "future", "new"])), "staging expires strictly after its write window");
+    let (expired, unremoved) = WorkingTree::prune(cache.clone(), NOW - retention + SignedDuration::from_nanos(1)).await?;
+    assert_eq!((expired, unremoved.len(), remaining()?), (1, 0, set(&[".ordinary-file", "active", "future", "new"])), "staging expires strictly after its write window");
     assert_eq!(fs_err::read(cache.join(".ordinary-file"))?, b"unrelated");
     Ok(())
 }

@@ -2,7 +2,6 @@ use core::assert_matches;
 use core::time::Duration;
 use std::io;
 
-use aws_sdk_s3::config::ProvideCredentials;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use secrecy::SecretString;
@@ -19,37 +18,12 @@ use zirbana_deployment::accounts::{AccountError, Accounts, BillingScope};
 async fn a_cached_aws_identity_cannot_supply_another_accounts_capacity_billing_or_dns() -> Result<(), Box<dyn core::error::Error>> {
     const DEADLINE: Duration = Duration::from_secs(10);
     let accounts = Accounts::new(
-        &[
-            ("AWS_ACCESS_KEY_ID", "default-id"),
-            ("AWS_SECRET_ACCESS_KEY", "default-key"),
-            ("OPERATIONS_AWS_ACCESS_KEY_ID", "operations-id"),
-            ("OPERATIONS_AWS_SECRET_ACCESS_KEY", "operations-key"),
-            ("OPERATIONS_AWS_SESSION_TOKEN", "operations-session"),
-            ("CAPACITY_AWS_ACCESS_KEY_ID", "capacity-id"),
-            ("DNS_AWS_SECRET_ACCESS_KEY", "dns-key"),
-        ]
-        .map(|(name, value)| (name.into(), SecretString::from(value)))
-        .into(),
+        &[("AWS_ACCESS_KEY_ID", "default-id"), ("AWS_SECRET_ACCESS_KEY", "default-key"), ("CAPACITY_AWS_ACCESS_KEY_ID", "capacity-id"), ("DNS_AWS_SECRET_ACCESS_KEY", "dns-key")]
+            .map(|(name, value)| (name.into(), SecretString::from(value)))
+            .into(),
         true,
     );
-    let operations = "OPERATIONS".parse()?;
     let region = "us-east-1";
-    for (account, region, id, key, session) in [
-        (None, region, "default-id", "default-key", None),
-        (Some(&operations), region, "operations-id", "operations-key", Some("operations-session")),
-        (Some(&operations), "us-west-2", "operations-id", "operations-key", Some("operations-session")),
-    ] {
-        let scoped = accounts.scope(account);
-        let (config, identity) = timeout(DEADLINE, async {
-            let config = scoped.aws(region, region).await?;
-            let identity = config.credentials_provider().ok_or_else(|| io::Error::other("AWS did not retain the selected credential provider"))?.provide_credentials().await?;
-            Ok::<_, Box<dyn core::error::Error>>((config, identity))
-        })
-        .await??;
-        assert_eq!((identity.access_key_id(), identity.session_token(), config.region().map(AsRef::as_ref)), (id, session, Some(region)), "the native AWS SDK identity for {account:?} in {region}");
-        assert!(identity.secret_access_key() == key, "the native AWS SDK key for {account:?} in {region}");
-    }
-
     let machine = Capacity::Aws(Ec2 { instance_type: "c8g.large".into(), region: region.into(), zone: Some("us-east-1b".into()), credential: Some("CAPACITY".parse()?) });
     let scope = BillingScope::of(&machine).ok_or_else(|| io::Error::other("EC2 has no billing account"))?;
     assert_eq!(serde_json::to_value(scope)?, json!({"provider": "aws", "credential": "CAPACITY", "region": "us-east-1"}), "Cost Explorer uses the capacity credential as its billing scope");

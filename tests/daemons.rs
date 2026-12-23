@@ -19,10 +19,10 @@ type Resolved = Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>;
 
 fn daemons(rows: &str) -> Result<Vec<Resolved>, Box<dyn Error>> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{rows}]}}}}"#))?;
-    Ok(resolved(&document, Os::Linux).map_err(refused)?.daemons)
+    Ok(resolved(&document, Os::Linux).map_err(|refusals| refused(&refusals))?.daemons)
 }
 
-fn refused(refusals: NEVec<Refusal>) -> String { refusals.first().to_string() }
+fn refused(refusals: &NEVec<Refusal>) -> String { refusals.first().to_string() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -35,7 +35,7 @@ fn scoped_lookup_changes_only_bare_programs_already_present_on_the_host() -> Res
            {"id":"daemon:uploaded","command":["syncd","uploaded"],"binary":{"file":"./bin/syncd"}}"#,
     )?;
     let found = BTreeMap::from([((Scope::User, "syncd".to_owned()), PathBuf::from("/usr/bin/syncd")), ((Scope::System, "syncd".to_owned()), PathBuf::from("/usr/sbin/syncd"))]);
-    let written = resolve_programs(stated, &found).map_err(refused)?;
+    let written = resolve_programs(stated, &found).map_err(|refusals| refused(&refusals))?;
     let commands = written.iter().map(|located| (located.id.name().as_ref(), &located.command)).collect::<BTreeMap<_, _>>();
     let command = |program: &str, argument: &str| Ok::<_, InvalidValue>(CommandLine { program: program.parse::<Program>()?, arguments: vec![argument.to_owned()] });
     let want = [

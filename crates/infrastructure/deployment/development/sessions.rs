@@ -57,8 +57,8 @@ pub async fn attach(home: &Path, engine: &Engine, holder: Process, stream: impl 
             Request::Postgres(postgres) if postgres.structure.is_some() => root.get_or_try_init(|| source_root(home)).await?.as_path(),
             _ => Path::new("."),
         };
-        let (lease, values) = Box::pin(Lease::acquire(&docker, host, &owner, root, asked, bound)).await?;
-        Ok::<_, DeploymentError>((lease, values.into_iter().map(|(name, value)| (name.to_string(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>()))
+        let (acquired, values) = Box::pin(Lease::acquire(&docker, host, &owner, root, asked, bound)).await?;
+        Ok::<_, DeploymentError>((acquired, values.into_iter().map(|(name, value)| (name.to_string(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>()))
     };
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
     let server = Exclusive { concurrency: bound, .. };

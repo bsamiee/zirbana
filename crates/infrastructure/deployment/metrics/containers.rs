@@ -115,7 +115,8 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     let name = pool.map(|(name, _)| name).or_else(|| names.first().copied()).map(str::to_owned);
     let Some(id) = container.id.as_ref().filter(|id| !id.is_empty()) else {
         let subject = name.unwrap_or_else(|| "an unnamed container".to_owned());
-        return (None, vec![SampleFailure { error: DockerError::Missing { subject: format!("ID of {subject}") }.into(), subject }]);
+        let error = DockerError::Missing { subject: format!("ID of {subject}") }.into();
+        return (None, vec![SampleFailure { subject, error }]);
     };
     let failure = |subject: &str, error: DeploymentError| SampleFailure { subject: format!("{subject} {id}"), error };
     let _slot = match sampling.slot().await {
@@ -125,15 +126,15 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
     let running = container.state == Some(bollard::models::ContainerSummaryStateEnum::RUNNING);
     let labels = container.labels.as_ref();
     let application = labelled(labels, WorkloadLabel::Application).map(ProcessReference::from_hostname).transpose().map_err(|invalid| failure("application label of", PlanError::from(invalid).into()));
-    let member = [Member::Postgres, Member::Redis, Member::Valkey].into_iter().find(|&member| running && labelled(labels, WorkloadLabel::Member) == Some(member.into()));
-    let server = OptionFuture::from(member.map(async |member| {
+    let member = [Member::Postgres, Member::Redis, Member::Valkey].into_iter().find(|&candidate| running && labelled(labels, WorkloadLabel::Member) == Some(candidate.into()));
+    let server = OptionFuture::from(member.map(async |engine| {
         let sampled = async {
-            match member {
+            match engine {
                 Member::Postgres => postgres(docker, id).await.map(Either::Left),
-                _ => valkey(docker, id, member).await.map(Either::Right),
+                _ => valkey(docker, id, engine).await.map(Either::Right),
             }
         };
-        sampling.within("sample the service", sampled).await.map_err(|error| failure(&member.to_string(), error))
+        sampling.within("sample the service", sampled).await.map_err(|error| failure(&engine.to_string(), error))
     }));
     let pooler = OptionFuture::from(
         pool.filter(|_| running).map(async |(_, stored)| sampling.within("sample PgBouncer", pool_sample(docker, stored)).await.map(Box::new).map_err(|error| failure("PgBouncer", error))),

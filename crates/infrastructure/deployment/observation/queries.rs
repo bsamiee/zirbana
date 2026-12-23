@@ -20,10 +20,12 @@ impl fmt::Display for QueryReport {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
             QueryResult::Comparison(page) => table(out, page, |out, row| {
-                let latency = |side: Option<Latency>| fmt::from_fn(move |out| match side {
-                    Some(side) => write!(out, "{} p95", elapsed(side.p95_ns)),
-                    None => out.write_str("no requests"),
-                });
+                let latency = |side: Option<Latency>| {
+                    fmt::from_fn(move |text| match side {
+                        Some(side) => write!(text, "{} p95", elapsed(side.p95_ns)),
+                        None => text.write_str("no requests"),
+                    })
+                };
                 writeln!(out, "  {} · {}, baseline {}", row.route.endpoint.as_deref().unwrap_or_default(), latency(row.current), latency(row.baseline))
             }),
             QueryResult::Services(page) => table(out, page, |out, row| {

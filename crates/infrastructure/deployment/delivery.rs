@@ -182,9 +182,9 @@ pub async fn deliver(
     match trigger {
         Trigger::Branch => {
             let source = checkout.head(run, branch).await?;
-            promote(run, &checkout, branch, environment, source, &mut emit).await
+            Box::pin(promote(run, &checkout, branch, environment, source, &mut emit)).await
         }
-        Trigger::ChangeRequest(number) => reconcile_preview(run, &checkout, branch, environment, number, preview, &mut emit).await,
+        Trigger::ChangeRequest(number) => Box::pin(reconcile_preview(run, &checkout, branch, environment, number, preview, &mut emit)).await,
         Trigger::Drift => watch(run, &checkout, branch, environment, &mut emit).await,
         Trigger::Ignored => Ok(()),
     }
@@ -205,9 +205,9 @@ async fn promote(
     (checkout.head(run, branch).await? == source).ok_or(DeliveryError::RevisionAdvanced)?;
     let applied = async {
         let proposal = Proposal::prepare(run, prepared.definition.document(), environment, &prepared.host, None).await?;
-        report(proposal.apply(run, Some(Promotion { source, expected: Some(state.basis) })).await, emit)
+        report(Box::pin(proposal.apply(run, Some(Promotion { source, expected: Some(state.basis) }))).await, emit)
     };
-    applied.await.map_err(|error| prepared.definition.with_source(error))
+    Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error))
 }
 
 async fn reconcile_preview(
@@ -249,7 +249,7 @@ async fn reconcile_preview(
             }
             .await;
             let promoted = match promotion {
-                Ok(Some(source)) => promote(run, checkout, branch, environment, source, emit).await,
+                Ok(Some(source)) => Box::pin(promote(run, checkout, branch, environment, source, emit)).await,
                 Ok(None) => Ok(()),
                 Err(error) => Err(error.into()),
             };

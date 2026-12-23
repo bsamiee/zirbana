@@ -93,10 +93,8 @@ pub(crate) async fn with_helper<T>(target: ServiceTarget<'_>, mode: HelperMode<'
     match mode {
         HelperMode::Shadow { password, database } => {
             let command = held.config.and_then(|config| config.cmd).ok_or_else(|| missing("command"))?;
-            let uploads = match command.iter().any(|word| word == ARGUMENT) {
-                true => vec![upload(CONFIG, read_file(docker, &container, CONFIG).await?.ok_or_else(|| missing(CONFIG))?), access()],
-                false => Vec::new(),
-            };
+            let uploads =
+                if command.iter().any(|word| word == ARGUMENT) { vec![upload(CONFIG, read_file(docker, &container, CONFIG).await?.ok_or_else(|| missing(CONFIG))?), access()] } else { Vec::new() };
             helper(docker, server(image, network, password, database, command), &uploads, true, None, run).await
         }
         HelperMode::Client(until) => {

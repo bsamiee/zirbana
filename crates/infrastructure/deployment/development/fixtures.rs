@@ -97,11 +97,11 @@ impl Lease {
         let guarding = OptionFuture::from((!dedicated).then(|| lock(home.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
         let reader = engine_role(&database, EngineRole::Reader);
         let provisioned = async |server| {
-            let owner = Owner::Backend { name: literal!(Name, "fixture") };
+            let backend = Owner::Backend { name: literal!(Name, "fixture") };
             let migrator = schema.as_ref().map(|_| engine_role(&database, EngineRole::Migrator));
             let logins = [database.as_str(), reader.as_str()].into_iter().chain(migrator.as_deref()).map(|role| (role, CredentialKind::Login));
             let mut record = draw_credentials(Record { instances: BTreeMap::from([(instance.clone(), server)]) }, &instance, logins, UnwrapErr(SysRng));
-            let request = DatabaseRequest { schema: schema.as_ref(), ..DatabaseRequest::new((&owner, &database), (&postgres.extensions, &postgres.settings), postgres.limits, 1) };
+            let request = DatabaseRequest { schema: schema.as_ref(), ..DatabaseRequest::new((&backend, &database), (&postgres.extensions, &postgres.settings), postgres.limits, 1) };
             let target = ServiceTarget { docker, project: &project, stored: record.stored(&instance)?, bound };
             let (_, failures) = postgres::reconcile(target, &[request], async |_| Ok(())).await?;
             NEVec::try_from_vec(failures).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;

@@ -1,10 +1,10 @@
 mod execution;
 mod guest;
 
-use core::assert_matches;
 use core::convert::identity;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
+use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{io, slice};
 
@@ -173,7 +173,7 @@ fn limited(spec: ContainerSpec, limits: fn(HostConfig) -> HostConfig) -> Contain
     ContainerSpec { body: ContainerCreateBody { host_config: host_config.map(limits), ..spec.body.clone() }, ..spec }
 }
 
-fn restarting(name: RestartPolicyNameEnum, retries: i64) -> RestartPolicy { RestartPolicy { name: Some(name), maximum_retry_count: Some(retries) } }
+const fn restarting(name: RestartPolicyNameEnum, retries: i64) -> RestartPolicy { RestartPolicy { name: Some(name), maximum_retry_count: Some(retries) } }
 
 // --- [BODIES]
 
@@ -341,7 +341,7 @@ fn a_changed_container_names_each_field_and_a_rebuilt_network_replaces_its_membe
 fn first_container_of_a_project_takes_its_pulls_and_network_before_it(#[case] fields: &str, #[case] helped: bool) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
     let application = pinned(IMAGE)?;
-    let pulled = [application.clone()].into_iter().chain(helped.then(probe_image).transpose()?).collect::<Vec<_>>();
+    let pulled = iter::once(application.clone()).chain(helped.then(probe_image).transpose()?).collect::<Vec<_>>();
     let bridge = tools()?.network();
     let want = Plan { create: vec![Change::CreateNetwork(Box::new(bridge))], levels: vec![vec![Change::Create(Box::new(search.clone()))]], ..Plan::default() };
     let plan = Plan::new(&tools()?, slice::from_ref(&search), &[], &Observation::default())?;

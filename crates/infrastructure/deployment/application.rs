@@ -103,7 +103,7 @@ pub(crate) async fn launched(
             Source::Image(_) => None,
             Source::Base(_) | Source::Files(_) => Some(input.get_or_try_init(|| image::input(host, ready(Ok(located.to_vec())))).await?),
         };
-        image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound)).await
+        Box::pin(image::image((docker, daemon), host, &document.backend, app, input, &plain(app, None), (None, bound))).await
     };
     let (mut started, mut rejected) = (Vec::new(), Vec::new());
     for mut wave in schedule.waves {

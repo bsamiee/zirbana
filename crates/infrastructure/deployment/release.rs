@@ -112,7 +112,7 @@ impl<'definition> Release<'definition> {
         let builders =
             engines.iter().map(|(name, (_, _, daemon))| (name, Semaphore::new(daemon.info.ncpu.and_then(|count| usize::try_from(count).ok()).unwrap_or(1).max(1)))).collect::<BTreeMap<_, _>>();
         let acquired = stream::iter(artifacts)
-            .map(async |(app, platform, targets)| Box::pin(release.artifact(host, (app, platform), &targets, &builders, images, bound, &claim)).await.map(|held| (app, held)))
+            .map(async |(app, platform, targets)| Box::pin(release.artifact(host, (app, platform), &targets, &builders, (images, bound), &claim)).await.map(|held| (app, held)))
             .buffered(bound.get())
             .try_collect::<Vec<_>>()
             .await?;
@@ -132,8 +132,7 @@ impl<'definition> Release<'definition> {
         (app, platform): (&App, &Platform),
         targets: &NEVec<(&Id<{ Kind::Machine }>, &Docker, &Daemon)>,
         builders: &BTreeMap<&Name, Semaphore>,
-        images: &HashMap<Reference, PinnedImage>,
-        bound: NonZero<usize>,
+        (images, bound): (&HashMap<Reference, PinnedImage>, NonZero<usize>),
         claim: &Mutex<&mut Claim<'_, Deployed>>,
     ) -> Result<Vec<(Name, Result<Runnable, DeploymentError>)>, DeploymentError> {
         let build = self.operation(OperationTarget::Artifact { app: app.id.clone(), platform: platform.clone() }, OperationAction::Build);
@@ -153,21 +152,21 @@ impl<'definition> Release<'definition> {
             (recorded_digest, replicas)
         };
         let (machine, builder, platform_host) = *targets.first();
-        let assembled = async {
+        let assembled = Box::pin(async {
             let evidence = replicas.iter().filter_map(|(_, docker, _, _, native)| native.as_ref().or(recorded_digest.as_ref()).map(|digest| (*docker, digest)));
             match resident(platform, evidence).await? {
                 Some(artifact) => Ok(artifact),
                 None => {
                     let _building = OptionFuture::from(builders.get(machine.name()).map(Semaphore::acquire)).await.transpose().map_err(io::Error::other)?;
                     let settings = plain(app, Some(self.environment));
-                    let image = image::image((builder, platform_host), host, &self.document.backend, app, self.input.as_ref(), &settings, (Some(images), bound)).await?;
+                    let image = Box::pin(image::image((builder, platform_host), host, &self.document.backend, app, self.input.as_ref(), &settings, (Some(images), bound))).await?;
                     match recorded_digest.as_ref() {
                         Some(digest) if digest != &image.reference.digest => Err(DockerError::ImageChanged { image: app.id.to_string(), digest: digest.clone() }.into()),
                         _ => Ok((builder, image)),
                     }
                 }
             }
-        }
+        })
         .await;
         let (source, image) = match assembled {
             Ok(artifact) => artifact,
@@ -177,13 +176,13 @@ impl<'definition> Release<'definition> {
         {
             let mut claim = claim.lock().await;
             claim.complete(&build, NativeReceipt::Artifact { digest: recorded_digest.unwrap_or_else(|| digest.clone()) }, Timestamp::now()).await?;
-            for (machine, _, _, operation, _) in &replicas {
-                claim.intend(operation, Timestamp::now(), Some((*machine).clone())).await?;
+            for (replica, _, _, operation, _) in &replicas {
+                claim.intend(operation, Timestamp::now(), Some((*replica).clone())).await?;
             }
         }
         let (layout, platforms) = (OnceCell::new(), nev![platform.clone()]);
         stream::iter(replicas)
-            .map(async |(machine, destination, daemon, operation, saved)| {
+            .map(async |(replica, destination, daemon, operation, saved)| {
                 let resident: Result<_, DockerError> = try {
                     let known = OptionFuture::from(saved.as_ref().map(|expected| image::resident(destination, expected, platform))).await.transpose()?.flatten();
                     let runnable = match (known, &app.source) {
@@ -207,7 +206,7 @@ impl<'definition> Release<'definition> {
                 if let Ok(runnable) = &resident {
                     claim.lock().await.complete(&operation, NativeReceipt::Artifact { digest: runnable.reference.digest.clone() }, Timestamp::now()).await?;
                 }
-                Ok((machine.name().clone(), resident.map_err(DeploymentError::from)))
+                Ok((replica.name().clone(), resident.map_err(DeploymentError::from)))
             })
             .buffered(bound.get())
             .try_collect()

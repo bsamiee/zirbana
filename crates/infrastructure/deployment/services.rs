@@ -259,9 +259,10 @@ impl<'definition> Services<'definition> {
             let (image, installation) = match &part.installation {
                 Some(requested) => {
                     let (unit, invalid) = (self.project.container_name(name), postgres::invalid(name));
-                    let installation = match observed.volumes.iter().any(|volume| volume.name == unit) {
-                        true => requested.clone().preserving(stored.instance.postgres.as_deref()).map_err(&invalid)?,
-                        false => requested.clone(),
+                    let installation = if observed.volumes.iter().any(|volume| volume.name == unit) {
+                        requested.clone().preserving(stored.instance.postgres.as_deref()).map_err(&invalid)?
+                    } else {
+                        requested.clone()
                     };
                     let settings = installation.parameters(self.postgres).map_err(invalid)?;
                     servers.insert(unit, postgres::configuration::Server { settings, system: stored.instance.system_identifier, endpoints: postgres::endpoints(stored)? });
@@ -322,8 +323,8 @@ fn request<'definition>(source: &Instance, share: &'definition Share, inputs: &S
         ShareKind::Database { structure, queues, streams, .. } => {
             let captured = || inputs.get(instance, owner).cloned().ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
             let (definitions, producers) = queue_definitions(queues, streams);
-            let queues = QueueRequest { definitions, relay_targets: transfers.get(owner).copied().unwrap_or_default(), producers };
-            Ok(ShareRequest { share, schema: structure.as_ref().map(|_| captured()).transpose()?, queues })
+            let queued = QueueRequest { definitions, relay_targets: transfers.get(owner).copied().unwrap_or_default(), producers };
+            Ok(ShareRequest { share, schema: structure.as_ref().map(|_| captured()).transpose()?, queues: queued })
         }
         ShareKind::Identity(_) => Err(DriverError::Unshared { owner: owner.clone(), category: source.category }),
         ShareKind::Bucket(_) | ShareKind::Prefix => Ok(ShareRequest { share, schema: None, queues: QueueRequest::default() }),
@@ -338,7 +339,7 @@ pub(crate) fn service_containers(
 ) -> Result<NEVec<ServiceContainer>, DeploymentError> {
     let required = requirements(category, member).ok_or(DeploymentError::Formless { category, member })?;
     let undrawn = required.secrets.iter().filter(|secret| !secrets.contains_key(secret)).copied().collect();
-    NEVec::try_from_vec(undrawn).map_or(Ok(()), |secrets| Err(DeploymentError::Undrawn { instance: instance.clone(), secrets }))?;
+    NEVec::try_from_vec(undrawn).map_or(Ok(()), |missing| Err(DeploymentError::Undrawn { instance: instance.clone(), secrets: missing }))?;
     let request = ContainerRequest { instance, category, mode, secrets };
     let containers = service!(member, |service| service.containers(request)).ok_or(DeploymentError::Formless { category, member })?;
     Ok(containers.into_nonempty_iter().map(|container| ServiceContainer { volume: container.volume.filter(|_| mode == ServiceMode::Deployed), ..container }).collect())

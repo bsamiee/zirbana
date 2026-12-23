@@ -176,7 +176,8 @@ impl Sampling {
 
     async fn slot(&self) -> Result<SemaphorePermit<'_>, DeploymentError> {
         let waiting = OptionFuture::from(self.until.map(|until| timeout_at(until, self.slots.acquire()))).await.transpose();
-        let slot = match waiting.map_err(|source| CollectionError::Deadline { operation: "acquire a container sampling slot", source })? {
+        let waited = waiting.map_err(|source| CollectionError::Deadline { operation: "acquire a container sampling slot", source })?;
+        let slot = match waited {
             Some(slot) => slot,
             None => self.slots.acquire().await,
         };
@@ -239,7 +240,7 @@ async fn remote_machines(document: &Document, environment: &Environment, control
         let accounts = crate::accounts::Accounts::new(&held.names, native);
         Ok::<_, DeploymentError>((held.names, accounts, state))
     };
-    let access = sampling.within("read machine access inputs", access).await.map_err(Arc::new);
+    let access = Box::pin(sampling.within("read machine access inputs", access)).await.map_err(Arc::new);
     let project = crate::ownership::project(&document.backend, environment.id.name());
     let connections = access.as_ref().map(|(names, accounts, state)| (Connections::new(&project, environment, accounts, names), state));
     let sampled = stream::iter(&environment.machines).map(async |machine| {
@@ -249,18 +250,18 @@ async fn remote_machines(document: &Document, environment: &Environment, control
                 return Err(Arc::new(DeploymentError::Unsupported { target: name.clone(), reason: format!("{} has no SSH transport for Docker metrics", machine.capacity) }));
             }
             let (connections, state) = connections.as_ref().map_err(|error| Arc::clone(error))?;
-            let access = sampling.within("reach machine", remote::server::observe(connections, machine, state)).await.map_err(Arc::new)?;
-            Ok((access.connected(name).map_err(Arc::new)?, &state.contents.record))
+            let reachable = Box::pin(sampling.within("reach machine", remote::server::observe(connections, machine, state))).await.map_err(Arc::new)?;
+            Ok((reachable.connected(name).map_err(Arc::new)?, &state.contents.record))
         };
-        let sample = match reached.await {
+        let sample = match Box::pin(reached).await {
             Err(error) => MachineSample { containers: Err(error), host: None },
             Ok((connection, record)) => {
                 let containers = async {
                     let docker = zirbana_docker::Docker::connect(zirbana_docker::Host::from(&connection))?;
                     ContainerSamples::observe(&docker, &project, Some(record), sampling).await
                 };
-                let machine = connection.clone().into();
-                let host = async { sampling.within("sample machine host", async { facts::Host::observe(&machine).await.map_err(DriverError::from) }).await.map(HostSample::from) };
+                let sampled = connection.clone().into();
+                let host = async { sampling.within("sample machine host", async { facts::Host::observe(&sampled).await.map_err(DriverError::from) }).await.map(HostSample::from) };
                 let (containers, host) = tokio::join!(containers, host);
                 MachineSample { containers: containers.map_err(Arc::new), host: Some(host) }
             }

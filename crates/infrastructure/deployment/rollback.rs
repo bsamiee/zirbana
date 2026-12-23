@@ -1,7 +1,5 @@
 use core::fmt;
 use core::num::NonZero;
-use std::io;
-use std::path::{Path, PathBuf};
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -47,18 +45,6 @@ pub struct Rollback {
 }
 
 impl Rollback {
-    pub async fn load(path: &Path) -> Result<Self, DeploymentError> {
-        let read = |source| RestoreError::Read { path: path.to_owned(), source };
-        let bytes = fs_err::tokio::read(path).await.map_err(read)?;
-        Ok(zirbana::decoding::read(&bytes).map_err(|source| read(io::Error::other(source)))?)
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
-        let write = |source| RestoreError::Save { path: path.to_owned(), source };
-        let contents = serde_json::to_vec_pretty(self).map_err(|error| write(io::Error::from(error)))?;
-        Ok(zirbana_filesystem::replace(path, 0o600, contents.as_slice()).map_err(write)?)
-    }
-
     #[must_use]
     pub const fn target(&self) -> Revision { self.target }
 
@@ -215,18 +201,6 @@ pub enum RestoreError {
     MissingMachine(Name),
     #[error("the saved rollback for {0} no longer agrees with the deployment")]
     Changed(Name),
-    #[error("could not read rollback plan {}", path.display())]
-    Read {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("could not write rollback plan {}", path.display())]
-    Save {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
 }
 
 impl From<RestoreError> for DeploymentError {

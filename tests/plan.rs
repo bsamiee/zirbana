@@ -232,8 +232,8 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         offline: BTreeSet::from([system]),
         ..zirbana_service_manager::Observation::default()
     };
-    let wanted = resources.daemons.iter().map(|daemon| service(prefix, daemon, home)).collect::<Vec<_>>();
-    let daemons = services.plan(prefix, &wanted, &observed).map_err(Failure::Daemons)?;
+    let requested = resources.daemons.iter().map(|daemon| service(prefix, daemon, home)).collect::<Vec<_>>();
+    let daemons = services.plan(prefix, &requested, &observed).map_err(Failure::Daemons)?;
     let install = vec![
         Installation { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.prune", user, zirbana_service_manager::plan::Action::Restart(BTreeMap::new())) },
         Installation { version: "2.1.0".to_owned(), differs: false, timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())) },
@@ -409,8 +409,8 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
             (box_host.clone(), Limits { cpus: Some(4), memory_bytes: Some(1 << 30), gpus: Some(1), ..available }),
         ]),
         addresses: BTreeMap::from([
-            (web.clone(), BTreeSet::from([Ipv4Addr::new(10, 20, 1, 7).into(), Ipv4Addr::new(10, 21, 3, 9).into()])),
-            (box_host.clone(), BTreeSet::from([Ipv4Addr::new(10, 20, 2, 8).into(), Ipv4Addr::new(10, 21, 4, 10).into()])),
+            (web, BTreeSet::from([Ipv4Addr::new(10, 20, 1, 7).into(), Ipv4Addr::new(10, 21, 3, 9).into()])),
+            (box_host, BTreeSet::from([Ipv4Addr::new(10, 20, 2, 8).into(), Ipv4Addr::new(10, 21, 4, 10).into()])),
         ]),
         ..Evidence::default()
     };

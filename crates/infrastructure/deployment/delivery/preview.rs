@@ -153,7 +153,7 @@ pub(crate) async fn apply_preview(
     let storage = run.bounded(async || storage(&document, environment, host).await).await?;
     let holder = host.claimant(format_args!("preview {environment}")).map_err(StateFailure::from)?;
     let mut claim = storage.open(&index, &holder).await?;
-    let result = async {
+    let result = Box::pin(async {
         let now = Timestamp::now();
         (now < expires).then_some(()).ok_or(PreviewError::Expired(expires))?;
         let entries = preview_index(claim.state(), preview.source.repository);
@@ -180,12 +180,12 @@ pub(crate) async fn apply_preview(
             })
             .unwrap_or(operation);
         claim.dispatch(&id, now, None, receipt).await?;
-        let applied = crate::plan::Proposal::prepare(run, &document, &target, host, None).await?.apply(run, Some(Promotion { source: preview.source, expected: None })).await?;
+        let applied = Box::pin(crate::plan::Proposal::prepare(run, &document, &target, host, None).await?.apply(run, Some(Promotion { source: preview.source, expected: None }))).await?;
         if applied.failures.is_empty() {
             claim.finish(&id, OperationOutcome::Applied, Timestamp::now()).await?
         }
         Ok(applied)
-    }
+    })
     .await;
     claim.release_after(result, preview_release).await
 }

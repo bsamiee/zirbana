@@ -216,12 +216,12 @@ async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> R
     let comparing = stream::iter(core::mem::take(&mut planned.changes)).map(|change| compared(target, &server, (&observed, &changing), change)).buffered(bound.get()).collect::<Vec<_>>();
     let (changes, mut errors): (Vec<_>, Vec<_>) = comparing.await.into_iter().partition_result();
     let queueing = stream::iter(desired)
-        .map(async |request| queues::plan(&server, request, observed.databases.contains_key(request.spelling)).await.map_err(|source| (request.spelling.to_owned(), source)))
+        .map(async |request| queues::plan(&server, request, observed.databases.contains_key(request.spelling)).await.map_err(|source| Box::new((request.spelling.to_owned(), source))))
         .buffered(bound.get())
         .collect::<Vec<_>>();
     let (work, unread): (Vec<_>, Vec<_>) = queueing.await.into_iter().partition_result();
     errors.extend(unread);
-    let rejected = errors.iter().map(|(database, _)| database.as_str()).collect::<BTreeSet<_>>();
+    let rejected = errors.iter().map(|failed| failed.0.as_str()).collect::<BTreeSet<_>>();
     let excluded = rejected.iter().flat_map(|&database| role_names(database).iter().map(str::to_owned).collect::<Vec<_>>()).collect::<BTreeSet<_>>();
     planned.changes.extend(changes.into_iter().flatten().filter(|change| match change.target() {
         ChangeTarget::Database(database) => !rejected.contains(database),
@@ -229,7 +229,7 @@ async fn review(target: ServiceTarget<'_>, desired: &[DatabaseRequest<'_>]) -> R
     }));
     planned.pooler_limits = planned.pooler_limits.filter(|_| rejected.is_empty());
     let work = work.into_iter().flatten().filter(|change| !rejected.contains(change.database())).collect();
-    Ok((planned, work, errors.into_iter().map(|(_, source)| source).collect()))
+    Ok((planned, work, errors.into_iter().map(|failed| failed.1).collect()))
 }
 
 async fn open_files(target: ServiceTarget<'_>) -> Result<u64, DriverError> {
@@ -262,15 +262,15 @@ async fn compared(
     server: &Server<'_>,
     (observed, changing): (&LiveState, &BTreeSet<String>),
     change: DatabaseChange,
-) -> Result<Option<DatabaseChange>, (String, DriverError)> {
+) -> Result<Option<DatabaseChange>, Box<(String, DriverError)>> {
     let DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout } = change else { return Ok(Some(change)) };
     let Some(found) = observed.databases.get(&database).filter(|_| !changing.contains(&database)) else {
         return Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Deferred { files, allowed_hazards }, digest, lock_timeout }));
     };
-    match schemas::plan(target, (&database, &roles.owner), server.endpoints.password, (&files, &allowed_hazards)).await {
+    match Box::pin(schemas::plan(target, (&database, &roles.owner), server.endpoints.password, (&files, &allowed_hazards))).await {
         Ok(plans) if plans.is_empty() && found.schema.digest() == Some(&digest) => Ok(None),
         Ok(plans) => Ok(Some(DatabaseChange::ApplySchema { database, roles, schema: Comparison::Planned(plans), digest, lock_timeout })),
-        Err(source) => Err((database, source)),
+        Err(source) => Err(Box::new((database, source))),
     }
 }
 
@@ -278,7 +278,7 @@ async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }:
     let ServiceTarget { docker, stored, bound, .. } = target;
     let server = server(endpoints(stored)?, bound);
     let applied = server.apply(changes, &|role| stored.instance.share_secret(role, Generated::Password)).await;
-    let is_ready = |target: ChangeTarget<'_>| applied.get(&target).is_none_or(|outcome| outcome.failure.is_none());
+    let is_ready = |changed: ChangeTarget<'_>| applied.get(&changed).is_none_or(|outcome| outcome.failure.is_none());
     let ready_work = work.iter().filter(|change| is_ready(ChangeTarget::Database(change.database())) && change.required_role().is_none_or(|role| is_ready(ChangeTarget::Role(role))));
     let queued = stream::iter(zirbana::errors::grouped::<_, _, Vec<_>>(ready_work.map(|change| (change.database(), [change]))))
         .map(async |(_, group)| {
@@ -301,11 +301,11 @@ async fn apply(target: ServiceTarget<'_>, ServerPlan { changes, pooler_limits }:
             let plans = match wanted {
                 Comparison::Planned(plans) => plans,
                 Comparison::Deferred { files, allowed_hazards } => {
-                    compared = schemas::plan(target, (database, &roles.owner), server.endpoints.password, (files, allowed_hazards)).await?;
+                    compared = Box::pin(schemas::plan(target, (database, &roles.owner), server.endpoints.password, (files, allowed_hazards))).await?;
                     &compared
                 }
             };
-            schemas::apply(target, database, (&roles.owner, password), plans, lock_timeout).await?;
+            Box::pin(schemas::apply(target, database, (&roles.owner, password), plans, lock_timeout)).await?;
             Ok::<_, DriverError>(server.record_schema_digest(database, roles, digest).await?)
         })
         .buffered(bound.get())

@@ -96,11 +96,11 @@ pub(super) async fn plan(
     (files, allowed_hazards): (&[(PathBuf, Vec<u8>)], &BTreeSet<HazardKind>),
 ) -> Result<Vec<SchemaPlan>, DriverError> {
     let [secret, fence] = [(); 2].map(|()| draw(Generated::Password, &mut UnwrapErr(SysRng)));
-    with_helper(target, HelperMode::Shadow { password: &secret, database }, async |helper| {
+    Box::pin(with_helper(target, HelperMode::Shadow { password: &secret, database }, async |helper| {
         let live = helper.administrator(target.stored.name.as_ref(), database, administrator);
         let scratch = helper.administrator("127.0.0.1", database, &secret);
         schema::plan(live, scratch, PlanRequest { owner, files, allowed_hazards, reserved_schemas: &[SCHEMA], fence: &fence }).await
-    })
+    }))
     .await
 }
 
@@ -108,10 +108,10 @@ pub(super) async fn apply(target: ServiceTarget<'_>, database: &str, (owner, pas
     if !plans.iter().any(SchemaPlan::is_executable) {
         return Ok(());
     }
-    with_helper(target, HelperMode::SchemaApply, async |helper| {
+    Box::pin(with_helper(target, HelperMode::SchemaApply, async |helper| {
         let session = ToolSession { user: owner, ..helper.administrator(target.stored.name.as_ref(), database, password) };
         let applied = schema::apply(session, plans, lock_timeout, &[SCHEMA]).await;
         applied.map_err(|InterruptedApply { schema, completed, source }| DriverError::SchemaApply { database: database.to_owned(), schema, completed, source: Box::new(source) })
-    })
+    }))
     .await
 }

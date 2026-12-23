@@ -185,8 +185,8 @@ fn driver(error: &DriverError) -> FailureClass {
         | DriverError::Postgres(PostgresError::Io(source)) => source.into(),
         DriverError::Docker(DockerError::Registry(source)) | DriverError::Registry(source) => registry(source),
         DriverError::Docker(DockerError::Ssh(source)) | DriverError::Machine(MachineError::Ssh(source)) => ssh(source),
-        DriverError::Docker(DockerError::ImageChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. })
-        | DriverError::Machine(MachineError::Timeout { .. }) => FailureClass::Retry,
+        DriverError::Docker(DockerError::ImageChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. }) | DriverError::Machine(MachineError::Timeout { .. }) =>
+            FailureClass::Retry,
         DriverError::Docker(DockerError::Conflict(_) | DockerError::DependencyCycle { .. } | DockerError::Exited { .. } | DockerError::UnsupportedHost { .. })
         | DriverError::Image(BuildError::Source(_) | BuildError::Ecosystem(_))
         | DriverError::Plan(_)

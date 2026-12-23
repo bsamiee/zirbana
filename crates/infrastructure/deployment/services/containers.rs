@@ -160,8 +160,8 @@ pub(crate) fn specs(
     };
     let (assembled, errors): (Vec<_>, Vec<_>) = services
         .into_iter()
-        .map(|(name, member, image, units)| {
-            let (specs, errors): (Vec<_>, Vec<_>) = units.into_iter().map(|unit| made((&name, member, &image), unit)).partition_result();
+        .map(|(name, member, image, members)| {
+            let (specs, errors): (Vec<_>, Vec<_>) = members.into_iter().map(|unit| made((&name, member, &image), unit)).partition_result();
             (NEVec::try_from_vec(specs), errors)
         })
         .unzip();

@@ -50,9 +50,7 @@ impl From<Image> for Runnable {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn registry_client(config: Option<&SecretString>) -> Result<Client, DeploymentError> {
-    Ok(Client::new(config.map(ExposeSecret::expose_secret))?)
-}
+pub(crate) fn registry_client(config: Option<&SecretString>) -> Result<Client, DeploymentError> { Ok(Client::new(config.map(ExposeSecret::expose_secret))?) }
 
 pub(crate) fn evaluator(home: EngineHome<'_>) -> Evaluator { Evaluator::new(home.path(Location::Directory(Directory::Readings)), NAMESPACE) }
 
@@ -64,7 +62,7 @@ pub(crate) async fn input<'app>(host: &Host, located: impl Future<Output = Resul
         let path = file.path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidFilename, file.path.display().to_string()))?;
         Ok((app.id.clone(), (path.to_owned(), file.render(app))))
     });
-    Ok(BuildInput { generated: generated.collect::<io::Result<_>>()?, working: working?, evaluator: evaluator(home) })
+    Ok(BuildInput { working: working?, generated: generated.collect::<io::Result<_>>()?, evaluator: evaluator(home) })
 }
 
 pub(crate) async fn resident(docker: &Docker, digest: &Digest, platform: &Platform) -> Result<Option<Runnable>, DockerError> {

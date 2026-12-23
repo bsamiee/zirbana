@@ -123,13 +123,13 @@ impl ProcessContainer {
             };
             instrumentation.variables(&app.source)
         });
-        let telemetry = telemetry.into_iter().filter(|(name, _)| !variables.iter().any(|pair| pair.split_once('=').is_some_and(|(key, _)| key == *name)));
+        let telemetry = telemetry.into_iter().filter(|(variable, _)| !variables.iter().any(|pair| pair.split_once('=').is_some_and(|(key, _)| key == *variable)));
         let instrumented = release.filter(|_| telemetry.clone().any(|(key, _)| key == RESOURCE_ATTRIBUTES)).map(|(runtime, ..)| runtime.release.id);
         let base = ContainerCreateBody {
             entrypoint: entry,
             labels: Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Application), address.clone()), (NAMESPACE.key(Label::Manager), "application".to_owned())])),
             exposed_ports: exposed.map(|key| vec![key]),
-            env: Some(variables.iter().cloned().chain(listening).chain(served).chain(telemetry.map(|(name, value)| format!("{name}={value}"))).collect()),
+            env: Some(variables.iter().cloned().chain(listening).chain(served).chain(telemetry.map(|(variable, value)| format!("{variable}={value}"))).collect()),
             host_config: Some(HostConfig { memory, nano_cpus, device_requests, port_bindings, mounts: (!mounts.is_empty()).then_some(mounts), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };

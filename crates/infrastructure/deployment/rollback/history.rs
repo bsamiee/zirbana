@@ -31,7 +31,7 @@ pub(super) fn guard(state: &Snapshot<Deployed>, revision: Revision, applied_only
             NativeReceipt::ReleaseGuard { digest } => Some(digest),
             _ => None,
         })
-        .last()
+        .next_back()
 }
 
 pub(super) fn ingress_dispatched(state: &Snapshot<Deployed>, revision: Revision) -> bool {
