@@ -19,7 +19,7 @@ name = "valkey"
 path = "../../../tests/crates/databases/valkey/main.rs"
 
 [features]
-opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:zirbana-telemetry"]
 
 [dependencies]
 futures = { workspace = true, features = ["alloc"] }
@@ -30,7 +30,6 @@ jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
-opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 redis.workspace = true
 secrecy.workspace = true
 serde.workspace = true
