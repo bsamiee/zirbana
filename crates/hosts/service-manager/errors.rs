@@ -61,8 +61,6 @@ pub enum ServiceError {
     Stalled { action: String, within: Duration },
     #[error("recover the interrupted change in `{}` first", journal.display())]
     Interrupted { journal: PathBuf },
-    #[error("the journal names `{}`, which its service does not own", path.display())]
-    ForeignJournal { path: PathBuf },
     #[error("could not encode `{subject}`")]
     Encode { subject: String, source: Box<dyn core::error::Error + Send + Sync> },
     #[error(transparent)]

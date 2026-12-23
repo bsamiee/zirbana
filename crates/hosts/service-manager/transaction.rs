@@ -14,7 +14,7 @@ use crate::errors::ServiceError;
 use crate::manager::{Manager, ServiceManager};
 use crate::plan::{Action, Change, Plan, ServiceChange};
 use crate::readiness::wait;
-use crate::service::{FileKind, Scope, ServiceId, Start, grouped};
+use crate::service::{FileKind, Scope, ServiceId, grouped};
 use crate::status::{ActiveState, ProcessState, ServiceStatus};
 use crate::{launchd, systemd};
 
@@ -170,7 +170,6 @@ impl ServiceManager {
         let Some((&owner, _)) = units.last_key_value() else { return Ok(()) };
         let file = self.journal(&ServiceId::new(name.to_owned(), owner));
         let mut journal = Journal { name: name.to_owned(), stage: Stage::Preparing, units };
-        self.check(&journal, &file, owner)?;
         self.record(&journal, &file, owner).await?;
         let outcome = async {
             for (&scope, Unit { paths, .. }) in &journal.units {
@@ -218,7 +217,7 @@ impl ServiceManager {
     async fn settle_recorded(&self, file: &Path, owner: Scope) -> Result<bool, NEVec<ServiceError>> {
         match self.machine.read(file, owner.into()).await.map_err(ServiceError::from)? {
             Some(bytes) => {
-                let journal = self.decode(file, &bytes, owner)?;
+                let journal = self.decode(file, &bytes)?;
                 self.settle(&journal, file, owner).await?;
                 Ok(journal.stage == Stage::Applied)
             }
@@ -305,29 +304,7 @@ impl ServiceManager {
         self.machine.write(file, bytes, options).await.map_err(|error| if error.is_existing_file() { ServiceError::Interrupted { journal: file.to_owned() } } else { error.into() })
     }
 
-    fn decode(&self, file: &Path, bytes: &[u8], owner: Scope) -> Result<Journal, ServiceError> {
-        let journal = self.machine.decode::<Journal>(&format!("journal `{}`", file.display()), bytes)?;
-        self.check(&journal, file, owner)?;
-        Ok(journal)
-    }
-
-    fn check(&self, journal: &Journal, file: &Path, owner: Scope) -> Result<(), ServiceError> {
-        let foreign = |path: &Path| ServiceError::ForeignJournal { path: path.to_owned() };
-        let named = journal.name.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@')));
-        (named && self.journal(&ServiceId::new(journal.name.clone(), owner)) == file).ok_or_else(|| foreign(file))?;
-        journal.units.last_key_value().is_some_and(|(&scope, _)| scope == owner).ok_or_else(|| foreign(file))?;
-        journal.units.iter().try_for_each(|(&scope, unit)| {
-            let id = ServiceId::new(journal.name.clone(), scope);
-            let expected = match self.manager {
-                Manager::Systemd => [self.uploads(&id), self.environment_path(&id), systemd::drop_ins(self, &id), systemd::enabled_link(self, &id)]
-                    .into_iter()
-                    .chain(systemd::timer_paths(self, &id))
-                    .collect::<BTreeSet<_>>(),
-                Manager::Launchd => [self.uploads(&id), self.unit_path(&id, Start::Manual), self.unit_path(&id, Start::Login)].into(),
-            };
-            unit.paths.iter().find(|path| !expected.contains(*path)).map_or(Ok(()), |path| Err(foreign(path)))
-        })
-    }
+    fn decode(&self, file: &Path, bytes: &[u8]) -> Result<Journal, ServiceError> { Ok(self.machine.decode(&format!("journal `{}`", file.display()), bytes)?) }
 }
 
 async fn each(units: &BTreeMap<Scope, Unit>, step: impl AsyncFn(Scope, &Unit) -> Result<(), ServiceError>) -> Result<(), NEVec<ServiceError>> {
@@ -345,7 +322,7 @@ impl ServiceManager {
             Manager::Launchd => bound.get(),
         };
         let failed = stream::iter(journals(self, prefix).await?)
-            .map(async |(file, bytes, owner)| self.settle(&self.decode(&file, &bytes, owner)?, &file, owner).await)
+            .map(async |(file, bytes, owner)| self.settle(&self.decode(&file, &bytes)?, &file, owner).await)
             .buffered(parallel)
             .filter_map(async |result| result.err())
             .flat_map(stream::iter)

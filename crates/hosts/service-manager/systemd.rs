@@ -26,8 +26,6 @@ pub(crate) fn enabled_link(manager: &ServiceManager, ServiceId { name, scope }: 
     manager.units(*scope).join(format!("{}.wants", login_target(*scope))).join(format!("{name}.service"))
 }
 
-pub(crate) fn drop_ins(manager: &ServiceManager, ServiceId { name, scope }: &ServiceId) -> PathBuf { manager.units(*scope).join(format!("{name}.service.d")) }
-
 pub(crate) fn timer_paths(manager: &ServiceManager, ServiceId { name, scope }: &ServiceId) -> [PathBuf; 3] {
     let units = manager.units(*scope);
     let timer = format!("{name}.timer");

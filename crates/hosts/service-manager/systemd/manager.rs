@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -9,6 +8,7 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::de::value::{self, StrDeserializer};
 use validated::Validated;
 use zirbana_machine::commands::{CommandOutput, Privilege};
 
@@ -199,15 +199,7 @@ fn read(name: &str, exit: u32, output: &str, properties: &BTreeMap<&str, &str>) 
         Some("no") | None => Ok(false),
         Some(_) => Err(malformed()),
     }?;
-    let active = properties.get("ActiveState").map(|value| match *value {
-        "active" => ActiveState::Active,
-        "activating" => ActiveState::Activating,
-        "reloading" | "refreshing" => ActiveState::Reloading,
-        "deactivating" => ActiveState::Deactivating,
-        "inactive" => ActiveState::Inactive,
-        "failed" => ActiveState::Failed,
-        _ => ActiveState::Other,
-    });
+    let active = properties.get("ActiveState").map(|&state| ActiveState::deserialize(StrDeserializer::<value::Error>::new(state)).unwrap_or(ActiveState::Other));
     let enabled = match properties.get("UnitFileState").copied() {
         Some("enabled") => Some(true),
         Some("enabled-runtime" | "disabled" | "static" | "indirect") => Some(false),
@@ -226,23 +218,5 @@ fn read(name: &str, exit: u32, output: &str, properties: &BTreeMap<&str, &str>) 
 }
 
 fn drop_in_paths(raw: &str) -> Vec<PathBuf> {
-    let mut remaining = raw.trim_ascii();
-    iter::from_fn(|| {
-        let current = remaining;
-        (!current.is_empty()).then(|| {
-            let split = current.match_indices(".conf").find_map(|(index, marker)| {
-                let end = index + marker.len();
-                let after = current.get(end..)?.strip_prefix(' ')?.trim_start_matches(' ');
-                after.starts_with('/').then_some((current.get(..end)?, after))
-            });
-            match split {
-                Some((path, next)) => {
-                    remaining = next;
-                    PathBuf::from(path)
-                }
-                None => PathBuf::from(mem::take(&mut remaining)),
-            }
-        })
-    })
-    .collect()
+    raw.replace(".conf /", ".conf\0/").split('\0').filter(|path| !path.is_empty()).map(PathBuf::from).collect()
 }

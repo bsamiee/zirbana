@@ -63,7 +63,7 @@ impl ContainerSpec {
             None => config.get(field),
         };
         let tampered = body.iter().filter(|(field, value)| live(field).is_some_and(|live| !agrees(value, live))).map(|(field, _)| field.clone());
-        let environment = held.config.as_ref().and_then(|config| config.env.as_deref());
+        let environment = held.config.as_ref().and_then(|settings| settings.env.as_deref());
         let recorded = namespace.value(actual, Label::Inherited);
         let extended = recorded.map(|recorded| fingerprint(&inherited(environment, self.body.env.as_deref())).map(|digest| recorded != digest)).transpose()?;
         let dead = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::DEAD);

@@ -363,7 +363,7 @@ fn service(error: &ServiceError) -> ExitCode {
         ServiceError::Interrupted { .. } => ExitCode::TempFail,
         ServiceError::Status { .. } => ExitCode::Protocol,
         ServiceError::Encode { .. } => ExitCode::Software,
-        ServiceError::Unsupported { .. } | ServiceError::Overridden { .. } | ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } | ServiceError::ForeignJournal { .. } =>
+        ServiceError::Unsupported { .. } | ServiceError::Overridden { .. } | ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } =>
             ExitCode::DataErr,
         ServiceError::NotReady { .. } | ServiceError::FailedDependencies { .. } | ServiceError::Stalled { .. } => ExitCode::Unavailable,
     }

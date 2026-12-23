@@ -36,6 +36,7 @@ pub enum ProcessState {
 pub enum ActiveState {
     Active,
     Activating,
+    #[serde(alias = "refreshing")]
     Reloading,
     Deactivating,
     Inactive,
