@@ -6,20 +6,23 @@ use core::time::Duration;
 use std::io::{self, ErrorKind};
 
 use futures::future::OptionFuture;
+use futures::{TryStreamExt, stream};
 use rstest::rstest;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+#[cfg(target_os = "linux")]
+use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::readiness::{Check, CheckError, Readiness, wait};
 use zirbana_service_manager::{Scope, ServiceError};
 
-use super::{headers, request_head};
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-const NAME: &str = "zirbana.trial-ready.local.web";
+const NAME: &str = "example.web";
 const PATH: &str = "/service/health?deep=true";
 const NO_CONTENT: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
 const BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\nbad query";
@@ -29,12 +32,16 @@ const fn ready(check: Check, within: Duration) -> Readiness { Readiness::Check {
 
 async fn health_request(listener: &TcpListener) -> io::Result<BufReader<TcpStream>> {
     let mut peer = BufReader::new(listener.accept().await?.0);
-    let head = request_head(&mut peer).await?;
-    let authority = listener.local_addr()?.to_string();
-    assert_eq!(head.first().map(String::as_str), Some("GET /service/health?deep=true HTTP/1.1"));
-    assert_eq!(headers(&head, "host"), [authority.as_str()]);
+    let head = stream::try_unfold((&mut peer).lines(), async |mut lines| {
+        let line = lines.next_line().await?.ok_or(ErrorKind::UnexpectedEof)?;
+        io::Result::Ok((!line.is_empty()).then_some((line, lines)))
+    });
+    let head = head.try_collect::<Vec<_>>().await?;
+    assert_eq!(head, ["GET /service/health?deep=true HTTP/1.1".to_owned(), format!("host: {}", listener.local_addr()?)], "the check asks its own path of the address it dialled");
     Ok(peer)
 }
+
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[case::ipv4(Ipv4Addr::LOCALHOST.into())]
@@ -88,9 +95,10 @@ async fn http_readiness_follows_the_status_from_the_requested_endpoint(#[case] r
         }
         io::Result::Ok(())
     };
-    let probing = async { wait(&Machine::Local, Scope::User, NAME, &ready).await.map_err(io::Error::other) };
-    time::timeout(Duration::from_secs(5), async { tokio::try_join!(serving, probing) }).await??;
-    Ok(())
+    let probing = wait(&Machine::Local, Scope::User, NAME, &ready);
+    let (served, probed) = time::timeout(Duration::from_secs(5), async { tokio::join!(serving, probing) }).await?;
+    served?;
+    Ok(probed?)
 }
 
 #[rstest]
@@ -119,8 +127,8 @@ async fn http_deadline_closes_the_stalled_request_and_preserves_the_last_respons
         io::Result::Ok(())
     };
     let started = Instant::now();
-    let probing = async { io::Result::Ok(wait(&Machine::Local, Scope::User, NAME, &ready).await) };
-    let (_, outcome) = time::timeout(Duration::from_secs(3), async { tokio::try_join!(serving, probing) }).await??;
+    let (served, outcome) = time::timeout(Duration::from_secs(3), async { tokio::join!(serving, wait(&Machine::Local, Scope::User, NAME, &ready)) }).await?;
+    served?;
     assert!(started.elapsed() >= within);
     let failure = outcome.err().ok_or_else(|| io::Error::other("an unanswered request passed readiness"))?;
     let ServiceError::NotReady { service, within: elapsed, source } = failure else { return Err(failure.into()) };
@@ -140,7 +148,7 @@ async fn an_exec_probe_can_use_more_than_one_second_of_its_deadline() -> Result<
     let command = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
-        r#"/bin/sleep 2 && printf 'ready\n' > "$1""#.to_owned(),
+        r#"sleep 2 && printf 'ready\n' > "$1""#.to_owned(),
         "sh".to_owned(),
         receipt.to_str().ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?.to_owned(),
     ];
@@ -159,7 +167,7 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
         &script,
         r#"case "$(cat "$1" 2>/dev/null)" in
         '') printf '%s\n' first > "$1"; printf '%s\n' 'index is rebuilding' >&2; exit 17 ;;
-        first) printf '%s\n' "$$" > "$1"; exec /bin/sleep 30 ;;
+        first) printf '%s\n' "$$" > "$1"; exec sleep 30 ;;
         *) exit 99 ;;
     esac"#,
     )?;
@@ -189,5 +197,30 @@ async fn an_exec_probe_preserves_the_last_exit_and_reaps_its_stalled_retry() -> 
             && matches!(source.as_ref(), CheckError::Machine(MachineError::Exited { command: failed, status: 17, stderr, .. })
                 if failed.contains("/bin/sh") && failed.contains(script_name) && stderr == "index is rebuilding\n")
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_check_ends_with_the_process_its_unit_started() -> Result<(), Box<dyn core::error::Error>> {
+    if std::env::var_os("MAINPID").is_some() {
+        let closed = TcpSocket::new_v4()?;
+        closed.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        let ended = wait(&Machine::Local, Scope::User, NAME, &ready(Check::Tcp(closed.local_addr()?.port().try_into()?), Duration::from_mins(1))).await;
+        assert_matches!(ended, Err(ServiceError::NotReady { source, .. }) if matches!(source.as_ref(), CheckError::ProcessEnded));
+        return Ok(());
+    }
+    let mut main = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+    let pid = main.id().ok_or("the process has no id")?.to_string();
+    let mut runner = Command::new(std::env::current_exe()?);
+    runner.args(["--exact", "readiness::a_check_ends_with_the_process_its_unit_started"]).env("MAINPID", pid).kill_on_drop(true);
+    let ending = async {
+        time::sleep(Duration::from_millis(300)).await;
+        main.kill().await
+    };
+    let (checked, ended) = time::timeout(Duration::from_secs(10), async { tokio::join!(runner.output(), ending) }).await?;
+    ended?;
+    let checked = checked?;
+    assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stdout));
     Ok(())
 }

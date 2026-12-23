@@ -4,6 +4,7 @@
 
 mod commands;
 mod containers;
+mod daemons;
 #[path = "crates/definition/project/fixtures.rs"]
 mod fixtures;
 mod instances;
@@ -12,5 +13,4 @@ mod plan;
 mod resources;
 #[path = "crates/infrastructure/placement/solutions.rs"]
 mod solutions;
-mod supervisor;
 mod tend;

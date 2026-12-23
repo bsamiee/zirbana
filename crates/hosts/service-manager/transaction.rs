@@ -12,7 +12,7 @@ use zirbana_machine::files::WriteOptions;
 
 use crate::errors::ServiceError;
 use crate::manager::{Manager, ServiceManager};
-use crate::plan::{Action, Change, Lingering, Plan, ServiceChange};
+use crate::plan::{Action, Change, Plan, ServiceChange};
 use crate::readiness::wait;
 use crate::service::{FileKind, Scope, ServiceId, Start, grouped};
 use crate::status::{ActiveState, ProcessState, ServiceStatus};
@@ -56,13 +56,10 @@ impl ServiceManager {
     pub async fn apply(&self, plan: &Plan, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
         let interrupted = plan.interrupted.iter().map(|journal| ServiceError::Interrupted { journal: journal.clone() }).collect();
         NEVec::try_from_vec(interrupted).map_or(Ok(()), Err)?;
-        let lingers = plan.stages.iter().flatten().any(|service| !matches!(service.lingering, Lingering::Unneeded) && !is_overridden(&service.changes));
-        let lingering = OptionFuture::from(lingers.then(|| systemd::manager::ensure_linger(self))).await.transpose();
-        let unavailable = lingering.is_err();
         let mut failed = BTreeSet::new();
-        let mut failures = lingering.err().into_iter().collect::<Vec<_>>();
+        let mut failures = Vec::new();
         for stage in &plan.stages {
-            let reconcile = async |service| self.reconcile_service(&failed, unavailable, service).await;
+            let reconcile = async |service| self.reconcile_service(&failed, service).await;
             let outcomes = match self.manager {
                 Manager::Launchd => stream::iter(stage).map(reconcile).buffered(bound.get()).collect::<Vec<_>>().await,
                 Manager::Systemd => {
@@ -85,24 +82,11 @@ impl ServiceManager {
         NEVec::try_from_vec(failures).map_or(Ok(()), Err)
     }
 
-    async fn reconcile_service(&self, failed: &BTreeSet<String>, unavailable: bool, service: &ServiceChange) -> Result<(), (String, NEVec<ServiceError>)> {
-        let ServiceChange { name, changes, after, before, lingering } = service;
+    async fn reconcile_service(&self, failed: &BTreeSet<String>, ServiceChange { name, changes, after, before }: &ServiceChange) -> Result<(), (String, NEVec<ServiceError>)> {
         let dependencies = after.iter().filter(|dependency| failed.contains(*dependency)).cloned().collect();
-        let result = match (NEVec::try_from_vec(dependencies), unavailable, *lingering, is_overridden(changes)) {
-            (Some(dependencies), ..) => Err(NEVec::new(ServiceError::FailedDependencies { service: name.clone(), dependencies })),
-            (None, true, Lingering::Online | Lingering::Offline { .. }, false) => Err(NEVec::new(ServiceError::Lingering { service: name.clone() })),
-            (None, false, Lingering::Offline { changed }, false) => match self.status(Scope::User, name).await {
-                Ok(live) => {
-                    let id = ServiceId::new(name.clone(), Scope::User);
-                    let cleared = changes.iter().any(|change| change.service == id && matches!(change.action, Action::Remove(_)));
-                    let restarts = live.is_active() && (changed || live.needs_reload) && !cleared;
-                    let before = before.iter().map(|(known, status)| (known.clone(), status.clone())).chain([(id.clone(), live)]).collect();
-                    let restarted = restarts.then(|| changes.iter().map(|change| change.as_restart(&id)).collect::<Vec<_>>());
-                    self.reconcile(name, restarted.as_deref().unwrap_or(changes), &before).await
-                }
-                Err(error) => Err(NEVec::new(error)),
-            },
-            (None, ..) => self.reconcile(name, changes, before).await,
+        let result = match NEVec::try_from_vec(dependencies) {
+            Some(dependencies) => Err(NEVec::new(ServiceError::FailedDependencies { service: name.clone(), dependencies })),
+            None => self.reconcile(name, changes, before).await,
         };
         result.map_err(|errors| (name.clone(), errors))
     }
@@ -116,44 +100,26 @@ fn sole_scope(service: &ServiceChange) -> Option<Scope> {
     }
 }
 
-fn is_overridden(changes: &[Change]) -> bool { changes.iter().any(|change| change.overridden().is_some()) }
-
 // --- [CHANGE]
 
 impl ServiceManager {
-    pub async fn apply_change(&self, change: &Change) -> Result<(), ServiceError> {
-        change.overridden().map_or(Ok(()), Err)?;
+    pub async fn apply_change(&self, change: &Change) -> Result<(), NEVec<ServiceError>> {
         let ServiceId { name, scope } = &change.service;
         if matches!(change.action, Action::Unchanged) {
             return Ok(());
         }
-        let installs = matches!(change.action, Action::Start(_) | Action::Restart(_) | Action::Install(_));
         let timer = change.paths().any(|path| FileKind::of(path) == Some(FileKind::Timer));
-        let (before, woke) = match (self.manager, timer) {
-            (Manager::Launchd, _) => (Some(self.status(*scope, name).await?), false),
-            (Manager::Systemd, true) => {
-                OptionFuture::from((installs && *scope == Scope::User).then(|| systemd::manager::ensure_linger(self))).await.transpose()?;
-                let status = systemd::manager::schedule(self, *scope, name).await?.map(|schedule| ServiceStatus {
-                    process: schedule.last_run,
-                    active: Some(if schedule.active { ActiveState::Active } else { ActiveState::Inactive }),
-                    ..ServiceStatus::default()
-                });
-                (status, false)
-            }
-            (Manager::Systemd, false) => {
-                let online = systemd::manager::is_running(self, *scope).await?;
-                let wakes = !online && *scope == Scope::User && matches!(change.action, Action::Start(_) | Action::Restart(_));
-                OptionFuture::from(wakes.then(|| systemd::manager::ensure_linger(self))).await.transpose()?;
-                let reads = online || (wakes && systemd::manager::is_running(self, *scope).await?);
-                (OptionFuture::from(reads.then(|| self.status(*scope, name))).await.transpose()?, wakes)
-            }
+        let before = match (self.manager, timer) {
+            (Manager::Systemd, true) => systemd::manager::schedule(self, *scope, name).await?.map(|schedule| ServiceStatus {
+                process: schedule.last_run,
+                active: Some(if schedule.active { ActiveState::Active } else { ActiveState::Inactive }),
+                ..ServiceStatus::default()
+            }),
+            (Manager::Systemd, false) if !systemd::manager::is_running(self, *scope).await? => None,
+            (Manager::Launchd, _) | (Manager::Systemd, false) => Some(self.status(*scope, name).await?),
         };
-        let change = if woke && before.as_ref().is_some_and(ServiceStatus::is_active) { change.as_restart(&change.service) } else { change.clone() };
         let before = before.map(|status| (change.service.clone(), status)).into_iter().collect();
-        self.reconcile(name, core::slice::from_ref(&change), &before).await.map_err(|failures| match <[ServiceError; 1]>::try_from(Vec::from(failures)) {
-            Ok([only]) => only,
-            Err(several) => NEVec::try_from_vec(several).map_or_else(|| ServiceError::Interrupted { journal: self.journal(&change.service) }, |all| ServiceError::Several { failures: all }),
-        })
+        self.reconcile(name, core::slice::from_ref(change), &before).await
     }
 
     async fn enact(&self, change: &Change) -> Result<(), ServiceError> {
@@ -372,6 +338,23 @@ fn is_connection_lost(errors: &NEVec<ServiceError>) -> bool { errors.iter().any(
 
 // --- [RECOVERY]
 
+impl ServiceManager {
+    pub async fn recover(&self, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
+        let parallel = match self.manager {
+            Manager::Systemd => 1,
+            Manager::Launchd => bound.get(),
+        };
+        let failed = stream::iter(journals(self, prefix).await?)
+            .map(async |(file, bytes, owner)| self.settle(&self.decode(&file, &bytes, owner)?, &file, owner).await)
+            .buffered(parallel)
+            .filter_map(async |result| result.err())
+            .flat_map(stream::iter)
+            .collect::<Vec<_>>()
+            .await;
+        NEVec::try_from_vec(failed).map_or(Ok(()), Err)
+    }
+}
+
 async fn journals(manager: &ServiceManager, prefix: &str) -> Result<impl Iterator<Item = (PathBuf, Vec<u8>, Scope)>, NEVec<ServiceError>> {
     let prefix = format!(".{prefix}");
     let read = async |scope| manager.read_folder(scope, &manager.folders(scope).state, &prefix).await.map(|files| files.into_iter().map(move |(path, bytes)| (path, bytes, scope)));
@@ -380,18 +363,3 @@ async fn journals(manager: &ServiceManager, prefix: &str) -> Result<impl Iterato
 }
 
 pub(crate) async fn interrupted(manager: &ServiceManager, prefix: &str) -> Result<BTreeSet<PathBuf>, NEVec<ServiceError>> { Ok(journals(manager, prefix).await?.map(|(path, ..)| path).collect()) }
-
-pub(crate) async fn recover(manager: &ServiceManager, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
-    let parallel = match manager.manager {
-        Manager::Systemd => 1,
-        Manager::Launchd => bound.get(),
-    };
-    let failed = stream::iter(journals(manager, prefix).await?)
-        .map(async |(file, bytes, owner)| manager.settle(&manager.decode(&file, &bytes, owner)?, &file, owner).await)
-        .buffered(parallel)
-        .filter_map(async |result| result.err())
-        .flat_map(stream::iter)
-        .collect::<Vec<_>>()
-        .await;
-    NEVec::try_from_vec(failed).map_or(Ok(()), Err)
-}

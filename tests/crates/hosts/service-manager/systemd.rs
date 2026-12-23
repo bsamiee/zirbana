@@ -1,0 +1,135 @@
+use core::assert_matches;
+use core::error::Error;
+use core::num::NonZero;
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use rstest::rstest;
+use zirbana_service_manager::readiness::{Check, Readiness};
+use zirbana_service_manager::{Attempts, Field, Limits, Manager, Restart, Scope, Service, ServiceError, Signal, Start, Stop};
+
+use super::fixtures::{home, sections, service, services, sync, unit};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n";
+
+fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn Error>> {
+    let services = services(Manager::Systemd, Path::new(home));
+    let text = unit(&services.files(service)?, &services.unit_path(&service.id, service.start))?;
+    Ok(text.lines().find(|line| line.split_once('=').is_some_and(|(name, _)| name == key)).ok_or("the unit lacks the directive")?.to_owned())
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::login_defaults(
+    sync(),
+    "/home/dev/.config/systemd/user/example.sync.service",
+    "/home/dev/.example",
+    PATH,
+    &["StartLimitIntervalSec=0"],
+    &["ExecStart=:/opt/sync/sync --watch", "Restart=on-failure", "TimeoutStopSec=10", "Type=exec", "WorkingDirectory=/home/dev/.example"],
+    &["WantedBy=default.target"],
+)]
+#[case::system_service_with_limits_and_order(
+    Service {
+        environment: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
+        working_directory: Some(PathBuf::from("/srv/sync")),
+        user: Some("backup".to_owned()),
+        limits: Limits { memory: NonZero::new(1 << 30), cpus: NonZero::new(2), open_files: NonZero::new(4096) },
+        after: BTreeSet::from(["example.net".to_owned()]),
+        restart: Restart::Always,
+        attempts: Attempts::Count(const { NonZero::new(5).unwrap() }),
+        readiness: Some(Readiness::Notify { within: Duration::from_mins(1) }),
+        stop: Stop { signal: Some(Signal::Hup), within: Duration::from_secs(45) },
+        ..service("sync", Scope::System, &["/opt/sync/sync", "--watch"])
+    },
+    "/etc/systemd/system/example.sync.service",
+    "/var/lib/example",
+    "LOG=warn\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n",
+    &["After=example.net.service", "StartLimitBurst=5", "StartLimitIntervalSec=infinity", "Wants=example.net.service"],
+    &["CPUQuota=200%", "ExecStart=:/opt/sync/sync --watch", "KillSignal=SIGHUP", "LimitNOFILE=4096", "MemoryMax=1073741824", "Restart=always",
+        "TimeoutStartSec=60", "TimeoutStopSec=45", "Type=notify", "User=backup", "WorkingDirectory=/srv/sync"],
+    &["WantedBy=multi-user.target"],
+)]
+#[case::manual_service(
+    Service { start: Start::Manual, restart: Restart::Never, stop: Stop { signal: None, within: Duration::new(1, 1_000) }, ..sync() },
+    "/home/dev/.config/systemd/user/example.sync.service",
+    "/home/dev/.example",
+    PATH,
+    &["StartLimitIntervalSec=0"],
+    &["ExecStart=:/opt/sync/sync --watch", "Restart=no", "TimeoutStopSec=2", "Type=exec", "WorkingDirectory=/home/dev/.example"],
+    &[],
+)]
+fn systemd_reads_each_setting_in_its_own_section(
+    #[case] stated: Service,
+    #[case] path: &str,
+    #[case] state: &str,
+    #[case] variables: &str,
+    #[case] requirements: &[&str],
+    #[case] execution: &[&str],
+    #[case] enrollment: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    let files = services(Manager::Systemd, Path::new(home(Manager::Systemd))).files(&stated)?;
+    let environment = Path::new(state).join("services/example.sync.env");
+    assert_eq!((files.len(), unit(&files, &environment)?.as_str()), (2, variables));
+    let held = format!("EnvironmentFile={}", environment.display());
+    let mut execution = [held.as_str(), "StandardError=journal", "StandardOutput=journal"].into_iter().chain(execution.iter().copied()).collect::<Vec<_>>();
+    execution.sort_unstable();
+    let install = (!enrollment.is_empty()).then(|| ("Install", enrollment.to_vec()));
+    let written = unit(&files, Path::new(path))?;
+    assert_eq!(sections(&written)?, [("Unit", requirements.to_vec()), ("Service", execution)].into_iter().chain(install).collect(), "{written}");
+    Ok(())
+}
+
+#[rstest]
+#[case::arguments(
+    service("sync", Scope::User, &["/opt/sync/sync", "AZaz09_./:@+,=-", "two words", "say\"hi\"", "a\\b", "$HOME", "100%", "", ";", "first\nsecond\rthird", "a\\nb"]),
+    "/home/dev",
+    r#"ExecStart=:/opt/sync/sync AZaz09_./:@+,=- "two words" "say\"hi\"" "a\\b" "$HOME" "100%%" "" ";" "first\nsecond\rthird" "a\\nb""#
+)]
+#[case::program_of_a_space_a_dollar_and_a_percent(service("sync", Scope::User, &["/opt/my $dir/sync%1", "--watch"]), "/home/dev", r#"ExecStart=:"/opt/my $dir/sync%%1" --watch"#)]
+#[case::folder_ending_in_an_escaped_backslash(Service { working_directory: Some(PathBuf::from(r"/srv/100% a\\")), ..sync() }, "/home/dev", r"WorkingDirectory=/srv/100%% a\\")]
+#[case::home_of_a_percent(sync(), "/home/ops%1", "EnvironmentFile=/home/ops%%1/.example/services/example.sync.env")]
+fn each_value_is_written_as_systemd_reads_it(#[case] stated: Service, #[case] home: &str, #[case] want: &str) -> Result<(), Box<dyn Error>> {
+    let key = want.split_once('=').ok_or("a directive has a key")?.0;
+    assert_eq!(directive(&stated, home, key)?, want);
+    Ok(())
+}
+
+#[test]
+fn a_runner_performs_the_check_after_each_start_within_one_deadline() -> Result<(), Box<dyn Error>> {
+    let runner = ["/opt/example/current/example", "ready", r#"{"exec":["test","-e","/run/100% $up"]}"#].map(str::to_owned);
+    let check = Check::Command(["test", "-e", "/run/100% $up"].map(str::to_owned).into());
+    let stated = Service {
+        readiness: Some(Readiness::Check { check, within: Duration::from_millis(90_125), runner: runner.into() }),
+        stop: Stop { signal: None, within: Duration::from_secs(2) },
+        ..service("sync", Scope::System, &["/opt/sync/sync"])
+    };
+    let written = |key| directive(&stated, "/home/dev", key);
+    assert_eq!(written("ExecStartPost")?, r#"ExecStartPost=:/opt/example/current/example ready "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"]}""#);
+    assert_eq!((written("Type")?, written("TimeoutStartSec")?), ("Type=exec".to_owned(), "TimeoutStartSec=92125000us".to_owned()), "the check and the stop both fit the start deadline");
+    Ok(())
+}
+
+#[rstest]
+#[case::line_break("/srv/a\nExecStartPre=/bin/false")]
+#[case::carriage_return("/srv/a\rb")]
+#[case::trailing_backslash("/srv/a\\")]
+fn a_folder_no_unit_line_can_hold_is_refused(#[case] folder: &str) {
+    let stated = Service { working_directory: Some(PathBuf::from(folder)), ..sync() };
+    let refused = services(Manager::Systemd, Path::new("/home/dev")).files(&stated);
+    assert_matches!(refused, Err(ServiceError::Unsupported { field: Field::Text, manager: Manager::Systemd, found, .. }) if found == folder);
+}
+
+#[test]
+fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> Result<(), Box<dyn Error>> {
+    let variables = [("PATH", "/opt/my bin"), ("lower", ""), ("Zed", "AZaz09_./:@+,=-"), ("_under", "say \"hi\" a\\b $HOME 100%"), ("CR", "x\ny\rz")];
+    let stated = Service { environment: variables.map(|(name, value)| (name.to_owned(), value.to_owned())).into(), ..sync() };
+    let files = services(Manager::Systemd, Path::new("/home/dev")).files(&stated)?;
+    let want = concat!("CR=\"x\ny\rz\"\n", "PATH=\"/opt/my bin\"\n", "Zed=AZaz09_./:@+,=-\n", r#"_under="say \"hi\" a\\b $HOME 100%""#, "\n", "lower=\n");
+    assert_eq!(unit(&files, Path::new("/home/dev/.example/services/example.sync.env"))?, want);
+    Ok(())
+}

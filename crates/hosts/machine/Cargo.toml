@@ -14,6 +14,10 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "machine"
+path = "../../../tests/crates/hosts/machine/main.rs"
+
 [features]
 default = ["ssh"]
 opentelemetry = ["dep:jiff", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
@@ -54,6 +58,12 @@ zirbana-telemetry = { workspace = true, optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl.workspace = true
 sysinfo.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+zirbana-ssh-tests.workspace = true
 
 [lints]
 workspace = true

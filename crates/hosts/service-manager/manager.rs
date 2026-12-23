@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -10,7 +9,6 @@ use zirbana_machine::files::{Entry, WriteOptions};
 
 use crate::errors::{Field, ServiceError};
 use crate::service::{File, FileKind, Scope, Service, ServiceId, Signal, Start};
-use crate::status::ServiceStatus;
 use crate::{launchd, systemd};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -28,13 +26,6 @@ impl Manager {
         target_os = "macos" => Self::Launchd,
         _ => Self::Systemd,
     };
-
-    pub fn decode_status(self, name: &str, exit: u32, output: &str) -> Result<ServiceStatus, ServiceError> {
-        match self {
-            Self::Launchd => launchd::launchctl::decode(name, exit, output),
-            Self::Systemd => systemd::manager::decode(name, exit, output),
-        }
-    }
 
     pub(crate) const fn default_path(self) -> &'static str {
         match self {
@@ -175,10 +166,8 @@ impl ServiceManager {
     }
 
     pub(crate) fn text(&self, name: &str, path: &Path) -> Result<String, ServiceError> {
-        path.to_str().map(str::to_owned).ok_or_else(|| self.unsupported(name, Field::Path, path.display().to_string()))
+        path.to_str().map(str::to_owned).ok_or_else(|| self.unsupported(name, Field::Text, path.display().to_string()))
     }
 
     pub(crate) fn unsupported(&self, name: &str, field: Field, found: String) -> ServiceError { ServiceError::Unsupported { service: name.to_owned(), field, manager: self.manager, found } }
-
-    pub async fn recover(&self, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> { crate::transaction::recover(self, prefix, bound).await }
 }

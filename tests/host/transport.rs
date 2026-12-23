@@ -14,10 +14,6 @@ use tokio::time;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::{Docker, DockerError, Host};
 
-mod answered;
-mod lima;
-mod unmanaged;
-
 async fn request_head(peer: &mut BufReader<impl AsyncRead + Unpin>) -> io::Result<Vec<String>> {
     let mut lines = peer.lines();
     stream::try_unfold(&mut lines, async |lines| {
