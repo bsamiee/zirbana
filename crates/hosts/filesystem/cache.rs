@@ -14,7 +14,6 @@ use crate::replacement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry {
-    InUse,
     Orphaned,
     Aging,
 }
@@ -82,7 +81,7 @@ where E: From<io::Error> + Send + 'static {
         let judge = |entry: &fs_err::DirEntry| -> Result<bool, E> {
             let (path, kind) = (entry.path(), entry.file_type()?);
             let outcome = match classify(&path, kind)? {
-                None | Some(Entry::InUse) => Ok(false),
+                None => Ok(false),
                 Some(Entry::Orphaned) => remove(&path, kind, true),
                 Some(Entry::Aging) => remove(&path, kind, false),
             };

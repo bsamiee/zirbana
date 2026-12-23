@@ -1,15 +1,16 @@
 use std::borrow::Cow;
 use std::fs::Permissions;
-use std::io::{self, ErrorKind, Seek};
+use std::io::{self, BufReader, ErrorKind, Seek};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 
+use flate2::bufread::GzDecoder;
 use hmac_sha256::Hash;
 use reqwest::{Client, StatusCode};
+use tar::Archive;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::task;
 
-use crate::archives::Unpacked;
 use crate::{directories, replacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -76,9 +77,16 @@ impl Download<'_> {
                 let (root, executable, url) = (root.to_owned(), executable.to_owned(), self.url.to_owned());
                 task::spawn_blocking(move || {
                     archive.rewind()?;
-                    let unpacked = Unpacked::read(archive, &root)?;
-                    unpacked.has_executable(&executable)?.ok_or(DownloadError::MissingExecutable { url, executable })?;
-                    record(&receipt, sha256, || unpacked.place(&root))
+                    let root = path::absolute(root)?;
+                    directories::create(&root)?;
+                    let staged = tempfile::tempdir_in(&root)?;
+                    Archive::new(GzDecoder::new(BufReader::new(archive))).unpack(staged.path())?;
+                    let runs = match fs_err::metadata(staged.path().join(&executable)) {
+                        Err(absent) if absent.kind() == ErrorKind::NotFound => false,
+                        found => found.map(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)?,
+                    };
+                    runs.ok_or(DownloadError::MissingExecutable { url, executable })?;
+                    record(&receipt, sha256, || place(staged.path(), &root))
                 })
             }
         };
@@ -106,6 +114,21 @@ impl Download<'_> {
             }
         }
     }
+}
+
+fn place(source: &Path, destination: &Path) -> io::Result<()> {
+    fs_err::create_dir_all(destination)?;
+    for item in fs_err::read_dir(source)? {
+        let item = item?;
+        let (from, to, kind) = (item.path(), destination.join(item.file_name()), item.file_type()?);
+        if kind.is_dir() {
+            place(&from, &to)?;
+        } else {
+            kind.is_file().then(|| fs_err::File::open(&from)?.sync_all()).transpose()?;
+            fs_err::rename(from, to)?;
+        }
+    }
+    directories::sync(destination)
 }
 
 fn record(receipt: &Path, sha256: [u8; 32], place: impl FnOnce() -> io::Result<()>) -> Result<(), DownloadError> {

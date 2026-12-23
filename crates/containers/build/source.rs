@@ -247,7 +247,7 @@ impl WorkingTree {
             };
             let config = gix::config::File::from_bytes_no_includes(&bytes, gix::config::file::Metadata::from(gix::config::Source::Local), gix::config::file::init::Options::default())?;
             let Some(worktree) = config.string(Core::WORKTREE) else { return Ok(Some(Entry::Aging)) };
-            Ok(Some(if fs_err::exists(gix::path::from_bstring(worktree)?)? { Entry::InUse } else { Entry::Orphaned }))
+            Ok((!fs_err::exists(gix::path::from_bstring(worktree)?)?).then_some(Entry::Orphaned))
         })
         .await
     }
