@@ -95,10 +95,7 @@
                 "regctl"
               ];
               rust.targets = [ ];
-              packages = [
-                pkgs.local.cargo-nextest
-              ]
-              ++ lib.optional isLinux pkgs.local.cargo-zigbuild;
+              packages = [ pkgs.local.cargo-nextest ];
             };
           };
 
