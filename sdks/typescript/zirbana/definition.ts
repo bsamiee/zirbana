@@ -602,6 +602,13 @@ export type GoogleLaunch = {
     readonly user: UserName;
 };
 
+/** What a machine proves its identity by, in OpenSSH form. */
+export type HostIdentity = {
+    readonly hostKey: string;
+} | {
+    readonly hostAuthority: string;
+};
+
 /** Order and set up a prepaid VPS in the selected data center. */
 export type HostingerLaunch = {
     readonly paymentMethod?: number | null;
@@ -765,10 +772,32 @@ export type Logs = {
 export type Machine = {
     /** What it runs on: a server a vendor rents, or a machine a project owns. */
     readonly capacity: Capacity;
+    /** How SSH to it opens, where it departs from the key of the secret store and a direct route. */
+    readonly connection?: MachineConnection;
     /** Identity of this machine: `machine:` and the name its writer chose. */
     readonly id: `machine:${string}`;
     /** An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering. */
     readonly server?: Server | null;
+};
+
+/** How SSH to a machine opens. */
+export type MachineConnection = {
+    /** Algorithms offered to the machine, by their SSH names and most preferred first. */
+    readonly algorithms?: SshAlgorithms;
+    /** What the machine proves itself by. Unless stated, the first `apply` learns its host key and later ones require it. */
+    readonly host?: HostIdentity | null;
+    /** What signs the login. Unless stated, it is the private key the secret store holds by machine name. */
+    readonly identity?: SshIdentity | null;
+    /** Machine of this environment to connect through. */
+    readonly jump?: `machine:${string}` | null;
+    /** Silence after which the machine is asked whether it still answers: 15 seconds unless stated. */
+    readonly keepalive?: Duration;
+    /** Commands and streams open on it at once: as many as the work needs unless stated. OpenSSH accepts 10 by its own `MaxSessions`. */
+    readonly sessions?: number | null;
+    /** Longest wait for one connection to open and log in: 30 seconds unless stated. */
+    readonly timeout?: Duration;
+    /** Unanswered questions that end the connection: 3 unless stated. */
+    readonly unanswered?: number;
 };
 
 export type MachineImage = {
@@ -1176,6 +1205,30 @@ export type Ssh = {
     readonly port?: number;
     /** User it is reached as: `root` unless stated. */
     readonly user?: UserName;
+};
+
+/** SSH algorithms by kind. Those of an empty list are the engine's own choice. */
+export type SshAlgorithms = {
+    readonly cipher?: ReadonlyArray<string>;
+    readonly compression?: ReadonlyArray<string>;
+    readonly hostKey?: ReadonlyArray<string>;
+    readonly keyExchange?: ReadonlyArray<string>;
+    readonly mac?: ReadonlyArray<string>;
+};
+
+/** What signs an SSH login in place of the secret store's private key alone. */
+export type SshIdentity = {
+    readonly sshAgent: {
+        /** Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred. */
+        readonly key?: string | null;
+        /** Socket of the agent: `SSH_AUTH_SOCK` unless stated. */
+        readonly socket?: string | null;
+    };
+} | {
+    readonly sshCertificate: {
+        /** The certificate, as its `-cert.pub` file holds it. */
+        readonly certificate: string;
+    };
 };
 
 /** When a kept thing starts. */
@@ -1845,6 +1898,37 @@ export function image(reference: string): {
     readonly image: Image;
 } {
     return written({ image: { reference: reference } });
+}
+
+/** An identity an SSH agent holds. No private key is asked for. */
+export function sshAgent(options: {
+    /** Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred. */
+    readonly key?: string | null;
+    /** Socket of the agent: `SSH_AUTH_SOCK` unless stated. */
+    readonly socket?: string | null;
+} = {}): {
+    readonly sshAgent: {
+        /** Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred. */
+        readonly key?: string | null;
+        /** Socket of the agent: `SSH_AUTH_SOCK` unless stated. */
+        readonly socket?: string | null;
+    };
+} {
+    return written({ sshAgent: { ...options } });
+}
+
+/**
+ * An OpenSSH certificate of the secret store's private key.
+ *
+ * @param certificate The certificate, as its `-cert.pub` file holds it.
+ */
+export function sshCertificate(certificate: string): {
+    readonly sshCertificate: {
+        /** The certificate, as its `-cert.pub` file holds it. */
+        readonly certificate: string;
+    };
+} {
+    return written({ sshCertificate: { certificate: certificate } });
 }
 
 /** @param via The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet. */

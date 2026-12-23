@@ -185,7 +185,6 @@ pub enum NativeReceipt {
     },
     Machine {
         identity: String,
-        action: Option<String>,
     },
     ProviderOperation {
         locator: String,
@@ -252,7 +251,7 @@ impl NativeReceipt {
         let (target, retires) = (&id.target, id.action == OperationAction::Retire);
         let (belongs, terminal) = match self {
             Self::Artifact { .. } => (matches!(target, OperationTarget::Artifact { .. } | OperationTarget::ArtifactReplica { .. }), true),
-            Self::Machine { action, .. } => (matches!(target, OperationTarget::Machine(_)), action.is_none()),
+            Self::Machine { .. } => (matches!(target, OperationTarget::Machine(_)), true),
             Self::ProviderOperation { .. } => (target.provider(), false),
             Self::ProviderAllocation { .. } => (target.provider(), true),
             Self::Retirement { .. } => (matches!(target, OperationTarget::Machine(_) | OperationTarget::Retirement(_)), matches!(target, OperationTarget::Retirement(_))),
@@ -272,8 +271,8 @@ impl NativeReceipt {
         match (previous, self) {
             (Self::Task { container: held, exit: None }, Self::Task { container: identity, exit: Some(_) })
             | (
-                Self::Machine { identity: held, .. } | Self::ProviderAllocation { identity: held, .. } | Self::Retirement { identity: held, .. },
-                Self::Machine { identity, .. } | Self::ProviderAllocation { identity, .. },
+                Self::Machine { identity: held } | Self::ProviderAllocation { identity: held, .. } | Self::Retirement { identity: held, .. },
+                Self::Machine { identity } | Self::ProviderAllocation { identity, .. },
             ) => held == identity,
             (_, Self::Removed)
             | (Self::Route { .. }, Self::Route { .. })

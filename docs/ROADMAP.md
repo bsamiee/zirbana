@@ -10,11 +10,10 @@ Paths opening with `deployment` sit under `crates/infrastructure`.
 
 Wrong behavior of present code. Rows need no other row and precede new capability in their package.
 
-| [INDEX] | [BEHAVIOR]                                                                      | [HOME]                                      | [CORRECT_BEHAVIOR]                                         |
-| :-----: | :------------------------------------------------------------------------------ | :------------------------------------------ | :--------------------------------------------------------- |
-|  [02]   | Requests recorded and never sent stay pending forever                           | `deployment/machines`                       | Send again, look up or stop by the provider's guarantee    |
-|  [07]   | Networks, disks, addresses, tunnels and databases outlive their declaration     | `deployment/retirement`                     | Plans remove them or name what is kept                     |
-|  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
+| [INDEX] | [BEHAVIOR]                                                                  | [HOME]                  | [CORRECT_BEHAVIOR]                                      |
+| :-----: | :-------------------------------------------------------------------------- | :---------------------- | :------------------------------------------------------ |
+|  [01]   | Requests recorded and never sent stay pending forever                       | `deployment/machines`   | Send again, look up or stop by the provider's guarantee |
+|  [02]   | Networks, disks, addresses, tunnels and databases outlive their declaration | `deployment/retirement` | Plans remove them or name what is kept                  |
 
 ## [02]-[FOUNDATION]
 

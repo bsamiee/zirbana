@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::error::Report;
 
 use jiff::Timestamp;
-use secrecy::SecretString;
 use serde::Serialize;
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
@@ -22,6 +21,7 @@ use crate::accounts::Accounts;
 use crate::accounts::requirements::{Scope, required};
 use crate::host::{Host, Run, released};
 use crate::inventory::load_inputs;
+use crate::machines::connections::{Connections, enrolled};
 use crate::ownership::project;
 use crate::remote::{environment_store, server};
 use crate::{DeploymentError, application, ingress, network, retirement, storage};
@@ -95,7 +95,8 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
     let within = document.timeout.map_or_else(|| Duration::from(Ready::within()), Duration::from);
     let owner = host.claimant(format_args!("state repair {environment}"))?;
     let deadline = run.readiness_deadline(document.timeout);
-    locked(run, (document, named, host), owner, Scope::Repair, async |claim, accounts, names| {
+    locked(run, (document, named, host), owner, Scope::Repair, async |claim, connections| {
+        let accounts = connections.accounts;
         let mut queued = claim
             .state()
             .journal()
@@ -142,7 +143,7 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
             let connected = async {
                 let known = claim.state().hosts.contains_key(name) || claim.state().servers.contains_key(name);
                 let Some(()) = known.then_some(()) else { return Ok(false) };
-                let observed = server::repair(&project, target, accounts, names, claim, deadline).await?;
+                let observed = server::repair(connections, target, claim, deadline).await?;
                 let connection = match observed.connection {
                     Ok(Some(connection)) => connection,
                     _ if observed.instance.as_ref().is_some_and(zirbana_compute::machines::Machine::is_stopped) => return Ok(true),
@@ -298,18 +299,17 @@ fn responsible<'entry>(id: &'entry OperationId, entry: &'entry Operation) -> Opt
 pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adopted, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let machine = declared_machine(named, machine)?;
-    let project = project(&document.backend, environment);
     let owner = host.claimant(format_args!("state adopt {environment} {}", machine.id.name()))?;
     let deadline = run.readiness_deadline(document.timeout);
-    locked(run, (document, named, host), owner, Scope::Access, async |claim, accounts, names| {
+    locked(run, (document, named, host), owner, Scope::Access, async |claim, connections| {
         let name = machine.id.name();
         let (ssh_host_key, changed) = match machine.server {
-            None => adopt_ssh(&project, machine, accounts, names, claim).await?,
+            None => adopt_ssh(connections, machine, claim).await?,
             Some(Server::Existing { .. }) => {
                 let recorded = claim.state().hosts.contains_key(name)
                     && claim.state().servers.get(name).and_then(|server| server.operation.as_ref()).and_then(|id| claim.state().journal().get(id)).and_then(Operation::outcome)
                         == Some(&OperationOutcome::Applied);
-                let host_key = server::adopt(machine, Revision::new(Timestamp::now()), accounts, names, claim, deadline).await?;
+                let host_key = server::adopt(connections, machine, Revision::new(Timestamp::now()), claim, deadline).await?;
                 (host_key, !recorded)
             }
             Some(_) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a declared existing machine".to_owned() }),
@@ -325,7 +325,7 @@ async fn locked<T>(
     (document, named, host): (&Document, &Environment, &Host),
     owner: Holder,
     scope: Scope<'_>,
-    work: impl AsyncFnOnce(&mut Claim<'_>, &Accounts, &BTreeMap<String, SecretString>) -> Result<T, DeploymentError>,
+    work: impl AsyncFnOnce(&mut Claim<'_>, &Connections<'_>) -> Result<T, DeploymentError>,
 ) -> Result<T, DeploymentError> {
     let (held, native, storage) = run
         .bounded(async || {
@@ -335,15 +335,16 @@ async fn locked<T>(
         })
         .await?;
     let mut claim = storage.open(named.id.name(), &owner).await?;
-    let accounts = Accounts::new(&held.names, native);
-    let outcome = run.bounded(async || work(&mut claim, &accounts, &held.names).await).await;
+    let (accounts, project) = (Accounts::new(&held.names, native), project(&document.backend, named.id.name()));
+    let connections = Connections::new(&project, named, &accounts, &held.names);
+    let outcome = run.bounded(async || work(&mut claim, &connections).await).await;
     released(claim, outcome).await
 }
 
-async fn adopt_ssh(project: &Project, machine: &Machine, accounts: &Accounts, names: &BTreeMap<String, SecretString>, claim: &mut Claim<'_>) -> Result<(String, bool), DeploymentError> {
+async fn adopt_ssh(connections: &Connections<'_>, machine: &Machine, claim: &mut Claim<'_>) -> Result<(String, bool), DeploymentError> {
     let name = machine.id.name();
-    let connection = server::observe(project, machine, accounts, names, claim.state()).await?.connected(name)?;
-    let host_key = server::enrolled(machine, claim.state(), &connection)?;
+    let connection = server::observe(connections, machine, claim.state()).await?.connected(name)?;
+    let host_key = enrolled(machine, claim.state(), &connection)?;
     let target = OperationTarget::Machine(machine.id.clone());
     let unfinished = claim.state().journal().iter().find(|(id, entry)| id.target == target && id.action == OperationAction::Adopt && entry.outcome().is_none()).map(|(id, _)| id.clone());
     let (id, changed) = match (unfinished, claim.state().hosts.contains_key(name)) {
@@ -357,7 +358,7 @@ async fn adopt_ssh(project: &Project, machine: &Machine, accounts: &Accounts, na
             state.hosts.insert(name.clone(), host_key.clone());
             let journal = state.journal_mut();
             journal.intend(&id, now, Some(machine.id.clone()))?;
-            journal.complete(&id, NativeReceipt::Machine { identity: host_key.clone(), action: None }, now)
+            journal.complete(&id, NativeReceipt::Machine { identity: host_key.clone() }, now)
         })
         .await?;
     Ok((host_key, changed))

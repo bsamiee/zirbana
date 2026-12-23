@@ -10,7 +10,7 @@ use crate::errors::{By, Field, Refusal, Subject, grouped};
 use crate::names::{Host, Name, UserName, VariableName};
 use crate::project::{Index, Lookup, cycles, duplicates};
 use crate::provider::{aws, azure, digitalocean, google, hostinger, incus};
-use crate::quantities::Size;
+use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind};
 use crate::schema::{Annotation, builder};
 
@@ -28,6 +28,9 @@ pub struct Machine {
     pub capacity: Capacity,
     #[schemars(description = "An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.")]
     pub server: Option<Server> = None,
+    #[schemars(description = "How SSH to it opens, where it departs from the key of the secret store and a direct route.")]
+    #[serde(default)]
+    pub connection: Connection = Connection { .. },
 }
 
 impl Machine {
@@ -96,6 +99,87 @@ pub struct ServerConnection<'server> {
     pub user: Cow<'server, UserName>,
     pub port: NonZero<u16>,
     pub private: bool,
+}
+
+// --- [CONNECTION]
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "MachineConnection", description = "How SSH to a machine opens.")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Connection {
+    #[schemars(description = "What signs the login. Unless stated, it is the private key the secret store holds by machine name.")]
+    pub identity: Option<Identity> = None,
+    #[schemars(description = "What the machine proves itself by. Unless stated, the first `apply` learns its host key and later ones require it.")]
+    pub host: Option<HostIdentity> = None,
+    #[schemars(description = "Machine of this environment to connect through.")]
+    pub jump: Option<Id<{ Kind::Machine }>> = None,
+    #[schemars(description = "Longest wait for one connection to open and log in: 30 seconds unless stated.")]
+    pub timeout: Duration = Duration::from_secs(const { NonZero::new(30).unwrap() }),
+    #[schemars(description = "Silence after which the machine is asked whether it still answers: 15 seconds unless stated.")]
+    pub keepalive: Duration = Duration::from_secs(const { NonZero::new(15).unwrap() }),
+    #[schemars(description = "Unanswered questions that end the connection: 3 unless stated.")]
+    pub unanswered: NonZero<u16> = const { NonZero::new(3).unwrap() },
+    #[schemars(description = "Commands and streams open on it at once: as many as the work needs unless stated. OpenSSH accepts 10 by its own `MaxSessions`.")]
+    pub sessions: Option<NonZero<u16>> = None,
+    #[schemars(description = "Algorithms offered to the machine, by their SSH names and most preferred first.")]
+    pub algorithms: Algorithms = Algorithms { .. },
+}
+
+impl Default for Connection {
+    fn default() -> Self { Self { .. } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "SshIdentity", description = "What signs an SSH login in place of the secret store's private key alone.")]
+#[serde(deny_unknown_fields)]
+pub enum Identity {
+    #[serde(rename = "sshAgent")]
+    #[schemars(description = "An identity an SSH agent holds. No private key is asked for.")]
+    #[schemars(transform = builder(&[]))]
+    Agent {
+        #[schemars(description = "Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred.")]
+        key: Option<String>,
+        #[schemars(description = "Socket of the agent: `SSH_AUTH_SOCK` unless stated.")]
+        socket: Option<String>,
+    },
+    #[serde(rename = "sshCertificate")]
+    #[schemars(description = "An OpenSSH certificate of the secret store's private key.")]
+    #[schemars(transform = builder(&["certificate"]))]
+    Certificate {
+        #[schemars(description = "The certificate, as its `-cert.pub` file holds it.")]
+        certificate: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(description = "What a machine proves its identity by, in OpenSSH form.")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum HostIdentity {
+    #[schemars(description = "The host key it presents.")]
+    HostKey(String),
+    #[schemars(description = "Public key of the authority that signs its host certificate.")]
+    HostAuthority(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "SshAlgorithms", description = "SSH algorithms by kind. Those of an empty list are the engine's own choice.")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Algorithms {
+    pub key_exchange: Vec<String> = Vec::new(),
+    pub host_key: Vec<String> = Vec::new(),
+    pub cipher: Vec<String> = Vec::new(),
+    pub mac: Vec<String> = Vec::new(),
+    pub compression: Vec<String> = Vec::new(),
+}
+
+pub(crate) fn check_jumps(environment: &Environment) -> Vec<Refusal> {
+    let within = Subject::from(&environment.id);
+    let jumps = || environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
+    let declared = |jump: &Id<{ Kind::Machine }>| environment.machines.iter().any(|machine| machine.id == *jump);
+    let unresolved = jumps().filter(|(_, jump)| !declared(jump)).map(|(id, jump)| Refusal::Unresolved { subject: id.into(), names: jump.into(), within: Box::new(within.clone()) });
+    let looped = cycles(jumps().map(|(id, jump)| (id.name(), jump.name())));
+    let circular = jumps().filter(|(id, _)| looped.contains(id.name())).map(|(id, _)| Refusal::unhonored(id.into(), Field::Jump, By::JumpCycle, &within));
+    unresolved.chain(circular).collect()
 }
 
 // --- [CAPACITY]

@@ -16,7 +16,7 @@ use crate::container::{Container, Lifetime};
 use crate::daemon::{Binary, Daemon};
 use crate::decoding::Text;
 use crate::errors::{By, Field, Refusal, Row, Rule, Subject, grouped, repeated};
-use crate::machine::{Capacity, Docker, Machine, Retirement};
+use crate::machine::{Capacity, Docker, Machine, Retirement, check_jumps};
 use crate::names::{Domain, Key, Name};
 use crate::network::{Subnet, Vpc};
 use crate::project::{Document, Index, Lookup, cycles, duplicates};
@@ -358,6 +358,7 @@ pub(crate) fn check<'document>(document: &'document Document, declared: &'docume
                 .chain(listed)
                 .chain(scrapes)
                 .chain(environment.machines.iter().flat_map(|machine| machine.check(environment)))
+                .chain(check_jumps(environment))
                 .chain(retirements)
                 .chain(ingress)
                 .chain(network::check(environment))

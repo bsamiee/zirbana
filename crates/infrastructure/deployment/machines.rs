@@ -47,6 +47,7 @@ use crate::{DeploymentError, DriverError};
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod bootstrap;
+pub(crate) mod connections;
 pub mod daemons;
 
 // --- [MODELS] --------------------------------------------------------------------------

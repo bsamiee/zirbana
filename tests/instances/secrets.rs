@@ -5,8 +5,8 @@ use zirbana::reference::{Kind, Owner, ZoneId};
 use zirbana_deployment::accounts::credentials::{BACKBLAZE, CLOUDFLARE, CredentialSets, DIGITALOCEAN, R2, SPACES, Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::{Scope, input_variables, required, unheld};
 
-use crate::solutions::{observed, solved};
 use crate::fixtures::{decode, thing};
+use crate::solutions::{observed, solved};
 
 // --- [REQUIREMENTS] --------------------------------------------------------------------
 
@@ -105,6 +105,12 @@ fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, Refus
     || Ok(vec![
         credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
     ])
+)]
+#[case::machine_an_agent_signs_in_to(
+    r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "machines": [
+        { "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.8" } }, "connection": { "identity": { "sshAgent": {} } } }
+    ] }] }"#,
+    || Ok(vec![])
 )]
 #[case::vendor_form_no_instance_takes(
     r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "forms": ["cloudflare.r2"] }] }"#,

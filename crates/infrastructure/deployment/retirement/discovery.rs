@@ -24,6 +24,7 @@ use crate::accounts::{Accounts, Secrets};
 use crate::host::Host;
 use crate::ingress::dns;
 use crate::inventory::access_inputs;
+use crate::machines::connections::Connections;
 use crate::remote::server;
 use crate::{DeploymentError, DriverError};
 
@@ -85,10 +86,11 @@ impl Inputs<'_> {
         bound: NonZero<usize>,
     ) -> Result<Discovery, DeploymentError> {
         let named = self.named;
+        let connections = Connections::new(project, named, accounts, &self.held.names);
         let reached = stream::iter(&named.machines)
             .map(async |machine| {
                 let runtime = async {
-                    let access = server::observe(project, machine, accounts, &self.held.names, state).await?;
+                    let access = server::observe(&connections, machine, state).await?;
                     let docker = Docker::connect(zirbana_docker::Host::from(&access.connected(machine.id.name())?))?;
                     let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), crate::ingress::live_backends(&docker, project));
                     let engine = identity

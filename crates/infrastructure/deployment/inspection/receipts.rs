@@ -44,10 +44,10 @@ pub(super) fn recorded(state: &Snapshot, id: &OperationId, entry: &Operation) ->
         | (OperationTarget::ArtifactReplica { .. }, OperationAction::Adopt, Some(NativeReceipt::Artifact { .. }))
         | (OperationTarget::Process { .. }, OperationAction::Apply | OperationAction::Retain, Some(NativeReceipt::Process { .. }))
         | (OperationTarget::Backup { .. }, OperationAction::Backup, Some(NativeReceipt::Backup { .. }))
-        | (OperationTarget::Machine(_), OperationAction::Apply | OperationAction::PowerOff | OperationAction::PowerOn | OperationAction::Resize, Some(NativeReceipt::Machine { action: None, .. })) =>
+        | (OperationTarget::Machine(_), OperationAction::Apply | OperationAction::PowerOff | OperationAction::PowerOn | OperationAction::Resize, Some(NativeReceipt::Machine { .. })) =>
             Some(OperationOutcome::Applied),
         (OperationTarget::Task { .. } | OperationTarget::Seed { .. }, OperationAction::Run, Some(NativeReceipt::Task { exit: Some(code), .. })) if *code != 0 => Some(exit_outcome(*code, None)),
-        (OperationTarget::Machine(machine), OperationAction::Adopt, Some(NativeReceipt::Machine { identity, action: None })) => {
+        (OperationTarget::Machine(machine), OperationAction::Adopt, Some(NativeReceipt::Machine { identity })) => {
             let name = machine.name();
             let retained = match state.servers.get(name) {
                 Some(allocation) => allocation.operation.as_ref() == Some(id) && allocation.immutable_id.as_ref() == Some(identity),

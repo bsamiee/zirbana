@@ -30,6 +30,7 @@ use crate::accounts::Accounts;
 use crate::application::process::process_name;
 use crate::host::{Host, Run, processors, released};
 use crate::inventory::access_inputs;
+use crate::machines::connections::Connections;
 use crate::ownership::{WorkloadLabel, labelled, project};
 use crate::remote::{environment_store, server};
 
@@ -213,9 +214,10 @@ async fn prepare(document: &Document, environment: &Name, host: &Host, requested
     let bound = processors()?;
     let accounts = Accounts::new(&held.names, native);
     let machines = named.machines.iter().filter(|machine| machine.uses_ssh()).map(|machine| (machine.id.name(), machine)).collect::<BTreeMap<_, _>>();
+    let connections = Connections::new(&project, named, &accounts, &held.names);
     let engines = gathered(required.into_iter().map(|name| (name, ())), bound, async |name, ()| {
         let machine = machines.get(name).ok_or_else(|| RestoreError::MissingMachine(name.clone()))?;
-        let connection = server::observe(&project, machine, &accounts, &held.names, &state).await?.connected(name)?;
+        let connection = server::observe(&connections, machine, &state).await?.connected(name)?;
         Ok((name.clone(), Docker::connect(zirbana_docker::Host::from(&connection))?))
     })
     .await?

@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,7 +39,6 @@ pub struct Allocation {
     pub request: String,
     #[serialize_always]
     pub id: Option<String>,
-    pub action: Option<NonZero<u64>>,
     pub immutable_id: Option<String>,
     pub scope: Option<serde_json::Value>,
     pub operation: Option<OperationId>,

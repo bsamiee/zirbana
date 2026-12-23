@@ -27,6 +27,7 @@ use crate::accounts::{Accounts, Secrets};
 use crate::application::{Runtime, seeds};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run, store};
+use crate::machines::connections::Connections;
 use crate::network::Topology;
 use crate::plan::{Deployment, Opening};
 use crate::release::{Release, app_failure};
@@ -67,9 +68,10 @@ pub(crate) async fn access<'machine>(
     let storage = environment_store(document, host, held).await?;
     let state = storage.read(named.id.name()).await?;
     let project = crate::ownership::project(&document.backend, named.id.name());
+    let connections = Connections::new(&project, named, accounts, &held.names);
     let reached = stream::iter(machines)
         .map(async |machine| {
-            let opened = server::observe(&project, machine, accounts, &held.names, &state).await;
+            let opened = server::observe(&connections, machine, &state).await;
             (machine.id.name().clone(), opened)
         })
         .buffer_unordered(bound.get())
@@ -474,7 +476,7 @@ async fn deploy(
                         let active = release.operation(OperationTarget::Machine(id.clone()), OperationAction::Apply);
                         let native =
                             outcome.docker.api().info().await.map_err(zirbana_docker::DockerError::from)?.id.ok_or_else(|| zirbana_docker::DockerError::Missing { subject: id.to_string() })?;
-                        claim.complete(&active, NativeReceipt::Machine { identity: native, action: None }, Timestamp::now()).await?;
+                        claim.complete(&active, NativeReceipt::Machine { identity: native }, Timestamp::now()).await?;
                         work.unsettled.remove(id.name());
                         Ok::<_, DeploymentError>(())
                     }

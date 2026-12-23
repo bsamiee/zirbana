@@ -248,6 +248,8 @@ pub enum Field {
     Machines,
     #[display("a `server`")]
     Server,
+    #[display("a `connection.jump`")]
+    Jump,
     #[display("an explicit `retireMachines` entry")]
     RetireMachine,
     #[display("an `attachment`")]
@@ -362,6 +364,8 @@ pub enum By {
     AssetProvider,
     #[display("which participates in a storage dependency cycle")]
     AssetCycle,
+    #[display("which leads back to itself")]
+    JumpCycle,
     #[display("which participates in an app dependency cycle")]
     ProcessCycle,
     #[display("which needs a process that starts after its own release task")]

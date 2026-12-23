@@ -27,6 +27,7 @@ use crate::accounts::{Accounts, Secrets};
 use crate::development::guest;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, processors};
+use crate::machines::connections::Connections;
 use crate::ownership::{checkout, project};
 use crate::plan::Target;
 use crate::remote::environment_store;
@@ -287,7 +288,8 @@ impl ArchiveSource<'_> {
                     }
                     None => None,
                 };
-                let connection = remote::server::observe(self.project, declared, self.accounts, &self.held.names, claim.state()).await?.connected(&machine)?;
+                let connections = Connections::new(self.project, self.environment, self.accounts, &self.held.names);
+                let connection = remote::server::observe(&connections, declared, claim.state()).await?.connected(&machine)?;
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 let record = claim.state().record.instances.get(&database.instance).ok_or_else(|| unrecorded(database))?;
                 let (captured, file) = postgres::capture(&docker, self.project, database, record, Some(&connection), self.deadline).await?;
@@ -377,7 +379,7 @@ pub async fn recover(run: &mut Run, document: &Document, target: &Target, host: 
                 state.record.instances.contains_key(&database.instance).then_some(()).ok_or_else(|| unrecorded(&database))?;
                 let declared = named.machines.iter().find(|item| item.id.name() == machine).ok_or_else(|| unreached(machine))?;
                 let project = project(&document.backend, named.id.name());
-                let connection = remote::server::observe(&project, declared, &accounts, &held.names, &state).await?.connected(machine)?;
+                let connection = remote::server::observe(&Connections::new(&project, named, &accounts, &held.names), declared, &state).await?.connected(machine)?;
                 let auth = held.docker_auth_config.or_else(|| host.auth_config.clone());
                 (Docker::connect(zirbana_docker::Host::from(&connection))?, project, database, state.record, Some(connection), auth)
             }

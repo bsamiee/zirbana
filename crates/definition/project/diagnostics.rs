@@ -220,6 +220,7 @@ impl SubjectIndex {
             Some(Field::Memory) => resolved.key("limits").key("memory"),
             Some(Field::Cpus) => resolved.key("limits").key("cpus"),
             Some(Field::Files) => resolved.key("limits").key("files"),
+            Some(Field::Jump) => resolved.key("connection").key("jump"),
             Some(field) => resolved.key(match field {
                 Field::Nat => "nat",
                 Field::RoutePath => "path",
@@ -269,6 +270,7 @@ impl SubjectIndex {
                 | Field::Memory
                 | Field::Cpus
                 | Field::Files
+                | Field::Jump
                 | Field::Value(_)
                 | Field::Callback
                 | Field::NatUplink => "",

@@ -36,6 +36,7 @@ mod snapshot;
 use snapshot::Snapshot;
 
 use crate::host::{Host, Run, processors};
+use crate::machines::connections::Connections;
 use crate::plan::Target;
 use crate::{DeploymentError, inventory, remote};
 
@@ -346,12 +347,13 @@ async fn named(document: &Document, environment: &Environment, controller: &Host
     .and_then(core::convert::identity)
     .map_err(Arc::new);
     let project = crate::ownership::project(&document.backend, environment.id.name());
+    let connections = access.as_ref().map(|(names, accounts, state)| (Connections::new(&project, environment, accounts, names), state));
     samples.extend(
         stream::iter(ssh)
             .map(async |machine| {
                 let name = machine.id.name();
-                let reached = match access.as_ref() {
-                    Ok((names, accounts, state)) => timeout_at(sampling.deadline(), remote::server::observe(&project, machine, accounts, names, state))
+                let reached = match &connections {
+                    Ok((connections, state)) => timeout_at(sampling.deadline(), remote::server::observe(connections, machine, state))
                         .await
                         .map_err(|source| CollectionError::Deadline { operation: "reach machine", source }.into())
                         .and_then(core::convert::identity)

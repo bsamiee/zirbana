@@ -7,6 +7,7 @@ use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::literal;
+use zirbana::machine::Identity;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::DnsZone;
@@ -48,7 +49,7 @@ impl<'placement> Scope<'placement> {
 #[must_use]
 pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>) -> BTreeSet<(Secret, Subject)> {
     let machines = environment.machines.iter().flat_map(|machine| {
-        let login = machine.uses_ssh().then(|| Secret::Named(machine_variable(&machine.id)));
+        let login = (machine.uses_ssh() && !matches!(machine.connection.identity, Some(Identity::Agent { .. }))).then(|| Secret::Named(machine_variable(&machine.id)));
         iter::chain(Secret::of_capacity(&machine.capacity, None), login).map(move |secret| (secret, Subject::from(&machine.id)))
     });
     let retired = environment.retire_machines.iter().filter_map(|retired| Some((Secret::of_capacity(&retired.capacity, None)?, Subject::from(&retired.machine))));

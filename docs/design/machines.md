@@ -6,6 +6,7 @@ Computers an environment owns or rents, from first boot to deletion, and how wor
 
 ```ts
 const edge = ssh('edge', { host: '203.0.113.7', user: 'deploy', country: 'DE' });
+const inner = ssh('inner', { host: '10.0.0.4', connection: { jump: edge, identity: sshAgent() } });
 const worker = aws.ec2('worker', { size: 'm8g.large', region: 'eu-central-1', disk: '80GiB' });
 const trainer = google.instance('trainer', { size: 'a2-highgpu-1g', region: 'europe-west4' });
 const old = digitalocean.droplet('old', adopt('3164444'));
@@ -19,15 +20,28 @@ environment('production', {
 });
 ```
 
-| [INDEX] | [FIELD]           | [HOLDS]                                                                  | [DEFAULT]                       |
-| :-----: | :---------------- | :----------------------------------------------------------------------- | :------------------------------ |
-|  [01]   | `size`            | Provider's own size name                                                 | Required on a rented machine    |
-|  [02]   | `region`, `zone`  | Provider location                                                        | Account region, first zone      |
-|  [03]   | `disk`, `image`   | Data volume, boot image                                                  | Size's own disk, Debian 13      |
-|  [04]   | `address`         | `reserved` keeps a public address through replacement, `none` removes it | Provider's public address       |
-|  [05]   | `user`, `port`    | SSH login with passwordless `sudo`                                       | `root`, 22                      |
-|  [06]   | `jump`, `hostKey` | Machine to connect through, known public key                             | None, learned on first `apply`  |
-|  [07]   | `country`         | ISO 3166-1 alpha-2 code of an owned machine                              | None, refused under `residency` |
+| [INDEX] | [FIELD]          | [HOLDS]                                                                  | [DEFAULT]                       |
+| :-----: | :--------------- | :----------------------------------------------------------------------- | :------------------------------ |
+|  [01]   | `size`           | Provider's own size name                                                 | Required on a rented machine    |
+|  [02]   | `region`, `zone` | Provider location                                                        | Account region, first zone      |
+|  [03]   | `disk`, `image`  | Data volume, boot image                                                  | Size's own disk, Debian 13      |
+|  [04]   | `address`        | `reserved` keeps a public address through replacement, `none` removes it | Provider's public address       |
+|  [05]   | `user`, `port`   | SSH login with passwordless `sudo`                                       | `root`, 22                      |
+|  [06]   | `connection`     | How SSH opens                                                            | Each option's own               |
+|  [07]   | `country`        | ISO 3166-1 alpha-2 code of an owned machine                              | None, refused under `residency` |
+
+| [INDEX] | [CONNECTION]              | [HOLDS]                                                      | [DEFAULT]                    |
+| :-----: | :------------------------ | :----------------------------------------------------------- | :--------------------------- |
+|  [01]   | `identity`                | `sshAgent({ key, socket })` or `sshCertificate(text)`        | Key of the secret store      |
+|  [02]   | `host`                    | `hostKey`, or `hostAuthority` signing the machine's host key | Learned on the first `apply` |
+|  [03]   | `jump`                    | Machine of the environment to connect through                | Direct                       |
+|  [04]   | `timeout`                 | Longest wait for one connection to open and log in           | 30 seconds                   |
+|  [05]   | `keepalive`, `unanswered` | Silence before a question, unanswered questions to its end   | 15 seconds, 3                |
+|  [06]   | `sessions`                | Commands and streams open at once                            | Unlimited                    |
+|  [07]   | `algorithms`              | Names by kind, most preferred first                          | Engine's own                 |
+
+- Machines logged in to through an agent need no private key, and an agent holding more than one identity needs its public key stated
+- Machines behind one jump machine share its connection, and a jump machine can have its own
 
 ## [02]-[SUPPLIERS]
 

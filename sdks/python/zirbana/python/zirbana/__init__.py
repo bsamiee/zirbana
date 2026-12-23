@@ -8,7 +8,7 @@ from typing import Literal, NewType, NotRequired, ReadOnly, TypedDict, cast, ove
 from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
 import zirbana.values
 
-__all__ = ["Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsObjectStorage", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackblazeB2", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanSpaces", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "Form", "FormAwsObjectStorage", "FormAwsRds", "FormAzureFlexibleServer", "FormDigitaloceanPostgres", "FormDigitaloceanSpaces", "FormGoogleCloudSql", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "MachineImage", "Member", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "Objects", "Once", "OtlpProtocol", "Override", "Package", "Part", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "Seed", "SeedTarget", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
+__all__ = ["Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsObjectStorage", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackblazeB2", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanSpaces", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "Form", "FormAwsObjectStorage", "FormAwsRds", "FormAzureFlexibleServer", "FormDigitaloceanPostgres", "FormDigitaloceanSpaces", "FormGoogleCloudSql", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineId", "MachineImage", "Member", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "Objects", "Once", "OtlpProtocol", "Override", "Package", "Part", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "Seed", "SeedTarget", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "ssh_agent", "ssh_certificate", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
 
 AppId = NewType("AppId", str)
 
@@ -662,6 +662,19 @@ class GoogleLaunch(TypedDict):
     user: UserName
     """The SSH user enrolled through instance metadata."""
 
+type HostIdentity = HostIdentityHostKey | HostIdentityHostAuthority
+"""What a machine proves its identity by, in OpenSSH form."""
+
+class HostIdentityHostKey(TypedDict):
+    """The host key it presents."""
+
+    hostKey: str
+
+class HostIdentityHostAuthority(TypedDict):
+    """Public key of the authority that signs its host certificate."""
+
+    hostAuthority: str
+
 class HostingerLaunch(TypedDict):
     """Order and set up a prepaid VPS in the selected data center."""
 
@@ -832,10 +845,32 @@ class Machine(TypedDict):
 
     capacity: Capacity
     """What it runs on: a server a vendor rents, or a machine a project owns."""
+    connection: NotRequired[MachineConnection]
+    """How SSH to it opens, where it departs from the key of the secret store and a direct route."""
     id: MachineId
     """Identity of this machine: `machine:` and the name its writer chose."""
     server: NotRequired[Server | None]
     """An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering."""
+
+class MachineConnection(TypedDict):
+    """How SSH to a machine opens."""
+
+    algorithms: NotRequired[SshAlgorithms]
+    """Algorithms offered to the machine, by their SSH names and most preferred first."""
+    host: NotRequired[HostIdentity | None]
+    """What the machine proves itself by. Unless stated, the first `apply` learns its host key and later ones require it."""
+    identity: NotRequired[SshIdentity | None]
+    """What signs the login. Unless stated, it is the private key the secret store holds by machine name."""
+    jump: NotRequired[MachineId | None]
+    """Machine of this environment to connect through."""
+    keepalive: NotRequired[Duration]
+    """Silence after which the machine is asked whether it still answers: 15 seconds unless stated."""
+    sessions: NotRequired[int | None]
+    """Commands and streams open on it at once: as many as the work needs unless stated. OpenSSH accepts 10 by its own `MaxSessions`."""
+    timeout: NotRequired[Duration]
+    """Longest wait for one connection to open and log in: 30 seconds unless stated."""
+    unanswered: NotRequired[int]
+    """Unanswered questions that end the connection: 3 unless stated."""
 
 class MachineImage(TypedDict):
     machine: MachineId
@@ -1286,6 +1321,38 @@ class Ssh(TypedDict):
     user: NotRequired[UserName]
     """User it is reached as: `root` unless stated."""
 
+class SshAlgorithms(TypedDict):
+    """SSH algorithms by kind. Those of an empty list are the engine's own choice."""
+
+    cipher: NotRequired[Sequence[str]]
+    compression: NotRequired[Sequence[str]]
+    hostKey: NotRequired[Sequence[str]]
+    keyExchange: NotRequired[Sequence[str]]
+    mac: NotRequired[Sequence[str]]
+
+type SshIdentity = SshIdentitySshAgent | SshIdentitySshCertificate
+"""What signs an SSH login in place of the secret store's private key alone."""
+
+class SshIdentitySshAgent(TypedDict):
+    """An identity an SSH agent holds. No private key is asked for."""
+
+    sshAgent: SshIdentitySshAgentFields
+
+class SshIdentitySshAgentFields(TypedDict):
+    key: NotRequired[str | None]
+    """Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred."""
+    socket: NotRequired[str | None]
+    """Socket of the agent: `SSH_AUTH_SOCK` unless stated."""
+
+class SshIdentitySshCertificate(TypedDict):
+    """An OpenSSH certificate of the secret store's private key."""
+
+    sshCertificate: SshIdentitySshCertificateFields
+
+class SshIdentitySshCertificateFields(TypedDict):
+    certificate: str
+    """The certificate, as its `-cert.pub` file holds it."""
+
 type Start = Literal["boot", "login", "manual"]
 """When a kept thing starts."""
 
@@ -1659,15 +1726,16 @@ def stable() -> Literal["stable"]:
     """Removed by a stated act of a person alone."""
     return zirbana.values.written("stable")
 
-def machine(name: str, capacity: Capacity, /, *, server: Server | None | EllipsisType = ...) -> Machine:
+def machine(name: str, capacity: Capacity, /, *, connection: MachineConnection | None = None, server: Server | None | EllipsisType = ...) -> Machine:
     """A machine of an environment, and what it runs on.
 
     Args:
         name: Identity of this machine: `machine:` and the name its writer chose.
         capacity: What it runs on: a server a vendor rents, or a machine a project owns.
+        connection: How SSH to it opens, where it departs from the key of the secret store and a direct route.
         server: An existing provider instance to use, or a server to provision. Without it a provider capacity only describes an offering.
     """
-    return zirbana.values.written({"id": MachineId(zirbana.values.named("machine", name, "machine", "name")), "capacity": capacity, **({"server": server} if not (isinstance(server, EllipsisType)) else {})})
+    return zirbana.values.written({"id": MachineId(zirbana.values.named("machine", name, "machine", "name")), "capacity": capacity, **({"connection": connection} if not (connection is None) else {}), **({"server": server} if not (isinstance(server, EllipsisType)) else {})})
 
 def redis() -> Literal["redis"]:
     """Use Redis for cache and durable key-value storage."""
@@ -1845,6 +1913,23 @@ def image(reference: str, /) -> SourceImage:
         reference: The image, named by digest.
     """
     return zirbana.values.written({"image": {"reference": reference}})
+
+def ssh_agent(*, key: str | None | EllipsisType = ..., socket: str | None | EllipsisType = ...) -> SshIdentitySshAgent:
+    """An identity an SSH agent holds. No private key is asked for.
+
+    Args:
+        key: Public key of the identity in OpenSSH form, required where the agent holds more than one. A certificate the agent holds for it is preferred.
+        socket: Socket of the agent: `SSH_AUTH_SOCK` unless stated.
+    """
+    return zirbana.values.written({"sshAgent": {**({"key": key} if not (isinstance(key, EllipsisType)) else {}), **({"socket": socket} if not (isinstance(socket, EllipsisType)) else {})}})
+
+def ssh_certificate(certificate: str, /) -> SshIdentitySshCertificate:
+    """An OpenSSH certificate of the secret store's private key.
+
+    Args:
+        certificate: The certificate, as its `-cert.pub` file holds it.
+    """
+    return zirbana.values.written({"sshCertificate": {"certificate": certificate}})
 
 def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
     return zirbana.values.written({"to": to, "via": cast(MachineId, zirbana.values.refer(via, zirbana.values.Accepted(kinds=("machine",)), "static_route", "via"))})

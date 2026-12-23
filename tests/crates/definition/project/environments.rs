@@ -195,6 +195,17 @@ fn maintenance_windows_open_on_the_declared_utc_weekday() -> Result<(), Box<dyn 
     r#""machines":[@web],"place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:far","machine:web"]}]"#,
     || Ok(vec![unresolved(row(Thing::Process(process("portfolio", "work")?)), thing(Kind::Machine, "far")?, production_id()?)])
 )]
+#[case::jump_through_a_machine_outside_the_environment(
+    r#""machines":[{"id":"machine:near","capacity":{"ssh":{"host":"near.internal"}},"connection":{"jump":"machine:far"}}]"#,
+    || Ok(vec![unresolved(thing(Kind::Machine, "near")?, thing(Kind::Machine, "far")?, production_id()?)])
+)]
+#[case::jumps_leading_back(
+    r#""machines":[{"id":"machine:near","capacity":{"ssh":{"host":"near.internal"}},"connection":{"jump":"machine:far"}},
+                 {"id":"machine:far","capacity":{"ssh":{"host":"far.internal"}},"connection":{"jump":"machine:near"}}]"#,
+    || ["near", "far"].map(|machine| Ok(Refusal::Unhonored {
+        subject: Box::new(thing(Kind::Machine, machine)?), field: Field::Jump, by: By::JumpCycle, within: Box::new(production_id()?)
+    })).into_iter().collect()
+)]
 #[case::container_the_environment_lacks(
     r#""place":[{"thing":"container:search"}]"#,
     || Ok(vec![unresolved(row(Thing::Container(id("container:search")?)), thing(Kind::Container, "search")?, production_id()?)])
