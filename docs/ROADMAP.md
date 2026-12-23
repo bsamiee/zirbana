@@ -28,6 +28,9 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host         | `deployment/machines`         | Every option of `hosts/ssh` is reachable from a machine |
 |  [15]   | Database sessions idle in a transaction end after a fixed minute            | `databases/postgres`          | Limit is a field with a stated default                  |
 |  [16]   | Pinned Traefik and Zitadel images have published advisories                 | `deployment/services`         | Pins with a published advisory are replaced             |
+|  [17]   | Metric names and units differ from OpenTelemetry's conventions              | `databases`, `hosts/machine`  | Published dashboards and alert rules read them          |
+|  [18]   | Hosted PostgreSQL applies roles and databases with no plan or removal       | `databases/postgres`          | Hosted servers take the plan self-hosted ones take      |
+|  [19]   | Connection reserve and temporary file share are fixed                       | `databases/postgres`          | Both are fields with a stated default                   |
 
 ## [02]-[FOUNDATION]
 
