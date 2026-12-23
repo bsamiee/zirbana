@@ -4,8 +4,8 @@ use std::path::Path;
 
 use bollard::container::StartContainerResult;
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, Network, RestartPolicy,
-    RestartPolicyNameEnum, Volume,
+    ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, RestartPolicy,
+    RestartPolicyNameEnum,
 };
 use bollard::query_parameters::InspectImageOptions;
 use futures::future;
@@ -15,7 +15,7 @@ use nonempty_collections::{NEVec, nev};
 use uuid::Uuid;
 
 use crate::client::Docker;
-use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_running, labels, name_of, ports, summary_id, volume_mounts};
+use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_running, labels, name_of, ports, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, all};
 use crate::projects::plan::Change;
 use crate::projects::{Label, Observation, Project};
@@ -60,18 +60,10 @@ pub struct ServiceSet {
     project: Project,
     name: String,
     members: NEVec<Change>,
-    networks: BTreeMap<String, Option<String>>,
-    volumes: BTreeMap<String, Volume>,
 }
 
 impl ServiceSet {
-    pub(crate) fn new(project: &Project, name: &str, members: NEVec<Change>, networks: &BTreeMap<&str, &Network>, volumes: &[Volume]) -> Self {
-        let installed = members.iter().filter_map(Change::installs);
-        let joined = installed.clone().flat_map(ContainerSpec::networks).map(|(network, _)| (network.clone(), networks.get(network.as_str()).and_then(|held| held.id.clone()))).collect();
-        let mounted = installed.flat_map(|spec| volume_mounts(&spec.body)).filter_map(|mount| mount.source.as_deref()).collect::<BTreeSet<_>>();
-        let volumes = volumes.iter().filter(|volume| mounted.contains(volume.name.as_str())).map(|volume| (volume.name.clone(), volume.clone())).collect();
-        Self { project: project.clone(), name: name.to_owned(), members, networks: joined, volumes }
-    }
+    pub(crate) fn new(project: &Project, name: &str, members: NEVec<Change>) -> Self { Self { project: project.clone(), name: name.to_owned(), members } }
 
     #[must_use]
     pub fn name(&self) -> &str { &self.name }
@@ -80,21 +72,19 @@ impl ServiceSet {
     pub fn members(&self) -> &[Change] { self.members.as_ref() }
 
     pub(crate) async fn apply(self, docker: &Docker) -> Result<(), NEVec<DockerError>> {
-        let Self { project, name, members, networks, volumes } = self;
-        docker.recover_replacement(&project, &name).await?;
+        let Self { project, name, members } = self;
+        docker.recover_replacements(&project, Some(&name)).await?;
         let (installs, others): (Vec<_>, Vec<_>) = members.into_iter().partition(|change| change.installs().is_some());
         for change in others {
             Box::pin(docker.apply_change(&project, change, Retention::Remove)).await?;
         }
-        let networks = docker.confirm_networks(&project, &networks).await?;
-        docker.confirm_volumes(&volumes).await?;
         let installs = installs.iter().filter_map(|change| match change {
             Change::Create(spec) => Some(Member { spec, predecessor: None }),
             Change::Recreate { id, spec, .. } => Some(Member { spec, predecessor: Some(id.clone()) }),
             _ => None,
         });
         let Some(installs) = NEVec::try_from_vec(installs.collect()) else { return Ok(()) };
-        let replacement = Replacement { docker, project: &project, name: &name, retention: Retention::Remove, networks: &networks };
+        let replacement = Replacement { docker, project: &project, name: &name, retention: Retention::Remove };
         replacement.run(installs, async |_, _| Ok(()), async |spec, id| docker.wait_ready(spec, id).await).await.map(drop).map_err(flattened)
     }
 }
@@ -357,7 +347,6 @@ struct Replacement<'run> {
     project: &'run Project,
     name: &'run str,
     retention: Retention,
-    networks: &'run BTreeMap<String, String>,
 }
 
 struct Prepared<'spec> {
@@ -392,7 +381,7 @@ impl Replacement<'_> {
         };
         let replaced = Box::pin(self.switch(&token, resolved, &prepare, &mut ready)).await;
         match replaced {
-            Err(cause) => Err(Failure { cause, recovery: Box::pin(self.docker.recover_replacement(self.project, self.name)).await }),
+            Err(cause) => Err(Failure { cause, recovery: Box::pin(self.docker.recover_replacements(self.project, Some(self.name))).await }),
             Ok((containers, staged)) if self.retention == Retention::Remove => match self.commit(&token, staged).await {
                 Ok(()) => Ok(Replaced { containers, predecessors: Vec::new() }),
                 Err(failures) => Err(Failure { cause: E::from(failures), recovery: Ok(()) }),
@@ -444,9 +433,6 @@ impl Replacement<'_> {
             let early = beside && spec.started;
             if self.retention == Retention::KeepRunning && !early && predecessor.as_ref().is_some_and(is_active) {
                 return Err(failed(DockerError::Unretainable { name: spec.name.clone() }));
-            }
-            for (name, endpoint) in body.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::iter_mut)) {
-                endpoint.network_id = self.networks.get(name).cloned().or(endpoint.network_id.take());
             }
             let detached = early.then(|| detach_aliases(&mut body));
             let address = self.address(token, Phase::Incoming, position, &spec.name);
@@ -547,11 +533,11 @@ impl Docker {
         prepare: impl AsyncFn(&ContainerSpec, &str) -> Result<(), E>,
         ready: impl AsyncFnMut(&ContainerSpec, &str) -> Result<(), E>,
     ) -> Result<Replaced, Failure<E>> {
-        Replacement { docker: self, project, name, retention, networks: &BTreeMap::new() }.run(members, prepare, ready).await
+        Replacement { docker: self, project, name, retention }.run(members, prepare, ready).await
     }
 
     pub(crate) async fn recreate(&self, spec: &ContainerSpec, id: &str, retention: Retention) -> Result<(), NEVec<DockerError>> {
-        self.recover_replacement(&spec.project, &spec.name).await?;
+        self.recover_replacements(&spec.project, Some(&spec.name)).await?;
         match self.container(&spec.name).await? {
             Some(held) if held.id.as_deref() != Some(id) && spec.project.matches(labels(&held)) && spec.differences(&held)?.is_empty() => return self.start(spec, id_of(&held)?).await,
             None if auto_removes(spec.body.host_config.as_ref()) && self.container(id).await?.is_none() => return self.install(spec).await,
@@ -624,36 +610,11 @@ impl Docker {
         let inherited = inherited.into_iter().map(|(source, target, _)| (source.to_owned(), target.to_owned())).collect();
         Ok((body, inherited))
     }
-
-    async fn confirm_networks(&self, project: &Project, expected: &BTreeMap<String, Option<String>>) -> Result<BTreeMap<String, String>, DockerError> {
-        let mut networks = BTreeMap::new();
-        for (name, planned) in expected {
-            let held = self.api().inspect_network(name, None).await?;
-            let id = held.id.ok_or_else(|| DockerError::missing(name))?;
-            let unchanged = project.owns(held.labels.as_ref()) && planned.as_ref().is_none_or(|planned| planned == &id);
-            unchanged.ok_or_else(|| Conflict { name: name.clone(), owner: ConflictOwner::Network(Some(id.clone())) })?;
-            networks.insert(name.clone(), id);
-        }
-        Ok(networks)
-    }
-
-    async fn confirm_volumes(&self, expected: &BTreeMap<String, Volume>) -> Result<(), DockerError> {
-        for (name, planned) in expected {
-            let held = self.api().inspect_volume(name).await?;
-            let identity = |volume: &Volume| (volume.driver.clone(), volume.created_at.clone(), volume.labels.clone(), volume.options.clone(), volume.mountpoint.clone());
-            (identity(&held) == identity(planned)).ok_or_else(|| Conflict { name: name.clone(), owner: ConflictOwner::Volume })?;
-        }
-        Ok(())
-    }
 }
 
 // --- [RECOVERY]
 
 impl Docker {
-    pub async fn recover_replacements(&self, project: &Project) -> Result<(), NEVec<DockerError>> { self.settle(project, None).await }
-
-    pub async fn recover_replacement(&self, project: &Project, name: &str) -> Result<(), NEVec<DockerError>> { self.settle(project, Some(name)).await }
-
     pub async fn predecessors(&self, project: &Project, name: &str) -> Result<Vec<String>, DockerError> {
         self.with_transaction(project, name, async |transaction, ids| {
             Ok(transaction.into_iter().flat_map(|transaction| transaction.records.iter()).filter(|record| !record.is_candidate()).filter_map(|record| ids.get(record.address).cloned()).collect())
@@ -687,7 +648,7 @@ impl Docker {
         }
     }
 
-    async fn settle(&self, project: &Project, name: Option<&str>) -> Result<(), NEVec<DockerError>> {
+    pub async fn recover_replacements(&self, project: &Project, name: Option<&str>) -> Result<(), NEVec<DockerError>> {
         let containers = self.scoped_containers(project).await?;
         let (transactions, ids) = indexed(project, &containers)?;
         let selected = name.map(key);
@@ -723,16 +684,15 @@ impl Docker {
     async fn finish_commit(&self, project: &Project, transaction: &Transaction<'_>, ids: &HashMap<&str, String>) -> Result<(), NEVec<DockerError>> {
         if transaction.settlement == Settlement::Commit {
             let started = transaction.records.iter().filter(|record| record.phase == Phase::Active && record.mark.is_some_and(|mark| mark.started));
-            let confirmed = future::join_all(started.map(async |record| Box::pin(self.confirm_ready(project, id_at(ids, record)?)).await)).await;
+            let confirmed = future::join_all(started.map(async |record| {
+                let id = id_at(ids, record)?;
+                let held = self.container(id).await?.ok_or_else(|| DockerError::missing(id))?;
+                Box::pin(self.wait_ready_as_recorded(project, &held)).await
+            })).await;
             all(confirmed.into_iter().filter_map(Result::err).flatten().collect())?;
         }
         let predecessors = transaction.records.iter().filter(|record| !record.is_candidate()).map(|record| id_at(ids, record)).collect::<Result<Vec<_>, _>>()?;
         self.remove_predecessors(transaction.token, predecessors.into_iter().filter(|id| *id != transaction.token)).await
-    }
-
-    async fn confirm_ready(&self, project: &Project, id: &str) -> Result<(), NEVec<DockerError>> {
-        let held = self.container(id).await?.ok_or_else(|| DockerError::missing(id))?;
-        self.wait_ready_as_recorded(project, &held).await
     }
 
     async fn restore(&self, project: &Project, key: &str, transaction: &Transaction<'_>, ids: &HashMap<&str, String>) -> Result<(), NEVec<DockerError>> {

@@ -152,7 +152,7 @@ pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment
                 };
                 let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
                 claim.require_current().await?;
-                let recovered = docker.recover_replacements(&project).await;
+                let recovered = docker.recover_replacements(&project, None).await;
                 engines.insert(name.clone(), docker);
                 recovered.map(|()| true).map_err(|failures| DeploymentError::Machines(nonempty_collections::nev![(name.clone(), failures.into())]))
             }

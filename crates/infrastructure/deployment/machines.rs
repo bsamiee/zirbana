@@ -200,7 +200,7 @@ impl Target {
         let Work { project, host, bound, images, .. } = *work;
         let parts = services.names().cloned().collect::<Vec<_>>();
         work.unsettled.insert(id.name().clone(), docker.clone());
-        docker.recover_replacements(project).await?;
+        docker.recover_replacements(project, None).await?;
         let preserved = claim.state().record.clone();
         let drawing = async |engine: &Docker, machine: &Daemon, refused: &BTreeSet<NonZero<u16>>, previous: Record| {
             let mut reservations = Vec::new();

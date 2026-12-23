@@ -265,7 +265,7 @@ impl<'plan> Index<'plan> {
     fn set(&self, specs: &NEVec<&ContainerSpec>) -> Result<Change, DockerError> {
         let name = &specs.first().name;
         let members = NEVec::try_from_vec(self.actions(specs, true)?).ok_or_else(|| DockerError::missing(name))?;
-        Ok(Change::Replace(ServiceSet::new(self.project, name, members, &self.networks, &self.observed.volumes)))
+        Ok(Change::Replace(ServiceSet::new(self.project, name, members)))
     }
 
     fn is_separate(&self, held: &ContainerInspectResponse) -> bool {

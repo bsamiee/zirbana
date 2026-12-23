@@ -82,7 +82,7 @@ pub(crate) async fn launched(
     let bindings = Bindings::new(instances);
     let schedule = zirbana_placement::scheduling::Applications::new(document, document.apps.iter().map(|app| &app.id));
     let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &host.engine.version, &project.name)?);
-    docker.recover_replacements(project).await?;
+    docker.recover_replacements(project, None).await?;
     let mut requested = document
         .apps
         .iter()

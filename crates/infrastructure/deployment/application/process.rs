@@ -291,7 +291,7 @@ pub(super) async fn run(
     if prior_completion {
         return Ok(Launch { reference, replica, name, id: None, port, image, predecessor: None, outcome: Outcome::Completed });
     }
-    docker.recover_replacement(project, &name).await?;
+    docker.recover_replacements(project, Some(&name)).await?;
     let mut activated = None;
     let attempt = async {
         let mut preparing = Some(starting.acquire().await.map_err(std::io::Error::other)?);

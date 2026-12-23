@@ -15,7 +15,7 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
     let bound = const { NonZero::new(4).unwrap() };
     let docker = Docker::connect(Host::socket(Path::new("/var/run/docker.sock")))?;
     let project = Project::new(Namespace::new("example"), "shop");
-    docker.recover_replacements(&project).await?;
+    docker.recover_replacements(&project, None).await?;
     let observed = docker.observe_project(&project, bound).await?;
     let plan = Plan::new(&project, &containers, &[], &observed)?;
     docker.apply_plan(&project, plan, Vec::new(), &Default::default(), bound).await
