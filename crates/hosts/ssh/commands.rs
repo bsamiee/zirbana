@@ -62,7 +62,9 @@ pub struct Process {
 }
 
 impl fmt::Debug for Process {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("Process").field("host", &self.connection.host()).field("fail_on_exit_status", &self.checked).finish_non_exhaustive() }
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Process").field("host", &self.connection.host()).field("fail_on_exit_status", &self.checked).finish_non_exhaustive()
+    }
 }
 
 impl AsyncRead for Process {
@@ -272,7 +274,8 @@ impl Session {
                     return Event::Closed(core::mem::replace(&mut self.completion, Completion::Open));
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => Completion::Status(exit_status),
-                Some(ChannelMsg::ExitSignal { signal_name, core_dumped, error_message, lang_tag }) => Completion::Signal(ExitSignal { signal: signal_name, core_dumped, message: error_message, language: lang_tag }),
+                Some(ChannelMsg::ExitSignal { signal_name, core_dumped, error_message, lang_tag }) =>
+                    Completion::Signal(ExitSignal { signal: signal_name, core_dumped, message: error_message, language: lang_tag }),
                 Some(ChannelMsg::Failure) => Completion::Refused,
                 Some(_) => continue,
             };

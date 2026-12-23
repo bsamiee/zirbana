@@ -76,7 +76,8 @@ fn fields(body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerE
     let ContainerCreateBody { image, host_config, .. } = body;
     let rest = ContainerCreateBody { image: None, labels: None, host_config: None, ..body.clone() };
     let named = |section: Option<&str>, field: &str| section.into_iter().chain([field]).join(".");
-    let sections = [(Some("Config"), serde_json::to_value(rest)?), (Some("HostConfig"), serde_json::to_value(host_config.clone().map(fixed))?), (None, Value::from_iter([("Image", image.as_deref())]))];
+    let sections =
+        [(Some("Config"), serde_json::to_value(rest)?), (Some("HostConfig"), serde_json::to_value(host_config.clone().map(fixed))?), (None, Value::from_iter([("Image", image.as_deref())]))];
     let stated = sections.into_iter().flat_map(|(section, value)| match value {
         Value::Object(fields) => fields.into_iter().filter(|(_, stated)| !stated.is_null()).map(|(field, stated)| (named(section, &field), stated)).collect::<Vec<_>>(),
         _ => Vec::new(),

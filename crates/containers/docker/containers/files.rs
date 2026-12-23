@@ -123,7 +123,14 @@ impl Docker {
             Err(DockerError::Exited { status, .. }) if NOT_FOUND.contains(&status) => {
                 let image = self.acquire(&probe_image()?, None).await?.id.to_string();
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), log_config: Some(unlogged()), ..HostConfig::default() };
-                let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), entrypoint: Some(words(ROOT)), healthcheck: Some(unchecked()), host_config: Some(host), ..ContainerCreateBody::default() };
+                let body = ContainerCreateBody {
+                    image: Some(image),
+                    user: Some("0".to_owned()),
+                    entrypoint: Some(words(ROOT)),
+                    healthcheck: Some(unchecked()),
+                    host_config: Some(host),
+                    ..ContainerCreateBody::default()
+                };
                 let helper = Temporary::create(self, body, None).await?;
                 let moved = async { helper.run(Limits { .. }).await?.success(container, words("").join(" ")) }.await;
                 DockerError::cleaned(moved.map(drop), helper.close().await)

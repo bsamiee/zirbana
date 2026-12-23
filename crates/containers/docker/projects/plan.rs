@@ -382,13 +382,7 @@ fn change(spec: &ContainerSpec, held: &ContainerInspectResponse, additional: imp
     let status = held.state.as_ref().and_then(|state| state.status);
     let stopped = matches!(status, Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED));
     let running = matches!(status, Some(ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED));
-    let healthcheck = spec
-        .body
-        .healthcheck
-        .as_ref()
-        .and_then(|health| health.test.as_deref())
-        .filter(|test| !test.is_empty())
-        .or_else(|| held.config.as_ref()?.healthcheck.as_ref()?.test.as_deref());
+    let healthcheck = spec.body.healthcheck.as_ref().and_then(|health| health.test.as_deref()).filter(|test| !test.is_empty()).or_else(|| held.config.as_ref()?.healthcheck.as_ref()?.test.as_deref());
     let probed = spec.probe.check.is_some() || healthcheck.and_then(<[String]>::first).is_some_and(|word| word != "NONE");
     let (id, name, boxed) = (id_of(held)?.to_owned(), || spec.name.clone(), || Box::new(spec.clone()));
     Ok(match (NEVec::try_from_vec(reasons), update) {

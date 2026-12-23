@@ -71,8 +71,7 @@ fn uv(command: &[String]) -> Option<&'static str> {
 fn sdk(command: &[String]) -> Option<&'static str> {
     match command.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["sh", "-c", restore, "sh", "/repo/apps/api/Api.csproj"] if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("fixtures/dotnet-graph.json")),
-        ["sh", "-c", preprocess, "sh", "/repo/apps/api/Api.csproj", "/repo/libs/Shared/Shared.csproj"] if preprocess.contains("-preprocess") =>
-            Some(include_str!("fixtures/dotnet-preprocessed.xml")),
+        ["sh", "-c", preprocess, "sh", "/repo/apps/api/Api.csproj", "/repo/libs/Shared/Shared.csproj"] if preprocess.contains("-preprocess") => Some(include_str!("fixtures/dotnet-preprocessed.xml")),
         _ => None,
     }
 }

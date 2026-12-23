@@ -271,9 +271,7 @@ impl Machine {
         self.stage(path, opened.metadata().await?.len().to_string(), opened, options).await
     }
 
-    fn replaces_directly(&self, options: WriteOptions) -> bool {
-        matches!(self, Self::Local) && !options.create_new && (options.privilege == Privilege::User || rustix::process::geteuid().is_root())
-    }
+    fn replaces_directly(&self, options: WriteOptions) -> bool { matches!(self, Self::Local) && !options.create_new && (options.privilege == Privilege::User || rustix::process::geteuid().is_root()) }
 
     async fn stage(&self, path: &Path, size: String, input: impl AsyncRead + Unpin, WriteOptions { mode, privilege, create_new }: WriteOptions) -> Result<(), MachineError> {
         const STAGE: &str = r#"

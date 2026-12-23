@@ -688,7 +688,8 @@ impl Docker {
                 let id = id_at(ids, record)?;
                 let held = self.container(id).await?.ok_or_else(|| DockerError::missing(id))?;
                 Box::pin(self.wait_ready_as_recorded(project, &held)).await
-            })).await;
+            }))
+            .await;
             all(confirmed.into_iter().filter_map(Result::err).flatten().collect())?;
         }
         let predecessors = transaction.records.iter().filter(|record| !record.is_candidate()).map(|record| id_at(ids, record)).collect::<Result<Vec<_>, _>>()?;

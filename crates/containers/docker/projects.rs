@@ -127,7 +127,13 @@ impl Project {
     #[must_use]
     pub fn network(&self) -> NetworkCreateRequest {
         let options = [("enable_icc", "true"), ("gateway_mode_ipv4", "nat"), ("gateway_mode_ipv6", "nat")].map(|(option, value)| (format!("com.docker.network.bridge.{option}"), value.to_owned()));
-        NetworkCreateRequest { name: format!("{}.{self}", self.namespace), driver: Some("bridge".to_owned()), options: Some(options.into()), labels: Some(self.labels()), ..NetworkCreateRequest::default() }
+        NetworkCreateRequest {
+            name: format!("{}.{self}", self.namespace),
+            driver: Some("bridge".to_owned()),
+            options: Some(options.into()),
+            labels: Some(self.labels()),
+            ..NetworkCreateRequest::default()
+        }
     }
 
     pub fn label<'held, S>(&self, labels: Option<&'held HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&'held str>

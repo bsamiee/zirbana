@@ -10,7 +10,9 @@ use core::fmt;
 use std::collections::HashMap;
 
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, Mount, MountType, RestartPolicyNameEnum};
+use bollard::models::{
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, Mount, MountType, RestartPolicyNameEnum,
+};
 use bollard::query_parameters::{CreateContainerOptions, InspectImageOptions, ListContainersOptions, RemoveContainerOptions, RemoveVolumeOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::TryStreamExt;
 use hmac_sha256::Hash;

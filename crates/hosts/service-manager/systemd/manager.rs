@@ -217,6 +217,4 @@ fn read(name: &str, exit: u32, output: &str, properties: &BTreeMap<&str, &str>) 
     })
 }
 
-fn drop_in_paths(raw: &str) -> Vec<PathBuf> {
-    raw.replace(".conf /", ".conf\0/").split('\0').filter(|path| !path.is_empty()).map(PathBuf::from).collect()
-}
+fn drop_in_paths(raw: &str) -> Vec<PathBuf> { raw.replace(".conf /", ".conf\0/").split('\0').filter(|path| !path.is_empty()).map(PathBuf::from).collect() }
