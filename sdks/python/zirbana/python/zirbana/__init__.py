@@ -1336,6 +1336,10 @@ class Telemetry(TypedDict):
     metrics: NotRequired[Exporter | None]
     protocol: NotRequired[OtlpProtocol | None]
     """Export transport. Defaults to OTLP over HTTP with binary protobuf."""
+    request: NotRequired[Size | None]
+    """Largest batch the engine sends in one request: 64 MiB unless stated."""
+    response: NotRequired[Size | None]
+    """Largest reply the engine reads: 4 MiB unless stated."""
     traces: NotRequired[Exporter | None]
 
 class Tunnel(TypedDict):
@@ -1835,8 +1839,8 @@ def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
 def subnet(cidr: IpNet, /, *, existing: str | None | EllipsisType = ..., location: str | None | EllipsisType = ..., machines: Sequence[Machine] | None = None, nat: Nat | None | EllipsisType = ..., routes: Sequence[StaticRoute] | None = None) -> Subnet:
     return zirbana.values.written({"cidr": cidr, **({"existing": existing} if not (isinstance(existing, EllipsisType)) else {}), **({"location": location} if not (isinstance(location, EllipsisType)) else {}), **({"machines": cast(Sequence[MachineId], zirbana.values.refer(machines, zirbana.values.Accepted(each=zirbana.values.Accepted(kinds=("machine",))), "subnet", "machines"))} if not (machines is None) else {}), **({"nat": nat} if not (isinstance(nat, EllipsisType)) else {}), **({"routes": routes} if not (routes is None) else {})})
 
-def telemetry(endpoint: Endpoint, /, *, logs: Exporter | None | EllipsisType = ..., metrics: Exporter | None | EllipsisType = ..., protocol: OtlpProtocol | None | EllipsisType = ..., traces: Exporter | None | EllipsisType = ...) -> Telemetry:
-    return zirbana.values.written({"endpoint": endpoint, **({"logs": logs} if not (isinstance(logs, EllipsisType)) else {}), **({"metrics": metrics} if not (isinstance(metrics, EllipsisType)) else {}), **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {}), **({"traces": traces} if not (isinstance(traces, EllipsisType)) else {})})
+def telemetry(endpoint: Endpoint, /, *, logs: Exporter | None | EllipsisType = ..., metrics: Exporter | None | EllipsisType = ..., protocol: OtlpProtocol | None | EllipsisType = ..., request: Size | None | EllipsisType = ..., response: Size | None | EllipsisType = ..., traces: Exporter | None | EllipsisType = ...) -> Telemetry:
+    return zirbana.values.written({"endpoint": endpoint, **({"logs": logs} if not (isinstance(logs, EllipsisType)) else {}), **({"metrics": metrics} if not (isinstance(metrics, EllipsisType)) else {}), **({"protocol": protocol} if not (isinstance(protocol, EllipsisType)) else {}), **({"request": request} if not (isinstance(request, EllipsisType)) else {}), **({"response": response} if not (isinstance(response, EllipsisType)) else {}), **({"traces": traces} if not (isinstance(traces, EllipsisType)) else {})})
 
 def vpc(name: str, blocks: Sequence[IpNet], /, *, peers: Sequence[str] | None = None, provider: NetworkProvider | None | EllipsisType = ..., subnets: Sequence[Subnet] | None = None) -> VirtualNetwork:
     return zirbana.values.written({"name": name, "blocks": blocks, **({"peers": peers} if not (peers is None) else {}), **({"provider": provider} if not (isinstance(provider, EllipsisType)) else {}), **({"subnets": subnets} if not (subnets is None) else {})})

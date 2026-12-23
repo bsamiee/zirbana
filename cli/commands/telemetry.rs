@@ -12,7 +12,7 @@ use zirbana_deployment::host::Host;
 use zirbana_deployment::observation::{self, Failure, availability, queries};
 use zirbana_deployment::requests::ProbeRequest;
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::AlertRule;
+use zirbana_monitoring::objectives::AlertRule;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::storage::{Query, Retention};
 use zirbana_telemetry::{OtlpReceiver, TelemetryStore};

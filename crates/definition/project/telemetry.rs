@@ -21,6 +21,10 @@ pub struct Telemetry {
     pub metrics: Option<Exporter> = None,
     pub logs: Option<Exporter> = None,
     pub traces: Option<Exporter> = None,
+    #[schemars(description = "Largest batch the engine sends in one request: 64 MiB unless stated.")]
+    pub request: Option<Size> = None,
+    #[schemars(description = "Largest reply the engine reads: 4 MiB unless stated.")]
+    pub response: Option<Size> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

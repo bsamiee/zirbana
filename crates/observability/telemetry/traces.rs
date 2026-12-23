@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
@@ -30,7 +28,4 @@ pub fn is_failed(span: &Span) -> bool {
 
 pub(crate) fn trace_id(bytes: &[u8]) -> Option<TraceId> { Some(TraceId::from_bytes(bytes.try_into().ok()?)).filter(|trace| *trace != TraceId::INVALID) }
 
-pub(crate) fn is_first_span(seen: &mut HashSet<(TraceId, SpanId)>, span: &Span) -> bool {
-    let id = span.span_id.as_slice().try_into().ok().map(SpanId::from_bytes).filter(|id| *id != SpanId::INVALID);
-    trace_id(&span.trace_id).zip(id).is_none_or(|identity| seen.insert(identity))
-}
+pub(crate) fn span_id(bytes: &[u8]) -> Option<SpanId> { Some(SpanId::from_bytes(bytes.try_into().ok()?)).filter(|span| *span != SpanId::INVALID) }

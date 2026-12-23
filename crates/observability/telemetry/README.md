@@ -31,7 +31,9 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`OtlpExporter::from_env` reads the `OTEL_EXPORTER_OTLP_*` variables over your defaults and retries what the receiver marks as retryable until its timeout.
+- `OtlpExporter::from_env` reads the `OTEL_EXPORTER_OTLP_*` variables over your defaults
+- Exports retry what the receiver marks as retryable until their timeout
+- `Destinations::limits` holds the largest request, 64 MiB unless stated, and the largest reply, 4 MiB unless stated
 
 ## Subjects
 
@@ -39,7 +41,8 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 | :----------- | :----------------------------------------------------------------------- |
 | `signals`    | `Batch` of one signal in OTLP protobuf or JSON                           |
 | `resources`  | Service identity and attributes                                          |
-| `metrics`    | Series and points, Prometheus and OpenMetrics scrapes                    |
+| `metrics`    | Series and points                                                        |
+| `prometheus` | Prometheus and OpenMetrics scrapes                                       |
 | `logs`       | Log records and their time                                               |
 | `traces`     | Spans and their failure                                                  |
 | `exceptions` | Exceptions grouped by type and frame, failed spans and error logs        |
@@ -52,6 +55,8 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 | `storage`    | `TelemetryStore`, a SQLite file bounded by age, batches and bytes, with route latency and release comparison |
 | `receive`    | `OtlpReceiver` for HTTP and gRPC on one listener, queries as JSON and its own metrics at `/metrics`    |
 | `viewer`     | A page over the store at `/`                                                                           |
-| `prometheus` | `metrics::prometheus::scrape`                                                                          |
+| `prometheus` | `prometheus::scrape`                                                                                   |
 
-`TelemetryStore::batches` pages through stored batches by time, resource and trace. `latencies` gives request counts, failures and percentiles for each route, and `errors` the newest failures.
+- `TelemetryStore::batches` pages through stored batches by time, resource and trace
+- `latencies` gives request counts, failures and percentiles for each route from histograms, within 1% of the exact duration
+- `errors` gives the newest exception groups, failed spans and error logs

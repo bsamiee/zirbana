@@ -28,6 +28,7 @@ environment('production', {
 
 - Providers with one account need no entry. Their variables name it, and a token reaching more than one account is refused with the list
 - Second accounts at one provider read the same variables behind their name (`LABS_DIGITALOCEAN_ACCESS_TOKEN`)
+- Azure Government and China are selected by `AZURE_AUTHORITY_HOST`, AWS partitions by the region
 - Credentials for a different account `id` stop the plan before any read of resources
 - Account credentials stay until every resource recorded under them is deleted
 
@@ -51,7 +52,7 @@ environment('production', {
 
 - Marks hold project, environment and address as AWS and Azure tags, Google Cloud labels, DigitalOcean tags or Incus `user.*` keys
 - Kinds without marks (Azure subnets, Route 53 records) are owned by their recorded ID. Names prove nothing
-- DigitalOcean reserved addresses are created assigned to their Droplet, which finds them after a lost reply
+- DigitalOcean reserved IPv4 addresses are created assigned to their Droplet, and its `address:<owner>` tag finds them after a lost reply
 - Secrets returned once are sealed by the operation receiving them. Losing one plans a replacement a person approves
 - Concurrency follows each account's quota. HTTP 429 holds every call of the scope that answered
 

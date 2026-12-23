@@ -24,8 +24,6 @@ Wrong behavior of present code. Rows need no other row and precede new capabilit
 |  [14]   | SSH from the engine has no timeout, agent, certificate or jump host             | `deployment/machines`                       | Every option of `hosts/ssh` is reachable from a machine    |
 |  [18]   | Hosted PostgreSQL applies roles and databases with no plan or removal           | `databases/postgres`                        | Hosted servers take the plan self-hosted ones take         |
 |  [19]   | Connection reserve and temporary file share are fixed                           | `databases/postgres`                        | Both are fields with a stated default                      |
-|  [23]   | Telemetry queries decode every batch and hold every duration in memory          | `observability/telemetry`                   | Queries read columns, and durations are histograms         |
-|  [24]   | Request and response limits of telemetry exports are fixed                      | `observability/telemetry`                   | Both are fields with a stated default                      |
 
 ## [02]-[FOUNDATION]
 

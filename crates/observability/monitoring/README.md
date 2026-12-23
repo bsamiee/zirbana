@@ -6,7 +6,7 @@ Uptime probes, service level objectives and burn rate alerts for a Rust program.
 use std::time::Duration;
 
 use reqwest::Url;
-use zirbana_monitoring::alerts::AlertRule;
+use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::probes::{CheckResult, ProbeIdentity};
 use zirbana_monitoring::{Probe, ServiceLevelObjective};
 
@@ -25,8 +25,10 @@ async fn check_shop(endpoint: Url) -> Result<bool, Box<dyn std::error::Error>> {
 }
 ```
 
-- `Probe` checks an HTTP endpoint with a fresh connection each time, so DNS, TLS and routing are measured too. `Probe::checks` yields one check per interval
-- `ServiceLevelObjective::evaluate` counts intervals without a result apart from failures. `met` and `firing` are `None` while the results cannot decide them
+- `Probe` checks an HTTP endpoint with a fresh connection each time, so DNS, TLS and routing are measured too
+- `Probe::checks` yields one check per interval
+- `ServiceLevelObjective::evaluate` counts intervals without a result apart from failures
+- `met` and `firing` are `None` while the results cannot decide them
 - An alert fires when both its windows consume their share of the error budget
 
 ## Features

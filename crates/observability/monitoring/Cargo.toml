@@ -18,6 +18,11 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "monitoring"
+path = "../../../tests/crates/observability/monitoring/main.rs"
+required-features = ["storage"]
+
 # --- [FEATURES] -------------------------------------------------------------------------
 
 [features]
@@ -40,6 +45,10 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 url.workspace = true
 zirbana-telemetry = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 # --- [LINTS] ----------------------------------------------------------------------------
 

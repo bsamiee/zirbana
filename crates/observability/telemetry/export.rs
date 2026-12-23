@@ -1,7 +1,9 @@
-mod settings;
-
 use core::fmt;
+use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -11,8 +13,9 @@ use http_body_util::{BodyExt, Collected, Limited};
 use jiff::Timestamp;
 use jiff::fmt::rfc2822;
 use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
+use percent_encoding::percent_decode_str;
 use prost::Message;
-use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
+use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT};
 use reqwest::{Body, Client, ClientBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
@@ -24,14 +27,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tonic::{Code, Extensions, Request};
 use tonic_types::StatusExt;
 
-pub use self::settings::{Destination, Destinations, Protocol, SettingError};
-use self::settings::{Variables, compression, headers, invalid};
 use crate::signals::{Batch, Encoding, Signal, decode_json};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const REQUEST_LIMIT: usize = 64 * 1024 * 1024;
-const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,6 +37,7 @@ pub struct OtlpExporter {
     variables: Variables,
     headers: HeaderMap,
     timeout: Duration,
+    limits: MessageLimits,
     routes: Arc<Routes>,
 }
 
@@ -53,7 +50,8 @@ pub enum Delivery {
 struct Route {
     transport: Transport,
     headers: HeaderMap,
-    limit: Duration,
+    timeout: Duration,
+    limits: MessageLimits,
     compression: Option<CompressionEncoding>,
 }
 
@@ -98,7 +96,7 @@ macro_rules! services {
         impl Route {
             async fn call(&self, channel: Channel, batch: &Batch) -> Result<Receipt, DeliveryError> {
                 match batch { $(Batch::$signal(request) => {
-                    let client = $module::v1::$service::$client::new(channel).max_decoding_message_size(RESPONSE_LIMIT).accept_compressed(CompressionEncoding::Gzip);
+                    let client = $module::v1::$service::$client::new(channel).max_decoding_message_size(self.limits.response.get()).accept_compressed(CompressionEncoding::Gzip);
                     let mut client = self.compression.into_iter().fold(client, $module::v1::$service::$client::send_compressed);
                     let request = Request::from_parts(MetadataMap::from_headers(self.headers.clone()), Extensions::default(), request.clone());
                     Ok(client.export(request).await?.into_inner().into())
@@ -113,6 +111,101 @@ services!(
     logs: Logs(logs_service_client::LogsServiceClient, ExportLogsServiceResponse, rejected_log_records),
     trace: Traces(trace_service_client::TraceServiceClient, ExportTraceServiceResponse, rejected_spans),
 );
+
+#[derive(Debug, Clone, Copy, Default, strum::Display, strum::EnumString)]
+#[strum(ascii_case_insensitive, parse_err_ty = SettingError, parse_err_fn = invalid)]
+pub enum Protocol {
+    #[strum(serialize = "grpc")]
+    Grpc,
+    #[default]
+    #[strum(serialize = "http/protobuf")]
+    HttpProtobuf,
+    #[strum(serialize = "http/json")]
+    HttpJson,
+}
+
+#[derive(Debug, Clone)]
+pub struct Destination {
+    pub endpoint: Url,
+    pub protocol: Option<Protocol>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Destinations {
+    pub base: Option<Destination>,
+    pub signals: BTreeMap<Signal, Destination>,
+    pub limits: MessageLimits,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MessageLimits {
+    pub request: NonZero<usize>,
+    pub response: NonZero<usize>,
+}
+
+impl Default for MessageLimits {
+    fn default() -> Self { Self { request: const { NonZero::new(64 * 1024 * 1024).unwrap() }, response: const { NonZero::new(4 * 1024 * 1024).unwrap() } } }
+}
+
+impl From<Destination> for Destinations {
+    fn from(base: Destination) -> Self { Self { base: Some(base), ..Self::default() } }
+}
+
+impl Destinations {
+    pub fn variables(&self) -> impl Iterator<Item = (&'static str, String)> {
+        let shared = self.base.as_ref().and_then(|base| base.protocol).unwrap_or_default();
+        let base = [("OTEL_EXPORTER_OTLP_ENDPOINT", self.base.as_ref().map(|base| base.endpoint.to_string())), ("OTEL_EXPORTER_OTLP_PROTOCOL", Some(shared.to_string()))];
+        let signals = self.signals.iter().flat_map(|(signal, target)| {
+            let names = match signal {
+                Signal::Metrics => ["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"],
+                Signal::Logs => ["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"],
+                Signal::Traces => ["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"],
+            };
+            names.into_iter().zip([Some(target.endpoint.to_string()), target.protocol.map(|value| value.to_string())])
+        });
+        base.into_iter().chain(signals).filter_map(|(name, value)| Some((name, value?)))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingError {
+    #[error("unsupported value {0}")]
+    Value(String),
+    #[error("parse endpoint")]
+    Url(#[from] url::ParseError),
+    #[error("parse timeout in milliseconds")]
+    Timeout(#[from] core::num::ParseIntError),
+    #[error("parse gRPC endpoint")]
+    Endpoint(#[from] tonic::transport::Error),
+    #[error("read certificate or client identity")]
+    File(#[from] io::Error),
+}
+
+#[derive(Clone)]
+struct Variables(BTreeMap<String, OsString>);
+
+impl From<&Destinations> for Variables {
+    fn from(destinations: &Destinations) -> Self { Self(destinations.variables().map(|(name, value)| (name.to_owned(), value.into())).collect()) }
+}
+
+impl Variables {
+    fn extend_from_env(&mut self) {
+        self.0.extend(env::vars_os().filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            (name.starts_with("OTEL_EXPORTER_OTLP_") && !value.is_empty()).then_some((name, value))
+        }));
+    }
+
+    fn is_scoped(&self, signal: Signal, key: &str) -> bool { self.0.contains_key(&scoped(signal, key)) }
+
+    fn name(&self, signal: Signal, present: &str, key: &str) -> String { if self.is_scoped(signal, present) { scoped(signal, key) } else { format!("OTEL_EXPORTER_OTLP_{key}") } }
+
+    fn read<Value>(&self, signal: Signal, key: &str, parse: impl FnOnce(Option<&str>) -> Result<Value, SettingError>) -> Result<Value, (String, SettingError)> {
+        let name = self.name(signal, key, key);
+        let text = self.0.get(&name).map(|text| text.to_str().ok_or_else(|| invalid(&text.display().to_string()))).transpose();
+        text.and_then(parse).map_err(|source| (name, source))
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeliveryError {
@@ -182,7 +275,7 @@ impl fmt::Debug for OtlpExporter {
 impl OtlpExporter {
     #[must_use]
     pub fn new(client: Client, destinations: &Destinations, headers: HeaderMap, timeout: Duration) -> Self {
-        Self { client, variables: Variables::from(destinations), headers, timeout, routes: Arc::default() }
+        Self { client, variables: Variables::from(destinations), headers, timeout, limits: destinations.limits, routes: Arc::default() }
     }
 
     pub fn from_env(default: &Destinations) -> Result<Self, DeliveryError> {
@@ -200,9 +293,9 @@ impl OtlpExporter {
                 let started = Instant::now();
                 let attempts = (|| route.attempt(batch)).retry(ExponentialBuilder::default().with_jitter().without_max_times()).adjust(|failure, planned| {
                     let delay = planned?.max(failure.retry_after()?);
-                    (started.elapsed().saturating_add(delay) < route.limit).then_some(delay)
+                    (started.elapsed().saturating_add(delay) < route.timeout).then_some(delay)
                 });
-                let Receipt { rejected, error_message: reason } = timeout(route.limit, attempts).await??;
+                let Receipt { rejected, error_message: reason } = timeout(route.timeout, attempts).await??;
                 match u64::try_from(rejected) {
                     Ok(0) => Ok(Delivery::Accepted { warning: Some(reason).filter(|warning| !warning.is_empty()) }),
                     Ok(records) if records <= sent as u64 => Ok(Delivery::Rejected { records, reason }),
@@ -214,10 +307,10 @@ impl OtlpExporter {
 
     fn resolve(&self, signal: Signal) -> Result<Route, DeliveryError> {
         let variables = &self.variables;
-        let limit = variables.read(signal, "TIMEOUT", settings::timeout)?.unwrap_or(self.timeout);
-        let compression = variables.read(signal, "COMPRESSION", compression)?;
+        let timeout = variables.read(signal, "TIMEOUT", milliseconds)?.unwrap_or(self.timeout);
+        let compression = variables.read(signal, "COMPRESSION", encoding)?;
         let mut route_headers = self.headers.clone();
-        route_headers.extend(variables.read(signal, "HEADERS", headers)?);
+        route_headers.extend(variables.read(signal, "HEADERS", header_list)?);
         let file = |key| variables.read(signal, key, |path| Ok(path.map(fs_err::read).transpose()?));
         let authority = file("CERTIFICATE")?;
         let missing = |present: &str, absent: &str| DeliveryError::Setting { name: variables.name(signal, present, absent), source: invalid(&format!("required with {present}")) };
@@ -261,9 +354,37 @@ impl OtlpExporter {
                 Transport::Grpc(if target.uri().scheme_str() == Some("https") { target.tls_config(tls)? } else { target }.connect_lazy())
             }
         };
-        Ok(Route { transport, headers: route_headers, limit: if limit.is_zero() { Duration::MAX } else { limit }, compression })
+        Ok(Route { transport, headers: route_headers, timeout: if timeout.is_zero() { Duration::MAX } else { timeout }, limits: self.limits, compression })
     }
 }
+
+// --- [SETTINGS]
+
+fn scoped(signal: Signal, key: &str) -> String { format!("OTEL_EXPORTER_OTLP_{}_{key}", signal.to_string().to_ascii_uppercase()) }
+
+fn invalid(text: &str) -> SettingError { SettingError::Value(text.to_owned()) }
+
+fn milliseconds(text: Option<&str>) -> Result<Option<Duration>, SettingError> { Ok(text.map(str::parse).transpose()?.map(Duration::from_millis)) }
+
+fn encoding(text: Option<&str>) -> Result<Option<CompressionEncoding>, SettingError> {
+    match text.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("none") => Ok(None),
+        Some("gzip") => Ok(Some(CompressionEncoding::Gzip)),
+        Some(other) => Err(invalid(other)),
+    }
+}
+
+fn header_list(text: Option<&str>) -> Result<HeaderMap, SettingError> {
+    let header = |(key, value): (&str, &str)| {
+        let mut value = HeaderValue::try_from(percent_decode_str(value.trim()).collect::<Vec<_>>()).ok()?;
+        value.set_sensitive(true);
+        Some((key.trim().parse::<HeaderName>().ok()?, value))
+    };
+    let pairs = text.unwrap_or_default().split(',').filter(|pair| !pair.trim().is_empty());
+    pairs.map(|pair| pair.split_once('=').and_then(header).ok_or_else(|| invalid(pair.split('=').next().unwrap_or(pair)))).collect()
+}
+
+// --- [REQUESTS]
 
 fn connect(authority: Option<&[u8]>, identity: Option<&[u8]>) -> reqwest::Result<Client> {
     let roots = authority.map(reqwest::Certificate::from_pem_bundle).transpose()?.unwrap_or_default();
@@ -273,7 +394,8 @@ fn connect(authority: Option<&[u8]>, identity: Option<&[u8]>) -> reqwest::Result
 
 impl Route {
     async fn attempt(&self, batch: &Batch) -> Result<Receipt, DeliveryError> {
-        let sendable = |bytes| (bytes <= REQUEST_LIMIT).ok_or(DeliveryError::Size { direction: "request", limit: REQUEST_LIMIT });
+        let (request, response) = (self.limits.request.get(), self.limits.response.get());
+        let sendable = |bytes| (bytes <= request).ok_or(DeliveryError::Size { direction: "request", limit: request });
         match &self.transport {
             Transport::Grpc(channel) => sendable(batch.encoded_len()).map(|()| self.call(channel.clone(), batch))?.await,
             Transport::Http { client, url, encoding } => {
@@ -287,10 +409,10 @@ impl Route {
                     }
                     None => plain,
                 };
-                let response = client.post(url.clone()).headers(self.headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
-                let (status, headers) = (response.status(), response.headers().clone());
-                let reply = Limited::new(Body::from(response), RESPONSE_LIMIT).collect().await.map(Collected::to_bytes);
-                let reply = reply.map_err(|error| error.downcast::<reqwest::Error>().map_or(DeliveryError::Size { direction: "response", limit: RESPONSE_LIMIT }, |error| error.without_url().into()));
+                let answer = client.post(url.clone()).headers(self.headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
+                let (status, headers) = (answer.status(), answer.headers().clone());
+                let reply = Limited::new(Body::from(answer), response).collect().await.map(Collected::to_bytes);
+                let reply = reply.map_err(|error| error.downcast::<reqwest::Error>().map_or(DeliveryError::Size { direction: "response", limit: response }, |error| error.without_url().into()));
                 let media = headers.get(CONTENT_TYPE).and_then(|media| Encoding::from_content_type(media.to_str().ok()?));
                 match (status.is_success(), reply, media) {
                     (false, reply, media) =>

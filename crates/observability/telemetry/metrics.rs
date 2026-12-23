@@ -1,6 +1,3 @@
-#[cfg(feature = "prometheus")]
-pub mod prometheus;
-
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;

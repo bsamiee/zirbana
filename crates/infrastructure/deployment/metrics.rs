@@ -26,7 +26,7 @@ use zirbana::network::Endpoint;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_telemetry::Batch;
-use zirbana_telemetry::metrics::prometheus::{ScrapeError, scrape};
+use zirbana_telemetry::prometheus::{ScrapeError, scrape};
 use zirbana_telemetry::resources::resource_metrics;
 
 use crate::observation::telemetry::APPLICATION;
