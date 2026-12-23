@@ -1,0 +1,262 @@
+use core::fmt;
+use core::num::NonZero;
+use std::path::PathBuf;
+
+use clap::{ArgGroup, ValueHint};
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+use zirbana::names::Name;
+use zirbana::project::Document;
+use zirbana::reference::LOCAL;
+
+use super::{Reply, Request, defined};
+use crate::host::{Host, Run};
+use crate::plan::Target;
+use crate::retirement::{Retirement, Selection};
+use crate::rollout::ApplyReport;
+use crate::{DeploymentError, delivery, rollback};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+pub trait Proposal: Request {
+    type Plan: Serialize + DeserializeOwned + fmt::Display;
+
+    const REVIEW_ABOUT: &'static str;
+    const APPLY: &'static str;
+    const APPLY_ABOUT: &'static str;
+
+    fn propose(self, run: &mut Run, document: &Document, host: &Host) -> impl Future<Output = Result<Self::Plan, DeploymentError>>;
+
+    #[must_use]
+    fn unresolved(_: &Self::Plan) -> Option<DeploymentError> { None }
+
+    fn carry(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> impl Future<Output = Result<(), DeploymentError>>;
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[expect(clippy::empty_structs_with_brackets, reason = "A request without arguments reads from an empty object")]
+pub struct Generate {}
+
+#[derive(Debug, Serialize)]
+struct GeneratedFiles {
+    files: Vec<PathBuf>,
+}
+
+impl fmt::Display for GeneratedFiles {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.files.iter().try_for_each(|path| writeln!(out, "{}", path.display())) }
+}
+
+impl Request for Generate {
+    const NAME: &'static str = "generate";
+    const ABOUT: &'static str = "Write each app's typed interface and list the files";
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let document = definition.document();
+            let files = run.bounded(async || crate::configuration::write(&document.backend, &document.apps, host).await).await?;
+            reply.send(&GeneratedFiles { files })
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    #[arg(default_value = LOCAL, help = "The environment")]
+    #[serde(default)]
+    pub environment: Target,
+}
+
+impl Request for Plan {
+    const NAME: &'static str = "plan";
+    const ABOUT: &'static str = "Show placement, observed resources and proposed changes without applying them";
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let plan = crate::plan::inspect(run, definition.document(), &self.environment, host).await?;
+            let sent = reply.send(&plan).err();
+            DeploymentError::all(sent.into_iter().chain(plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan)))))
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Apply {
+    #[arg(default_value = LOCAL, help = "The environment")]
+    #[serde(default)]
+    pub environment: Target,
+    #[arg(long, help = "Maximum concurrent operations. Defaults to the controller's available processors")]
+    #[schemars(description = "Maximum concurrent operations. Defaults to the controller's available processors")]
+    pub parallel: Option<NonZero<usize>>,
+}
+
+impl Request for Apply {
+    const NAME: &'static str = "apply";
+    const ABOUT: &'static str = "Apply the definition locally or on the environment's machines";
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let applied = ApplyReport::of(Box::pin(crate::rollout::apply(run, definition.document(), &self.environment, self.parallel, host)).await)?;
+            let sent = reply.send(&applied).err();
+            DeploymentError::all(sent.into_iter().chain(applied.into_failure()))
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Rollback {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(long, value_name = "UUID", help = "Select a revision instead of the last applied predecessor")]
+    #[schemars(description = "Select a revision instead of the last applied predecessor")]
+    pub to: Option<Uuid>,
+}
+
+impl Proposal for Rollback {
+    type Plan = rollback::Rollback;
+
+    const REVIEW_ABOUT: &'static str = "Plan or restore an earlier retained release";
+    const APPLY: &'static str = "rollback apply";
+    const APPLY_ABOUT: &'static str = "Apply a reviewed plan to restore a retained release";
+
+    async fn propose(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError> { rollback::plan(run, document, &self.environment, host, self.to).await }
+
+    async fn carry(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> { reply.send(&plan.restore(run, document, host).await?) }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Destroy {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(long, help = "Select all workloads instead of obsolete resources")]
+    #[schemars(description = "Select all workloads instead of obsolete resources")]
+    #[serde(default)]
+    pub workloads: bool,
+    #[arg(long, value_name = "RESOURCE", conflicts_with = "workloads", help = "Delete the data of an undeclared resource the plan keeps, named as it prints it")]
+    #[schemars(description = "Undeclared resources whose data is deleted, named as the plan prints them")]
+    #[serde(default)]
+    pub delete: Vec<String>,
+}
+
+impl Proposal for Destroy {
+    type Plan = Retirement;
+
+    const REVIEW_ABOUT: &'static str = "Plan or remove the resources an environment no longer declares";
+    const APPLY: &'static str = "destroy apply";
+    const APPLY_ABOUT: &'static str = "Apply a reviewed removal plan against its recorded state basis";
+
+    async fn propose(self, run: &mut Run, document: &Document, host: &Host) -> Result<Self::Plan, DeploymentError> {
+        let selection = if self.workloads { Selection::Workloads } else { Selection::Obsolete { data: self.delete.into_iter().collect() } };
+        run.bounded(async || crate::retirement::plan(document, &self.environment, host, selection).await).await
+    }
+
+    fn unresolved(plan: &Self::Plan) -> Option<DeploymentError> { plan.partial().then_some(DeploymentError::Unresolved("removal observations")) }
+
+    async fn carry(plan: Self::Plan, run: &mut Run, document: &Document, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        let applied = plan.apply(run, document, host).await?;
+        reply.send_partial(&applied, applied.partial().then_some(DeploymentError::Unresolved("removals")))
+    }
+}
+
+macro_rules! proposals {
+    ($($request:ty => $name:literal, $about:literal);+ $(;)?) => {$(
+        impl Request for $request {
+            const NAME: &'static str = $name;
+            const ABOUT: &'static str = $about;
+
+            async fn answer(self, run: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+                Review { selection: Some(self), apply: false, out: None, plan: None }.answer(run, host, reply).await
+            }
+        }
+    )+};
+}
+
+proposals! {
+    Rollback => "rollback", "Read the actions that would restore a retained release";
+    Destroy => "destroy", "Read which resources would be removed, without removing them";
+}
+
+#[derive(Debug, clap::Args)]
+#[command(group(ArgGroup::new("reviewed").required(true).args(["environment", "plan"])))]
+pub struct Review<P: Proposal + clap::Args> {
+    #[command(flatten)]
+    pub selection: Option<P>,
+    #[arg(long, help = "Carry out the plan")]
+    pub apply: bool,
+    #[arg(long, conflicts_with_all = ["apply", "plan"], value_hint = ValueHint::FilePath, help = "Save the plan for review")]
+    pub out: Option<PathBuf>,
+    #[arg(long, requires = "apply", value_hint = ValueHint::FilePath, help = "Use a saved plan")]
+    pub plan: Option<PathBuf>,
+}
+
+impl<P: Proposal + clap::Args> Request for Review<P> {
+    const NAME: &'static str = P::NAME;
+    const ABOUT: &'static str = P::REVIEW_ABOUT;
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        let Self { selection, apply, out, plan } = self;
+        defined(lifetime, host, async |run, definition| {
+            let document = definition.document();
+            let plan = match (plan, selection) {
+                (Some(path), _) => zirbana::decoding::read(&run.bounded(async || Ok::<_, DeploymentError>(fs_err::tokio::read(host.root.join(path)).await?)).await?)?,
+                (None, Some(selection)) => Box::pin(selection.propose(run, document, host)).await?,
+                (None, None) => return Err(DeploymentError::Destination { name: "plan".to_owned(), reason: "name an environment or a saved plan".to_owned() }),
+            };
+            if apply {
+                Box::pin(P::carry(plan, run, document, host, reply)).await
+            } else {
+                let save = |path| Ok::<_, DeploymentError>(zirbana_filesystem::replace(&host.root.join(path), 0o600, serde_json::to_vec_pretty(&plan)?.as_slice())?);
+                let saved = out.map(save).transpose().err();
+                reply.send_partial(&plan, saved.into_iter().chain(P::unresolved(&plan)))
+            }
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, bound = "")]
+#[schemars(bound = "")]
+pub struct Carry<P: Proposal> {
+    #[schemars(with = "Map<String, Value>")]
+    pub plan: P::Plan,
+}
+
+impl<P: Proposal> Request for Carry<P> {
+    const NAME: &'static str = P::APPLY;
+    const ABOUT: &'static str = P::APPLY_ABOUT;
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| P::carry(self.plan, run, definition.document(), host, reply).await).await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    #[command(subcommand)]
+    pub action: Option<delivery::Action>,
+    #[command(flatten)]
+    #[serde(default)]
+    pub settings: delivery::Settings,
+}
+
+impl Request for Delivery {
+    const NAME: &'static str = "delivery";
+    const ABOUT: &'static str = "Deliver an exact GitHub revision and reconcile preview lifetimes";
+    const REPEATS: bool = true;
+
+    async fn answer(self, run: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        let within = run.limit();
+        Box::pin(delivery::deliver(run, host, within, self.settings, self.action, |event| reply.send(event))).await
+    }
+}

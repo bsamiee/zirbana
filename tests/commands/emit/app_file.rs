@@ -240,23 +240,23 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
 #[case::rust_library_named_resources(
     RUST,
     &[("apps/tiler/Cargo.toml", cargo!("\n[lib]\nname = \"resources\"\n")), ("apps/tiler/src/lib.rs", ""), MAIN],
-    ExitCode::CantCreat,
+    ExitCode::DataErr,
     &["app `shop`", "its library takes its name"],
 )]
 #[case::rust_dependency_renamed_resources(
     RUST,
     &[("apps/tiler/Cargo.toml", cargo!("\n[dependencies]\nresources = { package = \"tiles\", version = \"1\" }\n")), MAIN],
-    ExitCode::CantCreat,
+    ExitCode::DataErr,
     &["app `shop`", "its dependency `tiles` takes its name"],
 )]
 #[case::rust_user_module_file(
     RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/resources.rs", "pub const OWNED: u32 = 7;\n")],
-    ExitCode::CantCreat,
+    ExitCode::DataErr,
     &["app `shop`", "its own module", "src/resources.rs` takes its name"],
 )]
 #[case::rust_user_module_directory(
     RUST, &[("apps/tiler/Cargo.toml", cargo!("")), OWN_MODULE, ("apps/tiler/src/resources/mod.rs", "pub const OWNED: u32 = 9;\n")],
-    ExitCode::CantCreat, &["app `shop` needs its own directory at", "src/resources/.gitignore"],
+    ExitCode::DataErr, &["app `shop` needs its own directory at", "src/resources/.gitignore"],
 )]
 #[case::rust_ambiguous_binary(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app `shop`", "no unique binary", "import, tiler"])]
 #[case::rust_missing_explicit_binary(
@@ -301,7 +301,7 @@ fn two_apps_cannot_claim_the_same_binding_through_a_directory_alias() -> io::Res
     fs_err::os::unix::fs::symlink("shared", root.path().join("alias"))?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["generate"]).output()?;
-    assert_failed(&output, ExitCode::CantCreat, &["app `admin`", "alias/zirbana/resources.ts", "app `shop` takes its name"]);
+    assert_failed(&output, ExitCode::DataErr, &["app `admin`", "alias/zirbana/resources.ts", "app `shop` takes its name"]);
     assert_eq!(listed(root.path())?, before);
     Ok(())
 }
@@ -334,7 +334,7 @@ fn a_user_owned_target_allows_reading_and_prevents_publication(#[case] path: &st
     );
     assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(path))?), (before.clone(), user_contents.to_owned()));
     let output = engine(root.path(), &["generate"]).output()?;
-    assert_failed(&output, ExitCode::CantCreat, &["app `admin` needs its own directory at", "apps/admin/zirbana/.gitignore"]);
+    assert_failed(&output, ExitCode::DataErr, &["app `admin` needs its own directory at", "apps/admin/zirbana/.gitignore"]);
     assert_eq!((listed(root.path())?, fs_err::read_to_string(root.path().join(path))?), (before, user_contents.to_owned()));
     Ok(())
 }

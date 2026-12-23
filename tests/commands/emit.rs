@@ -232,7 +232,7 @@ fn definition_prints_the_backend_its_module_evaluates_to(#[case] definition: (&s
 fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, #[case] marker: &str, #[case] cause: &str) -> io::Result<()> {
     let root = folder(&[("backend.ts", source)])?;
     let output = engine(root.path(), &["config"]).output()?;
-    assert_failed(&output, ExitCode::Config, &[marker, cause, FAILED]);
+    assert_failed(&output, ExitCode::DataErr, &[marker, cause, FAILED]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let written = stderr.lines().find_map(|line| line.strip_suffix(marker)).ok_or_else(|| io::Error::other("the definition's stderr line"))?;
     assert_eq!((written.len(), written.bytes().position(|byte| byte != b'a')), (1 << 20, None), "every byte of the definition's write reaches stderr before its error");
@@ -242,27 +242,27 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
 #[rstest]
 #[case::leaving_a_rejection_unhandled_beside_its_document(
     &[("backend.ts", r#"Promise.reject(new Error("rejected beside its document")); export default { schema: "<version>", backend: "tools" };"#)],
-    ExitCode::Config,
+    ExitCode::DataErr,
     &["rejected beside its document", FAILED],
 )]
 #[case::exiting_with_its_own_status_after_its_document(
     &[("backend.ts", r#"export default { schema: "<version>", backend: "tools" }; process.exitCode = 3;"#)],
-    ExitCode::Config,
+    ExitCode::DataErr,
     &[FAILED, "exit status: 3"],
 )]
 #[case::ending_before_its_document(
     &[("backend.ts", r#"process.exit(0); export default { schema: "<version>", backend: "tools" };"#)],
-    ExitCode::Config,
+    ExitCode::DataErr,
     &["definition `backend.ts` ended before its document was written"],
 )]
 #[case::logging_a_document_with_no_default_export(
     &[("backend.ts", r#"console.log('{"schema":"<version>","backend":"tools"}'); export const part = 1;"#)],
-    ExitCode::Config,
+    ExitCode::DataErr,
     &[r#""backend":"tools"}"#, UNDECLARED, FAILED],
 )]
 #[case::backend_json_cannot_hold(
     &[("backend.ts", r#"export default { schema: "<version>", backend: "tools", local: { docker: { cpus: NaN } } };"#)],
-    ExitCode::Config,
+    ExitCode::DataErr,
     &[r#"`backend.ts` declares a backend JSON cannot hold: the value at `["local"]["docker"]["cpus"]` holds NaN"#, FAILED],
 )]
 #[case::python_backend_json_cannot_hold(
@@ -270,7 +270,7 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
         "from zirbana import backend, container\n\n",
         "tools = backend(\"tools\", local={\"containers\": [container(\"a\", image=\"busybox:1.37.0\", keep={\"attempts\": float(\"nan\")})]})\n",
     ))],
-    ExitCode::Config,
+    ExitCode::DataErr,
     &["`backend.py` declares a backend JSON cannot hold: ", "Out of range float values", FAILED_PYTHON],
 )]
 fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
@@ -285,7 +285,7 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
     let root = folder(&[("backend.ts", "import { writeFileSync } from 'node:fs'; writeFileSync('reached-ts', '');"), ("backend.py", "from pathlib import Path\nPath('reached-py').touch()\n")])?;
     let before = listed(root.path())?;
     let output = engine(root.path(), &["config"]).output()?;
-    assert_failed(&output, ExitCode::Config, &["holds both `backend.ts` and `backend.py`", "a definition is one file"]);
+    assert_failed(&output, ExitCode::DataErr, &["holds both `backend.ts` and `backend.py`", "a definition is one file"]);
     assert_eq!(listed(root.path())?, before, "neither entry point may run before definition selection succeeds");
     Ok(())
 }
@@ -349,13 +349,13 @@ fn refused_document_names_its_primary_writer_and_only_related_writers(#[case] fi
 }
 
 #[rstest]
-#[case::missing(|_: &Path| Ok(()), ExitCode::NoInput, &["`backend.ts`", "`backend.py`"])]
+#[case::missing(|_: &Path| Ok(()), ExitCode::DataErr, &["`backend.ts`", "`backend.py`"])]
 #[case::unreadable(
     |root: &Path| fs_err::write(root.join("backend.ts"), DOCUMENT).and_then(|()| fs_err::set_permissions(root.join("backend.ts"), Permissions::from_mode(0o000))),
     ExitCode::NoPerm,
     &["could not read the definition: ", "/backend.ts`"],
 )]
-#[case::directory(|root: &Path| fs_err::create_dir(root.join("backend.py")), ExitCode::IoErr, &["could not read the definition: ", "/backend.py`"])]
+#[case::directory(|root: &Path| fs_err::create_dir(root.join("backend.py")), ExitCode::DataErr, &["could not read the definition: ", "/backend.py`"])]
 fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Path) -> io::Result<()>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(&[])?;
     made(root.path())?;
@@ -376,7 +376,7 @@ fn absent_runtime_is_named_as_unavailable(#[case] file: &str, #[case] named: &st
 fn python_definition_failing_under_inspect_reports_its_throw_alone() -> io::Result<()> {
     let root = folder(&[("backend.py", "print('work reached Python')\nraise RuntimeError('definition broke')\n")])?;
     let output = Process::start(engine(root.path(), &["config"]).env("PYTHONINSPECT", "1"), Some(tempfile::tempfile()?))?.output()?;
-    assert_failed(&output, ExitCode::Config, &["work reached Python", "Traceback (most recent call last):", "backend.py\", line 2, in <module>", "RuntimeError: definition broke", FAILED_PYTHON]);
+    assert_failed(&output, ExitCode::DataErr, &["work reached Python", "Traceback (most recent call last):", "backend.py\", line 2, in <module>", "RuntimeError: definition broke", FAILED_PYTHON]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((stderr.matches("Traceback").count(), stderr.matches("SystemExit").count()), (1, 0), "one traceback for the user definition: {stderr}");
     Ok(())
@@ -391,7 +391,7 @@ fn python_definition_failing_under_inspect_reports_its_throw_alone() -> io::Resu
 writeFileSync(`${process.argv.at(-2)}/kept`, "definition data");
 writeSync(2, "wrote definition data\n");
 process.kill(process.pid, "SIGKILL");"#)],
-    ExitCode::Config,
+    ExitCode::DataErr,
     &["wrote definition data", FAILED, "SIGKILL"],
 )]
 fn run_removes_its_scratch_and_preserves_a_siblings_files(#[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] diagnostic: &[&str]) -> io::Result<()> {
@@ -427,12 +427,12 @@ fn reader_that_closed_stdout_ends_a_document_past_the_pipe_buffer_as_success() -
 }
 
 #[test]
-fn stdout_the_engine_cannot_write_exits_io_err() -> io::Result<()> {
+fn stdout_the_engine_cannot_write_exits_unavailable() -> io::Result<()> {
     let root = folder(&[("backend.ts", DOCUMENT)])?;
     let entry = root.path().join("backend.ts");
     let reader = fs_err::File::open(&entry)?.into_file();
     let output = engine(root.path(), &["config"]).stdout(reader).output()?;
-    assert_failed(&output, ExitCode::IoErr, &["could not print the result", &io::Error::from(rustix::io::Errno::BADF).to_string()]);
+    assert_failed(&output, ExitCode::Unavailable, &["could not print the result", &io::Error::from(rustix::io::Errno::BADF).to_string()]);
     assert_eq!(fs_err::read_to_string(entry)?, DOCUMENT.replace("<version>", VERSION));
     Ok(())
 }

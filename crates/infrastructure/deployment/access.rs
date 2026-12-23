@@ -9,9 +9,10 @@ use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, ExecConfig};
 use bollard::query_parameters::LogsOptions;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use jiff::Timestamp;
 use nonempty_collections::NEVec;
+use schemars::JsonSchema;
 use secrecy::ExposeSecret;
+use serde_with::DeserializeFromStr;
 use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana::literal;
 use zirbana::names::{Key, Name};
@@ -36,11 +37,18 @@ use crate::host::{Host, Run, processors};
 use crate::ownership::{WorkloadLabel, checkout, labelled, project};
 use crate::plan::{Target, local_resources};
 use crate::record::{Deployed, Record};
+use crate::requests::{Connect, Logs, Moment, defined};
 use crate::{Cancel, DeploymentError, DriverError, RecordError, inventory, remote};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [MODULES] -------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+mod command;
+mod terminal;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, DeserializeFromStr, JsonSchema)]
+#[schemars(with = "String", description = "A machine, app.process, app.request or container name, optionally prefixed with machine/")]
 pub struct Address {
     written: String,
     machine: Option<Name>,
@@ -231,8 +239,6 @@ impl Destination {
     }
 }
 
-// --- [RESOLUTION] ----------------------------------------------------------------------
-
 impl Address {
     async fn resolve(&self, document: &Document, target: &Target, host: &Host, intent: Intent) -> Result<(Destination, Record), DeploymentError> {
         let environment = target.environment(document)?;
@@ -407,73 +413,9 @@ impl Address {
     }
 }
 
-fn replica(text: &str) -> Option<NonZero<usize>> {
-    match text.as_bytes() {
-        [b'1'..=b'9', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => text.parse().ok(),
-        _ => None,
-    }
-}
-
-fn unavailable(address: &str, reason: impl Into<String>) -> DeploymentError { DeploymentError::Destination { name: address.to_owned(), reason: reason.into() } }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn connect(run: &mut Run, document: &Document, target: &Target, host: &Host, address: &Address, command: &[OsString]) -> Result<ExitStatus, DeploymentError> {
-    let destination = run.bounded(async || opened(document, target, host, address, command).await).await?;
-    run.interruptible(async || destination.attach(command, Console::stdio()?).await).await
-}
-
-pub async fn connect_captured(
-    run: &mut Run,
-    document: &Document,
-    target: &Target,
-    host: &Host,
-    address: &Address,
-    command: &[OsString],
-    (input, stdout, stderr): (Option<&[u8]>, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
-) -> Result<Output<Cancel>, DeploymentError> {
-    let result = run
-        .bounded(async || {
-            let destination = opened(document, target, host, address, command).await?;
-            destination.attach(command, Console::new(input.unwrap_or_default(), stdout, stderr, None)).await
-        })
-        .await;
-    let failure = match result {
-        Ok(status) => return Ok(Output::new(Some(status), None)),
-        Err(DeploymentError::Ended { cancel, .. }) => return Ok(Output::new(None, Some(cancel))),
-        Err(DeploymentError::Terminal(source) | DeploymentError::Ssh(SshError::ShellIo { source, .. })) => source,
-        Err(error) => return Err(error),
-    };
-    let ended = Output::new(None, None);
-    match failure.operation {
-        Operation::ReadInput | Operation::SendInput => Ok(Output { input_error: Some(failure.source), ..ended }),
-        Operation::WriteOutput => Ok(Output { stdout_error: Some(failure.source), ..ended }),
-        Operation::WriteError => Ok(Output { stderr_error: Some(failure.source), ..ended }),
-        _ => Err(failure.into()),
-    }
-}
-
 enum Channel {
     Machine(zirbana_ssh::Client),
     Container { docker: Docker, id: String, execution: Box<ExecConfig> },
-}
-
-async fn opened(document: &Document, target: &Target, host: &Host, address: &Address, command: &[OsString]) -> Result<Channel, DeploymentError> {
-    let (destination, record) = address.resolve(document, target, host, Intent::Connect).await?;
-    match destination {
-        Destination::Machine { connection, .. } => Ok(Channel::Machine(connection)),
-        Destination::Container(container) => {
-            let execution = match command {
-                [] => container.execution(document, target, host, record).await?,
-                [_, ..] => {
-                    let argv =
-                        command.iter().map(|arg| arg.to_str().map(str::to_owned).ok_or_else(|| unavailable(&address.written, "Docker commands require UTF-8 arguments"))).collect::<Result<_, _>>()?;
-                    ExecConfig { cmd: Some(argv), ..ExecConfig::default() }
-                }
-            };
-            Ok(Channel::Container { docker: container.docker, id: container.id, execution: Box::new(execution) })
-        }
-    }
 }
 
 impl Channel {
@@ -488,44 +430,84 @@ impl Channel {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LogOptions {
-    pub follow: bool,
-    pub timestamps: bool,
-    pub tail: Option<usize>,
-    pub since: Option<Timestamp>,
-    pub until: Option<Timestamp>,
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Connect {
+    pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let channel = run.bounded(async || self.channel(definition.document(), host).await).await?;
+            run.interruptible(async || channel.attach(&self.command, Console::stdio()?).await).await
+        })
+        .await
+    }
+
+    pub async fn capture(&self, lifetime: &mut Run, host: &Host, (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
+        let input = self.stdin.as_deref().unwrap_or_default().as_bytes();
+        let result = defined(lifetime, host, async |run, definition| {
+            run.bounded(async || self.channel(definition.document(), host).await?.attach(&self.command, Console::new(input, stdout, stderr, None)).await).await
+        });
+        let failure = match result.await {
+            Ok(status) => return Ok(Output::new(Some(status), None)),
+            Err(DeploymentError::Ended { cancel, .. }) => return Ok(Output::new(None, Some(cancel))),
+            Err(DeploymentError::Terminal(source) | DeploymentError::Ssh(SshError::ShellIo { source, .. })) => source,
+            Err(error) => return Err(error),
+        };
+        let ended = Output::new(None, None);
+        match failure.operation {
+            Operation::ReadInput | Operation::SendInput => Ok(Output { input_error: Some(failure.source), ..ended }),
+            Operation::WriteOutput => Ok(Output { stdout_error: Some(failure.source), ..ended }),
+            Operation::WriteError => Ok(Output { stderr_error: Some(failure.source), ..ended }),
+            _ => Err(failure.into()),
+        }
+    }
+
+    async fn channel(&self, document: &Document, host: &Host) -> Result<Channel, DeploymentError> {
+        let (destination, record) = self.name.resolve(document, &self.environment, host, Intent::Connect).await?;
+        match destination {
+            Destination::Machine { connection, .. } => Ok(Channel::Machine(connection)),
+            Destination::Container(container) => {
+                let execution = match self.command.as_slice() {
+                    [] => container.execution(document, &self.environment, host, record).await?,
+                    words => {
+                        let argv = words.iter().map(|word| word.to_str().map(str::to_owned).ok_or_else(|| unavailable(&self.name.written, "Docker commands require UTF-8 arguments")));
+                        ExecConfig { cmd: Some(argv.collect::<Result<_, _>>()?), ..ExecConfig::default() }
+                    }
+                };
+                Ok(Channel::Container { docker: container.docker, id: container.id, execution: Box::new(execution) })
+            }
+        }
+    }
 }
 
-pub async fn logs(
-    run: &mut Run,
-    document: &Document,
-    target: &Target,
-    host: &Host,
-    address: &Address,
-    request: LogOptions,
-    output: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
-) -> Result<(), DeploymentError> {
-    let seconds = |time: Option<Timestamp>| {
-        time.map(|at| i32::try_from(at.as_second()).map_err(|_| unavailable(&address.written, format!("{at} is outside Docker's log timestamp range")))).transpose().map(Option::unwrap_or_default)
-    };
-    let LogOptions { follow, timestamps, tail, since, until } = request;
-    let options = LogsOptions {
-        stdout: true,
-        stderr: true,
-        follow,
-        timestamps,
-        since: seconds(since)?,
-        until: seconds(until)?,
-        tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
-    };
-    let (destination, _) = run.bounded(async || address.resolve(document, target, host, Intent::Logs).await).await?;
-    let Destination::Container(container) = destination else { return Err(unavailable(&address.written, "choose a workload on the machine")) };
-    let print = async || terminal::print(container.docker.api().logs(&container.id, Some(options)), output).await;
-    if follow { run.held(print).await } else { run.bounded(print).await }
+impl Logs {
+    pub async fn read(&self, lifetime: &mut Run, host: &Host, output: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<(), DeploymentError> {
+        let Self { name, environment, follow, tail, timestamps, since, until } = self;
+        let seconds =
+            |time: &Option<Moment>| time.map_or(Ok(0), |Moment(at)| i32::try_from(at.as_second()).map_err(|_| unavailable(&name.written, format!("{at} is outside Docker's log timestamp range"))));
+        let options = LogsOptions {
+            stdout: true,
+            stderr: true,
+            follow: *follow,
+            timestamps: *timestamps,
+            since: seconds(since)?,
+            until: seconds(until)?,
+            tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
+        };
+        defined(lifetime, host, async |run, definition| {
+            let (destination, _) = run.bounded(async || name.resolve(definition.document(), environment, host, Intent::Logs).await).await?;
+            let Destination::Container(container) = destination else { return Err(unavailable(&name.written, "choose a workload on the machine")) };
+            let print = async || terminal::print(container.docker.api().logs(&container.id, Some(options)), output).await;
+            if *follow { run.held(print).await } else { run.bounded(print).await }
+        })
+        .await
+    }
 }
 
-// --- [COMPOSITION] ---------------------------------------------------------------------
+fn replica(text: &str) -> Option<NonZero<usize>> {
+    match text.as_bytes() {
+        [b'1'..=b'9', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => text.parse().ok(),
+        _ => None,
+    }
+}
 
-pub mod command;
-mod terminal;
+fn unavailable(address: &str, reason: impl Into<String>) -> DeploymentError { DeploymentError::Destination { name: address.to_owned(), reason: reason.into() } }

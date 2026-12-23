@@ -26,31 +26,32 @@ use crate::record::Deployed;
 use crate::remote::{environment_store, server};
 use crate::{DeploymentError, application, ingress, network, retirement, storage};
 
-// --- [RESULTS] -------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Adopted {
-    pub environment: Name,
-    pub machine: Id<{ Kind::Machine }>,
-    pub ssh_host_key: String,
-    pub allocation: Option<String>,
-    pub changed: bool,
+pub(crate) struct Adoption {
+    environment: Name,
+    machine: Id<{ Kind::Machine }>,
+    ssh_host_key: String,
+    allocation: Option<String>,
+    changed: bool,
 }
 
 #[derive(Debug, Serialize)]
-pub struct RepairReport {
-    pub environment: Name,
-    pub machine: Option<Name>,
-    pub pending: Option<DeploymentIdentity>,
-    pub committed: Option<DeploymentIdentity>,
-    pub machines: BTreeMap<Name, Result<bool, String>>,
-    pub operations: Vec<(OperationId, Result<OperationOutcome, String>)>,
+pub(crate) struct RepairReport {
+    environment: Name,
+    machine: Option<Name>,
+    pending: Option<DeploymentIdentity>,
+    committed: Option<DeploymentIdentity>,
+    machines: BTreeMap<Name, Result<bool, String>>,
+    operations: Vec<(OperationId, Result<OperationOutcome, String>)>,
 }
 
 impl RepairReport {
-    #[must_use]
-    pub fn partial(&self) -> bool { (self.machine.is_none() && self.pending.is_some()) || self.machines.values().any(Result::is_err) || self.operations.iter().any(|(_, result)| result.is_err()) }
+    pub(crate) fn partial(&self) -> bool {
+        (self.machine.is_none() && self.pending.is_some()) || self.machines.values().any(Result::is_err) || self.operations.iter().any(|(_, result)| result.is_err())
+    }
 }
 
 impl fmt::Display for RepairReport {
@@ -73,7 +74,7 @@ impl fmt::Display for RepairReport {
     }
 }
 
-impl fmt::Display for Adopted {
+impl fmt::Display for Adoption {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let action = if self.changed { "Adopted" } else { "Confirmed" };
         write!(out, "{action} {} in {}", self.machine, self.environment)?;
@@ -82,9 +83,19 @@ impl fmt::Display for Adopted {
     }
 }
 
-// --- [REPAIR] --------------------------------------------------------------------------
+struct Recovery<'context> {
+    backend: &'context Name,
+    named: &'context Environment,
+    accounts: &'context Accounts,
+    project: &'context Project,
+    within: Duration,
+}
 
-pub async fn repair(run: &mut Run, document: &Document, host: &Host, environment: &Name, selected: Option<&Name>) -> Result<RepairReport, DeploymentError> {
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [REPAIR]
+
+pub(crate) async fn repair(run: &mut Run, document: &Document, host: &Host, environment: &Name, selected: Option<&Name>) -> Result<RepairReport, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let targets = match selected {
         Some(name) if named.retire_machines.iter().any(|retired| retired.machine.name() == name) => Vec::new(),
@@ -205,14 +216,6 @@ async fn commit(claim: &mut Claim<'_, Deployed>, machines: &BTreeMap<Name, Resul
     Ok(Some(claim.update(|draft| draft.commit_release(&id, digest, Timestamp::now())).await?))
 }
 
-struct Recovery<'context> {
-    backend: &'context Name,
-    named: &'context Environment,
-    accounts: &'context Accounts,
-    project: &'context Project,
-    within: Duration,
-}
-
 impl Recovery<'_> {
     async fn operation(&self, claim: &mut Claim<'_, Deployed>, docker: Option<&Docker>, id: &OperationId, entry: &Operation) -> Result<Result<OperationOutcome, String>, DeploymentError> {
         if let Some(outcome) = claim.state().journal().get(id).and_then(Operation::outcome) {
@@ -294,9 +297,9 @@ const fn independent(id: &OperationId) -> bool {
 
 fn responsible<'entry>(id: &'entry OperationId, entry: &'entry Operation) -> Option<&'entry Name> { entry.responsible_machine(id) }
 
-// --- [ADOPTION] ------------------------------------------------------------------------
+// --- [ADOPTION]
 
-pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adopted, DeploymentError> {
+pub(crate) async fn adopt(run: &mut Run, document: &Document, host: &Host, environment: &Name, machine: &Name) -> Result<Adoption, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let machine = declared_machine(named, machine)?;
     let owner = host.claimant(format_args!("state adopt {environment} {}", machine.id.name()))?;
@@ -315,7 +318,7 @@ pub async fn adopt(run: &mut Run, document: &Document, host: &Host, environment:
             Some(_) => return Err(DeploymentError::Unsupported { target: machine.id.name().clone(), reason: "adoption requires a declared existing machine".to_owned() }),
         };
         let allocation = claim.state().contents.servers.get(name).and_then(|server| server.id.clone());
-        Ok(Adopted { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed })
+        Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed })
     })
     .await
 }

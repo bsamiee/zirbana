@@ -13,7 +13,7 @@ async fn serve(host: Host) -> Result<(), TransportError> {
 }
 ```
 
-`Host` names the project folder, the caller's home and the engine binary. Each tool takes `directory` to select another project below that folder and `within` to bound its time. The server runs its work on the current thread, so it is polled inside a `LocalSet`.
+`Host` names the project folder, the caller's home and the engine binary. Tools take the arguments of the command they are named after (`state-repair` for `state repair`), and `destroy-apply` and `rollback-apply` take the plan `destroy` and `rollback` returned. Each takes `directory` to select another project below that folder and `within` to bound its time. The server runs its work on the current thread, so it is polled inside a `LocalSet`.
 
 - Tools state whether they read, change or replace
 - Long operations run as tasks for clients that support them, and cancelling a task cancels its operation

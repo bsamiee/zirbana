@@ -3,8 +3,19 @@ use core::pin::pin;
 use rmcp::service::{QuitReason, ServerInitializeError, serve_server_with_ct};
 use rmcp::transport::io::stdio_pipes;
 
-use crate::errors::TransportError;
 use crate::server::Server;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("could not open the MCP transport")]
+    Initialize(#[source] Box<ServerInitializeError>),
+    #[error("the MCP transport task ended")]
+    Serve(#[from] tokio::task::JoinError),
+    #[error("the MCP transport stopped unexpectedly")]
+    Stopped,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

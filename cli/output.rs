@@ -2,20 +2,28 @@ use core::fmt::Display;
 use std::io::{self, Write};
 
 use serde::Serialize;
+use zirbana_deployment::requests::Reply;
 use zirbana_deployment::{DeploymentError, Operation};
 use zirbana_terminal::program::ignore_broken_pipe;
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) fn show(value: &(impl Serialize + Display), structured: bool) -> Result<(), DeploymentError> { if structured { json(value) } else { text(value) } }
-
-pub(crate) fn report(value: &(impl Serialize + Display), structured: bool, failure: Option<DeploymentError>) -> Result<(), DeploymentError> {
-    DeploymentError::all(show(value, structured).err().into_iter().chain(failure))
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Output {
+    Json,
+    Text,
 }
 
-pub(crate) fn json(value: &impl Serialize) -> Result<(), DeploymentError> { print(&[serde_json::to_vec(value)?.as_slice(), b"\n"].concat()) }
+impl Reply for Output {
+    fn send(&mut self, value: &(impl Serialize + Display)) -> Result<(), DeploymentError> {
+        match self {
+            Self::Json => print(&[serde_json::to_vec(value)?.as_slice(), b"\n"].concat()),
+            Self::Text => print(value.to_string().as_bytes()),
+        }
+    }
+}
 
-pub(crate) fn text(value: impl Display) -> Result<(), DeploymentError> { print(value.to_string().as_bytes()) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn print(bytes: &[u8]) -> Result<(), DeploymentError> {
     let mut out = io::stdout().lock();

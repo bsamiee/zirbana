@@ -14,6 +14,8 @@ use crate::application::process::process_name;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::record::Deployed;
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
 enum Evidence {
     Removed,
     Exited { container: String, code: i64, message: Option<String> },
@@ -21,7 +23,9 @@ enum Evidence {
     Pending(&'static str),
 }
 
-// --- [SETTLEMENT] ----------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SETTLEMENT]
 
 pub(super) async fn settle(
     project: &Project,
@@ -97,7 +101,7 @@ async fn evidence(project: &Project, state: &Snapshot<Deployed>, docker: Option<
     }
 }
 
-// --- [NATIVE EVIDENCE] ------------------------------------------------------------------
+// --- [EVIDENCE]
 
 async fn task(
     project: &Project,

@@ -140,6 +140,8 @@ impl Run {
 
     pub const fn bound(&mut self, timeout: Option<Duration>) { self.timeout = timeout; }
 
+    pub(crate) const fn limit(&self) -> Option<Duration> { self.timeout }
+
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
         let (_, end) = self.budget()?;
         Some(end.into_std())

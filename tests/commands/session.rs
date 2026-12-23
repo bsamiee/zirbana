@@ -212,7 +212,7 @@ fn attach_reports_the_native_session_start_failure() -> io::Result<()> {
     let output = Process::captured(attach(home.path(), home.path()).stdin(Stdio::null()))?;
     drop(guard);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Protocol), b"".as_slice()), "{stderr}");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Unavailable), b"".as_slice()), "{stderr}");
     assert!(stderr.contains("during start") && stderr.contains("another lease server holds") && stderr.contains(&lock.display().to_string()), "{stderr}");
     Ok(())
 }
@@ -234,7 +234,7 @@ fn attach_reports_the_specific_protocol_failure(#[case] reply: Option<&str>, #[c
     let stderr = String::from_utf8_lossy(&ended.stderr);
     let stdout = ended.stdout.split_inclusive(|&byte| byte == b'\n').map(zirbana::decoding::read::<Value>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
     let expected = (reply.is_some() && !holding).then(|| held(&json!(0), &label)).into_iter().collect::<Vec<_>>();
-    assert_eq!((ExitCode::try_from(ended.status), stdout), (Ok(ExitCode::Protocol), expected), "{reply:?}: {stderr}");
+    assert_eq!((ExitCode::try_from(ended.status), stdout), (Ok(ExitCode::Unavailable), expected), "{reply:?}: {stderr}");
     assert!(stderr.contains("during hold of the session label") && stderr.contains(cause), "{reply:?}: {stderr}");
     Ok(())
 }
@@ -266,7 +266,7 @@ fn attach_drains_fixture_refusals_after_eof_and_preserves_each_request_id() -> i
         (6, -32602, Some("handle"), "Invalid params"),
     ];
     let stderr = String::from_utf8_lossy(&ended.stderr);
-    assert_eq!((ExitCode::try_from(ended.status), replies.len()), (Ok(ExitCode::Unavailable), expected.len()), "{stderr}");
+    assert_eq!((ExitCode::try_from(ended.status), replies.len()), (Ok(ExitCode::DataErr), expected.len()), "{stderr}");
     assert!(stderr.contains("makes no fixture of a stream"), "{stderr}");
     replies.iter().zip(expected).for_each(|(answer, (id, code, path, cause))| {
         assert_eq!(
@@ -312,7 +312,7 @@ fn fixture_structure_is_resolved_from_the_nearest_recorded_root(#[case] roots: &
     assert_eq!(receive(&mut stdout)?, acknowledgement, "fixture requests follow an acknowledged hold");
     let answer = receive(&mut stdout)?;
     let stderr = String::from_utf8_lossy(&ended.stderr);
-    assert_eq!((ExitCode::try_from(ended.status), answer.get("id"), answer.pointer("/error/code")), (Ok(ExitCode::NoInput), Some(&json!(1)), Some(&json!(-32603))), "{answer}\n{stderr}");
+    assert_eq!((ExitCode::try_from(ended.status), answer.get("id"), answer.pointer("/error/code")), (Ok(ExitCode::DataErr), Some(&json!(1)), Some(&json!(-32603))), "{answer}\n{stderr}");
     let path = format!("`{}`", folder.display());
     assert!(answer.pointer("/error/message").and_then(Value::as_str).is_some_and(|message| message.contains(&path) && message.contains("No such file or directory")), "{working}: {answer}");
     assert!(stderr.contains("No such file or directory") && stderr.contains(&path), "{working}: {stderr}");

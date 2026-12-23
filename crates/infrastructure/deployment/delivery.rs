@@ -5,6 +5,7 @@ use std::ffi::OsString;
 
 use jiff::Timestamp;
 use octocrab::Octocrab;
+use schemars::JsonSchema;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,39 +36,38 @@ pub mod workflow;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "clap", derive(clap::Args))]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
-    #[cfg_attr(feature = "clap", arg(long, global = true, env = "ZIRBANA_DELIVERY_ENVIRONMENT"))]
+    #[arg(long, global = true, env = "ZIRBANA_DELIVERY_ENVIRONMENT")]
     pub environment: Option<Name>,
-    #[cfg_attr(feature = "clap", arg(long, global = true, env = "GITHUB_REPOSITORY", help = "Repository as owner/name, inferred from this checkout when omitted"))]
+    #[arg(long, global = true, env = "GITHUB_REPOSITORY", help = "Repository as owner/name, inferred from this checkout when omitted")]
     pub repository: Option<String>,
-    #[cfg_attr(feature = "clap", arg(long, global = true, env = "ZIRBANA_DELIVERY_BRANCH", help = "Production branch, using the repository default when omitted"))]
+    #[arg(long, global = true, env = "ZIRBANA_DELIVERY_BRANCH", help = "Production branch, using the repository default when omitted")]
     pub branch: Option<String>,
-    #[cfg_attr(feature = "clap", arg(long, global = true, env = "ZIRBANA_DELIVERY_PREVIEW", help = "Named environment used as an isolated preview template"))]
+    #[arg(long, global = true, env = "ZIRBANA_DELIVERY_PREVIEW", help = "Named environment used as an isolated preview template")]
     pub preview: Option<Name>,
-    #[cfg_attr(feature = "clap", arg(long, global = true, env = "ZIRBANA_DELIVERY_PREVIEW_FOR", help = "Maximum preview lifetime from pull request creation"))]
+    #[arg(long, global = true, env = "ZIRBANA_DELIVERY_PREVIEW_FOR", help = "Maximum preview lifetime from pull request creation")]
     pub preview_for: Option<Duration>,
 }
 
-#[derive(Debug)]
-#[cfg_attr(feature = "clap", derive(clap::Subcommand))]
+#[derive(Debug, Deserialize, JsonSchema, clap::Subcommand)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Action {
-    #[cfg_attr(feature = "clap", command(about = "Promote the current production branch revision"))]
+    #[command(about = "Promote the current production branch revision")]
     Promote,
-    #[cfg_attr(feature = "clap", command(about = "Reconcile one pull request and its preview"))]
+    #[command(about = "Reconcile one pull request and its preview")]
     Preview { number: NonZero<u64> },
-    #[cfg_attr(feature = "clap", command(about = "Observe the applied release and retire expired previews"))]
+    #[command(about = "Observe the applied release and retire expired previews")]
     Drift,
-    #[cfg_attr(feature = "clap", command(about = "Print the GitHub Actions workflow"))]
+    #[command(about = "Print the GitHub Actions workflow")]
     Pipeline {
-        #[cfg_attr(feature = "clap", arg(long))]
+        #[arg(long)]
         runner: Option<String>,
-        #[cfg_attr(feature = "clap", arg(long, help = "Five-field cron schedule for drift and preview expiry"))]
+        #[arg(long, help = "Five-field cron schedule for drift and preview expiry")]
         schedule: Option<CronExpression>,
-        #[cfg_attr(feature = "clap", arg(long, help = "Generate from explicit options without evaluating a definition"))]
+        #[serde(default)]
+        #[arg(long, help = "Generate from explicit options without evaluating a definition")]
         no_definition: bool,
     },
 }

@@ -1,0 +1,103 @@
+use core::num::NonZero;
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+use zirbana::names::Name;
+
+use super::{Reply, Request, defined};
+use crate::host::{Host, Run};
+use crate::{DeploymentError, inspection};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Inspect {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+}
+
+impl Request for Inspect {
+    const NAME: &'static str = "state inspect";
+    const ABOUT: &'static str = "Read stored release identities, claims, assignments and operation receipts";
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| reply.send(&inspection::inspect(run, definition.document(), host, &self.environment).await?)).await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Revisions {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(long, help = "Maximum number of revisions to print")]
+    #[schemars(description = "Maximum number of revisions to return")]
+    pub limit: Option<NonZero<usize>>,
+}
+
+impl Request for Revisions {
+    const NAME: &'static str = "state history";
+    const ABOUT: &'static str = "List retained deployment revisions with the newest first";
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| reply.send(&inspection::history(run, definition.document(), host, &self.environment, self.limit).await?)).await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Repair {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(long, help = "Limit recovery to this machine and its assigned operations")]
+    #[schemars(description = "Limit recovery to this machine and its assigned operations")]
+    pub machine: Option<Name>,
+}
+
+impl Request for Repair {
+    const NAME: &'static str = "state repair";
+    const ABOUT: &'static str = "Settle interrupted operations from their recorded and native evidence";
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let repaired = Box::pin(inspection::repair(run, definition.document(), host, &self.environment, self.machine.as_ref())).await?;
+            reply.send_partial(&repaired, repaired.partial().then_some(DeploymentError::Unresolved("state recovery operations")))
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Adopt {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(help = "The declared machine to adopt")]
+    pub machine: Name,
+}
+
+impl Request for Adopt {
+    const NAME: &'static str = "state adopt";
+    const ABOUT: &'static str = "Record the native identity of a declared existing machine";
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| reply.send(&Box::pin(inspection::adopt(run, definition.document(), host, &self.environment, &self.machine)).await?)).await
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Unlock {
+    #[arg(help = "Environment whose state is claimed")]
+    pub environment: Name,
+}
+
+impl Request for Unlock {
+    const NAME: &'static str = "state unlock";
+    const ABOUT: &'static str = "Release the claim on an environment's state after the previous holder has stopped";
+
+    async fn answer(self, lifetime: &mut Run, host: &Host, reply: &mut impl Reply) -> Result<(), DeploymentError> {
+        defined(lifetime, host, async |run, definition| reply.send(&inspection::unlock(run, definition.document(), host, self.environment).await?)).await
+    }
+}

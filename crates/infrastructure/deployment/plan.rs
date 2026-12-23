@@ -11,7 +11,9 @@ use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
+use schemars::JsonSchema;
 use secrecy::SecretString;
+use serde_with::DeserializeFromStr;
 use validated::Validated;
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::app::source::Source;
@@ -57,9 +59,8 @@ pub(crate) enum Mode {
     Apply,
 }
 
-// --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
+#[schemars(with = "String", description = "An environment's name, or local. Defaults to local")]
 pub enum Target {
     #[default]
     Local,
@@ -84,10 +85,6 @@ impl Target {
             Self::Named(name) => environment(document, name).map(Some),
         }
     }
-}
-
-pub(crate) fn environment<'document>(document: &'document Document, name: &Name) -> Result<&'document Environment, DeploymentError> {
-    document.environment(name).ok_or_else(|| DeploymentError::absent(document, name))
 }
 
 pub struct Proposal<'project> {
@@ -154,6 +151,10 @@ pub(crate) struct Deployment<'project> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn environment<'document>(document: &'document Document, name: &Name) -> Result<&'document Environment, DeploymentError> {
+    document.environment(name).ok_or_else(|| DeploymentError::absent(document, name))
+}
 
 pub(crate) fn local_resources(document: &Document) -> Result<Resources, DeploymentError> { resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None }) }
 
@@ -359,7 +360,7 @@ async fn observe<'project>(
     Ok(Proposal { plan, deployment, opening })
 }
 
-pub async fn inspect(run: &mut Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
+pub(crate) async fn inspect(run: &mut Run, document: &Document, environment: &Target, host: &Host) -> Result<Plan, DeploymentError> {
     match environment {
         Target::Local => {
             let bound = processors()?;

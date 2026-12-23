@@ -69,7 +69,7 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
     let tools = listing.pointer("/result/tools").and_then(Value::as_array).ok_or(ErrorKind::InvalidData)?;
     let tool = |name: &str| tools.iter().find(|item| item.get("name").and_then(Value::as_str) == Some(name));
     assert_eq!(
-        ["state-inspect", "exec", "session-attach", "backup-list", "backup-test", "destroy-plan", "mcp", "leases", "outbox-relay"].map(|name| tool(name).is_some()),
+        ["state-inspect", "exec", "session-attach", "backup-list", "backup-test", "destroy", "mcp", "leases", "outbox-relay"].map(|name| tool(name).is_some()),
         [true, true, true, true, true, true, false, false, false],
         "{listing}"
     );
@@ -77,17 +77,17 @@ fn tools_advertise_cli_arguments_and_preserve_argv_input_and_exit_status() -> io
 
     let script = "IFS= read -r line; printf 'ran\\n' > ran; printf '%s|%s|%s\\n' \"$1\" \"$line\" \"$ZIRBANA_GREETING\"; printf 'diagnostic\\n' >&2; exit 23";
     let command = ["/bin/sh", "-c", script, "worker", "--verbatim argument"];
-    [("unknown argument", json!({"app":"web", "command":command, "stdni":"wrong"}), "stdni"), ("typed input", json!({"app":"web", "command":command, "stdin":3}), "stdin")].into_iter().try_for_each(
-        |(id, arguments, field)| {
-            let refused = client.request(id, "tools/call", &json!({"name":"exec", "arguments":arguments}))?;
-            assert_eq!(
-                (refused.pointer("/error/code"), refused.pointer("/error/data/argument"), refused.get("result"), fs_err::exists(root.path().join("ran"))?),
-                (Some(&json!(-32602)), Some(&json!(field)), None, false),
-                "{id}: {refused}"
-            );
-            Ok::<_, io::Error>(())
-        },
-    )?;
+    [
+        ("unknown argument", json!({"app":"web", "command":command, "stdni":"wrong"}), "unknown field `stdni`"),
+        ("typed input", json!({"app":"web", "command":command, "stdin":3}), "invalid type: number"),
+    ]
+    .into_iter()
+    .try_for_each(|(id, arguments, reason)| {
+        let refused = client.request(id, "tools/call", &json!({"name":"exec", "arguments":arguments}))?;
+        assert_eq!((refused.pointer("/result/isError"), fs_err::exists(root.path().join("ran"))?), (Some(&json!(true)), false), "{id}: {refused}");
+        assert!(refused.pointer("/result/content/0/text").and_then(Value::as_str).is_some_and(|message| message.contains(reason)), "{id}: {refused}");
+        Ok::<_, io::Error>(())
+    })?;
 
     let done = client.request("exec", "tools/call", &json!({"name":"exec", "arguments":{"app":"web", "command":command, "stdin":"piped line\n"}}))?;
     let execution = done.pointer("/result/structuredContent").ok_or_else(|| io::Error::other(format!("no execution in {done}")))?;

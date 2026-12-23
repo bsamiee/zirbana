@@ -30,47 +30,24 @@ clap-verbosity-flag.workspace = true
 derive_more.workspace = true
 fs-err.workspace = true
 futures = { workspace = true, features = ["std"] }
-http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["std"] }
-redis.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
-strum.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "net", "rt", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-url.workspace = true
-uuid = { workspace = true, features = ["std"] }
 zirbana.workspace = true
-zirbana-accounts.workspace = true
-zirbana-backup.workspace = true
-zirbana-build.workspace = true
-zirbana-configuration.workspace = true
-zirbana-deployment = { workspace = true, features = ["clap"] }
-zirbana-dns.workspace = true
-zirbana-docker.workspace = true
-zirbana-jobs = { workspace = true, features = ["postgres"] }
+zirbana-deployment.workspace = true
 zirbana-leases.workspace = true
-zirbana-lima.workspace = true
 zirbana-machine.workspace = true
 zirbana-mcp.workspace = true
-zirbana-monitoring = { workspace = true, features = ["storage"] }
-zirbana-object-storage.workspace = true
-zirbana-postgres.workspace = true
 zirbana-registry.workspace = true
-zirbana-reverse-proxy.workspace = true
-zirbana-secret-stores.workspace = true
-zirbana-service-manager.workspace = true
-zirbana-ssh = { workspace = true, features = ["terminal"] }
-zirbana-state.workspace = true
 zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program"] }
-zirbana-valkey.workspace = true
 
 [dev-dependencies]
 age.workspace = true
@@ -83,6 +60,7 @@ bollard.workspace = true
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
 hex.workspace = true
+http.workspace = true
 jsonrpsee-types.workspace = true
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
@@ -108,22 +86,28 @@ tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
+url.workspace = true
+uuid = { workspace = true, features = ["std"] }
 zirbana-bindings.workspace = true
 zirbana-build.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
 zirbana-jobs = { workspace = true, features = ["postgres"] }
 zirbana-jobs-tests.workspace = true
+zirbana-lima.workspace = true
 zirbana-machine.workspace = true
 zirbana-mcp.workspace = true
+zirbana-monitoring = { workspace = true, features = ["storage"] }
 zirbana-object-storage = { workspace = true, features = ["seaweedfs"] }
 zirbana-placement.workspace = true
-zirbana-postgres.workspace = true
-zirbana-reverse-proxy.workspace = true
-zirbana-ssh.workspace = true
 zirbana-placement-tests.workspace = true
+zirbana-postgres.workspace = true
 zirbana-project-tests.workspace = true
+zirbana-reverse-proxy.workspace = true
+zirbana-service-manager.workspace = true
+zirbana-ssh.workspace = true
 zirbana-ssh-tests.workspace = true
+zirbana-state.workspace = true
 zirbana-telemetry = { workspace = true, features = ["prometheus"] }
 zirbana-valkey.workspace = true
 

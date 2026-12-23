@@ -15,11 +15,15 @@ use zirbana_terminal::raw_mode::Terminal;
 
 use crate::{DeploymentError, DriverError};
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
 #[derive(Clone, Copy)]
 enum Mode {
     Logs,
     Exec { tty: bool },
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, Error>>, (stdout, stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<(), DeploymentError> {
     relay(messages, &mut OutputStreams::new(stdout, stderr), Mode::Logs).await

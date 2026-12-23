@@ -4,6 +4,7 @@ use std::io;
 use std::time::Instant;
 
 use jiff::Timestamp;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -45,9 +46,12 @@ const FORMAT: ArchiveFormat = ArchiveFormat { content_type: "application/x-tar",
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
 pub struct Database {
+    #[arg(long)]
     pub instance: Name,
+    #[arg(long = "database")]
     pub name: String,
 }
 

@@ -1,5 +1,5 @@
 use core::future::ready;
-use std::path::Path;
+use core::pin::pin;
 use std::rc::Rc;
 
 use jiff::Timestamp;
@@ -7,20 +7,20 @@ use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CancelTaskParams, CompleteRequestParams, CompleteResult, CreateTaskResult, GetTaskParams, GetTaskResult, Implementation, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool, UpdateTaskParams,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProgressToken, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
+    UpdateTaskParams,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{Peer, RequestContext, RoleServer};
 use rmcp::task_manager::{DEFAULT_TASK_TTL_MS, TaskExit, TaskManager, TaskOptions};
 use rmcp::{ErrorData, ServerHandler};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use zirbana::app::process::Stop;
 use zirbana::quantities::Duration;
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::{Definition, DeploymentError};
 
-use crate::progress;
-use crate::tools::{self, ToolOutcome};
+use crate::tools::{self, Answer, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,60 +52,55 @@ impl Server {
         self.0.tasks.shutdown();
     }
 
-    pub(crate) fn host(&self, directory: Option<&Path>) -> Result<Host, DeploymentError> {
-        let root = directory.map_or_else(|| Ok(self.0.host.root.clone()), |path| fs_err::canonicalize(self.0.host.root.join(path)))?;
-        Ok(Host { root, started: Timestamp::now(), ..self.0.host.clone() })
-    }
-
-    pub(crate) fn within(&self, stated: Option<Duration>) -> Option<Duration> { stated.into_iter().chain(self.0.within).min() }
-
-    pub(crate) async fn project<T>(
+    pub(crate) async fn run<T>(
         &self,
         command: &'static str,
-        directory: Option<&Path>,
-        within: Option<Duration>,
+        Scope { directory, within }: Scope,
         token: CancellationToken,
-        operation: impl AsyncFnOnce(&mut Run, &Definition, &Host) -> Result<T, DeploymentError>,
+        work: impl AsyncFnOnce(&mut Run, &Host) -> Result<T, DeploymentError>,
     ) -> Result<T, DeploymentError> {
-        let host = self.host(directory)?;
+        let State { host, within: limit, .. } = self.0.as_ref();
+        let root = directory.map_or_else(|| Ok(host.root.clone()), |path| fs_err::canonicalize(host.root.join(path)))?;
+        let host = Host { root, started: Timestamp::now(), ..host.clone() };
         let mut run = Run::new(command, host.started).with_cancellation(token);
-        let definition = Definition::load(&mut run, &host, self.within(within)).await?;
-        operation(&mut run, &definition, &host).await.map_err(|error| definition.with_source(error))
+        run.bound(within.into_iter().chain(*limit).min());
+        work(&mut run, &host).await
     }
 
-    pub(crate) async fn operation<Work>(
+    pub(crate) async fn call(
         &self,
         context: RequestContext<RoleServer>,
-        background: bool,
-        within: Option<Duration>,
-        work: impl FnOnce(CancellationToken) -> Work,
-    ) -> Result<CallToolResponse, ErrorData>
-    where
-        Work: Future<Output = ToolOutcome> + 'static,
-    {
+        (command, background): (&'static str, bool),
+        scope: Scope,
+        work: impl AsyncFnOnce(&mut Run, &Host) -> Result<Answer, DeploymentError> + 'static,
+    ) -> Result<CallToolResponse, ErrorData> {
         let stop = self.0.stopped.child_token();
-        let work = work(stop.clone());
-        match (background && context.client_capabilities().is_some_and(|client| client.supports_tasks()), self.within(within)) {
-            (true, Some(limit)) => {
+        let limit = scope.within.into_iter().chain(self.0.within).min();
+        let work = {
+            let (server, token) = (self.clone(), stop.clone());
+            async move { Box::pin(server.run(command, scope, token, work)).await.unwrap_or_else(|error| Answer::failed(&error, None)) }
+        };
+        match limit.filter(|_| background && context.client_capabilities().is_some_and(|client| client.supports_tasks())) {
+            Some(limit) => {
                 let budget = core::time::Duration::from(limit).saturating_add(Stop::within().into());
                 let ttl = DEFAULT_TASK_TTL_MS.max(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX));
                 let options = TaskOptions::new().with_ttl_ms(ttl).with_status_message("Running");
                 let task = self.0.tasks.spawn(options, move |task| {
                     let cancel = stop.clone().drop_guard();
                     let worker = task.clone();
-                    let operation = self.0.children.spawn_local(async move { progress::run(work, stop, context, worker.cancelled()).await });
+                    let operation = self.0.children.spawn_local(async move { observed(work, stop, context, worker.cancelled()).await });
                     Box::pin(async move {
-                        let outcome = operation.await.map_err(|error| TaskExit::Error(internal(error)))?;
+                        let answer = operation.await.map_err(|error| TaskExit::Error(internal(error)))?;
                         drop(cancel.disarm());
-                        outcome.finish(&task)
+                        answer.finish(&task)
                     })
                 });
                 Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
             }
-            _ => {
+            None => {
                 let cancelled = context.ct.clone();
-                let outcome = self.0.children.spawn_local(async move { progress::run(work, stop, context, cancelled.cancelled()).await }).await.map_err(internal)?;
-                Ok(outcome.result.into())
+                let answer = self.0.children.spawn_local(async move { observed(work, stop, context, cancelled.cancelled()).await }).await.map_err(internal)?;
+                Ok(answer.result.into())
             }
         }
     }
@@ -154,3 +149,26 @@ impl ServerHandler for Server {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn internal(error: impl core::fmt::Display) -> ErrorData { ErrorData::internal_error(error.to_string(), None) }
+
+async fn observed(work: impl Future<Output = Answer>, stop: CancellationToken, context: RequestContext<RoleServer>, cancelled: impl Future<Output = ()>) -> Answer {
+    let token = context.meta.get_progress_token();
+    notify(&context.peer, token.clone(), 0.0, "Started").await;
+    let mut operation = pin!(work);
+    let answer = tokio::select! {
+        answer = &mut operation => answer,
+        () = cancelled => {
+            stop.cancel();
+            operation.await
+        }
+    };
+    if !answer.cancelled {
+        notify(&context.peer, token, 1.0, "Finished").await;
+    }
+    answer
+}
+
+async fn notify(peer: &Peer<RoleServer>, token: Option<ProgressToken>, progress: f64, message: &str) {
+    if let Some(token) = token {
+        drop(peer.notify_progress(ProgressNotificationParam::new(token, progress).with_total(1.0).with_message(message)).await);
+    }
+}

@@ -22,27 +22,19 @@ stdio = ["rmcp/transport-io"]
 derive_more = { workspace = true, features = ["debug"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["std"] }
-http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-nonempty-collections = { workspace = true, features = ["serde"] }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_path_to_error.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
-url.workspace = true
-uuid = { workspace = true, features = ["serde", "std"] }
 zirbana.workspace = true
-zirbana-deployment = { workspace = true, features = ["schemars"] }
+zirbana-deployment.workspace = true
 zirbana-leases.workspace = true
-zirbana-monitoring = { workspace = true, features = ["storage"] }
-zirbana-state.workspace = true
-zirbana-telemetry = { workspace = true, features = ["storage"] }
 zirbana-terminal.workspace = true
 
 [lints]

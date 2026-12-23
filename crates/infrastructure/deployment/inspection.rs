@@ -22,51 +22,53 @@ use crate::host::{Host, Run, store};
 use crate::record::{Allocation, Deployed, Ownership};
 use crate::remote::environment_store;
 
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod receipts;
 mod repair;
 
-pub use repair::{Adopted, RepairReport, adopt, repair};
+pub(crate) use repair::{adopt, repair};
 
-// --- [STATE] ---------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
-pub struct Inspection {
-    pub backend: Name,
-    pub environment: Name,
-    pub state: State,
+pub(crate) struct Inspection {
+    backend: Name,
+    environment: Name,
+    state: State,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
-pub enum State {
-    Recorded(Box<Recorded>),
+pub(crate) enum State {
+    Recorded(Box<StateRecord>),
     Absent { holder: Option<Holder> },
 }
 
 #[derive(Debug, Serialize)]
-pub struct Recorded {
-    pub basis: StateBasis,
-    pub holder: Option<Holder>,
-    pub revisions: Vec<Revision>,
-    pub pending: Option<DeploymentIdentity>,
-    pub applied: Option<DeploymentIdentity>,
-    pub servers: BTreeMap<Name, Allocation>,
-    pub hosts: BTreeMap<Name, String>,
-    pub volumes: BTreeMap<Name, Name>,
-    pub instances: BTreeMap<Name, Instance>,
-    pub journal: Journal,
+pub(crate) struct StateRecord {
+    basis: StateBasis,
+    holder: Option<Holder>,
+    revisions: Vec<Revision>,
+    pending: Option<DeploymentIdentity>,
+    applied: Option<DeploymentIdentity>,
+    servers: BTreeMap<Name, Allocation>,
+    hosts: BTreeMap<Name, String>,
+    volumes: BTreeMap<Name, Name>,
+    instances: BTreeMap<Name, Instance>,
+    journal: Journal,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Instance {
-    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
-    pub system_identifier: Option<u64>,
-    pub volume_created_at: Option<Timestamp>,
-    pub ownership: Option<Box<Ownership>>,
+pub(crate) struct Instance {
+    ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
+    system_identifier: Option<u64>,
+    volume_created_at: Option<Timestamp>,
+    ownership: Option<Box<Ownership>>,
 }
 
-impl Recorded {
+impl StateRecord {
     fn from_state(state: Snapshot<Deployed>, revisions: Vec<Revision>, holder: Option<Holder>) -> Result<Self, StateFailure> {
         let basis = state.basis()?;
         let journal = state.journal().clone();
@@ -117,9 +119,9 @@ impl fmt::Display for Inspection {
 }
 
 #[derive(Debug, Serialize)]
-pub struct History {
-    pub environment: Name,
-    pub revisions: Vec<Revision>,
+pub(crate) struct History {
+    environment: Name,
+    revisions: Vec<Revision>,
 }
 
 impl fmt::Display for History {
@@ -130,12 +132,12 @@ impl fmt::Display for History {
 }
 
 #[derive(Debug, Serialize)]
-pub struct Unlocked {
-    pub environment: Name,
-    pub removed: Option<Holder>,
+pub(crate) struct ClaimRemoval {
+    environment: Name,
+    removed: Option<Holder>,
 }
 
-impl fmt::Display for Unlocked {
+impl fmt::Display for ClaimRemoval {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { environment, removed } = self;
         match removed {
@@ -148,11 +150,11 @@ impl fmt::Display for Unlocked {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
+pub(crate) async fn inspect(run: &mut Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
         let storage = stored(document, host, environment).await?;
         let state = match storage.inspect(environment).await {
-            Ok(zirbana_state::environment::Inspection { state: Some(state), revisions, holder }) => State::Recorded(Box::new(Recorded::from_state(state, revisions, holder)?)),
+            Ok(zirbana_state::environment::Inspection { state: Some(state), revisions, holder }) => State::Recorded(Box::new(StateRecord::from_state(state, revisions, holder)?)),
             Ok(zirbana_state::environment::Inspection { state: None, holder, .. }) => State::Absent { holder },
             Err(error) => return Err(error.into()),
         };
@@ -161,7 +163,7 @@ pub async fn inspect(run: &mut Run, document: &Document, host: &Host, environmen
     .await
 }
 
-pub async fn history(run: &mut Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
+pub(crate) async fn history(run: &mut Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
     let inspection = inspect(run, document, host, environment).await?;
     let revisions = match inspection.state {
         State::Recorded(recorded) => recorded.revisions.into_iter().sorted_unstable_by(|left, right| right.cmp(left)).take(limit.map_or(usize::MAX, NonZero::get)).collect(),
@@ -198,12 +200,12 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
     }
 }
 
-pub async fn unlock(run: &mut Run, document: &Document, host: &Host, environment: Name) -> Result<Unlocked, DeploymentError> {
+pub(crate) async fn unlock(run: &mut Run, document: &Document, host: &Host, environment: Name) -> Result<ClaimRemoval, DeploymentError> {
     let state = document.state.as_ref().ok_or_else(|| DeploymentError::FileState { backend: document.backend.clone() })?;
     run.bounded(async || {
         let names = state_inputs(document, host, &environment).await?.names;
         let removed = store(&document.backend, state, &names).await?.unlock(environment.clone()).await?;
-        Ok(Unlocked { environment, removed })
+        Ok(ClaimRemoval { environment, removed })
     })
     .await
 }

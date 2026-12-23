@@ -113,7 +113,7 @@ fn tend_reports_independent_failures_and_still_retires_an_obsolete_copy() -> io:
     fs_err::os::unix::fs::symlink(&socket, &socket)?;
     let output = tended(home.path())?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::IoErr), b"".as_slice()), "{stderr}");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Unavailable), b"".as_slice()), "{stderr}");
     let failures = stderr.lines().collect::<Vec<_>>();
     assert_eq!(failures.len(), 2, "{stderr}");
     [(&blocked, "Is a directory"), (&socket, "Too many levels of symbolic links")].into_iter().for_each(|(subject, cause)| {

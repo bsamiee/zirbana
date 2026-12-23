@@ -23,9 +23,52 @@ use crate::host::{Host, Run, processors};
 use crate::observation::telemetry::{EXPORT_PREFIX, Instrumentation};
 use crate::ownership::checkout;
 use crate::plan::local_resources;
+use crate::requests::{Exec, defined};
 use crate::{Cancel, DeploymentError, Operation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Exec {
+    pub async fn attach(&self, lifetime: &mut Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let (command, mut holding) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
+            let ended = pty::run(command, session_failure(holding.as_mut())).await;
+            finish(holding, ended.map_err(DeploymentError::from).flatten()).await
+        })
+        .await
+    }
+
+    pub async fn capture(&self, lifetime: &mut Run, host: &Host, streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin)) -> Result<Output<Cancel>, DeploymentError> {
+        defined(lifetime, host, async |run, definition| {
+            let (command, holding) = run.bounded(async || prepare(definition.document(), &self.app, &self.command, host).await).await?;
+            captured(run, command, holding, self.stdin.as_deref().map(str::as_bytes), streams).await
+        })
+        .await
+    }
+}
+
+async fn captured(
+    run: &mut Run,
+    mut command: Command,
+    mut holding: Option<Session>,
+    input: Option<&[u8]>,
+    streams: (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
+) -> Result<Output<Cancel>, DeploymentError> {
+    let mut lost = None;
+    let done = {
+        let interrupted = async {
+            tokio::select! {
+                failure = session_failure(holding.as_mut()) => {
+                    lost = Some(failure);
+                    Cancel::Requested
+                }
+                cancel = run.interrupted() => cancel,
+            }
+        };
+        Group::capture(&mut command, input, streams, Stop::within().into(), interrupted).await.map_err(|source| DeploymentError::Io { operation: Operation::Run, source })
+    };
+    finish(holding, DeploymentError::cleaned(done, lost.map_or(Ok(()), Err))).await
+}
 
 async fn prepare(document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Option<Session>), DeploymentError> {
     let failed = |operation: Operation| move |source| DeploymentError::Io { operation, source };
@@ -95,40 +138,4 @@ async fn session_failure(holding: Option<&mut Session>) -> DeploymentError {
         },
         None => core::future::pending().await,
     }
-}
-
-pub async fn execute_captured(
-    run: &mut Run,
-    document: &Document,
-    app: &Name,
-    command: &[OsString],
-    host: &Host,
-    (input, stdout, stderr): (Option<&[u8]>, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
-) -> Result<Output<Cancel>, DeploymentError> {
-    let (mut command, mut holding) = run.bounded(async || prepare(document, app, command, host).await).await?;
-    let mut lost = None;
-    let done = {
-        let interrupted = async {
-            tokio::select! {
-                failure = session_failure(holding.as_mut()) => {
-                    lost = Some(failure);
-                    Cancel::Requested
-                }
-                cancel = run.interrupted() => cancel,
-            }
-        };
-        Group::capture(&mut command, input, (stdout, stderr), Stop::within().into(), interrupted).await.map_err(|source| DeploymentError::Io { operation: Operation::Run, source })
-    };
-    finish(holding, DeploymentError::cleaned(done, lost.map_or(Ok(()), Err))).await
-}
-
-pub async fn execute(run: &mut Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<ExitStatus, DeploymentError> {
-    let (command, mut holding) = run.bounded(async || prepare(document, app, command, host).await).await?;
-    let ended = pty::run(command, session_failure(holding.as_mut())).await;
-    let status = match ended {
-        Ok(Ok(status)) => Ok(status),
-        Ok(Err(failure)) => Err(failure),
-        Err(source) => Err(source.into()),
-    };
-    finish(holding, status).await
 }

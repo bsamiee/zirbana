@@ -121,7 +121,7 @@ fn an_unknown_environment_names_the_available_choices() -> io::Result<()> {
     let output = Process::captured(&mut project.command(&["plan", "staging"]))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref(), output.stdout.as_slice()),
-        (Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n", b"".as_slice()),
+        (Ok(ExitCode::DataErr), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n", b"".as_slice()),
     );
     project.assert_unchanged()
 }

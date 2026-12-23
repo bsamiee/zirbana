@@ -58,7 +58,7 @@ fn exec_reports_a_missing_executable_in_the_childs_launch_error() -> io::Result<
     let missing = root.path().join("absent-program");
     let output = Process::captured(&mut exec(&root, "web", &[missing.as_os_str()], Some(OsStr::new("web-value"))))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::NoInput), b"".as_slice()), "{stderr}");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::DataErr), b"".as_slice()), "{stderr}");
     assert!(stderr.contains("run the command") && stderr.contains("No such file or directory"), "{stderr}");
     Ok(())
 }
@@ -173,8 +173,8 @@ fn exec_binds_only_the_selected_apps_settings_and_keeps_bytes() -> io::Result<()
 }
 
 #[rstest]
-#[case::missing_value("web", None, ExitCode::Config, &["ZIRBANA_APP_WEB__STRIPE_KEY"])]
-#[case::missing_app("ghost", Some(OsStr::new("web-value")), ExitCode::Usage, &["ghost", "web", "worker"])]
+#[case::missing_value("web", None, ExitCode::DataErr, &["ZIRBANA_APP_WEB__STRIPE_KEY"])]
+#[case::missing_app("ghost", Some(OsStr::new("web-value")), ExitCode::DataErr, &["ghost", "web", "worker"])]
 fn exec_reports_the_refusal_before_launching_the_child(#[case] app: &str, #[case] value: Option<&OsStr>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = Project::new(DEFINITION)?;
     let output = Process::captured(&mut exec(&root, app, &["/bin/sh", "-c", "printf 'ran\\n' > ran"].map(OsStr::new), value))?;

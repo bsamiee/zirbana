@@ -18,17 +18,13 @@ bench   = false
 name = "deployment"
 path = "../../../tests/crates/infrastructure/deployment/main.rs"
 
-[features]
-clap = ["dep:clap"]
-schemars = ["dep:schemars"]
-
 [dependencies]
 aws-types.workspace = true
 backon.workspace = true
 base64.workspace = true
 bollard.workspace = true
 bytesize.workspace = true
-clap = { workspace = true, optional = true }
+clap.workspace = true
 derive_more = { workspace = true, features = ["add", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
@@ -54,7 +50,7 @@ rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 russh.workspace = true
 rustix = { workspace = true, features = ["net", "system", "termios"] }
-schemars = { workspace = true, optional = true }
+schemars = { workspace = true, features = ["derive", "std", "url2", "uuid1"] }
 secrecy = { workspace = true, features = ["serde"] }
 semver.workspace = true
 serde.workspace = true

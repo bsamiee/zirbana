@@ -1,5 +1,6 @@
 use std::io;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use futures::FutureExt;
 use jiff::Timestamp;
@@ -9,6 +10,7 @@ use zirbana_deployment::development::{cleanup, sessions};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::machines::daemons::wait_ready;
+use zirbana_deployment::requests::Reply;
 use zirbana_deployment::{DeploymentError, Exchange, worker};
 use zirbana_leases::Process;
 use zirbana_leases::server::Readiness;
@@ -18,11 +20,11 @@ use zirbana_terminal::standard_streams::{Reader, Writer};
 use super::{blocked, engine};
 use crate::arguments::{Internal, Project};
 use crate::errors::CliError;
-use crate::output::show;
+use crate::output::Output;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn execute(project: Project, command: Internal) -> Result<(), CliError> {
+pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, CliError> {
     match command {
         Internal::Leases { grace, idle } => {
             let prepared = || {
@@ -54,15 +56,16 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<(), CliErro
         }),
         Internal::Backup { encoded } => blocked(async {
             let mut run = Run::new("backup", Timestamp::now()).with_signals()?;
-            Ok(show(&schedule::run(&mut run, &encoded).await?, false)?)
+            Ok(Output::Text.send(&schedule::run(&mut run, &encoded).await?)?)
         }),
     }
+    .map(|()| ExitCode::SUCCESS)
 }
 
-pub(super) fn prune(project: Project, system: bool) -> Result<(), CliError> {
+pub(super) fn prune(project: Project, system: bool) -> Result<ExitCode, CliError> {
     let home = (!system).then(|| project.home.ok_or(CliError::MissingHome)).transpose()?;
     let home = home.as_ref().map_or(EngineHome::System, |home: &PathBuf| EngineHome::User(home));
-    blocked(async { Ok(cleanup::collect(home).await?) })
+    blocked(async { Ok(cleanup::collect(home).await?) }).map(|()| ExitCode::SUCCESS)
 }
 
 fn unready(error: &CliError) { Readiness::new(io::stdout()).failed(error).unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure")); }
