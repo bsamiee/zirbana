@@ -7,9 +7,9 @@ use std::io;
 use jiff::SignedDuration;
 use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
 use rstest::rstest;
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::identity::Kind;
-use zirbana_shares::error::ShareFailure;
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::identity::Kind;
+use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::postgres::structure::Declaration;
 use zirbana_shares::postgres::{Capacity, Change, Database, DatabaseStructure, Desired, Home, Login, Observed, Plan, Role, Row, plan, pooler_nofile};
 

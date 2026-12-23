@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::Catalog;
 use crate::account::Provider;
 use crate::digitalocean::Api;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [CATALOG] -------------------------------------------------------------------------
 
@@ -82,7 +82,7 @@ pub(super) async fn read(region: &str, size: &str, api: &Api, now: Timestamp) ->
     Ok(Catalog { versions: available.into_iter().flatten().collect(), high_availability, unresolved, ..Catalog::default() })
 }
 
-pub(super) async fn instance(spec: &zirbana_document::provider::digitalocean::Postgres, id: &str, api: &Api) -> Result<Option<super::Instance>, VendorsError> {
+pub(super) async fn instance(spec: &zirbana::provider::digitalocean::Postgres, id: &str, api: &Api) -> Result<Option<super::Instance>, VendorsError> {
     #[derive(Deserialize)]
     struct Database {
         database: Cluster,
@@ -107,7 +107,7 @@ pub(super) async fn instance(spec: &zirbana_document::provider::digitalocean::Po
         port: Option<u16>,
     }
 
-    let expected = id.parse::<uuid::Uuid>().map_err(crate::error::sdk(Provider::Digitalocean, "decode the cluster ID"))?;
+    let expected = id.parse::<uuid::Uuid>().map_err(crate::errors::sdk(Provider::Digitalocean, "decode the cluster ID"))?;
     let cluster_id = expected.to_string();
     let Some(response) = api.find::<Database>(["databases", &cluster_id]).await? else { return Ok(None) };
     let cluster = response.database;

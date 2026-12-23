@@ -9349,9 +9349,9 @@ dependencies = [
  "tokio",
  "toml_edit 0.25.22+spec-1.1.0",
  "validated",
- "zirbana-codegen",
- "zirbana-document",
- "zirbana-image",
+ "zirbana",
+ "zirbana-bindings",
+ "zirbana-build",
 ]
 
 [[package]]
@@ -9489,6 +9489,120 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana"
+version = "0.0.0"
+dependencies = [
+ "bytesize",
+ "croner",
+ "derive_more",
+ "email_address",
+ "gix-validate",
+ "heck",
+ "hex",
+ "hmac-sha256",
+ "http",
+ "ipnet",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "nonempty-collections",
+ "nutype",
+ "oci-spec",
+ "petgraph",
+ "schemars 1.2.3",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_with",
+ "strum 0.28.0",
+ "thiserror 2.0.21",
+ "toml 1.2.3+spec-1.1.0",
+ "url",
+]
+
+[[package]]
+name = "zirbana-bindings"
+version = "0.0.0"
+dependencies = [
+ "cargo_metadata",
+ "derive_more",
+ "fs-err",
+ "genco",
+ "globset",
+ "heck",
+ "itertools 0.16.0",
+ "nonempty-collections",
+ "petgraph",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_with",
+ "sysexits",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "validated",
+ "zirbana",
+]
+
+[[package]]
+name = "zirbana-build"
+version = "0.0.0"
+dependencies = [
+ "backon",
+ "base64 0.23.1",
+ "bollard",
+ "bollard-buildkit-proto",
+ "cargo-util-schemas",
+ "derive_more",
+ "fs-err",
+ "futures",
+ "gix",
+ "glob",
+ "hex",
+ "hmac-sha256",
+ "hyper",
+ "hyper-util",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "jsonc-parser",
+ "nodejs-semver",
+ "nonempty-collections",
+ "oci-client",
+ "oci-spec",
+ "prost",
+ "rand 0.10.5",
+ "secrecy",
+ "semver",
+ "serde",
+ "serde-saphyr",
+ "serde_jcs",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_with",
+ "shlex",
+ "static-toml",
+ "sysctl",
+ "sysexits",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
+ "tonic",
+ "tower-service",
+ "tracing",
+ "url",
+ "validated",
+ "zirbana",
+ "zirbana-docker",
+ "zirbana-filesystem",
+ "zirbana-ssh",
+]
+
+[[package]]
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
@@ -9554,49 +9668,23 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "zirbana-codegen",
+ "zirbana",
+ "zirbana-bindings",
+ "zirbana-build",
  "zirbana-deployment",
  "zirbana-docker",
- "zirbana-document",
- "zirbana-image",
+ "zirbana-jobs",
+ "zirbana-jobs-tests",
+ "zirbana-leases",
  "zirbana-machine",
- "zirbana-metrics",
- "zirbana-plan",
- "zirbana-session",
+ "zirbana-placement",
+ "zirbana-service-manager",
  "zirbana-shares",
  "zirbana-ssh",
  "zirbana-state",
- "zirbana-supervisor",
+ "zirbana-telemetry",
  "zirbana-terminal",
  "zirbana-vendors",
- "zirbana-worker",
- "zirbana-worker-tests",
-]
-
-[[package]]
-name = "zirbana-codegen"
-version = "0.0.0"
-dependencies = [
- "cargo_metadata",
- "derive_more",
- "fs-err",
- "genco",
- "globset",
- "heck",
- "itertools 0.16.0",
- "nonempty-collections",
- "petgraph",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "serde_with",
- "sysexits",
- "thiserror 2.0.21",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "validated",
- "zirbana-document",
 ]
 
 [[package]]
@@ -9650,19 +9738,19 @@ dependencies = [
  "url",
  "uuid",
  "validated",
- "zirbana-codegen",
+ "zirbana",
+ "zirbana-bindings",
+ "zirbana-build",
  "zirbana-docker",
- "zirbana-document",
- "zirbana-files",
- "zirbana-image",
+ "zirbana-filesystem",
+ "zirbana-leases",
  "zirbana-machine",
- "zirbana-metrics",
- "zirbana-plan",
- "zirbana-session",
+ "zirbana-placement",
+ "zirbana-service-manager",
  "zirbana-shares",
  "zirbana-ssh",
  "zirbana-state",
- "zirbana-supervisor",
+ "zirbana-telemetry",
  "zirbana-terminal",
  "zirbana-vendors",
 ]
@@ -9709,46 +9797,14 @@ dependencies = [
  "tracing",
  "uuid",
  "validated",
- "zirbana-document",
- "zirbana-files",
- "zirbana-session",
+ "zirbana",
+ "zirbana-filesystem",
+ "zirbana-leases",
  "zirbana-ssh",
 ]
 
 [[package]]
-name = "zirbana-document"
-version = "0.0.0"
-dependencies = [
- "bytesize",
- "croner",
- "derive_more",
- "email_address",
- "gix-validate",
- "heck",
- "hex",
- "hmac-sha256",
- "http",
- "ipnet",
- "itertools 0.16.0",
- "jiff 1.1.1",
- "nonempty-collections",
- "nutype",
- "oci-spec",
- "petgraph",
- "schemars 1.2.3",
- "secrecy",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "serde_with",
- "strum 0.28.0",
- "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
- "url",
-]
-
-[[package]]
-name = "zirbana-files"
+name = "zirbana-filesystem"
 version = "0.0.0"
 dependencies = [
  "atomic-write-file",
@@ -9756,59 +9812,68 @@ dependencies = [
 ]
 
 [[package]]
-name = "zirbana-image"
+name = "zirbana-jobs"
 version = "0.0.0"
 dependencies = [
  "backon",
- "base64 0.23.1",
- "bollard",
- "bollard-buildkit-proto",
- "cargo-util-schemas",
+ "croner",
  "derive_more",
- "fs-err",
  "futures",
- "gix",
- "glob",
- "hex",
- "hmac-sha256",
- "hyper",
- "hyper-util",
- "itertools 0.16.0",
  "jiff 1.1.1",
- "jsonc-parser",
- "nodejs-semver",
- "nonempty-collections",
- "oci-client",
- "oci-spec",
- "prost",
- "rand 0.10.5",
- "secrecy",
- "semver",
+ "jiff-sqlx",
+ "md-5",
+ "schemars 1.2.3",
  "serde",
- "serde-saphyr",
- "serde_jcs",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
- "shlex",
- "static-toml",
- "sysctl",
- "sysexits",
- "tar",
- "tempfile",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "toml 1.2.3+spec-1.1.0",
- "tonic",
- "tower-service",
  "tracing",
- "url",
- "validated",
- "zirbana-docker",
- "zirbana-document",
- "zirbana-files",
- "zirbana-ssh",
+ "uuid",
+]
+
+[[package]]
+name = "zirbana-jobs-tests"
+version = "0.0.0"
+dependencies = [
+ "croner",
+ "insta",
+ "jiff 1.1.1",
+ "proptest",
+ "rstest",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.21",
+ "tokio",
+ "zirbana-jobs",
+]
+
+[[package]]
+name = "zirbana-leases"
+version = "0.0.0"
+dependencies = [
+ "backon",
+ "bytes",
+ "const-hex",
+ "fs-err",
+ "futures",
+ "hmac-sha256",
+ "jsonrpsee-types",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sysctl",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -9840,43 +9905,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zirbana-metrics"
-version = "0.0.0"
-dependencies = [
- "axum",
- "backon",
- "bollard",
- "flate2",
- "fs-err",
- "futures",
- "http-body-util",
- "jiff 1.1.1",
- "opentelemetry",
- "opentelemetry-proto",
- "opentelemetry-semantic-conventions",
- "percent-encoding",
- "prometheus-client",
- "prometheus-scraper",
- "prost",
- "redis",
- "reqwest",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "serde_with",
- "sqlx",
- "strum 0.28.0",
- "thiserror 2.0.21",
- "tokio",
- "tonic",
- "tonic-types",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "zirbana-plan"
+name = "zirbana-placement"
 version = "0.0.0"
 dependencies = [
  "bytesize",
@@ -9892,30 +9921,44 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "validated",
- "zirbana-document",
+ "zirbana",
 ]
 
 [[package]]
-name = "zirbana-session"
+name = "zirbana-service-manager"
 version = "0.0.0"
 dependencies = [
  "backon",
- "bytes",
- "const-hex",
+ "base64 0.23.1",
+ "croner",
+ "derive_more",
  "fs-err",
  "futures",
+ "hex",
  "hmac-sha256",
- "jsonrpsee-types",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "nonempty-collections",
+ "petgraph",
+ "plist",
  "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "sysctl",
+ "serde_with",
+ "strum 0.28.0",
+ "sysexits",
  "thiserror 2.0.21",
  "tokio",
- "tokio-stream",
  "tokio-util",
- "tracing",
+ "validated",
+ "zirbana",
+ "zirbana-filesystem",
+ "zirbana-ssh",
 ]
 
 [[package]]
@@ -9950,8 +9993,8 @@ dependencies = [
  "url",
  "validated",
  "walkdir 3.1.1",
- "zirbana-document",
- "zirbana-worker",
+ "zirbana",
+ "zirbana-jobs",
 ]
 
 [[package]]
@@ -10002,45 +10045,44 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
- "zirbana-document",
- "zirbana-files",
+ "zirbana",
+ "zirbana-filesystem",
 ]
 
 [[package]]
-name = "zirbana-supervisor"
+name = "zirbana-telemetry"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "backon",
- "base64 0.23.1",
- "croner",
- "derive_more",
+ "bollard",
+ "flate2",
  "fs-err",
  "futures",
- "hex",
- "hmac-sha256",
- "http",
  "http-body-util",
- "hyper",
- "hyper-util",
- "itertools 0.16.0",
  "jiff 1.1.1",
- "nonempty-collections",
- "petgraph",
- "plist",
- "rustix",
+ "opentelemetry",
+ "opentelemetry-proto",
+ "opentelemetry-semantic-conventions",
+ "percent-encoding",
+ "prometheus-client",
+ "prometheus-scraper",
+ "prost",
+ "redis",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "sqlx",
  "strum 0.28.0",
- "sysexits",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
- "validated",
- "zirbana-document",
- "zirbana-files",
- "zirbana-ssh",
+ "tonic",
+ "tonic-types",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -10104,49 +10146,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
- "zirbana-document",
-]
-
-[[package]]
-name = "zirbana-worker"
-version = "0.0.0"
-dependencies = [
- "backon",
- "croner",
- "derive_more",
- "futures",
- "jiff 1.1.1",
- "jiff-sqlx",
- "md-5",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "serde_with",
- "sqlx",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "zirbana-worker-tests"
-version = "0.0.0"
-dependencies = [
- "croner",
- "insta",
- "jiff 1.1.1",
- "proptest",
- "rstest",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "thiserror 2.0.21",
- "tokio",
- "zirbana-worker",
+ "zirbana",
 ]
 
 [[package]]

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{Account, missing, refuse};
 use crate::account::Provider;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

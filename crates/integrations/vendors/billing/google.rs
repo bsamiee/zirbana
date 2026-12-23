@@ -8,11 +8,11 @@ use jiff::civil::Date;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde::Serialize;
-use zirbana_document::names::VariableName;
+use zirbana::names::VariableName;
 
 use super::{Bill, Usage};
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::google::Session;
 
 // --- [CATALOG] -------------------------------------------------------------------------

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{Instance, OperationScope, Outcome, Receipt};
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [NETWORKS] ------------------------------------------------------------------------
 

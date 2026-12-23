@@ -3,8 +3,8 @@ use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 
 use zirbana_docker::endpoint::{Docker, configured, endpoint, local, stopped};
-use zirbana_document::host::SYSTEM;
-use zirbana_document::host::paths::EngineHome;
+use zirbana::host::SYSTEM;
+use zirbana::host::paths::EngineHome;
 
 fn user_home() -> io::Result<PathBuf> {
     env::var_os("HOME").filter(|home| !home.is_empty()).map(PathBuf::from).ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no home holds the Docker configuration"))

@@ -2,11 +2,11 @@ use core::num::NonZero;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::machine::{Capacity, StorageDisposition};
+use zirbana::machine::{Capacity, StorageDisposition};
 
 use super::{AzureReceipt, DigitalOceanAction, Ec2AssetReceipt, Ec2Change, GoogleReceipt, aws, azure, digitalocean, droplet_tag, google, hostinger, incus};
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [REQUESTS] -------------------------------------------------------------------------
 

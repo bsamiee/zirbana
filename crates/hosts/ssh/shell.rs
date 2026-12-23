@@ -10,7 +10,7 @@ use zirbana_terminal::process::Termination;
 use zirbana_terminal::tty::Terminal;
 
 use crate::connection::Connection;
-use crate::error::{SshError, Unended};
+use crate::errors::{SshError, Unended};
 use crate::exec::{Completion, Privilege, acknowledge, describe};
 
 impl Connection {

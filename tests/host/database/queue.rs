@@ -11,18 +11,18 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana_deployment::shares::{self, SharePlan, ShareRequests, worked};
-use zirbana_document::catalog::postgres::{EngineRole, engine_role};
-use zirbana_document::category::Category;
-use zirbana_document::host::SYSTEM;
-use zirbana_plan::connection::Bindings;
-use zirbana_plan::resources::resolved;
-use zirbana_plan::services::{ShareKind, spelled};
+use zirbana::catalog::postgres::{EngineRole, engine_role};
+use zirbana::category::Category;
+use zirbana::host::SYSTEM;
+use zirbana_placement::connection::Bindings;
+use zirbana_placement::resources::resolved;
+use zirbana_placement::services::{ShareKind, spelled};
 use zirbana_shares::postgres::server::mover;
 use zirbana_shares::postgres::{Desired, Plan, roles};
 use zirbana_state::record::CredentialKind;
-use zirbana_worker::postgres::Postgres;
-use zirbana_worker::postgres::maintenance::{Disposition, Mover, transfer};
-use zirbana_worker::protocol::{Answer, InitialPosition, Outcome, Poll};
+use zirbana_jobs::postgres::Postgres;
+use zirbana_jobs::postgres::maintenance::{Disposition, Mover, transfer};
+use zirbana_jobs::protocol::{Answer, InitialPosition, Outcome, Poll};
 
 use super::server::{begun, login, options, sqlstate};
 
@@ -39,7 +39,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
             {"id":"app:notify", "source":{"node":{"folder":"./apps/notify"}}, "needs":{"uploads":{"queue":{"name":"uploads", "retention":"3d"}}}}
         ]
     });
-    let resources = resolved(&zirbana_document::definition::Project::from_json(document.to_string().as_bytes())?.into_document(), SYSTEM).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+    let resources = resolved(&zirbana::definition::Project::from_json(document.to_string().as_bytes())?.into_document(), SYSTEM).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let transfers = Bindings::new(&resources.instances).transfer_counts();
     let databases = resources
         .instances

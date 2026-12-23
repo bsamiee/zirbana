@@ -8,7 +8,7 @@ use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 
 use super::server::{Address, SUPERUSER, options, refused};
-use crate::error::ShareFailure;
+use crate::errors::ShareFailure;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

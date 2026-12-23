@@ -3,9 +3,9 @@ use core::assert_matches;
 use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::error::Category;
-use zirbana_document::error::{Refusal, Rule};
-use zirbana_document::registry::Registry;
-use zirbana_image::registry::{AuthConfig, AuthConfigError, Unpaired};
+use zirbana::errors::{Refusal, Rule};
+use zirbana::registry::Registry;
+use zirbana_build::registry::{AuthConfig, AuthConfigError, Unpaired};
 
 use super::Failure;
 

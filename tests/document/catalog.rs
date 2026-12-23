@@ -4,18 +4,18 @@ use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana_document::catalog::postgres::{Extension, SchemaRisk, Setting, Structure};
-use zirbana_document::catalog::{Member, MemberOverride};
-use zirbana_document::category::Category;
-use zirbana_document::definition::Document;
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::host::Os;
-use zirbana_document::identity::{Id, Owner};
-use zirbana_document::local::Local;
-use zirbana_document::measure::Duration;
-use zirbana_document::names::{Folder, Key, Name};
-use zirbana_plan::resources::{Resources, resolved};
-use zirbana_plan::services::{BucketPolicy, Home, Instance, InstanceIdentity, Share, ShareKind, Work};
+use zirbana::catalog::postgres::{Extension, SchemaRisk, Setting, Structure};
+use zirbana::catalog::{Member, MemberOverride};
+use zirbana::category::Category;
+use zirbana::definition::Document;
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::host::Os;
+use zirbana::identity::{Id, Owner};
+use zirbana::local::Local;
+use zirbana::measure::Duration;
+use zirbana::names::{Folder, Key, Name};
+use zirbana_placement::resources::{Resources, resolved};
+use zirbana_placement::services::{BucketPolicy, Home, Instance, InstanceIdentity, Share, ShareKind, Work};
 
 use crate::document::checked;
 
@@ -157,7 +157,7 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
         instance("reverse-proxy", Category::ReverseProxy, Member::Traefik, vec![])?,
     ]);
     let fixture = include_str!("../fixtures/definitions/portfolio/document.json");
-    let mut declaration = zirbana_document::wire::read::<serde_json::Value>(fixture.as_bytes())?;
+    let mut declaration = zirbana::wire::read::<serde_json::Value>(fixture.as_bytes())?;
     let processes = declaration.pointer_mut("/apps/0/processes").and_then(serde_json::Value::as_object_mut).ok_or("portfolio processes")?;
     assert_eq!(processes.insert("publish".to_owned(), serde_json::json!({"entry":["node","dist/publish.js"],"once":true})), None, "portfolio fixture already declares publish");
     let document = crate::document::decode(&declaration.to_string())?;

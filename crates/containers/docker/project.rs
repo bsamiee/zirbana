@@ -8,12 +8,12 @@ use std::path::{Component, Path, PathBuf};
 use bollard::models::{ContainerCreateBody, ContainerSummary, NetworkCreateRequest};
 use hmac_sha256::Hash;
 use itertools::Itertools;
-use zirbana_document::error::Refusal;
-use zirbana_document::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
-use zirbana_document::identity::{Id, Kind};
-use zirbana_document::names::Name;
+use zirbana::errors::Refusal;
+use zirbana::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
+use zirbana::identity::{Id, Kind};
+use zirbana::names::Name;
 
-use crate::error::DockerError;
+use crate::errors::DockerError;
 use crate::resources::cleared;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -65,7 +65,7 @@ pub enum Project {
         home.iter().format_with("", |home, write| write(&format_args!(".{home}"))),
         scope.iter().format_with("", |scope, write| write(&format_args!(".{scope}")))
     )]
-    Fixture { label: zirbana_session::Label, home: Option<SessionHome>, scope: Option<String> },
+    Fixture { label: zirbana_leases::Label, home: Option<SessionHome>, scope: Option<String> },
     #[display("{}", HELPER)]
     Helper,
     #[display("registry")]

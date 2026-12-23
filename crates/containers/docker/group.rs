@@ -8,10 +8,10 @@ use hmac_sha256::Hash;
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use uuid::Uuid;
-use zirbana_document::host::paths::RESOURCE_PREFIX;
+use zirbana::host::paths::RESOURCE_PREFIX;
 
 use crate::endpoint::Docker;
-use crate::error::{DockerError, Held, Holder};
+use crate::errors::{DockerError, Held, Holder};
 use crate::project::{Label, Project, belongs, labelled};
 use crate::readiness::{ready_at, ready_existing, wait_ready};
 use crate::replacement::{Replacement, exposed, owned, prepare, private, renamed, resumed};

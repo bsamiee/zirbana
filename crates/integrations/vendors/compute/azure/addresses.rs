@@ -4,8 +4,8 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_document::machine::assets::AddressFamily;
-use zirbana_document::wire::read;
+use zirbana::machine::assets::AddressFamily;
+use zirbana::wire::read;
 
 use super::storage::{create, observed, owns, same_id};
 use super::{AzureReceipt, receipt};
@@ -14,7 +14,7 @@ use crate::azure::network::{NetworkInterface, PublicIp};
 use crate::azure::{NETWORK_API, Resource, ResourceManager, Revision, arm, resource};
 use crate::compute::ALLOCATION_LABEL;
 use crate::compute::assets::Identity;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 pub(in crate::compute) async fn reserve(manager: &ResourceManager, location: (&str, &str), region: &str, family: AddressFamily, attempt: Uuid) -> Result<AzureReceipt, VendorsError> {
     let url = address_url(location, attempt)?;

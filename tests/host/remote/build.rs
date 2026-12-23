@@ -1,8 +1,8 @@
 use std::io;
 
 use zirbana_docker::endpoint::dialed;
-use zirbana_document::application::source::Base;
-use zirbana_image::recipe::{Build, Dockerfile};
+use zirbana::application::source::Base;
+use zirbana_build::recipe::{Build, Dockerfile};
 use zirbana_ssh::exec::Privilege;
 
 use crate::image::bases::{NODE, package, read, served, stated};

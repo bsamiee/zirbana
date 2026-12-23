@@ -13,11 +13,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use zirbana_document::names::Name;
-use zirbana_document::network::Network;
+use zirbana::names::Name;
+use zirbana::network::Network;
 
 use crate::account::{Accounts, Provider};
-use crate::error::{Call, VendorsError, sdk};
+use crate::errors::{Call, VendorsError, sdk};
 use crate::http::{client, exchange, requested};
 
 // --- [IDENTITY] ------------------------------------------------------------------------

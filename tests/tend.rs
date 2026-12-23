@@ -16,17 +16,17 @@ use zirbana_docker::deadline::Record;
 use zirbana_docker::DockerError;
 use zirbana_docker::project::SessionHome;
 use zirbana_docker::sweep::{SessionObjects, Sweep, Observation, renewing, swept};
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::Refusal;
-use zirbana_document::host::Os;
-use zirbana_document::host::paths::EngineHome;
-use zirbana_document::names::Name;
-use zirbana_image::ImageError;
-use zirbana_image::snapshot::{Entry, read_snapshots, remove_snapshots};
-use zirbana_plan::resources::resolved;
-use zirbana_supervisor::SupervisorError;
-use zirbana_supervisor::housekeeping::{Held, Trim, housekeeping, plan_trim, timer};
-use zirbana_supervisor::jobs::{files, prefixed};
+use zirbana::definition::DocumentError;
+use zirbana::errors::Refusal;
+use zirbana::host::Os;
+use zirbana::host::paths::EngineHome;
+use zirbana::names::Name;
+use zirbana_build::ImageError;
+use zirbana_build::snapshot::{Entry, read_snapshots, remove_snapshots};
+use zirbana_placement::resources::resolved;
+use zirbana_service_manager::SupervisorError;
+use zirbana_service_manager::housekeeping::{Held, Trim, housekeeping, plan_trim, timer};
+use zirbana_service_manager::jobs::{files, prefixed};
 
 use crate::document::decode;
 

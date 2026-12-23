@@ -4,11 +4,11 @@ use std::sync::Arc;
 use google_cloud_sql_v1::model::database_instance::SqlInstanceState;
 use google_cloud_sql_v1::model::dns_name_mapping::{ConnectionType, DnsScope};
 use google_cloud_sql_v1::model::{SqlAvailabilityType, SqlFlagType, SqlInstanceType, SqlIpAddressType};
-use zirbana_document::provider::google::CloudSql;
+use zirbana::provider::google::CloudSql;
 
 use super::{Catalog, Endpoint, Instance, Parameter, Role, mismatch};
 use crate::account::Provider;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

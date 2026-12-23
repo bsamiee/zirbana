@@ -15,12 +15,12 @@ use nonempty_collections::NEVec;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use validated::Validated;
-use zirbana_document::process::{Http, Probe, Ready};
+use zirbana::process::{Http, Probe, Ready};
 
 use crate::command::{ExecLimits, Temporary};
 use crate::container::{Gate, Wanted, helper};
 use crate::endpoint::{Docker, Reach};
-use crate::error::{DockerError, Unready};
+use crate::errors::{DockerError, Unready};
 use crate::project::{Label, labelled};
 use crate::rollout::{Change, container_labels, inspect_container, named, physical};
 
@@ -33,7 +33,7 @@ static_toml::static_toml! {
 
 pub const PIN: &str = IMAGES.curl;
 
-pub const DIGEST: &str = zirbana_document::catalog::digest(PIN).unwrap();
+pub const DIGEST: &str = zirbana::catalog::digest(PIN).unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

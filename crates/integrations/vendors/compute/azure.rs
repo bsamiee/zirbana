@@ -8,15 +8,15 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_document::machine::StorageDisposition;
-use zirbana_document::provider::azure::{Image, Launch, VirtualMachine};
+use zirbana::machine::StorageDisposition;
+use zirbana::provider::azure::{Image, Launch, VirtualMachine};
 
 use super::{ALLOCATION_LABEL, Instance, PowerState};
 use crate::account::Provider;
 use crate::azure::network::{NetworkInterface, PublicIp};
 use crate::azure::{AzureOperation, COMPUTE_API, DISK_API, NETWORK_API, Resource, ResourceManager, Revision, arm, compute, resource};
 use crate::capacity::{Hardware, azure};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 pub(super) mod addresses;
 pub(super) mod assets;
@@ -93,7 +93,7 @@ pub(super) async fn allocate(spec: &VirtualMachine, launch: &Launch, launch_cont
         properties.insert("zones".to_owned(), json!([zone]));
     }
     let response = manager.mutate("create the Azure virtual machine", Method::Put, &url, Some(Revision::New), Some(identity), Some(&settings)).await?;
-    let instance = zirbana_document::wire::read::<Resource<compute::VirtualMachine>>(response.body().as_ref())
+    let instance = zirbana::wire::read::<Resource<compute::VirtualMachine>>(response.body().as_ref())
         .ok()
         .filter(|vm| storage::owns(&url, identity, vm))
         .and_then(|vm| vm.properties?.vm_id)
@@ -258,7 +258,7 @@ pub(super) async fn prepare_retirement(
         Err(error) if error.http_status() == Some(StatusCode::NotFound) => return Ok(None),
         response => response.map_err(sdk(Provider::Azure, "load disk settings for the virtual machine"))?,
     };
-    let mut body: Value = zirbana_document::wire::read(response.body().as_ref()).map_err(sdk(Provider::Azure, "read disk settings for the virtual machine"))?;
+    let mut body: Value = zirbana::wire::read(response.body().as_ref()).map_err(sdk(Provider::Azure, "read disk settings for the virtual machine"))?;
     let vm = Resource::<compute::VirtualMachine>::deserialize(&body).map_err(sdk(Provider::Azure, "decode the virtual machine's disk settings"))?;
     require_identity(spec, id, instance, &vm)?;
     require_owner(&url, ownership, &vm)?;
@@ -393,7 +393,7 @@ async fn describe(url: &Url, manager: &ResourceManager) -> Result<Option<Resourc
         Err(error) if error.http_status() == Some(StatusCode::NotFound) => return Ok(None),
         response => response.map_err(sdk(Provider::Azure, "observe the virtual machine"))?,
     };
-    let mut vm: Resource<compute::VirtualMachine> = zirbana_document::wire::read(response.body().as_ref()).map_err(sdk(Provider::Azure, "decode the virtual machine"))?;
+    let mut vm: Resource<compute::VirtualMachine> = zirbana::wire::read(response.body().as_ref()).map_err(sdk(Provider::Azure, "decode the virtual machine"))?;
     vm.etag = vm.etag.or_else(|| response.headers().get_optional_str(&ETAG).map(str::to_owned));
     Ok(Some(vm))
 }

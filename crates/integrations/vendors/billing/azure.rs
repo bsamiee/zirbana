@@ -7,12 +7,12 @@ use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use zirbana_document::wire::read;
+use zirbana::wire::read;
 
 use super::{Bill, DailyCharge, Usage};
 use crate::account::Provider;
 use crate::azure::{ResourceManager, resource};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::http::collect_pages;
 
 // --- [MODELS] ---------------------------------------------------------------------------

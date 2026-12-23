@@ -12,7 +12,7 @@ use super::{missing, owned_by, pending, ready, refuse};
 use crate::account::{Accounts, Provider};
 use crate::azure::network::{NetworkInterface, Route, Subnet};
 use crate::azure::{AzureOperation, COMPUTE_API, NETWORK_API, Resource, ResourceManager, Revision, arm, compute, resource};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::network::{CloudRoute, NextHop, Outcome, RouteTable, TableAttachment, TableIdentity, VirtualMachine, route_name};
 
 // --- [OBSERVATIONS] --------------------------------------------------------------------

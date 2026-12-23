@@ -1,12 +1,12 @@
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_document::machine::assets::DiskSlot;
+use zirbana::machine::assets::DiskSlot;
 
 use super::super::lifecycle;
 use crate::account::Provider;
 use crate::compute::assets::{Attachment, Change, Details, Identity, Kind, Lookup, Object, Receipt, Resource, resource};
 use crate::compute::incus::{Client, Device, ImageCapture, InstanceChange, OperationId, VolumeContent, VolumeSnapshotSource};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 pub(in crate::compute) async fn find(client: &Client, project: &str, pool: Option<&str>, object: Object<'_>, lookup: Lookup<'_>) -> Result<Option<Resource>, VendorsError> {
     match object {

@@ -15,11 +15,11 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{self, Instant};
-use zirbana_document::host::{SYSTEM, Scope};
-use zirbana_document::process::{Http, HttpPath, Probe, Ready};
-use zirbana_supervisor::endpoint::Endpoint;
-use zirbana_supervisor::{Call, SupervisorError};
-use zirbana_supervisor::probe::wait;
+use zirbana::host::{SYSTEM, Scope};
+use zirbana::process::{Http, HttpPath, Probe, Ready};
+use zirbana_service_manager::endpoint::Endpoint;
+use zirbana_service_manager::{Call, SupervisorError};
+use zirbana_service_manager::probe::wait;
 
 use super::{headers, request_head};
 

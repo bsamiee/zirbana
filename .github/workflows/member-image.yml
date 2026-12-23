@@ -10,7 +10,7 @@ on:
             - nix/pgschema-*.patch
             - flake.nix
             - flake.lock
-            - crates/interface/document/images.toml
+            - crates/definition/project/images.toml
     workflow_dispatch: {}
 
 concurrency:
@@ -45,14 +45,14 @@ jobs:
               timeout-minutes: &net 5
               with:
                   persist-credentials: false
-                  sparse-checkout: crates/interface/document/images.toml
+                  sparse-checkout: crates/definition/project/images.toml
                   sparse-checkout-cone-mode: false
             - id: image
               name: Read the Linux runners and PostgreSQL release
               env:
                   RUNNERS: ${{ vars.CI_RUNNERS }}
               run: |-
-                  mapfile -d '' -t planned < <(yq -p toml -o json '.' crates/interface/document/images.toml | jq --raw-output0 '
+                  mapfile -d '' -t planned < <(yq -p toml -o json '.' crates/definition/project/images.toml | jq --raw-output0 '
                     (.postgres | capture("^(?<name>.+):(?<tag>[0-9]+)@")) as {$name, $tag}
                     | (env.RUNNERS | fromjson | keys | map(select(endswith("-linux")))) as $systems
                     | ({$systems, $name, $tag} | tojson),
@@ -234,7 +234,7 @@ jobs:
                   yq -p toml -o toml -i '
                     .postgres |= sub("@.*$"; "@" + strenv(DIGEST)) |
                     .postgres_spatial |= sub("@.*$"; "@" + strenv(SPATIAL))
-                  ' crates/interface/document/images.toml
+                  ' crates/definition/project/images.toml
                   printf 'changed=%s\n' "$(git diff --name-only)" >>"$GITHUB_OUTPUT"
             - name: Open or update the pin pull request
               if: ${{ steps.pin.outputs.changed != '' }}

@@ -8,10 +8,10 @@ use jiff::Timestamp;
 use nonempty_collections::NEBTreeSet;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
-use zirbana_document::names::{Domain, Name};
-use zirbana_document::process::HttpPath;
+use zirbana::names::{Domain, Name};
+use zirbana::process::HttpPath;
 
-use crate::error::ShareFailure;
+use crate::errors::ShareFailure;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

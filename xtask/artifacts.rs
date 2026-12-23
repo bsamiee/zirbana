@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use atomic_write_file::AtomicWriteFile;
 use nonempty_collections::NEVec;
 
-use crate::error::Failure;
+use crate::errors::Failure;
 
 pub(crate) struct Edit {
     path: PathBuf,

@@ -9,7 +9,7 @@ use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::Privilege;
 use zirbana_ssh::file::WriteOptions;
 
-use crate::error::MachineError;
+use crate::errors::MachineError;
 use crate::probe;
 
 // --- [INTERFACES] ----------------------------------------------------------------------

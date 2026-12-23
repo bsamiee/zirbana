@@ -3,13 +3,13 @@ use google_cloud_compute_v1::model::{AccessConfig, Address, Instance, Operation,
 use google_cloud_gax::options::RequestOptionsBuilder;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_document::provider::google::Compute;
+use zirbana::provider::google::Compute;
 
 use super::storage::{owned_name, recovered};
 use super::{GoogleReceipt, receipt, resource};
 use crate::account::Provider;
 use crate::compute::ALLOCATION_LABEL;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 pub(super) async fn reserve(client: &Addresses, project: &str, region: &str, mut address: Address, identity: Uuid) -> Result<(String, Operation), VendorsError> {
     let name = owned_name(identity);

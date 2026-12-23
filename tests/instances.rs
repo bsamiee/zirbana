@@ -12,19 +12,19 @@ use core::num::NonZero;
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
-use zirbana_document::catalog::Member;
-use zirbana_document::category::Category;
-use zirbana_document::definition::Document;
-use zirbana_document::environment::{Environment, Move};
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::identity::{Id, Kind, Owner, ProcessReference};
-use zirbana_document::names::Name;
-use zirbana_document::provider::{Form, aws};
-use zirbana_plan::connection::{Binding, Bindings};
-use zirbana_plan::PlanError;
-use zirbana_plan::placement::{Candidates, Placement, placed};
-use zirbana_plan::scheduling::{Evidence, Limits};
-use zirbana_plan::services::Hosting;
+use zirbana::catalog::Member;
+use zirbana::category::Category;
+use zirbana::definition::Document;
+use zirbana::environment::{Environment, Move};
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::identity::{Id, Kind, Owner, ProcessReference};
+use zirbana::names::Name;
+use zirbana::provider::{Form, aws};
+use zirbana_placement::connection::{Binding, Bindings};
+use zirbana_placement::PlanError;
+use zirbana_placement::placement::{Candidates, Placement, placed};
+use zirbana_placement::scheduling::{Evidence, Limits};
+use zirbana_placement::services::Hosting;
 
 use crate::document::{assert_refusals, checked, decode, thing};
 
@@ -37,7 +37,7 @@ enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
-    Document(#[from] zirbana_document::definition::DocumentError),
+    Document(#[from] zirbana::definition::DocumentError),
     #[error("placement refused: {0:?}")]
     Declaration(NEVec<Refusal>),
     #[error(transparent)]

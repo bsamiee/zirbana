@@ -5,7 +5,7 @@ use serde::Serialize;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::ignore_broken_pipe;
 
-use crate::error::{CliError, Operation};
+use crate::errors::{CliError, Operation};
 
 pub(crate) fn show(value: &(impl Serialize + Display), structured: bool) -> Result<(), CliError> {
     if structured { json(value, false) } else { output(value) }

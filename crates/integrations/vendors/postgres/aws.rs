@@ -12,7 +12,7 @@ use serde::Deserialize;
 use super::Catalog;
 use crate::account::Provider;
 use crate::capacity::aws::products;
-use crate::error::{VendorsError, aws_error};
+use crate::errors::{VendorsError, aws_error};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

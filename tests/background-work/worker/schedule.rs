@@ -6,9 +6,9 @@ use jiff::tz::{Offset, TimeZone};
 use jiff::{Span, Timestamp};
 use proptest::prelude::{Strategy, prop, prop_assert_eq, prop_assert_ne, proptest};
 use rstest::rstest;
-use zirbana_worker::error::Fault;
-use zirbana_worker::schedule::Cron;
-use zirbana_worker_tests::Failed;
+use zirbana_jobs::errors::Fault;
+use zirbana_jobs::schedule::Cron;
+use zirbana_jobs_tests::Failed;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

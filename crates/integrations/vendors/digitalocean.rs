@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::account::Provider;
-use crate::error::{Call, VendorsError, sdk};
+use crate::errors::{Call, VendorsError, sdk};
 use crate::http::{client, exchange, pages, requested};
 
 const PROVIDER: Provider = Provider::Digitalocean;

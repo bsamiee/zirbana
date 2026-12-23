@@ -1,8 +1,8 @@
 use rstest::rstest;
-use zirbana_document::error::{By, Field, Refusal, Rule, Subject};
-use zirbana_document::identity::{Kind, ZoneId};
-use zirbana_document::machine::{ExistingPolicy, ProviderLocation, Server};
-use zirbana_document::names::Name;
+use zirbana::errors::{By, Field, Refusal, Rule, Subject};
+use zirbana::identity::{Kind, ZoneId};
+use zirbana::machine::{ExistingPolicy, ProviderLocation, Server};
+use zirbana::names::Name;
 
 use crate::document::{assert_refusals, assert_refused_at, checked, project, thing};
 

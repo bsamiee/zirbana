@@ -5,16 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::{nebts, nev};
 use oci_spec::distribution::Reference;
 use rstest::rstest;
-use zirbana_document::catalog::MemberOverride;
-use zirbana_document::definition::Project;
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::{By, Field, Refusal, Rule, Subject};
-use zirbana_document::host::Scope;
-use zirbana_document::identity::{Id, Kind};
-use zirbana_document::local::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program};
-use zirbana_document::measure::Size;
-use zirbana_document::names::Name;
-use zirbana_document::process::{Attempts, Keep, Lifetime, Probe, Ready, Restart, Signal, Start, Stop};
+use zirbana::catalog::MemberOverride;
+use zirbana::definition::Project;
+use zirbana::definition::DocumentError;
+use zirbana::errors::{By, Field, Refusal, Rule, Subject};
+use zirbana::host::Scope;
+use zirbana::identity::{Id, Kind};
+use zirbana::local::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program};
+use zirbana::measure::Size;
+use zirbana::names::Name;
+use zirbana::process::{Attempts, Keep, Lifetime, Probe, Ready, Restart, Signal, Start, Stop};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 

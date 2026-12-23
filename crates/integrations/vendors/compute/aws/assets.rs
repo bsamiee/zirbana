@@ -3,15 +3,15 @@ use aws_sdk_ec2::types::{Address, Image, ImageState, Instance, Snapshot, Snapsho
 use aws_types::request_id::RequestId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::machine::assets::{AddressFamily, DiskSlot};
-use zirbana_document::provider::aws::Ec2;
+use zirbana::machine::assets::{AddressFamily, DiskSlot};
+use zirbana::provider::aws::Ec2;
 
 use super::{addresses, existing, location, storage};
 use crate::account::Provider;
 use crate::compute::ALLOCATION_LABEL;
 use crate::compute::assets::{Attachment, Change, Details, Identity, Kind, Lookup, Object, Receipt, Resource, gibibytes, resource};
 use crate::compute::lifecycle::{self, OwnedInstance};
-use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
+use crate::errors::{VendorsError, aws_error, aws_mutation, sdk};
 
 pub(in crate::compute) async fn find(client: &Client, spec: &Ec2, object: Object<'_>, lookup: Lookup<'_>) -> Result<Option<Resource>, VendorsError> {
     match object {

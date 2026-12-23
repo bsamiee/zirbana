@@ -7,10 +7,10 @@ use core::time::Duration;
 use serde_json::error::Category;
 use tokio::sync::Notify;
 use tokio::time::{self, Instant};
-use zirbana_worker::error::Fault;
-use zirbana_worker::protocol::{Call, DeadCause, Lease, Outcome, PositiveDuration, Reason, Reply, Send, Stop, Waited};
-use zirbana_worker::worker::{Config, MemoryQueue};
-use zirbana_worker_tests::{Failed, completed, work};
+use zirbana_jobs::errors::Fault;
+use zirbana_jobs::protocol::{Call, DeadCause, Lease, Outcome, PositiveDuration, Reason, Reply, Send, Stop, Waited};
+use zirbana_jobs::worker::{Config, MemoryQueue};
+use zirbana_jobs_tests::{Failed, completed, work};
 
 // --- [WORKFLOWS] -----------------------------------------------------------------------
 

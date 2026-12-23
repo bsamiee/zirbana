@@ -7,12 +7,12 @@ use insta::assert_snapshot;
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::error::Category;
-use zirbana_worker::protocol::{
+use zirbana_jobs::protocol::{
     Answer, Call, Cancel, Complete, DeadCause, DeadLetter, Envelope, InitialPosition, Lease, Open, Outcome, Poll, PositiveDuration, Queue, Reason, Replay, Reply, Retry, Send, Source, Stop, Stream,
     StreamOrigin, Waited,
 };
-use zirbana_worker::worker::Config;
-use zirbana_worker_tests::{Failed, decoded};
+use zirbana_jobs::worker::Config;
+use zirbana_jobs_tests::{Failed, decoded};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

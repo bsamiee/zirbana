@@ -12,15 +12,15 @@ use sqlx::query::QueryScalar;
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres, Transaction};
 use strum::VariantArray;
 use validated::Validated;
-use zirbana_document::catalog::postgres::{EngineRole, engine_role};
-use zirbana_worker::postgres::schema::{self, Destination, Route, Topology};
-use zirbana_worker::protocol::Channel;
+use zirbana::catalog::postgres::{EngineRole, engine_role};
+use zirbana_jobs::postgres::schema::{self, Destination, Route, Topology};
+use zirbana_jobs::protocol::Channel;
 
 use super::extensions::{Catalogs, ExtensionChange, ExtensionRequest};
 use super::{
     Applied, Capacity, Change, Database, DatabaseStructure, Desired, Home, IDLE, Interruption, Login, MAINTENANCE, Observed, Role, Server, Target, Work, configuration, extensions, pooler, senders,
 };
-use crate::error::{Call, PostgresObject, ShareFailure};
+use crate::errors::{Call, PostgresObject, ShareFailure};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -435,7 +435,7 @@ pub async fn apply<'step, 'credentials>(
             None => Ok(()),
         }
     }
-    let plans = zirbana_document::error::grouped::<_, _, Vec<_>>(steps.iter().map(|step| (step.target(), [step])));
+    let plans = zirbana::errors::grouped::<_, _, Vec<_>>(steps.iter().map(|step| (step.target(), [step])));
     let (roles, databases): (Vec<_>, Vec<_>) = plans.into_iter().partition(|(target, _)| matches!(target, Target::Role(_)));
     let apply = async |operations: Vec<&'step Change>| {
         let mut completed = Vec::<&Change>::with_capacity(operations.len());
@@ -552,9 +552,9 @@ pub(super) async fn reconcile_grants(transaction: &mut Transaction<'_, Postgres>
     Ok(())
 }
 
-pub fn mover(port: NonZero<u16>, database: &str, password: &SecretString) -> Result<zirbana_worker::postgres::maintenance::Mover, ShareFailure> {
+pub fn mover(port: NonZero<u16>, database: &str, password: &SecretString) -> Result<zirbana_jobs::postgres::maintenance::Mover, ShareFailure> {
     let role = engine_role(database, EngineRole::Mover);
-    options(port, &role, password, database).map(|connection| zirbana_worker::postgres::maintenance::Mover::new(connection.options(MAINTENANCE.iter().copied())))
+    options(port, &role, password, database).map(|connection| zirbana_jobs::postgres::maintenance::Mover::new(connection.options(MAINTENANCE.iter().copied())))
 }
 
 // --- [HOSTED_DATABASE] -----------------------------------------------------------------

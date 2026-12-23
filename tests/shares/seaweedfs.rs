@@ -14,8 +14,8 @@ use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response};
-use zirbana_document::measure::Days;
-use zirbana_shares::error::{Call, ShareFailure};
+use zirbana::measure::Days;
+use zirbana_shares::errors::{Call, ShareFailure};
 use zirbana_shares::seaweedfs::buckets::Configuration;
 use zirbana_shares::seaweedfs::{Action, BucketPolicy, Identity, Objects, Server, plan};
 

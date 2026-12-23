@@ -19,9 +19,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use url::form_urlencoded;
 use validated::Validated;
-use zirbana_document::measure::Days;
+use zirbana::measure::Days;
 
-use crate::error::{Call, ShareFailure};
+use crate::errors::{Call, ShareFailure};
 
 pub mod buckets;
 
@@ -190,7 +190,7 @@ impl Server {
                             let decoded = (!trimmed.starts_with('{') && !trimmed.contains(['&', '=']))
                                 .then(|| form_urlencoded::parse(trimmed.as_bytes()).next().map(|(body, _)| body.into_owned()))
                                 .flatten();
-                            zirbana_document::wire::read(decoded.as_deref().unwrap_or(&document).as_bytes()).map_err(undecoded)
+                            zirbana::wire::read(decoded.as_deref().unwrap_or(&document).as_bytes()).map_err(undecoded)
                         })
                         .transpose();
                     Validated::from(keys).map2(Validated::from(policy), |statuses, policy| Some(Identity { keys: statuses, policy }))
@@ -207,7 +207,7 @@ impl Server {
         key: impl Fn(&str) -> Result<(&'credentials SecretString, &'credentials SecretString), NEVec<ShareFailure>>,
         bound: NonZero<usize>,
     ) -> BTreeMap<&'plan str, Application<'plan>> {
-        let grouped = zirbana_document::error::grouped(steps.iter().map(|step| (step.subject(), [step])));
+        let grouped = zirbana::errors::grouped(steps.iter().map(|step| (step.subject(), [step])));
         stream::iter(grouped)
             .map(async |(owner, group): (&str, Vec<&Action>)| {
                 let mut completed = Vec::with_capacity(group.len());

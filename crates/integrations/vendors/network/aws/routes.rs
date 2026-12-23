@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{filter, missing, owned, ownership};
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
+use crate::errors::{VendorsError, aws_error, aws_mutation, sdk};
 use crate::network::{CloudRoute, NextHop, RouteTable, SourceDestinationCheck, TableAttachment, TableIdentity, VirtualMachine};
 
 // --- [OBSERVATION] ---------------------------------------------------------------------

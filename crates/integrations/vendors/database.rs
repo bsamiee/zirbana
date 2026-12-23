@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::account::{Accounts, Provider};
 use crate::digitalocean::Api;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [CLUSTERS] ------------------------------------------------------------------------
 

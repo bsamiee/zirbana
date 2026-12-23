@@ -8,7 +8,7 @@ use std::process::Command;
 use rstest::rstest;
 use zirbana_docker::access::{Account, RELEASE, installing, login, regrouped};
 use zirbana_docker::GroupRefusal;
-use zirbana_document::error::Refusal;
+use zirbana::errors::Refusal;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

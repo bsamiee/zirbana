@@ -11,12 +11,12 @@ use rustix::process::{Gid, getegid, getgroups, getuid};
 use semver::Version;
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use zirbana_document::host::paths::{EngineHome, Location};
-use zirbana_document::local::UserName;
+use zirbana::host::paths::{EngineHome, Location};
+use zirbana::local::UserName;
 
 use crate::download::{Packed, fetched, installed};
 use crate::endpoint::SOCKET;
-use crate::error::{DockerError, GroupRefusal};
+use crate::errors::{DockerError, GroupRefusal};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

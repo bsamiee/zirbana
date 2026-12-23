@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::endpoint::Docker;
-use crate::error::DockerError;
+use crate::errors::DockerError;
 use crate::rollout::{gone, inspect_container, physical};
 
 #[derive(Debug, Clone, Copy)]

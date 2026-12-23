@@ -7,14 +7,14 @@ use backon::{ExponentialBuilder, Retryable};
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_document::dns::Route53Zone;
-use zirbana_document::identity::ZoneId;
-use zirbana_document::names::VariableName;
+use zirbana::dns::Route53Zone;
+use zirbana::identity::ZoneId;
+use zirbana::names::VariableName;
 
 use super::records::{Live, exact_rows, exact_set, keep_native, presentation, sequence};
 use super::zones::{Located, route53_zone};
 use super::{Authority, ChangeId, ChangeStatus, Concurrency, Edit, Name, Observation, RecordKey, RecordType, Visibility, absolute, confirmed, failed, observed};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 fn provider_name(raw: &str) -> Result<Name, VendorsError> {
     absolute(raw).map(|name| name.to_lowercase()).map_err(|error| super::records::failed("decode a Route 53 DNS name", error))
@@ -77,7 +77,7 @@ pub(super) async fn locate_aws(config: aws_types::SdkConfig, id: &ZoneId, region
             let zone = route53_zone(id, region, credential, found.id());
             let (observation, _) = aws(&zone, config).await?;
             (observation.visibility == Some(Visibility::Public)).then_some(()).ok_or_else(|| VendorsError::OccupiedZone(id.clone()))?;
-            Ok(Some(Located { zone: zirbana_document::dns::Zone::Aws(zone), observation, operation: found.caller_reference().parse().ok() }))
+            Ok(Some(Located { zone: zirbana::dns::Zone::Aws(zone), observation, operation: found.caller_reference().parse().ok() }))
         }
         _ => Err(VendorsError::AmbiguousZone(id.clone())),
     }
@@ -89,10 +89,10 @@ pub(super) async fn create_aws(
     region: Option<&String>,
     credential: Option<&VariableName>,
     operation: Uuid,
-) -> Result<(zirbana_document::dns::Zone, Option<ChangeId>, Observation), VendorsError> {
+) -> Result<(zirbana::dns::Zone, Option<ChangeId>, Observation), VendorsError> {
     let client = Client::new(&config);
     let response =
-        client.create_hosted_zone().name(id.domain.as_ref()).caller_reference(operation.to_string()).send().await.map_err(crate::error::aws_mutation("create a public Route 53 hosted zone"))?;
+        client.create_hosted_zone().name(id.domain.as_ref()).caller_reference(operation.to_string()).send().await.map_err(crate::errors::aws_mutation("create a public Route 53 hosted zone"))?;
     let found = response.hosted_zone().ok_or_else(|| super::records::failed("identify the new Route 53 hosted zone", "missing zone").unconfirmed())?;
     confirmed(id, "Route 53", found.name()).map_err(VendorsError::unconfirmed)?;
     let zone = route53_zone(id, region, credential, found.id());
@@ -100,7 +100,7 @@ pub(super) async fn create_aws(
     let native = found.id().strip_prefix("/hostedzone/").unwrap_or(found.id());
     let names = response.delegation_set().into_iter().flat_map(DelegationSet::name_servers);
     let observation = observed(id, Authority::Aws { zone: native.to_owned() }, Some(Visibility::Public), names);
-    Ok((zirbana_document::dns::Zone::Aws(zone), receipt, observation))
+    Ok((zirbana::dns::Zone::Aws(zone), receipt, observation))
 }
 
 impl Aws {
@@ -220,7 +220,7 @@ impl super::Driver for Aws {
                 .retry(ExponentialBuilder::default().with_jitter())
                 .when(|source| source.as_service_error().and_then(ProvideErrorMetadata::code) == Some("PriorRequestNotComplete"))
                 .await
-                .map_err(crate::error::aws_mutation("change Route 53 record sets"))?;
+                .map_err(crate::errors::aws_mutation("change Route 53 record sets"))?;
             result
                 .change_info()
                 .map(|change| [ChangeId::Route53(change.id().to_owned())])

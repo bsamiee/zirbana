@@ -1,10 +1,10 @@
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::names::Name;
+use zirbana::names::Name;
 
 use super::{Account, missing, refuse, selected};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

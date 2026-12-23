@@ -6,7 +6,7 @@ use bollard::query_parameters::{ListContainersOptions, RemoveVolumeOptions};
 use nonempty_collections::{NEVec, nev};
 
 use crate::endpoint::Docker;
-use crate::error::{DockerError, Held, Holder};
+use crate::errors::{DockerError, Held, Holder};
 use crate::project::{Label, Project, belongs, labelled, owns_scope};
 use crate::rollout::{filters, gone, identified};
 

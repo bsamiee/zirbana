@@ -12,11 +12,11 @@ use oci_spec::image::{Digest, DigestAlgorithm, Platform};
 use secrecy::SecretString;
 use toml_edit::{DocumentMut, Item};
 use validated::Validated;
-use zirbana_image::acquisition::{matches_platform, parse_platform};
-use zirbana_image::registry::Client;
+use zirbana_build::acquisition::{matches_platform, parse_platform};
+use zirbana_build::registry::Client;
 
 use crate::artifacts::{self, Edit};
-use crate::error::Failure;
+use crate::errors::Failure;
 use crate::workspace::{decode, substitute};
 
 #[derive(Debug, Clone)]

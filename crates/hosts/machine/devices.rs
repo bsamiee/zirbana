@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_ssh::connection::Connection;
 
-use crate::error::MachineError;
+use crate::errors::MachineError;
 use crate::probe;
 
 // --- [MODELS] --------------------------------------------------------------------------

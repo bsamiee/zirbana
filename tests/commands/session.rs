@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tiny_http::{Method, Request, Response, Server};
-use zirbana_document::host::paths::{EngineHome, Location};
+use zirbana::host::paths::{EngineHome, Location};
 
 use super::{DEADLINE, Process, accepted, bounded, engine, receive};
 
@@ -57,7 +57,7 @@ impl Docker {
 fn labels(url: &str) -> Option<BTreeSet<String>> {
     let (_, query) = url.split_once('?')?;
     let (_, filters) = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "filters")?;
-    let mut filters = zirbana_document::wire::read::<BTreeMap<String, BTreeSet<String>>>(filters.as_bytes()).ok()?;
+    let mut filters = zirbana::wire::read::<BTreeMap<String, BTreeSet<String>>>(filters.as_bytes()).ok()?;
     filters.remove("label")
 }
 
@@ -334,7 +334,7 @@ fn attach_reports_the_specific_protocol_failure(#[case] reply: Option<&str>, #[c
     let ended = attach.output()?;
     drop(open);
     let stderr = String::from_utf8_lossy(&ended.stderr);
-    let stdout = ended.stdout.split_inclusive(|&byte| byte == b'\n').map(zirbana_document::wire::read::<Value>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+    let stdout = ended.stdout.split_inclusive(|&byte| byte == b'\n').map(zirbana::wire::read::<Value>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
     let expected = (reply.is_some() && !holding).then(|| held(&json!(0), &label)).into_iter().collect::<Vec<_>>();
     assert_eq!((ExitCode::try_from(ended.status), stdout), (Ok(ExitCode::Protocol), expected), "{reply:?}: {stderr}");
     assert!(stderr.contains("during hold of the session label") && stderr.contains(cause), "{reply:?}: {stderr}");
@@ -359,7 +359,7 @@ fn attach_drains_fixture_refusals_after_eof_and_preserves_each_request_id() -> i
     let ended = attach.output()?;
     let mut stdout = BufReader::new(ended.stdout.as_slice());
     assert_eq!(receive(&mut stdout)?, acknowledgement, "the hold precedes all fixture responses");
-    let mut replies = stdout.lines().map(|line| zirbana_document::wire::read::<Value>(line?.as_bytes()).map_err(io::Error::other)).collect::<io::Result<Vec<_>>>()?;
+    let mut replies = stdout.lines().map(|line| zirbana::wire::read::<Value>(line?.as_bytes()).map_err(io::Error::other)).collect::<io::Result<Vec<_>>>()?;
     replies.sort_by_key(|answer| answer.get("id").and_then(Value::as_u64));
     let expected = [
         (2, -32602, Some("request.postgres.bogus"), "Invalid params"),

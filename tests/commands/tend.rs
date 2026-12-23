@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana_document::host::paths::{Directory, EngineHome, Location};
+use zirbana::host::paths::{Directory, EngineHome, Location};
 
 use super::{Process, engine};
 

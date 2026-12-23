@@ -17,11 +17,11 @@ use zirbana_docker::{DockerError, Unready};
 use zirbana_docker::project::{Label, Project, labels, network};
 use zirbana_docker::readiness::PIN;
 use zirbana_docker::rollout::{Change, changed};
-use zirbana_document::definition;
-use zirbana_document::host::SYSTEM;
-use zirbana_document::process::Probe;
-use zirbana_image::acquisition::Image;
-use zirbana_plan::resources::resolved;
+use zirbana::definition;
+use zirbana::host::SYSTEM;
+use zirbana::process::Probe;
+use zirbana_build::acquisition::Image;
+use zirbana_placement::resources::resolved;
 
 use super::SOCAT;
 use crate::support::cleanup::Cleanup;
@@ -57,7 +57,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expe
     let definition = definition::Project::from_json(document.as_bytes())?;
     let resources = resolved(definition.document(), SYSTEM).map_err(super::diagnostics)?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let project = Project::Fixture { label: zirbana_session::Label::try_new(&backend)?, home: None, scope: None };
+    let project = Project::Fixture { label: zirbana_leases::Label::try_new(&backend)?, home: None, scope: None };
     let pinned = container.image.digest().ok_or_else(|| io::Error::other("the declared image names no digest"))?;
     let declared = wanted(&project, &container, observe_daemon(docker).await?.gateway, &Image::from_reference(&container.image.whole(), pinned).selector(), Timestamp::now(), &[], &BTreeMap::new())?;
     let wanted = match fixture {

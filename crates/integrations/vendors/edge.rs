@@ -7,13 +7,13 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
-use zirbana_document::provider::cloudflare;
+use zirbana::provider::cloudflare;
 
 use crate::account::Accounts;
 use crate::dns::cloudflare::{answer, endpoint, list};
 use crate::dns::records::failed;
 use crate::dns::{Authority, Name, Observation, RData, RecordSet, Ttl, absolute};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 use crate::http::client;
 
 // --- [TUNNELS] -------------------------------------------------------------------------

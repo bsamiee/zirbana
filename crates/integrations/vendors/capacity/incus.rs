@@ -1,12 +1,12 @@
 use core::num::NonZero;
 
 use itertools::Itertools;
-use zirbana_document::provider::incus::Machine;
+use zirbana::provider::incus::Machine;
 
 use super::{Availability, Hardware, HostResources, Location, Offering, Place, Quota, QuotaScope, architecture};
 use crate::account::Provider;
 use crate::compute::incus::Client;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 pub(super) async fn observe(machine: &Machine, client: &Client, observed: jiff::Timestamp) -> Result<Offering, VendorsError> {
     let (resources, project) = match futures::join!(client.resources(None), client.project_resources()) {

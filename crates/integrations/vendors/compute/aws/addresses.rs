@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::storage::{attribute, filter, marker, once, unique};
 use crate::account::Provider;
 use crate::compute::ALLOCATION_LABEL;
-use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
+use crate::errors::{VendorsError, aws_error, aws_mutation, sdk};
 
 pub(super) async fn reserve(client: &Client, identity: Uuid) -> Result<AllocateAddressOutput, VendorsError> {
     client

@@ -12,7 +12,7 @@ use sqlx::Connection;
 use validated::Validated;
 
 use super::server::{SUPERUSER, admin, refused};
-use crate::error::{RelationRows, ShareFailure};
+use crate::errors::{RelationRows, ShareFailure};
 
 // --- [SNAPSHOT] ------------------------------------------------------------------------
 
@@ -130,12 +130,12 @@ fn mismatches<'inventory, K: Ord + 'inventory, V: PartialEq + 'inventory>(
 fn inventory(answer: &[u8], inventory: &'static str) -> Result<Inventory, ShareFailure> {
     let mut rows = answer.trim_ascii_end().split(|&byte| byte == b'\n');
     let decode = |source| ShareFailure::RecoveryDecode { inventory, source };
-    let header = zirbana_document::wire::read(rows.next().filter(|line| !line.is_empty()).ok_or(ShareFailure::RecoveryInventory { inventory })?).map_err(decode)?;
+    let header = zirbana::wire::read(rows.next().filter(|line| !line.is_empty()).ok_or(ShareFailure::RecoveryInventory { inventory })?).map_err(decode)?;
     let mut counts = BTreeMap::new();
     for line in rows {
         let (schema, relation, count) = match &header {
-            Header::Catalog { .. } => zirbana_document::wire::read(line),
-            Header::Legacy(_) => zirbana_document::wire::read::<(String, String, u64)>(line).map(|(schema, relation, count)| (schema, relation, Some(count))),
+            Header::Catalog { .. } => zirbana::wire::read(line),
+            Header::Legacy(_) => zirbana::wire::read::<(String, String, u64)>(line).map(|(schema, relation, count)| (schema, relation, Some(count))),
         }
         .map_err(decode)?;
         match counts.entry((schema, relation)) {

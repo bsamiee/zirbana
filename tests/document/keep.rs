@@ -3,16 +3,16 @@ use core::num::NonZero;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_document::definition::Document;
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::host::{Os, Scope, Supervisor};
-use zirbana_document::identity::{Id, Kind};
-use zirbana_document::measure::Duration;
-use zirbana_document::names::Name;
-use zirbana_document::process::{Attempts, Keep, Ready, Restart, Start, Stop};
-use zirbana_plan::placement::{Candidates, Placement, placed};
-use zirbana_plan::resources::{Resources, resolved};
+use zirbana::definition::Document;
+use zirbana::definition::DocumentError;
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::host::{Os, Scope, Supervisor};
+use zirbana::identity::{Id, Kind};
+use zirbana::measure::Duration;
+use zirbana::names::Name;
+use zirbana::process::{Attempts, Keep, Ready, Restart, Start, Stop};
+use zirbana_placement::placement::{Candidates, Placement, placed};
+use zirbana_placement::resources::{Resources, resolved};
 
 use crate::document::{decode, thing};
 
@@ -206,6 +206,6 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(),
 #[case::exec_within_a_microsecond_past_a_second(r#"{"exec":["test","-e","/run/a b"],"within":"1s 1us"}"#, r#"{"exec":["test","-e","/run/a b"],"within":"1s 1µs"}"#)]
 fn readiness_wire_preserves_its_kind_endpoint_and_deadline(#[case] stated: &str, #[case] want: &str) -> Result<(), Failure> {
     let ready = stated.parse::<Ready>()?;
-    assert_eq!(serde_json::to_value(&ready)?, zirbana_document::wire::read::<serde_json::Value>(want.as_bytes())?, "ready {stated}");
+    assert_eq!(serde_json::to_value(&ready)?, zirbana::wire::read::<serde_json::Value>(want.as_bytes())?, "ready {stated}");
     Ok(())
 }

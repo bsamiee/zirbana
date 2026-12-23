@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::Instance;
 use crate::account::{Accounts, Provider};
 use crate::digitalocean::Api;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

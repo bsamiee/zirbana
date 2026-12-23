@@ -3,9 +3,9 @@ use core::num::NonZero;
 use core::time::Duration;
 
 use serde_json::value::{RawValue, to_raw_value};
-use zirbana_worker::error::{Code, Fault, Operation, OperationKind};
-use zirbana_worker::protocol::{Answer, Attempts, Call, Complete, DeadCause, Lease, Outcome, Poll, PositiveDuration, Reason, Replay, Reply, Retry, Send, Stop, Waited};
-use zirbana_worker::worker::{Config, Worker};
+use zirbana_jobs::errors::{Code, Fault, Operation, OperationKind};
+use zirbana_jobs::protocol::{Answer, Attempts, Call, Complete, DeadCause, Lease, Outcome, Poll, PositiveDuration, Reason, Replay, Reply, Retry, Send, Stop, Waited};
+use zirbana_jobs::worker::{Config, Worker};
 
 use crate::{Failed, ONE, Store, answer, completed, decoded, work};
 

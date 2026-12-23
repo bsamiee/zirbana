@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::Value;
-use zirbana_document::error::Refusal;
-use zirbana_document::names::Name;
-use zirbana_document::secret::Generated;
-use zirbana_document::wire::read;
-use zirbana_state::error::{StateFailure, StateLocation};
+use zirbana::errors::Refusal;
+use zirbana::names::Name;
+use zirbana::secret::Generated;
+use zirbana::wire::read;
+use zirbana_state::errors::{StateFailure, StateLocation};
 use zirbana_state::file::{files, update};
 use zirbana_state::record::{CredentialRequest, Lost, Record, draw_secrets};
 

@@ -14,20 +14,20 @@ use std::path::{Path, PathBuf};
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::definition::Document;
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::{By, Field, Refusal, Rule, Subject};
-use zirbana_document::host::paths::EngineHome;
-use zirbana_document::host::{Os, Scope, Supervisor};
-use zirbana_document::identity::Kind;
-use zirbana_document::local::{CommandLine, Daemon, Program};
-use zirbana_document::measure::Duration;
-use zirbana_document::names::Name;
-use zirbana_document::process::{Keep, Probe, Ready, Restart, Start};
-use zirbana_plan::resources::resolved;
-use zirbana_supervisor::SupervisorError;
-use zirbana_supervisor::housekeeping::timer;
-use zirbana_supervisor::jobs::{Act, Activity, Change, File, JobKey, Observed, Plan, Shown, Status, files, plan, prefixed, resolve_programs};
+use zirbana::definition::Document;
+use zirbana::definition::DocumentError;
+use zirbana::errors::{By, Field, Refusal, Rule, Subject};
+use zirbana::host::paths::EngineHome;
+use zirbana::host::{Os, Scope, Supervisor};
+use zirbana::identity::Kind;
+use zirbana::local::{CommandLine, Daemon, Program};
+use zirbana::measure::Duration;
+use zirbana::names::Name;
+use zirbana::process::{Keep, Probe, Ready, Restart, Start};
+use zirbana_placement::resources::resolved;
+use zirbana_service_manager::SupervisorError;
+use zirbana_service_manager::housekeeping::timer;
+use zirbana_service_manager::jobs::{Act, Activity, Change, File, JobKey, Observed, Plan, Shown, Status, files, plan, prefixed, resolve_programs};
 
 use crate::document::decode;
 
@@ -120,8 +120,8 @@ fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), PathBuf>
 #[case::unit_not_found(Os::Linux, 4, "LoadState=not-found\n", Status::Unloaded)]
 fn native_exit_evidence_distinguishes_a_running_exited_signalled_or_unloaded_job(#[case] os: Os, #[case] exit: u32, #[case] output: &str, #[case] want: Status) -> Result<(), SupervisorError> {
     let observed = match os {
-        Os::Macos => zirbana_supervisor::launchd::decode_status(SYNC, exit, output),
-        Os::Linux => zirbana_supervisor::systemd::decode_status(SYNC, exit, output),
+        Os::Macos => zirbana_service_manager::launchd::decode_status(SYNC, exit, output),
+        Os::Linux => zirbana_service_manager::systemd::decode_status(SYNC, exit, output),
     }?;
     assert_eq!(observed, shown(want), "{os:?} exited {exit} with {output:?}");
     Ok(())
@@ -135,7 +135,7 @@ fn native_exit_evidence_distinguishes_a_running_exited_signalled_or_unloaded_job
 #[case::unreadable_reload_evidence(Os::Linux, 0, "MainPID=224\nExecMainCode=0\nExecMainStatus=0\nNeedDaemonReload=unknown\n", Supervisor::Systemd)]
 fn unreadable_answer_fails_naming_its_supervisor_label_exit_and_output(#[case] os: Os, #[case] exit: u32, #[case] output: &str, #[case] by: Supervisor) {
     assert_matches!(
-        match os { Os::Macos => zirbana_supervisor::launchd::decode_status(SYNC, exit, output), Os::Linux => zirbana_supervisor::systemd::decode_status(SYNC, exit, output) },
+        match os { Os::Macos => zirbana_service_manager::launchd::decode_status(SYNC, exit, output), Os::Linux => zirbana_service_manager::systemd::decode_status(SYNC, exit, output) },
         Err(SupervisorError::Status { supervisor, label, exit: ended, output: printed }) if supervisor == by && label == SYNC && ended == exit && printed == output,
         "{by}, exit {exit}, output: {output}"
     );
@@ -145,7 +145,7 @@ fn unreadable_answer_fails_naming_its_supervisor_label_exit_and_output(#[case] o
 fn override_database_disables_only_the_exact_marked_label() {
     let printed = "\tdisabled services = {\n\t\t\"zirbana.tools.local.idler\" => disabled\n\t\t\"zirbana.tools.local.stray\" => enabled\n\t}\n";
     let labels = ["zirbana.tools.local.idler", "zirbana.tools.local.stray", "zirbana.tools.local.id", "zirbana.tools.local.idler.old"];
-    assert_eq!(labels.map(|label| zirbana_supervisor::launchd::disabled(printed, label)), [true, false, false, false], "{printed}");
+    assert_eq!(labels.map(|label| zirbana_service_manager::launchd::disabled(printed, label)), [true, false, false, false], "{printed}");
 }
 
 #[test]
@@ -176,7 +176,7 @@ fn domain_answer_lists_the_loaded_labels_of_its_services_under_the_prefix_alone(
     ]
     .join("\n");
     let want = BTreeSet::from(["zirbana.tools.local.idler", "zirbana.tools.local.sync"].map(str::to_owned));
-    assert_eq!(zirbana_supervisor::launchd::labels(&printed, &prefix()?), want, "the loaded services of the tools backend's local environment");
+    assert_eq!(zirbana_service_manager::launchd::labels(&printed, &prefix()?), want, "the loaded services of the tools backend's local environment");
     Ok(())
 }
 
@@ -297,7 +297,7 @@ fn upload_and_probe_follow_first_load_and_binary_drift_but_never_an_unchanged_jo
             assert_eq!(list.get("ProgramArguments"), Some(&serde_json::json!([copy, "--watch"])), "launchd runs the installed copy");
         }
         Os::Linux => {
-            let unit = files.values().find(|file| file.kind == zirbana_supervisor::jobs::Kind::Service).ok_or("service for the uploaded binary")?;
+            let unit = files.values().find(|file| file.kind == zirbana_service_manager::jobs::Kind::Service).ok_or("service for the uploaded binary")?;
             let directives = systemd::sections(str::from_utf8(&unit.bytes)?)?;
             let service = directives.get("Service").ok_or("service directives for the uploaded binary")?;
             let entry = format!("ExecStart=:{copy} --watch");
@@ -452,7 +452,7 @@ fn an_override_only_blocks_the_affected_unit_while_other_scopes_converge() -> Re
         ),
         overrides.join(" ")
     );
-    let observed = zirbana_supervisor::systemd::decode_status(SYNC, 0, &native)?;
+    let observed = zirbana_service_manager::systemd::decode_status(SYNC, 0, &native)?;
     assert_eq!(
         observed,
         Shown {
@@ -480,7 +480,7 @@ fn an_override_only_blocks_the_affected_unit_while_other_scopes_converge() -> Re
     let observed = Observed {
         loaded: BTreeMap::from([
             (sync.clone(), observed),
-            (masked.clone(), zirbana_supervisor::systemd::decode_status(&masked.name, 4, "LoadState=masked\nUnitFileState=masked\n")?),
+            (masked.clone(), zirbana_service_manager::systemd::decode_status(&masked.name, 4, "LoadState=masked\nUnitFileState=masked\n")?),
             (packaged.clone(), Shown { fragment: Some(packaged_fragment.clone()), ..shown(RUNNING) }),
             (JobKey::new(SYNC.to_owned(), Scope::User), shown(RUNNING)),
             (JobKey::new(scan_name.to_owned(), Scope::System), Shown { reload: true, ..shown(RUNNING) }),

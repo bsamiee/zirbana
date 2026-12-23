@@ -15,10 +15,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
-use zirbana_document::wire::read;
+use zirbana::wire::read;
 
 use crate::account::Provider;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 pub(crate) mod compute;
 pub(crate) mod network;

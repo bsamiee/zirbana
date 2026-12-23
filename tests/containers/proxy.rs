@@ -2,8 +2,8 @@ use core::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use zirbana_document::names::Name;
-use zirbana_shares::error::ShareFailure;
+use zirbana::names::Name;
+use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::traefik::{Observed, Routes};
 
 use super::Failure;

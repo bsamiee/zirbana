@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{Client, Envelope, OWNERSHIP, OperationId};
 use crate::account::Provider;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::http::requested;
 
 // --- [MODELS] --------------------------------------------------------------------------

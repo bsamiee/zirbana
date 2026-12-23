@@ -29,11 +29,11 @@ test = false
 
 [dependencies]
 zirbana-deployment.workspace = true
-zirbana-document.workspace = true
-zirbana-metrics = { workspace = true, features = ["receiver"] }
+zirbana.workspace = true
+zirbana-telemetry = { workspace = true, features = ["receiver"] }
 zirbana-state.workspace = true
 zirbana-terminal.workspace = true
-zirbana-supervisor.workspace = true
+zirbana-service-manager.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
 http.workspace = true
@@ -60,7 +60,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["serde", "std"] }
-zirbana-session.workspace = true
+zirbana-leases.workspace = true
 
 [dev-dependencies]
 age.workspace = true
@@ -100,17 +100,17 @@ tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
 toml.workspace = true
 tonic-types.workspace = true
-zirbana-codegen = { workspace = true, features = ["application", "declaration"] }
+zirbana-bindings = { workspace = true, features = ["application", "declaration"] }
 zirbana-docker.workspace = true
-zirbana-image.workspace = true
+zirbana-build.workspace = true
 zirbana-machine.workspace = true
-zirbana-metrics = { workspace = true, features = ["prometheus"] }
-zirbana-plan.workspace = true
+zirbana-telemetry = { workspace = true, features = ["prometheus"] }
+zirbana-placement.workspace = true
 zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
 zirbana-vendors.workspace = true
-zirbana-worker = { workspace = true, features = ["postgres"] }
-zirbana-worker-tests.workspace = true
+zirbana-jobs = { workspace = true, features = ["postgres"] }
+zirbana-jobs-tests.workspace = true
 
 [lints]
 workspace = true
@@ -136,24 +136,24 @@ image-platforms = ["linux/amd64", "linux/arm64"]
 [workspace.dependencies]
 # --- [MEMBERS]
 
-zirbana-codegen = { path = "crates/interface/codegen", default-features = false, version = "=0.0.0" }
-zirbana-deployment = { path = "crates/reconciliation/deployment", version = "=0.0.0" }
+zirbana-bindings = { path = "crates/definition/bindings", default-features = false, version = "=0.0.0" }
+zirbana-deployment = { path = "crates/infrastructure/deployment", version = "=0.0.0" }
 zirbana-docker = { path = "crates/containers/docker", version = "=0.0.0" }
-zirbana-document = { path = "crates/interface/document", version = "=0.0.0" }
-zirbana-files = { path = "crates/hosts/files", version = "=0.0.0" }
-zirbana-image = { path = "crates/containers/image", version = "=0.0.0" }
+zirbana = { path = "crates/definition/project", version = "=0.0.0" }
+zirbana-filesystem = { path = "crates/hosts/filesystem", version = "=0.0.0" }
+zirbana-build = { path = "crates/containers/build", version = "=0.0.0" }
 zirbana-machine = { path = "crates/hosts/machine", version = "=0.0.0" }
-zirbana-metrics = { path = "crates/observation/metrics", version = "=0.0.0" }
-zirbana-plan = { path = "crates/reconciliation/plan", version = "=0.0.0" }
-zirbana-session = { path = "crates/interface/session", version = "=0.0.0" }
+zirbana-telemetry = { path = "crates/observability/telemetry", version = "=0.0.0" }
+zirbana-placement = { path = "crates/infrastructure/placement", version = "=0.0.0" }
+zirbana-leases = { path = "crates/hosts/leases", version = "=0.0.0" }
 zirbana-shares = { path = "crates/reconciliation/shares", version = "=0.0.0" }
 zirbana-ssh = { path = "crates/hosts/ssh", version = "=0.0.0" }
-zirbana-state = { path = "crates/reconciliation/state", version = "=0.0.0" }
-zirbana-supervisor = { path = "crates/hosts/supervisor", version = "=0.0.0" }
+zirbana-state = { path = "crates/infrastructure/state", version = "=0.0.0" }
+zirbana-service-manager = { path = "crates/hosts/service-manager", version = "=0.0.0" }
 zirbana-terminal = { path = "crates/hosts/terminal", version = "=0.0.0" }
 zirbana-vendors = { path = "crates/integrations/vendors", version = "=0.0.0" }
-zirbana-worker = { path = "crates/background-work/worker", version = "=0.0.0" }
-zirbana-worker-tests = { path = "tests/background-work/worker" }
+zirbana-jobs = { path = "crates/messaging/jobs", version = "=0.0.0" }
+zirbana-jobs-tests = { path = "tests/background-work/worker" }
 
 # --- [ERRORS]
 

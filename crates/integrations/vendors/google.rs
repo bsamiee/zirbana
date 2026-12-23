@@ -9,7 +9,7 @@ use google_cloud_sql_v1::client::{SqlFlagsService, SqlInstancesService, SqlTiers
 use tokio::sync::OnceCell;
 
 use crate::account::Provider;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 macro_rules! clients {
     ($($name:ident: $client:ty),+ $(,)?) => {

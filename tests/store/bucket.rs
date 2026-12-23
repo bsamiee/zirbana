@@ -14,13 +14,13 @@ use oci_spec::image::Digest;
 use semver::Version;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
-use zirbana_document::definition::Project;
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::names::Name;
+use zirbana::definition::Project;
+use zirbana::definition::DocumentError;
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::names::Name;
 use zirbana_state::bucket::{ObjectKind, StateKey, Store, object};
 use zirbana_state::environment::{DeploymentIdentity, ClaimStore};
-use zirbana_state::error::StateFailure;
+use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationOutcome};
 use zirbana_state::unit::{Holder, Revision, Scope};
 
@@ -81,7 +81,7 @@ fn a_backup_cannot_target_the_backends_state_bucket() {
 #[test]
 fn a_claim_preserves_its_holder_wire_fields() -> Result<(), Failure> {
     const LOCK: &str = include_str!("../fixtures/store/lock.json");
-    assert_eq!(serde_json::to_value(ann()?)?, zirbana_document::wire::read::<Value>(LOCK.as_bytes())?, "user, host, engine version, command, and start, and no expiry");
+    assert_eq!(serde_json::to_value(ann()?)?, zirbana::wire::read::<Value>(LOCK.as_bytes())?, "user, host, engine version, command, and start, and no expiry");
     Ok(())
 }
 
@@ -111,7 +111,7 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
     let holder = ann()?;
     let contender = Holder { user: "bob".into(), ..holder.clone() };
     let later = include_str!("../fixtures/store/lock.json").trim_end().replace('}', r#","pid":4242}"#);
-    let held: Value = zirbana_document::wire::read(later.as_bytes())?;
+    let held: Value = zirbana::wire::read(later.as_bytes())?;
     let body = json!({"version":"ac6c3f25-36c4-4552-9891-fb5e370291f8", "claim":held, "state":null, "credentials":null, "history":null, "archive":null});
     let peer = tokio::task::spawn_blocking(move || {
         let request = server.recv_timeout(Duration::from_secs(15))?.ok_or_else(|| io::Error::other("S3 peer received no request for the active record"))?;
@@ -149,7 +149,7 @@ async fn releasing_the_claim_cannot_publish_a_refused_state_change() -> Result<(
                 Method::Put => {
                     let tag = stored.get("version").ok_or_else(|| io::Error::other("missing record version"))?.to_string();
                     assert!(request.headers().iter().any(|value| value.field.equiv("If-Match") && value.value.as_str() == tag));
-                    let incoming: Value = zirbana_document::wire::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
+                    let incoming: Value = zirbana::wire::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
                     if !refused && incoming.get("state") != stored.get("state") {
                         refused = true;
                         request.respond(Response::from_string("<Error><Code>AccessDenied</Code></Error>").with_status_code(403))?;
@@ -245,7 +245,7 @@ async fn a_second_claim_finishes_archiving_an_already_published_release() -> Res
                 (Method::Get, CURRENT) => request.respond(Response::from_string(current.to_string()).with_header(tag.clone()))?,
                 (Method::Put, CURRENT) => {
                     assert!(request.headers().iter().any(|value| value.field.equiv("If-Match") && value.value == tag.value), "a mutable object uses its last observed ETag");
-                    current = zirbana_document::wire::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
+                    current = zirbana::wire::read(io::read_to_string(request.as_reader())?.as_bytes()).map_err(io::Error::other)?;
                     writes += 1;
                     tag = header("ETag", &format!("\"{writes}\""))?;
                     request.respond(Response::empty(200).with_header(tag.clone()))?;

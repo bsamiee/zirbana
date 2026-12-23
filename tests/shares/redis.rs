@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_util::codec::Framed;
-use zirbana_shares::error::{Call, ShareFailure};
+use zirbana_shares::errors::{Call, ShareFailure};
 use zirbana_shares::redis::{Change, Server, Users};
 
 const USER: &str = "portfolio_cache";

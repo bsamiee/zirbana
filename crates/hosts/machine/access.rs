@@ -11,7 +11,7 @@ use zirbana_ssh::SshError;
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::Privilege;
 
-use crate::error::MachineError;
+use crate::errors::MachineError;
 
 pub async fn home(connection: &Connection) -> Result<PathBuf, MachineError> {
     let bytes = connection.exec(["sh", "-c", r#"printf '%s' "$HOME""#], &[], Privilege::Login).await?;

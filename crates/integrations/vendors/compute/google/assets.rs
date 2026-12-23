@@ -6,15 +6,15 @@ use google_cloud_compute_v1::model::{Address, AttachedDisk, Disk, Image, Instanc
 use google_cloud_gax::options::RequestOptionsBuilder;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_document::machine::assets::{AddressFamily, DiskSlot};
-use zirbana_document::provider::google::Compute;
+use zirbana::machine::assets::{AddressFamily, DiskSlot};
+use zirbana::provider::google::Compute;
 
 use crate::account::Provider;
 use crate::compute::assets::{Attachment, Change, Details, Identity, Kind, Lookup, Object, Receipt, Resource, gibibytes, resource};
 use crate::compute::google::{self, addresses, storage};
 use crate::compute::lifecycle::OwnedInstance;
 use crate::compute::{ALLOCATION_LABEL, lifecycle};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::google::Session;
 
 pub(in crate::compute) async fn find(credential: Arc<Session>, spec: &Compute, object: Object<'_>, lookup: Lookup<'_>) -> Result<Option<Resource>, VendorsError> {

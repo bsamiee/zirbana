@@ -1,12 +1,12 @@
 use serde::Serialize;
 use uuid::Uuid;
-use zirbana_document::dns::{AzureDnsZone, CloudflareZone, DigitaloceanZone, GoogleDnsZone, Route53Zone, Zone};
-use zirbana_document::identity::ZoneId;
-use zirbana_document::names::VariableName;
+use zirbana::dns::{AzureDnsZone, CloudflareZone, DigitaloceanZone, GoogleDnsZone, Route53Zone, Zone};
+use zirbana::identity::ZoneId;
+use zirbana::names::VariableName;
 
 use crate::account::Accounts;
 use crate::dns::{ChangeId, Observation, aws, azure, cloudflare, digitalocean, google, observe};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [REQUESTS] ------------------------------------------------------------------------
 
@@ -122,7 +122,7 @@ impl PublicZone {
 
     async fn locate(&self, accounts: &Accounts) -> Result<Option<Located>, VendorsError> {
         match self {
-            Self::Cloudflare(zone) => cloudflare::locate(zone, accounts.scope(zone.credential.as_ref()).token(zirbana_document::provider::cloudflare::CREDENTIAL, &zone.id)?).await,
+            Self::Cloudflare(zone) => cloudflare::locate(zone, accounts.scope(zone.credential.as_ref()).token(zirbana::provider::cloudflare::CREDENTIAL, &zone.id)?).await,
             Self::Digitalocean(zone) => digitalocean::locate(zone, accounts.scope(zone.credential.as_ref()).digitalocean(&zone.id)?).await,
             Self::Route53 { id, region, credential } => {
                 let config = accounts.scope(credential.as_ref()).aws(region.as_deref().unwrap_or("us-east-1"), id).await?;
@@ -136,7 +136,7 @@ impl PublicZone {
     async fn create(&self, accounts: &Accounts, operation: Uuid) -> Result<ZoneReceipt, VendorsError> {
         let (zone, change, observation) = match self {
             Self::Cloudflare(zone) => {
-                let (zone, observation) = cloudflare::create(zone, accounts.scope(zone.credential.as_ref()).token(zirbana_document::provider::cloudflare::CREDENTIAL, &zone.id)?).await?;
+                let (zone, observation) = cloudflare::create(zone, accounts.scope(zone.credential.as_ref()).token(zirbana::provider::cloudflare::CREDENTIAL, &zone.id)?).await?;
                 (zone, None, Ok(observation))
             }
             Self::Digitalocean(zone) => {

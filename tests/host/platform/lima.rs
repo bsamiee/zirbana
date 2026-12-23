@@ -15,10 +15,10 @@ use tokio::net::TcpStream;
 use tokio::time;
 use zirbana_docker::endpoint::{self, Reach};
 use zirbana_docker::guest::{carried, file, guest, listing, prepared};
-use zirbana_document::host::Os;
-use zirbana_document::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
-use zirbana_document::local::Docker;
-use zirbana_document::measure::Size;
+use zirbana::host::Os;
+use zirbana::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
+use zirbana::local::Docker;
+use zirbana::measure::Size;
 
 use crate::support::{home, unique};
 

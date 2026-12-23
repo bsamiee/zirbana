@@ -8,10 +8,10 @@ use uuid::Uuid;
 use zirbana_deployment::continuity::{self, Archive, BackupError, Database};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Host, Run};
-use zirbana_document::definition::Document;
-use zirbana_document::names::Name;
+use zirbana::definition::Document;
+use zirbana::names::Name;
 
-use crate::error::CliError;
+use crate::errors::CliError;
 use crate::invocation::{EnvironmentReport, EnvironmentSelection, NamedReport, Outcome};
 use crate::project::Project;
 use crate::report::show;

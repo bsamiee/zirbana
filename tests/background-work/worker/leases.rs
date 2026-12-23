@@ -8,11 +8,11 @@ use std::task::Wake;
 use rstest::rstest;
 use tokio::sync::Notify;
 use tokio::time::{self, Instant};
-use zirbana_worker::error::Fault;
-use zirbana_worker::protocol::Reason::{Shutdown, Timeout};
-use zirbana_worker::protocol::{Answer, Attempts, Call, Cancel, DeadCause, Lease, Outcome, Poll, PositiveDuration, Retry, Send, Stop};
-use zirbana_worker::worker::{Config, MemoryQueue, Worker};
-use zirbana_worker_tests::{Failed, ONE, completed, work};
+use zirbana_jobs::errors::Fault;
+use zirbana_jobs::protocol::Reason::{Shutdown, Timeout};
+use zirbana_jobs::protocol::{Answer, Attempts, Call, Cancel, DeadCause, Lease, Outcome, Poll, PositiveDuration, Retry, Send, Stop};
+use zirbana_jobs::worker::{Config, MemoryQueue, Worker};
+use zirbana_jobs_tests::{Failed, ONE, completed, work};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -24,7 +24,7 @@ async fn answer(worker: &Worker, poll: Poll) -> Result<Answer, Failed> {
 }
 
 #[track_caller]
-fn assert_cancel(answer: Answer, lease: &Lease, reason: zirbana_worker::protocol::Reason) {
+fn assert_cancel(answer: Answer, lease: &Lease, reason: zirbana_jobs::protocol::Reason) {
     assert_matches!(answer, Answer::Cancel(Cancel { lease: reported, reason: why }) if &reported == lease && why == reason, "expected {reason:?} for {lease:?}");
 }
 

@@ -11,10 +11,10 @@ use tracing_subscriber::EnvFilter;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::ignore_broken_pipe;
 use zirbana_deployment::plan::Target;
-use zirbana_document::identity::LOCAL;
-use zirbana_document::names::Name;
+use zirbana::identity::LOCAL;
+use zirbana::names::Name;
 
-use crate::error::{CliError, Operation};
+use crate::errors::{CliError, Operation};
 use crate::project::{Project, service};
 use crate::{access, backup, delivery, deployment, maintenance, mcp, observe, state};
 

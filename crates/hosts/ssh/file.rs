@@ -4,7 +4,7 @@ use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::connection::Connection;
-use crate::error::SshError;
+use crate::errors::SshError;
 use crate::exec::{Privilege, describe};
 
 const ABSENT: u32 = 3;

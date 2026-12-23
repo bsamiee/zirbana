@@ -5,7 +5,7 @@ mod backup;
 mod definition;
 mod delivery;
 mod deployment;
-mod error;
+mod errors;
 mod invocation;
 mod maintenance;
 mod mcp;

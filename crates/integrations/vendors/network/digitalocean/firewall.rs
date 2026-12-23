@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{Account, missing, refuse, selected, unique};
 use crate::account::Provider;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [POLICY] --------------------------------------------------------------------------
 

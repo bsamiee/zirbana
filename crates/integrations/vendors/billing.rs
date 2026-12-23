@@ -8,13 +8,13 @@ use jiff::civil::Date;
 use jiff::{Timestamp, ToSpan};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use zirbana_document::machine::Capacity;
-use zirbana_document::names::VariableName;
+use zirbana::machine::Capacity;
+use zirbana::names::VariableName;
 
 use crate::account::{Accounts, Provider};
 use crate::compute::hostinger::Subscription;
 use crate::digitalocean::Api;
-use crate::error::{VendorsError, aws_error, sdk};
+use crate::errors::{VendorsError, aws_error, sdk};
 use crate::http::collect_pages;
 
 // --- [MODELS] ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ use super::{Instance, Outcome, Receipt};
 use crate::account::{Accounts, Provider};
 use crate::azure::network::{Subnet, VirtualNetwork};
 use crate::azure::{AzureOperation, NETWORK_API, Resource, ResourceManager, Revision, resource};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [NETWORKS] ------------------------------------------------------------------------
 

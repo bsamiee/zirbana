@@ -6,15 +6,15 @@ use jiff::Timestamp;
 use tokio::signal::unix::SignalKind;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::{session, worker};
-use zirbana_document::host::paths::EngineHome;
-use zirbana_document::host::{SYSTEM, Scope};
-use zirbana_document::process::Ready;
-use zirbana_session::endpoint::{detach, stdio_pipes};
-use zirbana_session::server::Readiness;
-use zirbana_supervisor::endpoint::Endpoint;
-use zirbana_supervisor::probe::wait;
+use zirbana::host::paths::EngineHome;
+use zirbana::host::{SYSTEM, Scope};
+use zirbana::process::Ready;
+use zirbana_leases::endpoint::{detach, stdio_pipes};
+use zirbana_leases::server::Readiness;
+use zirbana_service_manager::endpoint::Endpoint;
+use zirbana_service_manager::probe::wait;
 
-use crate::error::{CliError, Operation};
+use crate::errors::{CliError, Operation};
 use crate::project::{Project, blocked, signals};
 
 #[derive(Debug, clap::Subcommand)]

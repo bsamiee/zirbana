@@ -1,14 +1,14 @@
 use itertools::Itertools;
 use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana_document::catalog::Member;
-use zirbana_document::category::Category;
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::host::Os;
-use zirbana_document::identity::{Kind, Owner};
-use zirbana_document::provider::{Form, aws};
-use zirbana_plan::resources::resolved;
-use zirbana_plan::services::Hosting;
+use zirbana::catalog::Member;
+use zirbana::category::Category;
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::host::Os;
+use zirbana::identity::{Kind, Owner};
+use zirbana::provider::{Form, aws};
+use zirbana_placement::resources::resolved;
+use zirbana_placement::services::Hosting;
 
 use super::{Failure, ONE, app, document, planned, realized};
 use crate::document::{assert_refusals, checked, decode, thing};

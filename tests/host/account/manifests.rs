@@ -14,14 +14,14 @@ use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::error::Category;
 use tokio::time::timeout;
-use zirbana_document::error::{Refusal, Subject};
-use zirbana_document::names::VariableName;
-use zirbana_document::registry::{DOCKER_AUTH_CONFIG, Registry};
-use zirbana_document::secret::Secret;
-use zirbana_image::acquisition::{Image, ImageSource, RegistryAuth};
-use zirbana_image::{Call, ImageError};
-use zirbana_image::registry::manifest::Variant;
-use zirbana_image::registry::{self, AuthConfigError};
+use zirbana::errors::{Refusal, Subject};
+use zirbana::names::VariableName;
+use zirbana::registry::{DOCKER_AUTH_CONFIG, Registry};
+use zirbana::secret::Secret;
+use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth};
+use zirbana_build::{Call, ImageError};
+use zirbana_build::registry::manifest::Variant;
+use zirbana_build::registry::{self, AuthConfigError};
 
 use super::{GHCR_PRIVATE, GHCR_REFUSED, HUB_PRIVATE, configured, credential};
 

@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::local::UserName;
-use zirbana_document::machine::{Capacity, Server};
+use zirbana::local::UserName;
+use zirbana::machine::{Capacity, Server};
 
 use crate::account::{Accounts, Provider};
 use crate::capacity::Hardware;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::network::Attachment;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -388,8 +388,8 @@ fn cloud_init(user: &UserName, public_key: &str) -> String {
 
 fn vps_setup<'input>(
     capacity: &Capacity,
-    spec: &zirbana_document::provider::hostinger::Vps,
-    launch: &zirbana_document::provider::hostinger::Launch,
+    spec: &zirbana::provider::hostinger::Vps,
+    launch: &zirbana::provider::hostinger::Launch,
     hostname: &'input str,
     ssh_keys: &'input [&'input str],
 ) -> Result<hostinger::VpsSetup<'input>, VendorsError> {

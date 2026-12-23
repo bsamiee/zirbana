@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_document::host::paths::EngineHome;
-use zirbana_document::host::{Os, Scope};
-use zirbana_supervisor::housekeeping::timer;
-use zirbana_supervisor::jobs::{File, Kind};
+use zirbana::host::paths::EngineHome;
+use zirbana::host::{Os, Scope};
+use zirbana_service_manager::housekeeping::timer;
+use zirbana_service_manager::jobs::{File, Kind};
 
 use super::{local, rendered, sole};
 

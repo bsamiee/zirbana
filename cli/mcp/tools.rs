@@ -23,11 +23,11 @@ use zirbana_deployment::access::{self, Address, LogOptions};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::{bindings, continuity, inspection, metrics, observation, plan, retirement, rollback, rollout};
-use zirbana_document::definition::Document;
-use zirbana_document::delivery::Cron5;
-use zirbana_document::measure::Duration;
-use zirbana_document::names::Name;
-use zirbana_metrics::report::{Filter, View};
+use zirbana::definition::Document;
+use zirbana::delivery::Cron5;
+use zirbana::measure::Duration;
+use zirbana::names::Name;
+use zirbana_telemetry::report::{Filter, View};
 
 use super::process::{Capture, Execution, Output};
 use super::{Outcome, Server};
@@ -35,7 +35,7 @@ use crate::access::LogTime;
 use crate::backup::{ArchiveId, archives, verify};
 use crate::delivery;
 use crate::deployment::{RollbackApplied, Unlocked, report_apply, retirement_selection};
-use crate::error::{CliError, Operation};
+use crate::errors::{CliError, Operation};
 use crate::observe::{AlertRule, Header, ProbeIdentity, cost_failure, history_file, objective, publish, releases, search};
 
 #[derive(Deserialize, JsonSchema)]

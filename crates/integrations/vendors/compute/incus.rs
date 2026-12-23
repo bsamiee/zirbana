@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::{Instance, PowerState};
 use crate::account::Provider;
 use crate::capacity::{Hardware, architecture};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

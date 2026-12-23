@@ -10,11 +10,11 @@ use zirbana_deployment::host::processors;
 use zirbana_deployment::local::Session;
 use zirbana_deployment::rollback::Rollback;
 use zirbana_deployment::{bindings, inspection, plan, retirement, rollback, rollout};
-use zirbana_document::definition::Document;
-use zirbana_document::names::Name;
+use zirbana::definition::Document;
+use zirbana::names::Name;
 use zirbana_state::unit::{Holder, Scope};
 
-use crate::error::CliError;
+use crate::errors::CliError;
 use crate::invocation::{EnvironmentReport, EnvironmentSelection};
 use crate::project::Project;
 use crate::report::{document, json, output, show, show_partial};

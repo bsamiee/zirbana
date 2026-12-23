@@ -1,0 +1,48 @@
+[package]
+name = "zirbana-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deployment records, claims and operation history in files and S3-compatible storage"
+keywords = ["state", "reconciliation", "storage"]
+categories = ["data-structures", "asynchronous"]
+
+[lib]
+path    = "lib.rs"
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[dependencies]
+age.workspace = true
+aws-sdk-s3 = { workspace = true, features = ["http-1x"] }
+derive_more = { workspace = true, features = ["display"] }
+fs-err = { workspace = true, features = ["tokio"] }
+gix-hash.workspace = true
+hex.workspace = true
+hmac-sha256.workspace = true
+http.workspace = true
+ipnet = { workspace = true, features = ["serde"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+oci-spec.workspace = true
+rand = { workspace = true, features = ["sys_rng"] }
+rustix = { workspace = true, features = ["net"] }
+secrecy = { workspace = true, features = ["serde"] }
+semver = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_path_to_error.workspace = true
+serde_with = { workspace = true, features = ["base64"] }
+strum.workspace = true
+sysexits.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v4", "v8", "serde"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+zirbana.workspace = true
+zirbana-filesystem.workspace = true
+
+[lints]
+workspace = true

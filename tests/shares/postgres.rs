@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 use rstest::rstest;
 use serde_json::json;
-use zirbana_document::catalog::postgres::{Extension, SchemaRisk, Setting};
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::identity::{Id, Kind, Owner};
-use zirbana_shares::error::ShareFailure;
+use zirbana::catalog::postgres::{Extension, SchemaRisk, Setting};
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::identity::{Id, Kind, Owner};
+use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::postgres::configuration::{Changes, ServerSettings};
 use zirbana_shares::postgres::extensions::ExtensionChange;
 use zirbana_shares::postgres::structure::{Catalog, Declaration, SchemaHazard, SchemaPlan, Structure, read};
@@ -76,14 +76,14 @@ fn approval_changes_affect_the_plan_but_only_sql_changes_the_content_receipt() -
     let declaration = |risks| Declaration { files: &sql, allow: risks };
     let empty = BTreeSet::new();
     let allowed = BTreeSet::from([SchemaRisk::DropType, SchemaRisk::DropColumn]);
-    let parsed = zirbana_document::wire::read::<zirbana_document::catalog::postgres::Structure>(
+    let parsed = zirbana::wire::read::<zirbana::catalog::postgres::Structure>(
         br#"{"folder":"sql","allow":["drop-column","drop-type","drop-column"]}"#,
     )?;
     assert_eq!(parsed.allow, allowed);
     assert_eq!(declaration(&empty).digest(), declaration(&allowed).digest());
     assert_ne!(declaration(&empty).input_digest(), declaration(&allowed).input_digest());
     assert_eq!(declaration(&allowed).input_digest(), declaration(&parsed.allow).input_digest());
-    let invalid = zirbana_document::wire::read::<zirbana_document::catalog::postgres::Structure>(br#"{"folder":"sql","allow":["drop-table","replace"]}"#);
+    let invalid = zirbana::wire::read::<zirbana::catalog::postgres::Structure>(br#"{"folder":"sql","allow":["drop-table","replace"]}"#);
     assert_matches!(invalid, Err(error) if error.path().to_string() == "allow[1]" && error.inner().to_string().contains("replace"));
     Ok(())
 }

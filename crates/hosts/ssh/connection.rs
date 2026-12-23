@@ -23,7 +23,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::error::{SshError, transport_loss};
+use crate::errors::{SshError, transport_loss};
 use crate::forward::{Routes, Target};
 
 #[derive(Clone)]

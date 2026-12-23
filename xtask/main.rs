@@ -11,14 +11,14 @@ use clap::{Parser, Subcommand};
 use secrecy::SecretString;
 use semver::Version;
 use sysexits::ExitCode;
-use zirbana_document::registry::DOCKER_AUTH_CONFIG;
+use zirbana::registry::DOCKER_AUTH_CONFIG;
 
 mod artifacts;
 mod catalog;
-mod error;
+mod errors;
 mod workspace;
 
-use crate::error::Failure;
+use crate::errors::Failure;
 
 #[derive(Debug, Parser)]
 #[command(about = "Generate declaration packages and update image catalogs")]

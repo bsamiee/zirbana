@@ -7,18 +7,18 @@ use jiff::tz::TimeZone;
 use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_document::host::{Os, Scope};
-use zirbana_document::local::CommandLine;
-use zirbana_supervisor::endpoint::Endpoint;
-use zirbana_supervisor::SupervisorError;
-use zirbana_supervisor::jobs::{File, JobKey, Kind, Status};
-use zirbana_supervisor::schedule::{Schedule, ScheduledJob, TimerStatus, status};
+use zirbana::host::{Os, Scope};
+use zirbana::local::CommandLine;
+use zirbana_service_manager::endpoint::Endpoint;
+use zirbana_service_manager::SupervisorError;
+use zirbana_service_manager::jobs::{File, JobKey, Kind, Status};
+use zirbana_service_manager::schedule::{Schedule, ScheduledJob, TimerStatus, status};
 
 use super::home;
 use super::ssh::with_host;
 use super::systemd::sections;
 
-fn command() -> Result<CommandLine, zirbana_document::error::Refusal> { Ok(CommandLine { program: "/opt/bin/export".parse()?, arguments: ["--region", "west %2"].map(str::to_owned).into() }) }
+fn command() -> Result<CommandLine, zirbana::errors::Refusal> { Ok(CommandLine { program: "/opt/bin/export".parse()?, arguments: ["--region", "west %2"].map(str::to_owned).into() }) }
 
 fn linux(job: &ScheduledJob<'_>, folder: &str) -> Result<(String, String), Box<dyn core::error::Error>> {
     let written = job.files(Os::Linux, home(Os::Linux))?;

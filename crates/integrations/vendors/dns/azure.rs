@@ -7,13 +7,13 @@ use hickory_resolver::proto::rr::rdata::{MX, NS, PTR, SRV, TXT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_document::dns::AzureDnsZone;
+use zirbana::dns::AzureDnsZone;
 
 use super::records::{Entry, Live, caa, caa_text, read_set, relevant, sequence, supported};
 use super::zones::Located;
 use super::{Authority, ChangeId, Concurrency, Edit, Name, Observation, RData, RecordKey, RecordType, Ttl, Visibility, absolute, confirmed, failed, observed, relative};
 use crate::azure::{Page, Resource, ResourceManager, Revision};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,22 +159,22 @@ pub(super) async fn locate_azure(zone: &AzureDnsZone, manager: &ResourceManager)
             let observation = azure_observation(zone, &endpoint, &found)?;
             let () = (observation.visibility == Some(Visibility::Public)).then_some(()).ok_or_else(|| VendorsError::OccupiedZone(zone.id.clone()))?;
             let operation = found.tag("operation").and_then(|value| value.parse().ok());
-            Ok(Located { zone: zirbana_document::dns::Zone::Azure(zone.clone()), observation, operation })
+            Ok(Located { zone: zirbana::dns::Zone::Azure(zone.clone()), observation, operation })
         })
         .transpose()
 }
 
-pub(super) async fn create_azure(zone: &AzureDnsZone, manager: &ResourceManager, operation: Uuid) -> Result<(zirbana_document::dns::Zone, Observation), VendorsError> {
+pub(super) async fn create_azure(zone: &AzureDnsZone, manager: &ResourceManager, operation: Uuid) -> Result<(zirbana::dns::Zone, Observation), VendorsError> {
     let endpoint = azure_endpoint(zone)?;
     let body = json!({ "location": "global", "tags": { "operation": operation }, "properties": { "zoneType": "Public" } });
     let response = manager.mutate("create the public DNS zone", Method::Put, &endpoint, Some(Revision::New), Some(operation), Some(&body)).await.map_err(|source| match source.status() {
         Some(reqwest::StatusCode::PRECONDITION_FAILED) => VendorsError::OccupiedZone(zone.id.clone()),
         _ => source,
     })?;
-    let found = zirbana_document::wire::read::<Resource<Zone>>(response.body().as_ref()).map_err(|source| super::records::failed("decode the created Azure DNS zone", source).unconfirmed())?;
+    let found = zirbana::wire::read::<Resource<Zone>>(response.body().as_ref()).map_err(|source| super::records::failed("decode the created Azure DNS zone", source).unconfirmed())?;
     let observation = azure_observation(zone, &endpoint, &found).map_err(VendorsError::unconfirmed)?;
     match observation.visibility {
-        Some(Visibility::Public) => Ok((zirbana_document::dns::Zone::Azure(zone.clone()), observation)),
+        Some(Visibility::Public) => Ok((zirbana::dns::Zone::Azure(zone.clone()), observation)),
         Some(Visibility::Private) => Err(VendorsError::OccupiedZone(zone.id.clone()).unconfirmed()),
         None => Err(VendorsError::Unreported { provider: PROVIDER, zone: zone.id.clone(), field: "public zone type" }.unconfirmed()),
     }
@@ -360,7 +360,7 @@ impl super::Driver for Azure {
             })?;
             let etag = response.headers().get_optional_str(&ETAG).filter(|etag| !etag.is_empty()).map(str::to_owned).or_else(|| match method {
                 Method::Delete => prior,
-                _ => zirbana_document::wire::read::<Resource<RecordSet>>(response.body().as_ref()).ok()?.etag,
+                _ => zirbana::wire::read::<Resource<RecordSet>>(response.body().as_ref()).ok()?.etag,
             });
             Ok([ChangeId::Azure { resource: endpoint.path().to_owned(), etag }])
         })

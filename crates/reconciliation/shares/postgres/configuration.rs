@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgBindIterExt;
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
-use zirbana_document::catalog::postgres::installation::Installation;
-use zirbana_document::catalog::postgres::{EngineRole, Setting, engine_role, setting_names};
+use zirbana::catalog::postgres::installation::Installation;
+use zirbana::catalog::postgres::{EngineRole, Setting, engine_role, setting_names};
 
 use super::IDLE;
 use super::server::{SUPERUSER, issued, refused};
-use crate::error::ShareFailure;
+use crate::errors::ShareFailure;
 
 pub(super) const PENDING_SETTINGS: &str = "|settings";
 
@@ -293,7 +293,7 @@ pub struct Changes {
 
 impl ServerSettings {
     pub fn read(answer: &[u8]) -> Result<Self, ShareFailure> {
-        zirbana_document::wire::read(answer).map_err(|source| ShareFailure::Undecoded { call: crate::error::Call::Postgres { role: SUPERUSER.to_owned(), database: SUPERUSER.to_owned() }, source })
+        zirbana::wire::read(answer).map_err(|source| ShareFailure::Undecoded { call: crate::errors::Call::Postgres { role: SUPERUSER.to_owned(), database: SUPERUSER.to_owned() }, source })
     }
 
     pub async fn observe(connection: &mut PgConnection) -> Result<Self, ShareFailure> {

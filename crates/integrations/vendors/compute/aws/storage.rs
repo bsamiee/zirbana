@@ -17,11 +17,11 @@ use aws_sdk_ec2::types::{
 use aws_types::request_id::RequestId;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_document::machine::StorageDisposition;
+use zirbana::machine::StorageDisposition;
 
 use crate::account::Provider;
 use crate::compute::ALLOCATION_LABEL;
-use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
+use crate::errors::{VendorsError, aws_error, aws_mutation, sdk};
 
 // --- [VOLUMES] -------------------------------------------------------------------------
 

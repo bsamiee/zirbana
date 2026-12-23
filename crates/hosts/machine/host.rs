@@ -12,7 +12,7 @@ use serde_with::{DurationMicroSeconds, SerializeDisplay};
 use uuid::Uuid;
 use zirbana_ssh::connection::Connection;
 
-use crate::error::{Evidence, MachineError};
+use crate::errors::{Evidence, MachineError};
 use crate::probe;
 
 // --- [HOST] ----------------------------------------------------------------------------

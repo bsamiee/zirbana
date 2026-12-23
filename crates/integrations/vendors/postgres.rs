@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana_document::provider::Form;
+use zirbana::provider::Form;
 
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

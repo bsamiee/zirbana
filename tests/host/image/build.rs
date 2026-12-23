@@ -13,10 +13,10 @@ use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_docker::command::Temporary;
 use zirbana_docker::endpoint::{Store, observe_daemon};
-use zirbana_image::ImageError;
-use zirbana_image::recipe::{Build, Dockerfile};
-use zirbana_image::snapshot::{Snapshot, WorkingTree};
-use zirbana_image::solve::{App, build, solve};
+use zirbana_build::ImageError;
+use zirbana_build::recipe::{Build, Dockerfile};
+use zirbana_build::snapshot::{Snapshot, WorkingTree};
+use zirbana_build::solve::{App, build, solve};
 
 use crate::image::bases::Trial;
 use crate::image::{commit, git, git_tree};

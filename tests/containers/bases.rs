@@ -12,13 +12,13 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Platform};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_document::application::source::{Base, Crate, Dotnet, Package};
-use zirbana_document::error::Refusal;
-use zirbana_document::names::{Folder, Key};
-use zirbana_image::closure::dotnet::RollForward;
-use zirbana_image::closure::{self, Closure, Evaluation, Images, Input, PackageManagerField, Tool};
-use zirbana_image::ImageError;
-use zirbana_image::recipe::{Build, Dockerfile};
+use zirbana::application::source::{Base, Crate, Dotnet, Package};
+use zirbana::errors::Refusal;
+use zirbana::names::{Folder, Key};
+use zirbana_build::closure::dotnet::RollForward;
+use zirbana_build::closure::{self, Closure, Evaluation, Images, Input, PackageManagerField, Tool};
+use zirbana_build::ImageError;
+use zirbana_build::recipe::{Build, Dockerfile};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

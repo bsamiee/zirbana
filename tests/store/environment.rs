@@ -13,12 +13,12 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana_document::error::Refusal;
-use zirbana_document::identity::{Id, Kind};
-use zirbana_document::names::Name;
-use zirbana_document::wire::read;
+use zirbana::errors::Refusal;
+use zirbana::identity::{Id, Kind};
+use zirbana::names::Name;
+use zirbana::wire::read;
 use zirbana_state::environment::{DeploymentIdentity, ClaimStore};
-use zirbana_state::error::{JournalConflict, StateFailure, StateLocation};
+use zirbana_state::errors::{JournalConflict, StateFailure, StateLocation};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::{Holder, Revision};
 

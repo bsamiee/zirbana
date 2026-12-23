@@ -17,8 +17,8 @@ use tokio::runtime::Builder;
 use zirbana_docker::container::wanted;
 use zirbana_docker::endpoint::Gateway;
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
-use zirbana_document::host::Os;
-use zirbana_image::acquisition::{Image, select_acquisitions};
+use zirbana::host::Os;
+use zirbana_build::acquisition::{Image, select_acquisitions};
 
 use super::{BRIDGE, DIGEST, Failure, IMAGE, NOW, PROJECT, SEARCH, owned, row, search, tools};
 

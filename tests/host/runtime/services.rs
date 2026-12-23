@@ -34,21 +34,21 @@ use zirbana_docker::DockerError;
 use zirbana_docker::project::{Label, Project, name, project};
 use zirbana_docker::readiness::ready;
 use zirbana_docker::rollout::{changed, observe_project};
-use zirbana_document::catalog::redis::client_auth;
-use zirbana_document::catalog::seaweedfs::REGION;
-use zirbana_document::catalog::traefik::{FRONTS, USER};
-use zirbana_document::catalog::{Member, Routing, ServiceMode, Upload, form, instance, interface, ports};
-use zirbana_document::category::Category;
-use zirbana_document::measure::Days;
-use zirbana_document::names::Name;
-use zirbana_document::process::Ready;
-use zirbana_document::secret::Generated;
-use zirbana_image::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_shares::error::{Call, ShareFailure};
+use zirbana::catalog::redis::client_auth;
+use zirbana::catalog::seaweedfs::REGION;
+use zirbana::catalog::traefik::{FRONTS, USER};
+use zirbana::catalog::{Member, Routing, ServiceMode, Upload, form, instance, interface, ports};
+use zirbana::category::Category;
+use zirbana::measure::Days;
+use zirbana::names::Name;
+use zirbana::process::Ready;
+use zirbana::secret::Generated;
+use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
+use zirbana_shares::errors::{Call, ShareFailure};
 use zirbana_shares::redis::Server;
 use zirbana_shares::seaweedfs::BucketPolicy;
 use zirbana_shares::traefik::fronted;
-use zirbana_state::error::StateFailure;
+use zirbana_state::errors::StateFailure;
 use zirbana_state::file::update;
 use zirbana_state::record::{CredentialKind, CredentialRequest, Instance, assign_ports, draw_credentials, draw_secrets};
 
@@ -75,7 +75,7 @@ impl Case<'_> {
         let front = matches!(interface(*category).routing, Routing::Proxied)
             .then(|| interface(Category::ReverseProxy).instance.ok_or_else(|| io::Error::other("the catalog has no reverse proxy instance")))
             .transpose()?
-            .map(|(kind, member)| (zirbana_document::catalog::instance(kind), kind, member));
+            .map(|(kind, member)| (zirbana::catalog::instance(kind), kind, member));
         let forms = iter::chain([(instance.clone(), *category, *member)], front)
             .map(|(instance, kind, member)| {
                 let settings = form(kind, member).ok_or_else(|| io::Error::other(format!("the catalog gives {member} no {kind} machine form")))?;

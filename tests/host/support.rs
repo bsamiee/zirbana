@@ -22,23 +22,23 @@ use tokio::time;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::DockerError;
 #[cfg(target_os = "macos")]
-use zirbana_document::definition::{Project, Schema};
+use zirbana::definition::{Project, Schema};
 #[cfg(target_os = "macos")]
-use zirbana_document::definition::DocumentError;
+use zirbana::definition::DocumentError;
 #[cfg(target_os = "macos")]
-use zirbana_document::host::{Os, Scope};
+use zirbana::host::{Os, Scope};
 #[cfg(target_os = "macos")]
-use zirbana_document::local::Daemon;
+use zirbana::local::Daemon;
 #[cfg(target_os = "macos")]
-use zirbana_document::process::{Keep, Restart, Start};
+use zirbana::process::{Keep, Restart, Start};
 #[cfg(target_os = "macos")]
-use zirbana_plan::resources::resolved;
-use zirbana_session::SessionError;
-use zirbana_session::server::wait_ready;
+use zirbana_placement::resources::resolved;
+use zirbana_leases::SessionError;
+use zirbana_leases::server::wait_ready;
 #[cfg(target_os = "macos")]
-use zirbana_supervisor::endpoint::Endpoint;
+use zirbana_service_manager::endpoint::Endpoint;
 #[cfg(target_os = "macos")]
-use zirbana_supervisor::jobs::{Status, status};
+use zirbana_service_manager::jobs::{Status, status};
 
 pub(crate) mod cleanup;
 pub(crate) mod container;

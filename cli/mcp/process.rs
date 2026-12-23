@@ -13,8 +13,8 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use zirbana_deployment::Cancel;
 use zirbana_deployment::host::{Host, STARTED};
-use zirbana_document::process::Stop;
-use zirbana_document::wire::read;
+use zirbana::process::Stop;
+use zirbana::wire::read;
 use zirbana_terminal::process::{CapturedExit, Group};
 
 #[derive(Debug, Serialize, JsonSchema)]

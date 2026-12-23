@@ -10,9 +10,9 @@ use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, Client, Cmd, ErrorKind, IntoConnectionInfo, RedisConnectionInfo, RedisError, ToRedisArgs, Value};
 use secrecy::{ExposeSecret, SecretString};
 use validated::Validated;
-use zirbana_document::catalog::redis::acl_password_hash;
+use zirbana::catalog::redis::acl_password_hash;
 
-use crate::error::{Call, ShareFailure};
+use crate::errors::{Call, ShareFailure};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

@@ -17,7 +17,7 @@ use super::{Instance, PowerState};
 use crate::account::Provider;
 use crate::capacity::Hardware;
 use crate::capacity::hostinger::{DataCenter, Plan};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::http::{client, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------

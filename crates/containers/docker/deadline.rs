@@ -16,16 +16,16 @@ use nonempty_collections::NEVec;
 use serde::de::IgnoredAny;
 use tokio::task;
 use validated::Validated;
-use zirbana_document::host::paths::{EngineHome, Location};
-use zirbana_document::identity::{Id, Kind};
-use zirbana_document::local::Logs;
-use zirbana_document::process::Lifetime;
-use zirbana_document::wire::read;
+use zirbana::host::paths::{EngineHome, Location};
+use zirbana::identity::{Id, Kind};
+use zirbana::local::Logs;
+use zirbana::process::Lifetime;
+use zirbana::wire::read;
 
 use crate::command::{ExecLimits, Temporary};
 use crate::container::{log_config, unchecked};
 use crate::endpoint::Docker;
-use crate::error::DockerError;
+use crate::errors::DockerError;
 use crate::project::{Label, Project, labelled, labels};
 use crate::rollout::{gone, identified, inspect_container};
 
@@ -68,9 +68,9 @@ where S: BuildHasher {
     record.map(|held| held.deadline).or_else(|| labelled(labels, Label::Deadline)?.parse().ok())
 }
 
-fn timed<S>(labels: Option<&HashMap<String, String, S>>) -> Result<Option<zirbana_document::measure::Duration>, DockerError>
+fn timed<S>(labels: Option<&HashMap<String, String, S>>) -> Result<Option<zirbana::measure::Duration>, DockerError>
 where S: BuildHasher {
-    let time = labelled(labels, Label::Time).map(str::parse::<zirbana_document::measure::Duration>);
+    let time = labelled(labels, Label::Time).map(str::parse::<zirbana::measure::Duration>);
     time.transpose().map_err(|refusal| DockerError::Time(Box::new(refusal)))
 }
 
@@ -98,7 +98,7 @@ pub async fn held(file: &Path) -> Result<Option<Record>, DockerError> {
 
 pub(crate) async fn stored(file: PathBuf, record: &Record) -> Result<(), DockerError> {
     let bytes = serde_json::to_vec(record)?;
-    let wrote = task::spawn_blocking(move || zirbana_files::replace(&file, 0o600, bytes.as_slice())).await;
+    let wrote = task::spawn_blocking(move || zirbana_filesystem::replace(&file, 0o600, bytes.as_slice())).await;
     Ok(wrote.map_err(io::Error::from)??)
 }
 

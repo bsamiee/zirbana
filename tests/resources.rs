@@ -14,18 +14,18 @@ use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_codegen::application::{CSharpNamespace, Target};
-use zirbana_codegen::application::ProjectError;
-use zirbana_document::application::App;
-use zirbana_document::definition::{Project, Schema};
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::Refusal;
-use zirbana_document::host::SYSTEM;
-use zirbana_document::identity::ProcessReference;
-use zirbana_document::names::Name;
-use zirbana_plan::connection::{Access, Bindings};
-use zirbana_plan::PlanError;
-use zirbana_plan::resources::resolved;
+use zirbana_bindings::application::{CSharpNamespace, Target};
+use zirbana_bindings::application::ProjectError;
+use zirbana::application::App;
+use zirbana::definition::{Project, Schema};
+use zirbana::definition::DocumentError;
+use zirbana::errors::Refusal;
+use zirbana::host::SYSTEM;
+use zirbana::identity::ProcessReference;
+use zirbana::names::Name;
+use zirbana_placement::connection::{Access, Bindings};
+use zirbana_placement::PlanError;
+use zirbana_placement::resources::resolved;
 
 #[derive(Debug, Clone, Copy)]
 enum Language {
@@ -345,7 +345,7 @@ fn dotnet(project: &Path) -> Result<PathBuf, Failure> {
 fn app_reads_distinct_needs_and_refreshes_values_without_changing_the_previous_result(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, variables(&[("ZIRBANA_LOG_LEVEL", Some(""))]), read)?;
     assert_eq!(
-        zirbana_document::wire::read::<Value>(found.as_bytes())?,
+        zirbana::wire::read::<Value>(found.as_bytes())?,
         json!([6380, 1, 65535, true, false, false, "postgres", "standby", "portfolio_jobs", "uploads", "receiver", ""]), "{language:?}",
     );
     Ok(())
@@ -456,7 +456,7 @@ fn fixture_requests_preserve_the_wire_and_rebase_sql_to_the_definition_root(#[ca
         { "postgres": { "extensions": ["vector"], "structure": { "folder": "apps/portfolio/sql", "allow": ["drop-column"] } } },
         { "bucket": { "public": true, "expire": "30d", "lock": true } },
     ]);
-    assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, want, "{language:?}: requests from the application's fixture API");
+    assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, want, "{language:?}: requests from the application's fixture API");
     Ok(())
 }
 
@@ -506,7 +506,7 @@ fn app_process_connections_use_observed_addresses_or_the_declared_peer_without_a
         .connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, socket)]))
         .map_err(Failure::Connections)?;
     let found = ran(language, app, values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())), read)?;
-    assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, json!([
+    assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, json!([
         ["2001:db8::25", 9188, "http://[2001:db8::25]:9188/"],
         ["catalog.health", 8299, "http://catalog.health:8299/"], []
     ]), "{language:?}");
@@ -628,7 +628,7 @@ fn python_reads_the_identity_capabilities_of_each_app() -> Result<(), Failure> {
             _ => (name, value),
         });
         let found = ran(Language::Python, &stated(IDENTITY, app)?, values, read)?;
-        assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, json!(["https://auth.example.com", "301", true, client, callback, confidential]), "{app}");
+        assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, json!(["https://auth.example.com", "301", true, client, callback, confidential]), "{app}");
     }
     Ok(())
 }
@@ -724,7 +724,7 @@ fn a_fixture_reads_its_own_bucket_properties_alongside_the_running_app(#[case] l
         ("SECRET_ACCESS_KEY", "fixture-value"), ("TLS", "true"), ("FORCE_PATH_STYLE", "false"), ("REQUEST_CHECKSUM_CALCULATION", "WHEN_SUPPORTED"),
     ];
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, VARIABLES.into_iter().chain(fixture), read)?;
-    assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, json!([
+    assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, json!([
         "fixture-files", "https://fixture-storage:8333", false, "WHEN_SUPPORTED", true, "portfolio-files"
     ]), "{language:?}");
     Ok(())
@@ -764,6 +764,6 @@ fn csharp_connection_settings_preserve_each_endpoints_address_and_session_semant
             "options": "-c statement_timeout=500", "application name": "reports+jobs=\"night\"", "channel binding": "require" },
         { "host": "127.0.0.1", "port": "5432", "username": "local", "database": "portfolio", "ssl mode": "Disable" }
     ]);
-    assert_eq!(zirbana_document::wire::read::<Value>(found.as_bytes())?, want);
+    assert_eq!(zirbana::wire::read::<Value>(found.as_bytes())?, want);
     Ok(())
 }

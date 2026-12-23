@@ -5,10 +5,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;
-use zirbana_document::error::{Refusal, Rule};
-use zirbana_document::identity::{Id, Kind};
-use zirbana_document::names::{Folder, Key, Name, VariableName};
-use zirbana_document::process::{Probe, Ready};
+use zirbana::errors::{Refusal, Rule};
+use zirbana::identity::{Id, Kind};
+use zirbana::names::{Folder, Key, Name, VariableName};
+use zirbana::process::{Probe, Ready};
 
 // --- [IDENTITIES] ----------------------------------------------------------------------
 

@@ -8,12 +8,12 @@ use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_with::{DefaultOnError, serde_as};
-use zirbana_document::provider::hostinger::Vps;
+use zirbana::provider::hostinger::Vps;
 
 use crate::account::Provider;
 use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, PriceScope, Storage};
 use crate::compute::hostinger::VpsClient;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

@@ -10,13 +10,13 @@ use oci_spec::image::Arch;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::local::UserName;
+use zirbana::local::UserName;
 
 use super::{DropletLaunch, Instance, PowerState, cloud_init};
 use crate::account::Provider;
 use crate::capacity::Hardware;
 use crate::digitalocean::{Api, missing};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 const PROVIDER: Provider = Provider::Digitalocean;
 

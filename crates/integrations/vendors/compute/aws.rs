@@ -16,13 +16,13 @@ use ipnet::Ipv6Net;
 use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::machine::StorageDisposition;
-use zirbana_document::provider::aws::{Ec2, Launch};
+use zirbana::machine::StorageDisposition;
+use zirbana::provider::aws::{Ec2, Launch};
 
 use super::{ALLOCATION_LABEL, Instance, PowerState, cloud_init};
 use crate::account::Provider;
 use crate::capacity::{Hardware, aws};
-use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
+use crate::errors::{VendorsError, aws_error, aws_mutation, sdk};
 
 mod addresses;
 pub(super) mod assets;

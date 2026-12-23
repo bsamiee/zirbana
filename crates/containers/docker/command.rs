@@ -15,7 +15,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
 
 use crate::endpoint::Docker;
-use crate::error::{At, DockerError};
+use crate::errors::{At, DockerError};
 use crate::rollout::{discarded, warned};
 
 // --- [EXECUTION] -----------------------------------------------------------------------

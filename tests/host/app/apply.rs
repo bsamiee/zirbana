@@ -7,8 +7,8 @@ use serde_json::json;
 use zirbana_deployment::DriverError;
 use zirbana_docker::{DockerError, Unready};
 use zirbana_docker::rollout::Change;
-use zirbana_image::acquisition::{Image, ImageSource, acquire};
-use zirbana_image::ImageError;
+use zirbana_build::acquisition::{Image, ImageSource, acquire};
+use zirbana_build::ImageError;
 
 use super::fixture::{BASE, id, native, running, trial};
 use crate::support::removed;

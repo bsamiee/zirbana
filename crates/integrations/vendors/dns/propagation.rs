@@ -18,7 +18,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::dns::records::{absolute_data, failed};
 use crate::dns::{Authority, BoundZone, Name, Observation, RData, RecordSet, RecordType, Visibility, absolute};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [EVIDENCE] ------------------------------------------------------------------------
 

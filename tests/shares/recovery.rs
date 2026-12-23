@@ -2,7 +2,7 @@ use core::assert_matches;
 
 use rstest::rstest;
 use serde_json::Value;
-use zirbana_shares::error::{RelationRows, ShareFailure};
+use zirbana_shares::errors::{RelationRows, ShareFailure};
 use zirbana_shares::postgres::recovery::Restored;
 
 const LEGACY: &[u8] = br#"[7,11]

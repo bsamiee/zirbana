@@ -16,12 +16,12 @@ use zirbana_deployment::DriverError;
 use zirbana_deployment::shares::{self, SharePlan, ShareRequests};
 use zirbana_docker::DockerError;
 use zirbana_docker::project::project;
-use zirbana_document::catalog::postgres::{Extension, SchemaRisk, Setting};
-use zirbana_document::error::Subject;
-use zirbana_document::identity::Owner;
-use zirbana_document::names::Name;
-use zirbana_document::secret::Generated;
-use zirbana_shares::error::ShareFailure;
+use zirbana::catalog::postgres::{Extension, SchemaRisk, Setting};
+use zirbana::errors::Subject;
+use zirbana::identity::Owner;
+use zirbana::names::Name;
+use zirbana::secret::Generated;
+use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::postgres::structure::{Declaration, Structure, read};
 use zirbana_shares::postgres::{Change, Desired, Plan, Target};
 use zirbana_state::record::{CredentialKind, Instance};
@@ -46,7 +46,7 @@ struct Share {
 }
 
 impl Share {
-    fn new(app: &str, spelling: &'static str) -> Result<Self, zirbana_document::error::Refusal> {
+    fn new(app: &str, spelling: &'static str) -> Result<Self, zirbana::errors::Refusal> {
         Ok(Self {
             owner: Owner::App { app: format!("app:{app}").parse()?, key: "db".parse()? },
             spelling,
@@ -329,7 +329,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
     let repaired = Share { folder: Some(BTreeMap::from([half])), ..broken.clone() };
     if let Some(record) = env::var_os(CHILD_RECORD) {
         let record = record.into_string().map_err(|_| io::Error::other("invalid UTF-8 in database test input"))?;
-        let (backend, held) = zirbana_document::wire::read::<(Name, Instance)>(record.as_bytes())?;
+        let (backend, held) = zirbana::wire::read::<(Name, Instance)>(record.as_bytes())?;
         let (docker, local) = (local_docker().await?, project(&backend, &Name::try_new("local")?));
         let plan = shares::plan(ShareRequests::Postgres(vec![repaired.desired()]), &docker, &local, &Name::try_new("postgres")?, &held, NonZero::<usize>::MIN).await;
         match env::var_os("PGOPTIONS") {

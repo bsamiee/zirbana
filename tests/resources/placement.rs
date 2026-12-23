@@ -5,12 +5,12 @@ use std::process::Command;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_codegen::Artifact;
-use zirbana_codegen::application::{Toolchain, Workspace};
-use zirbana_codegen::application::ProjectError;
-use zirbana_codegen::error::ToolFailure;
-use zirbana_document::application::App;
-use zirbana_document::application::source::Source;
+use zirbana_bindings::Artifact;
+use zirbana_bindings::application::{Toolchain, Workspace};
+use zirbana_bindings::application::ProjectError;
+use zirbana_bindings::errors::ToolFailure;
+use zirbana::application::App;
+use zirbana::application::source::Source;
 
 use super::{DOTNET_FRAMEWORK, Failure, PORTFOLIO, ROOT, dotnet, stated, write_csproj};
 

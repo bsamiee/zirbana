@@ -18,16 +18,16 @@ use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::report::Plan;
 use zirbana_deployment::rollout::{Applied, Promotion};
-use zirbana_document::delivery::Cron5;
-use zirbana_document::measure::Duration;
-use zirbana_document::names::Name;
-use zirbana_document::wire::read;
+use zirbana::delivery::Cron5;
+use zirbana::measure::Duration;
+use zirbana::names::Name;
+use zirbana::wire::read;
 use zirbana_state::journal::ReleaseSource;
 use zirbana_terminal::process::Group;
 
 use crate::definition::{Declaration, Language};
 use crate::deployment::{ApplicationReport, report_apply};
-use crate::error::{CliError, DefinitionError, DeliveryFailure, Found, Operation};
+use crate::errors::{CliError, DefinitionError, DeliveryFailure, Found, Operation};
 use crate::project::{Project, blocked, load};
 use crate::report::{json, show};
 
@@ -144,7 +144,7 @@ pub(crate) async fn reconcile(
     } else { Some(load(run, host, within).await) };
     match loaded {
         Some(Ok(written)) => match written.project.into_document().delivery {
-            Some(zirbana_document::delivery::Delivery::GitHub(config)) => {
+            Some(zirbana::delivery::Delivery::GitHub(config)) => {
                 settings.environment = settings.environment.or_else(|| Some(config.production.name().clone()));
                 settings.repository = settings.repository.or_else(|| config.repository.map(|repository| repository.to_string()));
                 settings.branch = settings.branch.or(config.branch);
@@ -416,8 +416,8 @@ async fn dependencies(root: &Path, host: &Host, program: &'static str, args: &[&
         .args(args)
         .env("PATH", &host.path)
         .env_remove(TOKEN)
-        .env_remove(zirbana_document::provider::doppler::TOKEN)
-        .env_remove(zirbana_document::registry::DOCKER_AUTH_CONFIG)
+        .env_remove(zirbana::provider::doppler::TOKEN)
+        .env_remove(zirbana::registry::DOCKER_AUTH_CONFIG)
         .stdin(Stdio::null())
         .stdout(std::io::stderr());
     python.into_iter().for_each(|directory| {

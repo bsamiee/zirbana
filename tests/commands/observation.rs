@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use zirbana_deployment::observation::retention;
-use zirbana_metrics::history::History;
-use zirbana_metrics::otlp::Batch;
+use zirbana_telemetry::history::History;
+use zirbana_telemetry::otlp::Batch;
 
 use super::{Process, engine};
 
@@ -28,7 +28,7 @@ async fn an_objective_distinguishes_missing_probes_from_a_recorded_outage() -> R
                 .args(args),
         )?;
         assert_eq!((ExitCode::try_from(output.status), output.stderr.as_slice()), (Ok(ExitCode::Ok), b"".as_slice()), "{args:?}");
-        let mut report: serde_json::Map<String, Value> = zirbana_document::wire::read(&output.stdout)?;
+        let mut report: serde_json::Map<String, Value> = zirbana::wire::read(&output.stdout)?;
         let evaluated: Timestamp = serde_path_to_error::deserialize(report.remove("evaluated_at").ok_or("the report omitted its evaluation time")?)?;
         assert!(evaluated >= through.parse()?, "a historical objective was evaluated at {evaluated}");
         Ok(Value::Object(report))

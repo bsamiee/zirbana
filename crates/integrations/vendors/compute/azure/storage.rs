@@ -4,8 +4,8 @@ use azure_core::http::headers::ETAG;
 use azure_core::http::{Method, Request, Url};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_document::provider::azure::VirtualMachine;
-use zirbana_document::wire::read;
+use zirbana::provider::azure::VirtualMachine;
+use zirbana::wire::read;
 
 use super::{AzureReceipt, identified, receipt, vm_url};
 use crate::account::Provider;
@@ -14,7 +14,7 @@ use crate::azure::{AzureOperation, COMPUTE_API, DISK_API, Resource, ResourceMana
 use crate::compute::ALLOCATION_LABEL;
 use crate::compute::assets::Identity;
 use crate::compute::lifecycle::OwnedInstance;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [DISKS] ---------------------------------------------------------------------------
 

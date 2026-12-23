@@ -5,20 +5,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, nev};
 use rstest::rstest;
-use zirbana_document::application::Once;
-use zirbana_document::catalog::Member;
-use zirbana_document::category::Category;
-use zirbana_document::definition::Document;
-use zirbana_document::environment::{Route, Target};
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::{Refusal, Row, Subject};
-use zirbana_document::identity::{Id, Kind, ZoneId};
-use zirbana_document::measure::Size;
-use zirbana_document::names::{Domain, Name};
-use zirbana_document::process::{HttpPath, Keep, Probe, Ready, Restart, Start};
-use zirbana_plan::placement::{Routed, placed};
-use zirbana_plan::resources::Run;
-use zirbana_plan::services::Hosting;
+use zirbana::application::Once;
+use zirbana::catalog::Member;
+use zirbana::category::Category;
+use zirbana::definition::Document;
+use zirbana::environment::{Route, Target};
+use zirbana::definition::DocumentError;
+use zirbana::errors::{Refusal, Row, Subject};
+use zirbana::identity::{Id, Kind, ZoneId};
+use zirbana::measure::Size;
+use zirbana::names::{Domain, Name};
+use zirbana::process::{HttpPath, Keep, Probe, Ready, Restart, Start};
+use zirbana_placement::placement::{Routed, placed};
+use zirbana_placement::resources::Run;
+use zirbana_placement::services::Hosting;
 
 use super::{Failure, app, observed, process, solved};
 use crate::document::{decode, thing};
@@ -82,7 +82,7 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
             path: path.map(str::parse::<HttpPath>).transpose()?,
             timeout: None,
             zone: None,
-            visibility: zirbana_document::environment::Visibility::Public,
+            visibility: zirbana::environment::Visibility::Public,
             edge: None,
         };
         let fqdn = Domain::try_new(host.map_or_else(|| "example.com".to_owned(), |host| format!("{host}.example.com")))?;

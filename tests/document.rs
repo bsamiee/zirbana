@@ -13,12 +13,12 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rstest::rstest;
 use serde_json::{Value, json};
 use serde_path_to_error::Error;
-use zirbana_document::definition::{Document, Project, Schema};
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::{Refusal, Rule, Subject};
-use zirbana_document::identity::Kind;
-use zirbana_document::names::Name;
-use zirbana_document::source::Sites;
+use zirbana::definition::{Document, Project, Schema};
+use zirbana::definition::DocumentError;
+use zirbana::errors::{Refusal, Rule, Subject};
+use zirbana::identity::Kind;
+use zirbana::names::Name;
+use zirbana::source::Sites;
 
 fn project(text: &str) -> Result<Project, DocumentError> { Project::from_json(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
 
@@ -209,7 +209,7 @@ fn semantic_refusal_keeps_the_declaration_and_locates_independent_causes() -> Re
     ]"#,
     )?;
     let located = diagnostics.into_nonempty_iter().map(|diagnostic| sites.locate(diagnostic)).collect::<NEVec<_>>();
-    let site = |site: &zirbana_document::source::Site| (site.0.as_path().to_owned(), site.1.get());
+    let site = |site: &zirbana::source::Site| (site.0.as_path().to_owned(), site.1.get());
     let mut got = located.iter().map(|diagnostic| (diagnostic.refusal.to_string(), diagnostic.site.as_ref().map(site), diagnostic.related.iter().map(site).collect::<Vec<_>>())).collect::<Vec<_>>();
     got.sort_unstable();
     let at = |file, line| Some((Path::new(file).to_owned(), line));

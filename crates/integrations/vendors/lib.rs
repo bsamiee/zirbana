@@ -10,11 +10,11 @@ mod digitalocean;
 pub mod dns;
 pub mod doppler;
 pub mod edge;
-mod error;
+mod errors;
 mod google;
 mod http;
 pub mod network;
 pub mod objects;
 pub mod postgres;
 
-pub use error::{Call, Exchange, VendorsError};
+pub use errors::{Call, Exchange, VendorsError};

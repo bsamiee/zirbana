@@ -15,11 +15,11 @@ use zirbana_docker::access::RELEASE;
 use zirbana_docker::endpoint::endpoint;
 use zirbana_docker::DockerError;
 use zirbana_docker::guest::{Guest, agent, carried, file, guest, steps};
-use zirbana_document::host::paths::{Directory, EngineHome, Location};
-use zirbana_document::host::{Os, Scope};
-use zirbana_document::local::Docker;
-use zirbana_document::measure::Size;
-use zirbana_document::process::{Restart, Start};
+use zirbana::host::paths::{Directory, EngineHome, Location};
+use zirbana::host::{Os, Scope};
+use zirbana::local::Docker;
+use zirbana::measure::Size;
+use zirbana::process::{Restart, Start};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -72,7 +72,7 @@ fn file_connects_the_pinned_docker_guest_to_its_own_unix_socket() -> Result<(), 
         port_forwards: Vec<Forward>,
     }
     let installer = "#!/bin/sh\necho \"install $1 $2\"\n";
-    let Configuration { images, param, provision, host_resolver, port_forwards } = zirbana_document::wire::read(file(&Docker::default(), installer)?.as_bytes())?;
+    let Configuration { images, param, provision, host_resolver, port_forwards } = zirbana::wire::read(file(&Docker::default(), installer)?.as_bytes())?;
     assert_eq!(images.iter().map(|image| image.arch.as_str()).collect::<Vec<_>>(), ["x86_64", "aarch64"]);
     images.iter().zip(["amd64", "arm64"]).for_each(|(image, architecture)| {
         assert!(image.location.starts_with("https://cloud.debian.org/images/cloud/trixie/") && image.location.contains(&format!("/debian-13-genericcloud-{architecture}-")) && image.location.strip_suffix(".qcow2").is_some(), "{}", image.location);
@@ -116,7 +116,7 @@ fn guest_size_is_stated_in_whole_mebibytes_or_left_to_lima(
         #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
         memory: Option<String>,
     }
-    let Sized { cpus: written, memory: bytes } = zirbana_document::wire::read(file(&stated, "")?.as_bytes())?;
+    let Sized { cpus: written, memory: bytes } = zirbana::wire::read(file(&stated, "")?.as_bytes())?;
     assert_eq!((written, bytes.as_deref()), (cpus, memory), "stated {stated:?}");
     Ok(())
 }

@@ -16,11 +16,11 @@ use zirbana_docker::container::wanted;
 use zirbana_docker::endpoint::{Docker, observe_daemon};
 use zirbana_docker::project::{Label, Project, project};
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, observe_project, planned};
-use zirbana_document::host::SYSTEM;
-use zirbana_document::names::Name;
-use zirbana_image::acquisition::{Image, acquire, select_acquisitions};
-use zirbana_image::registry::Client;
-use zirbana_plan::resources::resolved;
+use zirbana::host::SYSTEM;
+use zirbana::names::Name;
+use zirbana_build::acquisition::{Image, acquire, select_acquisitions};
+use zirbana_build::registry::Client;
+use zirbana_placement::resources::resolved;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -76,7 +76,7 @@ impl Trial {
 
     pub(super) async fn plan(&self, rows: Value) -> Result<Plan, Box<dyn Error>> {
         let declaration = json!({"schema":env!("CARGO_PKG_VERSION"), "backend":self.backend, "local":{"containers":rows}});
-        let document = zirbana_document::definition::Project::from_json(&serde_json::to_vec(&declaration)?)?.into_document();
+        let document = zirbana::definition::Project::from_json(&serde_json::to_vec(&declaration)?)?.into_document();
         let resources = resolved(&document, SYSTEM).map_err(|errors| format!("resolve local containers: {errors:?}"))?;
         let references = resources.containers.iter().map(|row| &row.image).collect::<HashSet<_>>();
         let (pinned, floating): (Vec<&Reference>, Vec<_>) = references.into_iter().partition(|reference| reference.digest().is_some());

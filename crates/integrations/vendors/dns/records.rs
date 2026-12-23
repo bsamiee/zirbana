@@ -5,11 +5,11 @@ pub use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecoder, Restrict};
 use itertools::{EitherOrBoth, Itertools};
 use serde::{Deserialize, Serialize};
-use zirbana_document::dns::Zone;
+use zirbana::dns::Zone;
 
 use crate::account::Accounts;
 use crate::dns::{Authority, BoundZone, Observation, absolute};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [RECORDS] -------------------------------------------------------------------------
 

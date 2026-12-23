@@ -4,14 +4,14 @@ use hickory_resolver::proto::rr::rdata::{MX, SRV};
 use itertools::{EitherOrBoth, Itertools};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use zirbana_document::dns::{DigitaloceanZone, Zone};
-use zirbana_document::identity::ZoneId;
+use zirbana::dns::{DigitaloceanZone, Zone};
+use zirbana::identity::ZoneId;
 
 use super::records::{Live, caa, caa_text, exact_rows, failed, parse_value, presentation, record_changes, supported};
 use super::zones::Located;
 use super::{Authority, ChangeId, Concurrency, Edit, Name, Observation, RData, RecordKey, RecordSet, RecordType, Ttl, Visibility, absolute, observed, relative};
 use crate::digitalocean::Api;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

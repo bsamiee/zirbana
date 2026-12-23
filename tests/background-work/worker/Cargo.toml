@@ -1,5 +1,5 @@
 [package]
-name = "zirbana-worker-tests"
+name = "zirbana-jobs-tests"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.100"
@@ -17,7 +17,7 @@ name = "worker"
 path = "main.rs"
 
 [features]
-postgres = ["zirbana-worker/postgres"]
+postgres = ["zirbana-jobs/postgres"]
 
 [dependencies]
 serde.workspace = true
@@ -25,7 +25,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
-zirbana-worker.workspace = true
+zirbana-jobs.workspace = true
 
 [dev-dependencies]
 croner.workspace = true
@@ -35,7 +35,7 @@ proptest.workspace = true
 rstest.workspace = true
 schemars = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
-zirbana-worker = { workspace = true, features = ["schemars"] }
+zirbana-jobs = { workspace = true, features = ["schemars"] }
 
 [lints]
 workspace = true

@@ -6,12 +6,12 @@ use serde::Serialize;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::inspection;
-use zirbana_document::definition::Document;
-use zirbana_document::names::Name;
-use zirbana_state::error::StateFailure;
+use zirbana::definition::Document;
+use zirbana::names::Name;
+use zirbana_state::errors::StateFailure;
 use zirbana_state::unit::Revision;
 
-use crate::error::CliError;
+use crate::errors::CliError;
 use crate::invocation::NamedReport;
 use crate::project::Project;
 use crate::report::{show, show_partial};

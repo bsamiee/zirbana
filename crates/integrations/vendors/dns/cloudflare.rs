@@ -8,13 +8,13 @@ use reqwest::{Client, Method, RequestBuilder, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use zirbana_document::dns::CloudflareZone;
+use zirbana::dns::CloudflareZone;
 
 use crate::account::Provider;
 use crate::dns::records::{Live, caa, caa_text, exact_rows, failed, parse_value, presentation, record_changes, sequence, supported};
 use crate::dns::zones::Located;
 use crate::dns::{Authority, ChangeId, Concurrency, Edit, Name, Observation, RData, RecordKey, RecordSet, RecordType, Ttl, Visibility, absolute, observed};
-use crate::error::{Call, VendorsError, sdk};
+use crate::errors::{Call, VendorsError, sdk};
 use crate::http::{client, response};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -192,7 +192,7 @@ pub(crate) async fn answer<T: DeserializeOwned>(request: RequestBuilder) -> Resu
     let request = request.map_err(sdk(Provider::Cloudflare, "build the DNS request"))?;
     let call = Call::request(Provider::Cloudflare, request.url());
     let (status, body) = response(&call, client, request).await?;
-    match (status.is_success(), zirbana_document::wire::read::<Envelope<T>>(&body)) {
+    match (status.is_success(), zirbana::wire::read::<Envelope<T>>(&body)) {
         (true, Ok(Envelope { success: true, result: Some(value), result_info, .. })) => Ok((value, result_info)),
         (_, Ok(envelope)) => {
             let detail = envelope
@@ -262,14 +262,14 @@ pub(super) async fn locate(zone: &CloudflareZone, token: &str) -> Result<Option<
         [] => Ok(None),
         [found] => {
             let observation = observation(zone, found);
-            let zone = zirbana_document::dns::Zone::Cloudflare(CloudflareZone { account: Some(found.account.id.clone()), ..zone.clone() });
+            let zone = zirbana::dns::Zone::Cloudflare(CloudflareZone { account: Some(found.account.id.clone()), ..zone.clone() });
             Ok(Some(Located { zone, observation, operation: None }))
         }
         _ => Err(VendorsError::AmbiguousZone(zone.id.clone())),
     }
 }
 
-pub(super) async fn create(zone: &CloudflareZone, token: &str) -> Result<(zirbana_document::dns::Zone, Observation), VendorsError> {
+pub(super) async fn create(zone: &CloudflareZone, token: &str) -> Result<(zirbana::dns::Zone, Observation), VendorsError> {
     #[derive(Serialize)]
     struct PublicZone<'record> {
         name: &'record str,
@@ -284,7 +284,7 @@ pub(super) async fn create(zone: &CloudflareZone, token: &str) -> Result<(zirban
     let (found, _) = answer::<Zone>(request).await.map_err(VendorsError::mutation)?;
     super::confirmed(&zone.id, "Cloudflare", &found.name).map_err(VendorsError::unconfirmed)?;
     (found.account.id == account).then_some(()).ok_or_else(|| VendorsError::AuthorityChanged.unconfirmed())?;
-    Ok((zirbana_document::dns::Zone::Cloudflare(zone.clone()), observation(zone, &found)))
+    Ok((zirbana::dns::Zone::Cloudflare(zone.clone()), observation(zone, &found)))
 }
 
 // --- [RECONCILIATION] ------------------------------------------------------------------

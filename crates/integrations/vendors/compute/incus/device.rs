@@ -8,7 +8,7 @@ use serde_with::{DefaultOnNull, serde_as};
 
 use super::{Client, InstanceCreate};
 use crate::account::Provider;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Device<'device> {

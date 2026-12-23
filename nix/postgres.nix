@@ -7,7 +7,7 @@
     lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       packages =
         let
-          inventory = builtins.fromTOML (builtins.readFile ../crates/interface/document/images.toml);
+          inventory = builtins.fromTOML (builtins.readFile ../crates/definition/project/images.toml);
           pin = builtins.match "(.+):([0-9]+)@.+" inventory.postgres;
           major = builtins.elemAt pin 1;
           postgresql = pkgs."postgresql_${major}";

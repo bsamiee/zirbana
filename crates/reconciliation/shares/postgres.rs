@@ -6,10 +6,10 @@ use std::io;
 use itertools::{EitherOrBoth, Itertools};
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
-use zirbana_document::catalog::postgres::{EngineRole, Extension, Setting, engine_role};
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::identity::Owner;
-use zirbana_worker::postgres::Postgres;
+use zirbana::catalog::postgres::{EngineRole, Extension, Setting, engine_role};
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::identity::Owner;
+use zirbana_jobs::postgres::Postgres;
 
 use self::extensions::ExtensionChange;
 use self::server::SUPERUSER;
@@ -198,8 +198,8 @@ impl Change {
 #[derive(Debug)]
 pub enum Interruption<'step> {
     Blocked { role: String },
-    Close(crate::error::ShareFailure),
-    Failed { operation: &'step Change, error: NEVec<crate::error::ShareFailure> },
+    Close(crate::errors::ShareFailure),
+    Failed { operation: &'step Change, error: NEVec<crate::errors::ShareFailure> },
 }
 
 #[derive(Debug, Default)]

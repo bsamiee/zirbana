@@ -5,9 +5,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
-use zirbana_worker::error::Fault;
-use zirbana_worker::protocol::{Answer, DeadLetter, Envelope, Outcome, Poll, Replay, Reply};
-use zirbana_worker::worker::{Config, MemoryQueue, Worker};
+use zirbana_jobs::errors::Fault;
+use zirbana_jobs::protocol::{Answer, DeadLetter, Envelope, Outcome, Poll, Replay, Reply};
+use zirbana_jobs::worker::{Config, MemoryQueue, Worker};
 
 mod contract;
 
@@ -18,7 +18,7 @@ pub use contract::Case;
 pub trait Store {
     fn worker(&self, config: Config) -> Worker;
 
-    fn send(&self, send: zirbana_worker::protocol::Send) -> impl Future<Output = Result<String, Fault>> + Send;
+    fn send(&self, send: zirbana_jobs::protocol::Send) -> impl Future<Output = Result<String, Fault>> + Send;
 
     fn emit(&self, name: &str, payload: &RawValue) -> impl Future<Output = Result<usize, Fault>> + Send;
 
@@ -30,7 +30,7 @@ pub trait Store {
 impl Store for MemoryQueue {
     fn worker(&self, config: Config) -> Worker { self.worker(config) }
 
-    fn send(&self, message: zirbana_worker::protocol::Send) -> impl Future<Output = Result<String, Fault>> + Send { core::future::ready(Ok(self.send(message))) }
+    fn send(&self, message: zirbana_jobs::protocol::Send) -> impl Future<Output = Result<String, Fault>> + Send { core::future::ready(Ok(self.send(message))) }
 
     fn emit(&self, name: &str, payload: &RawValue) -> impl Future<Output = Result<usize, Fault>> + Send { core::future::ready(self.emit(name.to_owned(), &payload)) }
 

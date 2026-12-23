@@ -15,10 +15,10 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Request, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
-use zirbana_document::wire;
+use zirbana::wire;
 
 use crate::account::Provider;
-use crate::error::{Call, Exchange, VendorsError, sdk};
+use crate::errors::{Call, Exchange, VendorsError, sdk};
 
 pub(crate) fn builder() -> reqwest::ClientBuilder {
     Client::builder().redirect(Policy::none()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(60)).retry(reqwest::retry::never())

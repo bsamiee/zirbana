@@ -6,8 +6,8 @@ use itertools::Itertools;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use uuid::Uuid;
-use zirbana_document::machine::assets::DiskSlot;
-use zirbana_document::provider::azure::VirtualMachine;
+use zirbana::machine::assets::DiskSlot;
+use zirbana::provider::azure::VirtualMachine;
 
 use crate::account::Provider;
 use crate::azure::compute::{self, Image, Volume};
@@ -16,7 +16,7 @@ use crate::azure::{COMPUTE_API, DISK_API, NETWORK_API, Resource, ResourceManager
 use crate::compute::assets::{self, Attachment, Change, Details, Identity, Kind, Lookup, Object, Receipt, gibibytes, resource};
 use crate::compute::azure::{self, addresses, storage, vm_url};
 use crate::compute::{ALLOCATION_LABEL, lifecycle};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 pub(in crate::compute) async fn find(manager: &ResourceManager, spec: &VirtualMachine, group: &str, object: Object<'_>, lookup: Lookup<'_>) -> Result<Option<assets::Resource>, VendorsError> {
     let location = (spec.subscription.as_str(), group);
@@ -226,7 +226,7 @@ pub(in crate::compute) async fn retire(manager: &ResourceManager, spec: &Virtual
         Err(error) if error.http_status() == Some(azure_core::http::StatusCode::NotFound) => return Ok(Receipt::identified(&identity.id)),
         response => response.map_err(sdk(Provider::Azure, "observe the asset before retirement"))?,
     };
-    let body: Resource<Value> = zirbana_document::wire::read(response.body().as_ref()).map_err(sdk(Provider::Azure, "decode the asset before retirement"))?;
+    let body: Resource<Value> = zirbana::wire::read(response.body().as_ref()).map_err(sdk(Provider::Azure, "decode the asset before retirement"))?;
     let immutable = match kind {
         Kind::Disk | Kind::Snapshot => body.properties.as_ref().and_then(|properties| properties.get("uniqueId").and_then(Value::as_str)),
         Kind::Address => body.properties.as_ref().and_then(|properties| properties.get("resourceGuid").and_then(Value::as_str)),

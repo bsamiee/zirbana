@@ -2,11 +2,11 @@
 
 pub mod access;
 pub mod devices;
-mod error;
+mod errors;
 pub mod host;
 pub mod network;
 pub mod storage;
 
 mod probe;
 
-pub use error::{Evidence, MachineError};
+pub use errors::{Evidence, MachineError};

@@ -17,7 +17,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 use crate::connection::{Connection, settle};
-use crate::error::SshError;
+use crate::errors::SshError;
 
 #[derive(Clone, Debug)]
 pub enum Target {

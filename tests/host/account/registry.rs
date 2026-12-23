@@ -8,9 +8,9 @@ use oci_spec::distribution::Reference;
 use secrecy::SecretString;
 use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana_document::registry::Registry;
-use zirbana_image::acquisition::{Image, ImageSource, RegistryAuth, acquire};
-use zirbana_image::ImageError;
+use zirbana::registry::Registry;
+use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth, acquire};
+use zirbana_build::ImageError;
 
 use super::{GHCR_PRIVATE, GHCR_REFUSED, configured, credential};
 use crate::support::endpoint::local_docker;

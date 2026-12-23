@@ -12,15 +12,15 @@ use reqwest::{Certificate, Identity};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
-use zirbana_document::machine::Capacity;
-use zirbana_document::names::VariableName;
-use zirbana_document::provider::{aws, azure, backblaze, google, incus, tailscale};
-use zirbana_document::secret::credential_variable;
-use zirbana_document::wire::read;
+use zirbana::machine::Capacity;
+use zirbana::names::VariableName;
+use zirbana::provider::{aws, azure, backblaze, google, incus, tailscale};
+use zirbana::secret::credential_variable;
+use zirbana::wire::read;
 
 use crate::azure::ResourceManager;
 use crate::compute::incus::Client;
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::google::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
@@ -108,7 +108,7 @@ impl Accounts {
     pub(super) fn value(&self, name: &str) -> Option<&str> { self.names.get(credential_variable(self.prefix(), name).as_ref()).map(SecretString::expose_secret).filter(|value| !value.is_empty()) }
 
     pub(super) fn missing_credential(&self, alternatives: &'static [&'static [&'static str]], target: impl core::fmt::Display) -> VendorsError {
-        VendorsError::MissingCredential { target: target.to_string(), credential: zirbana_document::secret::Secret::credential(self.prefix(), alternatives) }
+        VendorsError::MissingCredential { target: target.to_string(), credential: zirbana::secret::Secret::credential(self.prefix(), alternatives) }
     }
 
     pub(crate) fn keys<const N: usize>(&self, alternatives: &'static [&'static [&'static str]], target: impl core::fmt::Display) -> Result<[&str; N], VendorsError> {
@@ -122,11 +122,11 @@ impl Accounts {
     pub fn token(&self, options: &'static [&'static [&'static str]], target: impl core::fmt::Display) -> Result<&str, VendorsError> { self.keys(options, target).map(|[token]| token) }
 
     pub(crate) fn digitalocean(&self, target: impl core::fmt::Display) -> Result<crate::digitalocean::Api, VendorsError> {
-        self.selected.digitalocean.get_or_try_init(|| crate::digitalocean::Api::new(self.token(zirbana_document::provider::digitalocean::CREDENTIAL, target)?)).cloned()
+        self.selected.digitalocean.get_or_try_init(|| crate::digitalocean::Api::new(self.token(zirbana::provider::digitalocean::CREDENTIAL, target)?)).cloned()
     }
 
     pub(crate) fn hostinger(&self, target: impl core::fmt::Display) -> Result<crate::compute::hostinger::VpsClient, VendorsError> {
-        self.selected.hostinger.get_or_try_init(|| crate::compute::hostinger::VpsClient::connect(self.token(zirbana_document::provider::hostinger::CREDENTIAL, target)?)).cloned()
+        self.selected.hostinger.get_or_try_init(|| crate::compute::hostinger::VpsClient::connect(self.token(zirbana::provider::hostinger::CREDENTIAL, target)?)).cloned()
     }
 
     pub(crate) fn tailscale(&self, target: impl core::fmt::Display) -> Result<Arc<crate::network::overlay::OAuth>, VendorsError> {

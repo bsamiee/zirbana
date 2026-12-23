@@ -14,7 +14,7 @@ use tar::Archive;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::task;
 
-use crate::error::DockerError;
+use crate::errors::DockerError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -75,14 +75,14 @@ pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packe
     } else {
         let placing = match packed {
             Packed::File { program } => {
-                let installer = task::spawn_blocking(move || zirbana_files::stage(&program, 0o755)).await.map_err(io::Error::from)??;
+                let installer = task::spawn_blocking(move || zirbana_filesystem::stage(&program, 0o755)).await.map_err(io::Error::from)??;
                 let output = tokio::fs::File::from_std(installer.try_clone()?);
                 drop(download(url, sha256, |_| BufWriter::new(output)).await?);
                 task::spawn_blocking(move || {
                     installer.set_permissions(Permissions::from_mode(0o755))?;
                     unstamp(&receipt)?;
                     installer.commit()?;
-                    zirbana_files::replace(&receipt, 0o644, sha256.as_slice()).map_err(DockerError::from)
+                    zirbana_filesystem::replace(&receipt, 0o644, sha256.as_slice()).map_err(DockerError::from)
                 })
             }
             Packed::Tarball { root, member } => {
@@ -92,7 +92,7 @@ pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packe
                     file.rewind()?;
                     let mut unpack = Archive::new(GzDecoder::new(io::BufReader::new(file)));
                     let root = path::absolute(&root)?;
-                    zirbana_files::create_dir_all(&root)?;
+                    zirbana_filesystem::create_dir_all(&root)?;
                     let unpacked = tempfile::tempdir_in(&root)?;
                     unpack.unpack(unpacked.path())?;
                     let ready = match fs_err::metadata(unpacked.path().join(member)) {
@@ -104,7 +104,7 @@ pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packe
                     ready?;
                     unstamp(&receipt)?;
                     placed(unpacked.path(), &root)?;
-                    zirbana_files::replace(&receipt, 0o644, sha256.as_slice()).map_err(DockerError::from)
+                    zirbana_filesystem::replace(&receipt, 0o644, sha256.as_slice()).map_err(DockerError::from)
                 })
             }
         };

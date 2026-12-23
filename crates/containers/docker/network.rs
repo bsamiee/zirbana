@@ -16,7 +16,7 @@ use validated::Validated;
 
 use crate::container::{HOST_ALIAS, Wanted};
 use crate::endpoint::Docker;
-use crate::error::{DockerError, Held, Holder};
+use crate::errors::{DockerError, Held, Holder};
 use crate::project::{Label, Project, belongs, labelled, network, owns_scope};
 use crate::rollout::{filters, gone, identified, warned};
 

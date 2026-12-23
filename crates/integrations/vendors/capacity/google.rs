@@ -16,11 +16,11 @@ use jiff::SignedDuration;
 use oci_spec::image::Arch;
 use reqwest::StatusCode;
 use rust_decimal::prelude::ToPrimitive;
-use zirbana_document::provider::google::Compute;
+use zirbana::provider::google::Compute;
 
 use crate::account::Provider;
 use crate::capacity::{Availability, Hardware, Location, Offering, Place, Quota, QuotaScope, ReservedStock, Storage, architecture};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::google::Session;
 
 // --- [MODELS] --------------------------------------------------------------------------

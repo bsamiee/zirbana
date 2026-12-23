@@ -14,13 +14,13 @@ use google_cloud_gax::paginator::ItemPaginator;
 use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::machine::StorageDisposition;
-use zirbana_document::provider::google::{Compute, Launch};
+use zirbana::machine::StorageDisposition;
+use zirbana::provider::google::{Compute, Launch};
 
 use super::{ALLOCATION_LABEL, Instance, PowerState};
 use crate::account::Provider;
 use crate::capacity::{Hardware, google};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::google::Session;
 
 mod addresses;

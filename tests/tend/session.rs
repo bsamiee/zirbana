@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
-use zirbana_document::wire::read;
-use zirbana_session::server::{Outcome, Policy, Readiness, Stop, serve, wait_ready};
-use zirbana_session::{Client, Label, LeaseState, Process, SessionError};
+use zirbana::wire::read;
+use zirbana_leases::server::{Outcome, Policy, Readiness, Stop, serve, wait_ready};
+use zirbana_leases::{Client, Label, LeaseState, Process, SessionError};
 
 // --- [TRANSPORT] -----------------------------------------------------------------------
 

@@ -128,7 +128,7 @@ fn structured_tools_return_json_and_large_streams_keep_both_ends() -> io::Result
     let emitted = client.request("emit", "tools/call", &json!({"name":"emit"}))?;
     let document = client.request("document", "resources/read", &json!({"uri":"zirbana://document"}))?;
     let content = document.pointer("/result/contents/0").ok_or(ErrorKind::InvalidData)?;
-    let source: Value = zirbana_document::wire::read(content.get("text").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?.as_bytes()).map_err(io::Error::other)?;
+    let source: Value = zirbana::wire::read(content.get("text").and_then(Value::as_str).ok_or(ErrorKind::InvalidData)?.as_bytes()).map_err(io::Error::other)?;
     assert_eq!(
         (content.get("mimeType"), emitted.pointer("/result/isError"), emitted.pointer("/result/structuredContent"), source.get("backend"), source.pointer("/apps/0/id")),
         (Some(&json!("application/json")), Some(&json!(false)), Some(&source), Some(&json!("agent")), Some(&json!("app:web"))),

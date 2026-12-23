@@ -7,12 +7,12 @@ use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::PgAdvisoryLock;
 use sqlx::{Connection, PgConnection, Postgres};
 use validated::Validated;
-use zirbana_document::catalog::postgres::{EngineRole, Setting, engine_role};
+use zirbana::catalog::postgres::{EngineRole, Setting, engine_role};
 
 use super::configuration;
 use super::server::{Address, SUPERUSER, issued, reconcile_grants, refused};
 use super::structure::digest;
-use crate::error::ShareFailure;
+use crate::errors::ShareFailure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

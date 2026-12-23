@@ -5,12 +5,12 @@ use futures::future;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_document::provider::digitalocean::Server;
+use zirbana::provider::digitalocean::Server;
 
 use crate::account::Provider;
 use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, Storage};
 use crate::digitalocean::{Api, Region, endpoint};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 use crate::http::{client, collect_pages, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------

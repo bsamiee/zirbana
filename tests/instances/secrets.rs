@@ -1,9 +1,9 @@
 use itertools::Itertools;
 use rstest::rstest;
-use zirbana_document::error::{Refusal, Subject};
-use zirbana_document::identity::{Kind, Owner, ZoneId};
-use zirbana_document::secret::Secret;
-use zirbana_plan::secrets::{Scope, input_variables, required, unheld};
+use zirbana::errors::{Refusal, Subject};
+use zirbana::identity::{Kind, Owner, ZoneId};
+use zirbana::secret::Secret;
+use zirbana_placement::secrets::{Scope, input_variables, required, unheld};
 
 use super::{Failure, observed, solved};
 use crate::document::{decode, thing};

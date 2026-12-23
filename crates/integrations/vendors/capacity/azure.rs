@@ -8,12 +8,12 @@ use reqwest::Url;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use zirbana_document::provider::azure::VirtualMachine;
+use zirbana::provider::azure::VirtualMachine;
 
 use crate::account::Provider;
 use crate::azure::{COMPUTE_API, Page, ResourceManager, resource};
 use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, Storage, architecture};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::http::{client, pages};
 
 // --- [MODELS] --------------------------------------------------------------------------

@@ -7,7 +7,7 @@ pub mod container;
 pub mod deadline;
 mod download;
 pub mod endpoint;
-mod error;
+mod errors;
 mod group;
 pub mod guest;
 pub mod network;
@@ -19,4 +19,4 @@ pub mod rollout;
 pub mod sweep;
 mod volume;
 
-pub use error::{At, DockerError, GroupRefusal, Held, Holder, Unready};
+pub use errors::{At, DockerError, GroupRefusal, Held, Holder, Unready};

@@ -1,0 +1,310 @@
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+use core::error::Error;
+use std::error::Report;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use jiff::Timestamp;
+use tokio::time::Instant;
+use serde::{Deserialize, Serialize};
+use zirbana_docker::DockerError;
+use zirbana_docker::network::retire;
+use zirbana_docker::project::{Project, project};
+use zirbana_docker::rollout::{gone, inspect_container, retire_container};
+use zirbana::definition::Document;
+use zirbana::identity::{Id, Kind};
+use zirbana::names::Name;
+use zirbana_state::unit::Revision;
+use zirbana_state::environment::{Claim, StateBasis};
+use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget};
+use zirbana_vendors::account::Accounts;
+use zirbana_vendors::VendorsError;
+
+use self::discovery::{Discovery, Inputs, operation};
+use self::observation::present;
+use self::report::{Effect, Location, Outcome, Stage};
+use crate::DeploymentError;
+use crate::host::{Host, Run, processors};
+use crate::remote::environment_store;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Selection {
+    Obsolete,
+    Workloads,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Retirement {
+    backend: Name,
+    environment: Name,
+    selection: Selection,
+    revision: Revision,
+    basis: StateBasis,
+    engines: BTreeMap<Id<{ Kind::Machine }>, String>,
+    actions: Vec<(OperationTarget, Effect)>,
+    outcomes: Vec<Outcome>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Applied {
+    pub outcomes: Vec<Outcome>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RemovalError {
+    #[error("could not read retirement plan at {path}")]
+    Read { path: PathBuf, source: io::Error },
+    #[error("could not save retirement plan at {path}")]
+    Save { path: PathBuf, source: io::Error },
+    #[error("invalid retirement plan at {path}")]
+    Invalid { path: PathBuf, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("this retirement plan belongs to backend {expected}, current backend is {actual}")]
+    Backend { expected: Name, actual: Name },
+    #[error("the environment has unfinished deployment {0}")]
+    Deploying(Revision),
+    #[error("the environment still declares routes or supervisor jobs")]
+    Routed,
+    #[error("workload retirement cannot retire a provider machine")]
+    WorkloadsOnly,
+    #[error("Docker engine did not provide an identity")]
+    UnknownEngine,
+    #[error("several machines resolve to Docker engine {0}")]
+    RepeatedEngine(String),
+    #[error("Docker engine changed from {expected} to {actual}")]
+    DifferentEngine { expected: String, actual: String },
+    #[error("the observed dependencies or ownership changed")]
+    Drift,
+    #[error("the prior allocation needs a machine declaration or a transfer before retirement")]
+    UndeclaredMachine,
+    #[error("cannot retire a service while another workload could still be using it")]
+    Clients,
+    #[error("an attached container could not be retired")]
+    Attachment,
+    #[error("the ingress machine is unavailable for DNS retirement")]
+    UnknownIngress,
+    #[error("the provider does not expose retirement of this machine")]
+    Provider,
+    #[error("the machine has no matching native allocation or adoption record for this account and location")]
+    ProviderIdentity,
+    #[error("the environment still assigns capacity to this machine")]
+    Assigned,
+    #[error("the provider deletes the root disk when retiring this machine")]
+    RootStorage,
+    #[error("retirement would erase durable storage for {owners:?}")]
+    DurableStorage { owners: BTreeSet<Name> },
+    #[error("an earlier retirement uses a different storage disposition")]
+    StorageChanged,
+    #[error("the provider has yet to establish that the machine is retired")]
+    ProviderPending,
+    #[error(transparent)]
+    Vendor(#[from] VendorsError),
+    #[error(transparent)]
+    Docker(#[from] DockerError),
+}
+
+impl From<RemovalError> for DeploymentError {
+    fn from(error: RemovalError) -> Self { Self::Retirement(Box::new(error)) }
+}
+
+impl Retirement {
+    pub async fn load(path: &Path) -> Result<Self, DeploymentError> {
+        let bytes = fs_err::tokio::read(path).await.map_err(|source| RemovalError::Read { path: path.to_owned(), source })?;
+        zirbana::wire::read(&bytes).map_err(|source| RemovalError::Invalid { path: path.to_owned(), source }.into())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), DeploymentError> {
+        let write = |source| RemovalError::Save { path: path.to_owned(), source };
+        let contents = serde_json::to_vec_pretty(self).map_err(|error| write(io::Error::from(error)))?;
+        zirbana_filesystem::replace(path, 0o600, contents.as_slice()).map_err(|source| write(source).into())
+    }
+
+    pub fn actions(&self) -> impl Iterator<Item = (&OperationTarget, &Effect)> { self.actions.iter().map(|(target, effect)| (target, effect)) }
+
+    #[must_use]
+    pub fn outcomes(&self) -> &[Outcome] { &self.outcomes }
+
+    pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
+
+    pub async fn apply(&self, run: &mut Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
+        (document.backend == self.backend).then_some(()).ok_or_else(|| RemovalError::Backend { expected: self.backend.clone(), actual: document.backend.clone() })?;
+        let inputs = run.bounded(async || Inputs::read(document, &self.environment, host, self.selection).await).await?;
+        let storage = run.bounded(async || environment_store(document, host, &inputs.held).await).await?;
+        let holder = host.claimant(format_args!("{} {}", OperationAction::Retire, self.environment))?;
+        let mut claim = storage.open(&self.environment, &holder).await?;
+        let deadline = run.readiness_deadline(document.timeout);
+        let result = run
+            .bounded(async || {
+                claim.require_basis(self.basis).await?;
+                if let (Selection::Obsolete, Some(pending)) = (self.selection, claim.state().pending()) {
+                    return Err(RemovalError::Deploying(pending.revision).into());
+                }
+                let project = project(&self.backend, &self.environment);
+                let accounts = Accounts::new(&inputs.held.names, inputs.native);
+                let live = inputs.discover(&project, &accounts, claim.state(), self.selection, self.revision, processors()?).await?;
+                self.execute(&inputs, (&project, &accounts), live, &mut claim, deadline).await
+            })
+            .await;
+        crate::host::released(claim, result).await
+    }
+
+    async fn execute(
+        &self,
+        inputs: &Inputs<'_>,
+        (project, accounts): (&Project, &Accounts),
+        Discovery { machines, actions, mut outcomes, mut proposals }: Discovery,
+        claim: &mut Claim<'_>,
+        deadline: Instant,
+    ) -> Result<Applied, DeploymentError> {
+        let excluded = inputs.named.retire_machines.iter().map(|request| request.machine.name()).collect::<BTreeSet<_>>();
+        outcomes.extend(machines.iter().filter_map(|(machine, live)| match self.engines.get(machine) {
+            Some(expected) if expected == &live.engine => None,
+            Some(expected) => Some(unavailable(
+                Location::Machine(machine.name().clone()),
+                RemovalError::DifferentEngine { expected: expected.clone(), actual: live.engine.clone() },
+            )),
+            None => Some(unavailable(Location::Machine(machine.name().clone()), RemovalError::Drift)),
+        }));
+        let mut failed = BTreeSet::new();
+        for (target, observed) in &actions {
+            let included = self.actions.iter().any(|(approved, _)| approved == target);
+            if let (false, Effect::Docker(_) | Effect::Dns { .. } | Effect::Machine(_)) = (included, observed) { outcomes.push(unavailable(Location::Native(target.clone()), RemovalError::Drift)); }
+        }
+        let mut clients = outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
+        let mut selected = self.actions.iter().collect::<Vec<_>>();
+        selected.sort_by_key(|(_, effect)| match effect {
+            Effect::Dns { .. } => (false, false, None),
+            Effect::Recover(_) => (false, true, None),
+            Effect::Docker(step) => (true, false, Some(step.stage)),
+            Effect::Machine(_) => (true, true, None),
+        });
+        for (target, expected) in selected {
+            let current = actions.iter().find_map(|(found, effect)| (found == target).then_some(effect));
+            let retired = async {
+                match (target, expected) {
+                    (OperationTarget::Route(domain), Effect::Dns { publication, records }) => {
+                        let Some(Effect::Dns { publication: approved, records: observed }) = current else { return Err(RemovalError::Drift.into()) };
+                        (publication == approved && observed.is_subset(records)).then_some(()).ok_or(RemovalError::Drift)?;
+                        let proposal = proposals.remove(domain).ok_or(RemovalError::Drift)?;
+                        publication.remove((inputs.named, project), proposal, accounts, claim, deadline.saturating_duration_since(Instant::now())).await?;
+                        Ok::<_, DeploymentError>(Outcome::Removed(publication.operation.clone()))
+                    }
+                    (OperationTarget::Machine(machine), Effect::Machine(expected)) => {
+                        let Some(Effect::Machine(current)) = current else { return Err(RemovalError::Drift.into()) };
+                        (expected == current || current.power.is_none() && &report::ProviderImpact { power: expected.power, ..current.clone() } == expected)
+                            .then_some(())
+                            .ok_or(RemovalError::Drift)?;
+                        let blocked = clients || outcomes.iter().any(|outcome| outcome.blocks_provider(&excluded));
+                        (!blocked || current.power.is_none()).then_some(()).ok_or(RemovalError::Clients)?;
+                        let request = inputs.named.retire_machines.iter().find(|request| &request.machine == machine).ok_or(RemovalError::Drift)?;
+                        Ok(Outcome::Removed(provider::remove(request, accounts, current, claim, (self.revision, deadline)).await?))
+                    }
+                    (OperationTarget::Container { machine, engine, identity } | OperationTarget::Network { machine, engine, identity }, effect) => {
+                        let view = machines.get(machine).ok_or(RemovalError::Drift)?;
+                        (&view.engine == engine).then_some(()).ok_or_else(|| RemovalError::DifferentEngine { expected: engine.clone(), actual: view.engine.clone() })?;
+                        let docker = &view.docker;
+                        let network = matches!(target, OperationTarget::Network { .. });
+                        let recovering = match (effect, current) {
+                            (Effect::Recover(id), Some(Effect::Recover(pending))) if id == pending && &id.target == target => Some(pending),
+                            (Effect::Docker(_), Some(Effect::Recover(pending))) if &pending.target == target => Some(pending),
+                            _ => None,
+                        };
+                        let (id, recovered) = match (recovering, effect) {
+                            (Some(pending), _) => {
+                                let absent = if network { gone(docker.inspect_network(identity, None).await).map(|held| held.is_none()) } else { inspect_container(docker, identity).await.map(|held| held.is_none()) }
+                                .map_err(RemovalError::from)?;
+                                absent.then_some(()).ok_or(RemovalError::Drift)?;
+                                (pending.clone(), true)
+                            }
+                            (None, Effect::Docker(step)) => {
+                                let approved = matches!(current, Some(Effect::Docker(found)) if step == found);
+                                (approved || !present(&view.view, identity)).then_some(()).ok_or(RemovalError::Drift)?;
+                                (!step.dependencies.iter().any(|id| failed.contains(&(machine, id.as_str())))).then_some(()).ok_or(RemovalError::Attachment)?;
+                                (!clients || matches!(step.stage, Stage::Workload | Stage::Network)).then_some(()).ok_or(RemovalError::Clients)?;
+                                let id = operation(claim.state(), target, self.revision);
+                                claim.intend(&id, Timestamp::now(), Some(machine.clone())).await?;
+                                if network { retire(docker, project, identity).await } else { retire_container(docker, project, identity).await }
+                                .map_err(RemovalError::from)?;
+                                (id, false)
+                            }
+                            _ => return Err(RemovalError::Drift.into()),
+                        };
+                        claim.complete(&id, NativeReceipt::Removed, Timestamp::now()).await?;
+                        Ok(if recovered { Outcome::Recovered(id) } else { Outcome::Removed(id) })
+                    }
+                    _ => Err(RemovalError::Drift.into()),
+                }
+            }
+            .await;
+            match retired {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(error @ DeploymentError::Store(_)) => return Err(error),
+                Err(error) => {
+                    let location = match target {
+                        OperationTarget::Machine(machine) => Location::Machine(machine.name().clone()),
+                        _ => Location::Native(target.clone()),
+                    };
+                    match target {
+                        OperationTarget::Container { machine, identity, .. } => {
+                            failed.insert((machine, identity.as_str()));
+                            clients |= matches!(expected, Effect::Recover(_)) || matches!(expected, Effect::Docker(step) if step.stage == Stage::Workload);
+                        }
+                        OperationTarget::Network { machine, identity, .. } => {
+                            failed.insert((machine, identity.as_str()));
+                        }
+                        _ => (),
+                    }
+                    outcomes.push(unavailable(location, error));
+                }
+            }
+        }
+        let applied = Applied { outcomes };
+        if matches!(self.selection, Selection::Workloads) && !applied.partial() && claim.state().pending().is_some() {
+            claim.update(|state| {
+                state.abandon_release();
+                Ok::<_, DeploymentError>(())
+            }).await?;
+        }
+        Ok(applied)
+    }
+}
+
+impl Applied {
+    pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::blocks_retirement) }
+}
+
+impl fmt::Display for Retirement {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "Retirement plan for {}.{}", self.backend, self.environment)?;
+        self.actions().try_for_each(|(target, effect)| writeln!(out, "  {target}: {effect}"))?;
+        self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}"))?;
+        writeln!(out, "Removing a Docker container preserves its mounts. Provider disks follow the declared disposition. State history stays in place.")
+    }
+}
+
+impl fmt::Display for Applied {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}")) }
+}
+
+pub async fn plan(document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
+    let inputs = Inputs::read(document, environment, host, selection).await?;
+    let storage = environment_store(document, host, &inputs.held).await?;
+    let state = storage.read(environment).await?;
+    if let (Selection::Obsolete, Some(pending)) = (selection, state.pending()) {
+        return Err(RemovalError::Deploying(pending.revision).into());
+    }
+    let revision = Revision::new(host.started);
+    let project = project(&document.backend, environment);
+    let accounts = Accounts::new(&inputs.held.names, inputs.native);
+    let Discovery { machines, actions, outcomes, .. } = inputs.discover(&project, &accounts, &state, selection, revision, processors()?).await?;
+    let engines = machines.into_iter().map(|(machine, runtime)| (machine, runtime.engine)).collect();
+    Ok(Retirement { backend: document.backend.clone(), environment: environment.clone(), selection, revision, basis: state.basis()?, engines, actions, outcomes })
+}
+
+fn unavailable(location: Location, error: impl Error) -> Outcome { Outcome::Unavailable { location, error: Report::new(error).to_string() } }
+
+mod discovery;
+mod observation;
+pub(crate) mod provider;
+pub mod report;

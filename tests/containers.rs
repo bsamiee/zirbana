@@ -40,18 +40,18 @@ use zirbana_docker::{DockerError, Held, Holder};
 use zirbana_docker::project::{Label, Project, project};
 use zirbana_docker::readiness::{PIN, tried};
 use zirbana_docker::rollout::{Change, ProjectObservation, Steps, planned};
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::Refusal;
-use zirbana_document::host::Os;
-use zirbana_document::host::paths::EngineHome;
-use zirbana_document::local::Container;
-use zirbana_document::names::Name;
-use zirbana_document::process::{Keep, Restart, Start};
-use zirbana_document::registry::Registry;
-use zirbana_image::acquisition::{Image, ImageSource, RegistryAuth, acquire, select_acquisitions};
-use zirbana_image::ImageError;
-use zirbana_image::registry::{AuthConfigError, Credential, Digests};
-use zirbana_plan::resources::resolved;
+use zirbana::definition::DocumentError;
+use zirbana::errors::Refusal;
+use zirbana::host::Os;
+use zirbana::host::paths::EngineHome;
+use zirbana::local::Container;
+use zirbana::names::Name;
+use zirbana::process::{Keep, Restart, Start};
+use zirbana::registry::Registry;
+use zirbana_build::acquisition::{Image, ImageSource, RegistryAuth, acquire, select_acquisitions};
+use zirbana_build::ImageError;
+use zirbana_build::registry::{AuthConfigError, Credential, Digests};
+use zirbana_placement::resources::resolved;
 
 use crate::document::decode;
 
@@ -88,7 +88,7 @@ pub(crate) enum Failure {
     #[error(transparent)]
     Image(#[from] ImageError),
     #[error(transparent)]
-    Shares(#[from] zirbana_shares::error::ShareFailure),
+    Shares(#[from] zirbana_shares::errors::ShareFailure),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -666,7 +666,7 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
 
 #[test]
 fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_its_own_volume_with_bounded_logs() -> Result<(), Failure> {
-    let wanted = zirbana_image::registry::wanted(Gateway::Bridge(BRIDGE.into()))?;
+    let wanted = zirbana_build::registry::wanted(Gateway::Bridge(BRIDGE.into()))?;
     let image: oci_spec::distribution::Reference = wanted.image.name.parse()?;
     assert_eq!((image.registry(), image.repository(), image.digest()), ("ghcr.io", "distribution/distribution", Some(wanted.image.digest.as_ref())));
     let loopback = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
@@ -740,7 +740,7 @@ async fn a_signed_pull_sends_the_credential_to_docker_and_checks_the_acquired_id
     let (path, query) = pull.split_once('?').ok_or("Docker's image creation query")?;
     assert!(path.ends_with("/images/create"), "image acquisition {path}");
     assert_eq!(url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| (key == "fromImage").then_some(value)).as_deref(), Some(IMAGE));
-    let author: DockerCredentials = zirbana_document::wire::read(&URL_SAFE.decode(auth)?)?;
+    let author: DockerCredentials = zirbana::wire::read(&URL_SAFE.decode(auth)?)?;
     assert_eq!([author.username.as_deref(), author.password.as_deref(), author.registrytoken.as_deref()], expected);
     Ok(())
 }

@@ -6,12 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_document::catalog::{Member, Service, ServiceMode, form, ports};
-use zirbana_document::category::Category;
-use zirbana_document::error::Refusal;
-use zirbana_document::names::Name;
-use zirbana_document::process::{Probe, Ready, Signal};
-use zirbana_document::secret::Generated;
+use zirbana::catalog::{Member, Service, ServiceMode, form, ports};
+use zirbana::category::Category;
+use zirbana::errors::Refusal;
+use zirbana::names::Name;
+use zirbana::process::{Probe, Ready, Signal};
+use zirbana::secret::Generated;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

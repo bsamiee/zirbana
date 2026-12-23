@@ -14,11 +14,11 @@ use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use uuid::Uuid;
 use validated::Validated;
-use zirbana_document::host::paths::RESOURCE_PREFIX;
+use zirbana::host::paths::RESOURCE_PREFIX;
 
 use crate::container::Wanted;
 use crate::endpoint::Docker;
-use crate::error::{DockerError, Held, Holder};
+use crate::errors::{DockerError, Held, Holder};
 use crate::network::conflicting_ports;
 use crate::project::{Label, Project, belongs, labelled, owns_scope};
 use crate::readiness::{ready_at, ready_existing};

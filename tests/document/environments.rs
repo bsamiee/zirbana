@@ -4,17 +4,17 @@ use std::path::Path;
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nebts};
 use rstest::rstest;
-use zirbana_document::category::Part;
-use zirbana_document::environment::{Environment, Scheduling, Target, Visibility, Weekday};
-use zirbana_document::definition::DocumentError;
-use zirbana_document::error::{By, Field, Refusal, Row, Subject};
-use zirbana_document::identity::{Kind, Owner, ProcessReference, Thing, ZoneId};
-use zirbana_document::machine::{Capacity, Machine};
-use zirbana_document::names::{Domain, Key, Name, VariableName};
-use zirbana_document::process::HttpPath;
-use zirbana_document::provider::{Form, aws};
-use zirbana_document::secret::Secret;
-use zirbana_document::source::Sites;
+use zirbana::category::Part;
+use zirbana::environment::{Environment, Scheduling, Target, Visibility, Weekday};
+use zirbana::definition::DocumentError;
+use zirbana::errors::{By, Field, Refusal, Row, Subject};
+use zirbana::identity::{Kind, Owner, ProcessReference, Thing, ZoneId};
+use zirbana::machine::{Capacity, Machine};
+use zirbana::names::{Domain, Key, Name, VariableName};
+use zirbana::process::HttpPath;
+use zirbana::provider::{Form, aws};
+use zirbana::secret::Secret;
+use zirbana::source::Sites;
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, project, thing};
 

@@ -10,8 +10,8 @@ use tokio::io::{BufReader, duplex};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use zirbana_session::fixture::{Binding, Client, Isolation, Relay, Acquisition};
-use zirbana_session::{Label, SessionError};
+use zirbana_leases::fixture::{Binding, Client, Isolation, Relay, Acquisition};
+use zirbana_leases::{Label, SessionError};
 
 use super::{DEADLINE, Failure, TICK, response, send};
 
@@ -93,7 +93,7 @@ async fn cancellation_recovers_a_late_allocation_and_returns_the_failed_final_re
     let drive = relay.run_cancellable(server, &label, async {
         drop(owner.await);
         SessionError::Closed
-    }, |bytes| zirbana_document::wire::read::<Acquisition<String>>(bytes).map_err(|error| error.to_string()), async move |request, token: CancellationToken| {
+    }, |bytes| zirbana::wire::read::<Acquisition<String>>(bytes).map_err(|error| error.to_string()), async move |request, token: CancellationToken| {
         if request.request.as_str() == "ledger" {
             started.send(()).map_err(io::Error::other)?;
             token.cancelled().await;

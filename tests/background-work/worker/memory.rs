@@ -8,10 +8,10 @@ use rstest::rstest;
 use tokio::runtime::Builder;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_worker::error::Fault;
-use zirbana_worker::protocol::{Call, DeadCause, InitialPosition, Outcome, PositiveDuration, Record, Replay, Reply, Send, Stop, Waited};
-use zirbana_worker::worker::{Config, MemoryQueue, MemoryStream};
-use zirbana_worker_tests::{Case, Failed, ONE, completed, work};
+use zirbana_jobs::errors::Fault;
+use zirbana_jobs::protocol::{Call, DeadCause, InitialPosition, Outcome, PositiveDuration, Record, Replay, Reply, Send, Stop, Waited};
+use zirbana_jobs::worker::{Config, MemoryQueue, MemoryStream};
+use zirbana_jobs_tests::{Case, Failed, ONE, completed, work};
 
 // --- [SHARED CASES] --------------------------------------------------------------------
 
@@ -49,7 +49,7 @@ async fn a_retained_stream_lease_keeps_its_failure_payload_after_the_record_ages
     let letters = stream.dead(NonZero::<u16>::MIN);
     assert_matches!(letters.as_slice(), [letter] if letter.id == delivered.lease.id && letter.cause == DeadCause::Failed
         && letter.stream.as_ref().is_some_and(|origin| origin.group == "index" && origin.position == 0));
-    assert_eq!(letters.first().map(zirbana_worker::protocol::DeadLetter::decode::<u32>).transpose()?, Some(73));
+    assert_eq!(letters.first().map(zirbana_jobs::protocol::DeadLetter::decode::<u32>).transpose()?, Some(73));
     completed(&exported, &next, Outcome::Completed).await?;
     indexed.close(Stop::default()).await?;
     exported.close(Stop::default()).await?;

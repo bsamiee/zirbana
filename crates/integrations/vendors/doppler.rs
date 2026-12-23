@@ -6,11 +6,11 @@ use secrecy::zeroize::Zeroize;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_with::{As, BorrowCow};
-use zirbana_document::names::Name;
-use zirbana_document::registry::DOCKER_AUTH_CONFIG;
-use zirbana_document::wire::read;
+use zirbana::names::Name;
+use zirbana::registry::DOCKER_AUTH_CONFIG;
+use zirbana::wire::read;
 
-use crate::error::{Call, VendorsError};
+use crate::errors::{Call, VendorsError};
 use crate::http::{client, exchange};
 
 // --- [MODELS] --------------------------------------------------------------------------

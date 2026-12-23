@@ -5,12 +5,12 @@ use std::string::FromUtf8Error;
 
 use itertools::Itertools;
 use rstest::rstest;
-use zirbana_document::host::paths::EngineHome;
-use zirbana_document::host::{Os, Scope};
-use zirbana_document::names::Name;
-use zirbana_supervisor::SupervisorError;
-use zirbana_supervisor::housekeeping::timer;
-use zirbana_supervisor::jobs::{File, Kind, files};
+use zirbana::host::paths::EngineHome;
+use zirbana::host::{Os, Scope};
+use zirbana::names::Name;
+use zirbana_service_manager::SupervisorError;
+use zirbana_service_manager::housekeeping::timer;
+use zirbana_service_manager::jobs::{File, Kind, files};
 
 use super::{daemons, local, prefix};
 

@@ -4,10 +4,10 @@ use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycl
 use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
 use serde_json::{Value, json};
 use validated::Validated;
-use zirbana_document::measure::Days;
+use zirbana::measure::Days;
 
 use super::{Action, BucketPolicy};
-use crate::error::{Call, ShareFailure};
+use crate::errors::{Call, ShareFailure};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -38,7 +38,7 @@ impl Configuration {
                 output
                     .policy
                     .ok_or_else(|| ShareFailure::Incomplete { call: call(), field: "Policy" })
-                    .and_then(|text| zirbana_document::wire::read(text.as_bytes()).map(Some).map_err(|source| ShareFailure::Undecoded { call: call(), source }))
+                    .and_then(|text| zirbana::wire::read(text.as_bytes()).map(Some).map_err(|source| ShareFailure::Undecoded { call: call(), source }))
             }
             Err(error) if error.as_service_error().and_then(ProvideErrorMetadata::code) == Some("NoSuchBucketPolicy") => Ok(None),
             Err(source) => Err(failed(bucket, "GetBucketPolicy")(source.into())),

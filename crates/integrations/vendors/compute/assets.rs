@@ -3,15 +3,15 @@ use core::num::NonZero;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot};
-use zirbana_document::machine::{Capacity, ProviderScope};
-use zirbana_document::measure::Size;
-use zirbana_document::names::VariableName;
+use zirbana::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot};
+use zirbana::machine::{Capacity, ProviderScope};
+use zirbana::measure::Size;
+use zirbana::names::VariableName;
 
 use super::digitalocean;
 use super::lifecycle::{Completion, OwnedInstance};
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [RESOURCES] -----------------------------------------------------------------------
 

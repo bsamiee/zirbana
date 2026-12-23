@@ -22,13 +22,13 @@ use tokio_util::task::TaskTracker;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::{inspection, metrics, plan};
-use zirbana_document::definition::Document;
-use zirbana_document::identity::LOCAL;
-use zirbana_document::measure::Duration;
-use zirbana_document::process::Stop;
+use zirbana::definition::Document;
+use zirbana::identity::LOCAL;
+use zirbana::measure::Duration;
+use zirbana::process::Stop;
 
 use crate::definition::Declaration;
-use crate::error::{CliError, McpError, Operation};
+use crate::errors::{CliError, McpError, Operation};
 use crate::project::{Project, load, shutdown};
 
 mod process;

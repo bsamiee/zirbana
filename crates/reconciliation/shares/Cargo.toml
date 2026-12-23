@@ -43,8 +43,8 @@ toml = { workspace = true, features = ["display"] }
 url.workspace = true
 validated.workspace = true
 walkdir.workspace = true
-zirbana-document.workspace = true
-zirbana-worker = { workspace = true, features = ["postgres"] }
+zirbana.workspace = true
+zirbana-jobs = { workspace = true, features = ["postgres"] }
 
 [lints]
 workspace = true

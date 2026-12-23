@@ -5,11 +5,11 @@ use core::error::Error;
 use jiff::SignedDuration;
 use rstest::rstest;
 use zirbana_deployment::shares::worked;
-use zirbana_document::error::{Refusal, Subject};
-use zirbana_document::identity::{Id, Owner};
-use zirbana_document::names::Name;
-use zirbana_plan::services;
-use zirbana_shares::error::ShareFailure;
+use zirbana::errors::{Refusal, Subject};
+use zirbana::identity::{Id, Owner};
+use zirbana::names::Name;
+use zirbana_placement::services;
+use zirbana_shares::errors::ShareFailure;
 use zirbana_shares::postgres::{Capacity, Change, Database, DatabaseStructure, Desired, Home, Login, Observed, Role, Row, Server, Work, plan};
 
 use super::postgres::{CAPACITY, owner, requested, server};

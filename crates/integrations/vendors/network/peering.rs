@@ -10,13 +10,13 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_document::network::vpc::NetworkProvider;
+use zirbana::network::vpc::NetworkProvider;
 
 use super::{Instance, OperationScope, Outcome, Receipt, Scope, aws, digitalocean, google, same_identity};
 use crate::account::Provider;
 use crate::azure::{AzureOperation, NETWORK_API, Reference, Resource, Revision, arm};
 use crate::compute::lifecycle::Completion;
-use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
+use crate::errors::{VendorsError, aws_error, aws_mutation, sdk};
 
 // --- [CONNECTION] ----------------------------------------------------------------------
 

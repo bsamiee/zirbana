@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{missing, path, read, refuse, submitted};
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 use crate::network::{CloudRoute, NextHop, OperationScope, Outcome, RouteTable, VirtualMachine, route_name};
 
 // --- [OBSERVATIONS] --------------------------------------------------------------------

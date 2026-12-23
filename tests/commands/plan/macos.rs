@@ -9,7 +9,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana_document::host::paths::{EngineHome, Location};
+use zirbana::host::paths::{EngineHome, Location};
 
 use super::super::{Process, until};
 use super::Project;

@@ -8,12 +8,12 @@ use secrecy::SecretString;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{SignalKind, signal};
 use zirbana_deployment::host::{Host, Run, STARTED};
-use zirbana_document::definition::Document;
-use zirbana_document::measure::Duration;
-use zirbana_document::process::Stop;
+use zirbana::definition::Document;
+use zirbana::measure::Duration;
+use zirbana::process::Stop;
 
 use crate::definition::{Declaration, evaluate};
-use crate::error::{CliError, Operation};
+use crate::errors::{CliError, Operation};
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct Project {
@@ -45,8 +45,8 @@ impl Project {
             root,
             home: self.home()?,
             path: self.path.clone(),
-            auth_config: credential(zirbana_document::registry::DOCKER_AUTH_CONFIG),
-            doppler_token: credential(zirbana_document::provider::doppler::TOKEN),
+            auth_config: credential(zirbana::registry::DOCKER_AUTH_CONFIG),
+            doppler_token: credential(zirbana::provider::doppler::TOKEN),
             started: self.started.unwrap_or_else(Timestamp::now),
         })
     }

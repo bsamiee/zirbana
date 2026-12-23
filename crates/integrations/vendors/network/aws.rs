@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::Instance;
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
+use crate::errors::{VendorsError, aws_error, aws_mutation, sdk};
 
 // --- [NETWORKS] ------------------------------------------------------------------------
 

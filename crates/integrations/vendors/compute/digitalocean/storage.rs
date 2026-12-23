@@ -6,14 +6,14 @@ use itertools::Itertools;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::provider::digitalocean::Server;
+use zirbana::provider::digitalocean::Server;
 
 use super::{DigitalOceanAction, Links, action_request, assign_tag, execute, owns, read, tagged};
 use crate::account::Provider;
 use crate::compute::assets::{Attachment, Change, Details, Identity, Kind, Lookup, Object, Receipt, Resource, gibibytes, resource};
 use crate::compute::{ALLOCATION_LABEL, droplet_tag, lifecycle};
 use crate::digitalocean::{Api, missing};
-use crate::error::{VendorsError, sdk};
+use crate::errors::{VendorsError, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -435,8 +435,8 @@ pub(in crate::compute) async fn change(api: &Api, spec: &Server, change: Change<
             create_volume_snapshot(api, volume_id(disk)?, &owned_name(attempt), &tag(owner)?, &droplet_tag(attempt)).await.map(|snapshot| Receipt::identified(snapshot.id)),
         Change::ReserveAddress { family } => {
             let family = match family {
-                zirbana_document::machine::assets::AddressFamily::Ipv4 => AddressFamily::Ipv4 { project: None },
-                zirbana_document::machine::assets::AddressFamily::Ipv6 => AddressFamily::Ipv6,
+                zirbana::machine::assets::AddressFamily::Ipv4 => AddressFamily::Ipv4 { project: None },
+                zirbana::machine::assets::AddressFamily::Ipv6 => AddressFamily::Ipv6,
             };
             reserve_address(api, region(spec)?, family).await.map(|(ip, action)| changed(&ip.to_string(), action))
         }

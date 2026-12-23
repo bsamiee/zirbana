@@ -27,12 +27,12 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tonic_types::Status;
 use uuid::Uuid;
-use zirbana_metrics::error::{ExportFailure, HistoryFailure, ScrapeFailure};
-use zirbana_metrics::history::{History, Retention};
-use zirbana_metrics::otlp::{Batch, Collector, Delivery, Destination, Protocol};
-use zirbana_metrics::prometheus::scrape;
-use zirbana_metrics::receiver::{Limits, serve};
-use zirbana_metrics::report::{Filter, View};
+use zirbana_telemetry::errors::{ExportFailure, HistoryFailure, ScrapeFailure};
+use zirbana_telemetry::history::{History, Retention};
+use zirbana_telemetry::otlp::{Batch, Collector, Delivery, Destination, Protocol};
+use zirbana_telemetry::prometheus::scrape;
+use zirbana_telemetry::receiver::{Limits, serve};
+use zirbana_telemetry::report::{Filter, View};
 
 const DEADLINE: Duration = Duration::from_secs(8);
 const PROTOBUF: &str = "application/x-protobuf";

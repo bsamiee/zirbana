@@ -18,10 +18,10 @@ use itertools::Itertools;
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::provider::{Form, cloudflare, digitalocean};
+use zirbana::provider::{Form, cloudflare, digitalocean};
 
 use crate::account::{Accounts, Provider};
-use crate::error::{VendorsError, aws_error, aws_mutation, sdk};
+use crate::errors::{VendorsError, aws_error, aws_mutation, sdk};
 use crate::http::{client, requested};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -456,18 +456,18 @@ impl Store {
     }
 }
 
-pub async fn store(bucket: &zirbana_document::storage::Bucket, accounts: &Accounts) -> Result<Store, VendorsError> {
+pub async fn store(bucket: &zirbana::storage::Bucket, accounts: &Accounts) -> Result<Store, VendorsError> {
     let accounts = accounts.scope(bucket.credential_scope());
     let name = bucket.name();
     let keys = bucket.credential();
     let store = match bucket {
-        zirbana_document::storage::Bucket::Aws(bucket) => Store::aws(&accounts.aws_in(bucket.region.as_deref(), name).await?),
-        zirbana_document::storage::Bucket::Cloudflare(_) => r2(&accounts, name)?,
-        zirbana_document::storage::Bucket::Compatible(store) => {
+        zirbana::storage::Bucket::Aws(bucket) => Store::aws(&accounts.aws_in(bucket.region.as_deref(), name).await?),
+        zirbana::storage::Bucket::Cloudflare(_) => r2(&accounts, name)?,
+        zirbana::storage::Bucket::Compatible(store) => {
             let [id, secret] = accounts.keys(keys, name)?;
             Store::compatible(&store.region, store.endpoint.to_string(), id, secret, bucket.session_token().and_then(|setting| accounts.value(setting)), AddressingStyle::Path)
         }
-        zirbana_document::storage::Bucket::Backblaze(_) => accounts.backblaze(name).await?,
+        zirbana::storage::Bucket::Backblaze(_) => accounts.backblaze(name).await?,
     };
     Ok(store)
 }

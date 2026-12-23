@@ -22,10 +22,10 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana_document::names::Name;
-use zirbana_document::provider::cloudflare;
+use zirbana::names::Name;
+use zirbana::provider::cloudflare;
 use zirbana_state::bucket::{ObjectKind, StateKey, Store};
-use zirbana_state::error::StateFailure;
+use zirbana_state::errors::StateFailure;
 use zirbana_state::unit::{Holder, Revision, Scope};
 
 use super::variable;

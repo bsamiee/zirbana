@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::{CommandOutput, Privilege};
 
-use crate::error::MachineError;
+use crate::errors::MachineError;
 
 pub(crate) async fn batch<const N: usize>(connection: &Connection, probes: [&str; N], arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<[CommandOutput; N], MachineError> {
     let malformed = || MachineError::reading(connection, "host probe response");

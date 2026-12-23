@@ -19,21 +19,21 @@ use zirbana_docker::endpoint::Docker;
 use zirbana_docker::DockerError;
 use zirbana_docker::project::{Project, labels};
 use zirbana_docker::rollout::{Change, changed, upload};
-use zirbana_document::catalog::postgres::{PORT, USER};
-use zirbana_document::catalog::{Member, ServiceMode, Upload, form};
-use zirbana_document::category::Category;
-use zirbana_document::error::Refusal;
-use zirbana_document::names::Name;
-use zirbana_document::process::Ready;
-use zirbana_document::secret::Generated;
-use zirbana_image::acquisition::{Image, acquire};
-use zirbana_worker::error::{Code, Fault};
-use zirbana_worker::postgres::maintenance::{Disposition, Swept, append, lift, reopen, retire, sweep, transfer, trim};
-use zirbana_worker::postgres::schema::{Home, install, current};
-use zirbana_worker::postgres::{self, Postgres};
-use zirbana_worker::protocol::{Answer, Channel, DeadCause, DeadLetter, InitialPosition, Outcome, Poll, PositiveDuration, Reason, Replay, Send, Stop, StreamCommit};
-use zirbana_worker::worker::{Config, Worker};
-use zirbana_worker_tests::{Case, ONE, Store, completed, decoded, work};
+use zirbana::catalog::postgres::{PORT, USER};
+use zirbana::catalog::{Member, ServiceMode, Upload, form};
+use zirbana::category::Category;
+use zirbana::errors::Refusal;
+use zirbana::names::Name;
+use zirbana::process::Ready;
+use zirbana::secret::Generated;
+use zirbana_build::acquisition::{Image, acquire};
+use zirbana_jobs::errors::{Code, Fault};
+use zirbana_jobs::postgres::maintenance::{Disposition, Swept, append, lift, reopen, retire, sweep, transfer, trim};
+use zirbana_jobs::postgres::schema::{Home, install, current};
+use zirbana_jobs::postgres::{self, Postgres};
+use zirbana_jobs::protocol::{Answer, Channel, DeadCause, DeadLetter, InitialPosition, Outcome, Poll, PositiveDuration, Reason, Replay, Send, Stop, StreamCommit};
+use zirbana_jobs::worker::{Config, Worker};
+use zirbana_jobs_tests::{Case, ONE, Store, completed, decoded, work};
 
 use super::server::sqlstate;
 use crate::support::cleanup::Cleanup;
@@ -57,7 +57,7 @@ enum Failed {
     #[error(transparent)]
     Worker(#[from] Fault),
     #[error(transparent)]
-    Case(#[from] zirbana_worker_tests::Failed),
+    Case(#[from] zirbana_jobs_tests::Failed),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -773,8 +773,8 @@ async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refuse
         let unbounded = sqlstate(answered(pool, "SELECT zirbana.wait($1::uuid, $2::uuid, 'approved', NULL)::text", &run, &replay).await)?;
         let key = sqlx::query_scalar::<_, String>("SELECT zirbana.key($1::uuid, 'post')::text").bind(&run).fetch_one(pool).await?;
         let core = match postgres::journal(pool, &decoded(&format!(r#"{{"key":{{"id":"{run}","name":"post"}}}}"#))?).await? {
-            zirbana_worker::protocol::Reply::Key(text) => Some(text),
-            zirbana_worker::protocol::Reply::Step { result: _ } | zirbana_worker::protocol::Reply::Sleep(_) | zirbana_worker::protocol::Reply::Wait(_) | zirbana_worker::protocol::Reply::Emit(_) =>
+            zirbana_jobs::protocol::Reply::Key(text) => Some(text),
+            zirbana_jobs::protocol::Reply::Step { result: _ } | zirbana_jobs::protocol::Reply::Sleep(_) | zirbana_jobs::protocol::Reply::Wait(_) | zirbana_jobs::protocol::Reply::Emit(_) =>
                 None,
         };
         Ok((short, unbounded, Some(key) == core))

@@ -8,12 +8,12 @@ use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use zirbana_deployment::DeploymentError;
-use zirbana_document::definition::Document;
-use zirbana_document::definition::DocumentError;
-use zirbana_document::source::Sites;
+use zirbana::definition::Document;
+use zirbana::definition::DocumentError;
+use zirbana::source::Sites;
 use zirbana_terminal::process::Group;
 
-use crate::error::{CliError, DefinitionError, Found, Operation};
+use crate::errors::{CliError, DefinitionError, Found, Operation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -73,7 +73,7 @@ pub(crate) enum Output {
 
 pub(crate) struct Declaration {
     pub(crate) bytes: Vec<u8>,
-    pub(crate) project: zirbana_document::definition::Project,
+    pub(crate) project: zirbana::definition::Project,
     sites: Sites,
 }
 
@@ -81,7 +81,7 @@ impl Declaration {
     pub(crate) const fn document(&self) -> &Document { self.project.document() }
 
     pub(crate) fn value(&self) -> Result<serde_json::Value, CliError> {
-        zirbana_document::wire::read(&self.bytes).map_err(|source| DefinitionError::Shaped { written: self.sites.shape(&source).cloned(), source }.into())
+        zirbana::wire::read(&self.bytes).map_err(|source| DefinitionError::Shaped { written: self.sites.shape(&source).cloned(), source }.into())
     }
 
     pub(crate) fn attach(&self, error: CliError) -> CliError {
@@ -131,7 +131,7 @@ pub(crate) async fn evaluate(directory: &Path, path: &OsStr) -> Result<Declarati
         (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error),
     };
     let sites = Sites::read(&map).map_err(|source| DefinitionError::Unmapped { language, source })?;
-    let project = zirbana_document::definition::Project::from_json(&bytes).map_err(|error| match error {
+    let project = zirbana::definition::Project::from_json(&bytes).map_err(|error| match error {
         DocumentError::Shape(source) => DefinitionError::Shaped { written: sites.shape(&source).cloned(), source },
         DocumentError::Rules { diagnostics, .. } => DefinitionError::Refused(diagnostics.into_nonempty_iter().map(|item| sites.locate(item)).collect()),
     })?;

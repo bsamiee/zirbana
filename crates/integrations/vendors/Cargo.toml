@@ -79,7 +79,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 uuid = { workspace = true, features = ["serde", "v5"] }
 
-zirbana-document.workspace = true
+zirbana.workspace = true
 
 [lints]
 workspace = true

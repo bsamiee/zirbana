@@ -10,11 +10,11 @@ use std::process::{Command, Output, Stdio};
 use plist::{Dictionary, Value};
 use serde_json::json;
 use tokio::time;
-use zirbana_document::error::Subject;
-use zirbana_document::host::{Os, Scope};
-use zirbana_document::names::Name;
-use zirbana_supervisor::endpoint::Endpoint;
-use zirbana_supervisor::jobs::{self, Act, Plan, Status};
+use zirbana::errors::Subject;
+use zirbana::host::{Os, Scope};
+use zirbana::names::Name;
+use zirbana_service_manager::endpoint::Endpoint;
+use zirbana_service_manager::jobs::{self, Act, Plan, Status};
 
 use crate::support::{awaited, daemons, home, settled, unique};
 

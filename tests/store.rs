@@ -18,10 +18,10 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_document::error::Refusal;
-use zirbana_document::names::Name;
-use zirbana_document::secret::Generated;
-use zirbana_document::wire::read;
+use zirbana::errors::Refusal;
+use zirbana::names::Name;
+use zirbana::secret::Generated;
+use zirbana::wire::read;
 use zirbana_state::record::{
     CredentialKind, CredentialRequest, Instance, Lost, OwnershipConflict, Record, Replaced, ShareCredentials, VolumeObservation, assign_ports, draw_credentials, draw_secrets,
 };

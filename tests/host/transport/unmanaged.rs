@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use rustix::process::getuid;
 use serde_json::json;
 use tempfile::TempDir;
-use zirbana_document::host::{Os, Scope};
-use zirbana_supervisor::endpoint::{Endpoint, discover_programs};
-use zirbana_supervisor::jobs::{Act, Change, File, JobKey, Kind};
+use zirbana::host::{Os, Scope};
+use zirbana_service_manager::endpoint::{Endpoint, discover_programs};
+use zirbana_service_manager::jobs::{Act, Change, File, JobKey, Kind};
 
 use crate::support::daemons;
 

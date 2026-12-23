@@ -12,10 +12,10 @@ use serde::Serialize;
 use sqlx::{Acquire, AssertSqlSafe, Connection, PgConnection};
 use tokio::sync::{Mutex, OnceCell};
 use validated::Validated;
-use zirbana_document::catalog::postgres::{Extension, Setting};
+use zirbana::catalog::postgres::{Extension, Setting};
 
 use super::server::{SUPERUSER, admin, databases, refused};
-use crate::error::ShareFailure;
+use crate::errors::ShareFailure;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

@@ -19,9 +19,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::{Label, SessionHome, labelled};
-use zirbana_document::catalog::postgres::{EngineRole, POOLER, engine_role};
-use zirbana_document::host::paths::{EngineHome, Location};
-use zirbana_session::Client;
+use zirbana::catalog::postgres::{EngineRole, POOLER, engine_role};
+use zirbana::host::paths::{EngineHome, Location};
+use zirbana_leases::Client;
 
 use super::server::sqlstate;
 use crate::support::cleanup::Cleanup;
@@ -77,7 +77,7 @@ struct Attached {
 }
 
 impl Attached {
-    async fn start(home: &Path, folder: &Path, group: i32) -> Result<(Self, zirbana_session::Label), Box<dyn Error>> {
+    async fn start(home: &Path, folder: &Path, group: i32) -> Result<(Self, zirbana_leases::Label), Box<dyn Error>> {
         let mut child = Command::new(ENGINE)
             .args(["session", "attach"])
             .env("HOME", home)

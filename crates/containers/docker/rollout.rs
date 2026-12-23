@@ -14,12 +14,12 @@ use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use secrecy::ExposeSecret;
 use validated::Validated;
-use zirbana_document::catalog::Upload;
+use zirbana::catalog::Upload;
 
 use crate::archive::Entry;
 use crate::container::{Drift, Gate, Wanted};
 use crate::endpoint::Docker;
-use crate::error::{DockerError, Held, Holder};
+use crate::errors::{DockerError, Held, Holder};
 pub use crate::group::ReplacementGroup;
 use crate::group::receipts;
 use crate::network;

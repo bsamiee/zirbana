@@ -53,9 +53,9 @@ tower-service.workspace = true
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
-zirbana-document.workspace = true
-zirbana-files.workspace = true
-zirbana-session.workspace = true
+zirbana.workspace = true
+zirbana-filesystem.workspace = true
+zirbana-leases.workspace = true
 zirbana-ssh.workspace = true
 
 [lints]

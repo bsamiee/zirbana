@@ -19,8 +19,8 @@ use tokio::time::{self, Instant};
 use zirbana_deployment::session::VERSION;
 use zirbana_docker::endpoint::Docker;
 use zirbana_docker::project::session_labels;
-use zirbana_document::host::paths::{EngineHome, Location};
-use zirbana_session::{Client, Label, LeaseState};
+use zirbana::host::paths::{EngineHome, Location};
+use zirbana_leases::{Client, Label, LeaseState};
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -120,7 +120,7 @@ async fn lease_state(
             interval.tick().await;
             last = observer.status().await?.leases.remove(label);
             match expected(last.as_ref()) {
-                true => break Ok::<_, zirbana_session::SessionError>(()),
+                true => break Ok::<_, zirbana_leases::SessionError>(()),
                 false => (),
             }
         }

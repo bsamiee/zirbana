@@ -7,7 +7,7 @@ use serde_with::{BoolFromInt, DisplayFromStr, OneOrMany, PickFirst, serde_as};
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::Privilege;
 
-use crate::error::{Evidence, MachineError};
+use crate::errors::{Evidence, MachineError};
 use crate::probe;
 
 // --- [FILESYSTEM] ----------------------------------------------------------------------

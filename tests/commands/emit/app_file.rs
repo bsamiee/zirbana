@@ -13,10 +13,10 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use zirbana_deployment::application::public_configuration;
 use zirbana_deployment::DeploymentError;
-use zirbana_document::application::Setting;
-use zirbana_document::definition::Project;
-use zirbana_document::error::Refusal;
-use zirbana_document::names::Key;
+use zirbana::application::Setting;
+use zirbana::definition::Project;
+use zirbana::errors::Refusal;
+use zirbana::names::Key;
 
 use super::{Failure, assert_failed, document, engine, folder, listed};
 
@@ -195,7 +195,7 @@ process.stdout.write(JSON.stringify([found.auth.clientId, found.auth.callback, f
     ];
     let supplied = supplied.into_iter().map(|(name, value)| Ok((name.parse()?, SecretString::from(value)))).collect::<Result<Vec<_>, Refusal>>()?;
     let content = public_configuration(app, supplied)?;
-    let public: BTreeMap<&str, &str> = zirbana_document::wire::read(&content)?;
+    let public: BTreeMap<&str, &str> = zirbana::wire::read(&content)?;
     assert_eq!(
         public,
         BTreeMap::from([
@@ -268,7 +268,7 @@ fn fixture_can_resolve_its_app_relative_sql_from_the_registered_project_root() -
     let wire = document(&output)?;
     assert_eq!(wire.pointer("/apps/0/needs/db/postgres/structure"), Some(&json!("./sql")));
     let read = Command::new("node").arg("read.ts").current_dir(root.path().join("apps/shop")).output()?;
-    let request: Value = zirbana_document::wire::read(stdout(&read))?;
+    let request: Value = zirbana::wire::read(stdout(&read))?;
     assert_eq!(request, json!({"postgres": {"extensions": ["vector"], "structure": {"folder": "apps/shop/sql", "allow": []}}}));
     let records = fs_err::read_dir(home.path().join(".zirbana/roots"))?.map(|entry| entry.and_then(|held| fs_err::read_to_string(held.path()))).collect::<io::Result<Vec<_>>>()?;
     assert_eq!(records.iter().map(Path::new).collect::<Vec<_>>(), [fs_err::canonicalize(root.path())?.as_path()]);
@@ -441,7 +441,7 @@ print(dumps({
     let _document = document(&emitted)?;
     let ran =
         Command::new("python3").args(["-B", "-c", read]).current_dir(root.path().join(from)).env_remove("PYTHONPATH").env_remove("PYTHONHOME").env_remove("PYTHONSAFEPATH").envs(variables).output()?;
-    let resources: Value = zirbana_document::wire::read(stdout(&ran))?;
+    let resources: Value = zirbana::wire::read(stdout(&ran))?;
     assert_eq!(
         resources,
         json!({

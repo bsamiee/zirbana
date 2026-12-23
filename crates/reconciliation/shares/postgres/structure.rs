@@ -10,10 +10,10 @@ use petgraph::algo::{kosaraju_scc, toposort};
 use petgraph::graphmap::DiGraphMap;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
-use zirbana_document::catalog::postgres::SchemaRisk;
-use zirbana_document::error::By;
+use zirbana::catalog::postgres::SchemaRisk;
+use zirbana::errors::By;
 
-use crate::error::ShareFailure;
+use crate::errors::ShareFailure;
 
 // --- [DECLARATION] ---------------------------------------------------------------------
 
@@ -156,7 +156,7 @@ pub struct SchemaPlan {
 
 impl SchemaPlan {
     pub fn decode(schema: String, native: Vec<u8>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> {
-        let observed = zirbana_document::wire::read(&native)?;
+        let observed = zirbana::wire::read(&native)?;
         let plan = Self { schema, observed, native };
         Ok((!plan.observed.hazards.is_empty() || plan.executable()).then_some(plan))
     }

@@ -26,14 +26,14 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tokio_util::either::Either;
 use tower_service::Service;
-use zirbana_document::host::Os;
-use zirbana_document::host::paths::{EngineHome, Location};
+use zirbana::host::Os;
+use zirbana::host::paths::{EngineHome, Location};
 use zirbana_ssh::SshError;
 use zirbana_ssh::connection::Connection;
 use zirbana_ssh::exec::{Privilege, Process};
 use zirbana_ssh::forward::Target;
 
-use crate::error::DockerError;
+use crate::errors::DockerError;
 use crate::rollout::gone;
 
 // --- [TYPES] ---------------------------------------------------------------------------

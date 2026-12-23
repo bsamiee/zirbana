@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::Catalog;
 use crate::account::Provider;
 use crate::azure::{Page, ResourceManager, resource};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -154,7 +154,7 @@ pub(super) async fn read(subscription: &str, region: &str, tier: &str, size: &st
     Ok(Catalog { versions, zones, storage, high_availability, memory_bytes, vcpus, unresolved, ..Catalog::default() })
 }
 
-pub(super) async fn instance(spec: &zirbana_document::provider::azure::FlexibleServer, id: &str, manager: &ResourceManager) -> Result<Option<super::Instance>, VendorsError> {
+pub(super) async fn instance(spec: &zirbana::provider::azure::FlexibleServer, id: &str, manager: &ResourceManager) -> Result<Option<super::Instance>, VendorsError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Server {

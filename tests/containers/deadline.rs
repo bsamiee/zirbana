@@ -7,7 +7,7 @@ use rstest::rstest;
 use zirbana_docker::deadline::{Record, renewal};
 use zirbana_docker::DockerError;
 use zirbana_docker::project::Label;
-use zirbana_document::error::{Refusal, Rule};
+use zirbana::errors::{Refusal, Rule};
 
 use super::Failure;
 

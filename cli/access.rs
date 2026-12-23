@@ -5,9 +5,9 @@ use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use zirbana_deployment::access::{self, Address, LogOptions};
-use zirbana_document::names::Name;
+use zirbana::names::Name;
 
-use crate::error::CliError;
+use crate::errors::CliError;
 use crate::invocation::EnvironmentSelection;
 use crate::project::Project;
 

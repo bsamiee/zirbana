@@ -6,12 +6,12 @@ use google_cloud_dns_v1::model::{Change, ManagedZone, managed_zone};
 use google_cloud_gax::options::RequestOptionsBuilder;
 use google_cloud_gax::paginator::ItemPaginator;
 use uuid::Uuid;
-use zirbana_document::dns::GoogleDnsZone;
+use zirbana::dns::GoogleDnsZone;
 
 use super::records::{Live, exact_rows, exact_set, keep_native, presentation, remote_key};
 use super::zones::Located;
 use super::{Authority, ChangeId, ChangeStatus, Concurrency, Edit, Observation, RecordKey, Visibility, absolute, confirmed, failed, observed};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 const PROVIDER: &str = "Google Cloud DNS";
 
@@ -66,7 +66,7 @@ pub(super) async fn locate_google(zone: &GoogleDnsZone, credential: std::sync::A
             let (observation, identity) = google_observation(zone, &found)?;
             (observation.visibility == Some(Visibility::Public)).then_some(()).ok_or_else(|| VendorsError::OccupiedZone(zone.id.clone()))?;
             let resolved = GoogleDnsZone { managed_zone: identity, ..zone.clone() };
-            Ok(Some(Located { zone: zirbana_document::dns::Zone::Google(resolved), observation, operation: found.description.and_then(|description| description.parse().ok()) }))
+            Ok(Some(Located { zone: zirbana::dns::Zone::Google(resolved), observation, operation: found.description.and_then(|description| description.parse().ok()) }))
         }
         Err(source) => match super::records::failed("find a public Cloud DNS zone", source) {
             error if error.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
@@ -87,7 +87,7 @@ pub(super) async fn locate_google(zone: &GoogleDnsZone, credential: std::sync::A
     }
 }
 
-pub(super) async fn create_google(zone: &GoogleDnsZone, credential: std::sync::Arc<crate::google::Session>, operation: Uuid) -> Result<(zirbana_document::dns::Zone, Observation), VendorsError> {
+pub(super) async fn create_google(zone: &GoogleDnsZone, credential: std::sync::Arc<crate::google::Session>, operation: Uuid) -> Result<(zirbana::dns::Zone, Observation), VendorsError> {
     let client = credential.dns_zones().await?;
     let dns_name = absolute(zone.id.domain.as_ref()).map_err(|source| super::records::failed("encode the Cloud DNS zone name", source))?;
     let operation = operation.to_string();
@@ -100,11 +100,11 @@ pub(super) async fn create_google(zone: &GoogleDnsZone, credential: std::sync::A
         .with_idempotency(true)
         .send()
         .await
-        .map_err(crate::error::sdk(crate::account::Provider::Google, "create a public Cloud DNS zone"))
+        .map_err(crate::errors::sdk(crate::account::Provider::Google, "create a public Cloud DNS zone"))
         .map_err(VendorsError::mutation)?;
     let (observation, identity) = google_observation(zone, &found).map_err(VendorsError::unconfirmed)?;
     match observation.visibility {
-        Some(Visibility::Public) => Ok((zirbana_document::dns::Zone::Google(GoogleDnsZone { managed_zone: identity, ..zone.clone() }), observation)),
+        Some(Visibility::Public) => Ok((zirbana::dns::Zone::Google(GoogleDnsZone { managed_zone: identity, ..zone.clone() }), observation)),
         Some(Visibility::Private) => Err(VendorsError::OccupiedZone(zone.id.clone()).unconfirmed()),
         None => Err(VendorsError::Unreported { provider: PROVIDER, zone: zone.id.clone(), field: "public visibility" }.unconfirmed()),
     }
@@ -163,7 +163,7 @@ impl super::Driver for Google {
             .set_body(Change::new().set_deletions(deletes).set_additions(creates))
             .send()
             .await
-            .map_err(crate::error::sdk(crate::account::Provider::Google, "change Cloud DNS record sets"))
+            .map_err(crate::errors::sdk(crate::account::Provider::Google, "change Cloud DNS record sets"))
             .map_err(VendorsError::mutation)?;
         let id = result.id.filter(|id| !id.is_empty()).ok_or_else(|| super::records::failed("identify the Cloud DNS change", "missing change receipt").unconfirmed())?;
         Ok(vec![ChangeId::CloudDns(id)])

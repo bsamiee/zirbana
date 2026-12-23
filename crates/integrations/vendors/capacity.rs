@@ -7,11 +7,11 @@ use itertools::Itertools;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use zirbana_document::machine::Capacity;
-use zirbana_document::names::VariableName;
+use zirbana::machine::Capacity;
+use zirbana::names::VariableName;
 
 use crate::account::{Accounts, Provider};
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

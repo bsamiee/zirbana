@@ -13,14 +13,14 @@ use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
 use secrecy::ExposeSecret;
-use zirbana_document::catalog::Upload;
-use zirbana_document::local::{Container, Logs};
-use zirbana_document::measure::{Duration, Size};
-use zirbana_document::process::{Attempts, Keep, Lifetime, LifetimeDiscriminants, Probe, Ready, Restart, Start, Stop};
+use zirbana::catalog::Upload;
+use zirbana::local::{Container, Logs};
+use zirbana::measure::{Duration, Size};
+use zirbana::process::{Attempts, Keep, Lifetime, LifetimeDiscriminants, Probe, Ready, Restart, Start, Stop};
 
 use crate::deadline::Expiry;
 use crate::endpoint::Gateway;
-use crate::error::DockerError;
+use crate::errors::DockerError;
 use crate::project::{Label, Project, config_hash, fingerprint, labelled, labels, name, network};
 use crate::rollout::named;
 

@@ -17,12 +17,12 @@ use jsonc_parser::{CollectOptions, ParseOptions, parse_to_ast};
 use semver::{Version, VersionReq};
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 use validated::Validated;
-use zirbana_codegen::Artifact;
-use zirbana_codegen::declaration::{Bindings, Language, RenderOptions};
-use zirbana_document::definition::Document;
+use zirbana_bindings::Artifact;
+use zirbana_bindings::declaration::{Bindings, Language, RenderOptions};
+use zirbana::definition::Document;
 
 use crate::artifacts::{self, Edit};
-use crate::error::Failure;
+use crate::errors::Failure;
 
 pub(crate) fn write(workspace: &Metadata, version: Option<&Version>, preview: bool) -> Result<(), Failure> {
     let root = workspace.workspace_root.as_std_path();

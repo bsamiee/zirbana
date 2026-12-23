@@ -142,7 +142,7 @@ fn receive(reader: &mut impl BufRead) -> io::Result<Value> {
     let mut line = String::new();
     match reader.read_line(&mut line)? {
         0 => Err(ErrorKind::UnexpectedEof.into()),
-        _ => zirbana_document::wire::read(line.as_bytes()).map_err(io::Error::other),
+        _ => zirbana::wire::read(line.as_bytes()).map_err(io::Error::other),
     }
 }
 

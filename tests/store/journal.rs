@@ -2,8 +2,8 @@ use core::assert_matches;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
-use zirbana_document::names::Name;
-use zirbana_state::error::{JournalConflict, StateFailure};
+use zirbana::names::Name;
+use zirbana_state::errors::{JournalConflict, StateFailure};
 use zirbana_state::journal::{DatabaseIdentity, Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use zirbana_state::unit::Revision;
 
@@ -16,7 +16,7 @@ fn a_seed_settles_only_from_its_own_container_and_database() -> Result<(), Box<d
     let next = Revision::new(restarted);
     let app = "app:portfolio".parse()?;
     let process = Name::try_new("seed")?;
-    let machine = "machine:db-west".parse::<zirbana_document::identity::Id<{ zirbana_document::identity::Kind::Machine }>>()?;
+    let machine = "machine:db-west".parse::<zirbana::identity::Id<{ zirbana::identity::Kind::Machine }>>()?;
     let original = OperationId { revision: release, target: OperationTarget::Seed { app, process, database: DatabaseIdentity { cluster: 7345, oid: 16_391 } }, action: OperationAction::Run };
     let replaced = OperationId {
         revision: next,

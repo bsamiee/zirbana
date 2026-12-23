@@ -21,12 +21,12 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use zirbana_document::provider::aws::Ec2;
-use zirbana_document::wire::read;
+use zirbana::provider::aws::Ec2;
+use zirbana::wire::read;
 
 use crate::account::Provider;
 use crate::capacity::{Availability, Charge, Hardware, Location, Offering, Period, Place, Price, Quota, QuotaScope, ReservedStock, Storage};
-use crate::error::{VendorsError, aws_error, sdk};
+use crate::errors::{VendorsError, aws_error, sdk};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

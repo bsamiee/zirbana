@@ -5,12 +5,12 @@ use itertools::Itertools;
 pub use propagation::{Answer, AuthorityEvidence, Propagation, propagation, withdrawal};
 pub use records::{Challenge, ChangeId, ChangeStatus, Concurrency, Edit, Name, Plan, RData, Receipt, RecordKey, RecordSet, RecordType, Ttl, challenge, plan, resume};
 use serde::{Deserialize, Serialize};
-use zirbana_document::dns::Zone;
-use zirbana_document::identity::ZoneId;
+use zirbana::dns::Zone;
+use zirbana::identity::ZoneId;
 pub use zones::{PublicZone, ZoneAction, ZoneIntent, ZonePlan, ZoneReceipt};
 
 use crate::account::Accounts;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -148,7 +148,7 @@ impl BoundZone {
         let (observation, target) = match zone {
             Zone::External { id } => (external(id).await?, None),
             Zone::Cloudflare(zone) => {
-                let (observation, driver) = cloudflare::open(zone, accounts.token(zirbana_document::provider::cloudflare::CREDENTIAL, &zone.id)?).await?;
+                let (observation, driver) = cloudflare::open(zone, accounts.token(zirbana::provider::cloudflare::CREDENTIAL, &zone.id)?).await?;
                 (observation, Some(Target::Cloudflare(driver)))
             }
             Zone::Digitalocean(zone) => {

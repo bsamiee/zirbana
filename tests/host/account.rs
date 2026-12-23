@@ -1,8 +1,8 @@
 use std::{env, io};
 
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_document::registry::{DOCKER_AUTH_CONFIG, Registry};
-use zirbana_image::registry::{AuthConfig, Credential};
+use zirbana::registry::{DOCKER_AUTH_CONFIG, Registry};
+use zirbana_build::registry::{AuthConfig, Credential};
 
 const GHCR_PRIVATE: &str = "ghcr.io/bsamiee/zirbana-trial-private:1";
 const HUB_PRIVATE: &str = "docker.io/bsamiee/zirbana-trial-private:1";

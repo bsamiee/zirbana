@@ -4,16 +4,16 @@ use std::collections::BTreeMap;
 use nonempty_collections::nebts;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_document::application::connection::Encoding;
-use zirbana_document::application::{Once, Process, Steady};
-use zirbana_document::catalog::ClientType;
-use zirbana_document::definition::Project;
-use zirbana_document::error::{By, Field, Refusal, Subject};
-use zirbana_document::identity::{Id, Kind, Owner, ProcessReference};
-use zirbana_document::measure::Duration;
-use zirbana_document::names::{Key, Name};
-use zirbana_document::process::Stop;
-use zirbana_document::service::{Named, Objects, Queue, Receive, Request, Stream};
+use zirbana::application::connection::Encoding;
+use zirbana::application::{Once, Process, Steady};
+use zirbana::catalog::ClientType;
+use zirbana::definition::Project;
+use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::identity::{Id, Kind, Owner, ProcessReference};
+use zirbana::measure::Duration;
+use zirbana::names::{Key, Name};
+use zirbana::process::Stop;
+use zirbana::service::{Named, Objects, Queue, Receive, Request, Stream};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, project, thing};
 
@@ -56,7 +56,7 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
     let document = project.document();
     let mut written = Vec::new();
     document.write_json(&mut written)?;
-    let json: Value = zirbana_document::wire::read(&written)?;
+    let json: Value = zirbana::wire::read(&written)?;
     let processes = app.processes().collect::<Vec<_>>();
     let work = Process { once: Once::Continuous, keep: Steady { ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }, .. };
     let expected = [

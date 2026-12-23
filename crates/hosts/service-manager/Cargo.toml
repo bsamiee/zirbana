@@ -1,0 +1,51 @@
+[package]
+name = "zirbana-service-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Plan and reconcile services under launchd and systemd"
+keywords = ["systemd", "supervisor", "scheduling"]
+categories = ["os::unix-apis", "asynchronous"]
+
+[lib]
+path    = "lib.rs"
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[dependencies]
+croner.workspace = true
+backon.workspace = true
+base64.workspace = true
+derive_more = { workspace = true, features = ["display"] }
+fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
+hex = { workspace = true, features = ["std"] }
+hmac-sha256.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+petgraph = { workspace = true, features = ["graphmap", "std"] }
+plist.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+serde_with.workspace = true
+strum.workspace = true
+sysexits.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
+validated.workspace = true
+zirbana.workspace = true
+zirbana-filesystem.workspace = true
+zirbana-ssh.workspace = true
+
+[lints]
+workspace = true

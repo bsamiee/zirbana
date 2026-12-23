@@ -16,9 +16,9 @@ use tokio::time::Instant;
 use zirbana_docker::container::{Gate, helper};
 use zirbana_docker::project::Label;
 use zirbana_docker::readiness::tried;
-use zirbana_document::host::Os;
-use zirbana_metrics::docker::{Container, Measurements, Observation, observe};
-use zirbana_metrics::error::ContainerFailure;
+use zirbana::host::Os;
+use zirbana_telemetry::docker::{Container, Measurements, Observation, observe};
+use zirbana_telemetry::errors::ContainerFailure;
 
 use super::{Failure, PIN, docker_peer, logs, search};
 

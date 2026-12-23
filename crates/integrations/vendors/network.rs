@@ -6,13 +6,13 @@ use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_document::network::Subnet;
-use zirbana_document::network::vpc::{NetworkProvider, VirtualNetwork};
+use zirbana::network::Subnet;
+use zirbana::network::vpc::{NetworkProvider, VirtualNetwork};
 
 use crate::account::{Accounts, Provider};
 use crate::compute::AzureOperation;
 use crate::compute::lifecycle::Completion;
-use crate::error::VendorsError;
+use crate::errors::VendorsError;
 
 // --- [IDENTITY] ------------------------------------------------------------------------
 
