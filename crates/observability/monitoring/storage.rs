@@ -31,8 +31,6 @@ pub enum StoreError {
     ReadOnly,
     #[error("query the monitoring store")]
     Database(#[from] sqlx::Error),
-    #[error("decode the stored check time")]
-    Time(#[from] jiff::Error),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -65,7 +63,7 @@ impl MonitoringStore {
             .bind(probe.environment)
             .bind(probe.name)
             .bind(probe.location)
-            .bind(time_key(result.started))
+            .bind(nanoseconds(result.started))
             .bind(&result.failure)
             .execute(self.writer()?)
             .await?;
@@ -73,12 +71,12 @@ impl MonitoringStore {
     }
 
     pub async fn delete_results_before(&self, oldest: Timestamp) -> Result<u64, StoreError> {
-        Ok(sqlx::query("DELETE FROM check_result WHERE started < ?").bind(time_key(oldest)).execute(self.writer()?).await?.rows_affected())
+        Ok(sqlx::query("DELETE FROM check_result WHERE started < ?").bind(nanoseconds(oldest)).execute(self.writer()?).await?.rows_affected())
     }
 
     pub async fn check_results(&self, probe: ProbeIdentity<'_>, range: RangeInclusive<Timestamp>) -> Result<Vec<CheckResult>, StoreError> {
         let Some(pool) = &self.pool else { return Ok(Vec::new()) };
-        let rows = sqlx::query_as::<_, ([u8; 16], Option<String>)>(
+        let rows = sqlx::query_as::<_, (i64, Option<String>)>(
             "SELECT started, failure FROM check_result
              WHERE namespace = ?1 AND environment = ?2 AND name = ?3 AND location = ?4 AND started BETWEEN ?5 AND ?6 ORDER BY started",
         )
@@ -86,11 +84,12 @@ impl MonitoringStore {
         .bind(probe.environment)
         .bind(probe.name)
         .bind(probe.location)
-        .bind(time_key(*range.start()))
-        .bind(time_key(*range.end()))
+        .bind(nanoseconds(*range.start()))
+        .bind(nanoseconds(*range.end()))
         .fetch_all(pool)
         .await?;
-        rows.into_iter().map(|(started, failure)| Ok(CheckResult { started: Timestamp::from_nanosecond(i128::from_be_bytes(started) ^ i128::MIN)?, failure })).collect()
+        let result = |(started, failure): (i64, _)| Ok(CheckResult { started: Timestamp::from_nanosecond(started.into()).map_err(|source| sqlx::Error::Decode(source.into()))?, failure });
+        rows.into_iter().map(result).collect()
     }
 
     // --- [ALERTS]
@@ -106,7 +105,7 @@ impl MonitoringStore {
             ",
         )
         .bind(identity)
-        .bind(time_key(through))
+        .bind(nanoseconds(through))
         .bind(firing)
         .bind(payload)
         .execute(&mut *transaction)
@@ -130,4 +129,7 @@ fn options(path: &Path) -> Result<SqliteConnectOptions, StoreError> {
     Ok(SqliteConnectOptions::new().filename(file))
 }
 
-fn time_key(at: Timestamp) -> [u8; 16] { (at.as_nanosecond() ^ i128::MIN).to_be_bytes() }
+fn nanoseconds(at: Timestamp) -> i64 {
+    let nanos = at.as_nanosecond();
+    i64::try_from(nanos).unwrap_or(if nanos < 0 { i64::MIN } else { i64::MAX })
+}

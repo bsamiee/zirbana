@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use jiff::fmt::friendly::SpanPrinter;
 use reqwest::{Client, Url};
 use serde::Serialize;
-use zirbana_monitoring::alerts::AlertRule;
+use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::objectives::ObjectiveReport;
 use zirbana_monitoring::probes::{Check, CheckResult, ProbeError, ProbeIdentity};
 use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};

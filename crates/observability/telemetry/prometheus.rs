@@ -20,7 +20,7 @@ use prometheus_scraper::{Format, TextFormat, borrowed, owned, parse_payload};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
 
-use super::number;
+use crate::metrics::number;
 use crate::resources::instrumentation_scope;
 use crate::signals::{Batch, unix_nanos};
 

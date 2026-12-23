@@ -92,7 +92,6 @@ oci-spec.workspace = true
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"] }
 plist.workspace = true
 proptest.workspace = true
-prost.workspace = true
 rand = { workspace = true, features = ["std_rng", "sys_rng"] }
 rcgen.workspace = true
 redis.workspace = true
@@ -111,7 +110,6 @@ tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
-tonic-types.workspace = true
 zirbana-bindings.workspace = true
 zirbana-build.workspace = true
 zirbana-configuration.workspace = true

@@ -1238,6 +1238,10 @@ export type Telemetry = {
     readonly metrics?: Exporter | null;
     /** Export transport. Defaults to OTLP over HTTP with binary protobuf. */
     readonly protocol?: OtlpProtocol | null;
+    /** Largest batch the engine sends in one request: 64 MiB unless stated. */
+    readonly request?: Size | null;
+    /** Largest reply the engine reads: 4 MiB unless stated. */
+    readonly response?: Size | null;
     readonly traces?: Exporter | null;
 };
 

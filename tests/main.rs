@@ -8,7 +8,6 @@ mod daemons;
 #[path = "crates/definition/project/fixtures.rs"]
 mod fixtures;
 mod instances;
-mod metrics;
 mod plan;
 mod resources;
 #[path = "crates/infrastructure/placement/solutions.rs"]

@@ -8,7 +8,7 @@ use url::Url;
 use uuid::Uuid;
 use zirbana::quantities::Duration;
 use zirbana_monitoring::Probe;
-use zirbana_monitoring::alerts::AlertRule;
+use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::probes::ProbeIdentity;
 
 // --- [TYPES] ---------------------------------------------------------------------------

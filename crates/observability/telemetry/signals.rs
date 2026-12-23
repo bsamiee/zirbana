@@ -125,8 +125,6 @@ pub(crate) fn decode_json<'text, T: Deserialize<'text>>(text: &'text [u8]) -> Re
     serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
 }
 
-// --- [TIME]
-
 #[must_use]
 pub fn unix_nanos(time: Timestamp) -> Option<u64> { u64::try_from(time.as_nanosecond()).ok().filter(|&nanos| nanos != 0) }
 

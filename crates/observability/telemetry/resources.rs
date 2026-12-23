@@ -9,9 +9,11 @@ use serde::Serialize;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[cfg_attr(feature = "storage", derive(sqlx::FromRow))]
 pub struct ServiceIdentity {
     pub namespace: Option<String>,
     #[serde(rename = "service")]
+    #[cfg_attr(feature = "storage", sqlx(rename = "service"))]
     pub name: Option<String>,
     pub environment: Option<String>,
 }

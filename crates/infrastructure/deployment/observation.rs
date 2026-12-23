@@ -9,7 +9,7 @@ use url::Url;
 use zirbana::host::paths::{Directory, EngineHome, Location};
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_monitoring::alerts::AlertRule;
+use zirbana_monitoring::objectives::AlertRule;
 use zirbana_monitoring::objectives::ObjectiveError;
 use zirbana_monitoring::probes::ProbeError;
 use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};

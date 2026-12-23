@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS check_result (
     environment TEXT NOT NULL,
     name TEXT NOT NULL,
     location TEXT NOT NULL,
-    started BLOB NOT NULL,
+    started INTEGER NOT NULL,
     failure TEXT,
     PRIMARY KEY (namespace, environment, name, location, started)
 ) STRICT, WITHOUT ROWID;
@@ -13,7 +13,7 @@ CREATE INDEX IF NOT EXISTS check_result_started
 
 CREATE TABLE IF NOT EXISTS alert_state (
     identity TEXT PRIMARY KEY,
-    through BLOB NOT NULL,
+    through INTEGER NOT NULL,
     firing INTEGER NOT NULL
 ) STRICT;
 

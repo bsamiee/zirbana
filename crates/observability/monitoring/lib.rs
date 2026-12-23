@@ -1,4 +1,3 @@
-pub mod alerts;
 pub mod objectives;
 pub mod probes;
 #[cfg(feature = "storage")]

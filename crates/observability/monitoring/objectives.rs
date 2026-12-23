@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use crate::alerts::{AlertRule, AlertState};
 use crate::probes::CheckResult;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -44,6 +43,23 @@ pub struct Outage {
     pub recovered: Option<Timestamp>,
     pub measured: Availability,
     pub causes: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct AlertRule {
+    pub budget: f64,
+    pub long: Duration,
+    pub short: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct AlertState {
+    pub rule: AlertRule,
+    pub limit: f64,
+    pub burn_rate: f64,
+    pub long: Availability,
+    pub short: Availability,
+    pub firing: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
