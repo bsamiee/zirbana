@@ -1,7 +1,7 @@
 use core::{future, iter};
 use std::ffi::OsString;
 
-use russh::{ChannelMsg, Pty, Sig};
+use russh::{Pty, Sig};
 use rustix::process::Signal;
 use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex, Winsize};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -10,7 +10,7 @@ use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
 
 use crate::client::Client;
-use crate::commands::{Completion, acknowledge, describe, quoted};
+use crate::commands::{Completion, Event, OutputChunk, describe, quoted};
 use crate::errors::{NoExitStatus, SshError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -26,33 +26,29 @@ impl Client {
         let label = line.as_deref().map_or_else(|| "login shell".to_owned(), describe);
         let failed = |source| SshError::ShellIo { host: self.host().to_owned(), source };
         let pty = console.terminal().map(|terminal| terminal.size().map(|size| (dimensions(size), modes(terminal)))).transpose().map_err(failed)?;
-        let (mut read, mut channel) = self.session().await?;
-        let write = channel.write.clone();
+        let mut session = self.session().await?;
+        let write = session.write.clone();
         if let Some(([cols, rows, width, height], terminal_modes)) = pty {
             write.request_pty(true, terminal_name, cols, rows, width, height, &terminal_modes).await.map_err(|source| self.failure("request a terminal", source))?;
-            acknowledge(&mut read, &mut channel, &label, NoExitStatus::Terminal).await?;
+            session.acknowledge(&label, NoExitStatus::Terminal).await?;
         }
         match line {
             None => write.request_shell(true).await,
             Some(line) => write.exec(true, line).await,
         }
         .map_err(|source| self.failure("request the interactive process", source))?;
-        channel.interrupt = true;
-        acknowledge(&mut read, &mut channel, &label, NoExitStatus::Refused).await?;
+        session.interrupt = true;
+        session.acknowledge(&label, NoExitStatus::Refused).await?;
         let completion = console
             .interact(
                 write.make_writer(),
                 async |output| {
-                    let mut completion = Completion::Open;
                     loop {
-                        match read.wait().await {
-                            Some(ChannelMsg::Data { data }) => output.stdout(&data).await.map_err(failed)?,
-                            Some(ChannelMsg::ExtendedData { data, ext: 1 }) => output.stderr(&data).await.map_err(failed)?,
-                            Some(ChannelMsg::Close) | None => {
-                                channel.closed = true;
-                                break Ok(completion);
-                            }
-                            message => completion = completion.record(message),
+                        match session.event().await {
+                            Event::Output(OutputChunk::Stdout(data)) => output.stdout(&data).await.map_err(failed)?,
+                            Event::Output(OutputChunk::Stderr(data)) => output.stderr(&data).await.map_err(failed)?,
+                            Event::OutputEnded => (),
+                            Event::Closed(completion) => break Ok(completion),
                         }
                     }
                 },

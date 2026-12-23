@@ -1,4 +1,5 @@
 use core::fmt;
+use core::future::poll_fn;
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
 use std::collections::VecDeque;
@@ -31,7 +32,7 @@ impl CommandOutput {
     fn require_success(self, host: &str, command: impl FnOnce() -> String) -> Result<Self, SshError> {
         match self.status {
             0 => Ok(self),
-            status => Err(exited(host, command(), status, &self.stderr)),
+            status => Err(SshError::Exited { host: host.to_owned(), command: command(), status, stderr: String::from_utf8_lossy_owned(self.stderr) }),
         }
     }
 }
@@ -46,50 +47,43 @@ pub enum OutputChunk {
 
 #[must_use]
 pub struct Process {
-    channel: ChannelGuard,
-    input: ProcessInput,
-    reading: ReusableBoxFuture<'static, (SessionReader, Option<ChannelMsg>)>,
+    input: Option<Pin<Box<dyn AsyncWrite + Send>>>,
+    ended: Pin<Box<WaitForCancellationFutureOwned>>,
+    reading: ReusableBoxFuture<'static, (Session, Event)>,
+    write: Arc<ChannelWriteHalf<Msg>>,
+    connection: Client,
     command: String,
-    stderr: VecDeque<u8>,
-    diagnostic_limit: usize,
     output: Bytes,
-    completion: Completion,
+    stderr: VecDeque<u8>,
     output_ended: bool,
     checked: bool,
-    reported: bool,
+    completion: Option<Completion>,
     shutdown_error: Option<io::Error>,
 }
 
-enum ProcessInput {
-    Open { write: Pin<Box<dyn AsyncWrite + Send>>, ended: Pin<Box<WaitForCancellationFutureOwned>> },
-    Closing(Pin<Box<dyn Future<Output = Result<(), russh::Error>> + Send>>),
-    Closed,
-}
-
 impl fmt::Debug for Process {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Process").field("host", &self.channel.connection.host()).field("fail_on_exit_status", &self.checked).finish_non_exhaustive()
-    }
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("Process").field("host", &self.connection.host()).field("fail_on_exit_status", &self.checked).finish_non_exhaustive() }
 }
 
 impl AsyncRead for Process {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         loop {
-            match (target.remaining(), self.output.len(), self.output_ended, self.checked, self.reported) {
-                (0, _, _, _, _) | (_, 0, true, false, _) | (_, 0, true, _, true) => break Poll::Ready(Ok(())),
-                (remaining, available @ 1.., _, _, _) => {
+            match (target.remaining(), self.output.len(), self.output_ended, self.checked) {
+                (0, ..) | (_, 0, true, false) => break Poll::Ready(Ok(())),
+                (remaining, available @ 1.., ..) => {
                     target.put_slice(&self.output.copy_to_bytes(remaining.min(available)));
                     break Poll::Ready(Ok(()));
                 }
-                (_, _, false, _, _) => match ready!(self.poll_message(cx)) {
-                    Some(OutputChunk::Stdout(data)) => self.output = data,
-                    Some(OutputChunk::Stderr(_)) | None => (),
-                },
-                (_, _, true, true, false) => {
-                    let completion = ready!(self.poll_closing(cx));
-                    let failure = self.shutdown_error.take();
-                    self.reported = true;
-                    break Poll::Ready(completion.and_then(|status| self.success(status)).map_err(io::Error::other).and(failure.map_or(Ok(()), Err)));
+                (_, _, false, _) =>
+                    if let Some(OutputChunk::Stdout(data)) = ready!(self.poll_event(cx)) {
+                        self.output = data;
+                    },
+                (_, _, true, true) => {
+                    let status = ready!(self.poll_closed(cx));
+                    self.checked = false;
+                    let output = CommandOutput { stdout: Vec::new(), stderr: self.stderr.iter().copied().collect(), status: status.map_err(io::Error::other)? };
+                    output.require_success(self.connection.host(), || self.command.clone()).map_err(io::Error::other)?;
+                    break Poll::Ready(self.shutdown_error.take().map_or(Ok(()), Err));
                 }
             }
         }
@@ -98,166 +92,133 @@ impl AsyncRead for Process {
 
 impl AsyncWrite for Process {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        let closed = self.channel.closed || self.channel.connection.is_closed();
-        match (bytes, &mut self.input, closed) {
-            ([], _, _) => Poll::Ready(Ok(0)),
-            (_, ProcessInput::Open { write, ended }, false) => match write.as_mut().poll_write(cx, bytes) {
-                Poll::Pending => match ended.as_mut().poll(cx) {
-                    Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                    Poll::Pending => Poll::Pending,
-                },
-                Poll::Ready(sent) => Poll::Ready(sent),
+        let open = self.completion.is_none() && !self.connection.is_closed();
+        match &mut self.input {
+            _ if bytes.is_empty() => Poll::Ready(Ok(0)),
+            Some(write) if open => match write.as_mut().poll_write(cx, bytes) {
+                Poll::Pending => self.ended.as_mut().poll(cx).map(|()| Err(io::ErrorKind::BrokenPipe.into())),
+                sent @ Poll::Ready(_) => sent,
             },
-            (_, _, _) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            _ => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut self.input {
-            ProcessInput::Open { write, .. } => write.as_mut().poll_flush(cx),
-            ProcessInput::Closing(_) | ProcessInput::Closed => Poll::Ready(Ok(())),
-        }
-    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.channel.closed {
-            self.input = ProcessInput::Closed;
-        }
-        loop {
-            match &mut self.input {
-                ProcessInput::Open { .. } => {
-                    let write = self.channel.write.clone();
-                    self.input = ProcessInput::Closing(Box::pin(async move { write.eof().await }));
-                }
-                ProcessInput::Closing(sent) => {
-                    let result = ready!(sent.as_mut().poll(cx)).map_err(|source| io::Error::other(self.channel.connection.failure("close process input", source)));
-                    self.input = ProcessInput::Closed;
-                    break Poll::Ready(result);
-                }
-                ProcessInput::Closed => break Poll::Ready(Ok(())),
-            }
-        }
+        let closed = match &mut self.input {
+            Some(write) => ready!(write.as_mut().poll_shutdown(cx)),
+            None => Ok(()),
+        };
+        self.input = None;
+        Poll::Ready(closed)
     }
 }
 
 impl Process {
-    fn opened(read: SessionReader, channel: ChannelGuard, command: String) -> Self {
-        let input = ProcessInput::Open { write: Box::pin(channel.write.make_writer()), ended: Box::pin(channel.connection.ended().clone().cancelled_owned()) };
+    fn opened(session: Session, command: String) -> Self {
+        let (write, connection) = (session.write.clone(), session.connection.clone());
         Self {
-            channel,
-            input,
-            reading: ReusableBoxFuture::new(receive(read)),
+            input: Some(Box::pin(write.make_writer())),
+            ended: Box::pin(connection.ended().clone().cancelled_owned()),
+            reading: ReusableBoxFuture::new(session.advance()),
+            write,
+            connection,
             command,
-            stderr: VecDeque::new(),
-            diagnostic_limit: Config::default().maximum_packet_size as usize,
             output: Bytes::new(),
-            completion: Completion::Open,
+            stderr: VecDeque::new(),
             output_ended: false,
             checked: false,
-            reported: false,
+            completion: None,
             shutdown_error: None,
         }
     }
 
     pub fn fail_on_exit_status(self) -> Self { Self { checked: true, ..self } }
 
-    pub async fn signal(&self, signal: Sig) -> Result<(), SshError> { self.channel.write.signal(signal).await.map_err(|source| self.channel.connection.failure("signal the remote process", source)) }
+    pub async fn signal(&self, signal: Sig) -> Result<(), SshError> { self.write.signal(signal).await.map_err(|source| self.connection.failure("signal the remote process", source)) }
 
     pub async fn next_output(&mut self) -> Option<OutputChunk> {
-        core::future::poll_fn(|cx| {
-            loop {
-                match (self.output.is_empty(), self.channel.closed) {
-                    (false, _) => break Poll::Ready(Some(OutputChunk::Stdout(core::mem::take(&mut self.output)))),
-                    (true, true) => break Poll::Ready(None),
-                    (true, false) =>
-                        if let Some(chunk) = ready!(self.poll_message(cx)) {
-                            break Poll::Ready(Some(chunk));
-                        },
+        poll_fn(|cx| {
+            while self.output.is_empty() && self.completion.is_none() {
+                if let Some(chunk) = ready!(self.poll_event(cx)) {
+                    return Poll::Ready(Some(chunk));
                 }
             }
+            Poll::Ready((!self.output.is_empty()).then(|| OutputChunk::Stdout(core::mem::take(&mut self.output))))
         })
         .await
     }
 
     pub async fn wait(mut self) -> Result<u32, SshError> {
-        let status = core::future::poll_fn(|cx| self.poll_closing(cx)).await?;
-        match self.shutdown_error.take() {
-            Some(source) if status == 0 => Err(SshError::Input { host: self.channel.connection.host().to_owned(), command: self.command, source }),
-            _ => Ok(status),
+        match (poll_fn(|cx| self.poll_closed(cx)).await?, self.shutdown_error.take()) {
+            (0, Some(source)) => Err(SshError::Input { host: self.connection.host().to_owned(), command: self.command, source }),
+            (status, _) => Ok(status),
         }
     }
 
-    fn poll_closing(&mut self, cx: &mut Context<'_>) -> Poll<Result<u32, SshError>> {
-        let finished = self.poll_finished(cx);
-        if self.channel.closed {
-            self.input = ProcessInput::Closed;
-            return finished;
-        }
-        if !matches!(self.input, ProcessInput::Closed)
-            && let Poll::Ready(result) = Pin::new(&mut *self).poll_shutdown(cx)
-        {
-            self.shutdown_error = result.err();
-        }
-        Poll::Pending
-    }
-
-    fn success(&mut self, status: u32) -> Result<(), SshError> {
-        match status {
-            0 => Ok(()),
-            status => Err(exited(self.channel.connection.host(), self.command.clone(), status, self.stderr.make_contiguous())),
-        }
-    }
-
-    fn poll_finished(&mut self, cx: &mut Context<'_>) -> Poll<Result<u32, SshError>> {
-        while !self.channel.closed {
-            drop(ready!(self.poll_message(cx)));
-        }
-        Poll::Ready(self.completion.result(&self.channel.connection, || self.command.clone(), self.stderr.make_contiguous()))
-    }
-
-    fn poll_message(&mut self, cx: &mut Context<'_>) -> Poll<Option<OutputChunk>> {
-        let (read, message) = ready!(self.reading.poll(cx));
-        self.reading.set(receive(read));
-        let chunk = match message {
-            Some(ChannelMsg::Data { data }) => Some(OutputChunk::Stdout(data)),
-            Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
-                let size = self.diagnostic_limit;
-                let first = data.len().saturating_sub(size);
-                let overflow = (self.stderr.len() + data.len().min(size)).saturating_sub(size);
-                self.stderr.drain(..overflow);
-                self.stderr.extend(data.iter().copied().skip(first));
-                Some(OutputChunk::Stderr(data))
+    fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<u32, SshError>> {
+        while self.completion.is_none() {
+            if self.poll_event(cx).is_pending() {
+                if self.input.is_some()
+                    && let Poll::Ready(closed) = Pin::new(&mut *self).poll_shutdown(cx)
+                {
+                    self.shutdown_error = closed.err();
+                }
+                return Poll::Pending;
             }
-            Some(ChannelMsg::Eof) => {
+        }
+        let stderr = self.stderr.make_contiguous();
+        Poll::Ready(self.completion.as_ref().unwrap_or(&Completion::Open).result(&self.connection, || self.command.clone(), stderr))
+    }
+
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<OutputChunk>> {
+        let (session, event) = ready!(self.reading.poll(cx));
+        self.reading.set(session.advance());
+        Poll::Ready(match event {
+            Event::Output(chunk) => {
+                if let OutputChunk::Stderr(data) = &chunk {
+                    let limit = Config::default().maximum_packet_size as usize;
+                    let kept = data.get(data.len().saturating_sub(limit)..).unwrap_or_default();
+                    self.stderr.drain(..(self.stderr.len() + kept.len()).saturating_sub(limit));
+                    self.stderr.extend(kept);
+                }
+                Some(chunk)
+            }
+            Event::OutputEnded => {
                 self.output_ended = true;
                 None
             }
-            Some(ChannelMsg::Close) | None => {
+            Event::Closed(completion) => {
                 self.output_ended = true;
-                self.channel.closed = true;
+                self.completion.get_or_insert(completion);
                 None
             }
-            message => {
-                self.completion = core::mem::replace(&mut self.completion, Completion::Open).record(message);
-                None
-            }
-        };
-        Poll::Ready(chunk)
+        })
     }
 }
 
-// --- [CHANNELS]
+// --- [SESSIONS]
 
-pub(crate) struct ChannelGuard {
+pub(crate) enum Event {
+    Output(OutputChunk),
+    OutputEnded,
+    Closed(Completion),
+}
+
+pub(crate) struct Session {
+    read: ChannelReadHalf,
+    pending: VecDeque<ChannelMsg>,
+    completion: Completion,
     pub(crate) write: Arc<ChannelWriteHalf<Msg>>,
     pub(crate) connection: Client,
     permit: Option<OwnedSemaphorePermit>,
     pub(crate) interrupt: bool,
-    pub(crate) closed: bool,
+    closed: bool,
     runtime: tokio::runtime::Handle,
 }
 
-impl Drop for ChannelGuard {
+impl Drop for Session {
     fn drop(&mut self) {
         if !self.closed && !self.connection.is_closed() {
             let (write, interrupt, permit) = (self.write.clone(), self.interrupt, self.permit.take());
@@ -273,47 +234,57 @@ impl Drop for ChannelGuard {
     }
 }
 
-pub(crate) async fn acknowledge(read: &mut SessionReader, channel: &mut ChannelGuard, command: &str, refusal: NoExitStatus) -> Result<(), SshError> {
-    let limit = Config::default().channel_buffer_size;
-    loop {
-        match read.read.wait().await {
-            Some(ChannelMsg::Success) => break Ok(()),
-            Some(ChannelMsg::Failure) => {
-                channel.interrupt = false;
-                let stderr: Vec<_> = read
-                    .pending
-                    .iter()
-                    .filter_map(|message| match message {
-                        ChannelMsg::ExtendedData { data, ext: 1 } => Some(data),
-                        _ => None,
-                    })
-                    .flatten()
-                    .copied()
-                    .collect();
-                break Err(unended(&channel.connection, command.to_owned(), refusal, &stderr));
+impl Session {
+    pub(crate) async fn acknowledge(&mut self, command: &str, refusal: NoExitStatus) -> Result<(), SshError> {
+        const REPLY: &str = "receive the SSH channel request reply";
+        let limit = Config::default().channel_buffer_size;
+        loop {
+            match self.read.wait().await {
+                Some(ChannelMsg::Success) => break Ok(()),
+                Some(ChannelMsg::Failure) => {
+                    self.interrupt = false;
+                    let stderr = self.pending.iter().filter_map(|message| if let ChannelMsg::ExtendedData { data, ext: 1 } = message { Some(data.as_ref()) } else { None });
+                    break Err(unended(&self.connection, command.to_owned(), refusal, &stderr.collect::<Vec<_>>().concat()));
+                }
+                Some(ChannelMsg::Close) | None => {
+                    self.closed = true;
+                    break Err(self.connection.failure(REPLY, russh::Error::Disconnect));
+                }
+                Some(ChannelMsg::WindowAdjusted { .. }) => (),
+                Some(message) if self.pending.len() < limit => self.pending.push_back(message),
+                Some(_) => break Err(self.connection.failure(REPLY, russh::Error::Inconsistent)),
             }
-            Some(ChannelMsg::Close) | None => {
-                channel.closed = true;
-                break Err(channel.connection.failure("receive the SSH channel request reply", russh::Error::Disconnect));
-            }
-            Some(ChannelMsg::WindowAdjusted { .. }) => (),
-            Some(message) if read.pending.len() < limit => read.pending.push_back(message),
-            Some(_) => break Err(channel.connection.failure("receive the SSH channel request reply", russh::Error::Inconsistent)),
         }
     }
-}
 
-pub(crate) struct SessionReader {
-    read: ChannelReadHalf,
-    pending: VecDeque<ChannelMsg>,
-}
-
-impl SessionReader {
-    pub(crate) async fn wait(&mut self) -> Option<ChannelMsg> {
-        match self.pending.pop_front() {
-            Some(message) => Some(message),
-            None => self.read.wait().await,
+    pub(crate) async fn event(&mut self) -> Event {
+        loop {
+            let message = match self.pending.pop_front() {
+                Some(message) => Some(message),
+                None => self.read.wait().await,
+            };
+            let ended = match message {
+                Some(ChannelMsg::Data { data }) => return Event::Output(OutputChunk::Stdout(data)),
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => return Event::Output(OutputChunk::Stderr(data)),
+                Some(ChannelMsg::Eof) => return Event::OutputEnded,
+                Some(ChannelMsg::Close) | None => {
+                    self.closed = true;
+                    return Event::Closed(core::mem::replace(&mut self.completion, Completion::Open));
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => Completion::Status(exit_status),
+                Some(ChannelMsg::ExitSignal { signal_name, core_dumped, error_message, lang_tag }) => Completion::Signal(ExitSignal { signal: signal_name, core_dumped, message: error_message, language: lang_tag }),
+                Some(ChannelMsg::Failure) => Completion::Refused,
+                Some(_) => continue,
+            };
+            if matches!(self.completion, Completion::Open) {
+                self.completion = ended;
+            }
         }
+    }
+
+    async fn advance(mut self) -> (Self, Event) {
+        let event = self.event().await;
+        (self, event)
     }
 }
 
@@ -325,21 +296,11 @@ pub(crate) enum Completion {
 }
 
 impl Completion {
-    pub(crate) fn record(self, message: Option<ChannelMsg>) -> Self {
-        match (self, message) {
-            (Self::Open, Some(ChannelMsg::ExitStatus { exit_status })) => Self::Status(exit_status),
-            (Self::Open, Some(ChannelMsg::ExitSignal { signal_name, core_dumped, error_message, lang_tag })) =>
-                Self::Signal(ExitSignal { signal: signal_name, core_dumped, message: error_message, language: lang_tag }),
-            (Self::Open, Some(ChannelMsg::Failure)) => Self::Refused,
-            (previous, _) => previous,
-        }
-    }
-
     pub(crate) fn result(&self, connection: &Client, command: impl FnOnce() -> String, stderr: &[u8]) -> Result<u32, SshError> {
-        let host = connection.host();
         match self {
             Self::Status(status) => Ok(*status),
-            Self::Signal(exit) => Err(SshError::Signalled { host: host.to_owned(), command: command(), exit: Box::new(exit.clone()), stderr: String::from_utf8_lossy(stderr).into_owned() }),
+            Self::Signal(exit) =>
+                Err(SshError::Signalled { host: connection.host().to_owned(), command: command(), exit: Box::new(exit.clone()), stderr: String::from_utf8_lossy(stderr).into_owned() }),
             Self::Refused => Err(unended(connection, command(), NoExitStatus::Refused, stderr)),
             Self::Open => Err(unended(connection, command(), NoExitStatus::Missing, stderr)),
         }
@@ -358,61 +319,56 @@ impl Client {
 
     pub async fn process(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process, SshError> {
         let command = quoted(command)?;
-        let (read, channel) = self.command_session(&command).await?;
-        Ok(Process::opened(read, channel, describe(&command)))
+        Ok(Process::opened(self.command_session(&command).await?, describe(&command)))
     }
 
     pub async fn subsystem(&self, name: &str) -> Result<Process, SshError> {
-        let (mut read, mut channel) = self.session().await?;
-        channel.interrupt = true;
-        channel.write.request_subsystem(true, name).await.map_err(|source| self.failure("request a subsystem", source))?;
+        let mut session = self.session().await?;
+        session.interrupt = true;
+        session.write.request_subsystem(true, name).await.map_err(|source| self.failure("request a subsystem", source))?;
         let name = format!("subsystem {name}");
-        acknowledge(&mut read, &mut channel, &name, NoExitStatus::Refused).await?;
-        Ok(Process::opened(read, channel, name))
+        session.acknowledge(&name, NoExitStatus::Refused).await?;
+        Ok(Process::opened(session, name))
     }
 
-    pub(crate) async fn session(&self) -> Result<(SessionReader, ChannelGuard), SshError> {
+    pub(crate) async fn session(&self) -> Result<Session, SshError> {
+        let disconnected = || self.failure("open a session", russh::Error::Disconnect);
         let permit = match self.sessions() {
             Some(limit) => tokio::select! {
-                () = self.ended().cancelled() => Err(self.failure("open a session", russh::Error::Disconnect)),
-                permit = limit.clone().acquire_owned() => permit.map(Some).map_err(|_| self.failure("open a session", russh::Error::Disconnect)),
+                () = self.ended().cancelled() => Err(disconnected()),
+                permit = limit.clone().acquire_owned() => permit.map(Some).map_err(|_| disconnected()),
             }?,
             None => None,
         };
         let (channel, permit) = self.channel(permit, async |connection| connection.handle().channel_open_session().await).await.map_err(|source| self.failure("open a session", source))?;
         let (read, write) = channel.split();
-        let read = SessionReader { read, pending: VecDeque::new() };
-        Ok((read, ChannelGuard { write: Arc::new(write), connection: self.clone(), permit, interrupt: false, closed: false, runtime: tokio::runtime::Handle::current() }))
+        let runtime = tokio::runtime::Handle::current();
+        Ok(Session { read, pending: VecDeque::new(), completion: Completion::Open, write: Arc::new(write), connection: self.clone(), permit, interrupt: false, closed: false, runtime })
     }
 
-    async fn command_session(&self, command: &[u8]) -> Result<(SessionReader, ChannelGuard), SshError> {
-        let (mut read, mut channel) = self.session().await?;
-        channel.interrupt = true;
-        channel.write.exec(true, command).await.map_err(|source| self.failure("request command execution", source))?;
-        acknowledge(&mut read, &mut channel, &describe(command), NoExitStatus::Refused).await?;
-        Ok((read, channel))
+    async fn command_session(&self, command: &[u8]) -> Result<Session, SshError> {
+        let mut session = self.session().await?;
+        session.interrupt = true;
+        session.write.exec(true, command).await.map_err(|source| self.failure("request command execution", source))?;
+        session.acknowledge(&describe(command), NoExitStatus::Refused).await?;
+        Ok(session)
     }
 
     async fn exchange(&self, command: &[u8], input: impl AsyncRead + Unpin) -> Result<CommandOutput, SshError> {
-        let (mut read, mut channel) = self.command_session(command).await?;
-        let write = channel.write.clone();
+        let mut session = self.command_session(command).await?;
+        let write = session.write.clone();
         let sending = async {
-            match write.data(input).await {
-                Ok(()) => write.eof().await,
-                Err(source) => Err(source),
-            }
+            write.data(input).await?;
+            write.eof().await
         };
         let mut receiving = core::pin::pin!(async {
-            let (mut stdout, mut stderr, mut completion) = (Vec::new(), Vec::new(), Completion::Open);
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
             loop {
-                match read.wait().await {
-                    Some(ChannelMsg::Data { data }) => stdout.extend_from_slice(&data),
-                    Some(ChannelMsg::ExtendedData { data, ext: 1 }) => stderr.extend_from_slice(&data),
-                    Some(ChannelMsg::Close) | None => {
-                        channel.closed = true;
-                        break completion.result(&channel.connection, || describe(command), &stderr).map(|status| CommandOutput { stdout, stderr, status });
-                    }
-                    message => completion = completion.record(message),
+                match session.event().await {
+                    Event::Output(OutputChunk::Stdout(data)) => stdout.extend_from_slice(&data),
+                    Event::Output(OutputChunk::Stderr(data)) => stderr.extend_from_slice(&data),
+                    Event::OutputEnded => (),
+                    Event::Closed(completion) => break completion.result(self, || describe(command), &stderr).map(|status| CommandOutput { stdout, stderr, status }),
                 }
             }
         });
@@ -440,17 +396,10 @@ pub(crate) fn quoted(arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result
 
 pub(crate) fn describe(command: &[u8]) -> String { String::from_utf8_lossy(command).into_owned() }
 
-fn exited(host: &str, command: String, status: u32, stderr: &[u8]) -> SshError { SshError::Exited { host: host.to_owned(), command, status, stderr: String::from_utf8_lossy(stderr).into_owned() } }
-
 fn unended(connection: &Client, command: String, reason: NoExitStatus, stderr: &[u8]) -> SshError {
     let source = match reason {
         NoExitStatus::Missing => connection.disconnect_cause(),
         NoExitStatus::Refused | NoExitStatus::Terminal => None,
     };
     SshError::NoExitStatus { host: connection.host().to_owned(), command, reason, stderr: String::from_utf8_lossy(stderr).into_owned(), source }
-}
-
-async fn receive(mut read: SessionReader) -> (SessionReader, Option<ChannelMsg>) {
-    let message = read.wait().await;
-    (read, message)
 }
