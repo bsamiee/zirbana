@@ -35,32 +35,77 @@ pub(crate) const OWNER_TAG: &str = "owner";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub struct Machines {
+pub struct Region {
     pub(crate) client: Client,
-    pub(crate) config: SdkConfig,
-    pub(crate) region: String,
+    pub(crate) name: String,
     pub(crate) zone: Option<String>,
+}
+
+impl Region {
+    #[must_use]
+    pub fn new(config: &SdkConfig, zone: Option<String>) -> Self { Self { client: Client::new(config), name: config.region().map_or_default(ToString::to_string), zone } }
+
+    pub(crate) async fn instance(&self, target: MachineIdentity<'_>) -> Result<Instance, ProviderError> {
+        let error = ProviderError::sdk(Provider::Aws, "identify the EC2 instance to change");
+        (target.id == target.immutable).ok_or_else(|| error("the instance no longer matches the recorded ID".to_owned()))?;
+        let found = existing(&self.client, target.id).await?;
+        require_zone(self.zone.as_deref(), &found)?;
+        let recorded = target.owner.map(|id| id.to_string());
+        (owner(&found).and_then(Tag::value) == recorded.as_deref()).then_some(found).ok_or_else(|| error(format!("{} has another owner", target.id)))
+    }
+
+    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        match operation.id.split_once('-').map(|(kind, _)| kind) {
+            Some("vol" | "snap") => self.has_changed_disk(operation).await,
+            Some("ami") => self.has_changed_image(operation).await,
+            Some("eipalloc") => self.has_changed_address(operation).await,
+            _ => self.has_changed_instance(operation).await,
+        }
+        .map(Progress::from)
+    }
+
+    async fn has_changed_instance(&self, operation: &Operation) -> Result<bool, ProviderError> {
+        let id = operation.id.as_str();
+        if operation.effect == Effect::Delete {
+            return find(&self.client, id).await.map(|held| held.is_none_or(|instance| instance.state().and_then(InstanceState::name) == Some(&InstanceStateName::Terminated)));
+        }
+        let held = existing(&self.client, id).await?;
+        let state = held.state().and_then(InstanceState::name);
+        reject_terminal(id, state, "confirm the EC2 instance change")?;
+        match &operation.effect {
+            Effect::Adopt(_) if owner(&held).is_none() => Ok(false),
+            Effect::Adopt(ownership) => require_owner(&held, id, *ownership).map(|()| true),
+            Effect::Power(true) => Ok(state == Some(&InstanceStateName::Running)),
+            Effect::Power(false) => Ok(state == Some(&InstanceStateName::Stopped)),
+            Effect::Resize(size) => Ok(held.instance_type().is_some_and(|kind| kind.as_str().eq_ignore_ascii_case(size))),
+            Effect::DiskRetention(disks) => Ok(has_retention(&held, *disks)),
+            _ => Err(operation.foreign()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Machines {
+    pub(crate) region: Region,
+    pub(crate) config: SdkConfig,
     pub(crate) instance_type: String,
 }
 
 impl Machines {
     #[must_use]
-    pub fn new(config: SdkConfig, instance_type: String, zone: Option<String>) -> Self {
-        let region = config.region().map_or_default(ToString::to_string);
-        Self { client: Client::new(&config), config, region, zone, instance_type }
-    }
+    pub fn new(config: SdkConfig, instance_type: String, zone: Option<String>) -> Self { Self { region: Region::new(&config, zone), config, instance_type } }
 
     pub(crate) fn matches_size(&self, machine: &Machine) -> bool { self.instance_type.eq_ignore_ascii_case(&machine.size) }
 
     pub(crate) async fn read(&self, id: &str) -> Result<Option<Machine>, ProviderError> {
         let provider = Provider::Aws;
-        let client = &self.client;
+        let client = &self.region.client;
         let Some(found) = find(client, id).await? else { return Ok(None) };
         let missing = |field| ProviderError::sdk(provider, "read EC2 instance details")(format!("{id} has no {field}"));
         let instance_id = found.instance_id().ok_or_else(|| missing("instance ID"))?;
         let status = found.state().and_then(|state| state.name()).ok_or_else(|| missing("state"))?;
         let size = found.instance_type().ok_or_else(|| missing("instance type"))?;
-        let zone = require_zone(self.zone.as_deref(), &found)?;
+        let zone = require_zone(self.region.zone.as_deref(), &found)?;
         let nics = found.network_interfaces();
         let secondary = nics.iter().flat_map(InstanceNetworkInterface::private_ip_addresses);
         let association = nics.iter().filter_map(|nic| nic.association()).chain(secondary.clone().filter_map(InstancePrivateIpAddress::association));
@@ -89,7 +134,7 @@ impl Machines {
             (!ipv6.is_empty())
                 .then(|| client.describe_subnets().set_subnet_ids(Some(ipv6.iter().map(|(subnet, _)| (*subnet).to_owned()).unique().collect())).into_paginator().items().send().try_collect()),
         );
-        let (subnets, specification) = future::join(subnets, offers::aws::instance_type(client, size, &self.region)).await;
+        let (subnets, specification) = future::join(subnets, offers::aws::instance_type(client, size, &self.region.name)).await;
         let subnets = subnets.transpose().map_err(read_error("read the EC2 IPv6 subnets"))?.unwrap_or_default();
         let hardware = specification.as_ref().map_or_else(Hardware::unknown, offers::aws::hardware);
         let cpus = found
@@ -137,7 +182,7 @@ impl Machines {
                 InstanceStateName::Pending | InstanceStateName::Stopping | InstanceStateName::ShuttingDown => PowerState::Transitioning,
                 _ => PowerState::Unknown,
             },
-            region: self.region.clone(),
+            region: self.region.name.clone(),
             zone: zone.map(str::to_owned),
             size: size.as_str().to_owned(),
             hardware: Hardware { vcpus: cpus, architectures: found.architecture().map_or(hardware.architectures, |arch| vec![architecture(arch.as_str())]), ..hardware },
@@ -148,7 +193,7 @@ impl Machines {
 
     pub(crate) async fn create(&self, launch: &Launch, request: &CreateRequest<'_>, public_key: &str) -> Result<Receipt, ProviderError> {
         let provider = Provider::Aws;
-        let client = &self.client;
+        let client = &self.region.client;
         let subnet = self.subnet(launch, request.network).await?;
         let response = client.describe_images().image_ids(&launch.image).send().await.map_err(read_error("read the EC2 boot image"))?;
         let root = response
@@ -208,7 +253,7 @@ impl Machines {
             (Some(id), _) | (None, Some(id)) => Ok(id),
             (None, None) => Err(ProviderError::sdk(provider, "resolve the EC2 launch subnet")("no explicit subnet or prepared network attachment")),
         }?;
-        let response = self.client.describe_subnets().subnet_ids(id).send().await.map_err(read_error("read the EC2 launch subnet"))?;
+        let response = self.region.client.describe_subnets().subnet_ids(id).send().await.map_err(read_error("read the EC2 launch subnet"))?;
         let found = response
             .subnets()
             .iter()
@@ -216,12 +261,12 @@ impl Machines {
             .ok_or_else(|| ProviderError::sdk(provider, "read the EC2 launch subnet")(format!("{id} was absent from the response")))?;
         let wanted_vpc = attachment.map(|attachment| attachment.network.as_str());
         (wanted_vpc.is_none_or(|vpc| found.vpc_id() == Some(vpc))
-            && self.zone.as_deref().is_none_or(|zone| [Subnet::availability_zone_id(found), Subnet::availability_zone(found)].contains(&Some(zone))))
+            && self.region.zone.as_deref().is_none_or(|zone| [Subnet::availability_zone_id(found), Subnet::availability_zone(found)].contains(&Some(zone))))
         .ok_or_else(|| {
             let actual_vpc = found.vpc_id().unwrap_or("unreported VPC");
             let actual_zone = found.availability_zone_id().or_else(|| found.availability_zone()).unwrap_or("unreported zone");
             let expected_vpc = wanted_vpc.unwrap_or("any VPC");
-            let expected_zone = self.zone.as_deref().unwrap_or("any zone");
+            let expected_zone = self.region.zone.as_deref().unwrap_or("any zone");
             ProviderError::sdk(provider, "match the EC2 launch subnet")(format!("{id} is in {actual_vpc}/{actual_zone}, expected {expected_vpc}/{expected_zone}"))
         })?;
         Ok(id)
@@ -229,13 +274,13 @@ impl Machines {
 
     pub(crate) async fn recover(&self, _launch: &Launch, request: &CreateRequest<'_>, held: Option<&Receipt>) -> Result<Option<Receipt>, ProviderError> {
         let token = request.owner.to_string();
-        let reservations = self.client.describe_instances().filters(attribute("client-token", &token)).into_paginator().items().send().try_collect().await;
+        let reservations = self.region.client.describe_instances().filters(attribute("client-token", &token)).into_paginator().items().send().try_collect().await;
         let reservations = reservations.map_err(read_error("recover the EC2 launch"))?;
         let created = unique(reservations.iter().flat_map(Reservation::instances), &token, "recover the EC2 launch")?
             .map(|instance| {
                 let id = instance.instance_id().ok_or_else(|| ProviderError::sdk(Provider::Aws, "identify the recovered EC2 instance")(format!("no instance ID for request {token}")))?;
                 reject_terminal(id, instance.state().and_then(InstanceState::name), "recover a live EC2 instance")?;
-                require_zone(self.zone.as_deref(), instance)?;
+                require_zone(self.region.zone.as_deref(), instance)?;
                 require_owner(instance, id, request.owner)?;
                 Ok::<_, ProviderError>(receipt(id, request.owner))
             })
@@ -248,24 +293,24 @@ impl Machines {
 
     pub(crate) async fn adopt(&self, machine: MachineIdentity<'_>, _request: Uuid) -> Result<Submitted, ProviderError> {
         let (id, ownership) = recorded(machine)?;
-        let current = existing(&self.client, id).await?;
-        require_zone(self.zone.as_deref(), &current)?;
+        let current = existing(&self.region.client, id).await?;
+        require_zone(self.region.zone.as_deref(), &current)?;
         let tag_value = ownership.to_string();
         match owner(&current) {
             Some(tag) if tag.value() == Some(tag_value.as_str()) => Ok(Submitted::unchanged(id)),
             Some(tag) => Err(ProviderError::sdk(Provider::Aws, "adopt the EC2 instance")(format!("{id} already has recorded owner {}", tag.value().unwrap_or("an unreported owner")))),
             None => {
                 reject_terminal(id, current.state().and_then(|state| state.name()), "adopt the EC2 instance")?;
-                self.client.create_tags().resources(id).tags(Tag::builder().key(OWNER_TAG).value(tag_value).build()).send().await.map_err(write_error("adopt the EC2 instance"))?;
-                Ok(Submitted::new(id, Some(Operation::new(id, Effect::Adopt(ownership)))))
+                self.region.client.create_tags().resources(id).tags(Tag::builder().key(OWNER_TAG).value(tag_value).build()).send().await.map_err(write_error("adopt the EC2 instance"))?;
+                Ok(Operation::submitted(id, Effect::Adopt(ownership)))
             }
         }
     }
 
     pub(crate) async fn is_adopted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
         let (id, ownership) = recorded(machine)?;
-        let current = existing(&self.client, id).await?;
-        require_zone(self.zone.as_deref(), &current)?;
+        let current = existing(&self.region.client, id).await?;
+        require_zone(self.region.zone.as_deref(), &current)?;
         Ok(owner(&current).and_then(Tag::value) == Some(ownership.to_string().as_str()))
     }
 
@@ -284,13 +329,13 @@ impl Machines {
         match (state, running) {
             (Some(InstanceStateName::Running | InstanceStateName::Pending), true) | (Some(InstanceStateName::Stopped | InstanceStateName::Stopping), false) => Ok(Submitted::unchanged(id)),
             (Some(InstanceStateName::Stopped), true) => {
-                self.client.start_instances().instance_ids(id).send().await.map_err(write_error("start the EC2 instance"))?;
-                Ok(Submitted::new(id, Some(Operation::new(id, Effect::Power(true)))))
+                self.region.client.start_instances().instance_ids(id).send().await.map_err(write_error("start the EC2 instance"))?;
+                Ok(Operation::submitted(id, Effect::Power(true)))
             }
             (Some(InstanceStateName::Running), false) => {
                 require_ebs_boot(&current)?;
-                self.client.stop_instances().instance_ids(id).send().await.map_err(write_error("stop the EC2 instance"))?;
-                Ok(Submitted::new(id, Some(Operation::new(id, Effect::Power(false)))))
+                self.region.client.stop_instances().instance_ids(id).send().await.map_err(write_error("stop the EC2 instance"))?;
+                Ok(Operation::submitted(id, Effect::Power(false)))
             }
             _ => Err(ProviderError::sdk(Provider::Aws, "change the EC2 instance's power state")(format!("{id} is {}", state_label(state)))),
         }
@@ -304,37 +349,39 @@ impl Machines {
         match state {
             _ if kind.is_some_and(|actual| actual.eq_ignore_ascii_case(&self.instance_type)) => Ok(Submitted::unchanged(id)),
             Some(InstanceStateName::Stopped) if current.root_device_type() == Some(&DeviceType::Ebs) => {
-                self.client
+                self.region
+                    .client
                     .modify_instance_attribute()
                     .instance_id(id)
                     .instance_type(AttributeValue::builder().value(&self.instance_type).build())
                     .send()
                     .await
                     .map_err(write_error("resize the stopped EC2 instance"))?;
-                Ok(Submitted::new(id, Some(Operation::new(id, Effect::Resize(self.instance_type.clone())))))
+                Ok(Operation::submitted(id, Effect::Resize(self.instance_type.clone())))
             }
             _ => Err(ProviderError::sdk(Provider::Aws, "resize the EC2 instance")(format!("{id} needs an EBS-backed boot disk and stopped state, found {}", state_label(state)))),
         }
     }
 
     async fn retain_disks(&self, (id, ownership): (&str, Uuid), disks: DiskRetention) -> Result<Submitted, ProviderError> {
-        let Some(current) = find(&self.client, id).await? else { return Ok(Submitted::unchanged(id)) };
-        require_zone(self.zone.as_deref(), &current)?;
+        let Some(current) = find(&self.region.client, id).await? else { return Ok(Submitted::unchanged(id)) };
+        require_zone(self.region.zone.as_deref(), &current)?;
         match current.state().and_then(|state| state.name()) {
             Some(InstanceStateName::Terminated) => Ok(Submitted::unchanged(id)),
             Some(InstanceStateName::ShuttingDown) => require_owner(&current, id, ownership).map(|()| Submitted::unchanged(id)),
             _ => {
                 require_owner(&current, id, ownership)?;
                 require_ebs_boot(&current)?;
-                set_retention(&self.client, &current, ownership, disks).await.map(|changed| Submitted::new(id, changed.then(|| Operation::new(id, Effect::DiskRetention(disks)))))
+                let changed = set_retention(&self.region.client, &current, ownership, disks).await?;
+                Ok(if changed { Operation::submitted(id, Effect::DiskRetention(disks)) } else { Submitted::unchanged(id) })
             }
         }
     }
 
     pub(crate) async fn delete(&self, machine: MachineIdentity<'_>, disks: DiskRetention, _request: Uuid) -> Result<Submitted, ProviderError> {
         let (id, ownership) = recorded(machine)?;
-        let Some(current) = find(&self.client, id).await? else { return Ok(Submitted::unchanged(id)) };
-        require_zone(self.zone.as_deref(), &current)?;
+        let Some(current) = find(&self.region.client, id).await? else { return Ok(Submitted::unchanged(id)) };
+        require_zone(self.region.zone.as_deref(), &current)?;
         let state = current.state().and_then(|state| state.name());
         match state {
             Some(InstanceStateName::Terminated) => Ok(Submitted::unchanged(id)),
@@ -342,9 +389,9 @@ impl Machines {
             Some(InstanceStateName::Stopped) => {
                 require_owner(&current, id, ownership)?;
                 require_ebs_boot(&current)?;
-                confirm_retention(&self.client, &current, ownership, disks).await?;
-                self.client.terminate_instances().instance_ids(id).send().await.map_err(write_error("terminate the stopped EC2 instance"))?;
-                Ok(Submitted::new(id, Some(Operation::new(id, Effect::Delete))))
+                confirm_retention(&self.region.client, &current, ownership, disks).await?;
+                self.region.client.terminate_instances().instance_ids(id).send().await.map_err(write_error("terminate the stopped EC2 instance"))?;
+                Ok(Operation::submitted(id, Effect::Delete))
             }
             _ => Err(ProviderError::sdk(Provider::Aws, "terminate the EC2 instance")(format!("{id} must be stopped, found {}", state_label(state)))),
         }
@@ -352,10 +399,10 @@ impl Machines {
 
     pub(crate) async fn is_deleted(&self, machine: MachineIdentity<'_>) -> Result<bool, ProviderError> {
         let (id, ownership) = recorded(machine)?;
-        match find(&self.client, id).await? {
+        match find(&self.region.client, id).await? {
             None => Ok(true),
             Some(instance) => {
-                require_zone(self.zone.as_deref(), &instance)?;
+                require_zone(self.region.zone.as_deref(), &instance)?;
                 match instance.state().and_then(|state| state.name()) {
                     Some(InstanceStateName::Terminated) => Ok(true),
                     _ => require_owner(&instance, id, ownership).map(|()| false),
@@ -364,30 +411,11 @@ impl Machines {
         }
     }
 
-    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.is_finished(operation).await.map(Progress::from) }
-
-    async fn is_finished(&self, operation: &Operation) -> Result<bool, ProviderError> {
-        let id = operation.id.as_str();
-        if operation.effect == Effect::Delete {
-            return find(&self.client, id).await.map(|held| held.is_none_or(|instance| instance.state().and_then(InstanceState::name) == Some(&InstanceStateName::Terminated)));
-        }
-        let held = existing(&self.client, id).await?;
-        let state = held.state().and_then(InstanceState::name);
-        reject_terminal(id, state, "confirm the EC2 instance change")?;
-        match &operation.effect {
-            Effect::Adopt(_) if owner(&held).is_none() => Ok(false),
-            Effect::Adopt(ownership) => require_owner(&held, id, *ownership).map(|()| true),
-            Effect::Power(true) => Ok(state == Some(&InstanceStateName::Running)),
-            Effect::Power(false) => Ok(state == Some(&InstanceStateName::Stopped)),
-            Effect::Resize(size) => Ok(held.instance_type().is_some_and(|kind| kind.as_str().eq_ignore_ascii_case(size))),
-            Effect::DiskRetention(disks) => Ok(has_retention(&held, *disks)),
-            _ => Err(operation.foreign()),
-        }
-    }
+    pub(crate) async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.region.status(operation).await }
 
     async fn owned(&self, id: &str, ownership: Uuid) -> Result<Instance, ProviderError> {
-        let instance = existing(&self.client, id).await?;
-        require_zone(self.zone.as_deref(), &instance)?;
+        let instance = existing(&self.region.client, id).await?;
+        require_zone(self.region.zone.as_deref(), &instance)?;
         require_owner(&instance, id, ownership)?;
         Ok(instance)
     }
@@ -410,7 +438,7 @@ pub struct Operation {
 }
 
 impl Operation {
-    pub(crate) fn new(id: &str, effect: Effect) -> Self { Self { id: id.to_owned(), effect } }
+    pub(crate) fn submitted(id: &str, effect: Effect) -> Submitted { Submitted::new(id, Some(Self { id: id.to_owned(), effect })) }
 
     pub(crate) fn foreign(&self) -> ProviderError { ProviderError::configuration(Provider::Aws, &self.id, "the operation changed another kind of resource") }
 }
@@ -419,7 +447,6 @@ impl Operation {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Effect {
     Create(Uuid),
-    CreateSnapshot(Uuid),
     Adopt(Uuid),
     Power(bool),
     Resize(String),
@@ -430,7 +457,6 @@ pub(crate) enum Effect {
     Assign(String),
     Unassign,
     Delete,
-    DeleteSnapshot,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -470,15 +496,6 @@ fn require_zone<'instance>(zone: Option<&str>, instance: &'instance Instance) ->
         ))),
         _ => Ok(zone_id.or(zone_name)),
     }
-}
-
-pub(crate) async fn machine_for(client: &Client, zone: Option<&str>, target: MachineIdentity<'_>) -> Result<Instance, ProviderError> {
-    let error = ProviderError::sdk(Provider::Aws, "identify the EC2 instance to change");
-    (target.id == target.immutable).ok_or_else(|| error("the instance no longer matches the recorded ID".to_owned()))?;
-    let found = existing(client, target.id).await?;
-    require_zone(zone, &found)?;
-    let recorded = target.owner.map(|id| id.to_string());
-    (owner(&found).and_then(Tag::value) == recorded.as_deref()).then_some(found).ok_or_else(|| error(format!("{} has another owner", target.id)))
 }
 
 pub(crate) fn is_ready<T>(id: &str, found: &Found<T>, owner: Uuid) -> Result<bool, ProviderError> {

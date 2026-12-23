@@ -23,8 +23,9 @@ use self::state_machine::Input;
 use crate::duration::PositiveDuration;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
+use crate::propagation::continue_trace;
 use crate::retry::RetryPolicy;
-use crate::schedule::Cron;
+use crate::schedule::{Cron, MissedTimes};
 use crate::stream::CommitPolicy;
 use crate::workflow::{Delivery, HandlerRequest, HandlerResponse};
 
@@ -47,6 +48,7 @@ pub struct WorkerConfig {
     pub retry: RetryPolicy,
     pub version: Option<String>,
     pub schedule: Option<Cron>,
+    pub missed: MissedTimes,
     pub lease: Option<PositiveDuration>,
     pub poll_interval: Option<PositiveDuration>,
     pub stream_commit: CommitPolicy,
@@ -156,11 +158,14 @@ impl Worker {
                 let lease = &delivery.envelope.lease;
                 let span = tracing::info_span!(
                     "process work",
+                    otel.kind = "consumer",
+                    messaging.operation.name = "process",
                     messaging.message.id = %lease.id,
                     messaging.delivery.attempt = lease.attempt.get(),
                     delivery = %lease.delivery,
                     position = delivery.envelope.position,
                 );
+                continue_trace(&span, &delivery.envelope.headers);
                 let handled = AssertUnwindSafe(async { process(&delivery).await }).catch_unwind().instrument(span);
                 let mut handled = core::pin::pin!(handled);
                 let completed = |result: Result<Outcome, Box<dyn core::any::Any + Send>>| {

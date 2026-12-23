@@ -17,8 +17,8 @@ bench = false
 [features]
 aws = ["dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-types", "dep:base64", "dep:ipnet", "zirbana-accounts/aws-pricing"]
 azure = ["dep:azure_core", "zirbana-accounts/azure"]
-digitalocean = ["zirbana-accounts/digitalocean"]
-google = ["dep:google-cloud-compute-v1", "dep:google-cloud-gax", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-compute"]
+digitalocean = ["dep:serde_with", "zirbana-accounts/digitalocean"]
+google = ["dep:google-cloud-compute-v1", "dep:google-cloud-gax", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "uuid/v5", "dep:zirbana-costs", "zirbana-accounts/google-compute", "zirbana-costs/google"]
 hostinger = ["dep:serde_with", "zirbana-accounts/hostinger"]
 incus = ["dep:serde_with", "zirbana-accounts/incus"]
 
@@ -48,6 +48,7 @@ serde_with = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync"] }
 uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
+zirbana-costs = { workspace = true, optional = true }
 
 [lints]
 workspace = true

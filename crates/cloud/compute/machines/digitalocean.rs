@@ -19,9 +19,25 @@ use crate::resource::{Operation, Submitted};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub(crate) const OWNER_TAG: &str = "owner:";
+
 const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Region {
+    pub client: Client,
+    pub slug: Option<String>,
+}
+
+impl Region {
+    pub(crate) fn slug(&self, resource: &str) -> Result<&str, ProviderError> {
+        self.slug.as_deref().filter(|slug| !slug.is_empty()).ok_or_else(|| ProviderError::configuration(PROVIDER, resource, "creating it needs a region"))
+    }
+
+    pub(crate) async fn status(&self, action: &ActionId) -> Result<Progress, ProviderError> { self.client.action(*action).await }
+}
 
 #[derive(Debug, Clone)]
 pub struct Machines {
@@ -209,7 +225,7 @@ pub(crate) struct Droplet {
     id: NonZero<u64>,
     name: String,
     status: String,
-    region: Region,
+    region: RegionSlug,
     size_slug: String,
     size: Option<Size>,
     vcpus: Option<u32>,
@@ -225,13 +241,13 @@ struct Size {
 }
 
 #[derive(Deserialize)]
-struct Region {
-    slug: String,
+pub(crate) struct RegionSlug {
+    pub slug: String,
 }
 
 #[derive(Deserialize)]
-struct Gpus {
-    count: Option<u32>,
+pub(crate) struct Gpus {
+    pub count: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -332,13 +348,11 @@ pub(crate) async fn find(client: &Client, id: NonZero<u64>) -> Result<Option<Dro
 
 async fn find_tagged(client: &Client, name: &str, ownership: &str) -> Result<Option<NonZero<u64>>, ProviderError> {
     let operation = "find a Droplet by its owner tag";
-    let (tagged_cpu, accelerators) =
+    let (tagged, accelerators) =
         join(client.list(["droplets"], [("tag_name", ownership)], |page: Multiple| page.droplets), client.list(["droplets"], [("type", "gpus")], |page: Multiple| page.droplets)).await;
-    let tagged_cpu = tagged_cpu?;
-    let gpu = accelerators?.into_iter().filter(|droplet| droplet.tags.iter().any(|tag| tag == ownership));
-    let identities = tagged_cpu
+    let identities = tagged?
         .into_iter()
-        .chain(gpu)
+        .chain(accelerators?.into_iter().filter(|droplet| droplet.tags.iter().any(|tag| tag == ownership)))
         .map(|droplet| {
             owns(&droplet, ownership)?;
             droplet
@@ -383,9 +397,9 @@ fn require_deleted_disk(machine: MachineIdentity<'_>, disks: DiskRetention) -> R
 
 // --- [OWNERS]
 
-pub(crate) fn owner_tag(owner: Uuid) -> String { format!("owner:{owner}") }
+pub(crate) fn owner_tag(owner: Uuid) -> String { format!("{OWNER_TAG}{owner}") }
 
-pub(crate) fn tagged_owner(tags: &[String]) -> Option<Uuid> { tags.iter().filter_map(|tag| tag.strip_prefix("owner:")).unique().exactly_one().ok()?.parse().ok() }
+pub(crate) fn tagged_owner(tags: &[String], namespace: &str) -> Option<Uuid> { tags.iter().filter_map(|tag| tag.strip_prefix(namespace)).unique().exactly_one().ok()?.parse().ok() }
 
 pub(crate) fn is_tagged(tags: &[String], identity: &str, subject: impl Display) -> Result<bool, ProviderError> {
     let namespace = identity.split_once(':').map(|(prefix, _)| prefix);

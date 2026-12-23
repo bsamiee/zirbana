@@ -25,12 +25,13 @@ pub struct VirtualMachine {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "AzureLaunch", description = "Provision a virtual machine with a caller-selected image and network interface.")]
+#[schemars(rename = "AzureLaunch", description = "Provision a virtual machine with a caller-selected image.")]
 pub struct Launch {
     pub resource_group: String,
     pub image: Image,
-    #[schemars(description = "The ARM resource ID of an existing network interface.")]
-    pub network_interface: String,
+    #[schemars(description = "The ARM resource ID of an existing network interface. Omit it to create one in the machine's network.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_interface: Option<String>,
     #[schemars(description = "Administrator username required by Azure for the VM.")]
     pub user: UserName,
     #[serde(default)]

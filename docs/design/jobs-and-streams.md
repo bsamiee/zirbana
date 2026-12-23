@@ -101,7 +101,8 @@ Expressions have five fields, in UTC unless `zone` names an IANA zone. `dst` is 
 - Consumer groups are `<app>/<worker>`. Records with equal keys go to one replica in order, others spread over replicas
 - New groups start at the oldest record unless `from` is `'end'` or a position
 - Failing records hold their key back through `attempts`, then become dead letters, and the key continues
-- PostgreSQL keeps records in range partitions, dropped by `DETACH PARTITION CONCURRENTLY` past `retention` or the stream's share of disk
+- PostgreSQL keeps `partition` records in each range partition, 200,000 unless stated
+- `DETACH PARTITION CONCURRENTLY` drops partitions past `retention` or the stream's share of disk
 - Unread records in a dropped partition are counted for each group and raise an alert
 - PostgreSQL streams take the write rate of one primary, and plans suggest NATS or Kafka from measured rate
 

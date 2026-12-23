@@ -12,7 +12,7 @@ use zirbana_compute::disks::{Attachment, Disk, Disks, Slot};
 use zirbana_compute::images::Images;
 use zirbana_compute::machines::{DiskRetention, Launch, MachineIdentity, Machines, aws, azure, digitalocean, google, hostinger, incus};
 use zirbana_compute::offers::Offer;
-use zirbana_compute::{Found, Identity, Lookup, Operation, Submitted, addresses, disks, images, is_same, offers};
+use zirbana_compute::{Found, Identity, Lookup, Operation, Submitted, is_same, offers};
 
 use super::{AccountError, Accounts};
 
@@ -54,7 +54,7 @@ pub(crate) enum AssetChange<'asset> {
     AttachDisk { disk: &'asset Identity, machine: MachineIdentity<'asset>, slot: Option<&'asset DiskSlot>, owner: Option<Uuid> },
     DetachDisk { disk: &'asset Identity, machine: MachineIdentity<'asset>, interface: Option<&'asset str>, owner: Option<Uuid> },
     CreateSnapshot { disk: &'asset Identity, owner: Option<Uuid> },
-    CreateAddress { family: AddressFamily },
+    CreateAddress { family: AddressFamily, machine: Option<MachineIdentity<'asset>> },
     AssignAddress { address: &'asset Identity, machine: MachineIdentity<'asset>, interface: Option<&'asset str> },
     UnassignAddress { address: &'asset Identity, machine: MachineIdentity<'asset>, interface: Option<&'asset str> },
     CreateImage { machine: MachineIdentity<'asset> },
@@ -93,7 +93,7 @@ impl Assets<'_> {
             }
             AssetChange::DetachDisk { disk, machine, interface, owner } => self.disks().await?.detach(disk, machine, interface, owner, request).await,
             AssetChange::CreateSnapshot { disk, owner } => self.disks().await?.create_snapshot(disk, owner, request).await,
-            AssetChange::CreateAddress { family } => self.addresses().await?.create(family, request).await,
+            AssetChange::CreateAddress { family, machine } => self.addresses().await?.create(family, machine, request).await,
             AssetChange::AssignAddress { address, machine, interface } => self.addresses().await?.assign(address, machine, interface, request).await,
             AssetChange::UnassignAddress { address, machine, interface } => self.addresses().await?.unassign(address, machine, interface, request).await,
             AssetChange::CreateImage { machine } => self.images().await?.create(machine, request).await,
@@ -110,16 +110,16 @@ impl Assets<'_> {
 
     async fn disks(&self) -> Result<Disks, AccountError> {
         Ok(match self.capacity {
-            Capacity::Aws(spec) => Disks::Aws(disks::aws::Disks::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
-            Capacity::Azure(spec) => Disks::Azure(disks::azure::Disks::new(self.accounts.azure(self.capacity)?, azure_location(spec), self.resource_group()?)),
-            Capacity::Digitalocean(spec) => Disks::Digitalocean(disks::digitalocean::Disks::new(self.accounts.digitalocean(self.capacity)?, spec.region.clone())),
-            Capacity::Google(spec) => Disks::Google(disks::google::Disks::new(self.accounts.google(self.capacity)?, google_zone(spec))),
+            Capacity::Aws(spec) => Disks::Aws(aws::Region::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
+            Capacity::Azure(spec) => Disks::Azure(self.resource_group(spec)?),
+            Capacity::Digitalocean(spec) => Disks::Digitalocean(digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }),
+            Capacity::Google(spec) => Disks::Google(google_zone(self.accounts.google(self.capacity)?, spec)),
             Capacity::Incus(spec) => {
                 let pool = self.placement.as_ref().and_then(|placement| match placement {
                     DiskPlacement::StoragePool(pool) => Some(pool.clone()),
                     DiskPlacement::ResourceGroup(_) => None,
                 });
-                Disks::Incus(disks::incus::Disks::new(self.accounts.incus(spec)?, pool))
+                Disks::Incus(incus::Project { client: self.accounts.incus(spec)?, pool })
             }
             Capacity::Hostinger(_) | Capacity::Ssh(_) => return Err(self.unavailable()),
         })
@@ -127,28 +127,28 @@ impl Assets<'_> {
 
     async fn images(&self) -> Result<Images, AccountError> {
         Ok(match self.capacity {
-            Capacity::Aws(spec) => Images::Aws(images::aws::Images::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
-            Capacity::Azure(spec) => Images::Azure(images::azure::Images::new(self.accounts.azure(self.capacity)?, azure_location(spec), self.resource_group()?)),
-            Capacity::Digitalocean(_) => Images::Digitalocean(images::digitalocean::Images::new(self.accounts.digitalocean(self.capacity)?)),
-            Capacity::Google(spec) => Images::Google(images::google::Images::new(self.accounts.google(self.capacity)?, google_zone(spec))),
-            Capacity::Incus(spec) => Images::Incus(images::incus::Images::new(self.accounts.incus(spec)?)),
+            Capacity::Aws(spec) => Images::Aws(aws::Region::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
+            Capacity::Azure(spec) => Images::Azure(self.resource_group(spec)?),
+            Capacity::Digitalocean(spec) => Images::Digitalocean(digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }),
+            Capacity::Google(spec) => Images::Google(google_zone(self.accounts.google(self.capacity)?, spec)),
+            Capacity::Incus(spec) => Images::Incus(incus::Project { client: self.accounts.incus(spec)?, pool: None }),
             Capacity::Hostinger(_) | Capacity::Ssh(_) => return Err(self.unavailable()),
         })
     }
 
     async fn addresses(&self) -> Result<Addresses, AccountError> {
         Ok(match self.capacity {
-            Capacity::Aws(spec) => Addresses::Aws(addresses::aws::Addresses::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
-            Capacity::Azure(spec) => Addresses::Azure(addresses::azure::Addresses::new(self.accounts.azure(self.capacity)?, azure_location(spec), self.resource_group()?)),
-            Capacity::Digitalocean(spec) => Addresses::Digitalocean(addresses::digitalocean::Addresses::new(self.accounts.digitalocean(self.capacity)?, spec.region.clone())),
-            Capacity::Google(spec) => Addresses::Google(addresses::google::Addresses::new(self.accounts.google(self.capacity)?, google_zone(spec))),
+            Capacity::Aws(spec) => Addresses::Aws(aws::Region::new(&self.accounts.aws(&spec.region, self.capacity).await?, spec.zone.clone())),
+            Capacity::Azure(spec) => Addresses::Azure(self.resource_group(spec)?),
+            Capacity::Digitalocean(spec) => Addresses::Digitalocean(digitalocean::Region { client: self.accounts.digitalocean(self.capacity)?, slug: spec.region.clone() }),
+            Capacity::Google(spec) => Addresses::Google(google_zone(self.accounts.google(self.capacity)?, spec)),
             Capacity::Hostinger(_) | Capacity::Incus(_) | Capacity::Ssh(_) => return Err(self.unavailable()),
         })
     }
 
-    fn resource_group(&self) -> Result<String, AccountError> {
+    fn resource_group(&self, spec: &zirbana::provider::azure::VirtualMachine) -> Result<azure::ResourceGroup, AccountError> {
         match &self.placement {
-            Some(DiskPlacement::ResourceGroup(group)) => Ok(group.clone()),
+            Some(DiskPlacement::ResourceGroup(name)) => Ok(azure::ResourceGroup { client: self.accounts.azure(self.capacity)?, location: azure_location(spec), name: name.clone() }),
             Some(DiskPlacement::StoragePool(_)) | None => Err(AccountError::Unavailable { target: self.capacity.to_string(), missing: "an Azure resource group" }),
         }
     }
@@ -166,7 +166,7 @@ impl Accounts {
             Capacity::Aws(spec) => Machines::Aws(Box::new(aws::Machines::new(account.aws(&spec.region, capacity).await?, spec.instance_type.clone(), spec.zone.clone()))),
             Capacity::Azure(spec) => Machines::Azure(azure::Machines::new(account.azure(capacity)?, account.clients.azure_skus.clone(), azure_location(spec), spec.size.clone())),
             Capacity::Digitalocean(spec) => Machines::Digitalocean(digitalocean::Machines::new(account.digitalocean(capacity)?, spec.region.clone(), spec.size.clone())),
-            Capacity::Google(spec) => Machines::Google(google::Machines::new(account.google(capacity)?, google_zone(spec), spec.machine_type.clone())),
+            Capacity::Google(spec) => Machines::Google(google::Machines::new(google_zone(account.google(capacity)?, spec), spec.machine_type.clone())),
             Capacity::Hostinger(spec) => Machines::Hostinger(hostinger::Machines::new(account.hostinger(capacity)?, spec.plan.clone(), spec.data_center)),
             Capacity::Incus(spec) => Machines::Incus(incus::Machines::new(account.incus(spec)?, incus::Limits { cpus: spec.cpus, memory_bytes: spec.memory_bytes })),
         })
@@ -222,6 +222,7 @@ pub(crate) fn launch(server: &Server) -> Option<Launch> {
                 Image::Marketplace { publisher, offer, sku, version } => azure::Image::Marketplace { publisher: publisher.clone(), offer: offer.clone(), sku: sku.clone(), version: version.clone() },
             },
             network_interface: spec.network_interface.clone(),
+            private: spec.private,
             user: spec.user.to_string(),
         })),
         Server::Compute(spec) => Some(Launch::Google(google::Launch {
@@ -253,4 +254,4 @@ fn azure_location(spec: &zirbana::provider::azure::VirtualMachine) -> azure::Loc
     azure::Location { subscription: spec.subscription.clone(), region: spec.region.clone(), zone: spec.zone.clone() }
 }
 
-fn google_zone(spec: &zirbana::provider::google::Compute) -> google::Zone { google::Zone { project: spec.project.clone(), name: spec.zone.clone() } }
+fn google_zone(client: zirbana_accounts::google::Client, spec: &zirbana::provider::google::Compute) -> google::Zone { google::Zone { client, project: spec.project.clone(), name: spec.zone.clone() } }

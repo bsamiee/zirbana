@@ -10,15 +10,15 @@ use crate::resource::{Found, Identity, Lookup, Operation, Submitted, providers};
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws")]
-pub mod aws;
+pub(crate) mod aws;
 #[cfg(feature = "azure")]
-pub mod azure;
+pub(crate) mod azure;
 #[cfg(feature = "digitalocean")]
-pub mod digitalocean;
+pub(crate) mod digitalocean;
 #[cfg(feature = "google")]
-pub mod google;
+pub(crate) mod google;
 #[cfg(feature = "incus")]
-pub mod incus;
+pub(crate) mod incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,38 +43,40 @@ pub enum Slot {
 providers! {
     #[derive(Debug, Clone)]
     Disks as disks {
-        "aws" Aws(aws::Disks),
-        "azure" Azure(azure::Disks),
-        "digitalocean" Digitalocean(digitalocean::Disks),
-        "google" Google(google::Disks),
-        "incus" Incus(incus::Disks),
+        "aws" Aws(crate::machines::aws::Region),
+        "azure" Azure(crate::machines::azure::ResourceGroup),
+        "digitalocean" Digitalocean(crate::machines::digitalocean::Region),
+        "google" Google(crate::machines::google::Zone),
+        "incus" Incus(crate::machines::incus::Project),
     }
 }
 
 impl Disks {
-    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { disks!(self, disks => disks.read(lookup).await) }
+    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> { disks!(self, disks => disks.read_disk(lookup).await) }
 
-    pub async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> { disks!(self, disks => disks.create(bytes, snapshot, owner).await) }
+    pub async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
+        disks!(self, disks => disks.create_disk(bytes, snapshot, owner).await)
+    }
 
-    pub async fn adopt(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> { disks!(self, disks => disks.adopt(disk, owner).await) }
+    pub async fn adopt(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> { disks!(self, disks => disks.adopt_disk(disk, owner).await) }
 
     pub async fn grow(&self, disk: &Identity, bytes: NonZero<u64>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
-        disks!(self, disks => disks.grow(disk, bytes, owner, request).await)
+        disks!(self, disks => disks.grow_disk(disk, bytes, owner, request).await)
     }
 
     pub async fn attach(&self, disk: &Identity, machine: MachineIdentity<'_>, slot: Option<&Slot>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
-        disks!(self, disks => disks.attach(disk, machine, slot, owner, request).await)
+        disks!(self, disks => disks.attach_disk(disk, machine, slot, owner, request).await)
     }
 
     pub async fn detach(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, request: Uuid) -> Result<Submitted, ProviderError> {
-        disks!(self, disks => disks.detach(disk, machine, interface, owner, request).await)
+        disks!(self, disks => disks.detach_disk(disk, machine, interface, owner, request).await)
     }
 
     pub async fn delete(&self, disk: &Found<Disk>, request: Uuid) -> Result<Submitted, ProviderError> {
         let owner = disk.owner.ok_or_else(|| ProviderError::configuration(self.provider(), &disk.identity.id, "deleting a disk requires its recorded owner"))?;
         match self.read(Lookup::Id(&disk.identity.id)).await? {
             None => Ok(Submitted::unchanged(&disk.identity.id)),
-            Some(current) if current.is_unchanged(self.provider(), disk) && current.observed.attached.is_empty() => disks!(self, disks => disks.delete(&current.identity, owner, request).await),
+            Some(current) if current.is_unchanged(self.provider(), disk) && current.observed.attached.is_empty() => disks!(self, disks => disks.delete_disk(&current.identity, owner, request).await),
             Some(_) => Err(ProviderError::configuration(self.provider(), &disk.identity.id, "the disk's identity, owner or attachments changed")),
         }
     }

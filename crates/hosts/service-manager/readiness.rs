@@ -86,16 +86,16 @@ pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readi
     };
     let settled = tokio::select! {
         biased;
-        () = process_end(machine) => Err(CheckError::ProcessEnded),
+        () = process_end(), if matches!(machine, Machine::Local) => Err(CheckError::ProcessEnded),
         settled = time::timeout(within, attempts) => settled.unwrap_or_else(|_| Err(last.unwrap_or_else(|| CheckError::Stalled { check: check.clone(), within }))),
     };
     settled.map_err(|source| ServiceError::NotReady { service: name.to_owned(), within, source: Box::new(source) })
 }
 
-async fn process_end(machine: &Machine) {
+async fn process_end() {
     cfg_select! {
         target_os = "linux" => {
-            let main = std::env::var("MAINPID").ok().filter(|_| matches!(machine, Machine::Local)).and_then(|pid| Pid::from_raw(pid.parse().ok()?));
+            let main = std::env::var("MAINPID").ok().and_then(|pid| Pid::from_raw(pid.parse().ok()?));
             let watched = main.map(|pid| pidfd_open(pid, PidfdFlags::NONBLOCK).map_err(io::Error::from).and_then(Receiver::from_owned_fd_unchecked));
             match watched {
                 Some(Ok(process)) => drop(process.readable().await),

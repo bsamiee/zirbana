@@ -125,11 +125,11 @@ export type AzureFlexibleServer = {
     readonly tier: string;
 };
 
-/** Provision a virtual machine with a caller-selected image and network interface. */
+/** Provision a virtual machine with a caller-selected image. */
 export type AzureLaunch = {
     readonly image: AzureVmImage;
-    /** The ARM resource ID of an existing network interface. */
-    readonly networkInterface: string;
+    /** The ARM resource ID of an existing network interface. Omit it to create one in the machine's network. */
+    readonly networkInterface?: string | null;
     readonly private?: boolean;
     readonly resourceGroup: string;
     /** Administrator username required by Azure for the VM. */
@@ -1205,6 +1205,8 @@ export type Stream = {
     readonly from?: string | {
         readonly postgres: Postgres;
     };
+    /** Entries of one partition, which retention drops whole: 200,000 unless stated. */
+    readonly partition?: number;
     /** How long an entry no group read is kept: 7 days unless stated. */
     readonly retention?: Duration;
 };

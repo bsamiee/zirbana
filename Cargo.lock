@@ -9510,6 +9510,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serde_with",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -9720,6 +9721,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-costs",
 ]
 
 [[package]]
@@ -9761,7 +9763,6 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
- "serde_with",
  "tokio",
  "zirbana-accounts",
 ]
@@ -9963,6 +9964,7 @@ dependencies = [
  "jiff 1.1.1",
  "jiff-sqlx",
  "md-5",
+ "opentelemetry",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -9973,6 +9975,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-opentelemetry",
  "uuid",
 ]
 
@@ -9983,6 +9986,8 @@ dependencies = [
  "croner",
  "insta",
  "jiff 1.1.1",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "proptest",
  "rstest",
  "schemars 1.2.3",
@@ -9991,6 +9996,9 @@ dependencies = [
  "serde_path_to_error",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "zirbana-jobs",
 ]
 
@@ -10056,6 +10064,7 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "oci-spec",
+ "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
  "rstest",

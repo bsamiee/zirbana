@@ -27,14 +27,7 @@ fn pick<'lock>(releases: &BTreeSet<&'lock str>, stated: Option<&str>) -> Option<
 }
 
 fn parse(path: &str, bytes: &[u8]) -> Result<TomlManifest, EcosystemError> {
-    let manifest = toml::from_slice::<TomlManifest>(bytes).map_err(|source| EcosystemError::Toml { input: Input::File(path.into()), source: Box::new(source) })?;
-    let targets = iter::chain(&manifest.lib, [&manifest.bin, &manifest.example, &manifest.test, &manifest.bench].into_iter().flatten().flatten());
-    let default_run = manifest.package().and_then(|package| package.default_run.as_deref());
-    let held = targets.filter_map(|target| target.name.as_deref()).chain(default_run).find(|name| name.contains('\0')).map(str::to_owned);
-    match held {
-        Some(named) => Err(EcosystemError::TargetName { path: path.into(), target: named }),
-        None => Ok(manifest),
-    }
+    toml::from_slice(bytes).map_err(|source| EcosystemError::Toml { input: Input::File(path.into()), source: Box::new(source) })
 }
 
 fn path(dependency: &TomlDependency) -> Option<&str> {

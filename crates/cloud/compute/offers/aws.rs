@@ -52,9 +52,9 @@ struct Rate {
 
 pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
     let provider = Provider::Aws;
-    let client = &machines.client;
+    let client = &machines.region.client;
     let kind = InstanceType::from(machines.instance_type.as_str());
-    let specs = instance_type(client, &kind, &machines.region);
+    let specs = instance_type(client, &kind, &machines.region.name);
     let offered = client
         .describe_instance_type_offerings()
         .location_type(LocationType::AvailabilityZoneId)
@@ -71,9 +71,9 @@ pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
     let offered = offered.map(|rows| rows.into_iter().filter_map(|offer| offer.location).collect::<BTreeSet<_>>());
     let zones = zones.map_err(read_error("read enabled Availability Zones"));
     let by_id = zones.as_ref().ok().into_iter().flat_map(DescribeAvailabilityZonesOutput::availability_zones).filter_map(|zone| zone.zone_id().map(|id| (id, zone))).collect::<BTreeMap<_, _>>();
-    let selected = machines.zone.as_deref();
+    let selected = machines.region.zone.as_deref();
     let found = selected.and_then(|name| by_id.values().copied().find(|zone| zone.zone_id() == Some(name) || zone.zone_name() == Some(name)));
-    let kind_of_zone = LocationKind::Zone { region: Some(machines.region.clone()) };
+    let kind_of_zone = LocationKind::Zone { region: Some(machines.region.name.clone()) };
     let unsupported = spec.supported_in_region() == Some(false);
     let mac = spec.processor_info().is_some_and(|info| info.supported_architectures().iter().any(|arch| matches!(arch, ArchitectureType::Arm64Mac | ArchitectureType::X8664Mac)));
     let on_demand = !unsupported && !mac && spec.supported_usage_classes().contains(&UsageClassType::OnDemand);
@@ -92,8 +92,8 @@ pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
         (Some(name), None, _) =>
             BTreeSet::from([Location { kind: kind_of_zone.clone(), id: name.to_owned(), availability: if unsupported || zones.is_ok() { Availability::Unavailable } else { Availability::Unknown } }]),
         (Some(name), Some(zone), _) => BTreeSet::from([locate(zone.zone_id().unwrap_or(name))]),
-        (None, _, _) if unsupported => BTreeSet::from([Location { kind: LocationKind::Region, id: machines.region.clone(), availability: Availability::Unavailable }]),
-        (None, _, Some(ids)) if ids.is_empty() && !incomplete => BTreeSet::from([Location { kind: LocationKind::Region, id: machines.region.clone(), availability: Availability::Unavailable }]),
+        (None, _, _) if unsupported => BTreeSet::from([Location { kind: LocationKind::Region, id: machines.region.name.clone(), availability: Availability::Unavailable }]),
+        (None, _, Some(ids)) if ids.is_empty() && !incomplete => BTreeSet::from([Location { kind: LocationKind::Region, id: machines.region.name.clone(), availability: Availability::Unavailable }]),
         (None, _, Some(ids)) if incomplete => by_id.keys().copied().chain(ids.iter().map(String::as_str)).map(locate).collect(),
         (None, _, Some(ids)) => ids.iter().map(|id| locate(id)).collect(),
         (None, _, None) => by_id.keys().map(|id| locate(id)).collect(),
@@ -138,7 +138,7 @@ pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
 
 async fn prices(machines: &Machines) -> Result<Vec<Price>, ProviderError> {
     let terms = [
-        ("regionCode", machines.region.as_str()),
+        ("regionCode", machines.region.name.as_str()),
         ("locationType", "AWS Region"),
         ("instanceType", &machines.instance_type),
         ("tenancy", "Shared"),
@@ -152,7 +152,9 @@ async fn prices(machines: &Machines) -> Result<Vec<Price>, ProviderError> {
     Ok(dimensions
         .filter(|(_, rate)| rate.unit == "Hrs" && rate.begin_range == "0" && rate.end_range == "Inf")
         .flat_map(|(code, rate)| {
-            rate.price_per_unit.into_iter().map(move |(currency, amount)| Price::public(format!("{} ({code}, {})", rate.description, machines.region), currency, amount, Charge::Usage, Period::Hour))
+            rate.price_per_unit
+                .into_iter()
+                .map(move |(currency, amount)| Price::public(format!("{} ({code}, {})", rate.description, machines.region.name), currency, amount, Charge::Usage, Period::Hour))
         })
         .collect())
 }

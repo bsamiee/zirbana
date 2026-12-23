@@ -33,9 +33,7 @@ pub struct Writer(Transport<Sender>);
 impl Reader {
     pub fn stdin() -> Result<Self, TerminalError> { Self::from_fd(io::stdin().as_fd()) }
 
-    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> {
-        Transport::open(fd, OFlags::RDONLY, Receiver::from_owned_fd_unchecked).map(Self).map_err(|source| descriptor_error(fd, source))
-    }
+    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> { Transport::open(fd, OFlags::RDONLY, Receiver::from_owned_fd_unchecked).map(Self).map_err(descriptor_error) }
 }
 
 impl Writer {
@@ -43,7 +41,7 @@ impl Writer {
 
     pub fn stderr() -> Result<Self, TerminalError> { Self::from_fd(io::stderr().as_fd()) }
 
-    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> { Transport::open(fd, OFlags::WRONLY, Sender::from_owned_fd_unchecked).map(Self).map_err(|source| descriptor_error(fd, source)) }
+    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> { Transport::open(fd, OFlags::WRONLY, Sender::from_owned_fd_unchecked).map(Self).map_err(descriptor_error) }
 
     pub(crate) fn from_nonblocking(fd: OwnedFd) -> io::Result<Self> { Sender::from_owned_fd_unchecked(fd).map(|stream| Self(Transport::Evented { stream, _flags: None })) }
 }
@@ -250,7 +248,7 @@ fn reopen(fd: BorrowedFd<'_>, kind: FileType, access: OFlags) -> Option<OwnedFd>
 
 pub(crate) fn duplicate(fd: BorrowedFd<'_>) -> rustix::io::Result<OwnedFd> { retry_on_intr(|| fcntl_dupfd_cloexec(fd, io::stderr().as_raw_fd() + 1)) }
 
-pub(crate) fn descriptor_error(fd: BorrowedFd<'_>, source: impl Into<io::Error>) -> TerminalError { Operation::OpenDescriptor(fd.as_raw_fd()).failure(source) }
+pub(crate) fn descriptor_error(source: impl Into<io::Error>) -> TerminalError { Operation::Control("open a stream for terminal I/O").failure(source) }
 
 pub(crate) async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes).await?;

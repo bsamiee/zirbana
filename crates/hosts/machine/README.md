@@ -20,15 +20,15 @@ async fn prepare(machine: &Machine) -> Result<Host, MachineError> {
 
 `Machine::Local` is this computer. Under the default `ssh` feature, `Machine::from` takes a connected `zirbana_ssh::Client`.
 
-| Module | Holds |
-| --- | --- |
-| `Machine` | `run`, `exec`, `stream` and `batch` for commands. `read`, `read_folder`, `digest`, `write`, `upload` and `remove` for files. `find_programs`, `home`, `user` and `reconnect` |
-| `facts` | Kernel, distribution, CPUs, memory, load and pressure. `facts::network` holds interfaces and routes, `facts::storage` holds filesystems and block devices |
-| `packages` | A program present, else its package installed by apt, dnf, yum, apk, zypper or pacman |
-| `docker` | Release, access and service of Docker, and the steps to a required release |
-| `sysctl` | Kernel settings applied live, then kept in a profile under `/etc/sysctl.d` |
-| `cloud_init` | Wait for the first boot across reconnects |
+| [INDEX] | [MODULE]     | [HOLDS]                                                                                                                                                                      |
+| :-----: | :----------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `Machine`    | `run`, `exec`, `stream` and `batch` for commands. `read`, `read_folder`, `digest`, `write`, `upload` and `remove` for files. `find_programs`, `home`, `user` and `reconnect` |
+|  [02]   | `facts`      | Kernel, distribution, CPUs, memory, load and pressure. `facts::network` holds interfaces and routes, `facts::storage` holds filesystems and block devices                    |
+|  [03]   | `packages`   | A program present, else its package installed by apt, dnf, yum, apk, zypper or pacman                                                                                        |
+|  [04]   | `docker`     | Release, access and service of Docker, and the steps to a required release                                                                                                   |
+|  [05]   | `sysctl`     | Kernel settings applied live, then kept in a profile under `/etc/sysctl.d`                                                                                                   |
+|  [06]   | `cloud_init` | Wait for the first boot across reconnects                                                                                                                                    |
 
 `Privilege::Root` runs through `sudo` for another user. Reads try the login user first. Files are written beside their destination and renamed into place, and `WriteOptions::create_new` refuses an existing path. Each fact holds its own failure, so one unreadable source leaves the others.
 
-Interfaces, routes, filesystems and block devices are read through Linux tools. The `opentelemetry` feature renders host facts as metrics.
+Interfaces, routes, filesystems and block devices are read through Linux tools. The `opentelemetry` feature renders host facts as the `system` metrics of OpenTelemetry's semantic conventions.

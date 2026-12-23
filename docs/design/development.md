@@ -89,7 +89,7 @@ One detached process per user and engine version owns cleanup, as an owner insid
 
 - Version of an engine built from source holds the inode and modification time of its file, so each rebuild has its own session, and a machine takes each rebuild as a new version
 - Socket is `~/.zirbana/session/<version>.sock`, with JSON-RPC 2.0 as one message per line of at most 1 MiB
-- `hold { label }` shares resources between connections, `fixture { request, own }` returns a handle and values, `release { handle }` ends one
+- `hold { key }` shares resources between connections, `fixture { request, instance }` returns a handle and values, `release { handle }` ends one
 - Ending a connection by any means releases what it held
 - Shared resources stop 10 seconds after their last holder leaves, and the process exits after 60 idle seconds
 - Failed cleanup is retried, then left to the cleanup timer, which runs every 15 minutes under systemd or launchd

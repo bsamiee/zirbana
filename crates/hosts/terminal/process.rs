@@ -185,40 +185,42 @@ fn stop(group: Pid, signal: Signal) -> io::Result<()> {
 // --- [SIGNALS]
 
 pub fn wait_for_signal<const COUNT: usize>(kinds: [SignalKind; COUNT]) -> Result<impl Future<Output = SignalKind> + Send + 'static, TerminalError> {
-    let mut listeners = kinds.into_iter().map(|kind| signal(kind).map(|listener| (kind, listener))).collect::<io::Result<Vec<_>>>().map_err(|source| Operation::Listen.failure(source))?;
+    let mut listeners =
+        kinds.into_iter().map(|kind| signal(kind).map(|listener| (kind, listener))).collect::<io::Result<Vec<_>>>().map_err(|source| Operation::Control("listen for signals").failure(source))?;
     Ok(poll_fn(move |cx| listeners.iter_mut().find_map(|(kind, listener)| listener.poll_recv(cx).is_ready().then_some(*kind)).map_or(Poll::Pending, Poll::Ready)))
 }
 
-pub fn forward_signal(child: Option<Pid>, signal: Signal) -> Result<(), TerminalError> {
+pub(crate) fn forward_signal(child: Option<Pid>, signal: Signal) -> Result<(), TerminalError> {
     let foreground = || retry_on_intr(|| open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())).and_then(tcgetpgrp);
     let typed = |pid| matches!(signal, Signal::INT | Signal::QUIT | Signal::TSTP) && getpgid(Some(pid)).is_ok_and(|group| foreground() == Ok(group));
     child.filter(|&pid| !typed(pid)).map_or(Ok(()), |pid| match kill_process(pid, signal) {
         Ok(()) | Err(Errno::SRCH) => Ok(()),
-        Err(source) => Err(Operation::ForwardSignal { pid, signal }.failure(source)),
+        Err(source) => Err(Operation::Control("forward a signal to the command").failure(source)),
     })
 }
 
 // --- [DAEMONS]
 
-pub fn detach() -> Result<(), TerminalError> { setsid().map(drop).map_err(|source| Operation::Detach.failure(source)) }
+pub fn detach() -> Result<(), TerminalError> { setsid().map(drop).map_err(|source| Operation::Control("detach the process from its terminal").failure(source)) }
 
 pub fn raise_file_limit() -> Result<(), TerminalError> {
     let limit = getrlimit(Resource::Nofile);
     let ceiling = cfg_select! {
         target_os = "macos" => {{
             use sysctl::{Ctl, Sysctl};
-            let ceiling = Ctl::new("kern.maxfilesperproc").and_then(|value| value.value()).map_err(|error| Operation::RaiseFileLimit.failure(io::Error::other(error)))?;
+            let ceiling = Ctl::new("kern.maxfilesperproc").and_then(|value| value.value()).map_err(|error| Operation::Control("raise the open-file limit").failure(io::Error::other(error)))?;
             let ceiling = ceiling
                 .as_int()
                 .copied()
                 .and_then(|ceiling| u64::try_from(ceiling).ok())
-                .ok_or_else(|| Operation::RaiseFileLimit.failure(io::Error::new(io::ErrorKind::InvalidData, "kern.maxfilesperproc returned an invalid descriptor limit")))?;
+                .ok_or_else(|| Operation::Control("raise the open-file limit").failure(io::Error::new(io::ErrorKind::InvalidData, "kern.maxfilesperproc returned an invalid descriptor limit")))?;
             Some(limit.maximum.map_or(ceiling, |maximum| maximum.min(ceiling)))
         }},
         _ => limit.maximum,
     };
     match (limit.current, ceiling) {
-        (Some(held), Some(target)) if held < target => setrlimit(Resource::Nofile, Rlimit { current: Some(target), ..limit }).map_err(|source| Operation::RaiseFileLimit.failure(source)),
+        (Some(held), Some(target)) if held < target =>
+            setrlimit(Resource::Nofile, Rlimit { current: Some(target), ..limit }).map_err(|source| Operation::Control("raise the open-file limit").failure(source)),
         _ => Ok(()),
     }
 }

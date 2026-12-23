@@ -228,7 +228,7 @@ pub enum Server {
     #[schemars(transform = builder(&["image", "user"]))]
     Compute(google::Launch),
     #[serde(rename = "azure.vm")]
-    #[schemars(transform = builder(&["resourceGroup", "image", "networkInterface", "user"]))]
+    #[schemars(transform = builder(&["resourceGroup", "image", "user"]))]
     VirtualMachine(azure::Launch),
     #[serde(rename = "hostinger.order")]
     #[schemars(transform = builder(&["price", "template"]))]

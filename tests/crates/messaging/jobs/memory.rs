@@ -27,6 +27,9 @@ use zirbana_jobs_tests::{Case, Failed, ONE, completed, work};
 #[case::wait_event(Case::WaitEvent)]
 #[case::graceful_shutdown(Case::GracefulShutdown)]
 #[case::dead_letter_replay(Case::DeadLetterReplay)]
+#[case::missed_all(Case::MissedAll)]
+#[case::missed_newest(Case::MissedNewest)]
+#[case::missed_skip(Case::MissedSkip)]
 #[tokio::test(start_paused = true)]
 async fn queue_contract(#[case] case: Case) -> Result<(), Failed> { case.run(&MemoryQueue::new(PositiveDuration::week())).await }
 
@@ -47,7 +50,7 @@ async fn a_retained_stream_lease_keeps_its_failure_payload_after_the_record_ages
     assert_eq!((next.position, next.decode::<u32>()?), (Some(1), 74));
 
     completed(&indexed, &delivered, Outcome::Failed).await?;
-    let letters = stream.dead(NonZero::<u16>::MIN);
+    let letters = stream.dead_letters(NonZero::<u16>::MIN);
     assert_matches!(letters.as_slice(), [letter] if letter.id == delivered.lease.id && letter.cause == DeadLetterCause::Failed
         && letter.stream.as_ref().is_some_and(|origin| origin.group == "index" && origin.position == 0));
     assert_eq!(letters.first().map(zirbana_jobs::DeadLetter::decode::<u32>).transpose()?, Some(73));
@@ -80,7 +83,7 @@ async fn a_wait_reuses_its_deadline_and_excludes_a_late_emission() -> Result<(),
         "a replay changing the declaration keeps the original timeout",
     );
     completed(&worker, &replay, Outcome::Completed).await?;
-    assert_matches!(queue.dead(NonZero::<u16>::MIN).as_slice(), [], "the recorded timeout completes the journal");
+    assert_matches!(queue.dead_letters(NonZero::<u16>::MIN).as_slice(), [], "the recorded timeout completes the journal");
     Ok(())
 }
 
@@ -132,7 +135,7 @@ async fn retention_expires_a_dead_letter_by_its_failure_time() -> Result<(), Fai
     completed(&worker, &held, Outcome::Failed).await?;
     let expires = Instant::now() + retention.get();
     time::sleep_until(expires - Duration::from_millis(1)).await;
-    let letters = queue.dead(NonZero::<u16>::MIN);
+    let letters = queue.dead_letters(NonZero::<u16>::MIN);
     assert_matches!(
         letters.as_slice(),
         [letter] if letter.id == id && letter.attempt.get() == 1 && letter.cause == DeadLetterCause::Failed
@@ -141,7 +144,7 @@ async fn retention_expires_a_dead_letter_by_its_failure_time() -> Result<(), Fai
         "retention runs from failure and preserves the event evidence",
     );
     time::sleep_until(expires).await;
-    assert_matches!(queue.dead(NonZero::<u16>::MIN).as_slice(), [], "the letter becomes invisible at its retention boundary");
+    assert_matches!(queue.dead_letters(NonZero::<u16>::MIN).as_slice(), [], "the letter becomes invisible at its retention boundary");
     assert_eq!(queue.replay(&id), Replay::Unavailable, "an expired job cannot be replayed");
     Ok(())
 }

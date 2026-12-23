@@ -48,6 +48,11 @@ pub async fn connect(key: Option<AccessKey<'_>>, region: Option<&str>) -> SdkCon
     .await
 }
 
+#[must_use]
+pub fn home_region(region: &str) -> &'static str {
+    [("cn-", "cn-northwest-1"), ("eusc-", "eusc-de-east-1"), ("us-gov-", "us-gov-west-1")].into_iter().find(|(partition, _)| region.starts_with(partition)).map_or("us-east-1", |(_, home)| home)
+}
+
 fn http_client() -> SharedHttpClient {
     static CLIENT: OnceLock<SharedHttpClient> = OnceLock::new();
     CLIENT.get_or_init(|| aws_smithy_http_client::Builder::new().tls_provider(Rustls(CryptoMode::AwsLc)).build_https()).clone()

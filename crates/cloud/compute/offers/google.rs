@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use bytesize::{GIB, MIB};
 use futures::future;
 use google_cloud_compute_v1::client::{MachineTypes, Projects, Zones};
@@ -7,21 +10,33 @@ use google_cloud_compute_v1::model::{MachineType, machine_type};
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
+use rust_decimal::Decimal;
 use zirbana_accounts::google::{Client, optional};
 use zirbana_accounts::{Provider, ProviderError};
+use zirbana_costs::prices::Sku;
+use zirbana_costs::prices::google::Skus;
 
-use super::{Availability, Location, LocationKind, Offer, Storage};
+use super::{Availability, Charge, Location, LocationKind, Offer, Period, Price, Storage};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::google::{Machines, Zone};
-use crate::quotas::google::Requirement;
 use crate::{quotas, reservations};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const COMPUTE_ENGINE: &str = "6F81-5844-456A";
+const CURRENCY: &str = "USD";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Catalog(Arc<[Sku]>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, ProviderError> {
-    let client = &machines.client;
+    let client = &machines.zone.client;
     let provider = Provider::Google;
-    let described = machine_type(client, &machines.zone, &machines.machine_type);
+    let described = machine_type(&machines.zone, &machines.machine_type);
     let zone = async {
         let zones = client.open(async |credentials| Zones::builder().with_credentials(credentials).build().await).await?;
         zones.get().set_project(&machines.zone.project).set_zone(&machines.zone.name).send().await.map_err(ProviderError::sdk(provider, "read the Compute Engine zone"))
@@ -46,44 +61,35 @@ pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
         },
     };
     let name = found.name.as_deref().unwrap_or(&machines.machine_type);
-    let series = name.split_once('-').map_or(name, |(series, _)| series);
-    let cpu = quotas::google::cpu_metric(series);
     let hardware = hardware(&found);
-    let vcpus = hardware.vcpus;
-    let gpus = match (found.accelerators.as_slice(), &cpu) {
-        ([], Ok(None)) => None,
-        _ => hardware.gpus,
-    };
     let storage = found.maximum_persistent_disks_size_gb.and_then(|maximum| {
         Some(Storage::AttachmentLimit { total_bytes: u64::try_from(maximum).ok()?.checked_mul(GIB)?, devices: found.maximum_persistent_disks.and_then(|count| u32::try_from(count).ok()) })
     });
-    let on_demand = match (series, gpus) {
-        ("a4" | "a4x" | "a5x", _) => Some(false),
-        ("a3", _) if name.starts_with("a3-ultragpu-") => Some(false),
-        ("a3", gpus) if name.starts_with("a3-highgpu-") => gpus.filter(|count| *count > 0).map(|count| count == 8),
-        (_, Some(1..)) if cpu.is_err() => None,
-        _ => Some(true),
-    };
     let state = found.deprecated.as_ref().and_then(|deprecation| deprecation.state.as_ref());
-    let availability = match (zone.as_ref().ok().and_then(|zone| zone.status.as_ref()), state, on_demand, custom) {
-        (_, _, Some(false), _) | (Some(Status::Down), _, _, _) | (_, Some(State::Obsolete | State::Deleted), _, _) => Availability::Unavailable,
-        (Some(Status::Up), None | Some(State::Active | State::Deprecated), Some(true), false) => Availability::Offered,
+    let availability = match (zone.as_ref().ok().and_then(|zone| zone.status.as_ref()), state) {
+        (Some(Status::Down), _) | (_, Some(State::Obsolete | State::Deleted)) => Availability::Unavailable,
+        (Some(Status::Up), None | Some(State::Active | State::Deprecated)) if !custom => Availability::Offered,
         _ => Availability::Unknown,
     };
-    let account = project.as_ref().ok().and_then(|project| project.name.as_deref()).filter(|account| !account.is_empty());
-    let required = Requirement { series, machine_type: name, vcpus, gpus };
-    let limits = project.as_ref().ok().zip(account).filter(|_| availability != Availability::Unavailable);
-    let global = limits.map_or_default(|(held, confirmed)| quotas::google::global(held, confirmed, &required, &cpu));
-    let (regional, reservations) = match (availability, account) {
-        (Availability::Unavailable, _) => (Ok(Vec::new()), Ok(Vec::new())),
-        (_, Some(confirmed)) => {
-            let place = Zone { project: confirmed.to_owned(), name: machines.zone.name.clone() };
-            let regional = quotas::google::regional(client, confirmed, region, &required, cpu, at);
-            future::join(regional, reservations::google::read(client, &place, name, &found.accelerators, at)).await
+    let account = project.as_ref().ok().and_then(|project| project.name.as_deref().filter(|account| !account.is_empty()).map(|account| (project, account)));
+    let (applied, reservations, price) = match (account, region) {
+        _ if availability == Availability::Unavailable => (Ok(Vec::new()), Ok(Vec::new()), Ok(None)),
+        (Some((held, confirmed)), Some(region)) => {
+            let place = Zone { project: confirmed.to_owned(), ..machines.zone.clone() };
+            let applied = quotas::google::read(client, held, confirmed, region, &found, at);
+            future::join3(applied, reservations::google::read(&place, name, &found.accelerators, at), async { price(client, &found, &hardware, region).await.map(Some) }).await
         }
-        (_, None) => (Err(ProviderError::sdk(provider, "identify the Compute Engine quota project")("the provider did not confirm the canonical project ID")), Ok(Vec::new())),
+        _ => {
+            let unread = ProviderError::sdk(provider, "read quotas and prices")("the provider did not confirm the project ID and the zone's region");
+            (Err(unread), Ok(Vec::new()), Ok(None))
+        }
     };
-    let (quotas, failures): (Vec<_>, Vec<_>) = global.into_iter().chain(regional.unwrap_or_else(|error| vec![Err(error)])).partition_result();
+    let (quotas, failures): (Vec<_>, Vec<_>) = applied.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
+    let availability = if availability == Availability::Offered && !found.accelerators.is_empty() && !failures.is_empty() { Availability::Unknown } else { availability };
+    let (prices, price_warnings) = match price {
+        Ok(price) => (price.into_iter().collect(), Vec::new()),
+        Err(error) => (Vec::new(), vec![error.to_string()]),
+    };
     let warnings = zone
         .as_ref()
         .err()
@@ -102,26 +108,63 @@ pub(super) async fn read(machines: &Machines, at: Timestamp) -> Result<Offer, Pr
         )
         .chain((found.is_shared_cpu == Some(true)).then(|| "Compute Engine reports shared vCPUs without a sustained capacity guarantee".to_owned()))
         .chain(custom.then(|| format!("Compute Engine does not list custom machine type {name} in machineTypes.get; zone support and shape validity are unconfirmed")))
-        .chain(match on_demand {
-            Some(false) => Some(format!("{name} does not support standard on-demand provisioning")),
-            None => Some(format!("The published machine family and observed GPU count did not establish {name}'s on-demand eligibility")),
-            Some(true) => None,
-        })
         .collect();
     Ok(Offer {
-        hardware: Hardware { gpus, ..hardware },
+        hardware,
         quotas,
         reservations: reservations.unwrap_or_default(),
         storage,
         locations: [Location { kind, id, availability }].into(),
+        prices,
         warnings,
-        price_warnings: vec!["Compute Engine's machine type does not identify Cloud Billing SKUs for this configuration".to_owned()],
+        price_warnings,
         ..Offer::new(provider, name.to_owned())
     })
 }
 
-pub(crate) async fn machine_type(client: &Client, zone: &Zone, name: &str) -> Result<Option<MachineType>, ProviderError> {
-    let types = client.open(async |credentials| MachineTypes::builder().with_credentials(credentials).build().await).await?;
+async fn price(client: &Client, machine: &MachineType, hardware: &Hardware, region: &str) -> Result<Price, ProviderError> {
+    let name = machine.name.as_deref().unwrap_or_default();
+    let unpriced = |reason| ProviderError::configuration(Provider::Google, name, reason);
+    let bundles_disks = machine.bundled_local_ssds.as_ref().and_then(|disks| disks.partition_count).is_some_and(|count| count > 0);
+    (!bundles_disks && !name.ends_with("-ext") && machine.is_shared_cpu != Some(true)).ok_or_else(|| unpriced("the billed share of its vCPUs, extended memory or local SSD is not reported"))?;
+    let Catalog(skus) = client.cached(async || Skus { client: client.clone() }.list(COMPUTE_ENGINE, None, CURRENCY).await.map(|skus| Catalog(skus.into()))).await?;
+    let offered = skus.iter().filter(|sku| sku.usage.as_deref() == Some("OnDemand") && sku.regions.iter().any(|id| id == region));
+    let rate = |unit: &str, billed: &dyn Fn(&str) -> Option<usize>| {
+        let (_, sku, subject) = offered
+            .clone()
+            .filter_map(|sku| sku.description.split_once(" running").map(|(subject, _)| (sku, subject)))
+            .filter_map(|(sku, subject)| Some((billed(subject)?, sku, subject)))
+            .max_by_key(|(length, ..)| *length)?;
+        let amount = sku.prices.last().filter(|price| price.unit == unit)?.tiers.last()?.unit_price;
+        Some((subject, amount))
+    };
+    let (series, compact) = (name.split('-').next().unwrap_or_default(), name.replace('-', ""));
+    let of_series = |kind: &'static str| {
+        let (compact, custom) = (compact.as_str(), name.contains("custom-"));
+        move |subject: &str| {
+            let words = subject.to_ascii_lowercase();
+            let words = words.strip_suffix(kind)?.split_whitespace().collect::<Vec<_>>();
+            let family = words.first()?.replace('-', "");
+            (family.starts_with(series) && (family == series || compact.starts_with(&family)) && words.contains(&"custom") == custom && !words.iter().any(|word| matches!(*word, "sole" | "extended")))
+                .then_some(family.len())
+        }
+    };
+    let model = |text: &str| text.to_ascii_lowercase().split(['-', ' ']).filter(|word| !matches!(*word, "tesla" | "gpu" | "")).map(str::to_owned).collect::<BTreeSet<_>>();
+    let memory = hardware.memory_bytes.map(|bytes| Decimal::from(bytes) / Decimal::from(GIB));
+    let accelerators = machine.accelerators.iter().map(|unit| {
+        let wanted = model(unit.guest_accelerator_type.as_deref()?);
+        Some((unit.guest_accelerator_count?.into(), rate("h", &|subject| (subject.ends_with(" GPU") && model(subject) == wanted).then_some(0))?))
+    });
+    let rates = rate("h", &of_series(" instance core")).zip(rate("GiBy.h", &of_series(" instance ram")));
+    let rates = rates.filter(|((core, _), (ram, _))| core.strip_suffix("Core") == ram.strip_suffix("Ram"));
+    let parts = [hardware.vcpus.map(Decimal::from).zip(rates.map(|(core, _)| core)), memory.zip(rates.map(|(_, ram)| ram))];
+    let parts = parts.into_iter().chain(accelerators).collect::<Option<Vec<_>>>().ok_or_else(|| unpriced("the Cloud Billing catalog names no on-demand rate for one of its parts"))?;
+    let product = format!("{name} ({}, {region})", parts.iter().map(|(_, (subject, _))| subject).format(", "));
+    Ok(Price::public(product, CURRENCY.to_owned(), parts.iter().map(|(count, (_, amount)): &(Decimal, _)| *count * *amount).sum(), Charge::Usage, Period::Hour))
+}
+
+pub(crate) async fn machine_type(zone: &Zone, name: &str) -> Result<Option<MachineType>, ProviderError> {
+    let types = zone.client.open(async |credentials| MachineTypes::builder().with_credentials(credentials).build().await).await?;
     optional(types.get().set_project(&zone.project).set_zone(&zone.name).set_machine_type(name).send().await, "read the Compute Engine machine type")
 }
 

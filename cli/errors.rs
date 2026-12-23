@@ -378,9 +378,9 @@ fn ssh(error: &SshError) -> ExitCode {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => ExitCode::NoPerm,
         SshError::PrivateKey { .. } | SshError::CallerStream { .. } => ExitCode::Config,
-        SshError::Command(_) | SshError::EmptyCommand | SshError::StreamPath { .. } => ExitCode::Usage,
+        SshError::Argument { .. } => ExitCode::Usage,
         SshError::ShellIo { source, .. } => source.source.kind().into(),
-        SshError::BoundPort { .. } | SshError::ExitRange { .. } | SshError::FileLength { .. } => ExitCode::Protocol,
+        SshError::FileLength { .. } => ExitCode::Protocol,
         _ => ExitCode::Unavailable,
     }
 }

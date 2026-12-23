@@ -4,9 +4,17 @@ use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
 
+use opentelemetry::global::set_text_map_propagator;
+use opentelemetry::trace::{TraceContextExt, TraceId, TracerProvider};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use serde_json::error::Category;
 use tokio::sync::Notify;
 use tokio::time::{self, Instant};
+use tracing::Span;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use zirbana_jobs::dead_letters::DeadLetterCause;
 use zirbana_jobs::{CancellationReason, HandlerRequest, HandlerResponse, JobsError, Lease, MemoryQueue, NewJob, Outcome, PositiveDuration, Shutdown, SignalResult, WorkerConfig};
 use zirbana_jobs_tests::{Failed, completed, work};
@@ -55,7 +63,7 @@ async fn a_single_runner_slot_retries_a_timeout_and_reports_a_decoding_failure_t
     );
     assert_matches!(seen.as_slice(), [(first, _, _), (_, _, _), (retry, _, _)] if first.delivery != retry.delivery, "timeout retry replaces the delivery identity");
     assert_matches!(
-        queue.dead(NonZero::<u16>::MAX).as_slice(),
+        queue.dead_letters(NonZero::<u16>::MAX).as_slice(),
         [letter] if letter.id == malformed && letter.cause == DeadLetterCause::Failed && letter.payload.get() == r#"{"quantity":"not a number"}"#,
         "the malformed payload reaches the handler and only its job ends in the dead queue",
     );
@@ -134,7 +142,33 @@ async fn typed_steps_recover_one_effect_through_sleep_and_wait() -> Result<(), F
                 && key == reused && reused == final_key && key != other,
         "sleep and wait keep the attempt and idempotency key across distinct leases",
     );
-    assert_matches!(queue.dead(NonZero::<u16>::MIN).as_slice(), [], "suspending a typed delivery does not settle it");
+    assert_matches!(queue.dead_letters(NonZero::<u16>::MIN).as_slice(), [], "suspending a typed delivery does not settle it");
+    Ok(())
+}
+
+// --- [TRACES]
+
+#[tokio::test(start_paused = true)]
+async fn a_handler_continues_the_trace_of_its_send() -> Result<(), Failed> {
+    set_text_map_propagator(TraceContextPropagator::new());
+    let provider = SdkTracerProvider::builder().build();
+    let _subscriber = tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(provider.tracer("jobs"))).set_default();
+    let trace = || Span::current().context().span().span_context().trace_id();
+    let queue = MemoryQueue::new(PositiveDuration::week());
+    let sent = tracing::info_span!("send").in_scope(|| {
+        let _id = queue.send(NewJob::new(&73_u32)?);
+        Ok::<_, Failed>(trace())
+    })?;
+    let stop = Notify::new();
+    let handled = Cell::new(TraceId::INVALID);
+    let run = queue.worker(WorkerConfig::default()).run::<u32>(NonZero::<u16>::MIN, Shutdown::default(), stop.notified(), async |_| {
+        handled.set(trace());
+        stop.notify_one();
+        Outcome::Completed
+    });
+    run.await?;
+    assert_ne!(sent, TraceId::INVALID, "the send ran inside a recorded span");
+    assert_eq!(handled.get(), sent, "the handler's span belongs to the trace of its send");
     Ok(())
 }
 

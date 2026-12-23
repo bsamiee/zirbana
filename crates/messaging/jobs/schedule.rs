@@ -38,6 +38,16 @@ impl DstRule {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum MissedTimes {
+    #[default]
+    Newest,
+    All,
+    Skip,
+}
+
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(inline))]
 #[serde(deny_unknown_fields)]

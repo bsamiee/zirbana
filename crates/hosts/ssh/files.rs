@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::Path;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -11,7 +11,6 @@ use crate::errors::SshError;
 
 const ABSENT: u32 = 3;
 const LENGTH: u32 = 65;
-const SYNC: u32 = 74;
 
 const READ: &str = r#"
     test -n "$1" || exec cat -- "$1"
@@ -53,14 +52,14 @@ const STAGE: &str = r#"
                 if command -v link >/dev/null 2>&1; then link "$staged" "$1"; else ln -T -- "$staged" "$1"; fi
             }
             publish "$target" || { if test -e "$target" || test -L "$target"; then exit "$5"; fi; exit 1; }
-            rm -f -- "$staged" || exit "$7"
+            rm -f -- "$staged"
             ;;
         replace:Linux) mv -fT -- "$staged" "$target";;
         replace:*) perl -e 'rename($ARGV[0], $ARGV[1]) or die "$ARGV[1]: $!\n"' "$staged" "$target";;
     esac
     case "$system" in
-        Linux) sync "$parent" || exit "$7";;
-        *) sync || exit "$7";;
+        Linux) sync "$parent";;
+        *) sync;;
     esac
 "#;
 
@@ -75,35 +74,6 @@ pub struct WriteOptions {
 
 impl Default for WriteOptions {
     fn default() -> Self { Self { mode: 0o644, privilege: Privilege::User, create_new: false } }
-}
-
-impl WriteOptions {
-    #[must_use]
-    pub fn command(self, path: &Path, size: usize) -> [OsString; 11] {
-        let mode = format!("{:o}", self.mode & 0o7777);
-        let size = size.to_string();
-        let collision = ABSENT.to_string();
-        let length = LENGTH.to_string();
-        let sync = SYNC.to_string();
-        let effect = if self.create_new { "create" } else { "replace" };
-        [
-            OsStr::new("sh"),
-            OsStr::new("-c"),
-            OsStr::new(STAGE),
-            OsStr::new("sh"),
-            path.as_os_str(),
-            OsStr::new(&mode),
-            OsStr::new(&size),
-            OsStr::new(effect),
-            OsStr::new(&collision),
-            OsStr::new(&length),
-            OsStr::new(&sync),
-        ]
-        .map(OsStr::to_owned)
-    }
-
-    #[must_use]
-    pub const fn is_conflict(status: u32) -> bool { status == ABSENT }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -122,13 +92,15 @@ impl Client {
     pub async fn write_file(&self, path: &Path, bytes: &[u8], options: WriteOptions) -> Result<(), SshError> { self.write_stream(path, bytes.len(), bytes, options).await }
 
     pub async fn write_stream(&self, path: &Path, size: usize, input: impl AsyncRead + Unpin, options: WriteOptions) -> Result<(), SshError> {
-        let command = self.command(options.command(path, size), options.privilege)?;
+        let [mode, expected, collision, length] = [format!("{:o}", options.mode & 0o7777), size.to_string(), ABSENT.to_string(), LENGTH.to_string()];
+        let effect = if options.create_new { "create" } else { "replace" };
+        let stage = ["sh", "-c", STAGE, "sh"].map(OsStr::new).into_iter().chain([path.as_os_str()]).chain([mode.as_str(), &expected, effect, &collision, &length].map(OsStr::new));
+        let command = self.command(stage, options.privilege)?;
         let maximum = u64::try_from(size).unwrap_or(u64::MAX).saturating_add(1);
         let transferred = self.exchange(&command, async |write| write.data(input.take(maximum)).await).await?;
         match transferred.status {
             LENGTH => Err(SshError::FileLength { host: self.host().to_owned(), path: path.to_owned(), expected: size }),
-            SYNC => Err(SshError::FileSync { host: self.host().to_owned(), path: path.to_owned(), stderr: String::from_utf8_lossy_owned(transferred.stderr) }),
-            status if options.create_new && WriteOptions::is_conflict(status) => Err(SshError::FileExists { host: self.host().to_owned(), path: path.to_owned() }),
+            ABSENT if options.create_new => Err(SshError::FileExists { host: self.host().to_owned(), path: path.to_owned() }),
             _ => transferred.require_success(self.host(), || describe(&command)).map(drop),
         }
     }

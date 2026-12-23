@@ -2,11 +2,14 @@ use core::assert_matches;
 use core::num::NonZero;
 use core::time::Duration;
 
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp};
 use serde_json::value::{RawValue, to_raw_value};
+use tokio::time::timeout;
 use zirbana_jobs::dead_letters::{DeadLetterCause, Replay};
 use zirbana_jobs::{
-    Attempts, CancellationReason, Completion, ErrorCode, HandlerRequest, HandlerResponse, JobsError, Lease, NewJob, Operation, OperationKind, Outcome, Poll, PositiveDuration, RetryPolicy, Shutdown,
-    SignalResult, Worker, WorkerConfig, WorkerEvent,
+    Attempts, CancellationReason, Completion, Cron, ErrorCode, HandlerRequest, HandlerResponse, JobsError, Lease, MissedTimes, NewJob, Operation, OperationKind, Outcome, Poll, PositiveDuration,
+    RetryPolicy, Shutdown, SignalResult, Worker, WorkerConfig, WorkerEvent,
 };
 
 use crate::{Failed, ONE, Store, answer, completed, decoded, work};
@@ -48,6 +51,9 @@ cases! {
     WaitEvent, "wait-event", wait_event;
     GracefulShutdown, "graceful-shutdown", graceful_shutdown;
     DeadLetterReplay, "dead-letter-replay", dead_letter_replay;
+    MissedAll, "missed-all", missed_times, MissedTimes::All, &[2, 1];
+    MissedNewest, "missed-newest", missed_times, MissedTimes::Newest, &[1];
+    MissedSkip, "missed-skip", missed_times, MissedTimes::Skip, &[];
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -100,7 +106,7 @@ async fn keyed(store: &impl Store, outcome: Outcome, cause: Option<DeadLetterCau
     );
     completed(&worker, &other, Outcome::Completed).await?;
     completed(&worker, &replacement, Outcome::Completed).await?;
-    let dead = store.dead(NonZero::<u16>::MAX).await?;
+    let dead = store.dead_letters(NonZero::<u16>::MAX).await?;
     assert_eq!(
         dead.iter().map(|letter| (&letter.id, letter.cause)).collect::<Vec<_>>(),
         cause.map(|cause| (&initial, cause)).into_iter().collect::<Vec<_>>(),
@@ -128,7 +134,7 @@ async fn completion_fence(store: &impl Store) -> Result<(), Failed> {
         "a completed delivery cannot settle twice",
     );
     completed(&worker, &two, Outcome::Completed).await?;
-    assert_matches!(store.dead(NonZero::<u16>::MIN).await?.as_slice(), [], "both jobs completed successfully");
+    assert_matches!(store.dead_letters(NonZero::<u16>::MIN).await?.as_slice(), [], "both jobs completed successfully");
     Ok(())
 }
 
@@ -148,7 +154,7 @@ async fn retry_budget(store: &impl Store) -> Result<(), Failed> {
     );
     completed(&worker, &second, retry).await?;
 
-    let letters = store.dead(NonZero::<u16>::MAX).await?;
+    let letters = store.dead_letters(NonZero::<u16>::MAX).await?;
     assert_matches!(
         letters.as_slice(),
         [letter] if letter.id == id && letter.attempt.get() == 2 && letter.cause == DeadLetterCause::Attempts
@@ -211,7 +217,7 @@ async fn journal_divergence(store: &impl Store) -> Result<(), Failed> {
     assert_eq!((&continued.lease.id, continued.decode::<u32>()?), (&next, 74), "later work can still complete");
     completed(&worker, &continued, Outcome::Completed).await?;
     assert_matches!(
-        store.dead(NonZero::<u16>::MAX).await?.as_slice(),
+        store.dead_letters(NonZero::<u16>::MAX).await?.as_slice(),
         [letter] if letter.id == id && letter.cause == DeadLetterCause::Diverged,
         "only the divergent job is dead",
     );
@@ -229,7 +235,7 @@ async fn null_journal(store: &impl Store) -> Result<(), Failed> {
     assert_eq!((saved.as_deref().map(RawValue::get), read.as_deref().map(RawValue::get)), (Some("null"), Some("null")), "a recorded JSON null is present on replay");
     assert_eq!((&replay.lease.id, replay.lease.attempt.get()), (&id, 2), "an explicit retry spends an attempt");
     completed(&worker, &replay, Outcome::Completed).await?;
-    assert_matches!(store.dead(NonZero::<u16>::MIN).await?.as_slice(), [], "replaying null fully consumes the journal");
+    assert_matches!(store.dead_letters(NonZero::<u16>::MIN).await?.as_slice(), [], "replaying null fully consumes the journal");
     Ok(())
 }
 
@@ -301,7 +307,7 @@ async fn dead_letter_replay(store: &impl Store) -> Result<(), Failed> {
     let successor = store.send(NewJob::new(&"invoice 73 revised")?.with_key(key.to_owned())).await?;
     assert_eq!(store.replay(&id).await?, Replay::KeyInUse, "an active replacement owns the invoice key");
     assert_matches!(
-        store.dead(NonZero::<u16>::MIN).await?.as_slice(),
+        store.dead_letters(NonZero::<u16>::MIN).await?.as_slice(),
         [letter] if letter.id == id && letter.cause == DeadLetterCause::Attempts,
         "the oldest dead letter remains available after a refused replay, even with the smallest limit",
     );
@@ -322,9 +328,36 @@ async fn dead_letter_replay(store: &impl Store) -> Result<(), Failed> {
     assert_eq!(replayed.as_deref().map(RawValue::get), Some(r#""R3""#), "replay preserves the committed step");
     completed(&worker, &restored, Outcome::Completed).await?;
     assert_matches!(
-        store.dead(NonZero::<u16>::MAX).await?.as_slice(),
+        store.dead_letters(NonZero::<u16>::MAX).await?.as_slice(),
         [letter] if letter.id == other && letter.cause == DeadLetterCause::Failed,
         "replaying one dead letter leaves independent failures intact",
     );
+    Ok(())
+}
+
+// --- [SCHEDULING]
+
+async fn missed_times(store: &impl Store, missed: MissedTimes, sent: &[i64]) -> Result<(), Failed> {
+    let hour = 60 * 60;
+    let now = Timestamp::constant(Timestamp::now().as_second().div_euclid(hour) * hour, 0);
+    let ago = |hours: i64| now - SignedDuration::from_hours(hours);
+    let schedule = |hours: &[i64]| {
+        let hours = hours.iter().map(|&hours| Offset::UTC.to_datetime(ago(hours)).hour().to_string()).collect::<Vec<_>>();
+        format!("0 {} * * *", hours.join(",")).parse::<Cron>()
+    };
+    let former = store.worker(WorkerConfig { schedule: Some(schedule(&[3])?), ..WorkerConfig::default() });
+    let first = work(&former).await?;
+    assert_eq!(first.decode::<Timestamp>()?, ago(3), "opening a schedule sends its newest time");
+    completed(&former, &first, Outcome::Completed).await?;
+    former.close(Shutdown::default()).await?;
+
+    let worker = store.worker(WorkerConfig { schedule: Some(schedule(&[2, 1])?), missed, ..WorkerConfig::default() });
+    let mut times = Vec::new();
+    while let Ok(event) = timeout(Duration::from_secs(1), worker.poll(ONE)).await {
+        let WorkerEvent::Work(due) = event? else { break };
+        times.push(due.decode::<Timestamp>()?);
+        completed(&worker, &due, Outcome::Completed).await?;
+    }
+    assert_eq!(times, sent.iter().map(|&hours| ago(hours)).collect::<Vec<_>>(), "{missed:?} sends the times past the last one sent");
     Ok(())
 }

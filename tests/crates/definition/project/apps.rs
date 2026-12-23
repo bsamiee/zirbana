@@ -35,7 +35,7 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
     r#"{"receive":{"queue":{"queue":{"name":"uploads","from":{"postgres":{}}}}}}"#,
     || Ok(Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: seven_days() }, database: None }))
 )]
-#[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days(), from: None })))]
+#[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days(), .. })))]
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Bucket { name: None, public: false, expire: None, lock: false })))]
 fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"needs":{{"jobs":{request}}}}}]"#));

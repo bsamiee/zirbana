@@ -1,7 +1,6 @@
 use std::io;
-use std::os::fd::RawFd;
 
-use rustix::process::{Pid, Signal};
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 #[error("could not {operation}")]
@@ -11,22 +10,7 @@ pub struct TerminalError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[non_exhaustive]
 pub enum Operation {
-    #[display("open file descriptor {_0} for terminal I/O")]
-    OpenDescriptor(RawFd),
-    #[display("read terminal settings")]
-    ReadSettings,
-    #[display("set terminal mode")]
-    SetMode,
-    #[display("restore terminal settings")]
-    RestoreSettings,
-    #[display("read terminal size")]
-    ReadSize,
-    #[display("resize the pseudoterminal")]
-    Resize,
-    #[display("listen for signals")]
-    Listen,
     #[display("read standard input")]
     ReadInput,
     #[display("send input to the attached process")]
@@ -35,18 +19,12 @@ pub enum Operation {
     WriteOutput,
     #[display("write standard error")]
     WriteError,
-    #[display("open a pseudoterminal")]
-    OpenPty,
-    #[display("drain pseudoterminal output")]
-    DrainPty,
-    #[display("run the command")]
-    Run,
-    #[display("detach the process from its terminal")]
-    Detach,
-    #[display("raise the open-file limit")]
-    RaiseFileLimit,
-    #[display("forward {signal:?} to process {pid}")]
-    ForwardSignal { pid: Pid, signal: Signal },
+    #[display("read terminal size")]
+    ReadSize,
+    #[display("resize the pseudoterminal")]
+    Resize,
+    #[display("{_0}")]
+    Control(&'static str),
 }
 
 impl Operation {

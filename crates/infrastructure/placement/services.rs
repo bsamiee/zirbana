@@ -369,7 +369,7 @@ impl ShareKind {
             Self::Bucket(_) | Self::Prefix | Self::Identity(_) => None,
         };
         queues.into_iter().flatten().filter_map(|work| match &work.home {
-            Home::Here { retention: _, senders } => Some((&work.name, senders)),
+            Home::Here { retention: _, partition: _, senders } => Some((&work.name, senders)),
             Home::There(_) => None,
         })
     }
@@ -390,7 +390,7 @@ pub struct Work {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Home {
-    Here { retention: Duration, senders: BTreeMap<Owner, usize> },
+    Here { retention: Duration, partition: Option<NonZero<u32>>, senders: BTreeMap<Owner, usize> },
     There(Id<{ Kind::App }>),
 }
 
@@ -437,12 +437,12 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         let database = |reference: &zirbana::names::Key| Owner::App { app: app.id.clone(), key: reference.clone() };
         let home = |name: Owner, source: Option<_>, retention| (name, source, Some(retention));
         let location = match request {
-            Request::Stream(stream) => app.stream_database(key).map(|source| home(owner.clone(), source.map(database), stream.retention)),
+            Request::Stream(stream) => app.stream_database(key).map(|source| home(owner.clone(), source.map(database), (stream.retention, stream.partition))),
             Request::Queue(queue) => app.queue_database(key, within).map(|selected| match queue {
-                Queue::Private { retention, .. } => home(owner.clone(), selected.map(database), *retention),
+                Queue::Private { retention, .. } => home(owner.clone(), selected.map(database), (*retention, None)),
                 Queue::Named { queue, .. } => (Owner::Backend { name: queue.name.clone() }, selected.map(database), None),
             }),
-            Request::Receive(Receive { queue, .. }) => app.queue_database(key, within).map(|selected| home(Owner::Backend { name: queue.name.clone() }, selected.map(database), queue.retention)),
+            Request::Receive(Receive { queue, .. }) => app.queue_database(key, within).map(|selected| home(Owner::Backend { name: queue.name.clone() }, selected.map(database), (queue.retention, None))),
             Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Identity(_) | Request::Process(_) => return None,
         };
         Some(location.map(|(name, source, retention)| (name, owner, source, retention, ServiceKind::from(request), replicas, &app.id)))
@@ -470,14 +470,14 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         *copies = copies.saturating_add(replicas);
     }
     for (name, requests) in work {
-        let Some((_, owner, database, Some(retention), category, replicas, receiver)) = requests.iter().find(|(_, _, _, retention, ..)| retention.is_some()) else { continue };
+        let Some((_, owner, database, Some((retention, partition)), category, replicas, receiver)) = requests.iter().find(|(_, _, _, retention, ..)| retention.is_some()) else { continue };
         let target = match category {
             ServiceKind::Stream => owner,
             _ => database.as_ref().unwrap_or(owner),
         };
         let senders = requests.iter().filter(|(_, _, from, duration, _, _, _)| from.is_none() && duration.is_none()).map(|(_, sender, _, _, _, copies, _)| (sender.clone(), *copies)).collect();
         let attached = databases.entry(target.clone()).or_insert_with(|| (ShareKind::Database { extensions: BTreeSet::new(), structure: None, .. }, *replicas, *category));
-        add_work(&mut attached.0, *category, Work { name: name.clone(), home: Home::Here { retention: *retention, senders } });
+        add_work(&mut attached.0, *category, Work { name: name.clone(), home: Home::Here { retention: *retention, partition: *partition, senders } });
         let sources = requests
             .iter()
             .filter_map(|(_, _, source, retained, _, _, _)| (retained.is_none() || *category == ServiceKind::Stream).then_some(source.as_ref()).flatten().filter(|&source| source != target));

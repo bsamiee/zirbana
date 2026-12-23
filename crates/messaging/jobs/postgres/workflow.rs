@@ -17,14 +17,14 @@ impl Postgres {
     pub async fn signal(&self, queue: &str, name: &str, payload: &impl Serialize) -> Result<usize, JobsError> {
         let payload = to_raw_value(payload)?;
         let woken = TimeLimits::default().run(self.pool(), async |connection| self.schema().signal_raw(connection, queue, name, &payload).await).await?;
-        self.notify();
+        self.0.subscriptions.notify(queue);
         Ok(woken)
     }
 
     pub async fn route_to_version(&self, queue: &str, version: &str) -> Result<(), JobsError> {
         let route = sqlx::query(self.schema().sql("SELECT jobs.route_to_version($1, $2)")).bind(queue).bind(version);
         TimeLimits::default().run(self.pool(), async |connection| route.execute(connection).await).await?;
-        self.notify();
+        self.0.subscriptions.notify(queue);
         Ok(())
     }
 }

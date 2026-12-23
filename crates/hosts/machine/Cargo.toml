@@ -18,9 +18,13 @@ bench = false
 name = "machine"
 path = "../../../tests/crates/hosts/machine/main.rs"
 
+[[test]]
+name = "host"
+path = "../../../tests/crates/hosts/machine/host/main.rs"
+
 [features]
 default = ["ssh"]
-opentelemetry = ["dep:jiff", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+opentelemetry = ["dep:jiff", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 ssh = ["dep:zirbana-ssh"]
 
 [dependencies]
@@ -37,6 +41,7 @@ ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, optional = true }
 oci-spec.workspace = true
+opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 rustix = { workspace = true, features = ["system"] }

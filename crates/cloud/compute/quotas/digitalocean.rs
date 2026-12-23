@@ -1,5 +1,6 @@
 use futures::future;
 use serde::Deserialize;
+use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use zirbana_accounts::digitalocean::Client;
 
 use super::{Quota, QuotaScope};
@@ -12,10 +13,12 @@ struct Limits {
     resources: Vec<Limit>,
 }
 
+#[serde_as]
 #[derive(Deserialize)]
 struct Limit {
     resource: String,
     #[serde(rename = "limit")]
+    #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
     maximum: u64,
 }
 

@@ -97,7 +97,9 @@ impl MemoryStream {
     }
 
     #[must_use]
-    pub fn dead(&self, limit: NonZero<u16>) -> Vec<DeadLetter> { self.change(|state, _| state.dead.iter().take(NonZero::<usize>::from(limit).get()).map(|(_, letter)| letter.clone()).collect()) }
+    pub fn dead_letters(&self, limit: NonZero<u16>) -> Vec<DeadLetter> {
+        self.change(|state, _| state.dead.iter().take(NonZero::<usize>::from(limit).get()).map(|(_, letter)| letter.clone()).collect())
+    }
 
     pub fn seek(&self, name: &str, target: InitialPosition) -> Result<bool, JobsError> {
         let moved = self.change(|state, now| -> Result<bool, JobsError> {

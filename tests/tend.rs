@@ -120,7 +120,7 @@ fn pruning_removes_each_abandoned_session_of_this_home_and_leaves_active_and_for
         session_lock: directory.path(Location::SessionLock { version }),
     };
     let _active = endpoint("1.5.0").claim()?;
-    fs_err::write(endpoint("1.6.0").socket, b"")?;
+    drop(std::os::unix::net::UnixListener::bind(endpoint("1.6.0").socket)?);
 
     let server = Arc::new(Server::http_unix(&home.path().join("docker.sock")).map_err(io::Error::other)?);
     let peer = Arc::clone(&server);

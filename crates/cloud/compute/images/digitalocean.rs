@@ -1,49 +1,32 @@
-use core::num::NonZero;
-
 use itertools::Itertools;
-use serde::Deserialize;
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{ActionId, Client, omitted};
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError};
 
-use crate::disks::digitalocean::{SnapshotId, find_snapshot};
+use crate::disks::digitalocean::{SnapshotKind, Snapshots, find_snapshot};
 use crate::machines::MachineIdentity;
-use crate::machines::digitalocean::{droplet_id, existing, find, owner_tag, owns, start_action};
+use crate::machines::digitalocean::{Region, droplet_id, existing, owner_tag, owns, start_action};
 use crate::resource::{Found, Identity, Lookup, Operation, Submitted};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Digitalocean;
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Images {
-    client: Client,
-}
-
-impl Images {
-    #[must_use]
-    pub const fn new(client: Client) -> Self { Self { client } }
-
-    pub(crate) async fn read(&self, lookup: Lookup<'_>, machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
-        match (lookup, machine) {
-            (Lookup::Id(id), _) => {
-                let id = id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the Droplet image ID"))?;
-                let found = find_snapshot(&self.client, SnapshotId::Droplet(id)).await?;
-                Ok(found.map(|image| Found::new(&image.id, &image.id, image.owner().or_else(|| named_owner(&image.name)), true, ())))
+impl Region {
+    pub(crate) async fn read_image(&self, lookup: Lookup<'_>, _machine: Option<MachineIdentity<'_>>) -> Result<Option<Found<()>>, ProviderError> {
+        let found = match lookup {
+            Lookup::Id(id) => find_snapshot(&self.client, id, SnapshotKind::Droplet).await?,
+            Lookup::Owner(owner) => {
+                let name = image_name(owner);
+                let taken = self.client.list(["snapshots"], [("resource_type", "droplet")], |page: Snapshots| page.snapshots).await?;
+                taken.into_iter().filter(|image| image.name == name).at_most_one().map_err(|_| ProviderError::ambiguous(PROVIDER, &name))?
             }
-            (Lookup::Owner(owner), Some(machine)) => recover(&self.client, droplet_id(machine)?, &image_name(owner), &owner_tag(machine.owner(PROVIDER)?)).await.map(|found| {
-                found.map(|id| {
-                    let id = id.to_string();
-                    Found::new(&id, &id, Some(owner), true, ())
-                })
-            }),
-            (Lookup::Owner(_), None) => Ok(None),
-        }
+        };
+        Ok(found.map(|image| Found::new(&image.id, &image.id, image.owner().or_else(|| image.name.strip_prefix("image-")?.parse().ok()), true, ())))
     }
 
-    pub(crate) async fn create(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create_image(&self, machine: MachineIdentity<'_>, owner: Uuid) -> Result<Submitted, ProviderError> {
         let id = droplet_id(machine)?;
         owns(&existing(&self.client, id).await?, &owner_tag(machine.owner(PROVIDER)?))?;
         let body = serde_json::json!({ "type": "snapshot", "name": image_name(owner) });
@@ -51,41 +34,9 @@ impl Images {
         Ok(Submitted { id: None, operation: Some(Operation::Digitalocean(action)) })
     }
 
-    pub(crate) async fn delete(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn delete_image(&self, image: &Identity, _owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
         self.client.delete(["snapshots", &image.id]).await.map(|()| Submitted::unchanged(&image.id))
     }
-
-    pub(crate) async fn status(&self, action: &ActionId) -> Result<Progress, ProviderError> { self.client.action(*action).await }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn recover(client: &Client, droplet: NonZero<u64>, name: &str, ownership: &str) -> Result<Option<NonZero<u64>>, ProviderError> {
-    #[derive(Deserialize)]
-    struct DropletSnapshot {
-        id: NonZero<u64>,
-        name: String,
-        #[serde(rename = "type")]
-        kind: String,
-    }
-    #[derive(Deserialize)]
-    struct DropletSnapshots {
-        snapshots: Vec<DropletSnapshot>,
-    }
-
-    let operation = "recover a Droplet snapshot";
-    let source = find(client, droplet).await?.ok_or_else(|| omitted(operation, format_args!("Droplet {droplet}")))?;
-    owns(&source, ownership)?;
-    let snapshots = client.list(["droplets", &droplet.to_string(), "snapshots"], [], |rows: DropletSnapshots| rows.snapshots).await?;
-    snapshots
-        .into_iter()
-        .filter(|snapshot| snapshot.kind == "snapshot" && snapshot.name == name)
-        .map(|snapshot| snapshot.id)
-        .unique()
-        .at_most_one()
-        .map_err(|_| ProviderError::sdk(PROVIDER, operation)(format!("Droplet {droplet} has multiple snapshots named {name}")))
 }
 
 fn image_name(owner: Uuid) -> String { format!("image-{}", owner.simple()) }
-
-fn named_owner(name: &str) -> Option<Uuid> { name.strip_prefix("image-")?.parse().ok() }

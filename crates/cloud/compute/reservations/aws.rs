@@ -10,6 +10,7 @@ use crate::machines::aws::Machines;
 
 pub(crate) async fn read(machines: &Machines, observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
     let rows = machines
+        .region
         .client
         .describe_capacity_reservations()
         .filters(Filter::builder().name("state").values(CapacityReservationState::Active.as_str()).build())
@@ -32,7 +33,7 @@ pub(crate) async fn read(machines: &Machines, observed: Timestamp) -> Result<Vec
                 && row.instance_match_criteria() == Some(&InstanceMatchCriteria::Open)
                 && row.placement_group_arn().is_none()
                 && row.outpost_arn().is_none()
-                && machines.zone.as_deref().is_none_or(|wanted| row.availability_zone() == Some(wanted) || row.availability_zone_id() == Some(wanted))
+                && machines.region.zone.as_deref().is_none_or(|wanted| row.availability_zone() == Some(wanted) || row.availability_zone_id() == Some(wanted))
                 && row.instance_type() == Some(machines.instance_type.as_str());
             applicable
                 .then(|| {

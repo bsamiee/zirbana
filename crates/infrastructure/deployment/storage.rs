@@ -172,8 +172,13 @@ impl<'definition> AssetWork<'definition> {
         let found = self.read(claim.state()).await?;
         let source = self.source_identity(claim.state())?;
         let source_owner = self.asset.dependency().and_then(|dependency| birth(claim.state(), &target(dependency))).map(|(_, operation)| operation.request());
-        let image_source =
-            matches!(self.asset, Asset::Image(_)).then(|| managed(self.scope, claim.state())).flatten().map(|machine| (machine.id.to_owned(), machine.immutable.to_owned(), machine.owner));
+        let holder = match self.asset {
+            Asset::Image(_) => Some(self.scope),
+            Asset::Address(_) => self.asset.attachment().and_then(|wanted| self.environment.machines.iter().find(|machine| machine.id == *wanted)),
+            Asset::Disk(_) | Asset::Snapshot(_) => None,
+        };
+        let holder = holder.and_then(|machine| managed(machine, claim.state())).map(|machine| (machine.id.to_owned(), machine.immutable.to_owned(), machine.owner));
+        let holder = holder.as_ref().map(|(id, immutable, owner)| MachineIdentity { id, immutable, owner: *owner });
         let (action, change) = match self.asset {
             Asset::Disk(disk) => match &disk.source {
                 DiskSource::New { size } => (OperationAction::Create, Some(AssetChange::CreateDisk { bytes: size.0, snapshot: None })),
@@ -195,12 +200,12 @@ impl<'definition> AssetWork<'definition> {
                             AddressFamily::Ipv4 => addresses::AddressFamily::Ipv4,
                             AddressFamily::Ipv6 => addresses::AddressFamily::Ipv6,
                         },
+                        machine: holder,
                     }),
                 ),
             },
             Asset::Image(_) => {
-                let (id, immutable, owner) = image_source.as_ref().ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
-                let machine = MachineIdentity { id, immutable, owner: *owner };
+                let machine = holder.ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
                 if prior.is_none() {
                     let observed = located(accounts, &self.scope.capacity, machine.id).await?;
                     (self.api.is_same(&observed.id, machine.immutable) && observed.is_stopped())

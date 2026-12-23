@@ -15,6 +15,7 @@ use crate::dead_letters::DeadLetterCause;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Envelope, Lease};
 use crate::stream::{CommitPolicy, InitialPosition};
+use crate::worker::WorkerConfig;
 use crate::worker::state_machine::{Disposition, LeaseStatus, Settlement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -56,8 +57,8 @@ pub(super) struct ConsumerGroupMember {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ConsumerGroupMember {
-    pub(super) fn new(schema: Schema, stream: String, group: String, from: InitialPosition, commit: CommitPolicy, limits: TimeLimits) -> Self {
-        Self { schema, stream, group, from, commit, limits, lease: Mutex::default() }
+    pub(super) fn new(schema: Schema, stream: String, group: String, from: InitialPosition, config: &WorkerConfig) -> Self {
+        Self { schema, stream, group, from, commit: config.stream_commit, limits: TimeLimits::from_config(config), lease: Mutex::default() }
     }
 
     pub(super) fn stream(&self) -> &str { &self.stream }
@@ -249,7 +250,7 @@ impl super::Postgres {
         let (start, from) = position(target)?;
         let seek = sqlx::query_scalar(self.schema().sql("SELECT jobs.seek($1, $2, $3, $4)")).bind(stream).bind(group).bind(start).bind(from);
         let moved: bool = TimeLimits::default().run(self.pool(), async |connection| seek.fetch_one(connection).await).await?;
-        moved.then(|| self.notify());
+        moved.then(|| self.0.subscriptions.notify(stream));
         Ok(moved)
     }
 

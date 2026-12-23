@@ -37,7 +37,7 @@ fn of(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: for
 fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(), Failure> {
     fn named(name: &str) -> Result<Owner, Refusal> { Ok(Owner::Backend { name: Name::try_new(name)? }) }
     fn here<const S: usize>(name: Owner, retention: &str, senders: [(Owner, usize); S]) -> Result<Work, Refusal> {
-        Ok(Work { name, home: Home::Here { retention: retention.parse()?, senders: BTreeMap::from(senders) } })
+        Ok(Work { name, home: Home::Here { retention: retention.parse()?, partition: None, senders: BTreeMap::from(senders) } })
     }
     fn there(name: Owner, receiver: &str) -> Result<Work, Refusal> { Ok(Work { name, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) }) }
     fn database<const Q: usize, const T: usize>(owner: Owner, spelling: &str, queues: [Result<Work, Refusal>; Q], streams: [Result<Work, Refusal>; T]) -> Result<Share, Refusal> {

@@ -407,14 +407,14 @@ impl Client {
     }
 
     pub(crate) fn command(&self, arguments: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Vec<u8>, SshError> {
-        let mut words = arguments.into_iter().peekable();
-        words.peek().filter(|word| !word.as_ref().is_empty()).ok_or(SshError::EmptyCommand)?;
+        let words = arguments.into_iter().collect::<Vec<_>>();
         let prefix = match self.user() {
             "root" => &[][..],
             _ => privilege.prefix(),
         };
-        let words = words.collect::<Vec<_>>();
-        Ok(shlex::bytes::try_join(prefix.iter().map(|word| word.as_bytes()).chain(words.iter().map(|word| word.as_ref().as_encoded_bytes())))?)
+        let named = words.first().is_some_and(|program| !program.as_ref().is_empty());
+        let line = shlex::bytes::try_join(prefix.iter().map(|word| word.as_bytes()).chain(words.iter().map(|word| word.as_ref().as_encoded_bytes()))).ok().filter(|_| named);
+        line.ok_or_else(|| SshError::Argument { found: words.iter().map(|word| word.as_ref().display().to_string()).collect::<Vec<_>>().join(" ") })
     }
 
     pub(crate) async fn session(&self) -> Result<(SessionReader, ChannelGuard), SshError> {

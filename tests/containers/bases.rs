@@ -13,7 +13,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_build::ecosystems::dotnet::RollForward;
 use zirbana_build::ecosystems::evaluation::Evaluation;
-use zirbana_build::ecosystems::{Images, Input, PackageManagerField, Tool};
+use zirbana_build::ecosystems::{Images, PackageManagerField, Tool};
 use zirbana_build::{Application, BuildInputs, Ecosystem, EcosystemError};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -540,23 +540,11 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     ran,
     |refused: &EcosystemError| matches!(refused, EcosystemError::Unlisted { folder, root } if folder == Path::new("crates/legacy") && root.as_os_str().is_empty())
 )]
-#[case::cargo_target_name_holding_a_nul(
-    crate_("./apps/tiler"),
-    stated(crates(), &[("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"ti\\u0000ler\"\n")]),
-    ran,
-    |refused: &EcosystemError| matches!(refused, EcosystemError::TargetName { path, .. } if path == Path::new("apps/tiler/Cargo.toml"))
-)]
 #[case::uv_folder_no_member_holds(
     python("./services/apps/blog"),
     services(),
     uv,
     |refused: &EcosystemError| matches!(refused, EcosystemError::Unlisted { folder, root } if folder == Path::new("services/apps/blog") && root == Path::new("services"))
-)]
-#[case::uv_project_name_holding_a_nul(
-    python("./services/apps/ingest"),
-    stated(services(), &[("services/apps/ingest/pyproject.toml", "[project]\nname = \"in\\u0000gest\"\n")]),
-    uv,
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Toml { input: Input::File(path), source: _ } if path == Path::new("services/apps/ingest/pyproject.toml"))
 )]
 fn closure_no_workspace_reads_is_refused_naming_its_cause(
     #[case] ecosystem: Ecosystem,

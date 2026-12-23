@@ -29,14 +29,11 @@ function virtualNetwork(subscription: string, resourceGroup: string, region: str
     return written({ "azure.virtualNetwork": { ...options, subscription: subscription, resourceGroup: resourceGroup, region: region } });
 }
 
-/**
- * @param networkInterface The ARM resource ID of an existing network interface.
- * @param user Administrator username required by Azure for the VM.
- */
-function vm(resourceGroup: string, image: import("../definition.ts").AzureVmImage, networkInterface: string, user: import("../definition.ts").UserName, options: Omit<import("../definition.ts").AzureLaunch, "resourceGroup" | "image" | "networkInterface" | "user"> = {}): {
+/** @param user Administrator username required by Azure for the VM. */
+function vm(resourceGroup: string, image: import("../definition.ts").AzureVmImage, user: import("../definition.ts").UserName, options: Omit<import("../definition.ts").AzureLaunch, "resourceGroup" | "image" | "user"> = {}): {
     readonly "azure.vm": import("../definition.ts").AzureLaunch;
 } {
-    return written({ "azure.vm": { ...options, resourceGroup: resourceGroup, image: image, networkInterface: networkInterface, user: user } });
+    return written({ "azure.vm": { ...options, resourceGroup: resourceGroup, image: image, user: user } });
 }
 
 /**

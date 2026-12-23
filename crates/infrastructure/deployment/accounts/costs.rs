@@ -5,6 +5,7 @@ use serde::Serialize;
 use zirbana::machine::Capacity;
 use zirbana::names::VariableName;
 use zirbana_accounts::Provider;
+use zirbana_accounts::aws::home_region;
 use zirbana_costs::charges::{BillingAccount, Statement, aws, azure, digitalocean, google, hostinger};
 
 use super::{AccountError, Accounts};
@@ -14,7 +15,7 @@ use super::{AccountError, Accounts};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "provider", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum BillingScope<'account> {
-    Aws { credential: Option<&'account VariableName> },
+    Aws { credential: Option<&'account VariableName>, region: &'static str },
     Azure { credential: Option<&'account VariableName>, subscription: &'account str },
     Digitalocean { credential: Option<&'account VariableName> },
     Google { credential: Option<&'account VariableName>, project: &'account str },
@@ -26,7 +27,7 @@ impl<'account> BillingScope<'account> {
     pub fn of(capacity: &'account Capacity) -> Option<Self> {
         let credential = capacity.credential_scope();
         match capacity {
-            Capacity::Aws(_) => Some(Self::Aws { credential }),
+            Capacity::Aws(spec) => Some(Self::Aws { credential, region: home_region(&spec.region) }),
             Capacity::Azure(spec) => Some(Self::Azure { credential, subscription: &spec.subscription }),
             Capacity::Digitalocean(_) => Some(Self::Digitalocean { credential }),
             Capacity::Google(spec) => Some(Self::Google { credential, project: &spec.project }),
@@ -41,7 +42,7 @@ impl<'account> BillingScope<'account> {
 impl Accounts {
     pub async fn statement(&self, scope: BillingScope<'_>, period: Range<Date>) -> Result<Statement, AccountError> {
         let account = match scope {
-            BillingScope::Aws { credential } => BillingAccount::Aws(Box::new(aws::BillingAccount { config: self.scope(credential).aws("us-east-1", Provider::Aws).await? })),
+            BillingScope::Aws { credential, region } => BillingAccount::Aws(Box::new(aws::BillingAccount { config: self.scope(credential).aws(region, Provider::Aws).await? })),
             BillingScope::Azure { credential, subscription } =>
                 BillingAccount::Azure(azure::BillingAccount { client: self.scope(credential).azure(Provider::Azure)?, subscription: subscription.to_owned() }),
             BillingScope::Digitalocean { credential } => BillingAccount::Digitalocean(digitalocean::BillingAccount { client: self.scope(credential).digitalocean(Provider::Digitalocean)? }),

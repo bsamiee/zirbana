@@ -113,5 +113,5 @@ pub enum Details {
     #[cfg(feature = "google")]
     ProjectBilling(google::ProjectBilling),
     #[cfg(feature = "hostinger")]
-    Subscriptions(Vec<hostinger::Subscription>),
+    Subscriptions(Vec<zirbana_accounts::hostinger::Subscription>),
 }

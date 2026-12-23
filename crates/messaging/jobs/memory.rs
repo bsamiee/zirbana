@@ -116,7 +116,7 @@ impl MemoryQueue {
         Ok(woken)
     }
 
-    pub fn dead(&self, filter: impl Into<DeadLetterFilter>) -> Vec<DeadLetter> { self.change(|state| state.dead(Instant::now(), &filter.into())) }
+    pub fn dead_letters(&self, filter: impl Into<DeadLetterFilter>) -> Vec<DeadLetter> { self.change(|state| state.dead_letters(Instant::now(), &filter.into())) }
 
     #[must_use]
     pub fn status(&self, id: &str) -> Option<JobStatus> { self.change(|state| state.status(id, Instant::now())) }
@@ -210,13 +210,17 @@ impl QueueState {
         }
     }
 
-    pub(crate) fn enqueue_scheduled(&mut self, slot: Timestamp, now: Instant, wall: Timestamp) {
-        drop(self.last_scheduled_at.is_none_or(|last_scheduled_at| last_scheduled_at < slot).then(|| {
-            self.last_scheduled_at = Some(slot);
-            #[expect(clippy::expect_used, reason = "A timestamp serializes as JSON text for every value")]
-            let payload = to_raw_value(&slot).expect("a timestamp written as JSON text");
-            self.send(NewJob { payload, key: None, delay: None, headers: BTreeMap::new() }, now, wall)
-        }));
+    pub(crate) fn enqueue_scheduled(&mut self, slot: Timestamp, first: bool, now: Instant, wall: Timestamp) -> Timestamp {
+        match self.last_scheduled_at {
+            Some(last) if first || slot <= last => last,
+            Some(_) | None => {
+                self.last_scheduled_at = Some(slot);
+                #[expect(clippy::expect_used, reason = "A timestamp serializes as JSON text for every value")]
+                let payload = to_raw_value(&slot).expect("a timestamp written as JSON text");
+                self.send(NewJob { payload, key: None, delay: None, headers: BTreeMap::new() }, now, wall);
+                slot
+            }
+        }
     }
 
     // --- [LEASES]
@@ -419,7 +423,7 @@ impl QueueState {
         sample
     }
 
-    pub(crate) fn dead(&mut self, now: Instant, filter: &DeadLetterFilter) -> Vec<DeadLetter> {
+    pub(crate) fn dead_letters(&mut self, now: Instant, filter: &DeadLetterFilter) -> Vec<DeadLetter> {
         self.delete_expired(now);
         let mut matching = self
             .finished

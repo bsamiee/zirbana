@@ -22,8 +22,8 @@ pub(crate) async fn read(machines: &Machines, vcpus: Option<u32>) -> Result<Quot
     let account = quota.quota_arn().and_then(|arn| arn.split(':').nth(4)).filter(|account| !account.is_empty()).ok_or_else(|| missing("its account"))?;
     let limit = quota.value().and_then(|limit| limit.to_u64()).ok_or_else(|| missing("an applied limit"))?;
     let required = vcpus.map(u64::from).ok_or_else(|| missing("the instance type's vCPU count"))?;
-    let used = used(&machines.client, &quotas, quota, account).await?;
-    Ok(Quota { scope: QuotaScope { account: account.to_owned(), region: Some(machines.region.clone()) }, name: name.to_owned(), used, limit, required })
+    let used = used(&machines.region.client, &quotas, quota, account).await?;
+    Ok(Quota { scope: QuotaScope { account: account.to_owned(), region: Some(machines.region.name.clone()) }, name: name.to_owned(), used, limit, required })
 }
 
 async fn used(client: &Client, quotas: &[ServiceQuota], quota: &ServiceQuota, account: &str) -> Result<u64, ProviderError> {

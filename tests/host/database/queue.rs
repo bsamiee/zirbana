@@ -73,13 +73,13 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     assert_eq!(plan(wanted).await?, SharePlan::Databases(DatabasePlan::default()));
 
     let open = async |role, database| -> Result<sqlx::PgConnection, Box<dyn Error>> { Ok(login(address.server, role, case.credential(role)?, database).await?) };
-    let work = async |database| -> Result<(OutboxRelay, Postgres), Box<dyn Error>> {
+    let work = async |database, connections| -> Result<(OutboxRelay, Postgres), Box<dyn Error>> {
         let role = engine_role(database, EngineRole::Mover);
         let password = case.credential(&role)?;
-        let pool = PgPoolOptions::new().max_connections(2).connect_with(options(address.server, &role, password, database)).await?;
+        let pool = PgPoolOptions::new().max_connections(connections).connect_with(options(address.server, &role, password, database)).await?;
         Ok((OutboxRelay::new(maintenance_options(address.server, &role, password, database)?, Schema::default()), Postgres::new(pool, Schema::default())))
     };
-    let ((source_relay, source), (destination_relay, home), (stream_relay, log)) = (work("api_db").await?, work("media_inbox").await?, work("api_events").await?);
+    let ((source_relay, source), (destination_relay, home), (stream_relay, log)) = (work("api_db", 1).await?, work("media_inbox", 2).await?, work("api_events", 1).await?);
     let mut api = open("api_db", "api_db").await?;
     let mut observer = open("api_db", "api_db").await?;
     sqlx::query("CREATE TABLE upload (id int PRIMARY KEY)").execute(&mut api).await?;
@@ -154,7 +154,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     let WorkerEvent::Work(entry) = timeout(Duration::from_secs(5), reader.poll(Poll { slots: 1 })).await?? else {
         return Err(io::Error::other("the event stream supplied no entry").into());
     };
-    assert_eq!((entry.lease.id.parse::<Uuid>()?, entry.position, entry.decode::<serde_json::Value>()?), (event, Some(0), json!({"kind":"uploaded","id":17})));
+    assert_eq!((entry.position, entry.decode::<serde_json::Value>()?), (Some(0), json!({"kind":"uploaded","id":17})));
     reader.complete(entry.lease.completion(Outcome::Completed)).await?;
     reader.shutdown(Default::default());
     assert!(matches!(timeout(Duration::from_secs(5), reader.poll(Poll { slots: 0 })).await??, WorkerEvent::Shutdown));

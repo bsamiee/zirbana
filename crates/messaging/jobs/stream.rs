@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_with::{MapPreventDuplicates, serde_as};
 
+use crate::propagation::current_headers;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
@@ -18,7 +20,7 @@ pub struct StreamRecord {
 }
 
 impl StreamRecord {
-    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> { Ok(Self { payload: to_raw_value(payload)?, headers: BTreeMap::new() }) }
+    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> { Ok(Self { payload: to_raw_value(payload)?, headers: current_headers() }) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -87,7 +87,7 @@ impl Client {
                 self.channel((), async move |connection| connection.handle().channel_open_direct_tcpip(host.as_ref(), u32::from(port), tcp_host(peer), u32::from(peer.port())).await).await
             }
             Target::Unix(path) => {
-                let path = path.to_str().ok_or_else(|| SshError::StreamPath { path: path.clone() })?.to_owned();
+                let path = path.to_str().ok_or_else(|| SshError::Argument { found: path.display().to_string() })?.to_owned();
                 self.channel((), async move |connection| connection.handle().channel_open_direct_streamlocal(path).await).await
             }
         };

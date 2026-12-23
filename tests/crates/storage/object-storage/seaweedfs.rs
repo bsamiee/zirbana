@@ -13,6 +13,7 @@ use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response};
+use zirbana_object_storage::buckets::ObjectLock;
 use zirbana_object_storage::identities::Identity;
 use zirbana_object_storage::seaweedfs::{BucketConfiguration, BucketSpec, RuleNames, Server, Tenant, TenantChange};
 use zirbana_object_storage::{AccessKey, StorageError};
@@ -40,6 +41,8 @@ fn access_policy(bucket: &str, lock: bool) -> Value {
 }
 
 fn keys<const N: usize>(entries: [(&str, StatusType); N], policy: Option<Value>) -> Identity { Identity { keys: entries.map(|(key, status)| (key.to_owned(), status)).into(), policy } }
+
+fn governance(days: u32) -> ObjectLock { ObjectLock { enabled: true, mode: Some("GOVERNANCE".to_owned()), days: Some(days), years: None } }
 
 fn key_status(key: &str, status: StatusType) -> TenantChange { TenantChange::UpdateAccessKey { user: BUCKET.to_owned(), key: key.to_owned(), status } }
 
@@ -83,6 +86,8 @@ fn key_status(key: &str, status: StatusType) -> TenantChange { TenantChange::Upd
 #[case::rotation_and_lock(
     Some(keys([(CURRENT, StatusType::Inactive), (OLD, StatusType::Active), (INACTIVE, StatusType::Inactive)], Some(access_policy(BUCKET, false)))),
     true, true, vec![
+        TenantChange::PutBucketVersioning { bucket: BUCKET.to_owned() },
+        TenantChange::PutObjectLockConfiguration { bucket: BUCKET.to_owned(), retention_days: Some(36_500) },
         key_status(CURRENT, StatusType::Active),
         TenantChange::PutUserPolicy { user: BUCKET.to_owned(), policy: access_policy(BUCKET, true) },
         TenantChange::ConfirmAccess { user: BUCKET.to_owned() },
@@ -101,6 +106,37 @@ fn replacement_access_is_established_before_old_keys_are_retired(
 ) -> Result<(), NEVec<StorageError>> {
     let observed = Tenant { bucket: bucket.then(BucketConfiguration::default), user };
     assert_eq!(observed.plan(BUCKET, Some((CURRENT, BucketSpec { append_only: lock, ..BucketSpec::default() })), RULES)?, expected, "{observed:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::kept_until_the_objects_expire(ObjectLock::default(), true, Some(30), true, true, Some(30))]
+#[case::already_locked(governance(30), true, Some(30), false, false, Some(30))]
+#[case::expiry_past_the_longest_retention(governance(30), true, Some(40_000), false, true, Some(36_500))]
+#[case::unlocked_buckets_stop_keeping_replaced_versions(governance(30), false, None, false, true, None)]
+fn locked_buckets_keep_every_version_while_their_objects_live(
+    #[case] object_lock: ObjectLock,
+    #[case] locked: bool,
+    #[case] days: Option<u32>,
+    #[case] versioned: bool,
+    #[case] retained: bool,
+    #[case] retention_days: Option<u32>,
+) -> Result<(), NEVec<StorageError>> {
+    let user = keys([(CURRENT, StatusType::Active)], Some(access_policy(BUCKET, locked)));
+    let observed = Tenant { bucket: Some(BucketConfiguration { object_lock, ..BucketConfiguration::default() }), user: Some(user) };
+    let spec = BucketSpec { append_only: locked, expiration_days: days.and_then(NonZero::new), ..BucketSpec::default() };
+    let changes = observed.plan(BUCKET, Some((CURRENT, spec)), RULES)?;
+    let [bucket, other] = [BUCKET; 2].map(str::to_owned);
+    let expected = versioned
+        .then_some(TenantChange::PutBucketVersioning { bucket })
+        .into_iter()
+        .chain(retained.then_some(TenantChange::PutObjectLockConfiguration { bucket: other, retention_days }))
+        .collect::<Vec<_>>();
+    let (lifecycle, lock): (Vec<_>, Vec<_>) = changes.into_iter().partition(|change| matches!(change, TenantChange::PutBucketLifecycleConfiguration { .. }));
+    assert_eq!(lock, expected);
+    assert_matches!(&*lifecycle, [TenantChange::PutBucketLifecycleConfiguration { lifecycle, .. }] if lifecycle.rules().iter().all(|rule| {
+        rule.noncurrent_version_expiration().is_some() && rule.expiration().and_then(LifecycleExpiration::days) == days.map(u32::cast_signed)
+    }));
     Ok(())
 }
 
@@ -197,6 +233,7 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
     let bucket = BucketConfiguration {
         policy: Some(json!({ "Version": "2012-10-17", "Statement": [private, public] })),
         lifecycle: Some(GetBucketLifecycleConfigurationOutput::builder().set_rules(Some(vec![managed_rule, native_rule.clone()])).transition_default_minimum_object_size(minimum.clone()).build()),
+        ..BucketConfiguration::default()
     };
     let user = keys([(CURRENT, StatusType::Active), (OLD, StatusType::Active), (INACTIVE, StatusType::Inactive)], None);
     let expected = [
@@ -216,6 +253,7 @@ fn retiring_a_share_retracts_its_access_and_keeps_independent_bucket_configurati
         bucket: Some(BucketConfiguration {
             policy: Some(json!({ "Version": "2012-10-17", "Statement": [private] })),
             lifecycle: Some(GetBucketLifecycleConfigurationOutput::builder().rules(native_rule).transition_default_minimum_object_size(minimum).build()),
+            ..BucketConfiguration::default()
         }),
     };
     assert_matches!(retired.plan(BUCKET, None, RULES), Ok(steps) if steps.is_empty());
@@ -232,7 +270,7 @@ fn unowned_anonymous_access_and_unrepresentable_expiry_are_reported_together() {
             "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::{BUCKET}/*")
         }
     });
-    let observed = Tenant { bucket: Some(BucketConfiguration { policy: Some(policy), lifecycle: None }), user: None };
+    let observed = Tenant { bucket: Some(BucketConfiguration { policy: Some(policy), lifecycle: None, ..BucketConfiguration::default() }), user: None };
     let request = BucketSpec { expiration_days: Some(days), ..BucketSpec::default() };
     assert_matches!(
         observed.plan(BUCKET, Some((CURRENT, request)), RULES),
@@ -242,7 +280,7 @@ fn unowned_anonymous_access_and_unrepresentable_expiry_are_reported_together() {
                 if bucket == BUCKET && expiry == BUCKET && *held == days
         )
     );
-    let malformed = Tenant { bucket: Some(BucketConfiguration { policy: Some(json!({ "Version": "2012-10-17" })), lifecycle: None }), user: None };
+    let malformed = Tenant { bucket: Some(BucketConfiguration { policy: Some(json!({ "Version": "2012-10-17" })), lifecycle: None, ..BucketConfiguration::default() }), user: None };
     assert_matches!(
         malformed.plan(BUCKET, Some((CURRENT, BucketSpec::default())), RULES),
         Err(errors) if matches!(errors.split_first(), (StorageError::Incomplete { request: read, field: "Statement" }, []) if (read.operation, read.subject.as_str()) == ("GetBucketPolicy", BUCKET))

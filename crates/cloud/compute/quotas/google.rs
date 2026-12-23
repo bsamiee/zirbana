@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use futures::{TryStreamExt, future};
 use google_cloud_compute_v1::client::Regions;
 use google_cloud_compute_v1::model;
+use google_cloud_compute_v1::model::MachineType;
 use google_cloud_compute_v1::model::quota::Metric;
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_monitoring_v3::client::MetricService;
@@ -18,107 +19,59 @@ use super::{Quota, QuotaScope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) enum QuotaMetric {
-    Region(Metric),
-    Family(Family),
-}
-
-pub(crate) struct Family {
+struct Demand {
+    pool: String,
     metric: &'static str,
     dimension: &'static str,
-    name: String,
-}
-
-pub(crate) struct Requirement<'machine> {
-    pub series: &'machine str,
-    pub machine_type: &'machine str,
-    pub vcpus: Option<u32>,
-    pub gpus: Option<u32>,
+    family: String,
+    count: u64,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn global(project: &model::Project, name: &str, required: &Requirement<'_>, cpu: &Result<Option<QuotaMetric>, ProviderError>) -> Vec<Result<Quota, ProviderError>> {
-    let scope = QuotaScope { account: name.to_owned(), region: None };
-    let cpus = required.vcpus.filter(|_| !matches!(cpu, Ok(None))).map(|cpus| (Metric::CpusAllRegions, cpus));
-    let gpus = required.gpus.filter(|gpus| *gpus > 0).map(|gpus| (Metric::GpusAllRegions, gpus));
-    cpus.into_iter().chain(gpus).filter_map(|(metric, count)| recorded(&project.quotas, &metric, &scope, u64::from(count))).collect()
-}
-
-pub(crate) async fn regional(
-    client: &Client,
-    project: &str,
-    region: Option<&str>,
-    required: &Requirement<'_>,
-    cpu: Result<Option<QuotaMetric>, ProviderError>,
-    at: Timestamp,
-) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-    let provider = Provider::Google;
-    let region = region.ok_or_else(|| ProviderError::sdk(provider, "identify the Compute Engine zone's region")("the provider did not report a region"))?;
+pub(crate) async fn read(client: &Client, project: &model::Project, account: &str, region: &str, machine: &MachineType, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
     let regions = client.open(async |credentials| Regions::builder().with_credentials(credentials).build().await).await?;
-    let response = regions.get().set_project(project).set_region(region).send().await.map_err(ProviderError::sdk(provider, "read regional quotas"))?;
-    let scope = QuotaScope { account: project.to_owned(), region: Some(region.to_owned()) };
-    let reported = |metric: &Metric, count| {
-        recorded(&response.quotas, metric, &scope, count)
-            .unwrap_or_else(|| Err(ProviderError::sdk(provider, "read a regional Compute Engine quota")(format!("{scope} did not report {}", metric.name().unwrap_or_default()))))
-    };
-    let cpus = required.vcpus.ok_or_else(|| ProviderError::sdk(provider, "read the Compute Engine vCPU count")("the machine type did not report the count"));
-    let gpus = required.gpus.ok_or_else(|| ProviderError::sdk(provider, "read the Compute Engine accelerator count")("the machine type did not report the count"));
-    let requirements = [
-        cpu.and_then(|metric| metric.map(|metric| cpus.map(|cpus| (metric, cpus))).transpose()),
-        gpus.and_then(|gpus| gpu_metric(required.series, required.machine_type, gpus).map(|metric| metric.map(|metric| (metric, gpus)))),
-    ];
-    let quotas = future::join_all(requirements.into_iter().map(async |requirement| {
-        let Some((metric, count)) = requirement? else { return Ok(None) };
-        match metric {
-            QuotaMetric::Region(metric) => reported(&metric, u64::from(count)).map(Some),
-            QuotaMetric::Family(family) => family_quota(client, project, region, family, u64::from(count), at).await.map(Some),
-        }
+    let response = regions.get().set_project(account).set_region(region).send().await.map_err(ProviderError::sdk(Provider::Google, "read regional quotas"))?;
+    let (everywhere, scope) = (QuotaScope { account: account.to_owned(), region: None }, QuotaScope { account: account.to_owned(), region: Some(region.to_owned()) });
+    let demands = demands(machine)?;
+    let total = demands.iter().map(|demand| demand.count).sum();
+    let all_regions = if machine.accelerators.is_empty() { "CPUS_ALL_REGIONS" } else { "GPUS_ALL_REGIONS" };
+    let standing = recorded(&project.quotas, all_regions, &everywhere, total).into_iter().chain(recorded(&response.quotas, "INSTANCES", &scope, 1));
+    let pooled = future::join_all(demands.into_iter().map(async |demand| match recorded(&response.quotas, &demand.pool, &scope, demand.count) {
+        Some(quota) => quota,
+        None => family_quota(client, account, region, demand, at).await,
     }))
     .await;
-    Ok(core::iter::once(reported(&Metric::Instances, 1)).chain(quotas.into_iter().filter_map(Result::transpose)).collect())
+    Ok(standing.chain(pooled).collect())
 }
 
-pub(crate) fn cpu_metric(series: &str) -> Result<Option<QuotaMetric>, ProviderError> {
-    let dimension = |name: &str| QuotaMetric::Family(Family { metric: "cpus_per_vm_family", dimension: "vm_family", name: name.to_ascii_uppercase() });
-    let metric = match series {
-        "n1" | "e2" | "f1" | "g1" | "custom" => QuotaMetric::Region(Metric::Cpus),
-        "n2" => QuotaMetric::Region(Metric::N2Cpus),
-        "n2d" => QuotaMetric::Region(Metric::N2DCpus),
-        "t2a" => QuotaMetric::Region(Metric::T2ACpus),
-        "t2d" => QuotaMetric::Region(Metric::T2DCpus),
-        "c2" => QuotaMetric::Region(Metric::C2Cpus),
-        "c2d" => QuotaMetric::Region(Metric::C2DCpus),
-        "c3" => QuotaMetric::Region(Metric::C3Cpus),
-        "m1" => QuotaMetric::Region(Metric::M1Cpus),
-        "m2" => QuotaMetric::Region(Metric::M2Cpus),
-        "m3" => QuotaMetric::Region(Metric::M3Cpus),
-        "c3d" | "c4" | "c4a" | "c4d" | "c4n" | "h3" | "h4d" | "n4" | "n4a" | "n4d" | "x4" | "x5" | "z3" | "z4d" | "z4m" => dimension(series),
-        "m4" | "m4n" => dimension("M4"),
-        "a2" | "a3" | "a4" | "a4x" | "a5x" | "g2" | "g4" => return Ok(None),
-        _ => return Err(ProviderError::sdk(Provider::Google, "identify the Compute Engine CPU quota")(format!("no quota mapping for {series}"))),
-    };
-    Ok(Some(metric))
+fn demands(machine: &MachineType) -> Result<Vec<Demand>, ProviderError> {
+    let name = machine.name.as_deref().unwrap_or_default();
+    let missing = |field| ProviderError::sdk(Provider::Google, "read the machine type's quota demand")(format!("{name} did not report {field}"));
+    if machine.accelerators.is_empty() {
+        let count = machine.guest_cpus.and_then(|count| u64::try_from(count).ok()).ok_or_else(|| missing("its vCPU count"))?;
+        let series = name.split('-').next().unwrap_or_default().to_ascii_uppercase();
+        let (pool, family) = match series.as_str() {
+            "N1" | "E2" | "F1" | "G1" | "CUSTOM" => ("CPUS".to_owned(), series),
+            "M4N" => ("M4_CPUS".to_owned(), "M4".to_owned()),
+            _ => (format!("{series}_CPUS"), series),
+        };
+        return Ok(vec![Demand { pool, metric: "cpus_per_vm_family", dimension: "vm_family", family, count }]);
+    }
+    machine
+        .accelerators
+        .iter()
+        .map(|unit| {
+            let count = unit.guest_accelerator_count.and_then(|count| u64::try_from(count).ok()).ok_or_else(|| missing("its accelerator count"))?;
+            let model = unit.guest_accelerator_type.as_deref().ok_or_else(|| missing("its accelerator type"))?.replace("-tesla-", "-").replace('-', "_").to_ascii_uppercase();
+            let family = model.rsplit_once('_').filter(|(_, memory)| memory.ends_with("GB")).map_or(model.as_str(), |(family, _)| family).to_owned();
+            Ok(Demand { pool: format!("{model}_GPUS"), metric: "gpus_per_gpu_family", dimension: "gpu_family", family, count })
+        })
+        .collect()
 }
 
-fn gpu_metric(series: &str, machine_type: &str, gpus: u32) -> Result<Option<QuotaMetric>, ProviderError> {
-    let dimension = |name: &str| QuotaMetric::Family(Family { metric: "gpus_per_gpu_family", dimension: "gpu_family", name: name.to_owned() });
-    let metric = match (series, gpus) {
-        (_, 0) => return Ok(None),
-        ("a2", _) if machine_type.starts_with("a2-ultragpu-") => QuotaMetric::Region(Metric::NvidiaA10080GbGpus),
-        ("a2", _) => QuotaMetric::Region(Metric::NvidiaA100Gpus),
-        ("a3", _) if machine_type.starts_with("a3-megagpu-") => dimension("NVIDIA_H100_MEGA"),
-        ("a3", _) if machine_type.starts_with("a3-highgpu-") || machine_type.starts_with("a3-edgegpu-") => dimension("NVIDIA_H100"),
-        ("g2", _) => dimension("NVIDIA_L4"),
-        ("g4", _) => dimension("NVIDIA_RTX_PRO_6000"),
-        _ => return Err(ProviderError::sdk(Provider::Google, "identify the Compute Engine GPU quota")(format!("no standard provisioning quota for {machine_type}"))),
-    };
-    Ok(Some(metric))
-}
-
-fn recorded(rows: &[model::Quota], metric: &Metric, scope: &QuotaScope, required: u64) -> Option<Result<Quota, ProviderError>> {
-    let row = rows.iter().find(|row| row.metric.as_ref() == Some(metric))?;
-    let name = metric.name().unwrap_or_default();
+fn recorded(rows: &[model::Quota], name: &str, scope: &QuotaScope, required: u64) -> Option<Result<Quota, ProviderError>> {
+    let row = rows.iter().find(|row| row.metric.as_ref().and_then(Metric::name) == Some(name))?;
     let used = row.usage.and_then(|usage| usage.ceil().to_u64());
     let limit = row.limit.and_then(|limit| limit.to_u64());
     Some(match (used, limit) {
@@ -134,8 +87,8 @@ fn recorded(rows: &[model::Quota], metric: &Metric, scope: &QuotaScope, required
     })
 }
 
-async fn family_quota(client: &Client, project: &str, region: &str, family: Family, required: u64, at: Timestamp) -> Result<Quota, ProviderError> {
-    let Family { metric, dimension, name } = family;
+async fn family_quota(client: &Client, project: &str, region: &str, demand: Demand, at: Timestamp) -> Result<Quota, ProviderError> {
+    let Demand { metric, dimension, family: name, count: required, .. } = demand;
     let provider = Provider::Google;
     let metrics = client.open(async |credentials| MetricService::builder().with_credentials(credentials).build().await).await?;
     let start = at - SignedDuration::from_secs(60 * 20);

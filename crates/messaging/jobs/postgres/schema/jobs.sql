@@ -32,12 +32,12 @@ begin
         insert into jobs.job (id, queue, message, headers, key, visible_at, enqueued_at) values (job_id, queue_name, enqueue.message, enqueue.headers, dedup_key, jobs.visible_after(delay), sent_at)
             on conflict do nothing returning id into got;
         if got is not null then
-            perform jobs.notify_workers();
+            perform jobs.notify_workers(queue_name);
             return got;
         end if;
         select * into prior from jobs.job j where j.id = job_id;
         if found then
-            if (prior.queue, prior.key, prior.message::jsonb, prior.headers) is distinct from (queue_name, dedup_key, enqueue.message::jsonb, enqueue.headers) then
+            if (prior.queue, prior.key, prior.message::jsonb, jobs.without_trace(prior.headers)) is distinct from (queue_name, dedup_key, enqueue.message::jsonb, jobs.without_trace(enqueue.headers)) then
                 raise exception 'job % already holds a different send', job_id using errcode = 'JB004';
             end if;
             return job_id;
@@ -65,22 +65,28 @@ begin
         insert into jobs.outbox (id, queue, message, headers, key, delay, digest)
             values (made, send.name, send.message, send.headers, send.key, send.delay, jobs.digest(send.name, made, null, send.key, send.delay, send.message, send.headers))
             on conflict do nothing;
+        perform jobs.notify_relay(send.name);
         return made;
     end if;
     if named.stream then
         insert into jobs.stream_buffer (id, stream, payload, headers, sent_at) values (made, send.name, send.message, send.headers, clock_timestamp()) on conflict do nothing;
+        perform jobs.notify_relay(null);
         return made;
     end if;
     return jobs.enqueue(made, send.name, send.message, send.headers, send.key, send.delay, clock_timestamp());
 end $$;
 
-create or replace function jobs.enqueue_scheduled(name text, due timestamptz) returns uuid language sql as $$
-    with target as (select q.name from jobs.require_local_queue(enqueue_scheduled.name, false) q),
-         due_queue as (update jobs.queue q set last_scheduled_at = enqueue_scheduled.due from target t
-                    where q.name = t.name and (q.last_scheduled_at is null or q.last_scheduled_at < enqueue_scheduled.due) returning q.name, q.last_scheduled_at)
-    select jobs.enqueue(uuidv7(), r.name, to_json(to_char(r.last_scheduled_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', null, null, clock_timestamp())
-    from due_queue r
-$$;
+create or replace function jobs.enqueue_scheduled(name text, due timestamptz, first boolean) returns timestamptz language plpgsql as $$
+begin
+    perform jobs.require_local_queue(enqueue_scheduled.name, false);
+    update jobs.queue q set last_scheduled_at = enqueue_scheduled.due
+        where q.name = enqueue_scheduled.name and (q.last_scheduled_at is null or not enqueue_scheduled.first and q.last_scheduled_at < enqueue_scheduled.due);
+    if not found then
+        return (select q.last_scheduled_at from jobs.queue q where q.name = enqueue_scheduled.name);
+    end if;
+    perform jobs.enqueue(uuidv7(), enqueue_scheduled.name, to_json(to_char(enqueue_scheduled.due at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', null, null, clock_timestamp());
+    return enqueue_scheduled.due;
+end $$;
 
 create or replace function jobs.lock_leased_job(job uuid, delivery uuid) returns jobs.job language plpgsql as $$
 declare
@@ -107,14 +113,16 @@ create or replace function jobs.dead_letters(name text, wanted int, caused text 
 $$;
 
 create or replace function jobs.replay(id uuid) returns text language plpgsql as $$
+declare
+    replayed text;
 begin
     update jobs.job j set state = 'waiting', attempt = 0, replayed = 0, finished_at = null,
                             visible_at = jobs.visible_after(null), dead_cause = null
     from jobs.queue q
     where j.id = replay.id and q.name = j.queue and q.remote_app is null and not q.stream
-      and j.state = 'dead' and j.finished_at > clock_timestamp() - q.retention;
+      and j.state = 'dead' and j.finished_at > clock_timestamp() - q.retention returning j.queue into replayed;
     if found then
-        perform jobs.notify_workers();
+        perform jobs.notify_workers(replayed);
         return 'queued';
     end if;
     return 'unavailable';
@@ -128,7 +136,7 @@ create or replace function jobs.route_to_version(name text, version text) return
             (select max(c.first_leased_at) + interval '1 microsecond' from jobs.worker_version c where c.queue = q.name))
         from jobs.require_local_queue(route_to_version.name, false) q
         on conflict (queue, version) do update set first_leased_at = excluded.first_leased_at;
-    select jobs.notify_workers();
+    select jobs.notify_workers(route_to_version.name);
 $$;
 
 create or replace function jobs.lease(name text, attempts int, wanted int, lease interval, version text)

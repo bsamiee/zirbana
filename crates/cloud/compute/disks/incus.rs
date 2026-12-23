@@ -9,13 +9,12 @@ use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Client, OperationId};
-use zirbana_accounts::{Progress, Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Attachment, Disk, Slot};
 use crate::machines::MachineIdentity;
 use crate::machines::incus::devices::{self, Device};
-use crate::machines::incus::{InstanceChange, OWNER_KEY, change_instance, existing};
+use crate::machines::incus::{InstanceChange, OWNER_KEY, Project, change_instance, existing};
 use crate::resource::{Found, Identity, Lookup, Operation, Submitted};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -24,17 +23,41 @@ const PROVIDER: Provider = Provider::Incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Disks {
-    client: Client,
-    pool: Option<String>,
+#[serde_as]
+#[derive(Debug, Clone, Deserialize)]
+struct StorageVolume {
+    name: String,
+    description: String,
+    config: BTreeMap<String, String>,
+    #[serde_as(as = "DefaultOnNull")]
+    #[serde(default)]
+    used_by: Vec<String>,
 }
 
-impl Disks {
-    #[must_use]
-    pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool } }
+impl StorageVolume {
+    fn owner(&self) -> Option<Uuid> { self.config.get(OWNER_KEY).and_then(|value| value.parse().ok()) }
+}
 
-    pub(crate) async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
+#[derive(Debug, Clone, Deserialize)]
+struct VolumeSnapshot {
+    name: String,
+    content_type: String,
+}
+
+impl VolumeSnapshot {
+    fn owner(&self) -> Option<Uuid> { self.name.strip_prefix("volume-").and_then(|attempt| attempt.parse().ok()) }
+}
+
+#[derive(Serialize)]
+struct VolumeUpdate {
+    config: BTreeMap<String, String>,
+    description: String,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Project {
+    pub(crate) async fn read_disk(&self, lookup: Lookup<'_>) -> Result<Option<Found<Disk>>, ProviderError> {
         let pool = self.pool()?;
         let name = match lookup {
             Lookup::Id(name) => name.to_owned(),
@@ -49,7 +72,7 @@ impl Disks {
         Ok(Some(Found::new(&name, &format!("{pool}/{name}"), held.owner(), true, Disk { bytes, attached })))
     }
 
-    pub(crate) async fn create(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn create_disk(&self, bytes: NonZero<u64>, snapshot: Option<&Identity>, owner: Uuid) -> Result<Submitted, ProviderError> {
         #[derive(Serialize)]
         struct CopyFrom<'pool> {
             #[serde(rename = "type")]
@@ -93,7 +116,7 @@ impl Disks {
         Ok(Submitted::new(name, operation.map(Operation::Incus)))
     }
 
-    pub(crate) async fn adopt(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn adopt_disk(&self, disk: &Identity, owner: Uuid) -> Result<Submitted, ProviderError> {
         let (pool, name) = (self.pool_of(disk)?, disk.id.as_str());
         let route = ["storage-pools", pool, "volumes", "custom", name];
         let (held, etag) = self
@@ -111,7 +134,7 @@ impl Disks {
         }
     }
 
-    pub(crate) async fn grow(&self, disk: &Identity, size: NonZero<u64>, owner: Option<Uuid>, _request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn grow_disk(&self, disk: &Identity, size: NonZero<u64>, owner: Option<Uuid>, _request: Uuid) -> Result<Submitted, ProviderError> {
         let (pool, name) = (self.pool_of(disk)?, disk.id.as_str());
         let owner = recorded(disk, owner)?;
         let segments = ["storage-pools", pool, "volumes", "custom", name];
@@ -143,7 +166,7 @@ impl Disks {
         }
     }
 
-    pub(crate) async fn attach(&self, disk: &Identity, machine: MachineIdentity<'_>, slot: Option<&Slot>, owner: Option<Uuid>, _request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn attach_disk(&self, disk: &Identity, machine: MachineIdentity<'_>, slot: Option<&Slot>, owner: Option<Uuid>, _request: Uuid) -> Result<Submitted, ProviderError> {
         let name = match slot {
             Some(Slot::Device(name)) => name,
             Some(Slot::Lun(_)) => return Err(ProviderError::configuration(PROVIDER, &disk.id, "Incus uses a device name")),
@@ -153,12 +176,12 @@ impl Disks {
         self.change(disk, machine, owner, InstanceChange::Attach { name, device: Device::Volume { pool, name: &disk.id } }).await
     }
 
-    pub(crate) async fn detach(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, _request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn detach_disk(&self, disk: &Identity, machine: MachineIdentity<'_>, interface: Option<&str>, owner: Option<Uuid>, _request: Uuid) -> Result<Submitted, ProviderError> {
         let pool = self.pool_of(disk)?;
         self.change(disk, machine, owner, InstanceChange::DetachVolume { label: interface.unwrap_or(&disk.id), pool, volume: &disk.id }).await
     }
 
-    pub(crate) async fn delete(&self, disk: &Identity, owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
+    pub(crate) async fn delete_disk(&self, disk: &Identity, owner: Uuid, _request: Uuid) -> Result<Submitted, ProviderError> {
         let (pool, name) = (self.pool_of(disk)?, disk.id.as_str());
         let route = ["storage-pools", pool, "volumes", "custom", name];
         match self.client.find_named(&route, name, |volume: &StorageVolume| &volume.name).await? {
@@ -207,8 +230,6 @@ impl Disks {
             Some(_) => Err(ProviderError::sdk(PROVIDER, "match the snapshot owner")(format!("snapshot {pool}/{volume}/{name} does not belong to {owner}"))),
         }
     }
-
-    pub(crate) async fn status(&self, operation: &OperationId) -> Result<Progress, ProviderError> { self.client.operation(*operation).await }
 
     async fn change(&self, disk: &Identity, machine: MachineIdentity<'_>, owner: Option<Uuid>, change: InstanceChange<'_>) -> Result<Submitted, ProviderError> {
         let pool = self.pool_of(disk)?;
@@ -273,39 +294,6 @@ impl Disks {
         })
     }
 }
-
-#[serde_as]
-#[derive(Debug, Clone, Deserialize)]
-struct StorageVolume {
-    name: String,
-    description: String,
-    config: BTreeMap<String, String>,
-    #[serde_as(as = "DefaultOnNull")]
-    #[serde(default)]
-    used_by: Vec<String>,
-}
-
-impl StorageVolume {
-    fn owner(&self) -> Option<Uuid> { self.config.get(OWNER_KEY).and_then(|value| value.parse().ok()) }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct VolumeSnapshot {
-    name: String,
-    content_type: String,
-}
-
-impl VolumeSnapshot {
-    fn owner(&self) -> Option<Uuid> { self.name.strip_prefix("volume-").and_then(|attempt| attempt.parse().ok()) }
-}
-
-#[derive(Serialize)]
-struct VolumeUpdate {
-    config: BTreeMap<String, String>,
-    description: String,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn if_match(request: reqwest::RequestBuilder, etag: Option<HeaderValue>) -> reqwest::RequestBuilder {
     match etag {

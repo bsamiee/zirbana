@@ -17,7 +17,7 @@ use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Lease, Outcome};
 use crate::queue::QueueKind;
 use crate::retry::{Attempts, RetryPolicy};
-use crate::schedule::Cron;
+use crate::schedule::{Cron, MissedTimes};
 use crate::workflow::{HandlerRequest, HandlerResponse, idempotency_key};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -89,7 +89,7 @@ pub(crate) enum Request {
     Lease { count: NonZero<u16>, duration: Duration, attempts: Attempts },
     Renew { at: Instant, leases: Vec<Lease>, duration: Duration },
     Settle { settlements: Vec<Settlement> },
-    EnqueueScheduled { slot: Timestamp },
+    EnqueueScheduled { slot: Timestamp, first: bool },
     Release,
 }
 
@@ -110,7 +110,7 @@ pub(crate) enum Response {
     Leased { envelopes: Vec<Envelope>, again: Option<Instant>, deadline: Option<Instant> },
     Renewed { at: Instant, statuses: Vec<(Lease, LeaseStatus)> },
     Settled(Vec<(Settlement, LeaseStatus)>),
-    Scheduled { slot: Timestamp },
+    Scheduled { last: Timestamp },
     Released,
 }
 
@@ -241,6 +241,7 @@ pub(crate) struct WorkerState {
     lease: Duration,
     poll_interval: Duration,
     schedule: Option<(Cron, Option<Timestamp>)>,
+    missed: MissedTimes,
     now: Instant,
     wall: Timestamp,
     held: BTreeMap<String, HeldJob>,
@@ -271,7 +272,8 @@ impl WorkerState {
             timeout: config.timeout.map(PositiveDuration::get),
             lease: config.lease.map_or(DEFAULT_LEASE, PositiveDuration::get),
             poll_interval: config.poll_interval.map_or(POLL_INTERVAL, PositiveDuration::get),
-            schedule: config.schedule.map(|cron| (cron, None)),
+            schedule: config.schedule.map(|cron| (cron, (config.missed == MissedTimes::Skip).then_some(wall))),
+            missed: config.missed,
             now,
             wall,
             held: BTreeMap::new(),
@@ -522,9 +524,12 @@ impl WorkerState {
             (!settlements.is_empty()).then(|| Request::Settle { settlements: settlements.into() })
         };
         let enqueue_scheduled = || {
-            let (cron, fired) = self.schedule.as_ref().filter(|_| self.stopping.is_none())?;
-            let slot = cron.newest(self.wall).filter(|&newest| fired.is_none_or(|previous| previous < newest))?;
-            Some(Request::EnqueueScheduled { slot })
+            let (cron, last) = self.schedule.as_ref().filter(|_| self.stopping.is_none())?;
+            let slot = match (self.missed, *last) {
+                (MissedTimes::All, Some(last)) => cron.following(last).filter(|&next| next <= self.wall),
+                (_, last) => cron.newest(self.wall).filter(|&newest| last.is_none_or(|last| last < newest)),
+            };
+            Some(Request::EnqueueScheduled { slot: slot?, first: self.missed == MissedTimes::All && last.is_none() })
         };
         let acquire = || {
             let ready = match self.poll_state {
@@ -645,9 +650,9 @@ fn apply_response(state: &mut WorkerState, kind: RequestKind, result: Result<Res
                 state.pending_settlements.extend(remaining.into_values());
             });
         }
-        Ok(Response::Scheduled { slot }) => {
+        Ok(Response::Scheduled { last }) => {
             state.poll_state = PollState::Ready;
-            state.schedule.iter_mut().for_each(|(_, fired)| *fired = Some(slot));
+            state.schedule.iter_mut().for_each(|(_, known)| *known = Some(last).max(*known));
         }
         Ok(Response::Released) => state.released = true,
         Err(failure) => {

@@ -6,7 +6,6 @@ use google_cloud_compute_v1::model::machine_type::Accelerators;
 use google_cloud_compute_v1::model::reservation;
 use google_cloud_gax::paginator::ItemPaginator;
 use jiff::Timestamp;
-use zirbana_accounts::google::Client;
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::Reservation;
@@ -14,12 +13,12 @@ use crate::machines::google::Zone;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn read(client: &Client, zone: &Zone, machine_type: &str, expected_accelerators: &[Accelerators], observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
+pub(crate) async fn read(zone: &Zone, machine_type: &str, expected_accelerators: &[Accelerators], observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
     let Some(expected) = accelerator_counts(expected_accelerators.iter().map(|unit| (unit.guest_accelerator_type.as_deref(), unit.guest_accelerator_count))) else {
         return Ok(Vec::new());
     };
     let provider = Provider::Google;
-    let reservations = client.open(async |credentials| Reservations::builder().with_credentials(credentials).build().await).await?;
+    let reservations = zone.client.open(async |credentials| Reservations::builder().with_credentials(credentials).build().await).await?;
     let rows = reservations
         .list()
         .set_project(&zone.project)

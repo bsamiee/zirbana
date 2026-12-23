@@ -261,8 +261,10 @@ prometheus-client = { version = "0.26.0", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-proto = { version = "0.33.1", default-features = false }
 opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
+opentelemetry_sdk = { version = "0.33.1", default-features = false }
 
 tracing = { version = "0.1.45", default-features = false }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt"] }
 
 # --- [VERSIONS]

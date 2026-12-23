@@ -12,7 +12,7 @@ use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
+use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, ObjectLockRetentionMode};
 use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_types::SdkConfig;
@@ -435,6 +435,8 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
         let private = [(owner, BucketSpec::default()), (peer, locked)];
         apply(&private).await?;
         assert_eq!(plan(&private).await?, SharePlan::Buckets(Vec::new()), "the live bucket and IAM observations converge");
+        let retention = admin.get_object_lock_configuration().bucket(peer).send().await?.object_lock_configuration.and_then(|lock| lock.rule).and_then(|rule| rule.default_retention);
+        assert_matches!(retention, Some(kept) if kept.mode() == Some(&ObjectLockRetentionMode::Governance), "the store keeps every version of a locked bucket");
         let keys = async |user: &str| {
             let listing = directory.list_access_keys().user_name(user).send().await?;
             Ok::<_, Box<dyn Error>>(listing.access_key_metadata().iter().map(|metadata| (metadata.access_key_id().map(str::to_owned), metadata.status().cloned())).collect::<Vec<_>>())
