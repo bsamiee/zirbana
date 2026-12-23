@@ -149,8 +149,6 @@ pub enum EcosystemError {
     Json { input: Input, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{input} is no UTF-8 text")]
     Text { input: Input, source: Utf8Error },
-    #[error("`{}` names the target {target:?}", path.display())]
-    TargetName { path: PathBuf, target: String },
     #[error("`{}` is no `global.json`", path.display())]
     Global { path: PathBuf, source: jsonc_parser::errors::ParseError },
     #[error("`{}` states `rollForward` {roll} with no SDK version", path.display())]

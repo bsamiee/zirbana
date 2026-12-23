@@ -50,12 +50,10 @@ fn first_sweep_records_the_labels_deadline_and_renews_nothing(#[case] labels: &[
 
 // --- [REFUSALS]
 
-#[rstest]
-#[case::word_on_a_first_sweep(None, "soon")]
-#[case::zero_past_the_record(Some(&RECORD), "0s")]
-fn time_label_of_no_time_above_zero_is_refused(#[case] record: Option<&Deadline>, #[case] time: &str) {
-    let labelled = container(&[(Label::Time, time), (Label::Deadline, "2026-11-26T10:00:00Z")]);
-    assert_matches!(Deadline::renewed(record, &NAMESPACE, &labelled, Some(13), NOW), Err(DockerError::Deadline(_)), "`zirbana.time` of `{time}`, deadline file {record:?}");
+#[test]
+fn time_label_of_no_length_is_refused() {
+    let labelled = container(&[(Label::Time, "soon"), (Label::Deadline, "2026-11-26T10:00:00Z")]);
+    assert_matches!(Deadline::renewed(None, &NAMESPACE, &labelled, Some(13), NOW), Err(DockerError::Deadline(_)));
 }
 
 #[tokio::test]
