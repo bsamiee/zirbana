@@ -19,11 +19,11 @@ def r2() -> Literal["cloudflare.r2"]:
 def r2(bucket: str, /, *, credential: str | None | EllipsisType = ...) -> zirbana.BucketCloudflareR2:
     ...
 def r2(bucket: str | None = None, /, *, credential: str | None | EllipsisType = ...) -> Literal["cloudflare.r2"] | zirbana.BucketCloudflareR2:
-    """A bucket of Cloudflare R2.
+    """A bucket of Cloudflare R2, reached with native S3 credentials. Its name takes 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
 
     Args:
-        bucket: Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
-        credential: Prefix of the R2 endpoint and credential variables for this account.
+        bucket: Name of the bucket, held as written for its provider to refuse.
+        credential: Prefix of the credential variables for this account.
     """
     return zirbana._values.written("cloudflare.r2" if bucket is None else {"cloudflare.r2": {"bucket": bucket, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {})}})
 

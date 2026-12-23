@@ -21,8 +21,9 @@ function rds(options: import("../definition.ts").AwsRds): {
     return written({ "aws.rds": { ...options } });
 }
 
-function objectStorage(options: import("../definition.ts").AwsObjectStorage): {
-    readonly "aws.objectStorage": import("../definition.ts").AwsObjectStorage;
+/** Amazon S3 for app object storage in an AWS region. */
+function objectStorage(options: import("../definition.ts").ObjectStorage): {
+    readonly "aws.objectStorage": import("../definition.ts").ObjectStorage;
 } {
     return written({ "aws.objectStorage": { ...options } });
 }

@@ -1,15 +1,51 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
+use strum::VariantArray;
 use zirbana::app::source::ImageDigest;
 use zirbana::errors::grouped;
 use zirbana::resource::postgres::{Extension, InvalidSetting, InvalidSettings, Setting, check_settings};
 
 use crate::catalog::{IMAGES, Member};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const ENGINE_ROLE_SUFFIX: usize = {
+    const fn longest(roles: &[EngineRole]) -> usize {
+        match roles {
+            [] => 0,
+            [role, rest @ ..] => {
+                let (length, remaining) = (suffix(*role).len(), longest(rest));
+                if length > remaining { length } else { remaining }
+            }
+        }
+    }
+    longest(EngineRole::VARIANTS)
+};
+
+pub(crate) const MAX_IDENTIFIER_LENGTH: usize = 63;
+
+pub const IDLE_IN_TRANSACTION: (&str, &str) = ("idle_in_transaction_session_timeout", "1min");
+
+pub const POOLER: &str = "pgbouncer";
+
+pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
+
+pub const POOLER_PORT: NonZero<u16> = NonZero::new(6432).unwrap();
+
+pub(crate) const PORTS: [NonZero<u16>; 2] = [PORT, POOLER_PORT];
+
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
+pub enum EngineRole {
+    Migrator,
+    Mover,
+    Reader,
+}
 
 #[derive(Clone, Copy)]
 enum ExtensionRequirement {
@@ -79,9 +115,6 @@ impl Installation {
     #[expect(clippy::expect_used, reason = "The bundled catalog declares every release image")]
     pub fn image(&self) -> ImageDigest { if self.spatial { IMAGES.get("postgres_spatial").expect("a published OCI image") } else { Member::Postgres.image() }.clone() }
 
-    #[must_use]
-    pub const fn worker_restart_settings() -> &'static [&'static str] { &["pg_net.database_name", "pg_net.username"] }
-
     pub fn parameters(&self, settings: &BTreeMap<String, Setting>) -> Result<BTreeMap<String, String>, InvalidSettings> {
         let mut values = settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect::<BTreeMap<_, _>>();
         let (active, squeeze) = (self.libraries.contains("pgactive"), self.libraries.contains("pg_squeeze"));
@@ -97,7 +130,7 @@ impl Installation {
         ];
         let replication = replication.into_iter().filter(|(.., refused)| *refused).map(|(name, reason, _)| InvalidSetting { name: name.to_owned(), reason: reason.into() });
         NEVec::try_from_vec(check_settings(settings).chain(owned).chain(replication).collect()).map_or(Ok(()), |problems| Err(InvalidSettings(problems)))?;
-        values.entry(super::IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| super::IDLE_IN_TRANSACTION.1.to_owned());
+        values.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned());
         self.databases.iter().for_each(|(key, database)| {
             values.entry(key.clone()).or_insert_with(|| database.clone());
         });
@@ -118,6 +151,17 @@ impl Installation {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn engine_role(spelling: &str, role: EngineRole) -> String { format!("{spelling}{}", suffix(role)) }
+
+const fn suffix(role: EngineRole) -> &'static str {
+    match role {
+        EngineRole::Migrator => "_owner",
+        EngineRole::Mover => "_mover",
+        EngineRole::Reader => "_read",
+    }
+}
 
 fn pg_bool_true(value: &str) -> bool { ["true", "tru", "tr", "t", "yes", "ye", "y", "on", "1"].iter().any(|word| value.eq_ignore_ascii_case(word)) }
 

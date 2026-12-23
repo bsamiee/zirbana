@@ -24,8 +24,8 @@ use zirbana::reference::Kind;
 use zirbana_docker::{Docker, DockerError, Host, Project};
 use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::seaweedfs::{self, BucketSpec, RuleNames, TenantChange};
-use zirbana_placement::catalog::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
 use zirbana_placement::catalog::{Generated, Member, ports};
+use zirbana_placement::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
 use zirbana_postgres::databases::{ApplyError, ChangeTarget, DatabaseChange, DatabaseRefusal, ServerPlan, ServerSpec};
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::hazards::{HazardKind, SchemaPlan};
@@ -186,10 +186,8 @@ esac
 done
 printf '%s\n' 'PgBouncer is not running' >&2
 exit 1"#;
-    let (process, free_bytes) = tokio::join!(
-        docker.output(&pooler, ExecConfig { cmd: Some(["sh", "-c", command].map(str::to_owned).into()), ..ExecConfig::default() }),
-        postgres_space(docker, &target),
-    );
+    let (process, free_bytes) =
+        tokio::join!(docker.output(&pooler, ExecConfig { cmd: Some(["sh", "-c", command].map(str::to_owned).into()), ..ExecConfig::default() }), postgres_space(docker, &target),);
     let limits = Limits::from_buf_read(process.map_err(DriverError::from)?.as_slice()).map_err(|error| DriverError::from(io::Error::new(io::ErrorKind::InvalidData, error)))?;
     let open_files = match limits.max_open_files.soft_limit {
         LimitValue::Value(limit) => limit,

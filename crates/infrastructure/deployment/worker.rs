@@ -16,7 +16,7 @@ use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::catalog::postgres::{EngineRole, PORT, engine_role};
+use zirbana_placement::postgres::{EngineRole, PORT, engine_role};
 use zirbana_placement::services::{Home, Instance};
 use zirbana_postgres::Endpoints;
 

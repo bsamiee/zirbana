@@ -15,7 +15,7 @@ use crate::environment::Holder;
 use crate::errors::{StateFailure, StateLocation, released};
 use crate::journal::Revision;
 
-// --- [CLAIM] ---------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub(crate) struct FileLock {
@@ -81,7 +81,7 @@ impl FileLock {
     }
 }
 
-// --- [CONTENTS] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 pub fn files(store: &Path, backend: &Name) -> [PathBuf; 2] { ["json", "lock"].map(|extension| store.join(format!("{backend}.{extension}"))) }

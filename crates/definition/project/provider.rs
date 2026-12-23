@@ -10,7 +10,6 @@ use crate::schema::{Annotation, builder};
 
 pub mod aws;
 pub mod azure;
-pub mod backblaze;
 pub mod cloudflare;
 pub mod digitalocean;
 pub mod github;
@@ -27,13 +26,15 @@ pub mod incus;
 #[schemars(rename = "Bucket")]
 pub enum ExistingBucket {
     #[serde(rename = "backblaze.b2")]
-    #[schemars(description = "A bucket of Backblaze B2, which holds a backup alone and serves no app's object storage.")]
+    #[schemars(description = "A bucket of Backblaze B2, in the region its key's account fixes, which holds a backup alone and serves no app's object storage. \
+        Its name takes 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.")]
     #[schemars(transform = Annotation::Builder { name: "b2", module: "zirbana/backblaze", positional: vec!["bucket"] })]
-    Backblaze(backblaze::B2),
+    Backblaze(AccountBucket),
     #[serde(rename = "cloudflare.r2")]
-    #[schemars(description = "A bucket of Cloudflare R2.")]
+    #[schemars(description = "A bucket of Cloudflare R2, reached with native S3 credentials. \
+        Its name takes 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.")]
     #[schemars(transform = Annotation::Builder { name: "r2", module: "zirbana/cloudflare", positional: vec!["bucket"] })]
-    Cloudflare(cloudflare::R2),
+    Cloudflare(AccountBucket),
     #[serde(rename = "aws.s3")]
     #[schemars(description = "An existing Amazon S3 bucket.")]
     #[schemars(transform = Annotation::Builder { name: "s3", module: "zirbana/aws", positional: vec!["bucket"] })]
@@ -56,8 +57,7 @@ impl ExistingBucket {
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
-            Self::Backblaze(value) => &value.bucket,
-            Self::Cloudflare(value) => &value.bucket,
+            Self::Backblaze(value) | Self::Cloudflare(value) => &value.bucket,
             Self::Aws(value) => &value.bucket,
             Self::Compatible(value) => &value.bucket,
         }
@@ -66,8 +66,7 @@ impl ExistingBucket {
     #[must_use]
     pub const fn credential_scope(&self) -> Option<&VariableName> {
         match self {
-            Self::Backblaze(value) => value.credential.as_ref(),
-            Self::Cloudflare(value) => value.credential.as_ref(),
+            Self::Backblaze(value) | Self::Cloudflare(value) => value.credential.as_ref(),
             Self::Aws(value) => value.credential.as_ref(),
             Self::Compatible(value) => value.credential.as_ref(),
         }
@@ -100,6 +99,27 @@ pub struct CompatibleBucket {
     pub region: String,
     #[schemars(description = "Prefix for this bucket's S3 credentials.")]
     pub credential: Option<VariableName> = None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "An existing bucket its provider finds by name in the credential's account.")]
+pub struct AccountBucket {
+    #[schemars(description = "Name of the bucket, held as written for its provider to refuse.")]
+    pub bucket: String,
+    #[schemars(description = "Prefix of the credential variables for this account.")]
+    pub credential: Option<VariableName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "Object storage a provider hosts for apps in one region.")]
+pub struct ObjectStorage {
+    #[schemars(description = "The provider's name of the region.")]
+    pub region: String,
+    #[schemars(description = "Prefix of the credential variables for this account.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<VariableName>,
 }
 
 // --- [DNS]

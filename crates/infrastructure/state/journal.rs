@@ -16,7 +16,9 @@ use zirbana::reference::{Id, Kind};
 
 use crate::errors::StateFailure;
 
-// --- [IDENTITY] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [IDENTITY]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
 #[serde(deny_unknown_fields)]
@@ -195,9 +197,7 @@ pub struct DatabaseIdentity {
     pub oid: u32,
 }
 
-fn suffix(mark: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |output| value.as_ref().map_or(Ok(()), |held| write!(output, "{mark}{held}"))) }
-
-// --- [EVIDENCE] ------------------------------------------------------------------------
+// --- [EVIDENCE]
 
 #[serde_as]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,13 +268,6 @@ impl NativeReceipt {
     pub fn provider_data<T: DeserializeOwned>(&self) -> Result<Option<(&str, T)>, serde_json::Error> {
         match self {
             Self::ProviderAllocation { identity, receipt } => T::deserialize(receipt).map(|value| Some((identity.as_str(), value))),
-            _ => Ok(None),
-        }
-    }
-
-    pub fn route_data<T: DeserializeOwned>(&self) -> Result<Option<T>, serde_json::Error> {
-        match self {
-            Self::Route { state } => T::deserialize(state).map(Some),
             _ => Ok(None),
         }
     }
@@ -379,7 +372,7 @@ impl Operation {
     }
 }
 
-// --- [JOURNAL] -------------------------------------------------------------------------
+// --- [JOURNAL]
 
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -469,6 +462,8 @@ impl Journal {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation, id: &OperationId, receipt: Option<NativeReceipt>, settlement: Option<Settlement>) -> Result<(), StateFailure> {
     let advance = receipt.filter(|next| receipts.last() != Some(next));
     if let Some(next) = &advance
@@ -490,3 +485,5 @@ fn apply_record(Operation { receipts, settlement: settled, .. }: &mut Operation,
 }
 
 fn conflict(id: &OperationId, reason: impl fmt::Display) -> StateFailure { StateFailure::Operation { id: Box::new(id.clone()), reason: reason.to_string() } }
+
+fn suffix(mark: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |output| value.as_ref().map_or(Ok(()), |held| write!(output, "{mark}{held}"))) }

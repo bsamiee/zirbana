@@ -9,7 +9,7 @@ use zirbana::environment::Environment;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::service::{Form, Served, Slot};
+use zirbana::service::{Form, ServiceKind};
 use zirbana_placement::services::form;
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot, StateBasis};
 use zirbana_state::errors::StateFailure;
@@ -181,7 +181,7 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
         Some(_) => {
             let named = document.environment(environment);
             let managed = match named {
-                Some(named) => matches!(form(document, named, Served::Slot(Slot::SecretStore)), Some(Form::DopplerProject)),
+                Some(named) => matches!(form(document, named, ServiceKind::SecretStore), Some(Form::DopplerProject)),
                 None => document.forms.iter().any(|candidate| matches!(candidate, Form::DopplerProject)),
             };
             let config = named.map_or(environment, Environment::secret_configuration);

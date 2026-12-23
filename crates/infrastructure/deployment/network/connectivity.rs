@@ -27,7 +27,7 @@ use zirbana_placement::catalog::{Routing, interface, ports};
 use zirbana_placement::connection::{Access, Binding, HostedEndpoint, ServiceEndpoint, Serving};
 use zirbana_placement::network::{PathKind, PrivatePath, Routes, private_address};
 use zirbana_placement::placement::Placement;
-use zirbana_placement::services::{Hosting, Instance, Placed};
+use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
@@ -37,7 +37,7 @@ use crate::services::serving;
 // --- [MODELS] --------------------------------------------------------------------------
 
 pub(crate) struct Connectivity {
-    instances: Vec<Instance<Placed>>,
+    instances: Vec<Instance<InstancePlacement>>,
     machines: BTreeMap<Name, Id<{ Kind::Machine }>>,
     links: BTreeMap<(Id<{ Kind::Machine }>, Id<{ Kind::Machine }>), Result<NEVec<IpAddr>, Arc<PathError>>>,
     publications: BTreeMap<Id<{ Kind::Machine }>, Publications>,
@@ -274,7 +274,7 @@ impl Connectivity {
     fn candidates(
         &self,
         machine: &Id<{ Kind::Machine }>,
-        (resolver, app): (&zirbana_placement::connection::Bindings<'_, Placed>, &App),
+        (resolver, app): (&zirbana_placement::connection::Bindings<'_, InstancePlacement>, &App),
         stored: &BTreeMap<Name, Serving<'_>>,
         ready: &BTreeSet<Name>,
     ) -> Result<Candidates, DeploymentError> {

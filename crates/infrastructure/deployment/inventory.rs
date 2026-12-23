@@ -17,7 +17,7 @@ use zirbana::machine::{ExistingPolicy, Server};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::project::Document;
-use zirbana::service::{Form, Served, ServiceKind, Slot};
+use zirbana::service::{Form, ServiceKind};
 use zirbana_compute::offers::Offer;
 use zirbana_compute::{Observation, machines};
 use zirbana_managed_databases::offers;
@@ -185,7 +185,7 @@ pub(crate) async fn access_inputs(document: &Document, named: &Environment, host
 }
 
 pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted: BTreeSet<(Secret, Subject)>, host: &Host) -> (Secrets, Vec<String>, bool) {
-    let managed = matches!(form(document, named, Served::Slot(Slot::SecretStore)), Some(Form::DopplerProject));
+    let managed = matches!(form(document, named, ServiceKind::SecretStore), Some(Form::DopplerProject));
     let (project, config) = (&document.backend, named.secret_configuration());
     let empty = || Secrets { names: BTreeMap::new(), docker_auth_config: None };
     let mut missing = Vec::new();

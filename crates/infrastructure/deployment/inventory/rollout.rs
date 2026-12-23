@@ -13,14 +13,13 @@ use zirbana::names::Name;
 use zirbana::resource::postgres::{InvalidSettings, Setting};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Host, Project};
-use zirbana_placement::catalog::postgres::installation::Installation;
-use zirbana_placement::catalog::postgres::PORT;
 use zirbana_placement::catalog::{Member, requirements};
 use zirbana_placement::placement::Placement;
-use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
+use zirbana_placement::postgres::{Installation, PORT};
+use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
+use zirbana_postgres::Endpoints;
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::{ExtensionChange, ExtensionRequest};
-use zirbana_postgres::Endpoints;
 use zirbana_state::environment::Snapshot;
 
 use super::{Inventory, ssh};
@@ -101,7 +100,7 @@ impl Machine<'_> {
         })
     }
 
-    async fn service(&self, instance: &Instance<Placed>, member: Member) -> Result<Service, DeploymentError> {
+    async fn service(&self, instance: &Instance<InstancePlacement>, member: Member) -> Result<Service, DeploymentError> {
         let target = instance.name();
         let unit = self.project.container_name(target);
         let stored = self.state.contents.record.instances.get(target);

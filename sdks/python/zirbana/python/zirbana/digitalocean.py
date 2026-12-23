@@ -20,6 +20,12 @@ def postgres(*, credential: str | None | EllipsisType = ..., region: str, size: 
     return zirbana._values.written({"digitalocean.postgres": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "region": region, "size": size}})
 
 def spaces(*, credential: str | None | EllipsisType = ..., region: str) -> zirbana.FormDigitaloceanSpaces:
+    """DigitalOcean Spaces for app object storage in a DigitalOcean region.
+
+    Args:
+        credential: Prefix of the credential variables for this account.
+        region: The provider's name of the region.
+    """
     return zirbana._values.written({"digitalocean.spaces": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "region": region}})
 
 def vpc(region: str, /, *, credential: str | None | EllipsisType = ..., existing: str | None | EllipsisType = ...) -> zirbana.NetworkProviderDigitaloceanVpc:

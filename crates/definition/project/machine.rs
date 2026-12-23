@@ -176,20 +176,6 @@ pub struct Algorithms {
     pub compression: Vec<String> = Vec::new(),
 }
 
-pub(crate) fn check_jumps(environment: &Environment) -> Vec<Refusal> {
-    let jumps = || environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
-    let looped = cycles(jumps().map(|(id, jump)| (id.name(), jump.name())));
-    let refused = jumps().filter_map(|(id, jump)| {
-        let reason = match environment.machines.iter().any(|machine| machine.id == *jump) {
-            false => format!("`{}` holds no `{jump}`", environment.id),
-            true if looped.contains(id.name()) => "its jump machines lead back to itself".to_owned(),
-            true => return None,
-        };
-        Some(Site::from(id).keys(&["connection", "jump"]).refuse(reason))
-    });
-    refused.collect()
-}
-
 // --- [CAPACITY]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
@@ -563,7 +549,7 @@ impl Asset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 pub enum AssetKey {
     #[display("disk {_0}")]
@@ -704,4 +690,20 @@ pub struct Image {
     pub name: Name,
     #[schemars(description = "A stopped machine whose boot image is captured.")]
     pub machine: Id<{ Kind::Machine }>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn check_jumps(environment: &Environment) -> Vec<Refusal> {
+    let jumps = || environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
+    let looped = cycles(jumps().map(|(id, jump)| (id.name(), jump.name())));
+    let refused = jumps().filter_map(|(id, jump)| {
+        let reason = match environment.machines.iter().any(|machine| machine.id == *jump) {
+            false => format!("`{}` holds no `{jump}`", environment.id),
+            true if looped.contains(id.name()) => "its jump machines lead back to itself".to_owned(),
+            true => return None,
+        };
+        Some(Site::from(id).keys(&["connection", "jump"]).refuse(reason))
+    });
+    refused.collect()
 }

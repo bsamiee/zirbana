@@ -9,7 +9,7 @@ use zirbana_bindings::{Bindings, Language};
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     let schema = Document::schema();
     let bindings = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?;
-    bindings.render(Language::TypeScript, "1.0.0").iter().for_each(|file| println!("{}", file.path.display()));
+    bindings.render(Language::TYPESCRIPT, "1.0.0").iter().for_each(|file| println!("{}", file.path.display()));
     Ok(())
 }
 ```

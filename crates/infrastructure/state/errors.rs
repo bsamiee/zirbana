@@ -14,7 +14,7 @@ use zirbana::names::Name;
 use crate::environment::Holder;
 use crate::journal::{OperationId, Revision};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum StateLocation {
@@ -23,8 +23,6 @@ pub enum StateLocation {
     #[display("`{object}` of `{bucket}`")]
     Object { bucket: String, object: String },
 }
-
-// --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateFailure {
@@ -64,6 +62,8 @@ impl StateFailure {
 
     pub(crate) fn beside(self, other: Self) -> Self { Self::Independent(nev![self, other]) }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn released<T, E>(outcome: Result<T, E>, release: Result<(), StateFailure>, combine: impl FnOnce(E, StateFailure) -> E) -> Result<T, E>
 where E: From<StateFailure> {

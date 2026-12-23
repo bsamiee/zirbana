@@ -9,8 +9,7 @@ use zirbana::container::{Lifetime, Renew};
 use zirbana::daemon::{Binary, Scope};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
-use zirbana::service::ServiceKind;
-use zirbana::service::self_hosted::SelfHosted;
+use zirbana::service::{SelfHosted, ServiceKind};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::{Os, resolved};
@@ -28,7 +27,9 @@ fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
     ))
 }
 
-// --- [SUPERVISION] ---------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [SUPERVISION]
 
 #[rstest]
 fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
@@ -87,7 +88,7 @@ fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(),
     Ok(())
 }
 
-// --- [APPS] ----------------------------------------------------------------------------
+// --- [APPS]
 
 #[rstest]
 #[case::default(Vec::new(), Member::Valkey)]

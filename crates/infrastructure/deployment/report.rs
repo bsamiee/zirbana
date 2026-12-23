@@ -18,10 +18,10 @@ use zirbana::route::{Edge, Target, Visibility};
 use zirbana::service::{Form, Move, ServiceKind};
 use zirbana_docker::projects::Observation;
 use zirbana_lima::Change;
-use zirbana_placement::catalog::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::catalog::{Member, Routing, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::placement::{Candidates, Placement, Routed};
+use zirbana_placement::placement::{AddressedRoute, Candidates, Placement};
+use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::resources::{Resources, Run};
 use zirbana_placement::services::{Home, Hosting, Instance, Share, ShareKind, Work};
 use zirbana_registry::PinnedImage;
@@ -438,8 +438,8 @@ impl Plan {
         let routes = placement
             .routes
             .iter()
-            .map(|Routed { fqdn, route, .. }| {
-                let name = format!("{fqdn}{}", route.path.iter().format_with("", |path, write| write(&path.as_ref())));
+            .map(|AddressedRoute { address, route }| {
+                let name = format!("{}{}", address.fqdn, route.path.iter().format_with("", |path, write| write(&path.as_ref())));
                 let to = match &route.target {
                     Target::Process(process) => format!("{}.{}", process.app.name(), process.process),
                     Target::Container(container) => container.to_string(),

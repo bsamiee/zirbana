@@ -8,7 +8,7 @@ from typing import Literal, NewType, NotRequired, ReadOnly, TypedDict, cast, ove
 from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
 import zirbana._values
 
-__all__ = ["Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsObjectStorage", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackblazeB2", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanSpaces", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "Form", "FormAwsObjectStorage", "FormAwsRds", "FormAzureFlexibleServer", "FormDigitaloceanPostgres", "FormDigitaloceanSpaces", "FormGoogleCloudSql", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineId", "MachineImage", "Member", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "Objects", "Once", "OtlpProtocol", "Override", "Package", "Part", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "Seed", "SeedTarget", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "ssh_agent", "ssh_certificate", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
+__all__ = ["AccountBucket", "Acme", "AddressAttachment", "AddressFamily", "AddressSource", "AddressSourceAdoptAddress", "AddressSourceAdoptAddressFields", "AddressSourceAllocateAddress", "AddressSourceAllocateAddressFields", "App", "AppId", "AppProcesses", "Asset", "AssetDisk", "AssetDiskSnapshot", "AssetMachineImage", "AssetReservedAddress", "Attempts", "AwsEc2", "AwsLaunch", "AwsRds", "AwsS3", "AzureDnsZone", "AzureFlexibleServer", "AzureLaunch", "AzureVirtualMachine", "AzureVmImage", "AzureVmImageId", "AzureVmImageMarketplace", "AzureVmImageMarketplaceFields", "BackupPolicy", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketAwsS3", "BucketBackblazeB2", "BucketCloudflareR2", "BucketS3Compatible", "Capacity", "CapacityAwsEc2", "CapacityAzureVirtualMachine", "CapacityDigitaloceanServer", "CapacityGoogleCompute", "CapacityHostingerVps", "CapacityIncusMachine", "CapacitySsh", "CloudflareZone", "Container", "ContainerId", "Crate", "Cron5", "Daemon", "DaemonId", "Days", "DigitaloceanPostgres", "DigitaloceanServer", "DigitaloceanZone", "Disk", "DiskAttachment", "DiskPlacement", "DiskPlacementResourceGroup", "DiskPlacementStoragePool", "DiskSlot", "DiskSlotDevice", "DiskSlotLun", "DiskSnapshot", "DiskSource", "DiskSourceAdoptDisk", "DiskSourceAdoptDiskFields", "DiskSourceNewDisk", "DiskSourceNewDiskFields", "DiskSourceRestoreDisk", "DiskSourceRestoreDiskFields", "Docker", "DockerStart", "Document", "Duration", "Endpoint", "Environment", "EnvironmentId", "ExistingPolicy", "Exporter", "Extension", "ExtensionNameVersion", "Files", "Form", "FormAwsObjectStorage", "FormAwsRds", "FormAzureFlexibleServer", "FormDigitaloceanPostgres", "FormDigitaloceanSpaces", "FormGoogleCloudSql", "GitHubDelivery", "GoogleCloudSql", "GoogleCompute", "GoogleDnsZone", "GoogleLaunch", "HostIdentity", "HostIdentityHostAuthority", "HostIdentityHostKey", "HostingerLaunch", "HostingerVps", "Http", "Identity", "Image", "IncusEndpoint", "IncusEndpointHttps", "IncusEndpointUnix", "IncusLaunch", "IncusMachine", "Ingress", "Instance", "InstanceId", "InstanceServesItemQueue", "IpNet", "Ipv4Net", "Ipv6Net", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineConnection", "MachineId", "MachineImage", "Member", "Move", "Nat", "Network", "NetworkNetbirdNetwork", "NetworkNetbirdNetworkFields", "NetworkProvider", "NetworkProviderAwsVpc", "NetworkProviderAwsVpcFields", "NetworkProviderAzureVirtualNetwork", "NetworkProviderAzureVirtualNetworkFields", "NetworkProviderDigitaloceanVpc", "NetworkProviderDigitaloceanVpcFields", "NetworkProviderGoogleVpc", "NetworkProviderGoogleVpcFields", "NetworkTailscaleTailnet", "NetworkTailscaleTailnetFields", "ObjectStorage", "Objects", "Once", "OnceSeed", "OnceSeedFields", "OtlpProtocol", "Override", "Package", "Part", "Place", "Postgres", "PostgresLimits", "PostgresSetting", "PreviewPolicy", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "ReadyExecWithin", "ReadyHttpWithin", "ReadyTcpWithin", "Receive", "ReceiveQueue", "Redirect", "Renew", "Repository", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "ReservedAddress", "Restart", "RetireMachine", "Route", "Route53Zone", "S3Compatible", "Scheduling", "SchemaRisk", "Scope", "Scrape", "Server", "ServerAwsInstance", "ServerAzureVm", "ServerDigitaloceanDroplet", "ServerDigitaloceanDropletFields", "ServerExisting", "ServerExistingFields", "ServerGoogleInstance", "ServerHostingerOrder", "ServerIncusInstance", "Setting", "SettingSetting", "Signal", "Size", "SnapshotSource", "SnapshotSourceAdoptSnapshot", "SnapshotSourceAdoptSnapshotFields", "SnapshotSourceCopyDisk", "SnapshotSourceCopyDiskFields", "Source", "SourceFiles", "SourceImage", "Ssh", "SshAlgorithms", "SshIdentity", "SshIdentitySshAgent", "SshIdentitySshAgentFields", "SshIdentitySshCertificate", "SshIdentitySshCertificateFields", "Start", "StaticRoute", "Steady", "Stop", "StorageDisposition", "Stream", "Structure", "Subnet", "Telemetry", "Tunnel", "UserName", "VirtualNetwork", "Visibility", "Weekday", "Window", "WorkingDirectory", "Zone", "ZoneAwsRoute53", "ZoneAzureDns", "ZoneCloudflareZone", "ZoneDigitaloceanZone", "ZoneExternalZone", "ZoneExternalZoneFields", "ZoneGoogleDns", "ZoneId", "acme", "adopt_address", "adopt_disk", "adopt_snapshot", "allocate_address", "app", "aws", "azure", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "copy_disk", "daemon", "digitalocean", "disk", "disk_snapshot", "doppler", "dotnet", "environment", "ephemeral", "existing", "expiring", "external_zone", "file", "files", "github", "google", "hostinger", "identity", "image", "incus", "ingress", "instance", "kv", "machine", "machine_image", "nat", "netbird", "new_disk", "node", "otlp", "override", "place", "postgres", "python", "queue", "receive", "redis", "reserved_address", "restore_disk", "retire_machine", "route", "rust", "rustfs", "s3_compatible", "scrape", "secret", "setting", "ssh", "ssh_agent", "ssh_certificate", "stable", "static_route", "stream", "subnet", "tailscale", "telemetry", "vpc"]
 
 AppId = NewType("AppId", str)
 
@@ -23,6 +23,14 @@ InstanceId = NewType("InstanceId", str)
 MachineId = NewType("MachineId", str)
 
 ZoneId = NewType("ZoneId", str)
+
+class AccountBucket(TypedDict):
+    """An existing bucket its provider finds by name in the credential's account."""
+
+    bucket: str
+    """Name of the bucket, held as written for its provider to refuse."""
+    credential: NotRequired[str | None]
+    """Prefix of the credential variables for this account."""
 
 class Acme(TypedDict):
     directory: NotRequired[Endpoint | None]
@@ -108,13 +116,6 @@ class AwsLaunch(TypedDict):
     user: UserName
     """The SSH login provided by the selected AMI."""
 
-class AwsObjectStorage(TypedDict):
-    """Amazon S3 for app object storage in an AWS region."""
-
-    credential: NotRequired[str | None]
-    region: str
-    """The AWS region."""
-
 AwsRds = TypedDict("AwsRds", {"class": str, "credential": NotRequired[str | None], "region": str})
 """Amazon RDS for PostgreSQL in an AWS region."""
 
@@ -185,14 +186,6 @@ class AzureVmImageMarketplaceFields(TypedDict):
     sku: str
     version: str
 
-class BackblazeB2(TypedDict):
-    """A bucket of Backblaze B2 a person named, in the region its key's account fixes, held as written for Backblaze to refuse."""
-
-    bucket: str
-    """Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account."""
-    credential: NotRequired[str | None]
-    """Prefix of the credential variables for this account."""
-
 class BackupPolicy(TypedDict):
     """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
 
@@ -217,7 +210,7 @@ class BasePython(TypedDict):
 class BaseDotnet(TypedDict):
     """A .NET project file."""
 
-    dotnet: Dotnet
+    dotnet: Package
 
 class BaseRust(TypedDict):
     """A crate folder of a Cargo workspace."""
@@ -235,13 +228,13 @@ class BinaryFile(TypedDict):
 type Bucket = BucketBackblazeB2 | BucketCloudflareR2 | BucketAwsS3 | BucketS3Compatible
 """An existing bucket at the named provider."""
 
-type _BucketBackblazeB2BackblazeB2 = BackblazeB2
+type _BucketBackblazeB2BackblazeB2 = AccountBucket
 BucketBackblazeB2 = TypedDict("BucketBackblazeB2", {"backblaze.b2": _BucketBackblazeB2BackblazeB2})
-"""A bucket of Backblaze B2, which holds a backup alone and serves no app's object storage."""
+"""A bucket of Backblaze B2, in the region its key's account fixes, which holds a backup alone and serves no app's object storage. Its name takes 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account."""
 
-type _BucketCloudflareR2CloudflareR2 = CloudflareR2
+type _BucketCloudflareR2CloudflareR2 = AccountBucket
 BucketCloudflareR2 = TypedDict("BucketCloudflareR2", {"cloudflare.r2": _BucketCloudflareR2CloudflareR2})
-"""A bucket of Cloudflare R2."""
+"""A bucket of Cloudflare R2, reached with native S3 credentials. Its name takes 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account."""
 
 type _BucketAwsS3AwsS3 = AwsS3
 BucketAwsS3 = TypedDict("BucketAwsS3", {"aws.s3": _BucketAwsS3AwsS3})
@@ -277,14 +270,6 @@ CapacityHostingerVps = TypedDict("CapacityHostingerVps", {"hostinger.vps": _Capa
 
 type _CapacityIncusMachineIncusMachine = IncusMachine
 CapacityIncusMachine = TypedDict("CapacityIncusMachine", {"incus.machine": _CapacityIncusMachineIncusMachine})
-
-class CloudflareR2(TypedDict):
-    """A Cloudflare R2 bucket reached with native S3 credentials."""
-
-    bucket: str
-    """Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account."""
-    credential: NotRequired[str | None]
-    """Prefix of the R2 endpoint and credential variables for this account."""
 
 class CloudflareZone(TypedDict):
     account: NotRequired[str | None]
@@ -378,13 +363,6 @@ class DigitaloceanServer(TypedDict):
     size: str
     """The size slug of the Droplet."""
 
-class DigitaloceanSpaces(TypedDict):
-    """DigitalOcean Spaces for app object storage in a DigitalOcean region."""
-
-    credential: NotRequired[str | None]
-    region: str
-    """The Spaces region slug."""
-
 class DigitaloceanZone(TypedDict):
     credential: NotRequired[str | None]
     id: ZoneId
@@ -471,7 +449,7 @@ class Document(TypedDict):
     environments: NotRequired[Sequence[Environment]]
     """Environments of the backend beside `local`."""
     forms: NotRequired[Sequence[Form]]
-    """Default hosted services for environments. Each environment may override a category or slot."""
+    """Default hosted services for environments. Each environment may override a category."""
     local: NotRequired[Local]
     """This computer, an environment every backend has whether or not it is stated."""
     network: NotRequired[Network | None]
@@ -487,18 +465,6 @@ class Document(TypedDict):
 
     Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
     """
-
-class Dotnet(TypedDict):
-    """A .NET project file, and how its build departs from `dotnet publish`."""
-
-    build: NotRequired[Sequence[str] | None]
-    """Argument list run after the restore, in place of `dotnet publish`."""
-    cache: NotRequired[Sequence[str]]
-    """Folders kept between builds, each from the repository's root."""
-    env: NotRequired[Mapping[str, str | Setting]]
-    """Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key."""
-    project: str
-    """Project file, from the repository's root."""
 
 type Duration = str
 """A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
@@ -522,7 +488,7 @@ class Environment(TypedDict):
     daemons: NotRequired[Sequence[Daemon]]
     """Programs a host's supervisor runs here."""
     forms: NotRequired[Sequence[Form]]
-    """Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`."""
+    """Form of each category where it differs here from the backend's `forms`."""
     id: EnvironmentId
     """Identity of this environment: `environment:` and the name its writer chose, which is never `local`."""
     ingress: NotRequired[Ingress | None]
@@ -582,7 +548,7 @@ Files = TypedDict("Files", {"folder": str, "from": NotRequired[_FilesFrom | None
 """A folder of files a file server serves: one that needs no build, or the output folder of a base's build."""
 
 type Form = FormAwsRds | FormAzureFlexibleServer | FormGoogleCloudSql | FormDigitaloceanPostgres | FormAwsObjectStorage | FormDigitaloceanSpaces | Literal["cloudflare.r2", "doppler.project"]
-"""A hosted service selected for an app resource or backend slot. Each regional service names the scope of its own provider."""
+"""A hosted service selected for an app resource or the backend. Each regional service names the scope of its own provider."""
 
 type _FormAwsRdsAwsRds = AwsRds
 FormAwsRds = TypedDict("FormAwsRds", {"aws.rds": _FormAwsRdsAwsRds})
@@ -596,11 +562,13 @@ FormGoogleCloudSql = TypedDict("FormGoogleCloudSql", {"google.cloudSql": _FormGo
 type _FormDigitaloceanPostgresDigitaloceanPostgres = DigitaloceanPostgres
 FormDigitaloceanPostgres = TypedDict("FormDigitaloceanPostgres", {"digitalocean.postgres": _FormDigitaloceanPostgresDigitaloceanPostgres})
 
-type _FormAwsObjectStorageAwsObjectStorage = AwsObjectStorage
+type _FormAwsObjectStorageAwsObjectStorage = ObjectStorage
 FormAwsObjectStorage = TypedDict("FormAwsObjectStorage", {"aws.objectStorage": _FormAwsObjectStorageAwsObjectStorage})
+"""Amazon S3 for app object storage in an AWS region."""
 
-type _FormDigitaloceanSpacesDigitaloceanSpaces = DigitaloceanSpaces
+type _FormDigitaloceanSpacesDigitaloceanSpaces = ObjectStorage
 FormDigitaloceanSpaces = TypedDict("FormDigitaloceanSpaces", {"digitalocean.spaces": _FormDigitaloceanSpacesDigitaloceanSpaces})
+"""DigitalOcean Spaces for app object storage in a DigitalOcean region."""
 
 class GitHubDelivery(TypedDict):
     """GitHub delivery settings. An omitted repository and branch use the repository origin and its default branch."""
@@ -948,6 +916,14 @@ class NetworkProviderGoogleVpcFields(TypedDict):
     existing: NotRequired[str | None]
     project: str
 
+class ObjectStorage(TypedDict):
+    """Object storage a provider hosts for apps in one region."""
+
+    credential: NotRequired[str | None]
+    """Prefix of the credential variables for this account."""
+    region: str
+    """The provider's name of the region."""
+
 class Objects(TypedDict):
     """A bucket an app requests by its name, or by how its objects are served and kept, each option set with the engine's admin key and held by every form of object storage."""
 
@@ -960,7 +936,13 @@ class Objects(TypedDict):
     public: NotRequired[bool]
     """Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated."""
 
-type Once = bool | Seed
+type Once = bool | OnceSeed
+
+class OnceSeed(TypedDict):
+    seed: OnceSeedFields
+
+class OnceSeedFields(TypedDict):
+    database: str | RequestPostgres
 
 type OtlpProtocol = Literal["grpc", "http/protobuf", "http/json"]
 
@@ -973,16 +955,16 @@ class Override(TypedDict):
     """Text of each plain setting it overrides, by the setting's key."""
 
 class Package(TypedDict):
-    """A package or project folder of a Node or Python workspace, and how its build departs from its base's own."""
+    """A package of a Node or Python workspace, or a .NET project, and how its build departs from its base's own."""
 
     build: NotRequired[Sequence[str] | None]
-    """Argument list run after the install at the workspace root, in place of the base's own build."""
+    """Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build."""
     cache: NotRequired[Sequence[str]]
     """Folders kept between builds, each from the repository's root."""
     env: NotRequired[Mapping[str, str | Setting]]
     """Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key."""
     folder: str
-    """Folder, from the repository's root."""
+    """Folder, from the repository's root, or for .NET its project file."""
 
 type Part = Literal["postgres", "bucket", "cache", "kv", "stream", "identity"]
 """Part a request names by its builder's word, passed uncalled.
@@ -1220,12 +1202,6 @@ class Scrape(TypedDict):
     timeout: NotRequired[Duration | None]
     """Time allowed for one scrape before recording the endpoint as unavailable."""
 
-class Seed(TypedDict):
-    seed: SeedTarget
-
-class SeedTarget(TypedDict):
-    database: str | RequestPostgres
-
 type Server = ServerExisting | ServerDigitaloceanDroplet | ServerAwsInstance | ServerGoogleInstance | ServerAzureVm | ServerHostingerOrder | ServerIncusInstance
 """A server that supplies a machine's declared provider capacity."""
 
@@ -1384,7 +1360,7 @@ type StorageDisposition = Literal["retain", "delete"]
 
 type _StreamFrom = str | RequestPostgres
 type _StreamRetention = Duration
-Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "partition": NotRequired[int], "retention": NotRequired[_StreamRetention], "size": NotRequired[Size]})
+Stream = TypedDict("Stream", {"from": NotRequired[_StreamFrom], "partition": NotRequired[int], "retention": NotRequired[_StreamRetention]})
 """A stream with separate retained history and an optional transactional publishing database."""
 
 class Structure(TypedDict):
@@ -1535,8 +1511,8 @@ def node(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., ca
     """A package folder of a pnpm workspace.
 
     Args:
-        folder: Folder, from the repository's root.
-        build: Argument list run after the install at the workspace root, in place of the base's own build.
+        folder: Folder, from the repository's root, or for .NET its project file.
+        build: Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build.
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
@@ -1546,23 +1522,23 @@ def python(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., 
     """A project folder of a uv workspace.
 
     Args:
-        folder: Folder, from the repository's root.
-        build: Argument list run after the install at the workspace root, in place of the base's own build.
+        folder: Folder, from the repository's root, or for .NET its project file.
+        build: Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build.
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
     return zirbana._values.written({"python": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
-def dotnet(project: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
+def dotnet(folder: str, /, *, build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseDotnet:
     """A .NET project file.
 
     Args:
-        project: Project file, from the repository's root.
-        build: Argument list run after the restore, in place of `dotnet publish`.
+        folder: Folder, from the repository's root, or for .NET its project file.
+        build: Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build.
         cache: Folders kept between builds, each from the repository's root.
         env: Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key.
     """
-    return zirbana._values.written({"dotnet": {"project": project, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
+    return zirbana._values.written({"dotnet": {"folder": folder, **({"build": build} if not (isinstance(build, EllipsisType)) else {}), **({"cache": cache} if not (cache is None) else {}), **({"env": env} if not (env is None) else {})}})
 
 def rust(folder: str, /, *, bin: str | None | EllipsisType = ..., build: Sequence[str] | None | EllipsisType = ..., cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseRust:
     """A crate folder of a Cargo workspace.
@@ -1648,7 +1624,7 @@ def backend(backend: str, /, *, apps: Sequence[App] | None = None, delivery: git
         apps: Apps of the backend, each of which every environment runs unless it narrows its apps.
         delivery: How a code host promotes revisions and manages previews for this backend.
         environments: Environments of the backend beside `local`.
-        forms: Default hosted services for environments. Each environment may override a category or slot.
+        forms: Default hosted services for environments. Each environment may override a category.
         local: This computer, an environment every backend has whether or not it is stated.
         network: Private connectivity shared across machines and CI.
         state: An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host.
@@ -1669,7 +1645,7 @@ def environment(name: str, /, *, apps: Sequence[App] | None | EllipsisType = ...
         backup_policy: Scheduled backup frequency and retained copies.
         containers: Containers of this environment.
         daemons: Programs a host's supervisor runs here.
-        forms: Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`.
+        forms: Form of each category where it differs here from the backend's `forms`.
         ingress: Stable entry point for routes in this environment.
         instances: Instances that need their own values, each replacing the instance its member derives here.
         label: Name prefixing each of its names, so it shares a zone and a list of routes with another environment.
@@ -1797,16 +1773,15 @@ def kv() -> Literal["kv"]:
     """Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it."""
     return zirbana._values.written("kv")
 
-def stream(*, from_: RequestPostgres | None = None, partition: int | None = None, retention: Duration | None = None, size: Size | None = None) -> RequestStream:
+def stream(*, from_: RequestPostgres | None = None, partition: int | None = None, retention: Duration | None = None) -> RequestStream:
     """A stream, with how long it keeps an entry no group read.
 
     Args:
         from_: The app's PostgreSQL request that publishes through its outbox. The sole PostgreSQL request is used when omitted.
         partition: Entries of one partition, which retention drops whole: 200,000 unless stated.
         retention: How long an entry no group read is kept: 7 days unless stated.
-        size: Bytes the stream keeps, past which its oldest partitions are dropped whole: no limit unless stated.
     """
-    return zirbana._values.written({"stream": {**({"from": from_} if not (from_ is None) else {}), **({"partition": partition} if not (partition is None) else {}), **({"retention": retention} if not (retention is None) else {}), **({"size": size} if not (size is None) else {})}})
+    return zirbana._values.written({"stream": {**({"from": from_} if not (from_ is None) else {}), **({"partition": partition} if not (partition is None) else {}), **({"retention": retention} if not (retention is None) else {})}})
 
 class RequestQueueName(RequestQueue):
     queue: ReadOnly[QueueName]

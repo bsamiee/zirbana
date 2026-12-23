@@ -21,7 +21,7 @@ use zirbana::provider::DnsZone;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana::route::{Acme, Edge, Target, Visibility};
 use zirbana_docker::{Daemon, Docker, Label, Project};
-use zirbana_placement::placement::{Placement, Routed};
+use zirbana_placement::placement::{AddressedRoute, Placement};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::{Listener, Route};
 use zirbana_state::environment::Claim;
@@ -97,7 +97,7 @@ impl ContainerScope<'_> {
 }
 
 struct Upstreams<'route> {
-    route: &'route Routed,
+    route: &'route AddressedRoute,
     endpoints: NEBTreeSet<SocketAddr>,
     sources: Vec<(SocketAddr, BackendLocation)>,
 }
@@ -133,7 +133,7 @@ pub(crate) fn preflight(environment: &Environment, placement: &Placement) -> Res
             Target::Container(id) => placement.resources.containers.iter().find(|container| container.id == *id).is_some_and(|container| reachable(&container.on)),
             Target::Identity => return Err(refused(owner.name(), "identity service routes require a deployed directory")),
         };
-        placed.ok_or_else(|| refused(owner.name(), format!("no durable private network from the ingress machine to all backends of {}", route.zone.domain)))
+        placed.ok_or_else(|| refused(owner.name(), format!("no durable private network from the ingress machine to all backends of {}", route.address.zone.domain)))
     })
 }
 
@@ -234,7 +234,7 @@ impl<'deployment> Ingress<'deployment> {
         stream::iter(&self.placement.routes).map(async |route| self.upstream(route, assigned).await).buffered(self.bound.get()).try_collect().await
     }
 
-    async fn upstream(&self, route: &'deployment Routed, assigned: &BTreeMap<Name, Vec<Backend>>) -> Result<Upstreams<'deployment>, DeploymentError> {
+    async fn upstream(&self, route: &'deployment AddressedRoute, assigned: &BTreeMap<Name, Vec<Backend>>) -> Result<Upstreams<'deployment>, DeploymentError> {
         let owner = self.gateway.owner.name();
         let sources = match &route.route.target {
             Target::Process(reference) => {
@@ -253,16 +253,16 @@ impl<'deployment> Ingress<'deployment> {
             }
             Target::Identity => return Err(refused(owner, "identity service routes require a deployed directory")),
         };
-        let endpoints = NEBTreeSet::try_from_set(sources.iter().map(|(address, _)| *address).collect()).ok_or_else(|| refused(owner, format!("{} has no ready backend", route.fqdn)))?;
+        let endpoints = NEBTreeSet::try_from_set(sources.iter().map(|(address, _)| *address).collect()).ok_or_else(|| refused(owner, format!("{} has no ready backend", route.address.fqdn)))?;
         Ok(Upstreams { route, endpoints, sources })
     }
 
     fn destinations(&self) -> Result<BTreeMap<&'deployment Domain, (&'deployment DnsZone, Option<&'deployment Edge>)>, DeploymentError> {
         let owner = self.gateway.owner.name();
         let public = self.placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public).map(|stated| {
-            let zone = stated.route.zone.as_ref().or(self.environment.zone.as_ref()).filter(|zone| *zone.id() == stated.zone);
-            let zone = zone.ok_or_else(|| refused(owner, format!("the DNS authority for {} is absent from the declaration", stated.fqdn)))?;
-            Ok::<_, DeploymentError>((&stated.fqdn, [(zone, stated.route.edge.as_ref())]))
+            let zone = stated.route.zone.as_ref().or(self.environment.zone.as_ref()).filter(|zone| *zone.id() == stated.address.zone);
+            let zone = zone.ok_or_else(|| refused(owner, format!("the DNS authority for {} is absent from the declaration", stated.address.fqdn)))?;
+            Ok::<_, DeploymentError>((&stated.address.fqdn, [(zone, stated.route.edge.as_ref())]))
         });
         grouped::<_, _, Vec<_>>(public.collect::<Result<Vec<_>, _>>()?)
             .into_iter()
@@ -272,14 +272,14 @@ impl<'deployment> Ingress<'deployment> {
 }
 
 fn routes(upstreams: &[Upstreams<'_>], certificates: Option<&Acme>) -> Result<Routes, DeploymentError> {
-    let routes = upstreams.iter().map(|Upstreams { route: Routed { route, fqdn, .. }, endpoints, .. }| {
+    let routes = upstreams.iter().map(|Upstreams { route: AddressedRoute { route, address }, endpoints, .. }| {
         let listener = match (route.visibility, route.edge.as_ref(), certificates) {
             (Visibility::Private, _, _) => Listener::Http { entry_point: Entry::Private.into() },
             (Visibility::Public, Some(_), _) => Listener::Http { entry_point: Entry::Edge.into() },
             (Visibility::Public, None, None) => Listener::Http { entry_point: Entry::Public.into() },
             (Visibility::Public, None, Some(_)) => Listener::Https { entry_point: Entry::Tls.into(), resolver: RESOLVER },
         };
-        Route { host: fqdn.as_ref(), path: route.path.as_ref().map(AsRef::as_ref), listener, backends: endpoints, response_timeout: route.timeout.map(Duration::from) }
+        Route { host: address.fqdn.as_ref(), path: route.path.as_ref().map(AsRef::as_ref), listener, backends: endpoints, response_timeout: route.timeout.map(Duration::from) }
     });
     Ok(Routes::new(routes)?)
 }

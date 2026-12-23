@@ -18,9 +18,9 @@ use zirbana::service::Form;
 use zirbana_managed_databases::servers::digitalocean::{PoolSpec, Servers};
 use zirbana_managed_databases::servers::{Connection, Endpoint, Engine, Server, ServerProvider, ServerSpec};
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::catalog::postgres::{EngineRole, IDLE_IN_TRANSACTION, engine_role};
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
-use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
+use zirbana_placement::postgres::{EngineRole, IDLE_IN_TRANSACTION, engine_role};
+use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::databases::ApplyError;
 use zirbana_postgres::{DatabaseSpec, Endpoints};
 use zirbana_state::environment::{Claim, Snapshot};
@@ -34,7 +34,7 @@ use crate::{DeploymentError, DriverError};
 
 // --- [PLACEMENT] -----------------------------------------------------------------------
 
-pub(crate) fn unsupported<Machine>(instance: &Instance<Placed<Machine>>) -> Option<String> {
+pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<String> {
     match &instance.placed.form {
         Hosting::Machine { .. } => None,
         Hosting::Provider(Form::DigitaloceanPostgres(_)) if instance.placed.r#move.is_some() =>
@@ -50,7 +50,7 @@ pub(crate) fn unsupported<Machine>(instance: &Instance<Placed<Machine>>) -> Opti
 pub(crate) async fn reconcile(
     backend: &Name,
     environment: &Environment,
-    instances: &[Instance<Placed>],
+    instances: &[Instance<InstancePlacement>],
     accounts: &Accounts,
     revision: Revision,
     claim: &mut Claim<'_, Deployed>,
@@ -197,7 +197,7 @@ pub(crate) async fn reconcile(
 }
 
 async fn share_databases(
-    instance: &Instance<Placed>,
+    instance: &Instance<InstancePlacement>,
     servers: &Servers,
     (cluster, request): (&str, Uuid),
     access: &Connection,

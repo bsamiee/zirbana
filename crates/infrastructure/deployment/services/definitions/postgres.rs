@@ -10,8 +10,7 @@ use zirbana::quantities::Duration;
 use zirbana::resource::postgres::{InvalidSettings, Setting};
 use zirbana_docker::containers::files::Upload;
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::catalog::postgres::installation::Installation;
-use zirbana_placement::catalog::postgres::{POOLER, POOLER_PORT, PORT};
+use zirbana_placement::postgres::{Installation, POOLER, POOLER_PORT, PORT};
 
 use super::{ServiceDefinition, ServiceMode};
 

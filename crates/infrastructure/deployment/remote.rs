@@ -16,7 +16,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Hosting;
-use zirbana_state::bucket::StateKey;
+use zirbana_state::encryption::StateKey;
 use zirbana_state::environment::{Claim, ClaimStore, Snapshot};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationTarget, ReleaseSource, Revision};

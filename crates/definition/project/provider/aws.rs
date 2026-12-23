@@ -51,16 +51,6 @@ pub struct Rds {
     pub credential: Option<VariableName>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "AwsObjectStorage", description = "Amazon S3 for app object storage in an AWS region.")]
-pub struct ObjectStorage {
-    #[schemars(description = "The AWS region.")]
-    pub region: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub credential: Option<VariableName>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "AwsS3")]

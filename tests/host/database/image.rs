@@ -14,8 +14,8 @@ use zirbana_deployment::services::definitions::{self, ServiceMode};
 use zirbana_docker::projects::plan::Change;
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Docker, ImageReference, Project};
-use zirbana_placement::catalog::postgres::installation::Installation;
 use zirbana_placement::catalog::{Generated, Member};
+use zirbana_placement::postgres::Installation;
 
 use crate::support::cleanup::Cleanup;
 use crate::support::endpoint::local_docker;

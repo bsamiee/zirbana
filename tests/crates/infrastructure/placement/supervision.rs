@@ -14,7 +14,7 @@ use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_project_tests::{assert_refused, decode};
 
-// --- [ERRORS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
@@ -66,6 +66,8 @@ fn assert_fields<T>(outcome: Result<T, NEVec<Refusal>>, want: &[String], context
 const fn kept(start: Start, restart: Restart) -> Supervision<Start, Restart, NonZero<u16>> {
     Supervision { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }
 }
+
+// --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CONTAINERS]
 

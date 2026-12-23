@@ -6,20 +6,20 @@ export type Edge = {
     readonly "cloudflare.tunnel": import("../definition.ts").Tunnel;
 };
 
-type R2Options = Omit<import("../definition.ts").CloudflareR2, "bucket">;
+type R2Options = Omit<import("../definition.ts").AccountBucket, "bucket">;
 
 /** Cloudflare R2 for app object storage. */
 function r2(): "cloudflare.r2";
 /**
- * A bucket of Cloudflare R2.
+ * A bucket of Cloudflare R2, reached with native S3 credentials. Its name takes 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
  *
- * @param bucket Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
+ * @param bucket Name of the bucket, held as written for its provider to refuse.
  */
 function r2(bucket: string, options?: R2Options): {
-    readonly "cloudflare.r2": import("../definition.ts").CloudflareR2;
+    readonly "cloudflare.r2": import("../definition.ts").AccountBucket;
 };
 function r2(bucket?: string, options: R2Options = {}): "cloudflare.r2" | {
-    readonly "cloudflare.r2": import("../definition.ts").CloudflareR2;
+    readonly "cloudflare.r2": import("../definition.ts").AccountBucket;
 } {
     return bucket === undefined ? "cloudflare.r2" : written({ "cloudflare.r2": { ...options, bucket: bucket } });
 }

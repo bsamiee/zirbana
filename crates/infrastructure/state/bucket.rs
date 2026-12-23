@@ -20,15 +20,12 @@ use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana::reference::Kind;
 
+use crate::encryption::StateKey;
 use crate::environment::Holder;
 use crate::errors::{StateFailure, StateLocation};
 use crate::journal::Revision;
 
-mod key;
-
-pub use key::StateKey;
-
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,8 +65,6 @@ struct Object {
     tag: String,
     body: Vec<u8>,
 }
-
-// --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Store {

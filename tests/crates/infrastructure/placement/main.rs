@@ -26,7 +26,11 @@ use zirbana_placement::services::Hosting;
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
-// --- [ERRORS] --------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ONE: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#;
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
@@ -49,10 +53,6 @@ enum Failure {
     #[error(transparent)]
     Uuid(#[from] uuid::Error),
 }
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const ONE: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

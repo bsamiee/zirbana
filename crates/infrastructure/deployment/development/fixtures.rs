@@ -26,10 +26,9 @@ use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::Access;
 use zirbana_leases::Isolation;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::postgres::installation::Installation;
-use zirbana_placement::catalog::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::catalog::{Generated, Member, Requirements, instance, ports, requirements};
 use zirbana_placement::connection::{Connection, outputs};
+use zirbana_placement::postgres::{EngineRole, Installation, POOLER, engine_role};
 use zirbana_postgres::schema::definition::read;
 use zirbana_postgres::template_databases::{CloneSpec, TemplateState, template_name};
 

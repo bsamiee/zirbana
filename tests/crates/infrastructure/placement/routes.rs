@@ -11,10 +11,10 @@ use zirbana::names::{Domain, Name};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, ZoneId};
-use zirbana::route::{Route, Target};
+use zirbana::route::{Address, Route, Target};
 use zirbana::service::ServiceKind;
 use zirbana_placement::catalog::Member;
-use zirbana_placement::placement::{Routed, placed};
+use zirbana_placement::placement::{AddressedRoute, placed};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::Hosting;
 use zirbana_placement_tests::{observed, solved};
@@ -23,7 +23,7 @@ use zirbana_project_tests::{assert_refused, decode};
 use super::app;
 use crate::{Failure, process};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ZONE: &str = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}}"#;
 
@@ -44,7 +44,9 @@ fn machines(names: &[&str]) -> String {
 
 fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, InvalidValue> { Id::try_from(Name::try_new(name)?) }
 
-// --- [ROUTES] --------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [ROUTES]
 
 #[rstest]
 #[case::one_ported_process_under_its_zone(ZONE, r#"{"web":{"port":3000},"work":{}}"#, "", &[(None, None, None, None)])]
@@ -71,7 +73,7 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
 ) -> Result<(), Failure> {
     let production = environment("production", &format!("{zone}{}{SEARCH}{stated}", machines(&["web"])));
     let document = backend(&[app("portfolio", &format!(r#","processes":{processes}"#))], &[production])?;
-    let expected = |(container, subdomain, path, host): &(Option<&str>, Option<&str>, Option<&str>, Option<&str>)| -> Result<Routed, InvalidValue> {
+    let expected = |(container, subdomain, path, host): &(Option<&str>, Option<&str>, Option<&str>, Option<&str>)| -> Result<AddressedRoute, InvalidValue> {
         let target = match container {
             Some(name) => Target::Container(Id::try_from(Name::try_new(*name)?)?),
             None => Target::Process(process("portfolio", "web")?),
@@ -86,9 +88,9 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
             edge: None,
         };
         let fqdn = Domain::try_new(host.map_or_else(|| "example.com".to_owned(), |host| format!("{host}.example.com")))?;
-        Ok(Routed { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: host.map(Domain::try_new).transpose()?, fqdn, route })
+        Ok(AddressedRoute { address: Address { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: host.map(Domain::try_new).transpose()?, fqdn }, route })
     };
-    let address = |routed: &Routed| (routed.subdomain.clone(), routed.route.path.clone());
+    let address = |routed: &AddressedRoute| (routed.address.subdomain.clone(), routed.route.path.clone());
     let environment = document.environments.first().ok_or(Failure::Environment)?;
     let mut routes = solved(&document, environment, observed(environment))?.routes;
     routes.sort_by_cached_key(address);
@@ -129,7 +131,7 @@ fn route_conflicts_follow_the_hostname_and_path_in_each_environment(
                 .iter()
                 .zip(&placements)
                 .flat_map(|(environment, placement)| {
-                    placement.routes.iter().map(move |route| (environment.id.name().as_ref(), route.fqdn.as_ref(), route.route.path.as_ref().map(ToString::to_string)))
+                    placement.routes.iter().map(move |route| (environment.id.name().as_ref(), route.address.fqdn.as_ref(), route.route.path.as_ref().map(ToString::to_string)))
                 })
                 .collect::<Vec<_>>();
             routed.sort_unstable();
@@ -140,7 +142,7 @@ fn route_conflicts_follow_the_hostname_and_path_in_each_environment(
     Ok(())
 }
 
-// --- [RUNS] ----------------------------------------------------------------------------
+// --- [RUNS]
 
 #[rstest]
 #[case::each_when_replicas_are_omitted("", "", [4, 4, 4], [1, 1, 1])]
@@ -218,7 +220,7 @@ fn process_runs_as_its_writer_states_each_copy(#[case] source: &str, #[case] pro
     Ok(())
 }
 
-// --- [PROXIES] -------------------------------------------------------------------------
+// --- [PROXIES]
 
 #[rstest]
 #[case::only_public_routes("", "", &[])]
@@ -240,7 +242,7 @@ fn storage_proxy_follows_the_bucket_home(#[case] needs: &str, #[case] placement:
     let proxies = plan.resources.instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy).map(|instance| &instance.placed.form).collect::<Vec<_>>();
     let expected_proxies = want.iter().map(|host| Ok(Hosting::Machine { member: Member::Traefik, on: machine(host)? })).collect::<Result<Vec<_>, InvalidValue>>()?;
     assert_eq!(proxies, expected_proxies.iter().collect::<Vec<_>>());
-    let addresses = plan.routes.iter().map(|route| (route.fqdn.as_ref(), route.route.path.as_ref(), &route.route.target)).collect::<Vec<_>>();
+    let addresses = plan.routes.iter().map(|route| (route.address.fqdn.as_ref(), route.route.path.as_ref(), &route.route.target)).collect::<Vec<_>>();
     assert_eq!(addresses, [("example.com", None, &Target::Process(process("portfolio", "web")?))]);
     let storage_address = plan.path(&web, &box_host).and_then(|path| path.observed);
     let expected = want.first().map(|_| Ipv4Addr::new(10, 30, 1, 8).into());

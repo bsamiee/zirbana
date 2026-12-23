@@ -10,7 +10,9 @@ use zirbana::errors::InvalidValue;
 use zirbana::names::{Folder, Key, Name, VariableName};
 use zirbana::reference::{Id, Kind};
 
-// --- [IDENTITIES] ----------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [IDENTITIES]
 
 #[rstest]
 #[case::environment_named_local(
@@ -29,7 +31,7 @@ fn logical_name_reservations_belong_to_their_kind(#[case] built: fn() -> Result<
     assert_eq!(built.as_deref().map_err(String::as_str), want, "a name `local` or `pg` refused under the kind reserving it alone");
 }
 
-// --- [TEXT] ----------------------------------------------------------------------------
+// --- [TEXT]
 
 #[rstest]
 #[case::camel_case_words("uploadQueue", "ZIRBANA_UPLOAD_QUEUE")]

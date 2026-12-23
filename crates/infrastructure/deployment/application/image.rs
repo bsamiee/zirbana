@@ -7,7 +7,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::App;
-use zirbana::app::source::{Base, Crate, Dotnet, Files, Package, Source};
+use zirbana::app::source::{Base, Crate, Files, Package, Source};
 use zirbana::names::{Key, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_build::ecosystems::evaluation::Evaluator;
@@ -79,7 +79,7 @@ fn application(backend: &Name, base: &Base, arguments: BTreeMap<String, String>)
         Base::Node(Package { folder, build, cache, .. }) => (Ecosystem::Node { folder: folder.to_path_buf() }, build, cache),
         Base::Python(Package { folder, build, cache, .. }) => (Ecosystem::Python { folder: folder.to_path_buf() }, build, cache),
         Base::Rust(Crate { folder, bin, build, cache, .. }) => (Ecosystem::Rust { folder: folder.to_path_buf(), binary: bin.clone() }, build, cache),
-        Base::Dotnet(Dotnet { project, build, cache, .. }) => (Ecosystem::Dotnet { project: project.to_path_buf() }, build, cache),
+        Base::Dotnet(Package { folder: project, build, cache, .. }) => (Ecosystem::Dotnet { project: project.to_path_buf() }, build, cache),
     };
     Application { command: command.clone(), cache: cache.iter().map(|folder| folder.to_path_buf()).collect(), arguments, ..Application::new(backend.to_string(), ecosystem) }
 }

@@ -43,6 +43,8 @@ where T: FromStr<Err = InvalidValue> {
 
 fn line(site: &SourcePosition) -> (&str, u32) { (site.0.to_str().unwrap_or_default(), site.1.get()) }
 
+// --- [TESTS] ---------------------------------------------------------------------------
+
 // --- [DEFAULTS]
 
 #[test]

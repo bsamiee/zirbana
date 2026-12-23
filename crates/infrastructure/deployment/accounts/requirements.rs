@@ -13,7 +13,7 @@ use zirbana::project::Document;
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Kind, Owner};
 use zirbana::route::{Edge, Visibility};
-use zirbana::service::{Form, On, Served, ServiceKind};
+use zirbana::service::{Form, On, ServiceKind};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, form};
 
@@ -78,7 +78,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
     match scope {
         Scope::Access | Scope::Backup => return wanted,
         Scope::Repair => {
-            let relational = Served::Kind(ServiceKind::RelationalDatabase);
+            let relational = ServiceKind::RelationalDatabase;
             let overrides = environment.place.iter().filter_map(|place| match &place.on {
                 Some(On::Form(provider)) if provider.serves() == relational => Some(provider),
                 _ => None,

@@ -2,6 +2,14 @@
 
 import {attach, distinct, keyed, named, project, refer, reference, version, written} from "./values.ts";
 
+/** An existing bucket its provider finds by name in the credential's account. */
+export type AccountBucket = {
+    /** Name of the bucket, held as written for its provider to refuse. */
+    readonly bucket: string;
+    /** Prefix of the credential variables for this account. */
+    readonly credential?: string | null;
+};
+
 export type Acme = {
     /** The ACME directory URL. Omit it to use the ingress provider's default. */
     readonly directory?: Endpoint | null;
@@ -80,13 +88,6 @@ export type AwsLaunch = {
     readonly user: UserName;
 };
 
-/** Amazon S3 for app object storage in an AWS region. */
-export type AwsObjectStorage = {
-    readonly credential?: string | null;
-    /** The AWS region. */
-    readonly region: string;
-};
-
 /** Amazon RDS for PostgreSQL in an AWS region. */
 export type AwsRds = {
     /** The RDS database instance class. */
@@ -162,14 +163,6 @@ export type AzureVmImage = {
     };
 };
 
-/** A bucket of Backblaze B2 a person named, in the region its key's account fixes, held as written for Backblaze to refuse. */
-export type BackblazeB2 = {
-    /** Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account. */
-    readonly bucket: string;
-    /** Prefix of the credential variables for this account. */
-    readonly credential?: string | null;
-};
-
 /** An explicit schedule and retention policy for database recovery copies in the selected bucket. */
 export type BackupPolicy = {
     /** Time between scheduled backup attempts for one database. */
@@ -184,7 +177,7 @@ export type Base = {
 } | {
     readonly python: Package;
 } | {
-    readonly dotnet: Dotnet;
+    readonly dotnet: Package;
 } | {
     readonly rust: Crate;
 };
@@ -196,9 +189,9 @@ export type Binary = "present" | {
 
 /** An existing bucket at the named provider. */
 export type Bucket = {
-    readonly "backblaze.b2": BackblazeB2;
+    readonly "backblaze.b2": AccountBucket;
 } | {
-    readonly "cloudflare.r2": CloudflareR2;
+    readonly "cloudflare.r2": AccountBucket;
 } | {
     readonly "aws.s3": AwsS3;
 } | {
@@ -220,14 +213,6 @@ export type Capacity = {
     readonly "hostinger.vps": HostingerVps;
 } | {
     readonly "incus.machine": IncusMachine;
-};
-
-/** A Cloudflare R2 bucket reached with native S3 credentials. */
-export type CloudflareR2 = {
-    /** Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account. */
-    readonly bucket: string;
-    /** Prefix of the R2 endpoint and credential variables for this account. */
-    readonly credential?: string | null;
 };
 
 export type CloudflareZone = {
@@ -323,13 +308,6 @@ export type DigitaloceanServer = {
     readonly size: string;
 };
 
-/** DigitalOcean Spaces for app object storage in a DigitalOcean region. */
-export type DigitaloceanSpaces = {
-    readonly credential?: string | null;
-    /** The Spaces region slug. */
-    readonly region: string;
-};
-
 export type DigitaloceanZone = {
     readonly credential?: string | null;
     readonly id: `zone:${string}`;
@@ -408,7 +386,7 @@ export type Document = {
     readonly delivery?: import("./providers/github.ts").Delivery | null;
     /** Environments of the backend beside `local`. */
     readonly environments?: ReadonlyArray<Environment>;
-    /** Default hosted services for environments. Each environment may override a category or slot. */
+    /** Default hosted services for environments. Each environment may override a category. */
     readonly forms?: ReadonlyArray<Form>;
     /** This computer, an environment every backend has whether or not it is stated. */
     readonly local?: Local;
@@ -426,18 +404,6 @@ export type Document = {
      * Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
      */
     readonly timeout?: Duration | null;
-};
-
-/** A .NET project file, and how its build departs from `dotnet publish`. */
-export type Dotnet = {
-    /** Argument list run after the restore, in place of `dotnet publish`. */
-    readonly build?: readonly [string, ...ReadonlyArray<string>] | null;
-    /** Folders kept between builds, each from the repository's root. */
-    readonly cache?: ReadonlyArray<string>;
-    /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
-    readonly env?: { readonly [key: string]: string | Setting };
-    /** Project file, from the repository's root. */
-    readonly project: string;
 };
 
 /**
@@ -461,7 +427,7 @@ export type Environment = {
     readonly containers?: ReadonlyArray<Container>;
     /** Programs a host's supervisor runs here. */
     readonly daemons?: ReadonlyArray<Daemon>;
-    /** Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`. */
+    /** Form of each category where it differs here from the backend's `forms`. */
     readonly forms?: ReadonlyArray<Form>;
     /** Identity of this environment: `environment:` and the name its writer chose, which is never `local`. */
     readonly id: `environment:${string}`;
@@ -526,7 +492,7 @@ export type Files = {
     readonly from?: Base | null;
 };
 
-/** A hosted service selected for an app resource or backend slot. Each regional service names the scope of its own provider. */
+/** A hosted service selected for an app resource or the backend. Each regional service names the scope of its own provider. */
 export type Form = {
     readonly "aws.rds": AwsRds;
 } | {
@@ -536,9 +502,9 @@ export type Form = {
 } | {
     readonly "digitalocean.postgres": DigitaloceanPostgres;
 } | {
-    readonly "aws.objectStorage": AwsObjectStorage;
+    readonly "aws.objectStorage": ObjectStorage;
 } | {
-    readonly "digitalocean.spaces": DigitaloceanSpaces;
+    readonly "digitalocean.spaces": ObjectStorage;
 } | "cloudflare.r2" | "doppler.project";
 
 /** GitHub delivery settings. An omitted repository and branch use the repository origin and its default branch. */
@@ -866,6 +832,14 @@ export type NetworkProvider = {
     };
 };
 
+/** Object storage a provider hosts for apps in one region. */
+export type ObjectStorage = {
+    /** Prefix of the credential variables for this account. */
+    readonly credential?: string | null;
+    /** The provider's name of the region. */
+    readonly region: string;
+};
+
 /** A bucket an app requests by its name, or by how its objects are served and kept, each option set with the engine's admin key and held by every form of object storage. */
 export type Objects = {
     /** Time in whole days after which an object expires: never unless stated. */
@@ -878,7 +852,13 @@ export type Objects = {
     readonly public?: boolean;
 };
 
-export type Once = boolean | Seed;
+export type Once = boolean | {
+    readonly seed: {
+        readonly database: string | {
+            readonly postgres: Postgres;
+        };
+    };
+};
 
 export type OtlpProtocol = "grpc" | "http/protobuf" | "http/json";
 
@@ -890,15 +870,15 @@ export type Override = {
     readonly values: { readonly [key: string]: string };
 };
 
-/** A package or project folder of a Node or Python workspace, and how its build departs from its base's own. */
+/** A package of a Node or Python workspace, or a .NET project, and how its build departs from its base's own. */
 export type Package = {
-    /** Argument list run after the install at the workspace root, in place of the base's own build. */
+    /** Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build. */
     readonly build?: readonly [string, ...ReadonlyArray<string>] | null;
     /** Folders kept between builds, each from the repository's root. */
     readonly cache?: ReadonlyArray<string>;
     /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
     readonly env?: { readonly [key: string]: string | Setting };
-    /** Folder, from the repository's root. */
+    /** Folder, from the repository's root, or for .NET its project file. */
     readonly folder: string;
 };
 
@@ -1124,16 +1104,6 @@ export type Scrape = {
     readonly timeout?: Duration | null;
 };
 
-export type Seed = {
-    readonly seed: SeedTarget;
-};
-
-export type SeedTarget = {
-    readonly database: string | {
-        readonly postgres: Postgres;
-    };
-};
-
 /** A server that supplies a machine's declared provider capacity. */
 export type Server = {
     readonly existing: {
@@ -1272,8 +1242,6 @@ export type Stream = {
     readonly partition?: number;
     /** How long an entry no group read is kept: 7 days unless stated. */
     readonly retention?: Duration;
-    /** Bytes the stream keeps, past which its oldest partitions are dropped whole: no limit unless stated. */
-    readonly size?: Size;
 };
 
 /** Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry. */
@@ -1439,7 +1407,7 @@ export function machineImage(name: string, machine: Machine): {
 /**
  * A package folder of a pnpm workspace.
  *
- * @param folder Folder, from the repository's root.
+ * @param folder Folder, from the repository's root, or for .NET its project file.
  */
 export function node(folder: string, options: Omit<Package, "folder" | "env"> & {
     /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
@@ -1453,7 +1421,7 @@ export function node(folder: string, options: Omit<Package, "folder" | "env"> & 
 /**
  * A project folder of a uv workspace.
  *
- * @param folder Folder, from the repository's root.
+ * @param folder Folder, from the repository's root, or for .NET its project file.
  */
 export function python(folder: string, options: Omit<Package, "folder" | "env"> & {
     /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
@@ -1467,15 +1435,15 @@ export function python(folder: string, options: Omit<Package, "folder" | "env"> 
 /**
  * A .NET project file.
  *
- * @param project Project file, from the repository's root.
+ * @param folder Folder, from the repository's root, or for .NET its project file.
  */
-export function dotnet(project: string, options: Omit<Dotnet, "project" | "env"> & {
+export function dotnet(folder: string, options: Omit<Package, "folder" | "env"> & {
     /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
-    readonly dotnet: Dotnet;
+    readonly dotnet: Package;
 } {
-    return written({ dotnet: { ...options, project: project } });
+    return written({ dotnet: { ...options, folder: folder } });
 }
 
 /**

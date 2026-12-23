@@ -45,7 +45,7 @@ impl Language {
     }
 }
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const IDENTITY: &str = include_str!("../../../fixtures/definitions/identity/document.json");
 const PORTFOLIO: &str = include_str!("../../../fixtures/definitions/portfolio/document.json");
@@ -128,7 +128,7 @@ const VARIABLES: [(&str, &str); 55] = [
     ("ZIRBANA_UPLOADS_URL", "postgresql://portfolio_uploads:hush-uploads@127.0.0.1:5432/portfolio_db"),
 ];
 
-// --- [ERRORS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
@@ -353,6 +353,8 @@ return 0;
     }
     Ok((held, program))
 }
+
+// --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [READING]
 

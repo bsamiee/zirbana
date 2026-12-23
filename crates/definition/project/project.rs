@@ -56,7 +56,7 @@ pub struct Document {
     pub network: Option<Mesh> = None,
     #[schemars(description = "An existing dedicated bucket supporting conditional object writes for remote state. Local state stays on this host.")]
     pub state: Option<ExistingBucket> = None,
-    #[schemars(description = "Default hosted services for environments. Each environment may override a category or slot.")]
+    #[schemars(description = "Default hosted services for environments. Each environment may override a category.")]
     #[serde(default)]
     pub forms: Vec<Form> = Vec::new(),
     #[schemars(description = "This computer, an environment every backend has whether or not it is stated.")]

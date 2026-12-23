@@ -12,7 +12,9 @@ use zirbana_project_tests::{assert_refused, checked, decode};
 use super::{ONE, app, document, planned, realized};
 use crate::Failure;
 
-// --- [IDENTITIES] ----------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [IDENTITIES]
 
 #[test]
 fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(), Failure> {

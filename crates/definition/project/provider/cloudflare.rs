@@ -9,16 +9,6 @@ use crate::schema::Annotation;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "CloudflareR2", description = "A Cloudflare R2 bucket reached with native S3 credentials.")]
-pub struct R2 {
-    #[schemars(description = "Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.")]
-    pub bucket: String,
-    #[schemars(description = "Prefix of the R2 endpoint and credential variables for this account.")]
-    pub credential: Option<VariableName>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Tunnel {
     #[schemars(description = "Enable Cloudflare caching where the origin's response permits it.")]
     #[serde(default)]

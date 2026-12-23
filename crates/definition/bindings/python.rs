@@ -14,6 +14,10 @@ use zirbana::schema::Annotation;
 use crate::builders::{Accepted, Artifact, Bindings, Builder, Language, Made, Module, Naming, Parameter, ParameterKind, Tag, formatted, identifier, lines};
 use crate::schema::{Field, SchemaNode, SchemaType};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const LANGUAGE: Language = Language { header: "# --- [DECLARATIONS] --------------------------------------------------------------------\n\n", modules };
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Scope<'read, 'description> {
@@ -328,7 +332,7 @@ fn function(read: &Bindings<'_>, module: &Module<'_>, built: &Builder<'_>, versi
 
 // --- [MODULES]
 
-pub(crate) fn modules(read: &Bindings<'_>, version: &str) -> Vec<Artifact> { read.modules.iter().map(|(module, builders)| file(read, module, builders, version)).collect() }
+fn modules(read: &Bindings<'_>, version: &str) -> Vec<Artifact> { read.modules.iter().map(|(module, builders)| file(read, module, builders, version)).collect() }
 
 fn file(read: &Bindings<'_>, module: &Module<'_>, builders: &[Builder<'_>], version: &str) -> Artifact {
     let identities = read.identities.values().filter(|kind| read.home(kind.shape) == Some(module)).map(|kind| {
@@ -350,7 +354,7 @@ fn file(read: &Bindings<'_>, module: &Module<'_>, builders: &[Builder<'_>], vers
         [] => (folder.join("__init__.py"), "\"\"\"Builders of a definition, and the shapes they return.\"\"\"\n\n"),
         _ => (folder.with_extension("py"), ""),
     };
-    Artifact { path, source: [Language::Python.header(), summary, &formatted(&declarations)].concat() }
+    Artifact { path, source: [LANGUAGE.header, summary, &formatted(&declarations)].concat() }
 }
 
 // --- [NAMES]

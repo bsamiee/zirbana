@@ -7,7 +7,7 @@ use zirbana::service::ServiceKind;
 use zirbana_jobs::PositiveDuration;
 use zirbana_jobs::postgres::Postgres;
 use zirbana_jobs::postgres::schema::{Definition, Privileges, QueueDefinition, QueueLocation, Schema, StreamStorage};
-use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Home, Work, spelled};
 use zirbana_postgres::Server;
 use zirbana_postgres::roles::privileges::SchemaGrant;

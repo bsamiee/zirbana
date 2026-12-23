@@ -5,7 +5,7 @@ use std::process::Command;
 use rstest::rstest;
 use tempfile::TempDir;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 

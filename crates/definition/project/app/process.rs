@@ -86,26 +86,21 @@ impl Once {
     pub const fn is_task(&self) -> bool { matches!(self, Self::Release | Self::Seed { .. }) }
 }
 
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "Seed")]
-struct Seed<K = Key> {
-    seed: SeedTarget<K>,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "SeedTarget")]
-struct SeedTarget<K = Key> {
-    #[schemars(transform = database_reference())]
-    database: K,
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+#[schemars(inline)]
+enum Task<K = Key> {
+    Seed {
+        #[schemars(transform = database_reference())]
+        database: K,
+    },
 }
 
 impl JsonSchema for Once {
     fn schema_name() -> Cow<'static, str> { Cow::Borrowed(stringify!(Once)) }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let seed = generator.subschema_for::<Seed<Key>>();
+        let seed = generator.subschema_for::<Task>();
         json_schema!({ "oneOf": [{ "type": "boolean" }, seed] })
     }
 }
@@ -119,17 +114,14 @@ impl<'de> Tagged<'de> for Once {
 
     fn boolean<E: Error>(enabled: bool) -> Result<Self, E> { Ok(if enabled { Self::Release } else { Self::Continuous }) }
 
-    fn entries<A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> {
-        let Seed { seed: SeedTarget { database } } = Seed::deserialize(MapAccessDeserializer::new(map))?;
-        Ok(Self::Seed { database })
-    }
+    fn entries<A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> { Task::deserialize(MapAccessDeserializer::new(map)).map(|Task::Seed { database }| Self::Seed { database }) }
 }
 
 impl Serialize for Once {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Continuous | Self::Release => serializer.serialize_bool(self.is_task()),
-            Self::Seed { database } => Seed { seed: SeedTarget { database } }.serialize(serializer),
+            Self::Seed { database } => Task::Seed { database }.serialize(serializer),
         }
     }
 }

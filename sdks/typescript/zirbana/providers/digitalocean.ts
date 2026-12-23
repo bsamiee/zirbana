@@ -15,8 +15,9 @@ function postgres(options: import("../definition.ts").DigitaloceanPostgres): {
     return written({ "digitalocean.postgres": { ...options } });
 }
 
-function spaces(options: import("../definition.ts").DigitaloceanSpaces): {
-    readonly "digitalocean.spaces": import("../definition.ts").DigitaloceanSpaces;
+/** DigitalOcean Spaces for app object storage in a DigitalOcean region. */
+function spaces(options: import("../definition.ts").ObjectStorage): {
+    readonly "digitalocean.spaces": import("../definition.ts").ObjectStorage;
 } {
     return written({ "digitalocean.spaces": { ...options } });
 }

@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{MapPreventDuplicates, SetPreventDuplicates, serde_as};
+use strum::VariantArray;
 
 use crate::app::process::{Process, Restart};
 use crate::app::{App, Setting};
@@ -25,8 +26,7 @@ use crate::quantities::Duration;
 use crate::reference::{Id, Kind, ProcessReference};
 use crate::route::{Address, Ingress, Route, Target};
 use crate::schema::Annotation;
-use crate::service::self_hosted::SelfHosted;
-use crate::service::{Form, Instance, Place};
+use crate::service::{Form, Instance, Place, SelfHosted};
 use crate::{literal, network, route, service};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -69,7 +69,7 @@ pub struct Environment {
     #[schemars(description = "Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated.")]
     #[serde(default)]
     pub scheduling: Scheduling = Scheduling::Machine,
-    #[schemars(description = "Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`.")]
+    #[schemars(description = "Form of each category where it differs here from the backend's `forms`.")]
     #[serde(default)]
     pub forms: Vec<Form> = Vec::new(),
     #[schemars(description = "Name of the selected secrets configuration. When omitted the environment's own name is used.")]
@@ -250,7 +250,6 @@ impl Window {
 
     #[must_use]
     pub fn is_open(&self, at: jiff::Timestamp) -> bool {
-        use jiff::civil::Weekday::{Friday, Monday, Saturday, Sunday, Thursday, Tuesday, Wednesday};
         let at = jiff::tz::Offset::UTC.to_datetime(at);
         let hour = at.hour().cast_unsigned();
         let weekday = match (self.start < self.end, hour) {
@@ -259,17 +258,7 @@ impl Window {
             (false, hour) if hour < self.end => Some(at.weekday().previous()),
             _ => None,
         };
-        weekday.is_some_and(|day| {
-            self.weekdays.contains(&match day {
-                Monday => Weekday::Mon,
-                Tuesday => Weekday::Tue,
-                Wednesday => Weekday::Wed,
-                Thursday => Weekday::Thu,
-                Friday => Weekday::Fri,
-                Saturday => Weekday::Sat,
-                Sunday => Weekday::Sun,
-            })
-        })
+        weekday.and_then(|day| Weekday::VARIANTS.get(usize::from(day.to_monday_zero_offset().unsigned_abs()))).is_some_and(|day| self.weekdays.contains(day))
     }
 }
 
@@ -292,7 +281,7 @@ struct Hours {
     end: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, VariantArray)]
 #[schemars(description = "A day of the week, by its first three letters.")]
 #[serde(rename_all = "lowercase")]
 pub enum Weekday {

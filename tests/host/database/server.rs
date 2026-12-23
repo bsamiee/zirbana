@@ -23,9 +23,8 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, ImageReference, Label, Project};
-use zirbana_placement::catalog::postgres::installation::Installation;
-use zirbana_placement::catalog::postgres::{POOLER_PORT, PORT};
 use zirbana_placement::catalog::{Generated, Member, requirements};
+use zirbana_placement::postgres::{Installation, POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
 use zirbana_state::file::update;
 

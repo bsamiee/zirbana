@@ -11,18 +11,17 @@ use zirbana::project::Document;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Id, Owner};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
-use zirbana::service::ServiceKind;
-use zirbana::service::self_hosted::SelfHosted;
+use zirbana::service::{SelfHosted, ServiceKind};
 use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::{BucketPolicy, Home, Instance, InstanceIdentity, Share, ShareKind, Work};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const INBOX: &str = r#"{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
 
-// --- [ERRORS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
@@ -167,6 +166,8 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
     Ok(())
 }
 
+// --- [TESTS] ---------------------------------------------------------------------------
+
 // --- [ACCEPTED]
 
 #[rstest]
@@ -267,7 +268,7 @@ fn declaration_keeps_extension_pins_and_native_values_on_the_database_share() ->
     Ok(())
 }
 
-// --- [REFUSED] -------------------------------------------------------------------------
+// --- [REFUSED]
 
 #[rstest]
 #[case::database("portfolio", &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48)), &"d".repeat(48))]

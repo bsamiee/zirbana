@@ -24,7 +24,9 @@ use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, Operat
 
 use super::bucket::ann;
 
-// --- [RECOVERY] -------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [RECOVERY]
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {

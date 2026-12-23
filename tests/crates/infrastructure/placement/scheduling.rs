@@ -21,7 +21,7 @@ use zirbana_project_tests::{assert_refused, decode};
 use super::{ONE, app, planned, realized};
 use crate::{Failure, process};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const TWO: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}},{"id":"machine:box","capacity":{"ssh":{"host":"203.0.113.8"}}}]"#;
 
@@ -38,7 +38,9 @@ fn document(apps: &str, fields: &str) -> String {
     )
 }
 
-// --- [LANDING] -------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [LANDING]
 
 #[test]
 fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() -> Result<(), Failure> {
@@ -91,7 +93,9 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
     assert_eq!(hosted, [(ServiceKind::ObjectStorage, &Form::CloudflareR2)]);
     for (source, destination, address) in [(&web, &storage, Ipv4Addr::new(10, 30, 1, 8)), (&storage, &web, Ipv4Addr::new(10, 30, 1, 7))] {
         let paths = placement
-            .paths_between(source, destination)
+            .paths()
+            .between(source, destination)
+            .iter()
             .map(|path| (path.network.as_ref().map(Name::as_ref), path.source.to_string(), path.destination.to_string(), path.kind.as_ref(), path.observed));
         let subnet = "10.30.1.0/24".to_owned();
         assert_eq!(paths.collect::<Vec<_>>(), [(Some("office"), subnet.clone(), subnet, None, Some(address.into()))], "{source} -> {destination}");
@@ -185,7 +189,7 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
     Ok(())
 }
 
-// --- [FORMS] ---------------------------------------------------------------------------
+// --- [FORMS]
 
 #[rstest]
 #[case::bucket_at_the_backends_form(r#""files":{"bucket":{}}"#, "", ServiceKind::ObjectStorage, || Ok(Hosting::Provider(Form::CloudflareR2)))]
@@ -261,7 +265,7 @@ fn two_forms_or_members_of_one_category_are_refused(#[case] text: &str, #[case] 
     Ok(())
 }
 
-// --- [SCHEDULING] ----------------------------------------------------------------------
+// --- [SCHEDULING]
 
 #[test]
 fn cluster_environment_reports_its_scheduling_beside_each_other_fault() -> Result<(), Failure> {

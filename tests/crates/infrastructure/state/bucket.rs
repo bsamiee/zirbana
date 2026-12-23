@@ -18,12 +18,13 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
-use zirbana_state::bucket::{StateKey, Store};
+use zirbana_state::bucket::Store;
+use zirbana_state::encryption::StateKey;
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot};
 use zirbana_state::errors::{StateFailure, StateLocation};
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationOutcome, Revision};
 
-// --- [ERRORS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {

@@ -31,16 +31,6 @@ pub struct Postgres {
     pub credential: Option<VariableName>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "DigitaloceanSpaces", description = "DigitalOcean Spaces for app object storage in a DigitalOcean region.")]
-pub struct Spaces {
-    #[schemars(description = "The Spaces region slug.")]
-    pub region: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub credential: Option<VariableName>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DigitaloceanZone")]

@@ -142,7 +142,7 @@ pub const fn properties(kind: ServiceKind) -> &'static [Property] {
         ServiceKind::Queue => &[Store, Url, Name, Tls],
         ServiceKind::Stream => &[Store, Url, Name, App, Tls],
         ServiceKind::Identity => &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls],
-        ServiceKind::ReverseProxy => &[],
+        ServiceKind::ReverseProxy | ServiceKind::SecretStore => &[],
         ServiceKind::Process => &[Host, Port, Url],
     }
 }

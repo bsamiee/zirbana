@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana_deployment::record::Deployed;
-use zirbana_state::bucket::{StateKey, Store};
+use zirbana_state::bucket::Store;
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Holder, Snapshot};
 use zirbana_state::errors::{StateFailure, StateLocation};
 use zirbana_state::journal::{OperationAction, Revision};

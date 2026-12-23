@@ -23,6 +23,12 @@ def rds(*, class_: str, credential: str | None | EllipsisType = ..., region: str
     return zirbana._values.written({"aws.rds": {"class": class_, **({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "region": region}})
 
 def object_storage(*, credential: str | None | EllipsisType = ..., region: str) -> zirbana.FormAwsObjectStorage:
+    """Amazon S3 for app object storage in an AWS region.
+
+    Args:
+        credential: Prefix of the credential variables for this account.
+        region: The provider's name of the region.
+    """
     return zirbana._values.written({"aws.objectStorage": {**({"credential": credential} if not (isinstance(credential, EllipsisType)) else {}), "region": region}})
 
 def vpc(region: str, /, *, credential: str | None | EllipsisType = ..., existing: str | None | EllipsisType = ...) -> zirbana.NetworkProviderAwsVpc:

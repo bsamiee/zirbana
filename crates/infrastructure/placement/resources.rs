@@ -19,9 +19,9 @@ use crate::PlanError;
 use crate::catalog::{Member, Routing, interface, requirements};
 use crate::keep::{Supervisor, kept, settled};
 use crate::placement::{Candidates, landing};
-use crate::services::{Instance, Landed, collisions, connection_copies, front, landed, members_twice, requested};
+use crate::services::{Instance, InstanceDemand, collisions, connection_copies, front, landed, members_twice, requested};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -35,44 +35,6 @@ pub struct Resources<M = (), P = Member> {
     pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, M>>,
     pub instances: Vec<Instance<P>>,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
-    let local = Site::from(Subject::Local);
-    let (containers, daemons, held) = kept(&document.local.containers, &document.local.daemons, system, Scope::User, |_| Ok(()));
-    let (shares, asked) = requested(&document.apps, &Subject::Local, |app| connection_copies(app.processes().map(|(_, process)| (&process.once, 1))));
-    let (found, served) = landed(&shares, &document.local.members, &[], &local);
-    let (mut instances, unnamed): (Vec<_>, Vec<_>) = found.into_iter().map(|Landed { engine: (category, member), shares: taken, .. }| Instance::new(None, category, taken, member)).partition_result();
-    let formless = |instance: &Instance| requirements(instance.category, instance.placed).is_none();
-    let unformed = instances
-        .iter()
-        .filter(|instance| formless(instance))
-        .flat_map(|instance| instance.shares.iter().map(|share| Site::from(Subject::Owner(share.owner.clone())).refuse(format!("the engine runs no {} on a machine", instance.placed))));
-    let ported = document.apps.iter().flat_map(|app| {
-        app.processes.iter().filter_map(|(name, process)| {
-            let port = process.port.filter(|_| !process.once.is_task())?;
-            Some((port, Site::from(Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() })).key("port")))
-        })
-    });
-    let ported = repeated(ported, |port| format!("port {port} is stated more than once on this computer"));
-    let processes = document.apps.iter().flat_map(|app| app.processes().filter_map(|(name, process)| resolve_run(app, name, process, Ok(()), Start::Manual).err())).flatten();
-    let proxied = instances.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied) && !formless(instance));
-    let (proxy, unfitted) = proxied.then(|| front(None, core::convert::identity)).transpose().map_or_else(|refused| (None, Some(refused)), |proxy| (proxy.flatten(), None));
-    let mut refused = forms_twice(&Site::from(Subject::Backend), &document.forms);
-    refused.extend(members_twice(&local, &document.local.members));
-    refused.extend(held.into_iter().chain(asked).chain(served).chain(unnamed).chain(unformed).chain(ported).chain(processes).chain(unfitted));
-    instances.extend(proxy);
-    refused.extend(collisions(&instances, &Subject::Local));
-    NEVec::try_from_vec(refused).map_or(Ok(Resources { containers, daemons, instances }), Err)
-}
-
-pub(crate) fn forms_twice(within: &Site, forms: &[Form]) -> Vec<Refusal> {
-    let list = within.key("forms");
-    repeated(forms.iter().enumerate().map(|(index, form)| (form.serves(), list.index(index))), |served| format!("more than one form serves {served}"))
-}
-
-// --- [WORKLOADS] -----------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
@@ -100,6 +62,43 @@ impl<Assignment> Run<Assignment> {
 
 impl Run<()> {
     pub fn local(app: &App, name: &Name, process: &Process) -> Result<Self, PlanError> { resolve_run(app, name, process, Ok(()), Start::Manual).map_err(PlanError::Refused) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
+    let local = Site::from(Subject::Local);
+    let (containers, daemons, held) = kept(&document.local.containers, &document.local.daemons, system, Scope::User, |_| Ok(()));
+    let (shares, asked) = requested(&document.apps, &Subject::Local, |app| connection_copies(app.processes().map(|(_, process)| (&process.once, 1))));
+    let (found, served) = landed(&shares, &document.local.members, &[], &local);
+    let (mut instances, unnamed): (Vec<_>, Vec<_>) =
+        found.into_iter().map(|InstanceDemand { engine: (category, member), shares: taken, .. }| Instance::new(None, category, taken, member)).partition_result();
+    let formless = |instance: &Instance| requirements(instance.category, instance.placed).is_none();
+    let unformed = instances
+        .iter()
+        .filter(|instance| formless(instance))
+        .flat_map(|instance| instance.shares.iter().map(|share| Site::from(Subject::Owner(share.owner.clone())).refuse(format!("the engine runs no {} on a machine", instance.placed))));
+    let ported = document.apps.iter().flat_map(|app| {
+        app.processes.iter().filter_map(|(name, process)| {
+            let port = process.port.filter(|_| !process.once.is_task())?;
+            Some((port, Site::from(Subject::Process(ProcessReference { app: app.id.clone(), process: name.clone() })).key("port")))
+        })
+    });
+    let ported = repeated(ported, |port| format!("port {port} is stated more than once on this computer"));
+    let processes = document.apps.iter().flat_map(|app| app.processes().filter_map(|(name, process)| resolve_run(app, name, process, Ok(()), Start::Manual).err())).flatten();
+    let proxied = instances.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied) && !formless(instance));
+    let (proxy, unfitted) = proxied.then(|| front(None, core::convert::identity)).transpose().map_or_else(|refused| (None, Some(refused)), |proxy| (proxy.flatten(), None));
+    let mut refused = forms_twice(&Site::from(Subject::Backend), &document.forms);
+    refused.extend(members_twice(&local, &document.local.members));
+    refused.extend(held.into_iter().chain(asked).chain(served).chain(unnamed).chain(unformed).chain(ported).chain(processes).chain(unfitted));
+    instances.extend(proxy);
+    refused.extend(collisions(&instances, &Subject::Local));
+    NEVec::try_from_vec(refused).map_or(Ok(Resources { containers, daemons, instances }), Err)
+}
+
+pub(crate) fn forms_twice(within: &Site, forms: &[Form]) -> Vec<Refusal> {
+    let list = within.key("forms");
+    repeated(forms.iter().enumerate().map(|(index, form)| (form.serves(), list.index(index))), |served| format!("more than one form serves {served}"))
 }
 
 fn resolve_run<A>(app: &App, name: &Name, process: &Process, on: Result<A, Refusal>, start: Start) -> Result<Run<A>, NEVec<Refusal>> {

@@ -7,7 +7,7 @@ use zirbana::names::{Domain, Name};
 use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Label, Project};
-use zirbana_placement::catalog::postgres::POOLER;
+use zirbana_placement::postgres::POOLER;
 use zirbana_state::environment::Snapshot;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 

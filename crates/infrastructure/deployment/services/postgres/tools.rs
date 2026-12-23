@@ -11,7 +11,7 @@ use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::temporary::Temporary;
 use zirbana_docker::{Docker, DockerError, Project};
-use zirbana_placement::catalog::postgres::PORT;
+use zirbana_placement::postgres::PORT;
 use zirbana_postgres::tools::{ToolSession, Tools};
 
 use crate::DriverError;

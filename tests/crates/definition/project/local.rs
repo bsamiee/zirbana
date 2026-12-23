@@ -16,7 +16,7 @@ use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project};
 use zirbana::quantities::Size;
 use zirbana::reference::Id;
-use zirbana::service::self_hosted::SelfHosted;
+use zirbana::service::SelfHosted;
 use zirbana_project_tests::{assert_refused, checked, decode};
 
 use crate::assert_refused_at;

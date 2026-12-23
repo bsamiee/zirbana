@@ -141,7 +141,7 @@ impl cargo::Projects {
             Some(Base::Node(package)) => return typescript::discover(&root.join(package.folder.as_path()), root).await,
             Some(Base::Python(package)) => python::locate(&root.join(package.folder.as_path())).await?.map(|path| GeneratedFile { path, target: Target::Python }),
             Some(Base::Rust(krate)) => self.locate(&root.join(krate.folder.as_path()), krate.bin.as_deref(), toolchain).await?.map(|path| GeneratedFile { path, target: Target::Rust }),
-            Some(Base::Dotnet(project)) => dotnet::locate(&root.join(project.project.as_path()), toolchain).await?,
+            Some(Base::Dotnet(project)) => dotnet::locate(&root.join(project.folder.as_path()), toolchain).await?,
             None => match source {
                 Source::Files(Files { folder, from: None }) => Some(GeneratedFile { path: root.join(folder.as_path()).join("zirbana/resources.js"), target: Target::JavaScript }),
                 _ => None,

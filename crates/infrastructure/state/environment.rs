@@ -17,16 +17,19 @@ use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 
-use crate::bucket::{Lock, StateKey, Store};
+use crate::bucket::{Lock, Store};
+use crate::encryption::StateKey;
 use crate::errors::{StateFailure, StateLocation, released};
 use crate::file::{FileLock, archived, decode, encode, files, observed_holder, read_state};
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget, Revision};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const UNMATCHED: &str = "requires a matching pending deployment";
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [SNAPSHOTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,7 +154,7 @@ impl<Contents: Serialize> Snapshot<Contents> {
     }
 }
 
-// --- [STORE] ---------------------------------------------------------------------------
+// --- [STORES]
 
 #[derive(Debug, Clone)]
 pub enum ClaimStore {
@@ -239,11 +242,7 @@ impl ClaimStore {
     }
 }
 
-fn unread(at: StateLocation, reason: String) -> StateFailure { StateFailure::Unread { at, source: reason.into() } }
-
-fn paths(store: &Path, backend: &Name, environment: &Name) -> [PathBuf; 2] { files(&store.join(format!("{backend}/{}", Kind::Environment)), environment) }
-
-// --- [CLAIM] ---------------------------------------------------------------------------
+// --- [CLAIMS]
 
 #[derive(Debug)]
 #[must_use]
@@ -386,3 +385,9 @@ impl<Contents: Clone + DeserializeOwned + Default + Serialize> Claim<'_, Content
         released(outcome, self.release().await, combine)
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn unread(at: StateLocation, reason: String) -> StateFailure { StateFailure::Unread { at, source: reason.into() } }
+
+fn paths(store: &Path, backend: &Name, environment: &Name) -> [PathBuf; 2] { files(&store.join(format!("{backend}/{}", Kind::Environment)), environment) }

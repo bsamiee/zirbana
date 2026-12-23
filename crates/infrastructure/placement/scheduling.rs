@@ -22,7 +22,7 @@ use crate::errors::{PlacementConflict, conflicts, refused, service};
 use crate::network::Routes;
 use crate::placement::{Candidates, Placement, Replicas};
 use crate::resources::{Resources, Run};
-use crate::services::{Hosting, Instance, Placed, collisions, front};
+use crate::services::{Hosting, Instance, InstancePlacement, collisions, front};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -37,14 +37,14 @@ pub use evidence::{Compute, Evidence, FailureDomain, Limits, Price, Quota, Resou
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Prerequisite {
-    pub workload: Workload,
-    pub target: Workload,
-    pub connectivity: Connectivity,
+struct Prerequisite {
+    workload: Workload,
+    target: Workload,
+    connectivity: Connectivity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Connectivity {
+enum Connectivity {
     Colocated,
     PrivateRoute,
 }
@@ -80,8 +80,6 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    pub fn prerequisites(&self) -> impl Iterator<Item = &Prerequisite> { self.dependencies.iter() }
-
     pub fn eligibility(&self, workload: &Workload) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, Result<RangeInclusive<usize>, PlacementConflict>)> {
         let model = self.model();
         let component = self.requests.keys().collect();
@@ -127,7 +125,7 @@ impl Schedule {
                     Hosting::Provider(form) => Hosting::Provider(form),
                     Hosting::Machine { member, .. } => Hosting::Machine { member, on: machine(Workload::Instance(name))? },
                 };
-                Ok(Instance { placed: Placed { form, ..instance.placed }, ..instance })
+                Ok(Instance { placed: InstancePlacement { form, ..instance.placed }, ..instance })
             })
             .collect::<Result<Vec<_>, PlanError>>()?;
         let storage_hosts = instances
@@ -178,7 +176,7 @@ impl Placement<Candidates, Candidates> {
         let candidates = requests.values().filter(|request| request.proxy).flat_map(|request| request.machines.keys()).collect::<BTreeSet<_>>();
         let names = self.resources.instances.iter().map(Instance::name).collect::<BTreeSet<_>>();
         let proxies = candidates.into_iter().filter_map(|id| {
-            let template = front(Some(id.name()), |member| Placed { form: Hosting::Machine { member, on: id.clone() }, major: None, r#move: None }).transpose()?;
+            let template = front(Some(id.name()), |member| InstancePlacement { form: Hosting::Machine { member, on: id.clone() }, major: None, r#move: None }).transpose()?;
             Some(template.and_then(|instance| {
                 let name = instance.name();
                 (!names.contains(name)).ok_or_else(|| Site::from(service(name)).refuse(format!("the reverse proxy of `{id}` takes this name")))?;

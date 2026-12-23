@@ -9,7 +9,7 @@ use secrecy::{ExposeSecret, SecretSlice, SecretString};
 
 use crate::errors::StateFailure;
 
-// --- [IDENTITIES] ----------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 enum Identity {
@@ -65,7 +65,7 @@ impl StateKey {
         }
     }
 
-    pub(super) fn seal(&self, bytes: &[u8]) -> io::Result<Arc<[u8]>> {
+    pub(crate) fn seal(&self, bytes: &[u8]) -> io::Result<Arc<[u8]>> {
         match self.0.first() {
             Identity::Hybrid(key) => age::encrypt(&key.to_public(), bytes),
             Identity::Classic(key) => age::encrypt(&key.to_public(), bytes),
@@ -74,9 +74,9 @@ impl StateKey {
         .map_err(io::Error::other)
     }
 
-    pub(super) fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, DecryptError> { read_all(self.0.as_ref(), sealed) }
+    pub(crate) fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, DecryptError> { read_all(self.0.as_ref(), sealed) }
 
-    pub(super) fn reseal(&self, sealed: &[u8]) -> Result<Option<Arc<[u8]>>, DecryptError> {
+    pub(crate) fn reseal(&self, sealed: &[u8]) -> Result<Option<Arc<[u8]>>, DecryptError> {
         let (primary, fallbacks) = self.0.split_first();
         match opened(slice::from_ref(primary), sealed) {
             Ok(mut stream) => Ok(io::copy(&mut stream, &mut io::sink()).map(|_| None)?),

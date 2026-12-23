@@ -14,6 +14,8 @@ fn backend(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend"
 
 fn production(fields: &str) -> String { backend(&format!(r#""environments":[{{"id":"environment:production",{fields}}}]"#)) }
 
+// --- [TESTS] ---------------------------------------------------------------------------
+
 // --- [REFUSED]
 
 #[rstest]

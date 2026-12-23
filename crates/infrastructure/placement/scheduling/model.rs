@@ -18,7 +18,7 @@ use super::{Connectivity, Prerequisite};
 use crate::PlanError;
 use crate::errors::{PlacementConflict, conflicts};
 use crate::network::Routes;
-use crate::services::{Instance, Placed};
+use crate::services::{Instance, InstancePlacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,7 +67,7 @@ impl Demand {
 
 #[derive(Debug)]
 pub(super) struct Proxy {
-    pub(super) instance: Instance<Placed>,
+    pub(super) instance: Instance<InstancePlacement>,
     pub(super) demand: Demand,
 }
 

@@ -13,19 +13,17 @@ use zirbana::names::Name;
 use zirbana_state::errors::{StateFailure, StateLocation};
 use zirbana_state::file::{files, update};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FULL: &str = r#"{"instances":{"postgres":{"ports":[5432,6432]}}}"#;
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contents {
     instances: BTreeMap<String, Value>,
 }
-
-// --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {

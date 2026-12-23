@@ -17,15 +17,15 @@ use zirbana::resource::bucket::Bucket;
 use zirbana::resource::identity::Identity;
 use zirbana::resource::postgres::{Extension, InvalidSettings, Limits, Postgres, Setting, Structure};
 use zirbana::resource::queue::{Queue, Receive};
-use zirbana::service::self_hosted::SelfHosted;
-use zirbana::service::{Form, Move, On, Serve, Served, ServiceKind, Thing};
+use zirbana::service::{Form, Move, On, SelfHosted, Serve, ServiceKind, Thing};
 
-use crate::catalog::postgres::installation::Installation;
-use crate::catalog::postgres::{MAX_IDENTIFIER_LENGTH, POOLER};
 use crate::catalog::{Member, engines, interface, requirements};
 use crate::placement::{Candidates, landed_on};
+use crate::postgres::{Installation, MAX_IDENTIFIER_LENGTH, POOLER};
 
-// --- [INSTANCES] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [INSTANCES]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance<P = Member> {
@@ -80,7 +80,7 @@ impl<P> Instance<P> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Placed<Machine = Id<{ Kind::Machine }>> {
+pub struct InstancePlacement<Machine = Id<{ Kind::Machine }>> {
     pub form: Hosting<Machine>,
     pub major: Option<NonZero<u16>>,
     pub r#move: Option<Move>,
@@ -108,7 +108,7 @@ impl InstanceForm for Member {
     fn shares_host(&self, _other: &Self) -> bool { true }
 }
 
-impl<Machine: Eq> InstanceForm for Placed<Machine> {
+impl<Machine: Eq> InstanceForm for InstancePlacement<Machine> {
     fn member(&self) -> Option<Member> {
         match self.form {
             Hosting::Machine { member, .. } => Some(member),
@@ -127,7 +127,7 @@ impl<Machine: Eq> InstanceForm for Placed<Machine> {
 }
 
 impl<P: InstanceForm> Instance<P> {
-    pub fn postgres_installation(&self) -> Result<Option<Installation>, InvalidSettings> {
+    pub(crate) fn postgres_installation(&self) -> Result<Option<Installation>, InvalidSettings> {
         (self.placed.member() == Some(Member::Postgres))
             .then(|| {
                 Installation::requested(self.shares.iter().filter_map(|share| match &share.kind {
@@ -139,194 +139,14 @@ impl<P: InstanceForm> Instance<P> {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn pooler(category: ServiceKind, name: &str) -> Option<String> { (category == ServiceKind::RelationalDatabase).then(|| format!("{name}-{POOLER}")) }
-
-fn derived(category: ServiceKind, owner: Option<&Owner>) -> Result<Name, InvalidValue> {
-    let service = crate::catalog::instance(category);
-    let Some(owner) = owner else { return Ok(service) };
-    let claim = match owner {
-        Owner::App { app, key } => format!("app-{}-{}", app.name(), key.as_ref().to_ascii_lowercase()),
-        Owner::Backend { name } => format!("shared-{name}"),
-    };
-    Name::derived(&service, &claim, (category == ServiceKind::RelationalDatabase).then_some(POOLER))
-}
-
-pub(crate) fn collisions<P: InstanceForm>(instances: &[Instance<P>], within: &Subject) -> Vec<Refusal> {
-    let claims = instances.iter().flat_map(|instance| {
-        let name = instance.name();
-        let pooled = pooler(instance.category, name.as_ref()).filter(|_| instance.placed.member().is_some());
-        iter::once((name.to_string(), instance.site(within))).chain(pooled.map(|unit| (unit, instance.site(within))))
-    });
-    let shares = instances.iter().flat_map(|instance| {
-        let namespace = match instance.placed.provider().filter(|_| instance.category == ServiceKind::ObjectStorage) {
-            Some(Form::AwsObjectStorage(_)) => "Amazon S3".to_owned(),
-            Some(Form::DigitaloceanSpaces(spaces)) => format!("DigitalOcean Spaces in {}", spaces.region),
-            Some(form) => form.to_string(),
-            None => format!("`{}`", instance.name()),
-        };
-        instance.shares.iter().map(move |share| ((namespace.clone(), &share.spelling), Site::from(Subject::Owner(share.owner.clone()))))
-    });
-    let names = repeated(claims, |name| format!("another instance is named `{name}`"));
-    let long = instances.iter().filter(|instance| instance.placed.member().is_some()).filter_map(|instance| {
-        let invalid = Name::try_new(pooler(instance.category, instance.name().as_ref())?).err()?;
-        Some(instance.site(within).refuse(invalid.to_string()))
-    });
-    long.chain(names).chain(repeated(shares, |(namespace, spelling)| format!("another resource is named `{spelling}` at {namespace}"))).collect()
-}
-
-#[must_use]
-pub fn form<'scope>(document: &'scope Document, environment: &'scope Environment, served: Served) -> Option<&'scope Form> {
-    iter::chain(&environment.forms, &document.forms).find(|form| form.serves() == served)
-}
-
-pub(crate) fn front<P>(machine: Option<&Name>, placed: impl FnOnce(Member) -> P) -> Result<Option<Instance<P>>, Refusal> {
-    interface(ServiceKind::ReverseProxy)
-        .instance
-        .map(|(category, member)| {
-            let base = crate::catalog::instance(category);
-            let name = machine.map_or_else(|| Ok(base.clone()), |machine| Name::derived(&base, machine.as_ref(), None))?;
-            Ok(Instance { identity: InstanceIdentity::Derived(name), category, shares: Vec::new(), placed: placed(member) })
-        })
-        .transpose()
-}
-
-pub(crate) fn members_twice(within: &Site, members: &[SelfHosted]) -> Vec<Refusal> {
-    let list = within.key("members");
-    let kinds = members.iter().enumerate().flat_map(|(index, &member)| engines(member).map(move |(kind, _)| (kind, index)));
-    repeated(kinds.map(|(kind, index)| (kind, list.index(index))), |kind| format!("more than one member serves {kind}"))
-}
-
-pub(crate) struct Landed<'environment> {
+pub(crate) struct InstanceDemand<'environment> {
     pub(crate) engine: (ServiceKind, Member),
     pub(crate) origin: ServiceKind,
     pub(crate) stated: Option<&'environment zirbana::service::Instance>,
     pub(crate) shares: Vec<Share>,
 }
 
-pub(crate) fn landed<'environment>(
-    shares: &BTreeSet<(ServiceKind, Share)>,
-    members: &[SelfHosted],
-    written: &'environment [zirbana::service::Instance],
-    within: &Site,
-) -> (Vec<Landed<'environment>>, Vec<Refusal>) {
-    let engine = |origin: ServiceKind| {
-        let served = interface(origin).instance?.0;
-        members.iter().copied().flat_map(engines).find(|(kind, _)| *kind == served).or_else(|| interface(served).instance)
-    };
-    let list = within.key("instances");
-    let written = written.iter().enumerate().map(|(index, instance)| (ServiceKind::from(instance.part), instance, list.index(index).key("serves"))).collect_vec();
-    let sole = grouped::<_, _, Vec<_>>(written.iter().filter(|(_, instance, _)| instance.serves.is_none()).map(|(origin, instance, at)| (*origin, [(*instance, at)])));
-    let second = sole
-        .values()
-        .flat_map(|held| held.iter().skip(1))
-        .map(|(instance, at)| (*at).clone().refuse(format!("`{}` is another {} instance, and must state what it serves", instance.id, instance.part)));
-    let named = |origin, share: &Share| {
-        let queue = share.kind.homed().find_map(|(queue, _)| match queue {
-            Owner::Backend { name } => Some(name.clone()),
-            Owner::App { .. } => None,
-        });
-        queue.filter(|_| origin == ServiceKind::Queue)
-    };
-    let queues = shares.iter().filter_map(|(origin, share)| named(*origin, share)).collect::<BTreeSet<_>>();
-    let homed = written.iter().filter_map(|(origin, instance, at)| {
-        let misplaced = |serve: &&Serve| matches!(serve, Serve::Queue(name) if *origin != ServiceKind::RelationalDatabase || !queues.contains(name));
-        instance.serves.iter().flatten().any(|serve| misplaced(&serve)).then(|| at.clone().refuse("a queue sits in its receiving app's own database"))
-    });
-    let refused = second.chain(homed).collect_vec();
-    let choices = |origin: ServiceKind, share: &Share| {
-        let serving =
-            |kind: ServiceKind, wanted: &Serve| written.iter().filter(move |(part, ..)| *part == kind).filter(|(_, instance, _)| instance.serves.iter().flatten().contains(wanted)).collect_vec();
-        let app = match &share.owner {
-            Owner::App { app, .. } => Some(Serve::App(app.clone())),
-            Owner::Backend { .. } => None,
-        };
-        let own = app.as_ref().map_or_default(|app| serving(origin, app));
-        let relational = matches!(origin, ServiceKind::Stream | ServiceKind::Queue) && own.is_empty();
-        let own = if relational { app.as_ref().map_or_default(|app| serving(ServiceKind::RelationalDatabase, app)) } else { own };
-        let queue = named(origin, share).map_or_default(|name| serving(ServiceKind::RelationalDatabase, &Serve::Queue(name)));
-        iter::chain(own, queue).unique_by(|(_, instance, _)| instance.id.name()).collect_vec()
-    };
-    let (selected, faults): (Vec<_>, Vec<_>) = shares
-        .iter()
-        .filter_map(|(origin, share)| {
-            let physical = engine(*origin)?;
-            let first = |kind| sole.get(kind).and_then(|held| held.first()).map(|(instance, _)| *instance);
-            Some(match choices(*origin, share).as_slice() {
-                [] => Ok((physical, *origin, first(origin).or_else(|| first(&physical.0)), share.clone())),
-                [(_, only, _)] => Ok((physical, *origin, Some(*only), share.clone())),
-                several =>
-                    Err(Refusal { related: several.iter().map(|(_, _, at)| at.clone()).collect(), ..Site::from(Subject::Owner(share.owner.clone())).refuse("more than one instance serves it") }),
-            })
-        })
-        .partition_result();
-    let (attached, independent): (Vec<_>, Vec<_>) = selected.into_iter().partition(|(_, _, stated, _)| stated.is_some());
-    let mut groups = grouped::<_, _, Vec<_>>(attached.into_iter().filter_map(|(_, _, stated, share)| Some((&stated?.id, [share]))));
-    let explicit =
-        written.iter().filter_map(|(origin, instance, _)| Some(Landed { engine: engine(*origin)?, origin: *origin, stated: Some(*instance), shares: groups.remove(&instance.id).unwrap_or_default() }));
-    let independent = independent.into_iter().map(|(physical, origin, stated, share)| Landed { engine: physical, origin, stated, shares: vec![share] });
-    let placed = independent.chain(explicit).sorted_by_key(|landed| (landed.engine, landed.stated.map(|instance| &instance.id))).collect();
-    (placed, refused.into_iter().chain(faults).collect())
-}
-
-pub(crate) fn instances(document: &Document, environment: &Environment, requested: &BTreeSet<(ServiceKind, Share)>) -> (Vec<Instance<Placed<Candidates>>>, Vec<Refusal>) {
-    let root = Site::from(&environment.id);
-    let stated_form = |category: ServiceKind| form(document, environment, Served::Kind(category));
-    let (found, served) = landed(requested, &environment.members, &environment.instances, &root);
-    let rows = root.key("place");
-    let placed_on = |matches: &dyn Fn(&Thing) -> bool| environment.place.iter().enumerate().filter(|(_, row)| matches(&row.thing)).map(|(index, row)| (rows.index(index), row)).collect_vec();
-    let placed = found.into_iter().map(|Landed { engine: (category, member), origin, stated, shares }| {
-        let subject = stated.map_or_else(|| shares.first().map_or_else(|| root.subject.clone(), |share| Subject::Owner(share.owner.clone())), |instance| Subject::from(&instance.id));
-        let at = Site::from(subject.clone());
-        let part = |kind: ServiceKind| placed_on(&|thing| matches!(thing, Thing::Part(part) if ServiceKind::from(*part) == kind));
-        let own = part(origin);
-        let general = if own.is_empty() && matches!(origin, ServiceKind::Stream | ServiceKind::Queue) { part(category) } else { own };
-        let specific = stated.map_or_default(|instance| placed_on(&|thing| *thing == Thing::Instance(instance.id.clone())));
-        let general = if stated.is_none_or(|instance| instance.serves.is_none()) { general } else { Vec::new() };
-        let row = match iter::chain(&specific, &general).collect_vec().as_slice() {
-            [] => None,
-            [row] => Some(*row),
-            [(first, _), rest @ ..] => {
-                let related = rest.iter().map(|(site, _)| site.clone()).collect();
-                return (None, Err(vec![Refusal { related, ..first.clone().refuse(format!("{subject} is placed more than once")) }]));
-            }
-        };
-        let hosted = match row.map(|(_, row)| &row.on) {
-            Some(Some(On::Form(form))) => Some(form),
-            Some(Some(On::Machines(_))) => None,
-            Some(None) | None => stated_form(category),
-        };
-        let (major, r#move) = stated.map_or((None, None), |instance| (instance.major, instance.r#move));
-        let unknown = major.filter(|&major| hosted.is_none() && major != crate::catalog::major(member)).map(|major| at.key("major").refuse(format!("the engine runs no {member} {major}")));
-        let formless = (hosted.is_none() && requirements(category, member).is_none()).then(|| at.clone().refuse(format!("the engine runs no {member} on a machine")));
-        let copies = row.filter(|(_, row)| hosted.is_some() && row.replicas.is_some_and(|count| count.get() > 1)).map(|(site, _)| site.key("replicas").refuse("a hosted service keeps its own copies"));
-        let landing = match hosted {
-            Some(form) => Ok(Hosting::Provider(form.clone())),
-            None => landed_on(environment, &subject, row.map(|(site, row)| (site, row.on.as_ref(), row.replicas)), 1).map(|on| Hosting::Machine { member, on }),
-        };
-        let instance = landing.and_then(|form| Instance::new(stated.map(|instance| instance.id.clone()), category, shares, Placed { form, major, r#move }));
-        let refused = [unknown, formless, copies].into_iter().flatten().collect_vec();
-        let outcome = match instance {
-            Ok(instance) if refused.is_empty() => Ok(instance),
-            Ok(_) => Err(refused),
-            Err(refusal) => Err(iter::chain(refused, [refusal]).collect()),
-        };
-        (hosted.is_none().then_some((category, member)), outcome)
-    });
-    let (engines_used, outcomes): (Vec<_>, Vec<_>) = placed.unzip();
-    let (instances, placing): (Vec<_>, Vec<_>) = outcomes.into_iter().partition_result();
-    let list = root.key("members");
-    let dropped = environment.members.iter().enumerate().filter(|(_, member)| !engines(**member).any(|engine| engines_used.contains(&Some(engine)))).filter_map(|(index, member)| {
-        let hosted = |kind| instances.iter().filter(|instance| instance.category == kind).find_map(|instance| instance.placed.provider()).or_else(|| stated_form(kind));
-        let form = engines(*member).find_map(|(kind, _)| hosted(kind))?;
-        Some(list.index(index).refuse(format!("{form} serves in its place")))
-    });
-    let refused = served.into_iter().chain(placing.into_iter().flatten()).chain(dropped).collect();
-    (instances, refused)
-}
-
-// --- [SHARES] --------------------------------------------------------------------------
+// --- [SHARES]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Share {
@@ -392,7 +212,199 @@ pub enum Home {
     There(Id<{ Kind::App }>),
 }
 
+struct Posting<'app> {
+    app: &'app App,
+    category: ServiceKind,
+    request: Owner,
+    database: Option<Owner>,
+    kept: Option<(Duration, Option<NonZero<u32>>)>,
+    replicas: usize,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [INSTANCES]
+
+fn pooler(category: ServiceKind, name: &str) -> Option<String> { (category == ServiceKind::RelationalDatabase).then(|| format!("{name}-{POOLER}")) }
+
+fn derived(category: ServiceKind, owner: Option<&Owner>) -> Result<Name, InvalidValue> {
+    let service = crate::catalog::instance(category);
+    let Some(owner) = owner else { return Ok(service) };
+    let claim = match owner {
+        Owner::App { app, key } => format!("app-{}-{}", app.name(), key.as_ref().to_ascii_lowercase()),
+        Owner::Backend { name } => format!("shared-{name}"),
+    };
+    Name::derived(&service, &claim, (category == ServiceKind::RelationalDatabase).then_some(POOLER))
+}
+
+pub(crate) fn collisions<P: InstanceForm>(instances: &[Instance<P>], within: &Subject) -> Vec<Refusal> {
+    let claims = instances.iter().flat_map(|instance| {
+        let name = instance.name();
+        let pooled = pooler(instance.category, name.as_ref()).filter(|_| instance.placed.member().is_some());
+        iter::once((name.to_string(), instance.site(within))).chain(pooled.map(|unit| (unit, instance.site(within))))
+    });
+    let shares = instances.iter().flat_map(|instance| {
+        let namespace = match instance.placed.provider().filter(|_| instance.category == ServiceKind::ObjectStorage) {
+            Some(Form::AwsObjectStorage(_)) => "Amazon S3".to_owned(),
+            Some(Form::DigitaloceanSpaces(spaces)) => format!("DigitalOcean Spaces in {}", spaces.region),
+            Some(form) => form.to_string(),
+            None => format!("`{}`", instance.name()),
+        };
+        instance.shares.iter().map(move |share| ((namespace.clone(), &share.spelling), Site::from(Subject::Owner(share.owner.clone()))))
+    });
+    let names = repeated(claims, |name| format!("another instance is named `{name}`"));
+    let long = instances.iter().filter(|instance| instance.placed.member().is_some()).filter_map(|instance| {
+        let invalid = Name::try_new(pooler(instance.category, instance.name().as_ref())?).err()?;
+        Some(instance.site(within).refuse(invalid.to_string()))
+    });
+    long.chain(names).chain(repeated(shares, |(namespace, spelling)| format!("another resource is named `{spelling}` at {namespace}"))).collect()
+}
+
+#[must_use]
+pub fn form<'scope>(document: &'scope Document, environment: &'scope Environment, category: ServiceKind) -> Option<&'scope Form> {
+    iter::chain(&environment.forms, &document.forms).find(|form| form.serves() == category)
+}
+
+pub(crate) fn front<P>(machine: Option<&Name>, placed: impl FnOnce(Member) -> P) -> Result<Option<Instance<P>>, Refusal> {
+    interface(ServiceKind::ReverseProxy)
+        .instance
+        .map(|(category, member)| {
+            let base = crate::catalog::instance(category);
+            let name = machine.map_or_else(|| Ok(base.clone()), |machine| Name::derived(&base, machine.as_ref(), None))?;
+            Ok(Instance { identity: InstanceIdentity::Derived(name), category, shares: Vec::new(), placed: placed(member) })
+        })
+        .transpose()
+}
+
+pub(crate) fn members_twice(within: &Site, members: &[SelfHosted]) -> Vec<Refusal> {
+    let list = within.key("members");
+    let kinds = members.iter().enumerate().flat_map(|(index, &member)| engines(member).map(move |(kind, _)| (kind, index)));
+    repeated(kinds.map(|(kind, index)| (kind, list.index(index))), |kind| format!("more than one member serves {kind}"))
+}
+
+pub(crate) fn landed<'environment>(
+    shares: &BTreeSet<(ServiceKind, Share)>,
+    members: &[SelfHosted],
+    written: &'environment [zirbana::service::Instance],
+    within: &Site,
+) -> (Vec<InstanceDemand<'environment>>, Vec<Refusal>) {
+    let engine = |origin: ServiceKind| {
+        let served = interface(origin).instance?.0;
+        members.iter().copied().flat_map(engines).find(|(kind, _)| *kind == served).or_else(|| interface(served).instance)
+    };
+    let list = within.key("instances");
+    let written = written.iter().enumerate().map(|(index, instance)| (ServiceKind::from(instance.part), instance, list.index(index).key("serves"))).collect_vec();
+    let sole = grouped::<_, _, Vec<_>>(written.iter().filter(|(_, instance, _)| instance.serves.is_none()).map(|(origin, instance, at)| (*origin, [(*instance, at)])));
+    let second = sole
+        .values()
+        .flat_map(|held| held.iter().skip(1))
+        .map(|(instance, at)| (*at).clone().refuse(format!("`{}` is another {} instance, and must state what it serves", instance.id, instance.part)));
+    let named = |origin, share: &Share| {
+        let queue = share.kind.homed().find_map(|(queue, _)| match queue {
+            Owner::Backend { name } => Some(name.clone()),
+            Owner::App { .. } => None,
+        });
+        queue.filter(|_| origin == ServiceKind::Queue)
+    };
+    let queues = shares.iter().filter_map(|(origin, share)| named(*origin, share)).collect::<BTreeSet<_>>();
+    let homed = written.iter().filter_map(|(origin, instance, at)| {
+        let misplaced = |serve: &&Serve| matches!(serve, Serve::Queue(name) if *origin != ServiceKind::RelationalDatabase || !queues.contains(name));
+        instance.serves.iter().flatten().any(|serve| misplaced(&serve)).then(|| at.clone().refuse("a queue sits in its receiving app's own database"))
+    });
+    let refused = second.chain(homed).collect_vec();
+    let choices = |origin: ServiceKind, share: &Share| {
+        let serving =
+            |kind: ServiceKind, wanted: &Serve| written.iter().filter(move |(part, ..)| *part == kind).filter(|(_, instance, _)| instance.serves.iter().flatten().contains(wanted)).collect_vec();
+        let app = match &share.owner {
+            Owner::App { app, .. } => Some(Serve::App(app.clone())),
+            Owner::Backend { .. } => None,
+        };
+        let own = app.as_ref().map_or_default(|app| serving(origin, app));
+        let relational = matches!(origin, ServiceKind::Stream | ServiceKind::Queue) && own.is_empty();
+        let own = if relational { app.as_ref().map_or_default(|app| serving(ServiceKind::RelationalDatabase, app)) } else { own };
+        let queue = named(origin, share).map_or_default(|name| serving(ServiceKind::RelationalDatabase, &Serve::Queue(name)));
+        iter::chain(own, queue).unique_by(|(_, instance, _)| instance.id.name()).collect_vec()
+    };
+    let (selected, faults): (Vec<_>, Vec<_>) = shares
+        .iter()
+        .filter_map(|(origin, share)| {
+            let physical = engine(*origin)?;
+            let first = |kind| sole.get(kind).and_then(|held| held.first()).map(|(instance, _)| *instance);
+            Some(match choices(*origin, share).as_slice() {
+                [] => Ok((physical, *origin, first(origin).or_else(|| first(&physical.0)), share.clone())),
+                [(_, only, _)] => Ok((physical, *origin, Some(*only), share.clone())),
+                several =>
+                    Err(Refusal { related: several.iter().map(|(_, _, at)| at.clone()).collect(), ..Site::from(Subject::Owner(share.owner.clone())).refuse("more than one instance serves it") }),
+            })
+        })
+        .partition_result();
+    let (attached, independent): (Vec<_>, Vec<_>) = selected.into_iter().partition(|(_, _, stated, _)| stated.is_some());
+    let mut groups = grouped::<_, _, Vec<_>>(attached.into_iter().filter_map(|(_, _, stated, share)| Some((&stated?.id, [share]))));
+    let explicit = written
+        .iter()
+        .filter_map(|(origin, instance, _)| Some(InstanceDemand { engine: engine(*origin)?, origin: *origin, stated: Some(*instance), shares: groups.remove(&instance.id).unwrap_or_default() }));
+    let independent = independent.into_iter().map(|(physical, origin, stated, share)| InstanceDemand { engine: physical, origin, stated, shares: vec![share] });
+    let placed = independent.chain(explicit).sorted_by_key(|landed| (landed.engine, landed.stated.map(|instance| &instance.id))).collect();
+    (placed, refused.into_iter().chain(faults).collect())
+}
+
+pub(crate) fn instances(document: &Document, environment: &Environment, requested: &BTreeSet<(ServiceKind, Share)>) -> (Vec<Instance<InstancePlacement<Candidates>>>, Vec<Refusal>) {
+    let root = Site::from(&environment.id);
+    let stated_form = |category: ServiceKind| form(document, environment, category);
+    let (found, served) = landed(requested, &environment.members, &environment.instances, &root);
+    let rows = root.key("place");
+    let placed_on = |matches: &dyn Fn(&Thing) -> bool| environment.place.iter().enumerate().filter(|(_, row)| matches(&row.thing)).map(|(index, row)| (rows.index(index), row)).collect_vec();
+    let placed = found.into_iter().map(|InstanceDemand { engine: (category, member), origin, stated, shares }| {
+        let subject = stated.map_or_else(|| shares.first().map_or_else(|| root.subject.clone(), |share| Subject::Owner(share.owner.clone())), |instance| Subject::from(&instance.id));
+        let at = Site::from(subject.clone());
+        let part = |kind: ServiceKind| placed_on(&|thing| matches!(thing, Thing::Part(part) if ServiceKind::from(*part) == kind));
+        let own = part(origin);
+        let general = if own.is_empty() && matches!(origin, ServiceKind::Stream | ServiceKind::Queue) { part(category) } else { own };
+        let specific = stated.map_or_default(|instance| placed_on(&|thing| *thing == Thing::Instance(instance.id.clone())));
+        let general = if stated.is_none_or(|instance| instance.serves.is_none()) { general } else { Vec::new() };
+        let row = match iter::chain(&specific, &general).collect_vec().as_slice() {
+            [] => None,
+            [row] => Some(*row),
+            [(first, _), rest @ ..] => {
+                let related = rest.iter().map(|(site, _)| site.clone()).collect();
+                return (None, Err(vec![Refusal { related, ..first.clone().refuse(format!("{subject} is placed more than once")) }]));
+            }
+        };
+        let hosted = match row.map(|(_, row)| &row.on) {
+            Some(Some(On::Form(form))) => Some(form),
+            Some(Some(On::Machines(_))) => None,
+            Some(None) | None => stated_form(category),
+        };
+        let (major, r#move) = stated.map_or((None, None), |instance| (instance.major, instance.r#move));
+        let unknown = major.filter(|&major| hosted.is_none() && major != crate::catalog::major(member)).map(|major| at.key("major").refuse(format!("the engine runs no {member} {major}")));
+        let formless = (hosted.is_none() && requirements(category, member).is_none()).then(|| at.clone().refuse(format!("the engine runs no {member} on a machine")));
+        let copies = row.filter(|(_, row)| hosted.is_some() && row.replicas.is_some_and(|count| count.get() > 1)).map(|(site, _)| site.key("replicas").refuse("a hosted service keeps its own copies"));
+        let landing = match hosted {
+            Some(form) => Ok(Hosting::Provider(form.clone())),
+            None => landed_on(environment, &subject, row.map(|(site, row)| (site, row.on.as_ref(), row.replicas)), 1).map(|on| Hosting::Machine { member, on }),
+        };
+        let instance = landing.and_then(|form| Instance::new(stated.map(|instance| instance.id.clone()), category, shares, InstancePlacement { form, major, r#move }));
+        let refused = [unknown, formless, copies].into_iter().flatten().collect_vec();
+        let outcome = match instance {
+            Ok(instance) if refused.is_empty() => Ok(instance),
+            Ok(_) => Err(refused),
+            Err(refusal) => Err(iter::chain(refused, [refusal]).collect()),
+        };
+        (hosted.is_none().then_some((category, member)), outcome)
+    });
+    let (engines_used, outcomes): (Vec<_>, Vec<_>) = placed.unzip();
+    let (instances, placing): (Vec<_>, Vec<_>) = outcomes.into_iter().partition_result();
+    let list = root.key("members");
+    let dropped = environment.members.iter().enumerate().filter(|(_, member)| !engines(**member).any(|engine| engines_used.contains(&Some(engine)))).filter_map(|(index, member)| {
+        let hosted = |kind| instances.iter().filter(|instance| instance.category == kind).find_map(|instance| instance.placed.provider()).or_else(|| stated_form(kind));
+        let form = engines(*member).find_map(|(kind, _)| hosted(kind))?;
+        Some(list.index(index).refuse(format!("{form} serves in its place")))
+    });
+    let refused = served.into_iter().chain(placing.into_iter().flatten()).chain(dropped).collect();
+    (instances, refused)
+}
+
+// --- [SHARES]
 
 #[must_use]
 pub fn spelled(owner: &Owner, category: ServiceKind) -> String {
@@ -412,15 +424,6 @@ pub(crate) fn connection_copies<'run>(runs: impl IntoIterator<Item = (&'run Once
         Once::Release | Once::Seed { .. } => (continuous, tasks || copies > 0),
     });
     continuous.saturating_add(usize::from(tasks))
-}
-
-struct Posting<'app> {
-    app: &'app App,
-    category: ServiceKind,
-    request: Owner,
-    database: Option<Owner>,
-    kept: Option<(Duration, Option<NonZero<u32>>)>,
-    replicas: usize,
 }
 
 pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject, weight: impl Fn(&App) -> usize) -> (BTreeSet<(ServiceKind, Share)>, Vec<Refusal>) {

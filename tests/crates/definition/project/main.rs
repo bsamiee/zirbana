@@ -125,7 +125,7 @@ fn schema_preserves_app_local_references_for_declaration_hosts() {
     let roles = [
         ("/properties/schema/x-builder", json!("version")),
         ("/$defs/App/properties/processes/x-builder", json!({"attach":"ProcessReference"})),
-        ("/$defs/SeedTarget/properties/database/x-builder", need.clone()),
+        ("/$defs/Once/oneOf/1/oneOf/0/properties/seed/properties/database/x-builder", need.clone()),
         ("/$defs/Stream/properties/from/x-builder", need),
     ];
     assert_eq!(roles.iter().map(|(path, _)| (path, shape.pointer(path))).collect::<Vec<_>>(), roles.iter().map(|(path, role)| (path, Some(role))).collect::<Vec<_>>());

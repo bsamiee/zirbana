@@ -24,7 +24,9 @@ fn document(apps: impl IntoIterator<Item = String>) -> String { format!(r#"{{"sc
 
 fn of(app: &str, key: &str) -> Result<Owner, InvalidValue> { Ok(Owner::App { app: format!("app:{app}").parse()?, key: key.parse()? }) }
 
-// --- [HOMES] ---------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [HOMES]
 
 #[test]
 fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(), Failure> {
@@ -190,7 +192,7 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
     Some("services/billing/db/schema"),
     &[SchemaRisk::AlterColumnType]
 )]
-#[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#, r#","structure":"./sql""#, vec![], Some("apps/api/sql"), &[])]
+#[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"folder":"./apps/api/Api.csproj"}}"#, r#","structure":"./sql""#, vec![], Some("apps/api/sql"), &[])]
 #[case::image_from_the_definitions_folder(
     r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,
     r#","structure":"./db/legacy""#,

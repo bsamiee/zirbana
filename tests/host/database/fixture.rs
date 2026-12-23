@@ -22,7 +22,7 @@ use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
 use zirbana_docker::{Docker, Label};
 use zirbana_leases::Client;
-use zirbana_placement::catalog::postgres::{EngineRole, POOLER, engine_role};
+use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 
 use super::server::sqlstate;
 use crate::support::cleanup::Cleanup;

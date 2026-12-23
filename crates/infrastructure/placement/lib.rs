@@ -6,6 +6,7 @@ pub mod errors;
 mod keep;
 pub mod network;
 pub mod placement;
+pub mod postgres;
 pub mod resources;
 pub mod scheduling;
 pub mod services;

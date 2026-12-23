@@ -17,15 +17,11 @@ use crate::decoding::{ExternallyTagged, Tagged};
 use crate::environment::Environment;
 use crate::errors::{Refusal, Site, listed, repeated};
 use crate::names::{Name, VariableName};
-use crate::provider::{aws, azure, digitalocean, google};
+use crate::provider::{ObjectStorage, aws, azure, digitalocean, google};
 use crate::reference::{Id, Kind, ProcessReference};
 use crate::resource::queue::Named;
 use crate::resource::{Request, shared};
 use crate::schema::{Annotation, builder};
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-pub mod self_hosted;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,6 +39,7 @@ pub enum ServiceKind {
     Identity,
     ReverseProxy,
     Process,
+    SecretStore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, derive_more::Display)]
@@ -70,7 +67,7 @@ impl ServiceKind {
     pub const fn server(self) -> Self {
         match self {
             Self::Queue | Self::Stream => Self::RelationalDatabase,
-            Self::RelationalDatabase | Self::ObjectStorage | Self::Cache | Self::KeyValue | Self::Identity | Self::ReverseProxy | Self::Process => self,
+            Self::RelationalDatabase | Self::ObjectStorage | Self::Cache | Self::KeyValue | Self::Identity | Self::ReverseProxy | Self::Process | Self::SecretStore => self,
         }
     }
 }
@@ -88,24 +85,22 @@ impl From<Part> for ServiceKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum Slot {
-    SecretStore,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-pub enum Served {
-    #[display("{_0}")]
-    Kind(ServiceKind),
-    #[display("{_0}")]
-    Slot(Slot),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[schemars(rename = "Member", description = "A member of the catalog that serves its category in place of the category's default.")]
+#[serde(rename_all = "lowercase")]
+pub enum SelfHosted {
+    #[schemars(description = "Use Redis for cache and durable key-value storage.")]
+    #[schemars(transform = Annotation::Builder { name: "redis", module: "zirbana", positional: vec![] })]
+    Redis,
+    #[schemars(description = "The member `rustfs`, for object storage.")]
+    #[schemars(transform = Annotation::Builder { name: "rustfs", module: "zirbana", positional: vec![] })]
+    Rustfs,
 }
 
 // --- [HOSTED]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
-#[schemars(description = "A hosted service selected for an app resource or backend slot. Each regional service names the scope of its own provider.")]
+#[schemars(description = "A hosted service selected for an app resource or the backend. Each regional service names the scope of its own provider.")]
 pub enum Form {
     #[serde(rename = "aws.rds")]
     #[schemars(transform = builder(&[]))]
@@ -120,11 +115,11 @@ pub enum Form {
     #[schemars(transform = builder(&[]))]
     DigitaloceanPostgres(digitalocean::Postgres),
     #[serde(rename = "aws.objectStorage")]
-    #[schemars(transform = builder(&[]))]
-    AwsObjectStorage(aws::ObjectStorage),
+    #[schemars(description = "Amazon S3 for app object storage in an AWS region.", transform = builder(&[]))]
+    AwsObjectStorage(ObjectStorage),
     #[serde(rename = "digitalocean.spaces")]
-    #[schemars(transform = builder(&[]))]
-    DigitaloceanSpaces(digitalocean::Spaces),
+    #[schemars(description = "DigitalOcean Spaces for app object storage in a DigitalOcean region.", transform = builder(&[]))]
+    DigitaloceanSpaces(ObjectStorage),
     #[serde(rename = "cloudflare.r2")]
     #[schemars(description = "Cloudflare R2 for app object storage.", transform = builder(&[]))]
     CloudflareR2,
@@ -135,11 +130,11 @@ pub enum Form {
 
 impl Form {
     #[must_use]
-    pub const fn serves(&self) -> Served {
+    pub const fn serves(&self) -> ServiceKind {
         match self {
-            Self::AwsRds(_) | Self::AzurePostgres(_) | Self::GoogleCloudSql(_) | Self::DigitaloceanPostgres(_) => Served::Kind(ServiceKind::RelationalDatabase),
-            Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 => Served::Kind(ServiceKind::ObjectStorage),
-            Self::DopplerProject => Served::Slot(Slot::SecretStore),
+            Self::AwsRds(_) | Self::AzurePostgres(_) | Self::GoogleCloudSql(_) | Self::DigitaloceanPostgres(_) => ServiceKind::RelationalDatabase,
+            Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 => ServiceKind::ObjectStorage,
+            Self::DopplerProject => ServiceKind::SecretStore,
         }
     }
 
@@ -150,8 +145,8 @@ impl Form {
             | Self::AzurePostgres(azure::FlexibleServer { credential, .. })
             | Self::GoogleCloudSql(google::CloudSql { credential, .. })
             | Self::DigitaloceanPostgres(digitalocean::Postgres { credential, .. })
-            | Self::AwsObjectStorage(aws::ObjectStorage { credential, .. })
-            | Self::DigitaloceanSpaces(digitalocean::Spaces { credential, .. }) => credential.as_ref(),
+            | Self::AwsObjectStorage(ObjectStorage { credential, .. })
+            | Self::DigitaloceanSpaces(ObjectStorage { credential, .. }) => credential.as_ref(),
             Self::CloudflareR2 | Self::DopplerProject => None,
         }
     }
@@ -410,7 +405,7 @@ pub(crate) fn check(environment: &Environment, apps: &[App], declared: &BTreeMap
         let misplaced = match on {
             Some(On::Machines(machines)) => machines.iter().filter_map(|id| absent(environment.machines.iter().any(|machine| machine.id == *id), id)).collect(),
             Some(On::Form(_)) if part.is_none() && matches!(thing, Thing::Instance(_)) => Vec::new(),
-            Some(On::Form(form)) if part.map(|part| Served::Kind(ServiceKind::from(part).server())) != Some(form.serves()) => vec![format!("{form} does not serve {thing}")],
+            Some(On::Form(form)) if part.map(|part| ServiceKind::from(part).server()) != Some(form.serves()) => vec![format!("{form} does not serve {thing}")],
             Some(On::Form(_)) | None => Vec::new(),
         };
         let missing = missing.map(|reason| at.key("thing").refuse(reason));

@@ -8,10 +8,9 @@ use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, 
 use zirbana::app::App;
 use zirbana::daemon::Scope;
 use zirbana::environment::{Environment, Scheduling};
-use zirbana::errors::{InvalidValue, Refusal, Site, Subject, grouped, repeated};
-use zirbana::names::Domain;
+use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, ProcessReference, ZoneId};
+use zirbana::reference::{Id, Kind, ProcessReference};
 use zirbana::route::{Address, Route, Target};
 use zirbana::service::{On, Thing};
 
@@ -19,29 +18,21 @@ use crate::keep::kept;
 use crate::network::{PrivatePath, Routes};
 use crate::resources::{Os, Resources, Run, forms_twice, processes};
 use crate::scheduling::{Compute, Workload};
-use crate::services::{Placed, collisions, connection_copies, instances, members_twice, requested};
+use crate::services::{InstancePlacement, collisions, connection_copies, instances, members_twice, requested};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Routed {
-    pub zone: ZoneId,
-    pub subdomain: Option<Domain>,
-    pub fqdn: Domain,
+pub struct AddressedRoute {
+    pub address: Address,
     pub route: Route,
-}
-
-impl Routed {
-    fn resolve(environment: &Environment, route: Route) -> Result<Option<Self>, InvalidValue> {
-        environment.route_address(&route).map(|address| address.map(|Address { zone, subdomain, fqdn }| Self { zone, subdomain, fqdn, route }))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
-    pub resources: Resources<Machines, Placed<Machines>>,
+    pub resources: Resources<Machines, InstancePlacement<Machines>>,
     pub processes: Vec<Run<Processes>>,
-    pub routes: Vec<Routed>,
+    pub routes: Vec<AddressedRoute>,
     pub ingress: Option<Id<{ Kind::Machine }>>,
     pub(super) private_paths: Routes,
     pub(super) demands: BTreeMap<Workload, (Compute, u64)>,
@@ -57,7 +48,6 @@ impl<Machines, Processes> Placement<Machines, Processes> {
 
     #[must_use]
     pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.private_paths.between(source, destination).first() }
-    pub fn paths_between(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> core::slice::Iter<'_, PrivatePath> { self.private_paths.between(source, destination).iter() }
 }
 
 impl Placement {
@@ -111,8 +101,8 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     NEVec::try_from_vec(refused).map_or(Ok(placement), Err)
 }
 
-fn routes(document: &Document, environment: &Environment) -> (Vec<Routed>, Vec<Refusal>) {
-    let address = |route: &Routed| (route.route.visibility, route.fqdn.clone());
+fn routes(document: &Document, environment: &Environment) -> (Vec<AddressedRoute>, Vec<Refusal>) {
+    let claim = |route: &AddressedRoute| (route.route.visibility, route.address.fqdn.clone());
     let answering = |scope: &Environment| {
         let list = Site::from(&scope.id).key("routes");
         let stated = scope.routes.iter().enumerate().map(|(index, route)| (list.index(index), route.clone()));
@@ -121,23 +111,23 @@ fn routes(document: &Document, environment: &Environment) -> (Vec<Routed>, Vec<R
             let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
             Some((Site::from(Subject::Process(reference.clone())), Route { target: Target::Process(reference), .. }))
         });
-        let resolve = |(at, route): (Site, Route)| match Routed::resolve(scope, route) {
-            Ok(routed) => Ok(routed.map(|routed| (at, routed))),
+        let resolve = |(at, route): (Site, Route)| match scope.route_address(&route) {
+            Ok(address) => Ok(address.map(|address| (at, AddressedRoute { address, route }))),
             Err(invalid) => Err(at.refuse(invalid.to_string())),
         };
         let (stated, unnamed): (Vec<_>, Vec<_>) = stated.map(resolve).partition_result();
         let (derived, unaddressed): (Vec<_>, Vec<_>) = derived.map(resolve).partition_result();
         let stated = stated.into_iter().flatten().collect_vec();
-        let hosts = stated.iter().map(|(_, route)| route.fqdn.clone()).collect::<BTreeSet<_>>();
-        let derived = derived.into_iter().flatten().filter(|(_, route)| !hosts.contains(&route.fqdn)).collect_vec();
+        let hosts = stated.iter().map(|(_, route)| route.address.fqdn.clone()).collect::<BTreeSet<_>>();
+        let derived = derived.into_iter().flatten().filter(|(_, route)| !hosts.contains(&route.address.fqdn)).collect_vec();
         (stated, derived, iter::chain(unnamed, unaddressed))
     };
     let (stated, derived, refused) = answering(environment);
-    let same = repeated(derived.iter().map(|(at, route)| (address(route), at.clone())), |(_, host)| format!("`{host}` is the derived address of more than one app. State a route for each"));
-    let held = iter::chain(&stated, &derived).map(|(at, route)| (address(route), at)).rev().collect::<BTreeMap<_, _>>();
+    let same = repeated(derived.iter().map(|(at, route)| (claim(route), at.clone())), |(_, host)| format!("`{host}` is the derived address of more than one app. State a route for each"));
+    let held = iter::chain(&stated, &derived).map(|(at, route)| (claim(route), at)).rev().collect::<BTreeMap<_, _>>();
     let elsewhere = document.environments.iter().filter(|other| other.id != environment.id).flat_map(|other| {
         let (configured, inferred, _) = answering(other);
-        iter::chain(configured, inferred).map(|(at, route)| (address(&route), at)).collect::<BTreeMap<_, _>>()
+        iter::chain(configured, inferred).map(|(at, route)| (claim(&route), at)).collect::<BTreeMap<_, _>>()
     });
     let foreign = elsewhere.filter(|(host, _)| held.contains_key(host)).collect_vec();
     let own = held.iter().map(|(host, at)| (host.clone(), (*at).clone()));

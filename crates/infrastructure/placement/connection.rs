@@ -21,12 +21,12 @@ use zirbana::resource::{Request, shared};
 use zirbana::service::{Form, ServiceKind};
 
 use crate::PlanError;
-use crate::catalog::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
 use crate::catalog::{Member, REGION, Routing, interface, ports};
 use crate::errors::service;
+use crate::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
 use crate::services::{Home, Instance, InstanceForm, Share, Work, spelled};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub enum Connection<'share> {
@@ -151,8 +151,6 @@ struct QueueBinding {
     database: Owner,
     role: Owner,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Bindings<'definition, P> {
@@ -343,6 +341,8 @@ impl<'definition, P: InstanceForm> Bindings<'definition, P> {
         NEVec::try_from_vec(failed).map_or_else(|| Ok(values.into_iter().flatten().collect()), Err)
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn outputs(
     connection: Connection<'_>,

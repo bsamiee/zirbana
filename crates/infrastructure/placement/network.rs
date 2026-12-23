@@ -12,7 +12,7 @@ use zirbana::reference::{Id, Kind};
 
 use crate::scheduling::Evidence;
 
-// --- [PRIVATE_ROUTES] ------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]

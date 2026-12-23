@@ -14,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::catalog::postgres::PORT;
+use zirbana_placement::postgres::PORT;
 use zirbana_postgres::backup::{self, DIRECTORY, Snapshot};
 use zirbana_postgres::{Endpoints, PostgresError};
 use zirbana_ssh::forwarding::Forward;

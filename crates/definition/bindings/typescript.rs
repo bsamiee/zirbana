@@ -12,6 +12,10 @@ use itertools::{Either, Itertools};
 use crate::builders::{Accepted, Artifact, Bindings, Builder, Language, Made, Module, Parameter, ParameterKind, Tag, Uncalled, formatted, identifier, lines};
 use crate::schema::{Field, SchemaNode, SchemaType};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const LANGUAGE: Language = Language { header: "// --- [DECLARATIONS] -------------------------------------------------------------------\n\n", modules };
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -26,7 +30,7 @@ struct Site<'read, 'description> {
 
 // --- [MODULES]
 
-pub(crate) fn modules(read: &Bindings<'_>) -> Vec<Artifact> {
+fn modules(read: &Bindings<'_>, _: &str) -> Vec<Artifact> {
     let distinct = read.keys.values().flat_map(|(values, tag)| read.words(values).into_iter().filter(move |word| tag.is_none_or(|tag| tag == *word))).collect::<BTreeSet<_>>();
     let maps = read.modules.values().flatten().flat_map(|built| built.parameters().iter().filter(|entry| built.keyed.keys().any(|&(_, by)| by == entry.key)));
     let named = maps.filter_map(|map| map.field.node.shape.map_value()?.shape.named()).collect::<BTreeSet<_>>();
@@ -62,7 +66,7 @@ fn file(site: Site<'_, '_>, builders: &[Builder<'_>]) -> Artifact {
             export const $provider: { $(for built in builders join (; ) => readonly $(built.name): typeof $(built.name)) } = { $(for built in builders join (, ) => $(built.name)) };
         )
     };
-    Artifact { path: file_of(module), source: [Language::TypeScript.header(), &formatted(&tokens)].concat() }
+    Artifact { path: file_of(module), source: [LANGUAGE.header, &formatted(&tokens)].concat() }
 }
 
 // --- [NAMES]

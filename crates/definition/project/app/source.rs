@@ -112,8 +112,8 @@ pub enum Base {
     #[schemars(transform = Annotation::Builder { name: "python", module: "zirbana", positional: vec!["folder"] })]
     Python(Package),
     #[schemars(description = "A .NET project file.")]
-    #[schemars(transform = Annotation::Builder { name: "dotnet", module: "zirbana", positional: vec!["project"] })]
-    Dotnet(Dotnet),
+    #[schemars(transform = Annotation::Builder { name: "dotnet", module: "zirbana", positional: vec!["folder"] })]
+    Dotnet(Package),
     #[schemars(description = "A crate folder of a Cargo workspace.")]
     #[schemars(transform = Annotation::Builder { name: "rust", module: "zirbana", positional: vec!["folder"] })]
     Rust(Crate),
@@ -132,7 +132,7 @@ impl Base {
     #[must_use]
     pub const fn environment(&self) -> &BTreeMap<VariableName, Key> {
         match self {
-            Self::Node(Package { env, .. }) | Self::Python(Package { env, .. }) | Self::Dotnet(Dotnet { env, .. }) | Self::Rust(Crate { env, .. }) => env,
+            Self::Node(Package { env, .. }) | Self::Python(Package { env, .. }) | Self::Dotnet(Package { env, .. }) | Self::Rust(Crate { env, .. }) => env,
         }
     }
 
@@ -141,7 +141,7 @@ impl Base {
     pub fn folder(&self) -> Folder {
         match self {
             Self::Node(Package { folder, .. }) | Self::Python(Package { folder, .. }) | Self::Rust(Crate { folder, .. }) => folder.clone(),
-            Self::Dotnet(Dotnet { project, .. }) => match project.parent() {
+            Self::Dotnet(Package { folder: project, .. }) => match project.parent() {
                 Some(parent) => Folder::try_new(parent.to_path_buf()).expect("a project file's folder"),
                 None => project.clone(),
             },
@@ -151,37 +151,13 @@ impl Base {
 
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A package or project folder of a Node or Python workspace, and how its build departs from its base's own.")]
+#[schemars(description = "A package of a Node or Python workspace, or a .NET project, and how its build departs from its base's own.")]
 #[serde(deny_unknown_fields)]
 pub struct Package {
-    #[schemars(description = "Folder, from the repository's root.")]
+    #[schemars(description = "Folder, from the repository's root, or for .NET its project file.")]
     #[serde_as(deserialize_as = "TryFromInto<PathBuf>")]
     pub folder: Folder,
-    #[schemars(description = "Argument list run after the install at the workspace root, in place of the base's own build.")]
-    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
-    #[serde_as(deserialize_as = "Option<Text>")]
-    pub build: Option<NEVec<String>>,
-    #[schemars(description = "Folders kept between builds, each from the repository's root.")]
-    #[serde_as(deserialize_as = "Vec<TryFromInto<PathBuf>>")]
-    #[serde(default)]
-    pub cache: Vec<Folder>,
-    #[schemars(description = "Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that \
-        setting's key.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
-    #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", transform = Annotation::Key { field: "settings", tag: None })]
-    pub env: BTreeMap<VariableName, Key>,
-}
-
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[schemars(description = "A .NET project file, and how its build departs from `dotnet publish`.")]
-#[serde(deny_unknown_fields)]
-pub struct Dotnet {
-    #[schemars(description = "Project file, from the repository's root.")]
-    #[serde_as(deserialize_as = "TryFromInto<PathBuf>")]
-    pub project: Folder,
-    #[schemars(description = "Argument list run after the restore, in place of `dotnet publish`.")]
+    #[schemars(description = "Argument list run after the install at the workspace root, or after the .NET restore, in place of the base's own build.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
     pub build: Option<NEVec<String>>,

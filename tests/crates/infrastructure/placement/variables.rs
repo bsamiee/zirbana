@@ -20,7 +20,7 @@ use zirbana_project_tests::decode;
 
 use crate::{Failure, process};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Held {
     password: SecretString,

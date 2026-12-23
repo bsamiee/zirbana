@@ -30,8 +30,8 @@ use zirbana_jobs::{
     Worker, WorkerConfig, WorkerEvent,
 };
 use zirbana_jobs_tests::{Case, ONE, Store, completed, decoded, work};
-use zirbana_placement::catalog::postgres::PORT;
 use zirbana_placement::catalog::{Generated, Member};
+use zirbana_placement::postgres::PORT;
 
 use super::server::sqlstate;
 use crate::support::cleanup::Cleanup;

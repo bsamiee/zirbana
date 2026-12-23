@@ -10,26 +10,27 @@ use validated::Validated;
 use zirbana::errors::grouped;
 use zirbana::schema::Annotation;
 
-use crate::errors::DeclarationError;
 use crate::schema::{Field, Root, SchemaNode, SchemaType};
 use crate::{python, typescript};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Language {
-    TypeScript,
-    Python,
+#[derive(Debug, Clone, Copy)]
+pub struct Language {
+    pub header: &'static str,
+    pub(crate) modules: fn(&Bindings<'_>, &str) -> Vec<Artifact>,
 }
 
 impl Language {
-    #[must_use]
-    pub const fn header(self) -> &'static str {
-        match self {
-            Self::TypeScript => "// --- [DECLARATIONS] -------------------------------------------------------------------\n\n",
-            Self::Python => "# --- [DECLARATIONS] --------------------------------------------------------------------\n\n",
-        }
-    }
+    pub const PYTHON: Self = python::LANGUAGE;
+    pub const TYPESCRIPT: Self = typescript::LANGUAGE;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{at}` {reason}")]
+pub struct DeclarationError {
+    pub at: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,12 +255,7 @@ impl<'description> Bindings<'description> {
     }
 
     #[must_use]
-    pub fn render(&self, language: Language, version: &str) -> Vec<Artifact> {
-        match language {
-            Language::TypeScript => typescript::modules(self),
-            Language::Python => python::modules(self, version),
-        }
-    }
+    pub fn render(&self, language: Language, version: &str) -> Vec<Artifact> { (language.modules)(self, version) }
 
     pub(crate) fn home(&self, shape: &str) -> Option<&Module<'description>> { self.shapes.get(shape).map(|(home, _)| home) }
 
@@ -338,7 +334,7 @@ impl<'description> Bindings<'description> {
     }
 }
 
-// --- [COMPILATION] ---------------------------------------------------------------------
+// --- [COMPILATION]
 
 struct Served<'shape, 'description> {
     key: usize,
@@ -459,6 +455,8 @@ impl<'shape, 'description> Mark<'shape, 'description> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn joined(builders: Vec<Builder<'_>>) -> Vec<Builder<'_>> {
     let mut joined = Vec::<Builder<'_>>::with_capacity(builders.len());
     for builder in builders {
@@ -474,8 +472,6 @@ fn joined(builders: Vec<Builder<'_>>) -> Vec<Builder<'_>> {
     }
     joined
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn lines<'node>(node: &'node SchemaNode<'_>) -> Vec<Cow<'node, str>> { node.doc.into_iter().flat_map(str::lines).map(Cow::Borrowed).collect() }
 

@@ -21,8 +21,8 @@ use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, Owner};
 use zirbana::route::Route;
 use zirbana::service::ServiceKind;
-use zirbana_placement::catalog::postgres::installation::Installation;
 use zirbana_placement::catalog::{Generated, Member, requirements};
+use zirbana_placement::postgres::Installation;
 use zirbana_state::environment::Exposed;
 use zirbana_state::journal::{Journal, OperationId, OperationTarget};
 

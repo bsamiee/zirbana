@@ -1,6 +1,6 @@
 use core::error::Error;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use itertools::Itertools;
@@ -11,6 +11,10 @@ use toml_edit::{DocumentMut, Item, TableLike, value};
 use zirbana::project::Document;
 use zirbana_bindings::{Bindings, Language};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const TYPESCRIPT: &str = "sdks/typescript/zirbana";
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn generate(root: &Path, version: Option<&Version>) -> Result<(), Box<dyn Error>> {
@@ -18,17 +22,10 @@ pub(crate) fn generate(root: &Path, version: Option<&Version>) -> Result<(), Box
     version.map(|_| set_version(root, &shared)).transpose()?;
     let schema = Document::schema();
     let bindings = Bindings::compile(&schema).map_err(|errors| errors.iter().join("\n"))?;
-    [Language::TypeScript, Language::Python].into_iter().try_for_each(|language| {
-        let files = bindings.render(language, &shared).into_iter().map(|file| (folder(root, language).join(file.path), file.source)).collect::<Vec<_>>();
+    [(Language::TYPESCRIPT, TYPESCRIPT), (Language::PYTHON, "sdks/python/zirbana")].into_iter().try_for_each(|(language, folder)| {
+        let files = bindings.render(language, &shared).into_iter().map(|file| (root.join(folder).join(file.path), file.source)).collect::<Vec<_>>();
         remove_obsolete(language, &files.iter().map(|(path, _)| path.as_path()).collect())?;
         Ok(files.iter().try_for_each(|(path, source)| fs_err::write(path, source))?)
-    })
-}
-
-fn folder(root: &Path, language: Language) -> PathBuf {
-    root.join(match language {
-        Language::TypeScript => "sdks/typescript/zirbana",
-        Language::Python => "sdks/python/zirbana",
     })
 }
 
@@ -37,7 +34,7 @@ fn remove_obsolete(language: Language, written: &BTreeSet<&Path>) -> Result<(), 
         fs_err::read_dir(folder)?.try_for_each(|entry| {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_type()?.is_file() && !written.contains(path.as_path()) && fs_err::read(&path)?.starts_with(language.header().as_bytes()) {
+            if entry.file_type()?.is_file() && !written.contains(path.as_path()) && fs_err::read(&path)?.starts_with(language.header.as_bytes()) {
                 fs_err::remove_file(path)?;
             }
             Ok(())
@@ -54,7 +51,7 @@ fn set_version(root: &Path, version: &str) -> Result<(), Box<dyn Error>> {
     rows.filter(|(_, row)| row.get("path").and(row.get("version")).is_some()).filter_map(|(_, row)| row.get_mut("version")).for_each(|held| *held = value(format!("={version}")));
     fs_err::write(manifest_path, manifest.to_string())?;
 
-    let package_path = folder(root, Language::TypeScript).join("package.json");
+    let package_path = root.join(TYPESCRIPT).join("package.json");
     let package = CstRootNode::parse(&fs_err::read_to_string(&package_path)?, &ParseOptions::default())?;
     package.object_value().and_then(|fields| fields.get("version")).ok_or("package.json states no version")?.set_value(json!(version));
     fs_err::write(package_path, package.to_string())?;

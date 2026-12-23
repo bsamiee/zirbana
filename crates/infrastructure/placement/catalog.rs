@@ -7,19 +7,14 @@ use zirbana::app::source::ImageDigest;
 use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::quantities::Size;
-use zirbana::service::ServiceKind;
-use zirbana::service::self_hosted::SelfHosted;
+use zirbana::service::{SelfHosted, ServiceKind};
 
-use self::postgres::{ENGINE_ROLE_SUFFIX, MAX_IDENTIFIER_LENGTH};
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-pub mod postgres;
+use crate::postgres::{ENGINE_ROLE_SUFFIX, MAX_IDENTIFIER_LENGTH};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 #[expect(clippy::expect_used, reason = "The bundled TOML inventory lists concrete OCI image pins")]
-static IMAGES: LazyLock<BTreeMap<String, ImageDigest>> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("a pinned OCI image inventory"));
+pub(crate) static IMAGES: LazyLock<BTreeMap<String, ImageDigest>> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("a pinned OCI image inventory"));
 
 pub const REGION: &str = "us-east-1";
 const VALKEY_PORT: NonZero<u16> = NonZero::new(6379).unwrap();
@@ -79,7 +74,7 @@ pub struct Interface {
 
 impl Interface {
     #[must_use]
-    pub fn reserves_name(&self, name: &str) -> bool { self.reserved.is_some_and(|reserved| reserved(name)) }
+    pub(crate) fn reserves_name(&self, name: &str) -> bool { self.reserved.is_some_and(|reserved| reserved(name)) }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -108,14 +103,14 @@ pub const fn interface(category: ServiceKind) -> Interface {
         ServiceKind::Queue | ServiceKind::Stream => Interface { instance: relational, .. },
         ServiceKind::Identity => Interface { instance: Some((category, Member::Zitadel)), .. },
         ServiceKind::ReverseProxy => Interface { instance: Some((category, Member::Traefik)), .. },
-        ServiceKind::Process => Interface { instance: None, .. },
+        ServiceKind::Process | ServiceKind::SecretStore => Interface { instance: None, .. },
     }
 }
 
 #[must_use]
 pub const fn ports(member: Member) -> &'static [NonZero<u16>] {
     match member {
-        Member::Postgres => &postgres::PORTS,
+        Member::Postgres => &crate::postgres::PORTS,
         Member::Redis | Member::Valkey => &[VALKEY_PORT],
         Member::Seaweedfs => &[SEAWEEDFS_PORT],
         Member::Rustfs => const { &[NonZero::new(9000).unwrap()] },
@@ -143,7 +138,8 @@ pub fn instance(category: ServiceKind) -> Name {
         | ServiceKind::Stream
         | ServiceKind::Identity
         | ServiceKind::ReverseProxy
-        | ServiceKind::Process => category.to_string(),
+        | ServiceKind::Process
+        | ServiceKind::SecretStore => category.to_string(),
     };
     Name::try_new(word).expect("a category's word")
 }
