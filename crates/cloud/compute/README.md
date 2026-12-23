@@ -10,8 +10,8 @@ Each provider is a feature, and none is on by default.
 | :--- | :-: | :-: | :-: | :-: | :-: |
 | `aws` | Yes | Yes | Yes | Yes | Yes |
 | `azure` | Yes | Yes | Yes | Yes | Yes |
-| `digitalocean` | Yes | Yes | Yes, never released | Yes | Yes |
-| `google` | Yes | Yes | Yes | Without prices | Yes |
+| `digitalocean` | Yes | Yes | Yes | Yes | Yes |
+| `google` | Yes | Yes | Yes | Yes | Yes |
 | `hostinger` | Order, power, rebuild, upgrade | No | No | Yes | No |
 | `incus` | Yes | Yes | No | Without prices | Yes |
 
@@ -36,7 +36,18 @@ pub async fn droplet(token: &str, id: &str) -> Result<Option<Machine>, ProviderE
 
 ## Operations
 
-- `create` takes an owner UUID. Keep it before the call: after a lost reply, `recover` finds the machine by it, and AWS and Google Cloud also use it as the idempotency token
-- `Submitted` holds the resource ID and the operation to follow with `status`. `ProviderError::rejected` tells a refused change from one that may have taken effect
+- `create` takes an owner UUID. Keep it before the call, since `recover` finds the machine by it after a lost reply
+- AWS and Google Cloud also use the owner UUID as their idempotency token
+- `Submitted` holds the resource ID and the operation `status` follows
+- `ProviderError::rejected` tells a refused change from one that may have taken effect
 - `delete` compares the recorded identity, owner and attachments with the provider before it sends a request
-- `offers::read` returns what the provider reports, and lists in `warnings` each fact it could not read
+- `offers::read` returns what the provider reports. `warnings` and `price_warnings` list each fact it could not read
+
+## Scopes
+
+`Disks`, `Images` and `Addresses` take one scope of `machines`: `aws::Region`, `azure::ResourceGroup`, `digitalocean::Region`, `google::Zone` or `incus::Project`.
+
+- Azure machines take the ID of a network interface, or create one in the subnet of `CreateRequest::network`
+- Interfaces created with an Azure machine are deleted with it
+- DigitalOcean marks a reserved IPv4 address by a tag on the Droplet it was created for. Any other is owned by its recorded ID
+- Compute Engine prices cover machine types billed by vCPU, memory and accelerator at a rate the catalog names
