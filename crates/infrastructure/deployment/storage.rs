@@ -121,7 +121,7 @@ impl<'definition> AssetWork<'definition> {
 
     fn source_identity(&self, state: &Snapshot) -> Result<Option<Identity>, DeploymentError> {
         let Some(source) = self.asset.dependency() else { return Ok(None) };
-        let declared = self.environment.machine_assets.assets().find(|asset| asset.key() == source).ok_or_else(|| self.refuse("its declared source asset is missing"))?;
+        let declared = self.environment.machine_assets.0.iter().find(|asset| asset.key() == source).ok_or_else(|| self.refuse("its declared source asset is missing"))?;
         let located = scope_asset(self.environment, declared)?;
         let source_scope = located.scope();
         let source_machine =
@@ -372,7 +372,7 @@ impl<'definition> AssetWork<'definition> {
 }
 
 pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Vec<(AssetKey, Result<Option<Found<AssetDetails>>, DeploymentError>)> {
-    stream::iter(environment.machine_assets.assets())
+    stream::iter(environment.machine_assets.0.iter())
         .map(async |asset| {
             let found = match AssetWork::open(asset, environment, accounts, None) {
                 Ok(work) => work.read(state).await,
@@ -396,7 +396,7 @@ pub(crate) async fn prepare(
     let mut observed = observe(environment, accounts, claim.state(), bound).await.into_iter().collect::<BTreeMap<_, _>>();
     let planned = planned.iter().map(|(key, observation)| (key, observation)).collect::<BTreeMap<_, _>>();
     let mut graph = DiGraph::new();
-    let nodes = environment.machine_assets.assets().map(|asset| (asset.key(), graph.add_node(asset))).collect::<BTreeMap<_, _>>();
+    let nodes = environment.machine_assets.0.iter().map(|asset| (asset.key(), graph.add_node(asset))).collect::<BTreeMap<_, _>>();
     for (key, &node) in &nodes {
         if let Some(source) = graph[node].dependency() {
             let source = nodes.get(&source).ok_or_else(|| refused(environment.id.name(), format!("{key} requires missing {source}")))?;
@@ -437,7 +437,7 @@ pub(crate) async fn reconcile_machine(
     (revision, deadline): (Revision, Instant),
 ) -> Result<bool, DeploymentError> {
     let mut assigned = false;
-    for asset in environment.machine_assets.assets().filter(|asset| asset.attachment() == Some(&machine.id)) {
+    for asset in environment.machine_assets.0.iter().filter(|asset| asset.attachment() == Some(&machine.id)) {
         let work = AssetWork::open(asset, environment, accounts, Some(deadline))?;
         work.accepts(&machine.capacity, asset, None).then_some(()).ok_or_else(|| work.refuse("the asset and its attachment target have incompatible provider locations"))?;
         let found = work.read(claim.state()).await?.ok_or_else(|| work.refuse("the requested attachment has no observed asset"))?;
@@ -477,7 +477,7 @@ pub(crate) async fn reconcile_machine(
 }
 
 pub(crate) async fn repair(environment: &Environment, accounts: &Accounts, claim: &mut Claim<'_>, id: &OperationId) -> Result<bool, DeploymentError> {
-    let Some(asset) = environment.machine_assets.assets().find(|asset| target(asset.key()) == id.target) else { return Ok(false) };
+    let Some(asset) = environment.machine_assets.0.iter().find(|asset| target(asset.key()) == id.target) else { return Ok(false) };
     let Some(held) = claim.state().journal().get(id).filter(|operation| operation.outcome().is_none()) else { return Ok(false) };
     let work = AssetWork::open(asset, environment, accounts, None)?;
     let evidence = work.evidence(id, Some(held))?;
@@ -539,7 +539,7 @@ fn birth<'state>(state: &'state Snapshot, target: &OperationTarget) -> Option<(&
 fn scope_asset<'definition>(environment: &'definition Environment, asset: &'definition Asset) -> Result<&'definition Asset, DeploymentError> {
     match asset {
         Asset::Snapshot(zirbana::machine::DiskSnapshot { source: SnapshotSource::CopyDisk { disk }, .. }) =>
-            environment.machine_assets.assets().find(|candidate| matches!(candidate, Asset::Disk(source) if source.name == *disk)).ok_or_else(|| refused(disk, "the source disk is missing")),
+            environment.machine_assets.0.iter().find(|candidate| matches!(candidate, Asset::Disk(source) if source.name == *disk)).ok_or_else(|| refused(disk, "the source disk is missing")),
         _ => Ok(asset),
     }
 }

@@ -4,8 +4,7 @@ use itertools::Itertools;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_deployment::observation::telemetry::Instrumentation;
-
-use crate::fixtures::decode;
+use zirbana_project_tests::decode;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

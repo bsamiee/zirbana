@@ -202,7 +202,7 @@ impl Container {
         };
         let account = account
             .map(|(instance, user)| {
-                let stored = record.instances.get(instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
+                let stored = record.instances.get(instance).ok_or_else(|| PlanError::unrecorded(instance))?;
                 let password =
                     stored.share_secret(user, Generated::Password).ok_or_else(|| RecordError::TenantSecret { instance: instance.clone(), tenant: user.clone(), word: Generated::Password })?;
                 Ok::<_, DeploymentError>((user.as_str(), password.expose_secret()))

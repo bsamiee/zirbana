@@ -21,7 +21,7 @@ use crate::errors::{StateFailure, StateLocation, released};
 use crate::file::{FileLock, archived, decode, encode, files, observed_holder, read_record};
 use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::record::{Exposed, Record};
-use crate::unit::{Holder, Revision, Scope};
+use crate::unit::{Holder, Revision};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -165,9 +165,8 @@ impl ClaimStore {
                 read_record(&file).await
             }
             Self::Bucket { store, root } => {
-                let unit = Scope::Environment(environment.clone());
-                let bytes = store.read(&unit, root).await?;
-                decode(|| store.location(&unit), bytes)
+                let bytes = store.read(environment, root).await?;
+                decode(|| store.location(environment), bytes)
             }
         }
         .map(Option::unwrap_or_default)
@@ -183,9 +182,8 @@ impl ClaimStore {
                 Ok(Inspection { state, revisions, holder })
             }
             Self::Bucket { store, root } => {
-                let unit = Scope::Environment(environment.clone());
-                let (bytes, revisions, holder) = store.inspect(&unit, root).await?;
-                let state = decode(|| store.location(&unit), bytes)?;
+                let (bytes, revisions, holder) = store.inspect(environment, root).await?;
+                let state = decode(|| store.location(environment), bytes)?;
                 Ok(Inspection { state, revisions, holder })
             }
         }
@@ -205,9 +203,8 @@ impl ClaimStore {
                 }
             }
             Self::Bucket { store, root } => {
-                let unit = Scope::Environment(environment.clone());
-                let bytes = store.revision(&unit, revision, root).await?;
-                let at = || store.history_location(&unit, revision);
+                let bytes = store.revision(environment, revision, root).await?;
+                let at = || store.history_location(environment, revision);
                 decode::<Snapshot>(at, bytes)?.map(|state| state.at_revision(at, revision)).transpose()
             }
         }
@@ -216,7 +213,7 @@ impl ClaimStore {
     pub async fn open(&self, environment: &Name, holder: &Holder) -> Result<Claim<'_>, StateFailure> {
         let mut held = match self {
             Self::File { store, backend } => Held::File(FileLock::acquire(paths(store, backend, environment), Some(holder)).await?),
-            Self::Bucket { store, root } => Held::Bucket { lock: Box::new(store.lock(Scope::Environment(environment.clone()), holder).await?), root },
+            Self::Bucket { store, root } => Held::Bucket { lock: Box::new(store.lock(environment.clone(), holder).await?), root },
         };
         let opened = async {
             match &mut held {

@@ -149,8 +149,7 @@ async fn deploy(
     let (document, named, bound) = (work.document, work.environment, work.bound);
     let target = named.id.name();
     let Resources { instances, containers, daemons } = &placement.resources;
-    let applications = placement.applications(document).map_err(|error| DeploymentError::Unsupported { target: target.clone(), reason: error.to_string() })?;
-    machines::daemons::dependencies(target, daemons)?;
+    let applications = placement.applications(document);
     let mut targets = named.machines.iter().map(|machine| (machine.id.name(), machines::Target::default())).collect::<BTreeMap<_, _>>();
     for instance in instances {
         let Hosting::Machine { member, on } = &instance.placed.form else { continue };

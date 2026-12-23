@@ -14,10 +14,6 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
 
-[[test]]
-name = "project"
-path = "../../../tests/crates/definition/project/main.rs"
-
 [dependencies]
 croner.workspace = true
 email_address.workspace = true
@@ -43,9 +39,6 @@ serde_with.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }
-
-[dev-dependencies]
-rstest.workspace = true
 
 [lints]
 workspace = true

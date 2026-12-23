@@ -1,11 +1,6 @@
 use core::num::NonZero;
 
-use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, NEVec};
 use strum::VariantArray;
-use zirbana::resource::postgres::SettingsError;
-
-use self::installation::DatabaseWorker;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -45,33 +40,6 @@ pub enum EngineRole {
     Migrator,
     Mover,
     Reader,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{worker} runs in one database per server, requested by {}", databases.iter().format(", "))]
-pub struct WorkerConflict {
-    pub worker: DatabaseWorker,
-    pub databases: NEBTreeSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum InstallationError {
-    #[error("{}", .0.iter().format(", "))]
-    Parameters(Box<NEVec<Self>>),
-    #[error(transparent)]
-    Settings(#[from] SettingsError),
-    #[error("{}", .0.iter().format(", "))]
-    WorkerOwners(NEVec<WorkerConflict>),
-    #[error("{setting} already belongs to retained database {owner}, but is requested for {requested}")]
-    RetainedOwner { setting: String, owner: String, requested: String },
-    #[error("{setting} names {configured}, but the extension belongs to {owner}")]
-    ConfiguredOwner { setting: String, configured: String, owner: String },
-    #[error("pgactive requires wal_level=logical")]
-    ActiveWal,
-    #[error("pgactive requires track_commit_timestamp=on")]
-    CommitTimestamp,
-    #[error("pg_squeeze requires wal_level=replica or logical")]
-    SqueezeWal,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

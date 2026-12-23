@@ -85,7 +85,7 @@ impl program::Failure for CliError {
     fn next_command(&self) -> Option<String> {
         let Self::Deployment(error) = self else { return None };
         let arguments = match error.recovery()? {
-            Recovery::Unlock(unit) => format!("state unlock {unit}"),
+            Recovery::Unlock(environment) => format!("state unlock {environment}"),
             Recovery::Replan => "plan <environment>".to_owned(),
             Recovery::ResumeRetirement => "destroy <environment>".to_owned(),
             Recovery::VerifyBackup => "backup list <environment>".to_owned(),
@@ -178,7 +178,8 @@ fn observation(error: &Failure) -> ExitCode {
         Failure::Telemetry(StoreError::Open { .. } | StoreError::Database(_))
         | Failure::Monitoring(zirbana_monitoring::storage::StoreError::Open { .. } | zirbana_monitoring::storage::StoreError::Database(_)) => ExitCode::IoErr,
         Failure::Telemetry(StoreError::ReadOnly) | Failure::Monitoring(zirbana_monitoring::storage::StoreError::ReadOnly) | Failure::NotificationPayload(_) => ExitCode::Software,
-        Failure::Telemetry(StoreError::Query(_) | StoreError::TooLarge { .. }) | Failure::Setting(_) | Failure::Period { .. } | Failure::Export(export::DeliveryError::Size { .. }) => ExitCode::DataErr,
+        Failure::Telemetry(StoreError::Query(_) | StoreError::TooLarge { .. }) | Failure::Setting(_) | Failure::Period { .. } | Failure::Export(export::DeliveryError::Size { .. }) =>
+            ExitCode::DataErr,
         Failure::Export(export::DeliveryError::Response(_)) => ExitCode::Protocol,
         _ => ExitCode::Unavailable,
     }
@@ -363,8 +364,7 @@ fn service(error: &ServiceError) -> ExitCode {
         ServiceError::Interrupted { .. } => ExitCode::TempFail,
         ServiceError::Status { .. } => ExitCode::Protocol,
         ServiceError::Encode { .. } => ExitCode::Software,
-        ServiceError::Unsupported { .. } | ServiceError::Overridden { .. } | ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } =>
-            ExitCode::DataErr,
+        ServiceError::Unsupported { .. } | ServiceError::Overridden { .. } | ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } => ExitCode::DataErr,
         ServiceError::NotReady { .. } | ServiceError::FailedDependencies { .. } | ServiceError::Stalled { .. } => ExitCode::Unavailable,
     }
 }

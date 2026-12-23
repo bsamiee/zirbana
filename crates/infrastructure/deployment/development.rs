@@ -153,7 +153,7 @@ pub(crate) async fn started(
     let ports = services
         .names()
         .map(|instance| {
-            let stored = record.instances.get(instance).ok_or_else(|| zirbana_placement::PlanError::Unrecorded { instance: instance.clone() })?;
+            let stored = record.instances.get(instance).ok_or_else(|| zirbana_placement::PlanError::unrecorded(instance))?;
             let ports = stored.ports.iter().map(|(&port, &published)| (port, PortAssignment { published, previous: replaced.get(&(instance.clone(), port)).copied() })).collect::<BTreeMap<_, _>>();
             Ok((instance.clone(), ports))
         })

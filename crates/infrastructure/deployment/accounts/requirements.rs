@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEVec;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
-use zirbana::errors::{Refusal, Subject};
+use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::literal;
 use zirbana::machine::Identity;
 use zirbana::names::Name;
@@ -38,7 +38,7 @@ impl<'placement> Scope<'placement> {
                 .instances
                 .iter()
                 .filter_map(|instance| match &instance.placed.form {
-                    Hosting::Vendor(form) => Some((instance.name(), form)),
+                    Hosting::Provider(form) => Some((instance.name(), form)),
                     Hosting::Machine { .. } => None,
                 })
                 .collect(),
@@ -53,7 +53,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
         iter::chain(Secret::of_capacity(&machine.capacity, None), login).map(move |secret| (secret, Subject::from(&machine.id)))
     });
     let retired = environment.retire_machines.iter().filter_map(|retired| Some((Secret::of_capacity(&retired.capacity, None)?, Subject::from(&retired.machine))));
-    let declarations = environment.machine_assets.assets().map(|asset| (asset.key(), asset)).collect::<BTreeMap<_, _>>();
+    let declarations = environment.machine_assets.0.iter().map(|asset| (asset.key(), asset)).collect::<BTreeMap<_, _>>();
     let machines_by_id = environment.machines.iter().map(|machine| (&machine.id, &machine.capacity)).collect::<BTreeMap<_, _>>();
     let assets = declarations.iter().filter_map(|(key, &asset)| {
         let mut visited = BTreeSet::new();
@@ -67,9 +67,9 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
     });
     let state = document.state.iter().flat_map(|bucket| [(Secret::Named(literal!(VariableName, ROOT_KEY)), Subject::Backend), (Secret::from(bucket), Subject::Backend)]);
     let zones = environment.zone.iter().chain(environment.routes.iter().filter_map(|route| route.zone.as_ref()));
-    let zones = zones.filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::from(zone.id()))));
+    let zones = zones.filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::Zone(zone.id().clone()))));
     let edges = environment.routes.iter().filter_map(|route| match (route.visibility, route.edge.as_ref(), route.zone.as_ref().or(environment.zone.as_ref())) {
-        (Visibility::Public, Some(Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) => Some((Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::from(&zone.id))),
+        (Visibility::Public, Some(Edge::Tunnel(tunnel)), Some(DnsZone::Cloudflare(zone))) => Some((Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::Zone(zone.id.clone()))),
         _ => None,
     });
     let backup = matches!(scope, Scope::Backup | Scope::Deploy(_));
@@ -108,8 +108,9 @@ fn app_secrets(app: &App) -> impl Iterator<Item = (Secret, Subject)> {
 #[must_use]
 pub fn input_variables(wanted: &BTreeSet<(Secret, Subject)>) -> BTreeSet<Cow<'_, str>> { wanted.iter().flat_map(|(secret, _)| secret.variables().chain(secret.ancillary_variables())).collect() }
 
-pub fn unheld(wanted: impl IntoIterator<Item = (Secret, Subject)>, held: impl Fn(&str) -> bool, allow_ambient: bool, within: &Subject) -> Result<(), NEVec<Refusal>> {
+pub fn unheld(wanted: impl IntoIterator<Item = (Secret, Subject)>, held: impl Fn(&str) -> bool, allow_ambient: bool) -> Result<(), NEVec<Refusal>> {
     let refused = wanted.into_iter().filter(|(secret, _)| !(secret.satisfied_by(&held) || allow_ambient && secret.ambient_capable() && !secret.variables().any(|key| held(&key))));
-    let refused = refused.map(|(secret, reader)| Refusal::Unresolved { subject: reader, names: Subject::Secret(secret.to_string()), within: Box::new(within.clone()) });
-    NEVec::try_from_vec(refused.collect()).map_or(Ok(()), Err)
+    NEVec::try_from_vec(refused.map(|(secret, reader)| unset(&secret, reader)).collect()).map_or(Ok(()), Err)
 }
+
+pub(crate) fn unset(secret: &Secret, reader: Subject) -> Refusal { Site::from(reader).refuse(format!("needs {secret}, which is not set")) }

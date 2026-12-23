@@ -10,11 +10,11 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
 use zirbana::names::Name;
-use zirbana::resource::postgres::Setting;
+use zirbana::resource::postgres::{InvalidSettings, Setting};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Host, Project};
 use zirbana_placement::catalog::postgres::installation::Installation;
-use zirbana_placement::catalog::postgres::{InstallationError, POOLER, POOLER_PORT, PORT};
+use zirbana_placement::catalog::postgres::{POOLER, POOLER_PORT, PORT};
 use zirbana_placement::catalog::{Member, requirements};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
@@ -130,12 +130,12 @@ impl Machine<'_> {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let unsupported = |source: InstallationError| DeploymentError::Unsupported { target: target.clone(), reason: source.to_string() };
+        let unsupported = |source: InvalidSettings| DeploymentError::Unsupported { target: target.clone(), reason: source.to_string() };
         let (image, desired) = match member {
             Member::Postgres => {
                 let requested = Installation::requested(databases.iter().map(|&(database, extensions, _)| (database, extensions))).map_err(unsupported)?;
                 let installation = match &volume {
-                    Some(_) => requested.preserving(stored.and_then(|record| record.postgres.as_deref()).into()).map_err(unsupported)?,
+                    Some(_) => requested.preserving(stored.and_then(|record| record.postgres.as_deref())).map_err(unsupported)?,
                     None => requested,
                 };
                 (pinned(&installation.image()), Some(installation.parameters(self.settings).map_err(unsupported)?))

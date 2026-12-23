@@ -15,7 +15,7 @@ use zirbana::app::process::Process;
 use zirbana::app::source::Source;
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
-use zirbana::errors::{Refusal, Subject};
+use zirbana::errors::Subject;
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Owner, ProcessReference};
@@ -30,6 +30,7 @@ use zirbana_state::unit::Revision;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{Secret, app_variable};
+use crate::accounts::requirements::unset;
 use crate::host::Host;
 use crate::host::paths::EngineHome;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled, session};
@@ -79,8 +80,7 @@ pub(crate) async fn launched(
     let proxy = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
     let serving = crate::services::serving(record);
     let bindings = Bindings::new(instances);
-    let schedule = zirbana_placement::scheduling::Applications::plan(document, document.apps.iter().map(|app| &app.id))
-        .map_err(|error| DeploymentError::Unsupported { target: document.backend.clone(), reason: error.to_string() })?;
+    let schedule = zirbana_placement::scheduling::Applications::new(document, document.apps.iter().map(|app| &app.id));
     let project = &project.clone().owned_by(session(EngineHome::User(&host.home), &host.engine.version, &project.name)?);
     docker.recover_replacements(project).await?;
     let mut requested = document
@@ -281,11 +281,7 @@ fn deployed_values(app: &App, plain: &BTreeMap<&Key, &str>, values: Vec<(Variabl
         .settings
         .iter()
         .filter(|(key, setting)| matches!(setting, Setting::Secret) && !provided.contains_key(&VariableName::from(*key)))
-        .map(|(key, _)| Refusal::Unresolved {
-            subject: Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }),
-            names: Subject::Secret(Secret::Named(app_variable(&app.id, key)).to_string()),
-            within: Subject::Backend.into(),
-        })
+        .map(|(key, _)| unset(&Secret::Named(app_variable(&app.id, key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
         .collect();
     NEVec::try_from_vec(missing).map_or(Ok(()), |missing| Err(DeploymentError::Unset(missing)))?;
     let runtime = iter::chain(provided.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())), plain.iter().map(|(&key, &value)| (VariableName::from(key), value.to_owned())))
@@ -302,11 +298,7 @@ pub(crate) fn settings(app: &App) -> Result<BTreeMap<VariableName, OsString>, De
                 Setting::Plain(value) => OsString::from(value),
                 Setting::Secret => {
                     let source = app_variable(&app.id, key);
-                    std::env::var_os(source.as_ref()).ok_or_else(|| Refusal::Unresolved {
-                        subject: Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }),
-                        names: Subject::Secret(Secret::Named(source).to_string()),
-                        within: Box::new(Subject::Local),
-                    })?
+                    std::env::var_os(source.as_ref()).ok_or_else(|| unset(&Secret::Named(source.clone()), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))?
                 }
             };
             Ok((VariableName::from(key), value))

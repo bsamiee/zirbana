@@ -1,8 +1,9 @@
 use core::fmt;
 use core::num::NonZero;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use schemars::transform::Transform;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -14,11 +15,10 @@ use serde_with::{DeserializeAs, serde_as};
 use crate::app::App;
 use crate::decoding::{ExternallyTagged, Tagged};
 use crate::environment::Environment;
-use crate::errors::{By, Field, Refusal, Row, Subject};
+use crate::errors::{Refusal, Site, listed, repeated};
 use crate::names::{Name, VariableName};
-use crate::project::{Index, Lookup, duplicates};
 use crate::provider::{aws, azure, digitalocean, google};
-use crate::reference::{Id, Kind, Owner, ProcessReference};
+use crate::reference::{Id, Kind, ProcessReference};
 use crate::resource::queue::Named;
 use crate::resource::{Request, shared};
 use crate::schema::{Annotation, builder};
@@ -370,70 +370,55 @@ impl<'de> Tagged<'de> for On {
     }
 }
 
-// --- [FINDINGS]
-
-pub(crate) struct Findings {
-    pub(crate) serving: Vec<Refusal>,
-    pub(crate) placing: Vec<Refusal>,
-    pub(crate) repeated: Vec<Refusal>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(environment: &Environment, apps: &[App], declared: &Index<'_, Id<{ Kind::App }>, App>) -> Findings {
-    let within = Subject::from(&environment.id);
-    let queues = |running: &dyn Fn(&App) -> bool| {
-        let requests = apps.iter().filter(|app| running(app)).flat_map(|app| app.needs.values());
-        requests.filter(|request| request.queue_role().is_some()).filter_map(shared).collect::<BTreeSet<_>>()
+pub(crate) fn check(environment: &Environment, apps: &[App], declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
+    let root = Site::from(&environment.id);
+    let (instances, places) = (root.key("instances"), root.key("place"));
+    let requested = |name: &Name, running: bool| {
+        let mut requests = apps.iter().filter(|app| !running || environment.runs(&app.id)).flat_map(|app| app.needs.values());
+        requests.any(|request| request.queue_role().is_some() && shared(request) == Some(name))
     };
-    let (declared_queues, running_queues) = (queues(&|_| true), queues(&|app| environment.runs(&app.id)));
-    let served = environment.instances.iter().flat_map(|instance| instance.serves.iter().flatten().collect::<BTreeSet<_>>().into_iter().map(move |serve| (instance, serve)));
-    let serving = served.filter_map(|(instance, serve)| {
-        let subject = Subject::from(&instance.id);
-        match serve {
-            Serve::App(app) => environment.app(declared, &subject, app).err(),
-            Serve::Queue(name) => (!running_queues.contains(name)).then(|| {
-                let scope = if declared_queues.contains(name) { within.clone() } else { Subject::Backend };
-                Refusal::Unresolved { subject, names: Subject::Owner(Owner::Backend { name: name.clone() }), within: Box::new(scope) }
-            }),
-        }
+    let serving = environment.instances.iter().enumerate().flat_map(|(index, instance)| {
+        let at = instances.index(index).key("serves");
+        instance.serves.iter().flatten().enumerate().filter_map(move |(slot, serve)| {
+            let reason = match serve {
+                Serve::App(app) => environment.app(declared, app).err()?,
+                Serve::Queue(name) if requested(name, true) => return None,
+                Serve::Queue(name) if requested(name, false) => format!("no app in `{}` requests the queue `{name}`", environment.id),
+                Serve::Queue(name) => format!("no app requests the queue `{name}`"),
+            };
+            Some(at.index(slot).refuse(reason))
+        })
     });
-    let containers = Index::new(environment.containers.iter().map(|container| (&container.id, container)));
-    let instances = Index::new(environment.instances.iter().map(|instance| (&instance.id, instance)));
-    let daemons = environment.daemons.iter().map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
-    let machines = environment.machines.iter().map(|machine| &machine.id).collect::<BTreeSet<_>>();
-    let placing = environment.place.iter().flat_map(|Place { thing, on, replicas: _ }| {
-        let row = Subject::from(Row::Place { thing: thing.clone() });
-        let lacked = |absent: Subject| Refusal::Unresolved { subject: row.clone(), names: absent, within: Box::new(within.clone()) };
-        let (missing, kind) = match thing {
-            Thing::Process(reference) => (environment.process(declared, row.clone(), reference).err(), None),
-            Thing::Container(id) if matches!(containers.get(id), Lookup::Missing) => (Some(lacked(Subject::from(id))), None),
-            Thing::Daemon(id) if !daemons.contains(id) => (Some(lacked(Subject::from(id))), None),
-            Thing::Container(_) | Thing::Daemon(_) => (None, None),
-            Thing::Instance(id) => match instances.get(id) {
-                Lookup::Missing => (Some(lacked(Subject::from(id))), None),
-                Lookup::Ambiguous => (None, None),
-                Lookup::Found(instance) => (None, Some(ServiceKind::from(instance.part))),
-            },
-            Thing::Part(part) => (None, Some(ServiceKind::from(*part))),
+    let absent = |found: bool, id: &dyn fmt::Display| (!found).then(|| format!("`{}` holds no `{id}`", environment.id));
+    let placing = environment.place.iter().enumerate().flat_map(|(index, Place { thing, on, replicas: _ })| {
+        let at = places.index(index);
+        let named = |id| environment.instances.iter().filter(move |instance| instance.id == id);
+        let missing = match thing {
+            Thing::Process(reference) => environment.process(declared, reference).err(),
+            Thing::Container(id) => absent(environment.containers.iter().any(|container| container.id == *id), id),
+            Thing::Daemon(id) => absent(environment.daemons.iter().any(|daemon| daemon.id == *id), id),
+            Thing::Instance(id) => absent(named(id.clone()).next().is_some(), id),
+            Thing::Part(_) => None,
         };
-        let stated = match on {
-            Some(On::Machines(stated)) => stated.iter().collect::<BTreeSet<_>>(),
-            Some(On::Form(_)) | None => BTreeSet::new(),
+        let part = match thing {
+            Thing::Part(part) => Some(*part),
+            Thing::Instance(id) => named(id.clone()).at_most_one().ok().flatten().map(|instance| instance.part),
+            Thing::Process(_) | Thing::Container(_) | Thing::Daemon(_) => None,
         };
-        let outside = stated.into_iter().filter(|&machine| !machines.contains(machine)).map(|machine| lacked(Subject::from(machine)));
-        let service = kind.map(|kind| Served::Kind(kind.server()));
-        let unheld = match (on, thing, service) {
-            (Some(On::Form(_)), Thing::Instance(_), None) => None,
-            (Some(On::Form(form)), _, placement) if placement != Some(form.serves()) => Some(form.clone()),
-            (Some(On::Form(_) | On::Machines(_)) | None, _, _) => None,
+        let misplaced = match on {
+            Some(On::Machines(machines)) => machines.iter().filter_map(|id| absent(environment.machines.iter().any(|machine| machine.id == *id), id)).collect(),
+            Some(On::Form(_)) if part.is_none() && matches!(thing, Thing::Instance(_)) => Vec::new(),
+            Some(On::Form(form)) if part.map(|part| Served::Kind(ServiceKind::from(part).server())) != Some(form.serves()) => vec![format!("{form} does not serve {thing}")],
+            Some(On::Form(_)) | None => Vec::new(),
         };
-        let unheld = unheld.map(|form| Refusal::unhonored(row.clone(), Field::On, By::Form(Box::new(form)), &within));
-        missing.into_iter().chain(outside).chain(unheld).collect::<Vec<_>>()
+        let missing = missing.map(|reason| at.key("thing").refuse(reason));
+        missing.into_iter().chain(misplaced.into_iter().map(move |reason| at.key("on").refuse(reason))).collect_vec()
     });
-    let (serving, placing) = (serving.collect(), placing.collect());
-    let repeated = duplicates(environment.instances.iter().map(|instance| &instance.id), within.clone())
-        .chain(duplicates(environment.place.iter().map(|row| Subject::from(Row::Place { thing: row.thing.clone() })), within.clone()))
-        .collect();
-    Findings { serving, placing, repeated }
+    serving
+        .chain(placing)
+        .chain(listed(&instances, environment.instances.iter().map(|instance| &instance.id)))
+        .chain(repeated(environment.place.iter().enumerate().map(|(index, row)| (&row.thing, places.index(index))), |thing| format!("{thing} is placed more than once")))
+        .collect()
 }

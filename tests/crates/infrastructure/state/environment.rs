@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity};
@@ -30,7 +30,7 @@ enum Failure {
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
-    Refused(#[from] Refusal),
+    Refused(#[from] InvalidValue),
     #[error(transparent)]
     Store(#[from] StateFailure),
     #[error(transparent)]

@@ -14,7 +14,7 @@ use serde_with::{DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates,
 use crate::app::process::Supervision;
 use crate::container::Logs;
 use crate::decoding::Text;
-use crate::errors::{Refusal, Rule};
+use crate::errors::InvalidValue;
 use crate::names::{UserName, VariableName, text_schema};
 use crate::quantities::Size;
 use crate::reference::{Id, Kind};
@@ -88,15 +88,6 @@ pub enum Scope {
     System,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Supervisor {
-    Docker,
-    #[display("launchd")]
-    Launchd,
-    #[display("systemd")]
-    Systemd,
-}
-
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Where a daemon's program comes from.")]
@@ -162,7 +153,7 @@ pub struct Program(Cow<'static, str>);
 impl Program {
     #[must_use]
     pub const fn absolute(path: &'static str) -> Self {
-        assert!(is_rooted(path.as_bytes(), true) && has_final_name(path.as_bytes()), "a path from `/` that `Rule::Program` holds");
+        assert!(is_rooted(path.as_bytes(), true) && has_final_name(path.as_bytes()), "a path from `/` a supervisor runs");
         Self(Cow::Borrowed(path))
     }
 
@@ -171,7 +162,7 @@ impl Program {
 }
 
 impl FromStr for Program {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let kept = match s.as_bytes() {
@@ -179,7 +170,14 @@ impl FromStr for Program {
             [] | [b'.' | b';'] | [b'.', b'.'] | [b'-' | b'@' | b':' | b'|' | b'+' | b'!', ..] => false,
             text => text.len() <= FILE_NAME_LENGTH && text.iter().all(|&byte| byte != b'/' && is_plain(byte)),
         };
-        kept.then(|| Self(Cow::Owned(s.to_owned()))).ok_or_else(|| Refusal::Value { rule: Rule::Program, found: s.to_owned() })
+        let expected = || {
+            format!(
+                "a program: a non-empty name with no `/` that starts with none of `-`, `@`, `:`, `|`, `+`, and `!` and is none of `.`, `..`, and `;`, or a \
+                 path from `/` that ends in none of `/`, `/.`, and `/..`, holding no control character, quote, `\\`, `*`, `?`, or `[`, no name past \
+                 {FILE_NAME_LENGTH} bytes, and {PATH_LENGTH} bytes at most"
+            )
+        };
+        kept.then(|| Self(Cow::Owned(s.to_owned()))).ok_or_else(|| InvalidValue::new(expected(), s))
     }
 }
 
@@ -187,7 +185,7 @@ impl AsRef<str> for Program {
     fn as_ref(&self) -> &str { &self.0 }
 }
 
-#[nutype(validate(with = validate_directory, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr, serde::Serialize))]
+#[nutype(validate(with = validate_directory, error = InvalidValue), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr, serde::Serialize))]
 pub struct WorkingDirectory(String);
 
 text_schema! {
@@ -196,9 +194,14 @@ text_schema! {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn validate_directory(path: &str) -> Result<(), Refusal> {
+fn validate_directory(path: &str) -> Result<(), InvalidValue> {
     let kept = is_rooted(path.as_bytes(), false) && !path.contains('\0') && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
-    kept.ok_or_else(|| Refusal::Value { rule: Rule::WorkingDirectory, found: path.to_owned() })
+    kept.ok_or_else(|| {
+        InvalidValue::new(
+            format!("a folder to run in: a path from `/` with no `..` name and no NUL character, ending in no whitespace, no name past {FILE_NAME_LENGTH} bytes, and {PATH_LENGTH} bytes at most"),
+            path,
+        )
+    })
 }
 
 const fn is_rooted(text: &[u8], program: bool) -> bool {

@@ -7,7 +7,7 @@ use serde_with::{DeserializeAs, serde_as};
 
 use crate::app::process::CronExpression;
 use crate::decoding::Text;
-use crate::errors::{Refusal, Rule};
+use crate::errors::InvalidValue;
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind};
 use crate::schema::builder;
@@ -103,6 +103,6 @@ fn repository_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String,
     if !matches!(name, "" | "." | ".." | ".git") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')) {
         Ok(found)
     } else {
-        Err(serde::de::Error::custom(Refusal::Value { rule: Rule::Repository, found }))
+        Err(serde::de::Error::custom(InvalidValue::new("one GitHub repository or owner name", found)))
     }
 }

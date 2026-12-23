@@ -209,7 +209,7 @@ async fn collect_sessions(docker: &Docker, home: EngineHome<'_>, identity: &str,
     let sockets = entries(home.path(Location::Directory(Directory::Session))).await.map_err(DriverError::from)?;
     let sockets = sockets.iter().filter_map(|(path, _)| path.file_name()?.to_str()?.strip_suffix(".sock")).map(str::to_owned);
     let mut failures = Vec::new();
-    for engine in engines.into_iter().filter(|label| Version::parse(label).is_ok()).chain(sockets).collect::<BTreeSet<_>>() {
+    for engine in engines.into_iter().filter(|label| Version::parse(label).is_ok()).chain(sockets) {
         match sessions::endpoint(home, &engine).try_reclaim() {
             Ok(None) => (),
             Ok(Some(_locks)) => {

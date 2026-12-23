@@ -22,7 +22,8 @@ use zirbana::service::{Form, ServiceKind};
 
 use crate::PlanError;
 use crate::catalog::postgres::{EngineRole, POOLER, POOLER_PORT, PORT, engine_role};
-use crate::catalog::{InstancePort, Member, REGION, Routing, interface, ports};
+use crate::catalog::{Member, REGION, Routing, interface, ports};
+use crate::errors::service;
 use crate::services::{Home, Instance, InstanceForm, Share, Work, spelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -217,7 +218,7 @@ impl<'definition, P> Bindings<'definition, P> {
             let queue = match request {
                 Request::Queue(_) | Request::Receive(_) => {
                     let sender = sends
-                        .then(|| app.queue_database(key, &Subject::Backend))
+                        .then(|| app.publishing_database(key))
                         .transpose()
                         .map_err(|refused| PlanError::Refused(NEVec::new(refused)))?
                         .flatten()
@@ -226,7 +227,7 @@ impl<'definition, P> Bindings<'definition, P> {
                         (true, Some(database), Some(_)) => Ok((database, database)),
                         (true, None, Some(home)) => Ok((home, &owner)),
                         (false, _, Some(home)) => Ok((home, home)),
-                        (_, _, None) => Err(PlanError::Unhomed { queue: named.clone() }),
+                        (_, _, None) => Err(PlanError::unconnected(Subject::Owner(named.clone()), "has no home database in this plan")),
                     }?;
                     Some(QueueBinding { name: named.clone(), database: database.clone(), role: role.clone() })
                 }
@@ -279,23 +280,24 @@ impl<'definition, P: InstanceForm> Bindings<'definition, P> {
             let ServiceBinding { instance: selected, share, queue } = match binding? {
                 Binding::Service(service) => service,
                 Binding::Process(reference) => {
+                    let absent = |reason: &str| PlanError::unconnected(Subject::Process(reference.clone()), reason);
                     let (host, port) = match processes.get(reference) {
-                        Some(address) => (ip_host(address.ip()), NonZero::new(address.port()).ok_or_else(|| PlanError::ProcessPort(reference.clone()))?),
+                        Some(address) => (ip_host(address.ip()), NonZero::new(address.port()).ok_or_else(|| absent("has no serving port"))?),
                         None => {
                             let target = document
                                 .apps
                                 .iter()
                                 .find(|declared| declared.id == reference.app)
                                 .and_then(|declared| Some((declared, declared.process(&reference.process)?)))
-                                .ok_or_else(|| PlanError::ProcessEndpoint(reference.clone()))?;
+                                .ok_or_else(|| absent("has no reachable endpoint"))?;
                             let host = match access {
                                 Access::Loopback => Host::Ipv4(Ipv4Addr::LOCALHOST),
                                 Access::Bridge { .. } | Access::Private { .. } => Host::Domain(reference.hostname().to_string()),
                             };
-                            (host, target.0.serving_port(target.1).ok_or_else(|| PlanError::ProcessPort(reference.clone()))?)
+                            (host, target.0.serving_port(target.1).ok_or_else(|| absent("has no serving port"))?)
                         }
                     };
-                    let endpoint = Url::parse(&format!("http://{host}:{port}")).map_err(PlanError::Endpoint)?;
+                    let endpoint = Url::parse(&format!("http://{host}:{port}")).map_err(|source| absent(&source.to_string()))?;
                     let host = host_name(&host);
                     let values = variables.into_iter().filter_map(|(property, variable)| {
                         let value = match property {
@@ -311,8 +313,8 @@ impl<'definition, P: InstanceForm> Bindings<'definition, P> {
             };
             let spelling = share.spelling.as_str();
             let instance = selected.name();
-            let served = kept.get(instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
-            let unlogged = |login: &str| PlanError::Unlogged { instance: instance.clone(), spelling: login.to_owned() };
+            let served = kept.get(instance).ok_or_else(|| PlanError::unrecorded(instance))?;
+            let unlogged = |login: &str| PlanError::unconnected(service(instance), format!("holds no credential for `{login}`"));
             let password = |login: &str| match served.credentials.get(login) {
                 Some(Credential::Password(password)) => Ok(*password),
                 Some(Credential::Key { .. } | Credential::Identity(_)) | None => Err(unlogged(login)),
@@ -326,14 +328,14 @@ impl<'definition, P: InstanceForm> Bindings<'definition, P> {
                 },
                 Request::Stream(_) => Ok(Connection::Stream { spelling, app: app.id.name(), password: password(spelling)? }),
                 Request::Queue(_) | Request::Receive(_) => queue.as_ref().map_or_else(
-                    || Err(PlanError::Unvalued { instance: instance.clone(), category }),
+                    || Err(PlanError::unconnected(service(instance), format!("gives no connection value for {category}"))),
                     |QueueBinding { name, role, database }| Ok(Connection::Queue { name, role, database, password: password(&spelled(role, ServiceKind::RelationalDatabase))? }),
                 ),
                 Request::Identity(_) => match served.credentials.get(spelling) {
                     Some(Credential::Identity(endpoint)) => Ok(Connection::Identity(*endpoint)),
                     Some(Credential::Key { .. } | Credential::Password(_)) | None => Err(unlogged(spelling)),
                 },
-                Request::Process(_) => Err(PlanError::Unvalued { instance: instance.clone(), category }),
+                Request::Process(_) => Err(PlanError::unconnected(service(instance), format!("gives no connection value for {category}"))),
             }?;
             addressed(connection, category, instance, &selected.placed, served.endpoint, access, variables)
         });
@@ -362,7 +364,8 @@ fn addressed<K>(
     properties: impl IntoIterator<Item = (Property, K)>,
 ) -> Result<Vec<(K, SecretString)>, PlanError> {
     let member = form.member();
-    let absent = |property| PlanError::Property { instance: instance.clone(), category, property };
+    let malformed = |reason: String| PlanError::unconnected(service(instance), reason);
+    let absent = |property| PlanError::unconnected(service(instance), format!("supplies no {property} value for {category}"));
     let endpoint = match connection {
         Connection::Identity(_) => None,
         _ => Some(endpoint(category, instance, member, target, access)?),
@@ -381,7 +384,7 @@ fn addressed<K>(
                 (_, Property::ReadUrl) => endpoint.reader.as_ref().map_or(direct, |(host, port)| (host, *port, database)),
                 _ => direct,
             };
-            located("postgresql", host, port, Some((user, password)), database, [("sslmode", endpoint.tls.postgres())])
+            located("postgresql", host, port, (user, password), database, [("sslmode", endpoint.tls.postgres())]).map_err(malformed)
         };
         match (connection, property) {
             (Connection::Identity(identity), property) => {
@@ -410,20 +413,21 @@ fn addressed<K>(
             (Connection::Database { spelling, password, .. }, Property::Url | Property::PoolUrl) | (Connection::Stream { spelling, password, .. }, Property::Url) => pg(spelling, password, spelling),
             (Connection::Database { spelling, reader, .. }, Property::ReadUrl) => pg(&engine_role(spelling, EngineRole::Reader), reader, spelling),
             (Connection::Prefix { spelling, .. }, Property::Prefix) => Ok(SecretString::from(format!("{spelling}:"))),
-            (Connection::Prefix { spelling, password }, Property::Url) => located(if tls() { "rediss" } else { "redis" }, hostname()?, endpoint()?.port, Some((spelling, password)), "", []),
+            (Connection::Prefix { spelling, password }, Property::Url) =>
+                located(if tls() { "rediss" } else { "redis" }, hostname()?, endpoint()?.port, (spelling, password), "", []).map_err(malformed),
             (Connection::Bucket { .. }, Property::Endpoint) => {
                 let scheme = if tls() { "https" } else { "http" };
-                let url = Url::parse(&format!("{scheme}://{}:{}", hostname()?, endpoint()?.port)).map_err(PlanError::Endpoint)?;
+                let url = Url::parse(&format!("{scheme}://{}:{}", hostname()?, endpoint()?.port)).map_err(|source| malformed(source.to_string()))?;
                 Ok(SecretString::from(url.origin().ascii_serialization()))
             }
             (Connection::Bucket { .. }, Property::Region) => endpoint()?.region.as_deref().map(SecretString::from).ok_or_else(|| absent(property)),
             (Connection::Bucket { id, .. }, Property::AccessKeyId) => Ok(id.clone()),
             (Connection::Bucket { secret, .. }, Property::SecretAccessKey) => Ok(secret.clone()),
             (Connection::Bucket { .. }, Property::ForcePathStyle) => {
-                let path_style = !matches!(form.vendor(), Some(Form::AwsObjectStorage(_) | Form::DigitaloceanSpaces(_)));
+                let path_style = !matches!(form.provider(), Some(Form::AwsObjectStorage(_) | Form::DigitaloceanSpaces(_)));
                 Ok(SecretString::from(path_style.to_string()))
             }
-            (Connection::Bucket { .. }, Property::RequestChecksumCalculation) => Ok(SecretString::from(match form.vendor() {
+            (Connection::Bucket { .. }, Property::RequestChecksumCalculation) => Ok(SecretString::from(match form.provider() {
                 Some(Form::AwsObjectStorage(_)) => "WHEN_SUPPORTED",
                 _ => "WHEN_REQUIRED",
             })),
@@ -454,7 +458,7 @@ const fn ip_host(address: IpAddr) -> Host<String> {
 }
 
 fn endpoint<'target>(category: ServiceKind, instance: &Name, member: Option<Member>, target: ServiceEndpoint<'target>, access: Access<'_>) -> Result<Cow<'target, HostedEndpoint>, PlanError> {
-    let absent = || PlanError::Unvalued { instance: instance.clone(), category };
+    let absent = || PlanError::unconnected(service(instance), format!("gives no connection value for {category}"));
     let published = match target {
         ServiceEndpoint::Hosted(endpoint) => return Ok(Cow::Borrowed(endpoint)),
         ServiceEndpoint::Identity => return Err(absent()),
@@ -471,7 +475,7 @@ fn endpoint<'target>(category: ServiceKind, instance: &Name, member: Option<Memb
         (true, _) => Host::Domain(instance.to_string()),
         (false, Some(host)) => host,
         (false, None) => {
-            let proxy = proxy.ok_or_else(|| PlanError::Proxy { instance: instance.clone() })?;
+            let proxy = proxy.ok_or_else(|| PlanError::unconnected(service(instance), "requires a proxy on this network"))?;
             Host::Domain(proxy.to_string())
         }
     };
@@ -482,10 +486,10 @@ fn endpoint<'target>(category: ServiceKind, instance: &Name, member: Option<Memb
     };
     let published = |port| if bridge { Some(port) } else { published.get(&port).copied() };
     let pooler = (member == Member::Postgres).then_some(POOLER_PORT);
-    let missing = core::iter::once(primary).chain(pooler).filter(|&port| published(port).is_none()).map(|port| InstancePort { instance: instance.clone(), port });
-    match NEVec::try_from_vec(missing.collect()) {
-        Some(ports) => Err(PlanError::Unported { ports }),
-        None => Ok(Cow::Owned(HostedEndpoint {
+    let missing = core::iter::once(primary).chain(pooler).filter(|&port| published(port).is_none()).collect::<Vec<_>>();
+    match missing.as_slice() {
+        [_, ..] => Err(PlanError::unpublished(instance, &missing)),
+        [] => Ok(Cow::Owned(HostedEndpoint {
             host: host.clone(),
             port: published(primary).ok_or_else(absent)?,
             pool: pooler.and_then(published).map(|port| {
@@ -503,30 +507,19 @@ fn located<'query>(
     scheme: &str,
     host: &Host<String>,
     port: NonZero<u16>,
-    credentials: Option<(&str, &SecretString)>,
+    (user, password): (&str, &SecretString),
     path: &str,
     query: impl IntoIterator<Item = (&'query str, &'query str)>,
-) -> Result<SecretString, PlanError> {
-    let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(PlanError::Endpoint)?;
-    credentials
-        .map(|(user, password)| {
-            let endpoint = || PlanError::Credentials { endpoint: url::Origin::Tuple(scheme.to_owned(), host.clone(), port.get()) };
-            url.set_username(user).map_err(|()| endpoint())?;
-            url.set_password(Some(password.expose_secret())).map_err(|()| endpoint())
-        })
-        .transpose()?;
-    match path {
-        "" => url.set_path(""),
-        segment => {
-            url.path_segments_mut().map_err(|()| PlanError::Endpoint(url::ParseError::RelativeUrlWithCannotBeABaseBase))?.push(segment);
-        }
+) -> Result<SecretString, String> {
+    let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|source| source.to_string())?;
+    let refused = |()| format!("is at {scheme}://{host}:{port}, which holds no login or path");
+    if !path.is_empty() {
+        url.path_segments_mut().map_err(refused)?.push(path);
     }
-    let mut pairs = query.into_iter().peekable();
-    match pairs.peek() {
-        None => {}
-        Some(_) => {
-            url.query_pairs_mut().extend_pairs(pairs);
-        }
-    }
+    url.set_username(user).map_err(refused)?;
+    url.set_password(Some(password.expose_secret())).map_err(refused)?;
+    query.into_iter().for_each(|(key, value)| {
+        url.query_pairs_mut().append_pair(key, value);
+    });
     Ok(SecretString::from(String::from(url)))
 }

@@ -44,7 +44,7 @@ struct Binding {
 fn expose<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(value.expose_secret()) }
 
 fn endpoint<'record>(record: &'record Record, instance: &Name) -> Result<(&'record zirbana_state::record::Instance, NonZero<u16>), DeploymentError> {
-    let held = record.instances.get(instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
+    let held = record.instances.get(instance).ok_or_else(|| PlanError::unrecorded(instance))?;
     let port = held.ports.get(&PORT).copied().ok_or_else(|| RecordError::Port { instance: instance.clone(), port: PORT })?;
     Ok((held, port))
 }
@@ -103,13 +103,13 @@ impl Routes {
         if encoded.is_empty() {
             return Ok(None);
         }
-        let refused = |refusal| PlanError::Refused(NEVec::new(refusal));
         let executable = EngineHome::System.path(Location::Engine { version });
-        let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse().map_err(refused)?;
+        let program = executable.to_str().ok_or(io::ErrorKind::InvalidInput).map_err(io::Error::from)?.parse().map_err(PlanError::from)?;
         let work = serde_json::to_string(&encoded)?;
-        let values = [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(refused)).collect::<Result<_, _>>()?;
+        let values =
+            [(VARIABLE, work), ("ZIRBANA_LOG", "warn".to_owned())].into_iter().map(|(name, value)| name.parse().map(|name| (name, value)).map_err(PlanError::from)).collect::<Result<_, _>>()?;
         let daemon = Daemon {
-            id: SERVICE.parse().map_err(refused)?,
+            id: SERVICE.parse().map_err(PlanError::from)?,
             command: CommandLine { program, arguments: vec!["internal".to_owned(), "outbox-relay".to_owned()] },
             scope: Scope::System,
             env: values,

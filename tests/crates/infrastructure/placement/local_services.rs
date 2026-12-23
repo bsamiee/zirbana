@@ -2,10 +2,10 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana::environment::Local;
-use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::names::{Folder, Key, Name};
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
@@ -16,8 +16,7 @@ use zirbana::service::self_hosted::SelfHosted;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::{BucketPolicy, Home, Instance, InstanceIdentity, Share, ShareKind, Work};
-
-use crate::refusals::checked;
+use zirbana_project_tests::{assert_refused, checked, decode};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -30,7 +29,7 @@ enum Failure {
     #[error(transparent)]
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
-    Refused(#[from] Refusal),
+    Refused(#[from] InvalidValue),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -52,17 +51,17 @@ fn sorted(mut instances: Vec<Instance>) -> Vec<Instance> {
     instances
 }
 
-fn instance(name: &str, category: ServiceKind, placed: Member, shares: Vec<Share>) -> Result<Instance, Refusal> {
+fn instance(name: &str, category: ServiceKind, placed: Member, shares: Vec<Share>) -> Result<Instance, InvalidValue> {
     Ok(Instance { identity: InstanceIdentity::Derived(Name::try_new(name)?), category, placed, shares })
 }
 
-fn postgres(name: &str, share: Share) -> Result<Instance, Refusal> { instance(name, ServiceKind::RelationalDatabase, Member::Postgres, vec![share]) }
+fn postgres(name: &str, share: Share) -> Result<Instance, InvalidValue> { instance(name, ServiceKind::RelationalDatabase, Member::Postgres, vec![share]) }
 
-fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? }) }
+fn private(app: &str, key: &str) -> Result<Owner, InvalidValue> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? }) }
 
-fn backend(name: &str) -> Result<Owner, Refusal> { Ok(Owner::Backend { name: Name::try_new(name)? }) }
+fn backend(name: &str) -> Result<Owner, InvalidValue> { Ok(Owner::Backend { name: Name::try_new(name)? }) }
 
-fn share(app: &str, key: &str, kind: ShareKind) -> Result<Share, Refusal> {
+fn share(app: &str, key: &str, kind: ShareKind) -> Result<Share, InvalidValue> {
     let dot = match kind {
         ShareKind::Bucket(_) => '-',
         ShareKind::Database { .. } | ShareKind::Prefix | ShareKind::Identity(_) => '_',
@@ -70,9 +69,11 @@ fn share(app: &str, key: &str, kind: ShareKind) -> Result<Share, Refusal> {
     Ok(Share { owner: private(app, key)?, kind, spelling: format!("{app}{dot}{key}").to_lowercase(), replicas: 1 })
 }
 
-fn database(app: &str, key: &str, extensions: &[Extension]) -> Result<Share, Refusal> { share(app, key, ShareKind::Database { extensions: extensions.iter().cloned().collect(), structure: None, .. }) }
+fn database(app: &str, key: &str, extensions: &[Extension]) -> Result<Share, InvalidValue> {
+    share(app, key, ShareKind::Database { extensions: extensions.iter().cloned().collect(), structure: None, .. })
+}
 
-fn holding(held: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<(bool, Work), Refusal>>) -> Result<Share, Refusal> {
+fn holding(held: Result<Share, InvalidValue>, rows: impl IntoIterator<Item = Result<(bool, Work), InvalidValue>>) -> Result<Share, InvalidValue> {
     let (Share { owner, kind, spelling, replicas }, rows) = (held?, rows.into_iter().collect::<Result<Vec<_>, _>>()?);
     let (streams, queues) = rows.into_iter().partition::<Vec<_>, _>(|(stream, _)| *stream);
     let set = |split: Vec<(bool, Work)>| split.into_iter().map(|(_, work)| work).collect::<BTreeSet<_>>();
@@ -83,13 +84,15 @@ fn holding(held: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<(
     Ok(Share { owner, kind, spelling, replicas })
 }
 
-fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<(bool, Work), Refusal> {
+fn homed(name: Result<Owner, InvalidValue>, stream: bool) -> Result<(bool, Work), InvalidValue> {
     Ok((stream, Work { name: name?, home: Home::Here { retention: Duration::from_secs(const { NonZero::new(604_800).unwrap() }), partition: None, senders: BTreeMap::new() } }))
 }
 
-fn sent(name: Result<Owner, Refusal>, stream: bool, receiver: &str) -> Result<(bool, Work), Refusal> { Ok((stream, Work { name: name?, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) })) }
+fn sent(name: Result<Owner, InvalidValue>, stream: bool, receiver: &str) -> Result<(bool, Work), InvalidValue> {
+    Ok((stream, Work { name: name?, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) }))
+}
 
-fn portfolio_db() -> Result<Share, Refusal> {
+fn portfolio_db() -> Result<Share, InvalidValue> {
     let structure = Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: BTreeSet::from([SchemaRisk::DropColumn]) };
     share("portfolio", "db", ShareKind::Database { extensions: BTreeSet::from([Extension::from("vector")]), structure: Some(structure), .. })
 }
@@ -134,7 +137,7 @@ fn full_document_resolves_separate_instances_and_preserves_work_homes(#[values(O
 #[case::default_valkey(&[], Member::Valkey)]
 #[case::explicit_redis(&[SelfHosted::Redis], Member::Redis)]
 fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_instances(#[case] members: &[SelfHosted], #[case] redis_implementation: Member) -> Result<(), Box<dyn core::error::Error>> {
-    let twice = |held: Result<Share, Refusal>| held.map(|shared| Share { replicas: 2, ..shared });
+    let twice = |held: Result<Share, InvalidValue>| held.map(|shared| Share { replicas: 2, ..shared });
     let portfolio = |key: &str, kind: ShareKind| twice(share("portfolio", key, kind));
     let want = sorted(vec![
         postgres(
@@ -157,7 +160,7 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
     let mut declaration = zirbana::decoding::read::<serde_json::Value>(fixture.as_bytes())?;
     let processes = declaration.pointer_mut("/apps/0/processes").and_then(serde_json::Value::as_object_mut).ok_or("portfolio processes")?;
     assert_eq!(processes.insert("publish".to_owned(), serde_json::json!({"entry":["node","dist/publish.js"],"once":true})), None, "portfolio fixture already declares publish");
-    let document = crate::fixtures::decode(&declaration.to_string())?;
+    let document = decode(&declaration.to_string())?;
     let document = Document { local: Local { members: members.to_vec(), ..document.local }, ..document };
     let planned = resolved(&document, Os::Linux).map(|resources| Resources { instances: sorted(resources.instances), ..resources });
     assert_eq!(planned, Ok(alone(want)), "local catalog overrides {members:?}");
@@ -186,7 +189,7 @@ fn queue_alone_derives_the_postgres_instance_holding_its_database(
     #[case] needs: &str,
     #[case] key: &str,
     #[case] instance_name: &str,
-    #[case] name: fn() -> Result<Owner, Refusal>,
+    #[case] name: fn() -> Result<Owner, InvalidValue>,
 ) -> Result<(), Failure> {
     let want = alone(vec![postgres(instance_name, holding(database("portfolio", key, &[]), [homed(name(), false)])?)?]);
     assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want), "needs: {needs}");
@@ -231,7 +234,7 @@ fn queue_alone_derives_the_postgres_instance_holding_its_database(
     Member::Postgres,
     || holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])
 )]
-fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] needs: &str, #[case] member: Member, #[case] expected: fn() -> Result<Share, Refusal>) -> Result<(), Failure> {
+fn shares_keep_names_within_their_native_limits(#[case] name: &str, #[case] needs: &str, #[case] member: Member, #[case] expected: fn() -> Result<Share, InvalidValue>) -> Result<(), Failure> {
     let planned = derived(&document(&[app(name, needs)]), Os::Linux)?;
     let shares = planned.map(|resources| {
         resources
@@ -267,17 +270,11 @@ fn declaration_keeps_extension_pins_and_native_values_on_the_database_share() ->
 // --- [REFUSED] -------------------------------------------------------------------------
 
 #[rstest]
-#[case::database("portfolio", &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48)), || private("portfolio", &"d".repeat(48)), 57)]
-#[case::bucket("portfolio", &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(54)), || private("portfolio", &"f".repeat(54)), 63)]
-#[case::received_queue_database(&"p".repeat(52), INBOX, || private(&"p".repeat(52), "inbox"), 57)]
-#[case::stream_database("portfolio", &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(48)), || private("portfolio", &"s".repeat(48)), 57)]
-fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(
-    #[case] name: &str,
-    #[case] needs: &str,
-    #[case] owner: fn() -> Result<Owner, Refusal>,
-    #[case] limit: usize,
-) -> Result<(), Failure> {
-    let want = nev![Refusal::Unhonored { subject: Box::new(Subject::Owner(owner()?)), field: Field::Name, by: By::Limit(limit), within: Box::new(Subject::Local) }];
-    assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Err(want), "app `{name}`, needs: {needs}");
+#[case::database("portfolio", &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48)), &"d".repeat(48))]
+#[case::bucket("portfolio", &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(54)), &"f".repeat(54))]
+#[case::received_queue_database(&"p".repeat(52), INBOX, "inbox")]
+#[case::stream_database("portfolio", &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(48)), &"s".repeat(48))]
+fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(#[case] name: &str, #[case] needs: &str, #[case] key: &str) -> Result<(), Failure> {
+    assert_refused(derived(&document(&[app(name, needs)]), Os::Linux)?, &[&format!("`{name}.{key}`")], needs);
     Ok(())
 }

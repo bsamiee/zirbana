@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use hmac_sha256::Hash;
 use itertools::Itertools;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::LOCAL;
 use zirbana_docker::projects::{Namespace, Owner};
@@ -53,9 +53,9 @@ pub fn fixture(owner: Owner, scope: Option<&str>) -> Project {
     Project::new(NAMESPACE, format!("fixture.{session}.{home}{scope}")).owned_by(owner)
 }
 
-pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, Refusal> { unit_name(instance, unit).map(|name| project.container_name(name)) }
+pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, InvalidValue> { unit_name(instance, unit).map(|name| project.container_name(name)) }
 
-pub fn unit_name(instance: &Name, unit: Option<&str>) -> Result<Name, Refusal> { unit.map_or_else(|| Ok(instance.clone()), |suffix| Name::try_new(format!("{instance}-{suffix}"))) }
+pub fn unit_name(instance: &Name, unit: Option<&str>) -> Result<Name, InvalidValue> { unit.map_or_else(|| Ok(instance.clone()), |suffix| Name::try_new(format!("{instance}-{suffix}"))) }
 
 pub fn labelled<S>(labels: Option<&HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&str>
 where S: BuildHasher {

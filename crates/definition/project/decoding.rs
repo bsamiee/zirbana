@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, de};
 use serde_path_to_error::Track;
 use serde_with::DeserializeAs;
 
-use crate::errors::{Refusal, Rule};
+use crate::errors::InvalidValue;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -86,7 +86,7 @@ impl<'de> DeserializeAs<'de, String> for Text {
     fn deserialize_as<D>(deserializer: D) -> Result<String, D::Error>
     where D: Deserializer<'de> {
         let text = String::deserialize(deserializer)?;
-        if text.contains('\0') { Err(D::Error::custom(Refusal::Value { rule: Rule::Text, found: text })) } else { Ok(text) }
+        if text.contains('\0') { Err(D::Error::custom(InvalidValue::new("text with no NUL character", text))) } else { Ok(text) }
     }
 }
 

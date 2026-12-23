@@ -1,11 +1,10 @@
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use email_address::{EmailAddress, Options};
-use itertools::{Either, Itertools};
-use nonempty_collections::NEBTreeSet;
+use itertools::Itertools;
 use schemars::transform::Transform;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::MapAccessDeserializer;
@@ -18,10 +17,9 @@ use crate::app::App;
 use crate::app::process::{HttpPath, optional_route_path};
 use crate::decoding::{ExternallyTagged, Tagged};
 use crate::environment::Environment;
-use crate::errors::{By, Field, Refusal, Row, Subject, grouped, repeated};
+use crate::errors::{InvalidValue, Refusal, Site, grouped, repeated};
 use crate::names::Domain;
 use crate::network::Endpoint;
-use crate::project::{Index, Lookup, duplicates};
 use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind, ProcessReference, ZoneId};
@@ -54,12 +52,6 @@ pub struct Route {
     #[serde(default)]
     pub visibility: Visibility = Visibility::Public,
     pub edge: Option<Edge> = None,
-}
-
-impl Route {
-    pub(crate) fn subject(&self, zone: &ZoneId, subdomain: Option<&Domain>) -> Subject { Row::Route { zone: zone.clone(), subdomain: subdomain.cloned(), path: self.nested_path().cloned() }.into() }
-
-    fn nested_path(&self) -> Option<&HttpPath> { self.path.as_ref().filter(|path| path.as_ref() != "/") }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +101,7 @@ impl<'de> Tagged<'de> for Target {
         match Part::deserialize(word.into_deserializer()) {
             Ok(Part::Identity) => Ok(Self::Identity),
             Ok(Part::Postgres | Part::Bucket | Part::Cache | Part::Kv | Part::Stream) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
-            Err(value::Error { .. }) => word.parse().map(Self::Container).map_err(E::custom::<Refusal>),
+            Err(value::Error { .. }) => word.parse().map(Self::Container).map_err(E::custom::<InvalidValue>),
         }
     }
 
@@ -157,72 +149,49 @@ pub struct Acme {
     pub directory: Option<Endpoint>,
 }
 
-// --- [FINDINGS]
-
-pub(crate) struct Findings {
-    pub(crate) names: Vec<((Visibility, Domain), Subject)>,
-    pub(crate) refusals: Vec<Refusal>,
-    pub(crate) overlapping: Vec<Refusal>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(environment: &Environment, declared: &Index<'_, Id<{ Kind::App }>, App>) -> Findings {
-    let within = Subject::from(&environment.id);
-    let containers = Index::new(environment.containers.iter().map(|container| (&container.id, container)));
-    let subject = |(route, address): &(&Route, Address)| route.subject(&address.zone, address.subdomain.as_ref());
-    let (addressed, unaddressed): (Vec<_>, Vec<_>) = environment.routes.iter().partition_map(|route| match environment.route_address(route) {
-        Ok(Some(address)) => Either::Left((route, address)),
-        Ok(None) => Either::Right((route, None)),
-        Err(refusal) => Either::Right((route, Some(refusal))),
-    });
-    let zone_of = |route: &Route| route.zone.as_ref().or(environment.zone.as_ref()).map(DnsZone::id).cloned();
-    let (misnamed, zoneless): (Vec<_>, Vec<_>) = unaddressed.into_iter().partition(|(_, refusal)| refusal.is_some());
-    let located = misnamed.iter().filter_map(|(route, _)| Some((*route, route.subject(&zone_of(route)?, route.subdomain.as_ref()))));
-    let routes = addressed.iter().map(|routed| (routed.0, subject(routed))).chain(located).chain(zoneless.iter().map(|(route, _)| (*route, within.clone()))).collect::<Vec<_>>();
-    let edge = routes.iter().filter_map(|(route, at)| {
-        let zone = route.zone.as_ref().or(environment.zone.as_ref());
-        (route.edge.is_some() && !(route.visibility == Visibility::Public && matches!(zone, Some(DnsZone::Cloudflare(_)))))
-            .then(|| Refusal::unhonored(at.clone(), Field::Edge, By::TunnelAuthority, &within))
-    });
-    let is_ported = |at: Subject, target: &Target| match target {
-        Target::Process(reference) => environment.process(declared, at, reference).map(|found| found.map(|(app, process)| app.serving_port(process).is_some())),
-        Target::Container(id) => match containers.get(id) {
-            Lookup::Missing => Err(Refusal::Unresolved { subject: at, names: Subject::from(id), within: Box::new(within.clone()) }),
-            Lookup::Ambiguous => Ok(None),
-            Lookup::Found(container) => Ok(Some(container.port.is_some())),
+pub(crate) fn hosts(environment: &Environment) -> impl Iterator<Item = ((Visibility, Domain), Site)> {
+    let routes = Site::from(&environment.id).key("routes");
+    let answered = environment.routes.iter().enumerate().filter_map(move |(index, route)| Some(((route.visibility, environment.route_address(route).ok()??.fqdn), routes.index(index))));
+    grouped::<_, _, Vec<_>>(answered.map(|(host, at)| (host, [at]))).into_iter().filter_map(|(host, sites)| Some((host, sites.into_iter().next()?)))
+}
+
+pub(crate) fn check(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
+    let list = Site::from(&environment.id).key("routes");
+    let rows = environment.routes.iter().enumerate().map(|(index, route)| (list.index(index), route, environment.route_address(route))).collect_vec();
+    let unported = |target: &Target| match target {
+        Target::Process(reference) => match environment.process(declared, reference) {
+            Ok(Some((app, process))) if app.serving_port(process).is_none() => Some(format!("{reference} listens on no port")),
+            Ok(_) => None,
+            Err(reason) => Some(reason),
         },
-        Target::Identity => Ok(Some(true)),
+        Target::Container(id) => match environment.containers.iter().filter(|container| container.id == *id).at_most_one() {
+            Ok(None) => Some(format!("`{}` holds no `{id}`", environment.id)),
+            Ok(Some(container)) if container.port.is_none() => Some(format!("`{id}` states no `port`")),
+            Ok(Some(_)) | Err(_) => None,
+        },
+        Target::Identity => None,
     };
-    let unported = routes.iter().filter_map(|(route, at)| match is_ported(at.clone(), &route.target) {
-        Ok(Some(true) | None) => None,
-        Ok(Some(false)) => Some(Refusal::unhonored(at.clone(), Field::Target, By::Port, &within)),
-        Err(refusal) => Some(refusal),
+    let refused = rows.iter().flat_map(|(at, route, address)| {
+        let public = route.visibility == Visibility::Public && matches!(environment.route_zone(route), Some(DnsZone::Cloudflare(_)));
+        let named = match address {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(at.key("zone").refuse(format!("`{}` states no `zone` to answer under", environment.id))),
+            Err(invalid) => Some(at.key("subdomain").refuse(invalid.to_string())),
+        };
+        let edge = (route.edge.is_some() && !public).then(|| at.key("edge").refuse("a tunnel needs a public route in a Cloudflare zone"));
+        let query = route.path.as_ref().is_some_and(HttpPath::has_query).then(|| at.key("path").refuse("a route path holds no query string"));
+        [named, edge, unported(&route.target).map(|reason| at.key("target").refuse(reason)), query].into_iter().flatten()
     });
-    let host = |(route, address): &'_ (&Route, Address)| (route.visibility, address.fqdn.clone());
-    let directories = addressed.iter().filter(|(route, _)| matches!(route.target, Target::Identity)).rev().map(|routed| (host(routed), subject(routed))).collect::<BTreeMap<_, _>>();
-    let claimed = repeated(addressed.iter().map(|routed| (host(routed), subject(routed))))
-        .into_iter()
-        .filter_map(|(host, by)| directories.get(&host).map(|directory| Refusal::Duplicate { subject: directory.clone(), by }));
-    let queried = routes.iter().filter(|(route, _)| route.path.as_ref().is_some_and(HttpPath::has_query)).map(|(_, at)| Refusal::unhonored(at.clone(), Field::RoutePath, By::RouteQuery, &within));
-    let refusals = (!zoneless.is_empty())
-        .then(|| Refusal::unhonored(within.clone(), Field::Routes, By::NoZone, &Subject::Backend))
-        .into_iter()
-        .chain(misnamed.iter().filter_map(|(_, refusal)| refusal.clone()))
-        .chain(edge)
-        .chain(unported)
-        .chain(claimed)
-        .chain(queried)
-        .collect();
-    let overlapping = grouped::<_, _, Vec<_>>(addressed.iter().map(|routed| ((host(routed), routed.0.nested_path()), [subject(routed)])))
-        .into_iter()
-        .filter_map(|((host, _), subjects)| match subjects.as_slice() {
-            [] | [_] => None,
-            _ if directories.contains_key(&host) => duplicates(subjects, within.clone()).next(),
-            [first, ..] => Some(Refusal::Duplicate { subject: first.clone(), by: NEBTreeSet::new(within.clone()) }),
-        })
-        .collect();
-    Findings { names: addressed.iter().map(|routed| (host(routed), within.clone())).collect(), refusals, overlapping }
+    let addressed = rows.iter().filter_map(|(at, route, address)| Some(((route.visibility, &address.as_ref().ok()?.as_ref()?.fqdn), route, at)));
+    let directories = addressed.clone().filter(|(_, route, _)| matches!(route.target, Target::Identity)).map(|(host, ..)| host).collect::<BTreeSet<_>>();
+    let claims = addressed.map(|(host, route, at)| {
+        let path = route.path.as_ref().filter(|path| path.as_ref() != "/" && !directories.contains(&host));
+        ((host, path), at.clone())
+    });
+    let claimed = repeated(claims, |((_, host), path)| format!("`{host}{}` is stated more than once", path.map_or("", AsRef::as_ref)));
+    refused.chain(claimed).collect()
 }
 
 fn contact_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<EmailAddress, D::Error> {

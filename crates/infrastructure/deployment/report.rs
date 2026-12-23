@@ -429,7 +429,7 @@ impl Plan {
             .map(|instance| {
                 let (member, on, form) = match &instance.placed.form {
                     Hosting::Machine { member, on } => (Some(*member), machine(on), None),
-                    Hosting::Vendor(form) => (None, None, Some(form.clone())),
+                    Hosting::Provider(form) => (None, None, Some(form.clone())),
                 };
                 Service { r#move: instance.placed.r#move, ..service(instance, member, on, form, instance.placed.major.or_else(|| member.map(major))) }
             })

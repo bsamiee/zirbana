@@ -2,9 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::errors::InvalidValue;
 use zirbana::names::{Folder, Name};
 use zirbana::reference::{Id, Owner};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
@@ -14,32 +13,27 @@ use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::resources::{Os, Resources, resolved};
 use zirbana_placement::services::{Home, Share, ShareKind, Work};
+use zirbana_project_tests::{assert_refused, checked, decode};
 
 use super::app;
 use crate::Failure;
-use crate::fixtures::decode;
-use crate::refusals::{assert_refusals, checked};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn document(apps: impl IntoIterator<Item = String>) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.into_iter().join(",")) }
 
-fn planned(text: &str) -> Result<Result<Resources, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
-    checked(text).map(|checked| checked.and_then(|document| resolved(&document, Os::Linux)))
-}
-
-fn of(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: format!("app:{app}").parse()?, key: key.parse()? }) }
+fn of(app: &str, key: &str) -> Result<Owner, InvalidValue> { Ok(Owner::App { app: format!("app:{app}").parse()?, key: key.parse()? }) }
 
 // --- [HOMES] ---------------------------------------------------------------------------
 
 #[test]
 fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(), Failure> {
-    fn named(name: &str) -> Result<Owner, Refusal> { Ok(Owner::Backend { name: Name::try_new(name)? }) }
-    fn here<const S: usize>(name: Owner, retention: &str, senders: [(Owner, usize); S]) -> Result<Work, Refusal> {
+    fn named(name: &str) -> Result<Owner, InvalidValue> { Ok(Owner::Backend { name: Name::try_new(name)? }) }
+    fn here<const S: usize>(name: Owner, retention: &str, senders: [(Owner, usize); S]) -> Result<Work, InvalidValue> {
         Ok(Work { name, home: Home::Here { retention: retention.parse()?, partition: None, senders: BTreeMap::from(senders) } })
     }
-    fn there(name: Owner, receiver: &str) -> Result<Work, Refusal> { Ok(Work { name, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) }) }
-    fn database<const Q: usize, const T: usize>(owner: Owner, spelling: &str, queues: [Result<Work, Refusal>; Q], streams: [Result<Work, Refusal>; T]) -> Result<Share, Refusal> {
+    fn there(name: Owner, receiver: &str) -> Result<Work, InvalidValue> { Ok(Work { name, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) }) }
+    fn database<const Q: usize, const T: usize>(owner: Owner, spelling: &str, queues: [Result<Work, InvalidValue>; Q], streams: [Result<Work, InvalidValue>; T]) -> Result<Share, InvalidValue> {
         let (queues, streams) = (queues.into_iter().collect::<Result<_, _>>()?, streams.into_iter().collect::<Result<_, _>>()?);
         Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams, .. }, spelling: spelling.to_owned(), replicas: 1 })
     }
@@ -150,14 +144,14 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
 // --- [LIMITS]
 
 #[rstest]
-#[case::stream_database_past_57(vec![("portfolio".to_owned(), format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(48)))], vec![("portfolio".to_owned(), "s".repeat(48), 57)])]
+#[case::stream_database_past_57(vec![("portfolio".to_owned(), format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(48)))], vec![("portfolio".to_owned(), "s".repeat(48))])]
 #[case::stream_database_of_57(vec![("portfolio".to_owned(), format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(47)))], vec![])]
 #[case::sender_role_past_63(
     vec![
         ("media".to_owned(), r#"{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#.to_owned()),
         ("m".repeat(56), r#"{"uploads":{"queue":{"name":"uploads"}}}"#.to_owned()),
     ],
-    vec![("m".repeat(56), "uploads".to_owned(), 63)]
+    vec![("m".repeat(56), "uploads".to_owned())]
 )]
 #[case::sender_role_of_63(
     vec![
@@ -177,13 +171,11 @@ fn queue_grants_and_stream_outboxes_follow_their_database_owners() -> Result<(),
     ],
     vec![]
 )]
-fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<(String, String)>, #[case] refused: Vec<(String, String, usize)>) -> Result<(), Refusal> {
-    let want = refused
-        .iter()
-        .map(|(app, key, limit)| Ok(Refusal::Unhonored { subject: Box::new(Subject::Owner(of(app, key)?)), field: Field::Name, by: By::Limit(*limit), within: Box::new(Subject::Local) }))
-        .collect::<Result<Vec<_>, Refusal>>()?;
+fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<(String, String)>, #[case] refused: Vec<(String, String)>) -> Result<(), Failure> {
+    let want = refused.iter().map(|(app, key)| format!("`{app}.{key}`")).collect::<Vec<_>>();
     let text = document(apps.iter().map(|(name, needs)| app(name, &format!(r#","needs":{needs}"#))));
-    assert_refusals(&text, planned, &want, "PostgreSQL database and sender role limits");
+    let outcome = checked(&text)?.and_then(|document| resolved(&document, Os::Linux));
+    assert_refused(outcome, &want.iter().map(String::as_str).collect::<Vec<_>>(), "PostgreSQL database and sender role limits");
     Ok(())
 }
 

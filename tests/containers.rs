@@ -20,7 +20,8 @@ use base64::engine::general_purpose::URL_SAFE;
 use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Network, NetworkSettings, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, Network,
+    NetworkSettings, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
@@ -31,7 +32,7 @@ use serde_json::{Value, json};
 use tiny_http::{Method, Response, Server};
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::Container;
-use zirbana::errors::Refusal;
+use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::names::Name;
 use zirbana::project::DocumentError;
 use zirbana_deployment::DeploymentError;
@@ -45,10 +46,9 @@ use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Docker, DockerError, Gateway, ImageReference, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_project_tests::decode;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, Host, PinnedImage, RegistryError};
-
-use crate::fixtures::decode;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -73,7 +73,7 @@ pub(crate) enum Failure {
     #[error(transparent)]
     Document(#[from] DocumentError),
     #[error(transparent)]
-    Refused(#[from] Refusal),
+    Refused(#[from] InvalidValue),
     #[error("{}", _0.first())]
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
@@ -348,7 +348,10 @@ fn a_changed_container_names_each_field_and_a_rebuilt_network_replaces_its_membe
 
     held.state = Some(ContainerState { running: Some(true), status: Some(ContainerStateStatusEnum::RUNNING), ..ContainerState::default() });
     let on = |network: &str| NetworkSettings {
-        networks: Some(HashMap::from([("zirbana.tools.local".to_owned(), EndpointSettings { aliases: Some(vec!["search".to_owned()]), network_id: Some(network.to_owned()), ..EndpointSettings::default() })])),
+        networks: Some(HashMap::from([(
+            "zirbana.tools.local".to_owned(),
+            EndpointSettings { aliases: Some(vec!["search".to_owned()]), network_id: Some(network.to_owned()), ..EndpointSettings::default() },
+        )])),
         ..NetworkSettings::default()
     };
     held.network_settings = Some(on("project-bridge"));

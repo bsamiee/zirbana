@@ -351,7 +351,7 @@ fn remaining(deadline: Option<Instant>) -> core::time::Duration {
 
 fn unreached(machine: &Name) -> DeploymentError { DeploymentError::Unsupported { target: machine.clone(), reason: "no reachable recorded host for the PostgreSQL backup".to_owned() } }
 
-fn unrecorded(database: &Database) -> DriverError { DriverError::from(PlanError::Unrecorded { instance: database.instance.clone() }) }
+fn unrecorded(database: &Database) -> DriverError { DriverError::from(PlanError::unrecorded(&database.instance)) }
 
 // --- [RECOVERY]
 

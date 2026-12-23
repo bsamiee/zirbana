@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, NEVec};
+use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start, Supervision};
-use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope, Supervisor};
-use zirbana::errors::{By, Field, Refusal, Rule, Subject, grouped};
+use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
+use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::Project;
@@ -125,22 +125,16 @@ const fn signal_of(signal: Signal) -> zirbana_service_manager::Signal {
     }
 }
 
-pub(crate) fn refusals(failures: NEVec<ServiceError>, prefix: &str, within: &Subject) -> Result<NEVec<Refusal>, NEVec<ServiceError>> {
+pub(crate) fn refusals(failures: NEVec<ServiceError>, prefix: &str) -> Result<NEVec<Refusal>, NEVec<ServiceError>> {
     let translate = |failure: &ServiceError| {
         let ServiceError::Unsupported { service, field, manager, found } = failure else { return None };
-        match field {
-            zirbana_service_manager::Field::WorkingDirectory => Some(Refusal::Value { rule: Rule::WorkingDirectory, found: found.clone() }),
-            zirbana_service_manager::Field::OpenFiles => Some(Refusal::Unhonored {
-                subject: Subject::Thing { kind: Kind::Daemon, name: service.strip_prefix(prefix)?.parse().ok()? }.into(),
-                field: Field::Files,
-                by: By::Supervisor(match manager {
-                    Manager::Launchd => Supervisor::Launchd,
-                    Manager::Systemd => Supervisor::Systemd,
-                }),
-                within: within.clone().into(),
-            }),
-            _ => None,
-        }
+        let at = Site::from(Subject::Thing { kind: Kind::Daemon, name: service.strip_prefix(prefix)?.parse().ok()? });
+        let at = match field {
+            zirbana_service_manager::Field::WorkingDirectory => at.key("cwd"),
+            zirbana_service_manager::Field::OpenFiles => at.keys(&["limits", "files"]),
+            _ => return None,
+        };
+        Some(at.refuse(format!("{manager} cannot honor `{found}`")))
     };
     failures.iter().map(translate).collect::<Option<Vec<_>>>().and_then(NEVec::try_from_vec).ok_or(failures)
 }
@@ -159,17 +153,18 @@ pub(crate) async fn find_programs<K>(machine: &Machine, folders: &OsStr, daemons
 pub fn resolve_programs(
     daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>,
     found: &BTreeMap<(Scope, String), PathBuf>,
-    within: &Subject,
 ) -> Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, NEVec<Refusal>> {
+    let resolve = |daemon: &Daemon<_, Scope>, program: &str| {
+        let answered = found.get(&(daemon.scope, program.to_owned())).ok_or_else(|| format!("no `{program}` is on the search path of its host"))?;
+        let path = answered.to_str().ok_or_else(|| format!("`{}` is not UTF-8 text", answered.display()))?;
+        path.parse::<Program>().map_err(|invalid| invalid.to_string()).and_then(|absolute| absolute.bare().is_none().then_some(absolute.clone()).ok_or_else(|| format!("`{path}` is no path from `/`")))
+    };
     let (located, refused): (Vec<_>, Vec<_>) = daemons
         .into_iter()
         .map(|daemon| match (daemon.command.program.bare(), &daemon.binary) {
-            (Some(program), Binary::Present) => match found.get(&(daemon.scope, program.to_owned())).map(|answered| (answered, answered.to_str().map(str::parse::<Program>))) {
-                Some((_, Some(Ok(absolute)))) if absolute.bare().is_none() => Ok(Daemon { command: CommandLine { program: absolute, ..daemon.command }, ..daemon }),
-                Some((_, Some(Ok(answer)))) => Err(Refusal::Value { rule: Rule::Program, found: answer.as_ref().to_owned() }),
-                Some((_, Some(Err(refused)))) => Err(refused),
-                Some((answered, None)) => Err(Refusal::Value { rule: Rule::Program, found: answered.display().to_string() }),
-                None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.to_owned()), within: Box::new(within.clone()) }),
+            (Some(program), Binary::Present) => match resolve(&daemon, program) {
+                Ok(absolute) => Ok(Daemon { command: CommandLine { program: absolute, ..daemon.command }, ..daemon }),
+                Err(reason) => Err(Site::from(&daemon.id).key("command").index(0).refuse(reason)),
             },
             (_, _) => Ok(daemon),
         })
@@ -178,22 +173,6 @@ pub fn resolve_programs(
 }
 
 // --- [MACHINES]
-
-pub(crate) fn dependencies(environment: &Name, daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>]) -> Result<(), DeploymentError> {
-    let placements = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| ((&daemon.on, &daemon.id), [daemon.scope])));
-    let duplicates = daemons
-        .iter()
-        .duplicates_by(|daemon| (daemon.on.name(), daemon.id.name()))
-        .map(|daemon| Refusal::Duplicate { subject: Subject::from(&daemon.id), by: NEBTreeSet::new(Subject::from(&daemon.on)) });
-    let dependencies = daemons.iter().flat_map(|daemon| {
-        daemon.after.iter().filter_map(|after| match placements.get(&(&daemon.on, after)) {
-            Some(scopes) if scopes.contains(&daemon.scope) => None,
-            Some(_) => Some(Refusal::Unhonored { subject: Subject::from(&daemon.id).into(), field: Field::After, by: By::Supervisor(Supervisor::Systemd), within: Subject::from(&daemon.on).into() }),
-            None => Some(Refusal::Unresolved { subject: Subject::from(&daemon.id), names: Subject::from(after), within: Subject::from(&daemon.on).into() }),
-        })
-    });
-    NEVec::try_from_vec(duplicates.chain(dependencies).collect()).map_or(Ok(()), |refusals| Err(DeploymentError::Refused { refusals, environment: Some(environment.clone()) }))
-}
 
 pub(crate) async fn reconcile(
     connection: &zirbana_ssh::Client,
@@ -204,17 +183,16 @@ pub(crate) async fn reconcile(
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
     let prefix = service_prefix(project);
-    let subject = Subject::from(machine);
     let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(environment.clone()) };
     let wanted = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| Daemon { on: (), ..daemon.clone() }).collect::<Vec<_>>();
     let host = Machine::from(connection.clone());
     let (home, _) = destination(&host, machine.name()).await?;
     let found = find_programs(&host, Manager::Systemd.default_path().as_ref(), &wanted, bound).await?;
-    let wanted = resolve_programs(wanted, &found, &subject).map_err(refused)?;
+    let wanted = resolve_programs(wanted, &found).map_err(refused)?;
     let services = wanted.iter().map(|daemon| service(&prefix, daemon, &home)).collect::<Vec<_>>();
     let manager = manager(host.clone(), &home);
     manager.recover(&prefix, bound).await?;
     let observation = manager.observe(&prefix, &services, bound).await?;
-    let plan = manager.plan(&prefix, &services, &observation).map_err(|failures| refusals(failures, &prefix, &subject).map_or_else(DeploymentError::from, refused))?;
+    let plan = manager.plan(&prefix, &services, &observation).map_err(|failures| refusals(failures, &prefix).map_or_else(DeploymentError::from, refused))?;
     Ok(manager.apply(&plan, bound).await?)
 }

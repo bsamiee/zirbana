@@ -8,7 +8,7 @@ use serde::de::{Error, MapAccess};
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::errors::{Refusal, Rule};
+use crate::errors::InvalidValue;
 use crate::names::{Domain, Key, Name, domain_pattern, name_pattern};
 use crate::schema::Annotation;
 
@@ -51,7 +51,7 @@ impl<const KIND: Kind> Id<KIND> {
     #[must_use]
     pub const fn name(&self) -> &Name { &self.name }
 
-    pub fn parse_name(name: &str) -> Result<Self, Refusal> { Name::try_new(name).and_then(Self::try_from) }
+    pub fn parse_name(name: &str) -> Result<Self, InvalidValue> { Name::try_new(name).and_then(Self::try_from) }
 }
 
 impl<const KIND: Kind> AsRef<Name> for Id<KIND> {
@@ -63,23 +63,23 @@ impl<const KIND: Kind> core::borrow::Borrow<Name> for Id<KIND> {
 }
 
 impl<const KIND: Kind> TryFrom<Name> for Id<KIND> {
-    type Error = Refusal;
+    type Error = InvalidValue;
 
     fn try_from(value: Name) -> Result<Self, Self::Error> {
         match reserved(KIND) {
-            Some(word) if value.as_ref() == word => Err(Refusal::Value { rule: Rule::Identity(KIND), found: format!("{KIND}:{value}") }),
+            Some(word) if value.as_ref() == word => Err(unidentified(KIND, format!("{KIND}:{value}"))),
             Some(_) | None => Ok(Self { name: value }),
         }
     }
 }
 
 impl<const KIND: Kind> FromStr for Id<KIND> {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
             Some((Ok(kind), name)) if kind == KIND => Self::parse_name(name),
-            Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: s.to_owned() }),
+            Some((Ok(_) | Err(_), _)) | None => Err(unidentified(KIND, s)),
         }
     }
 }
@@ -93,10 +93,10 @@ pub struct ZoneId {
 }
 
 impl FromStr for ZoneId {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.strip_prefix("zone:").and_then(|domain| Domain::try_new(domain).ok()).map(|domain| Self { domain }).ok_or_else(|| Refusal::Value { rule: Rule::Zone, found: s.to_owned() })
+        s.strip_prefix("zone:").and_then(|domain| Domain::try_new(domain).ok()).map(|domain| Self { domain }).ok_or_else(|| InvalidValue::new("a zone: `zone:` and a domain", s))
     }
 }
 
@@ -117,8 +117,8 @@ impl ProcessReference {
     #[must_use]
     pub fn hostname(&self) -> impl fmt::Display + '_ { fmt::from_fn(|out| write!(out, "{}.{}", self.app.name(), self.process)) }
 
-    pub fn from_hostname(hostname: &str) -> Result<Self, Refusal> {
-        let (app, process) = hostname.split_once('.').ok_or_else(|| Refusal::Value { rule: Rule::ProcessHostname, found: hostname.to_owned() })?;
+    pub fn from_hostname(hostname: &str) -> Result<Self, InvalidValue> {
+        let (app, process) = hostname.split_once('.').ok_or_else(|| InvalidValue::new("a process hostname: its app's name, a dot, and its process name", hostname))?;
         Ok(Self { app: Id::parse_name(app)?, process: Name::try_new(process)? })
     }
 
@@ -177,4 +177,8 @@ pub const fn reserved(kind: Kind) -> Option<&'static str> {
         Kind::App => Some("pg"),
         Kind::Container | Kind::Daemon | Kind::Machine | Kind::Instance => None,
     }
+}
+
+fn unidentified(kind: Kind, found: impl Into<String>) -> InvalidValue {
+    InvalidValue::new(format!("an identity written `{kind}:` and a name{}", reserved(kind).into_iter().format_with("", |word, write| write(&format_args!(" other than `{word}`")))), found)
 }

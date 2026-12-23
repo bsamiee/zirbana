@@ -3,7 +3,6 @@ use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
-use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time;
 use zirbana::names::Name;
@@ -81,7 +80,7 @@ pub(crate) async fn with_helper<T>(
     mode: HelperMode<'_>,
     run: impl AsyncFnOnce(PostgresTools<'_>) -> Result<T, DriverError>,
 ) -> Result<T, DriverError> {
-    let container = crate::ownership::unit(project, instance, None).map_err(|refusal| zirbana_placement::PlanError::Refused(NEVec::new(refusal)))?;
+    let container = crate::ownership::unit(project, instance, None).map_err(zirbana_placement::PlanError::from)?;
     let target = docker.api().inspect_container(&container, None).await?;
     let image = target.image.ok_or_else(|| io::Error::other(format!("missing PostgreSQL image for {container}")))?;
     let endpoint = project.network().name;

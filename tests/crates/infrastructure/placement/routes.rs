@@ -3,10 +3,10 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::{NEBTreeMap, NEBTreeSet, nev};
+use nonempty_collections::{NEBTreeMap, nev};
 use rstest::rstest;
 use zirbana::app::process::{HttpPath, Once, Probe, Ready, Restart, Start, Supervision};
-use zirbana::errors::{Refusal, Row, Subject};
+use zirbana::errors::InvalidValue;
 use zirbana::names::{Domain, Name};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
@@ -17,10 +17,10 @@ use zirbana_placement::catalog::Member;
 use zirbana_placement::placement::{Routed, placed};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::Hosting;
+use zirbana_placement_tests::{observed, solved};
+use zirbana_project_tests::{assert_refused, decode};
 
 use super::app;
-use crate::fixtures::{decode, thing};
-use crate::solutions::{observed, solved};
 use crate::{Failure, process};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -42,7 +42,7 @@ fn machines(names: &[&str]) -> String {
     format!(r#","machines":[{}]"#, rows.join(","))
 }
 
-fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, Refusal> { Id::try_from(Name::try_new(name)?) }
+fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, InvalidValue> { Id::try_from(Name::try_new(name)?) }
 
 // --- [ROUTES] --------------------------------------------------------------------------
 
@@ -71,7 +71,7 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
 ) -> Result<(), Failure> {
     let production = environment("production", &format!("{zone}{}{SEARCH}{stated}", machines(&["web"])));
     let document = backend(&[app("portfolio", &format!(r#","processes":{processes}"#))], &[production])?;
-    let expected = |(container, subdomain, path, host): &(Option<&str>, Option<&str>, Option<&str>, Option<&str>)| -> Result<Routed, Refusal> {
+    let expected = |(container, subdomain, path, host): &(Option<&str>, Option<&str>, Option<&str>, Option<&str>)| -> Result<Routed, InvalidValue> {
         let target = match container {
             Some(name) => Target::Container(Id::try_from(Name::try_new(*name)?)?),
             None => Target::Process(process("portfolio", "web")?),
@@ -99,9 +99,9 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
 }
 
 #[rstest]
-#[case::two_apps_derive_it_in_one_environment(r#","processes":{"web":{"port":4000}}"#, "", None, &["portfolio", "resize"], &[])]
+#[case::two_apps_derive_it_in_one_environment(r#","processes":{"web":{"port":4000}}"#, "", None, &["process `web` of `app:resize` <- process `web` of `app:portfolio`"], &[])]
 #[case::its_environment_runs_one_of_the_two(r#","processes":{"web":{"port":4000}}"#, r#","apps":["app:portfolio"]"#, None, &[], &[("production", "example.com", None)])]
-#[case::another_environment_derives_it("", "", Some(""), &["production", "staging"], &[])]
+#[case::another_environment_derives_it("", "", Some(""), &["process `web` of `app:portfolio` <- process `web` of `app:portfolio`"], &[])]
 #[case::one_environment_states_one_name_at_two_paths(
     "",
     r#","routes":[{"target":"container:search","subdomain":"search","path":"/a"},{"target":"container:search","subdomain":"search","path":"/b"}]"#,
@@ -119,18 +119,10 @@ fn route_conflicts_follow_the_hostname_and_path_in_each_environment(
     let apps = [app("portfolio", r#","processes":{"web":{"port":3000}}"#), app("resize", resize)];
     let stage = staging.map(|fields| environment("staging", &format!("{ZONE}{}{SEARCH}{fields}", machines(&["stage"]))));
     let environments = iter::chain([environment("production", &format!("{ZONE}{}{SEARCH}{production}", machines(&["web"])))], stage).collect::<Vec<_>>();
-    let apex = Subject::from(Row::Route { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: None, path: None });
-    let same_environment = !resize.is_empty() && production.is_empty();
-    let holding = by.iter().map(|name| if same_environment { process(name, "web").map(Subject::Process) } else { thing(Kind::Environment, name) }).collect::<Result<_, _>>()?;
-    let want = NEBTreeSet::try_from_set(holding).map(|owners| Refusal::Duplicate { subject: apex, by: owners });
     let definition = backend(&apps, &environments)?;
-    match want {
-        Some(refusal) => {
-            let faults = definition.environments.iter().map(|environment| placed(&definition, environment).map_err(Vec::from)).collect::<Vec<_>>();
-            let expected = vec![Err(vec![refusal]); environments.len()];
-            assert_eq!(faults, expected, "{environments:?}");
-        }
-        None => {
+    match by {
+        [_, ..] => definition.environments.iter().for_each(|environment| assert_refused(placed(&definition, environment), by, &environment.id.to_string())),
+        [] => {
             let placements = definition.environments.iter().map(|environment| solved(&definition, environment, observed(environment))).collect::<Result<Vec<_>, _>>()?;
             let mut routed = definition
                 .environments
@@ -217,7 +209,7 @@ fn a_process_uses_the_declared_replica_total_and_observed_capacity(#[case] on: &
         keep: Supervision { start: Start::Boot, restart: Restart::Always, ready: Some(Ready::Probe { probe: Probe::Tcp(const { NonZero::new(8787).unwrap() }), within: "60s".parse()? }), .. },
     })
 )]
-fn process_runs_as_its_writer_states_each_copy(#[case] source: &str, #[case] processes: &str, #[case] want: fn() -> Result<Run, Refusal>) -> Result<(), Failure> {
+fn process_runs_as_its_writer_states_each_copy(#[case] source: &str, #[case] processes: &str, #[case] want: fn() -> Result<Run, InvalidValue>) -> Result<(), Failure> {
     let app = format!(r#"{{"id":"app:portfolio","source":{source}{processes}}}"#);
     let document = backend(&[app], &[environment("production", &machines(&["web"]))])?;
     let environment = document.environments.first().ok_or(Failure::Environment)?;
@@ -246,7 +238,7 @@ fn storage_proxy_follows_the_bucket_home(#[case] needs: &str, #[case] placement:
     evidence.addresses = BTreeMap::from([(web.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 7).into()])), (box_host.name().clone(), BTreeSet::from([Ipv4Addr::new(10, 30, 1, 8).into()]))]);
     let plan = solved(&document, environment, evidence)?;
     let proxies = plan.resources.instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy).map(|instance| &instance.placed.form).collect::<Vec<_>>();
-    let expected_proxies = want.iter().map(|host| Ok(Hosting::Machine { member: Member::Traefik, on: machine(host)? })).collect::<Result<Vec<_>, Refusal>>()?;
+    let expected_proxies = want.iter().map(|host| Ok(Hosting::Machine { member: Member::Traefik, on: machine(host)? })).collect::<Result<Vec<_>, InvalidValue>>()?;
     assert_eq!(proxies, expected_proxies.iter().collect::<Vec<_>>());
     let addresses = plan.routes.iter().map(|route| (route.fqdn.as_ref(), route.route.path.as_ref(), &route.route.target)).collect::<Vec<_>>();
     assert_eq!(addresses, [("example.com", None, &Target::Process(process("portfolio", "web")?))]);

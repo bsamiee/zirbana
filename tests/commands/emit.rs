@@ -154,8 +154,8 @@ fn hosts_report_both_independently_unresolved_build_settings(#[case] shop: u32, 
     let mut reports = stderr.lines().filter_map(|line| line.split_once("written at ").map(|(_, diagnostic)| diagnostic)).collect::<Vec<_>>();
     reports.sort_unstable();
     let mut wanted = [
-        format!("{file}:{shop}: `MODE` of `app:shop` names `shop.missingShop`, which `app:shop` does not hold"),
-        format!("{file}:{worker}: `INBOX` of `app:worker` names `worker.missingWorker`, which `app:worker` does not hold"),
+        format!("{file}:{shop}: `app:shop` source.node.env.MODE: `app:shop` has no setting `missingShop`"),
+        format!("{file}:{worker}: `app:worker` source.node.env.INBOX: `app:worker` has no setting `missingWorker`"),
     ];
     wanted.sort_unstable();
     assert_eq!(reports, wanted.each_ref().map(String::as_str), "each missing setting is reported at its app's writer: {stderr}");
@@ -313,7 +313,7 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
         "import { backend, daemon } from \"zirbana\";\nconst first = daemon(\"api\", { command: [\"a\"] });\n",
         "const second = daemon(\"api\", { command: [\"b\"] });\nexport default backend(\"tools\", { local: { daemons: [first, second] } });\n",
     ))],
-    &["refuses, written at backend.ts:3: `daemon:api` is stated more than once"],
+    &["refuses, written at backend.ts:3: `local` daemons[1]"],
     &["backend.ts:2"],
 )]
 #[case::rule_across_records_of_an_environment_whose_identity_local_also_holds(
@@ -328,7 +328,7 @@ fn two_definitions_are_refused_before_either_is_evaluated() -> io::Result<()> {
             "\nexport const second = container('web', { image: 'busybox:1.37.0' });\n",
         )),
     ],
-    &["refuses, written at production.ts:4: `container:web` is stated more than once, by `environment:production`"],
+    &["refuses, written at production.ts:4: `environment:production` containers[1]"],
     &["production.ts:2"],
 )]
 #[case::python_field_of_a_record_a_builder_returned(

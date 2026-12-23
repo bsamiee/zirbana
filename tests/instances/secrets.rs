@@ -1,12 +1,12 @@
 use itertools::Itertools;
 use rstest::rstest;
-use zirbana::errors::{Refusal, Subject};
-use zirbana::reference::{Kind, Owner, ZoneId};
+use zirbana::errors::{InvalidValue, Subject};
+use zirbana::names::Name;
+use zirbana::reference::{Kind, Owner};
 use zirbana_deployment::accounts::credentials::{BACKBLAZE, CLOUDFLARE, CredentialSets, DIGITALOCEAN, R2, SPACES, Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::{Scope, input_variables, required, unheld};
-
-use crate::fixtures::{decode, thing};
-use crate::solutions::{observed, solved};
+use zirbana_placement_tests::{observed, solved};
+use zirbana_project_tests::{assert_refused, decode};
 
 // --- [REQUIREMENTS] --------------------------------------------------------------------
 
@@ -23,11 +23,13 @@ struct Required {
     value: Secret,
 }
 
-fn credential(owner: Subject, scope: Option<&str>, sets: CredentialSets, first: Operation) -> Result<Required, Refusal> {
+fn credential(owner: Subject, scope: Option<&str>, sets: CredentialSets, first: Operation) -> Result<Required, InvalidValue> {
     Ok(Required { first, owner, value: Secret::Credential { scope: scope.map(str::parse).transpose()?, sets } })
 }
 
-fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, Refusal> { Ok(Required { first, owner, value: Secret::Named(name.parse()?) }) }
+fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, InvalidValue> { Ok(Required { first, owner, value: Secret::Named(name.parse()?) }) }
+
+fn thing(kind: Kind, name: &str) -> Result<Subject, InvalidValue> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }
 
 // --- [SECRETS] -------------------------------------------------------------------------
 
@@ -85,7 +87,7 @@ fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, Refus
     }"#,
     || Ok(vec![
         credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
-        credential(Subject::from(&"zone:example.com".parse::<ZoneId>()?), None, CLOUDFLARE, Operation::Access)?,
+        credential(Subject::Zone("zone:example.com".parse()?), None, CLOUDFLARE, Operation::Access)?,
         credential(thing(Kind::Machine, "web")?, None, DIGITALOCEAN, Operation::Access)?,
         credential(thing(Kind::Environment, "production")?, None, BACKBLAZE, Operation::Backup)?,
         credential(thing(Kind::Instance, "object-storage-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
@@ -112,13 +114,13 @@ fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, Refus
     ] }] }"#,
     || Ok(vec![])
 )]
-#[case::vendor_form_no_instance_takes(
+#[case::provider_form_no_instance_takes(
     r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "forms": ["cloudflare.r2"] }] }"#,
     || Ok(vec![])
 )]
 fn each_operation_requests_only_the_inputs_of_its_owners(
     #[case] text: &str,
-    #[case] want: fn() -> Result<Vec<Required>, Refusal>,
+    #[case] want: fn() -> Result<Vec<Required>, InvalidValue>,
     #[case(default(None))] variables: Option<(&[&str], &[&str])>,
 ) -> Result<(), Box<dyn core::error::Error>> {
     let document = decode(text)?;
@@ -129,17 +131,11 @@ fn each_operation_requests_only_the_inputs_of_its_owners(
     let actual = [Scope::Access, Scope::Backup, Scope::deploy(&placement)].map(|scope| required(&document, environment, scope));
     assert_eq!(actual, [Operation::Access, Operation::Backup, Operation::Deploy].map(expected), "{text}");
     variables
-        .map(|(expected_vars, supplied)| -> Result<(), Refusal> {
+        .map(|(expected_vars, supplied)| -> Result<(), InvalidValue> {
             let deployed = &actual[2];
             assert_eq!(input_variables(deployed).iter().map(AsRef::as_ref).counts(), expected_vars.iter().copied().counts());
-            let within = thing(Kind::Environment, "production")?;
-            let missing = unheld(deployed.iter().cloned(), |name| supplied.contains(&name), false, &within);
-            let expected_refusal = Refusal::Unresolved {
-                subject: Subject::Owner(Owner::App { app: "app:portfolio".parse()?, key: "stripeKey".parse()? }),
-                names: Subject::Secret(Secret::Named("ZIRBANA_APP_PORTFOLIO__STRIPE_KEY".parse()?).to_string()),
-                within: within.into(),
-            };
-            assert_eq!(missing, Err(nonempty_collections::nev![expected_refusal]));
+            let missing = unheld(deployed.iter().cloned(), |name| supplied.contains(&name), false);
+            assert_refused(missing, &["`portfolio.stripeKey`"], text);
             Ok(())
         })
         .transpose()?;

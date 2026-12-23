@@ -112,6 +112,7 @@ pub fn roles(database: &str, definitions: &[QueueDefinition]) -> impl Iterator<I
     relay.into_iter().chain(producers(definitions).into_iter().map(str::to_owned))
 }
 
+#[must_use]
 pub fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {
     let databases = requests.iter().map(|request| request.spelling).collect::<BTreeSet<_>>();
     let relays = requests.iter().filter(|request| !request.queues.definitions.is_empty()).flat_map(|request| {
@@ -153,7 +154,7 @@ pub(crate) async fn plan(server: &Server<'_>, request: &DatabaseRequest<'_>, exi
     if request.queues.definitions.is_empty() {
         return Ok(Vec::new());
     }
-    let is_current = if exists { server.has_current_schema(database, &declared()).await? == Some(true) } else { false };
+    let is_current = exists && server.has_current_schema(database, &declared()).await? == Some(true);
     let observed = if is_current {
         let (queues, state) = server
             .endpoints

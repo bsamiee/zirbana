@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::slice;
 
 use bollard::models::{ContainerInspectResponse, Network, NetworkCreateRequest, SystemInfo, SystemVersion, Volume, VolumeCreateRequest};
-use nonempty_collections::{NEVec, nebts, nev};
+use nonempty_collections::{NEVec, nev};
 use secrecy::SecretString;
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana::app::process::{Http, HttpPath, Probe, Ready, Restart, Signal, Start, Stop, Supervision};
 use zirbana::container::Container;
-use zirbana::errors::{Refusal, Rule, Subject};
+use zirbana::errors::Subject;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::Kind;
@@ -30,8 +30,9 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Dependencies, Plan};
 use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Daemon, DockerError, Gateway, ImageReference, ImageStore, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, InstancePort, Member};
+use zirbana_placement::catalog::{Generated, Member};
 use zirbana_placement::resources::Os;
+use zirbana_project_tests::assert_refused;
 
 use super::{BRIDGE, Failure, IMAGE, PROJECT, holding, labels, owned, platform, row, search, tools};
 
@@ -180,22 +181,32 @@ fn object_stores_share_the_proxy_with_independent_networks_listeners_and_upstrea
 #[test]
 fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_name() -> Result<(), Failure> {
     let home = TempDir::new()?;
-    let unported = nev![InstancePort { instance: Name::try_new("cache")?, port: SERVED }, InstancePort { instance: Name::try_new("cache-pooler")?, port: POOLED }];
     let got = parted(&home, "cache", nev![server(), pooler()], &[], &[])?;
-    assert_matches!(got, Err(failures) if matches!(refusal(&failures), Some(PlanError::Unported { ports }) if *ports == unported), "both ports kept by no record");
-    let thing = |kind, name: &str| Name::try_new(name).map(move |named| Subject::Thing { kind, name: named });
-    let duplicate = nev![Refusal::Duplicate { subject: thing(Kind::Container, "cache-pooler")?, by: nebts![thing(Kind::Container, "cache-pooler")?, thing(Kind::Instance, "cache")?] }];
-    assert_matches!(
-        parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[row("cache-pooler", "", Os::Linux)?, row("cache-replica", "", Os::Linux)?])?,
-        Err(failures) if matches!(refusal(&failures), Some(PlanError::Refused(refused)) if *refused == duplicate),
-        "a declared container under the pooler's name, and one under no name of the part"
-    );
-    let long = nev![Refusal::Value { rule: Rule::Name, found: format!("{}-pooler", "c".repeat(57)) }];
-    assert_matches!(
-        parted(&home, &"c".repeat(57), nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?,
-        Err(failures) if matches!(refusal(&failures), Some(PlanError::Refused(refused)) if *refused == long),
-        "an instance of 57 letters, whose pooler's name holds 64"
-    );
+    let subject = |kind, name: &str| Name::try_new(name).map(move |name| Subject::Thing { kind, name });
+    let unported = [subject(Kind::Instance, "cache")?, subject(Kind::Instance, "cache-pooler")?];
+    let faults = match &got {
+        Err(DeploymentError::Driver(errors)) => errors
+            .iter()
+            .filter_map(|error| match error {
+                DriverError::Plan(plan) => match plan.as_ref() {
+                    PlanError::Unconnected { subject, .. } => Some(&**subject),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    assert_eq!(faults, unported.iter().collect::<Vec<_>>(), "both ports kept by no record");
+    let refused = |outcome: Result<_, DeploymentError>| match outcome.as_ref().err().and_then(refusal) {
+        Some(PlanError::Refused(refusals)) => Err(refusals.clone()),
+        _ => Ok(()),
+    };
+    let rows = [row("cache-pooler", "", Os::Linux)?, row("cache-replica", "", Os::Linux)?];
+    let taken = parted(&home, "cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &rows)?;
+    assert_refused(refused(taken), &["`instance:cache` <- `container:cache-pooler`"], "a declared container under the pooler's name, and one under no name of the part");
+    let long = parted(&home, &"c".repeat(57), nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?;
+    assert_refused(refused(long), &["the backend"], "an instance of 57 letters, whose pooler's name holds 64");
     Ok(())
 }
 

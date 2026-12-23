@@ -13,7 +13,7 @@ use octocrab::models::{IssueState, Repository, RepositoryId};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::provider::github::valid_branch;
 use zirbana::quantities::Duration;
@@ -30,7 +30,7 @@ pub(crate) struct Preview {
 }
 
 impl Preview {
-    pub(crate) fn environment(self, production: &Name) -> Result<Id<{ Kind::Environment }>, Refusal> {
+    pub(crate) fn environment(self, production: &Name) -> Result<Id<{ Kind::Environment }>, InvalidValue> {
         Name::try_new(format!("pr-{}-{}", self.pull, preview_namespace(self.source.repository, production))).and_then(Id::try_from)
     }
 }

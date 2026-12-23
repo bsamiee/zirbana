@@ -1,26 +1,26 @@
+use core::iter;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEBTreeSet, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::{DiGraphMap, NodeTrait};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::app::App;
+use crate::app::{App, need};
 use crate::decoding::decode;
-use crate::diagnostics::{Diagnostic, SubjectIndex};
 use crate::environment::{Environment, Local};
-use crate::errors::{By, Field, Refusal, Rule, Subject, grouped};
+use crate::errors::{InvalidValue, Refusal, Site, Subject};
 use crate::names::Name;
 use crate::network::Mesh;
 use crate::provider::ExistingBucket;
 use crate::provider::github::Delivery;
 use crate::quantities::Duration;
-use crate::reference::{Id, Kind};
+use crate::resource::Request;
+use crate::resource::postgres::{InvalidSetting, check_settings};
 use crate::schema::Annotation;
 use crate::service::Form;
 use crate::telemetry::Telemetry;
@@ -37,9 +37,9 @@ impl Version {
 }
 
 impl FromStr for Version {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> { (s == Self::VERSION).then_some(Self).ok_or_else(|| Refusal::Value { rule: Rule::Schema, found: s.to_owned() }) }
+    fn from_str(s: &str) -> Result<Self, Self::Err> { (s == Self::VERSION).then_some(Self).ok_or_else(|| InvalidValue::new(format!("the schema of this engine, `{}`", Self::VERSION), s)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -83,71 +83,53 @@ impl Document {
     pub const fn new(backend: Name) -> Self { Self { schema: Version, backend, .. } }
 
     #[must_use]
-    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().filter(|held| held.id.name() == name).at_most_one().ok().flatten() }
+    pub fn app(&self, name: &Name) -> Option<&App> { self.apps.iter().find(|held| held.id.name() == name) }
+
+    #[must_use]
+    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().find(|held| held.id.name() == name) }
 
     pub fn compile(self) -> Result<Project, DocumentError> {
-        let apps = Index::new(self.apps.iter().map(|app| (&app.id, app)));
-        let environments = Index::new(self.environments.iter().map(|environment| (&environment.id, environment)));
-        match NEVec::try_from_vec(self.check(&apps, &environments)) {
-            Some(refusals) => {
-                let source = SubjectIndex::new(&self);
-                let diagnostics = refusals.into_nonempty_iter().map(|refusal| source.locate(None, refusal)).collect();
-                Err(DocumentError::Rules { document: Box::new(self), diagnostics })
-            }
-            None => {
-                let indexed_apps = self.apps.iter().enumerate().map(|(slot, app)| (app.id.name().clone(), slot)).collect();
-                let indexed_environments = self.environments.iter().enumerate().map(|(slot, environment)| (environment.id.name().clone(), slot)).collect();
-                Ok(Project { document: self, apps: indexed_apps, environments: indexed_environments, source: OnceLock::new() })
-            }
+        match NEVec::try_from_vec(self.check()) {
+            Some(refusals) => Err(DocumentError::Rules { document: Box::new(self), refusals }),
+            None => Ok(Project(self)),
         }
     }
 
-    fn check(&self, apps: &Index<'_, Id<{ Kind::App }>, App>, environments: &Index<'_, Id<{ Kind::Environment }>, Environment>) -> Vec<Refusal> {
-        let unsupported =
-            self.state.as_ref().is_some_and(|bucket| !bucket.supports_conditional_writes()).then(|| Refusal::unhonored(Subject::Backend, Field::State, By::Conditional, &Subject::Backend));
-        let shared = self.state.iter().flat_map(|state| {
-            self.environments
-                .iter()
-                .filter(|environment| environment.backup.as_ref().is_some_and(|backup| state.same_bucket(backup)))
-                .map(|environment| Refusal::unhonored(Subject::from(&environment.id), Field::Backup, By::Backup, &Subject::Backend))
-        });
-        let local = environment::check_workloads(&Subject::Local, &self.local.containers, &self.local.daemons);
-        let destination = self
-            .environments
-            .iter()
-            .filter(|environment| environment.backup_policy.is_some() && environment.backup.is_none())
-            .map(|environment| Refusal::unhonored(Subject::from(&environment.id), Field::BackupPolicy, By::BackupDestination, &Subject::Backend));
-        let postgres = |subject: Subject, settings: &BTreeMap<String, crate::resource::postgres::Setting>, within: &Subject| {
-            crate::resource::postgres::check_settings(settings).map(move |problem| Refusal::unhonored(subject.clone(), Field::Postgres, By::PostgresSettings(problem), within)).collect::<Vec<_>>()
-        };
-        let configs = postgres(Subject::Local, &self.local.postgres, &Subject::Local)
-            .into_iter()
-            .chain(self.environments.iter().flat_map(|environment| {
-                let within = Subject::from(&environment.id);
-                postgres(within.clone(), &environment.postgres, &within)
+    fn check(&self) -> Vec<Refusal> {
+        let root = Site::from(Subject::Backend);
+        let apps = &index(self.apps.iter().map(|app| (&app.id, app)));
+        let state = self.state.iter().flat_map(|bucket| {
+            let stated = root.key("state");
+            let unconditional = (!bucket.supports_conditional_writes()).then(|| stated.clone().refuse("Backblaze B2 lacks the conditional PutObject remote state needs"));
+            let shared = self.environments.iter().filter(|environment| environment.backup.as_ref().is_some_and(|backup| bucket.same_bucket(backup)));
+            unconditional.into_iter().chain(shared.map(move |environment| Refusal {
+                at: Site::from(&environment.id).key("backup"),
+                reason: "backups need a bucket apart from the backend's state".to_owned(),
+                related: Box::new([stated.clone()]),
             }))
-            .chain(self.apps.iter().flat_map(|app| {
-                app.needs.iter().flat_map(|(key, request)| match request {
-                    crate::resource::Request::Postgres(database) =>
-                        postgres(Subject::Owner(crate::reference::Owner::App { app: app.id.clone(), key: key.clone() }), &database.settings, &Subject::Backend),
-                    _ => Vec::new(),
-                })
-            }));
-        let delivery = self.delivery.iter().flat_map(Delivery::targets).map(|(environment, _)| environment);
-        let unstated = delivery.unique().filter(|target| matches!(environments.get(target), Lookup::Missing)).map(|target| Refusal::Unresolved {
-            subject: Subject::Backend,
-            names: Subject::from(target),
-            within: Box::new(Subject::Backend),
         });
-        local
+        let databases = self.apps.iter().flat_map(|app| {
+            app.needs.iter().filter_map(|(key, request)| match request {
+                Request::Postgres(database) => Some((need(app, key).keys(&["postgres", "settings"]), &database.settings)),
+                _ => None,
+            })
+        });
+        let servers = self.environments.iter().map(|environment| (Site::from(&environment.id).key("postgres"), &environment.postgres));
+        let configured = iter::once((Site::from(Subject::Local).key("postgres"), &self.local.postgres)).chain(servers).chain(databases);
+        let settings = configured.flat_map(|(at, settings)| check_settings(settings).map(move |InvalidSetting { name, reason }| at.key(&name).refuse(reason)));
+        let undelivered = self
+            .delivery
+            .iter()
+            .flat_map(Delivery::targets)
+            .filter(|(target, _)| self.environments.iter().all(|environment| environment.id != **target))
+            .map(|(target, path)| path.iter().fold(root.key("delivery"), |at, key| at.key(*key)).refuse(format!("`{target}` is not declared")));
+        environment::check_workloads(&Site::from(Subject::Local), &self.local.containers, &self.local.daemons)
+            .into_iter()
             .chain(app::check(&self.apps))
             .chain(app::check_processes(&self.apps, &self.environments, apps))
-            .chain(unsupported)
-            .chain(shared)
-            .chain(destination)
-            .chain(configs)
-            .chain(unstated)
-            .chain(self.environments.iter().flat_map(|environment| environment.machine_assets.check(environment)))
+            .chain(state)
+            .chain(settings)
+            .chain(undelivered)
             .chain(environment::check(self, apps))
             .collect()
     }
@@ -161,82 +143,33 @@ impl Document {
 }
 
 #[derive(Debug)]
-pub struct Project {
-    document: Document,
-    apps: BTreeMap<Name, usize>,
-    environments: BTreeMap<Name, usize>,
-    source: OnceLock<SubjectIndex>,
-}
+pub struct Project(Document);
 
 impl Project {
     pub fn from_json(bytes: &[u8]) -> Result<Self, DocumentError> { Document::decode(bytes)?.compile() }
 
     #[must_use]
-    pub const fn document(&self) -> &Document { &self.document }
+    pub const fn document(&self) -> &Document { &self.0 }
 
     #[must_use]
-    pub fn into_document(self) -> Document { self.document }
-
-    #[must_use]
-    pub fn app(&self, name: &Name) -> Option<&App> { self.apps.get(name).and_then(|&slot| self.document.apps.get(slot)) }
-
-    #[must_use]
-    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.get(name).and_then(|&slot| self.document.environments.get(slot)) }
-
-    #[must_use]
-    pub fn diagnostic(&self, environment: Option<&Environment>, refusal: Refusal) -> Diagnostic { self.source.get_or_init(|| SubjectIndex::new(&self.document)).locate(environment, refusal) }
+    pub fn into_document(self) -> Document { self.0 }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum DocumentError {
     #[error(transparent)]
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("{}", diagnostics.iter().map(|diagnostic| &diagnostic.refusal).format("\n"))]
-    Rules { document: Box<Document>, diagnostics: NEVec<Diagnostic> },
-}
-
-// --- [INDEX]
-
-#[derive(Debug)]
-pub(crate) enum Lookup<'document, T> {
-    Missing,
-    Ambiguous,
-    Found(&'document T),
-}
-
-impl<'document, T> Lookup<'document, T> {
-    pub(crate) const fn unique(self) -> Option<&'document T> {
-        match self {
-            Self::Found(value) => Some(value),
-            Self::Missing | Self::Ambiguous => None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct Index<'document, K, T>(BTreeMap<&'document K, Vec<&'document T>>);
-
-impl<'document, K: Ord, T> Index<'document, K, T> {
-    pub(crate) fn new(rows: impl IntoIterator<Item = (&'document K, &'document T)>) -> Self { Self(grouped(rows.into_iter().map(|(key, value)| (key, [value])))) }
-
-    pub(crate) fn get(&self, key: &K) -> Lookup<'document, T> {
-        match self.0.get(key).map_or_default(Vec::as_slice) {
-            [] => Lookup::Missing,
-            [value] => Lookup::Found(*value),
-            [_, _, ..] => Lookup::Ambiguous,
-        }
-    }
+    #[error("{}", refusals.iter().format("\n"))]
+    Rules { document: Box<Document>, refusals: NEVec<Refusal> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn duplicates<T>(ids: impl IntoIterator<Item = T>, by: Subject) -> impl Iterator<Item = Refusal>
-where
-    T: Ord,
-    Subject: From<T>,
-{
-    let repeated = ids.into_iter().sorted().dedup_with_count().filter(|(count, _)| *count > 1);
-    repeated.map(move |(_, id)| Refusal::Duplicate { subject: id.into(), by: NEBTreeSet::new(by.clone()) })
+pub(crate) fn index<'document, K: Ord, T>(rows: impl IntoIterator<Item = (&'document K, &'document T)>) -> BTreeMap<&'document K, Option<&'document T>> {
+    rows.into_iter().fold(BTreeMap::new(), |mut held, (key, value)| {
+        held.entry(key).and_modify(|repeated| *repeated = None).or_insert(Some(value));
+        held
+    })
 }
 
 pub(crate) fn cycles<T: NodeTrait>(edges: impl IntoIterator<Item = (T, T)>) -> BTreeSet<T> {

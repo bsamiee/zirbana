@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::machine::Ssh;
 use zirbana::names::{Host, UserName};
 use zirbana_ssh::authentication::Auth;
@@ -17,7 +17,7 @@ pub(super) enum Untried {
     #[error("`{name}` is unset or not Unicode")]
     Unset { name: &'static str, source: VarError },
     #[error(transparent)]
-    Host(#[from] Refusal),
+    Host(#[from] InvalidValue),
     #[error(transparent)]
     Key(#[from] russh::keys::ssh_key::Error),
     #[error(transparent)]

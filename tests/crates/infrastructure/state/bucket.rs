@@ -14,20 +14,20 @@ use oci_spec::image::Digest;
 use semver::Version;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana_state::bucket::{StateKey, Store};
 use zirbana_state::environment::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{NativeReceipt, OperationAction, OperationOutcome};
-use zirbana_state::unit::{Holder, Revision, Scope};
+use zirbana_state::unit::{Holder, Revision};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
-    Refused(#[from] Refusal),
+    Refused(#[from] InvalidValue),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -86,7 +86,7 @@ async fn a_bucket_claim_names_the_existing_holder_returned_by_s3() -> Result<(),
     let (refused, answered) = tokio::join!(claim, peer);
     answered.map_err(io::Error::from)??;
     let refused = refused.map_err(io::Error::other)?;
-    assert_matches!(&refused, Err(StateFailure::Held { backend: actual, unit: scope, holder: claimed }) if *actual == backend && *scope == Scope::Environment(environment) && **claimed == holder,
+    assert_matches!(&refused, Err(StateFailure::Held { backend: actual, environment: named, holder: claimed }) if *actual == backend && *named == environment && **claimed == holder,
         "the operation returns the existing holder and the requested scope");
     Ok(())
 }

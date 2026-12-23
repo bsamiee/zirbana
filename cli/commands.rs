@@ -191,7 +191,7 @@ fn state(project: Project, command: State) -> Result<(), CliError> {
         }),
         State::Adopt { report: NamedReport { environment, json }, machine } =>
             project.run("state adopt", async |run, document, host| show(&Box::pin(inspection::adopt(run, document, host, &environment, &machine)).await?, json)),
-        State::Unlock { unit, json } => project.run("state unlock", async |run, document, host| show(&inspection::unlock(run, document, host, unit).await?, json)),
+        State::Unlock { environment, json } => project.run("state unlock", async |run, document, host| show(&inspection::unlock(run, document, host, environment).await?, json)),
     }
 }
 

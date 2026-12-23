@@ -6,9 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::environment::Environment;
-use crate::errors::{By, Field, Refusal, Subject, grouped};
+use crate::errors::{Refusal, Site, listed};
 use crate::names::{Host, Name, UserName, VariableName};
-use crate::project::{Index, Lookup, cycles, duplicates};
+use crate::project::{cycles, index};
 use crate::provider::{aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind};
@@ -55,22 +55,28 @@ impl Machine {
     #[must_use]
     pub fn provisioning(&self) -> Option<&Server> { self.server.as_ref().filter(|server| !matches!(server, Server::Existing { .. })) }
 
-    pub(crate) fn check(&self, environment: &Environment) -> impl Iterator<Item = Refusal> {
+    pub(crate) fn check(&self, environment: &Environment) -> Option<Refusal> {
+        const UNATTACHED: &str = "needs a native subnet or a network this environment attaches it to";
         let attached = || environment.subnets_for(&self.id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(&self.capacity)));
-        let present = |value: Option<&str>| value.is_some_and(|text| !text.is_empty());
-        let required_user = |user: &UserName| (*user == UserName::default()).then_some((Field::User, By::NonRoot));
-        let binding = |native| (!native && !attached()).then_some((Field::Server, By::NetworkBinding));
-        let reasons = match (&self.capacity, self.server.as_ref()) {
-            (Capacity::Digitalocean(spec), Some(Server::Droplet { .. })) => [(!present(spec.region.as_deref())).then_some((Field::Server, By::Region)), None],
-            (Capacity::Hostinger(spec), Some(Server::Vps(_))) => [spec.data_center.is_none().then_some((Field::Server, By::DataCenter)), None],
-            (Capacity::Aws(_), Some(Server::Ec2(spec))) => [binding(present(spec.subnet.as_deref())), None],
-            (Capacity::Google(_), Some(Server::Compute(spec))) => [required_user(&spec.user), binding(present(spec.network.as_deref()) || present(spec.subnetwork.as_deref()))],
-            (Capacity::Azure(_), Some(Server::VirtualMachine(spec))) => [required_user(&spec.user), None],
-            (Capacity::Ssh(_), Some(_)) => [Some((Field::Server, By::Provider)), None],
-            (Capacity::Incus(_), Some(Server::Incus(_))) | (_, Some(Server::Existing { .. }) | None) => [None, None],
-            (_, Some(Server::Droplet { .. } | Server::Ec2(_) | Server::Compute(_) | Server::VirtualMachine(_) | Server::Vps(_) | Server::Incus(_))) => [Some((Field::Server, By::Provider)), None],
+        let present = |value: &Option<String>| value.as_deref().is_some_and(|text| !text.is_empty());
+        let reason = match (&self.capacity, self.server.as_ref()?) {
+            (Capacity::Ssh(_), _) => "is reached over SSH, where no provider supplies a server",
+            (Capacity::Digitalocean(spec), Server::Droplet { .. }) if !present(&spec.region) => "needs a DigitalOcean region",
+            (Capacity::Hostinger(spec), Server::Vps(_)) if spec.data_center.is_none() => "needs a Hostinger data center",
+            (Capacity::Aws(_), Server::Ec2(spec)) if !present(&spec.subnet) && !attached() => UNATTACHED,
+            (Capacity::Google(_), Server::Compute(google::Launch { user, .. })) | (Capacity::Azure(_), Server::VirtualMachine(azure::Launch { user, .. })) if *user == UserName::default() =>
+                "needs a login other than `root`",
+            (Capacity::Google(_), Server::Compute(spec)) if !present(&spec.network) && !present(&spec.subnetwork) && !attached() => UNATTACHED,
+            (_, Server::Existing { .. })
+            | (Capacity::Digitalocean(_), Server::Droplet { .. })
+            | (Capacity::Hostinger(_), Server::Vps(_))
+            | (Capacity::Aws(_), Server::Ec2(_))
+            | (Capacity::Google(_), Server::Compute(_))
+            | (Capacity::Azure(_), Server::VirtualMachine(_))
+            | (Capacity::Incus(_), Server::Incus(_)) => return None,
+            (_, Server::Droplet { .. } | Server::Ec2(_) | Server::Compute(_) | Server::VirtualMachine(_) | Server::Vps(_) | Server::Incus(_)) => "names another provider than its capacity",
         };
-        reasons.into_iter().flatten().map(move |(field, by)| Refusal::Unhonored { subject: Box::new(Subject::from(&self.id)), field, by, within: Box::new(Subject::from(&environment.id)) })
+        Some(Site::from(&self.id).key("server").refuse(reason))
     }
 }
 
@@ -103,7 +109,7 @@ pub struct ServerConnection<'server> {
 
 // --- [CONNECTION]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(rename = "MachineConnection", description = "How SSH to a machine opens.")]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Connection {
@@ -123,10 +129,6 @@ pub struct Connection {
     pub sessions: Option<NonZero<u16>> = None,
     #[schemars(description = "Algorithms offered to the machine, by their SSH names and most preferred first.")]
     pub algorithms: Algorithms = Algorithms { .. },
-}
-
-impl Default for Connection {
-    fn default() -> Self { Self { .. } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -153,12 +155,14 @@ pub enum Identity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "What a machine proves its identity by, in OpenSSH form.")]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub enum HostIdentity {
     #[schemars(description = "The host key it presents.")]
-    HostKey(String),
+    #[serde(rename = "hostKey")]
+    Key(String),
     #[schemars(description = "Public key of the authority that signs its host certificate.")]
-    HostAuthority(String),
+    #[serde(rename = "hostAuthority")]
+    Authority(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -173,13 +177,17 @@ pub struct Algorithms {
 }
 
 pub(crate) fn check_jumps(environment: &Environment) -> Vec<Refusal> {
-    let within = Subject::from(&environment.id);
     let jumps = || environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
-    let declared = |jump: &Id<{ Kind::Machine }>| environment.machines.iter().any(|machine| machine.id == *jump);
-    let unresolved = jumps().filter(|(_, jump)| !declared(jump)).map(|(id, jump)| Refusal::Unresolved { subject: id.into(), names: jump.into(), within: Box::new(within.clone()) });
     let looped = cycles(jumps().map(|(id, jump)| (id.name(), jump.name())));
-    let circular = jumps().filter(|(id, _)| looped.contains(id.name())).map(|(id, _)| Refusal::unhonored(id.into(), Field::Jump, By::JumpCycle, &within));
-    unresolved.chain(circular).collect()
+    let refused = jumps().filter_map(|(id, jump)| {
+        let reason = match environment.machines.iter().any(|machine| machine.id == *jump) {
+            false => format!("`{}` holds no `{jump}`", environment.id),
+            true if looped.contains(id.name()) => "its jump machines lead back to itself".to_owned(),
+            true => return None,
+        };
+        Some(Site::from(id).keys(&["connection", "jump"]).refuse(reason))
+    });
+    refused.collect()
 }
 
 // --- [CAPACITY]
@@ -396,86 +404,54 @@ pub enum DockerStart {
 pub struct Assets(pub Vec<Asset>);
 
 impl Assets {
-    pub fn assets(&self) -> impl Iterator<Item = &Asset> { self.0.iter() }
-
     pub(crate) fn check(&self, environment: &Environment) -> Vec<Refusal> {
-        let within = Subject::from(&environment.id);
-        let assets = grouped::<_, _, Vec<_>>(self.assets().map(|asset| (asset.key(), [asset])));
-        let machines = Index::new(environment.machines.iter().map(|machine| (&machine.id, machine)));
-        let unresolved = |key: &AssetKey, names: Subject| Refusal::Unresolved { subject: Subject::MachineAsset(key.clone()), names, within: Box::new(within.clone()) };
-        let unique_asset = |target: AssetKey| match assets.get(&target).map(Vec::as_slice) {
-            Some(&[single]) => Some(single),
-            _ => None,
-        };
-        let reject = |key: &AssetKey, field: Field, by: By| Refusal::unhonored(Subject::MachineAsset(key.clone()), field, by, &within);
-        let resolved_scope = |declared: &Asset| {
-            let machine = machines.get(declared.scope()?).unique()?;
-            supports(declared, &machine.capacity).then_some(())?;
+        let list = Site::from(&environment.id).key("machineAssets");
+        let machines = index(environment.machines.iter().map(|machine| (&machine.id, machine)));
+        let keys = self.0.iter().map(Asset::key).collect::<Vec<_>>();
+        let assets = &index(keys.iter().zip(&self.0));
+        let machine = |id: &Id<{ Kind::Machine }>| machines.get(id).copied().flatten();
+        let missing = |id: &Id<{ Kind::Machine }>| (!machines.contains_key(id)).then(|| format!("`{}` holds no `{id}`", environment.id));
+        let origin = |declared: &Asset| {
+            let machine = machine(declared.scope()?).filter(|machine| declared.supported_by(&machine.capacity))?;
             let ProviderScope { credential, location } = machine.capacity.provider_scope()?;
             Some((&machine.capacity, declared.credential_scope().or(credential).cloned(), location))
         };
-        let receipts = duplicates(self.assets().map(|asset| Subject::MachineAsset(asset.key())), within.clone());
-        let scopes = assets.iter().flat_map(|(key, rows)| rows.iter().map(move |&asset| (key, asset))).flat_map(|(key, asset)| {
-            let owner = asset.scope().and_then(|scope| match machines.get(scope) {
-                Lookup::Found(machine) if !supports(asset, &machine.capacity) => Some(reject(key, if matches!(asset, Asset::Image(_)) { Field::Machine } else { Field::Scope }, By::AssetProvider)),
-                Lookup::Found(_) | Lookup::Ambiguous => None,
-                Lookup::Missing => Some(unresolved(key, Subject::from(scope))),
+        let looped = &cycles(self.0.iter().zip(&keys).filter_map(|(asset, key)| assets.get_key_value(&asset.dependency()?).filter(|(_, found)| found.is_some()).map(|(&target, _)| (key, target))));
+        let refused = self.0.iter().zip(&keys).enumerate().flat_map(|(position, (asset, key))| {
+            let (tag, holder) = match asset {
+                Asset::Disk(_) => ("disk", "scope"),
+                Asset::Snapshot(_) => ("diskSnapshot", "source"),
+                Asset::Address(_) => ("reservedAddress", "scope"),
+                Asset::Image(_) => ("machineImage", "machine"),
+            };
+            let at = list.index(position).key(tag);
+            let owner = asset.scope().and_then(|scope| {
+                let unsupported = || machine(scope).filter(|machine| !asset.supported_by(&machine.capacity)).map(|machine| format!("{} has no {key}", machine.capacity));
+                missing(scope).or_else(unsupported)
             });
-            let origin = resolved_scope(asset);
-            let attachment = asset.attachment().and_then(|id| match (machines.get(id), origin.as_ref()) {
-                (Lookup::Missing, _) => Some(unresolved(key, Subject::from(id))),
-                (Lookup::Found(machine), Some((_, credential, location)))
-                    if machine.capacity.provider_scope().is_none_or(|target| credential.as_ref() != target.credential || !asset.compatible_with(*location, target.location)) =>
-                    Some(reject(key, Field::Attachment, By::AssetLocality)),
-                _ => None,
-            });
-            let source_locality = asset.dependency().and_then(unique_asset).and_then(|source| {
-                let Asset::Snapshot(_) = source else { return None };
-                let (_, credential, location) = origin.as_ref()?;
-                let scope = source.dependency().map_or(Some(source), unique_asset)?;
-                let (_, previous, from) = resolved_scope(scope)?;
-                (credential != &previous || !source.compatible_with(from, *location)).then(|| reject(key, Field::Source, By::AssetLocality))
-            });
-            let unsupported = origin.as_ref().map_or([None, None, None], |(capacity, _, _)| {
-                let placement = match (asset, *capacity) {
-                    (Asset::Disk(Disk { placement: Some(DiskPlacement::ResourceGroup(_)), .. }) | Asset::Address(ReservedAddress { resource_group: Some(_), .. }), Capacity::Azure(_))
-                    | (Asset::Disk(Disk { placement: Some(DiskPlacement::StoragePool(_)), .. }), Capacity::Incus(_)) => None,
-                    (Asset::Disk(Disk { placement: Some(_), .. }) | Asset::Address(ReservedAddress { resource_group: Some(_), .. }), _) => Some(Field::Place),
-                    _ => None,
+            let located = origin(asset);
+            let attachment = asset.attachment().and_then(|id| {
+                let apart = || {
+                    let (_, credential, location) = located.as_ref()?;
+                    let near = machine(id)?.capacity.provider_scope().is_some_and(|target| credential.as_ref() == target.credential && asset.compatible_with(*location, target.location));
+                    (!near).then(|| format!("`{id}` is at another provider, account or location than {key}"))
                 };
-                let attachment_option = match (asset, *capacity) {
-                    (Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Lun(_)), .. }), .. }), Capacity::Aws(_) | Capacity::Google(_) | Capacity::Incus(_))
-                    | (Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Device(_)), .. }), .. }), Capacity::Azure(_))
-                    | (
-                        Asset::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(_), .. }), .. })
-                        | Asset::Address(ReservedAddress { attachment: Some(AddressAttachment { interface: Some(_), .. }), .. }),
-                        Capacity::Digitalocean(_),
-                    ) => Some(Field::Attachment),
-                    _ => None,
-                };
-                let address_family = match (asset, *capacity) {
-                    (Asset::Address(ReservedAddress { source: AddressSource::Allocate { family: AddressFamily::Ipv6 }, .. }), Capacity::Aws(_) | Capacity::Google(_)) => Some(Field::Source),
-                    _ => None,
-                };
-                [placement, attachment_option, address_family].map(|maybe_field| maybe_field.map(|field| reject(key, field, By::AssetProvider)))
+                missing(id).or_else(apart)
             });
-            [owner, attachment, source_locality].into_iter().chain(unsupported).flatten()
+            let dependency = asset.dependency();
+            let absent = dependency.as_ref().filter(|dependency| !assets.contains_key(dependency)).map(|dependency| format!("`{}` holds no {dependency}", environment.id));
+            let source = dependency.as_ref().and_then(|dependency| assets.get(dependency).copied().flatten()).filter(|source| matches!(source, Asset::Snapshot(_))).and_then(|source| {
+                let (_, credential, location) = located.as_ref()?;
+                let scope = source.dependency().map_or(Some(source), |target| assets.get(&target).copied().flatten())?;
+                let (_, previous, from) = origin(scope)?;
+                (credential != &previous || !source.compatible_with(from, *location)).then(|| format!("{} is at another provider, account or location than {key}", source.key()))
+            });
+            let cyclic = looped.contains(key).then(|| format!("{key} is made from itself"));
+            let refusals = [(holder, owner), ("attachment", attachment), ("source", absent), ("source", source), ("source", cyclic)];
+            let options = located.iter().flat_map(|(capacity, ..)| asset.unsupported(capacity)).map(|field| at.key(field).refuse(format!("{key} takes no such option at its provider")));
+            refusals.into_iter().filter_map(|(field, reason)| reason.map(|reason| at.key(field).refuse(reason))).chain(options).collect::<Vec<_>>()
         });
-        let table = &assets;
-        let report_missing = &unresolved;
-        let missing = table.iter().flat_map(move |(key, rows)| {
-            rows.iter().filter_map(move |asset| {
-                let dependency = asset.dependency()?;
-                (!table.contains_key(&dependency)).then(|| report_missing(key, Subject::MachineAsset(dependency)))
-            })
-        });
-        let edges = assets.iter().filter_map(|(key, rows)| {
-            let [asset] = rows.as_slice() else { return None };
-            let target = asset.dependency()?;
-            assets.get_key_value(&target).filter(|(_, candidates)| candidates.len() == 1).map(|(target, _)| (key, target))
-        });
-        let looped = cycles(edges).into_iter().map(|key| reject(key, Field::Source, By::AssetCycle));
-        receipts.chain(scopes).chain(missing).chain(looped).collect()
+        listed(&list, &keys).into_iter().chain(refused).collect()
     }
 }
 
@@ -496,6 +472,32 @@ pub enum Asset {
 }
 
 impl Asset {
+    const fn supported_by(&self, capacity: &Capacity) -> bool { !matches!(capacity, Capacity::Ssh(_) | Capacity::Hostinger(_)) && !matches!((self, capacity), (Self::Address(_), Capacity::Incus(_))) }
+
+    fn unsupported(&self, capacity: &Capacity) -> impl Iterator<Item = &'static str> {
+        let placement = match (self, capacity) {
+            (Self::Disk(Disk { placement: Some(DiskPlacement::ResourceGroup(_)), .. }) | Self::Address(ReservedAddress { resource_group: Some(_), .. }), Capacity::Azure(_))
+            | (Self::Disk(Disk { placement: Some(DiskPlacement::StoragePool(_)), .. }), Capacity::Incus(_)) => None,
+            (Self::Disk(Disk { placement: Some(_), .. }), _) => Some("placement"),
+            (Self::Address(ReservedAddress { resource_group: Some(_), .. }), _) => Some("resourceGroup"),
+            _ => None,
+        };
+        let attachment = match (self, capacity) {
+            (
+                Self::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Lun(_)), .. }), .. }),
+                Capacity::Aws(_) | Capacity::Google(_) | Capacity::Incus(_) | Capacity::Digitalocean(_),
+            )
+            | (Self::Disk(Disk { attachment: Some(DiskAttachment { slot: Some(DiskSlot::Device(_)), .. }), .. }), Capacity::Azure(_) | Capacity::Digitalocean(_))
+            | (Self::Address(ReservedAddress { attachment: Some(AddressAttachment { interface: Some(_), .. }), .. }), Capacity::Digitalocean(_)) => Some("attachment"),
+            _ => None,
+        };
+        let family = match (self, capacity) {
+            (Self::Address(ReservedAddress { source: AddressSource::Allocate { family: AddressFamily::Ipv6 }, .. }), Capacity::Aws(_) | Capacity::Google(_)) => Some("source"),
+            _ => None,
+        };
+        [placement, attachment, family].into_iter().flatten()
+    }
+
     #[must_use]
     pub fn compatible_with(&self, source: ProviderLocation<'_>, target: ProviderLocation<'_>) -> bool {
         match (source, target) {
@@ -702,10 +704,4 @@ pub struct Image {
     pub name: Name,
     #[schemars(description = "A stopped machine whose boot image is captured.")]
     pub machine: Id<{ Kind::Machine }>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const fn supports(asset: &Asset, capacity: &Capacity) -> bool {
-    !matches!(capacity, Capacity::Ssh(_) | Capacity::Hostinger(_)) && !matches!((asset, capacity), (Asset::Address(_), Capacity::Incus(_)))
 }

@@ -9484,7 +9484,6 @@ dependencies = [
  "nutype",
  "oci-spec",
  "petgraph",
- "rstest",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -9688,7 +9687,9 @@ dependencies = [
  "zirbana-monitoring",
  "zirbana-object-storage",
  "zirbana-placement",
+ "zirbana-placement-tests",
  "zirbana-postgres",
+ "zirbana-project-tests",
  "zirbana-registry",
  "zirbana-reverse-proxy",
  "zirbana-secret-stores",
@@ -10228,19 +10229,35 @@ dependencies = [
  "microlp",
  "nonempty-collections",
  "petgraph",
- "rstest",
  "rust_decimal",
  "secrecy",
  "serde",
- "serde_json",
- "serde_path_to_error",
  "strum 0.28.0",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "url",
- "uuid",
  "validated",
  "zirbana",
+]
+
+[[package]]
+name = "zirbana-placement-tests"
+version = "0.0.0"
+dependencies = [
+ "itertools 0.16.0",
+ "microlp",
+ "nonempty-collections",
+ "rstest",
+ "rust_decimal",
+ "secrecy",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.21",
+ "url",
+ "uuid",
+ "zirbana",
+ "zirbana-placement",
+ "zirbana-project-tests",
 ]
 
 [[package]]
@@ -10274,6 +10291,20 @@ dependencies = [
  "validated",
  "walkdir 3.1.1",
  "zirbana-telemetry",
+]
+
+[[package]]
+name = "zirbana-project-tests"
+version = "0.0.0"
+dependencies = [
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "nonempty-collections",
+ "oci-spec",
+ "rstest",
+ "serde_json",
+ "serde_path_to_error",
+ "zirbana",
 ]
 
 [[package]]

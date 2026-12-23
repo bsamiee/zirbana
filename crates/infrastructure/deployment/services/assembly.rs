@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
 use itertools::Itertools;
-use nonempty_collections::{NEBTreeSet, NEVec, nev};
+use nonempty_collections::{NEVec, nev};
 use secrecy::ExposeSecret;
 use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
-use zirbana::errors::{Refusal, Subject, grouped};
+use zirbana::errors::{InvalidValue, Refusal, Site, Subject, repeated};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::service::ServiceKind;
@@ -17,7 +17,7 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::Owner;
 use zirbana_docker::{ContainerSpec, Daemon, ImageReference, Project};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{InstancePort, Member, Routing, interface};
+use zirbana_placement::catalog::{Member, Routing, interface};
 
 use crate::containers::spec;
 use crate::ownership::{NAMESPACE, WorkloadLabel, unit_name};
@@ -74,11 +74,10 @@ pub fn fronts(formed: &[Formed<'_>]) -> Result<Vec<PortForward>, PlanError> {
     let routes = proxied.flat_map(|held| {
         held.services.iter().filter_map(|unit| {
             let listen = *held.ports.get(&unit.port)?;
-            Some(unit_name(&held.instance, unit.name).map(|name| PortForward { name, listen, upstream: unit.port }))
+            Some(unit_name(&held.instance, unit.name).map(|name| PortForward { name, listen, upstream: unit.port }).map_err(PlanError::from))
         })
     });
-    let (routes, refused): (Vec<_>, Vec<_>) = routes.partition_result();
-    NEVec::try_from_vec(refused).map_or(Ok(routes), |refused| Err(PlanError::Refused(refused)))
+    routes.collect()
 }
 
 pub fn parts(
@@ -91,7 +90,7 @@ pub fn parts(
     lifetime: PartLifetime<'_>,
 ) -> Result<Vec<NEVec<ContainerSpec>>, DeploymentError> {
     let shared = project.network().name;
-    let declared = containers.iter().map(|container| (container.id.name(), Subject::from(&container.id))).collect::<BTreeMap<_, _>>();
+    let declared = containers.iter().map(|container| (container.id.name(), Site::from(&container.id))).collect::<BTreeMap<_, _>>();
     let (machines, unaliased): (Vec<_>, Vec<_>) = formed
         .into_iter()
         .map(|Formed { instance, image, category, member, services, ports }| {
@@ -107,7 +106,7 @@ pub fn parts(
                         (_, _, Routing::Direct) => Role::Direct,
                     };
                     let loopback = (role != Role::Proxy).then(|| ports.get(&unit.port).copied().ok_or(unit.port)).transpose();
-                    Ok::<_, Refusal>((alias, role, unit, loopback))
+                    Ok::<_, InvalidValue>((alias, role, unit, loopback))
                 })
                 .partition_result();
             (NEVec::try_from_vec(units).map(|units| (instance, member, image, units)), refused)
@@ -115,24 +114,17 @@ pub fn parts(
         .unzip();
     let machines = machines.into_iter().flatten().collect::<Vec<_>>();
     let aliased = machines.iter().flat_map(|(instance, _, _, units)| units.iter().map(move |(alias, role, _, loopback)| (instance, alias, *role, loopback))).collect::<Vec<_>>();
-    let clashed = grouped::<_, _, Vec<_>>(aliased.iter().map(|&(instance, alias, _, _)| (alias, [instance]))).into_iter().filter_map(|(alias, instances)| {
-        let held = declared.get(alias);
-        let owners = (held.is_some() || instances.len() > 1)
-            .then(|| held.cloned().into_iter().chain(instances.into_iter().map(|instance| Subject::Thing { kind: Kind::Instance, name: instance.clone() })).collect::<BTreeSet<_>>())?;
-        Some(Refusal::Duplicate { subject: Subject::Thing { kind: Kind::Container, name: alias.clone() }, by: NEBTreeSet::try_from_set(owners)? })
-    });
-    let unported = aliased.iter().filter_map(|&(_, alias, _, loopback)| loopback.as_ref().err().map(|&port| InstancePort { instance: alias.clone(), port })).collect::<Vec<_>>();
-    let doubled = grouped::<_, _, Vec<_>>(aliased.iter().filter_map(|&(_, alias, role, loopback)| match (role, loopback) {
-        (Role::Proxied | Role::Direct, Ok(Some(listen))) => Some((*listen, [alias])),
+    let service = |name: &Name| Site::from(Subject::Thing { kind: Kind::Instance, name: name.clone() });
+    let claims = iter::chain(declared.iter().map(|(name, at)| (*name, at.clone())), aliased.iter().map(|&(instance, alias, _, _)| (alias, service(instance))));
+    let clashed = repeated(claims, |alias| format!("another container is named `{alias}`"));
+    let unported = aliased.iter().filter_map(|&(_, alias, _, loopback)| loopback.as_ref().err().map(|&port| PlanError::unpublished(alias, &[port])));
+    let listening = aliased.iter().filter_map(|&(_, alias, role, loopback)| match (role, loopback) {
+        (Role::Proxied | Role::Direct, Ok(Some(listen))) => Some((*listen, service(alias))),
         (Role::Proxy, _) | (Role::Proxied | Role::Direct, Ok(None) | Err(_)) => None,
-    }))
-    .into_iter()
-    .filter_map(|(port, sharing)| {
-        let by = sharing.into_iter().map(|front| Subject::Thing { kind: Kind::Instance, name: front.clone() }).collect::<BTreeSet<_>>();
-        Some(Refusal::Duplicate { subject: Subject::Port(port), by: NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1)? })
     });
-    let refused = unaliased.into_iter().flatten().chain(clashed).chain(doubled).collect::<Vec<_>>();
-    let failed = iter::chain(NEVec::try_from_vec(refused).map(PlanError::Refused), NEVec::try_from_vec(unported).map(|ports| PlanError::Unported { ports }));
+    let doubled = repeated(listening, |port| format!("port {port} is recorded for more than one container"));
+    let refused = unaliased.into_iter().flatten().map(Refusal::from).chain(clashed).chain(doubled).collect();
+    let failed = iter::chain(NEVec::try_from_vec(refused).map(PlanError::Refused), unported);
     NEVec::try_from_vec(failed.map(DriverError::from).collect()).map_or(Ok(()), |failures| Err(DeploymentError::Driver(failures)))?;
     let fronts = aliased
         .into_iter()
@@ -154,7 +146,7 @@ pub fn parts(
             PartLifetime::Durable => (Lifetime::Stable, Restart::Always, None),
         };
         let ServiceDefinition { name: suffix, mut command, env, variables, user, port, volume, ready, stop, mut uploads } = unit;
-        let held = loopback.map_err(|unheld| PlanError::Unported { ports: nev![InstancePort { instance: alias.clone(), port: unheld }] })?;
+        let held = loopback.map_err(|unheld| PlanError::unpublished(&alias, &[unheld]))?;
         let (networks, bindings) = match role {
             Role::Proxy => {
                 uploads.push(fronted.clone());
@@ -180,7 +172,7 @@ pub fn parts(
             ..ContainerCreateBody::default()
         };
         let keep = Supervision { start: Start::Manual, restart, ready: Some(ready), stop, .. };
-        let id = Id::try_from(alias).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
+        let id = Id::try_from(alias).map_err(PlanError::from)?;
         let row = Container { id, image: (), command: Some(command), lifetime, keep, port: Some(port), on: (), .. };
         let project = owner.map_or_else(|| project.clone(), |owner| project.clone().owned_by(owner.clone()));
         Ok(ContainerSpec { started: true, uploads, ..spec(&project, &row, base, daemon.gateway, image, &networks)? })

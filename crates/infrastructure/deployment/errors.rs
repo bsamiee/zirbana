@@ -27,7 +27,6 @@ use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_state::errors::StateFailure;
-use zirbana_state::unit::Scope;
 use zirbana_valkey::ValkeyError;
 
 use crate::accounts::AccountError;
@@ -247,7 +246,7 @@ pub enum DeploymentError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery<'error> {
-    Unlock(&'error Scope),
+    Unlock(&'error Name),
     Replan,
     ResumeRetirement,
     VerifyBackup,
@@ -276,7 +275,7 @@ impl DeploymentError {
     pub fn recovery(&self) -> Option<Recovery<'_>> {
         fn store(error: &StateFailure) -> Option<Recovery<'_>> {
             match error {
-                StateFailure::Held { unit, .. } => Some(Recovery::Unlock(unit)),
+                StateFailure::Held { environment, .. } => Some(Recovery::Unlock(environment)),
                 StateFailure::Changed { .. } | StateFailure::Stale { .. } => Some(Recovery::Replan),
                 StateFailure::Occupied { .. } => Some(Recovery::InspectState),
                 StateFailure::Operation { .. } => Some(Recovery::RepairState),

@@ -9,7 +9,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::Value;
 use zirbana::decoding::read;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana_placement::catalog::Generated;
 use zirbana_state::errors::{StateFailure, StateLocation};
@@ -25,7 +25,7 @@ const FULL: &str = include_str!("full.json");
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
-    Refused(#[from] Refusal),
+    Refused(#[from] InvalidValue),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]

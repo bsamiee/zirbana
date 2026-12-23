@@ -6,7 +6,7 @@
 
 Use `resources::resolved` for local resources or `placement::placed` for a named environment. Give `Placement::schedule` the machine, address, quota, and retained-storage evidence. `Schedule::eligibility` reports per-machine exclusions, including inaccessible dependencies. `Schedule::solve` accepts native solver limits. A feasible placement records an early solver stop in `Placement::termination`.
 
-`PlanError` preserves request and placement diagnostics. Capacity equations use integer units. An assignment whose individual resource demand exceeds the host or account limit remains infeasible even when other coefficients fit in fewer digits.
+`PlanError::Refused` holds faults of the definition and `PlanError::Conflicts` those of the machines. Capacity equations use integer units. An assignment whose individual resource demand exceeds the host or account limit remains infeasible even when other coefficients fit in fewer digits.
 
 After provisioning, call `Placement::admit` with fresh evidence. It returns refreshed routes alongside admission diagnostics. An executor can continue with independent hosts whose observations satisfy the plan. Route reports include every candidate path for each source and destination.
 

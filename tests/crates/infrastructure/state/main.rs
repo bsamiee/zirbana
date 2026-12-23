@@ -19,7 +19,7 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::decoding::read;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana_placement::catalog::Generated;
 use zirbana_state::record::{
@@ -41,7 +41,7 @@ const SECRETS: [Generated; 4] = [Generated::Password, Generated::AccessKeyId, Ge
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
-    Refused(#[from] Refusal),
+    Refused(#[from] InvalidValue),
     #[error(transparent)]
     Zero(#[from] TryFromIntError),
     #[error(transparent)]
@@ -64,11 +64,11 @@ fn instance(secrets: &[(Generated, &str)], ports: &[(u16, u16)], shares: Vec<(&s
     Ok(Instance { secrets: secrets.iter().map(|&(secret, text)| (secret, text.into())).collect(), ports, shares, ..Instance::default() })
 }
 
-fn record<const N: usize>(instances: [(&str, Instance); N]) -> Result<Record, Refusal> {
-    Ok(Record { instances: instances.into_iter().map(|(name, instance)| Ok((Name::try_new(name)?, instance))).collect::<Result<_, Refusal>>()? })
+fn record<const N: usize>(instances: [(&str, Instance); N]) -> Result<Record, InvalidValue> {
+    Ok(Record { instances: instances.into_iter().map(|(name, instance)| Ok((Name::try_new(name)?, instance))).collect::<Result<_, InvalidValue>>()? })
 }
 
-fn named(instances: BTreeMap<String, Instance>) -> Result<BTreeMap<Name, Instance>, Refusal> { instances.into_iter().map(|(name, instance)| Ok((Name::try_new(name)?, instance))).collect() }
+fn named(instances: BTreeMap<String, Instance>) -> Result<BTreeMap<Name, Instance>, InvalidValue> { instances.into_iter().map(|(name, instance)| Ok((Name::try_new(name)?, instance))).collect() }
 
 fn exposed(share: &ShareCredentials) -> (CredentialKind, Vec<String>) {
     let (holds, texts) = match share {
@@ -245,7 +245,7 @@ proptest! {
         let record = Record { instances: named(held.clone())? };
         let rows = wanted.iter().map(|(name, slots)| (name, volume(name), slots)).collect::<Vec<_>>();
         let parts = rows.iter().map(|(name, placed, slots)| Ok(CredentialRequest { instance: Name::try_new(*name)?, volume: Some(placed.as_str()), secrets: slots }));
-        let parts = parts.collect::<Result<Vec<_>, Refusal>>()?;
+        let parts = parts.collect::<Result<Vec<_>, InvalidValue>>()?;
         let volumes = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
         let lacked = |name: &String, slots: &[Generated]| slots.iter().copied().filter(|secret| held.get(name).is_none_or(|kept| !kept.secrets.contains_key(secret))).collect::<BTreeSet<_>>();
         let lost = wanted.iter().filter(|&(name, slots)| !lacked(name, slots).is_empty() && observed.contains(name)).map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();

@@ -29,9 +29,8 @@ use zirbana_docker::expiry::{Deadline, Expired, Observation};
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_machine::Machine;
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_project_tests::decode;
 use zirbana_service_manager::{Installed, Manager, Scope, ServiceId, ServiceManager};
-
-use crate::fixtures::decode;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

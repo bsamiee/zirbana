@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use serde::{Serialize, Serializer};
 use thiserror::Error;
 use tokio::time::timeout_at;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::ProcessReference;
 use zirbana_docker::containers::exec::Limits;
@@ -91,7 +91,7 @@ enum SampleFailure {
         container: String,
         #[source]
         #[serde(serialize_with = "reported")]
-        error: Box<Refusal>,
+        error: Box<InvalidValue>,
     },
 }
 

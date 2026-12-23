@@ -15,7 +15,7 @@ use zirbana::app::process::{Restart, Start, Supervision};
 use zirbana::container::Container;
 use zirbana::names::Name;
 use zirbana::reference::Owner;
-use zirbana::resource::postgres::Setting;
+use zirbana::resource::postgres::{InvalidSettings, Setting};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::images::ImageReference;
 use zirbana_docker::projects::Observation;
@@ -25,7 +25,7 @@ use zirbana_jobs::postgres::schema::QueueDefinition;
 use zirbana_object_storage::seaweedfs::BucketSpec;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::postgres::installation::Installation;
-use zirbana_placement::catalog::postgres::{EngineRole, InstallationError, engine_role};
+use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
 use zirbana_placement::catalog::{Member, Requirements, Routing, interface, ports, requirements};
 use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Serving};
 use zirbana_placement::services::{Instance, Share, ShareKind};
@@ -292,14 +292,14 @@ impl<'definition> Services<'definition> {
         let mut volumes = Vec::new();
         let formed = self.entries.iter().map(|part| {
             let (instance, category, member) = (part.source.name().clone(), part.source.category, part.source.placed);
-            let stored = record.instances.get(&instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
+            let stored = record.instances.get(&instance).ok_or_else(|| PlanError::unrecorded(&instance))?;
             let mut services = definitions::services((category, member), &instance, ServiceMode::Deployed, &stored.secrets)
                 .map_err(|secrets| DeploymentError::Undrawn { instance: instance.clone(), secrets })?
                 .ok_or(DeploymentError::Formless { category, member })?;
             let (pinned, postgres) = match &part.installation {
                 Some(requested) => {
                     let unit = self.project.container_name(&instance);
-                    let unsupported = |source: InstallationError| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() };
+                    let unsupported = |source: InvalidSettings| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() };
                     let installation =
                         if observed.volumes.iter().any(|volume| volume.name == unit) { requested.clone().preserving(stored.postgres.as_deref()).map_err(unsupported)? } else { requested.clone() };
                     let settings = installation.parameters(self.postgres).map_err(unsupported)?;
@@ -345,7 +345,7 @@ impl<'definition> Services<'definition> {
             .map(async |part| {
                 let instance = part.source.name();
                 let outcome = async {
-                    let stored = record.instances.get(instance).ok_or_else(|| DriverError::from(PlanError::Unrecorded { instance: instance.clone() }))?;
+                    let stored = record.instances.get(instance).ok_or_else(|| DriverError::from(PlanError::unrecorded(instance)))?;
                     let requests = match part.source.placed {
                         Member::Postgres => ShareRequests::Postgres(part.requests.iter().filter_map(Request::database).collect()),
                         Member::Valkey | Member::Redis => ShareRequests::KeyValue(part.requests.iter().map(|request| request.share.spelling.as_str()).collect()),
@@ -408,7 +408,7 @@ async fn retained(docker: &Docker, state: &mut Record, volumes: Vec<Volume>, bou
     let results = stream::iter(volumes)
         .map(async |volume| {
             let Some(row) = rows.get(&volume.instance) else {
-                let failure = PlanError::Unrecorded { instance: volume.instance.clone() };
+                let failure = PlanError::unrecorded(&volume.instance);
                 return (volume, Err(failure.into()));
             };
             let held = match docker.api().inspect_volume(&volume.unit).await {
@@ -435,7 +435,7 @@ async fn retained(docker: &Docker, state: &mut Record, volumes: Vec<Volume>, bou
         .filter_map(|(volume, outcome)| {
             let retain = || {
                 let Some((created, cluster)) = outcome? else { return Ok(()) };
-                let row = state.instances.get_mut(&volume.instance).ok_or_else(|| DriverError::from(PlanError::Unrecorded { instance: volume.instance.clone() }))?;
+                let row = state.instances.get_mut(&volume.instance).ok_or_else(|| DriverError::from(PlanError::unrecorded(&volume.instance)))?;
                 row.volume_created_at = created;
                 row.system_identifier = cluster?.or(row.system_identifier);
                 row.postgres = volume.postgres.map(Box::new);

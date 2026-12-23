@@ -110,11 +110,7 @@ export default backend("tools", { local: { containers: [web] } });"#,
     let output = Process::captured(&mut project.command(&["plan"]))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref(), output.stdout.as_slice()),
-        (
-            Ok(ExitCode::DataErr),
-            "error: the definition printed a document this engine refuses, written at backend.ts:2: `container:web` holds a `keep.start`, which Docker cannot honor\n",
-            b"".as_slice(),
-        ),
+        (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses, written at backend.ts:2: `container:web` keep.start: Docker cannot honor this value\n", b"".as_slice(),),
     );
     project.assert_unchanged()
 }
@@ -351,7 +347,11 @@ fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb:
     } else {
         assert_eq!(
             (ExitCode::try_from(output.status), stderr.as_ref(), output.stdout.as_slice()),
-            (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses: `daemon:sync` names program `zirbana-trial-sync`, which `local` does not hold\n", b"".as_slice()),
+            (
+                Ok(ExitCode::DataErr),
+                "error: the definition printed a document this engine refuses: `daemon:sync` command[0]: no `zirbana-trial-sync` is on the search path of its host\n",
+                b"".as_slice()
+            ),
             "{verb} with a file that exists but lacks execute permission",
         )
     }

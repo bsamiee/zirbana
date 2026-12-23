@@ -16,7 +16,7 @@ use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, SerializeDisplay, serde_as};
 
 use crate::decoding::{ExternallyTagged, Tagged, Text, read};
-use crate::errors::{Refusal, Rule};
+use crate::errors::InvalidValue;
 use crate::literal;
 use crate::names::{Key, Name};
 use crate::quantities::{Duration, Size};
@@ -29,19 +29,19 @@ pub(super) static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub trait Port: Copy + Into<Option<NonZero<u16>>> {
-    const RULE: Rule;
+    const EXPECTED: &'static str;
 
     fn stated(port: Option<NonZero<u16>>) -> Option<Self>;
 }
 
 impl Port for Option<NonZero<u16>> {
-    const RULE: Rule = Rule::Http;
+    const EXPECTED: &'static str = "where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it";
 
     fn stated(port: Option<NonZero<u16>>) -> Option<Self> { Some(port) }
 }
 
 impl Port for NonZero<u16> {
-    const RULE: Rule = Rule::HttpPort;
+    const EXPECTED: &'static str = "where a resolved HTTP probe asks: `:<port>`, then a path from `/`";
 
     fn stated(port: Option<NonZero<u16>>) -> Option<Self> { port }
 }
@@ -155,10 +155,10 @@ impl AsRef<str> for CronExpression {
 }
 
 impl FromStr for CronExpression {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let refusal = || Refusal::Value { rule: Rule::Cron, found: text.to_owned() };
+        let refusal = || InvalidValue::new("a five-field GitHub Actions cron expression", text);
         let mut fields = text.split_ascii_whitespace();
         let [minute, hour, day, month, weekday] = fields.next_chunk().map_err(|_| refusal())?;
         let ordinary = |byte| matches!(byte, b'0'..=b'9' | b'*' | b',' | b'-' | b'/');
@@ -303,10 +303,10 @@ pub struct Http<P = Option<NonZero<u16>>> {
 impl<P> FromStr for Http<P>
 where P: Port
 {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let refused = || Refusal::Value { rule: P::RULE, found: s.to_owned() };
+        let refused = || InvalidValue::new(P::EXPECTED, s);
         let (head, path) = s.split_at(s.find('/').ok_or_else(refused)?);
         let port = match head.strip_prefix(':') {
             None if head.is_empty() => Ok(None),
@@ -344,13 +344,13 @@ impl HttpPath {
 }
 
 impl FromStr for HttpPath {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let spoken = s.starts_with('/') && !s.chars().any(|character| character.is_whitespace() || character.is_control());
         match PathAndQuery::from_str(s) {
             Ok(target) if spoken && target.as_str() == s => Ok(Self(target)),
-            Ok(_) | Err(InvalidUri { .. }) => Err(Refusal::Value { rule: Rule::Path, found: s.to_owned() }),
+            Ok(_) | Err(InvalidUri { .. }) => Err(InvalidValue::new("a path: a valid URI path and optional query from `/`, with no whitespace and no control character", s)),
         }
     }
 }
@@ -492,7 +492,7 @@ pub enum Signal {
 pub(crate) fn optional_route_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<HttpPath>, D::Error> {
     let path = Option::<HttpPath>::deserialize(deserializer)?;
     match path {
-        Some(path) if path.has_query() => Err(D::Error::custom(Refusal::Value { rule: Rule::RoutePath, found: path.to_string() })),
+        Some(path) if path.has_query() => Err(D::Error::custom(InvalidValue::new("a route path from `/` without a query string", path.to_string()))),
         path => Ok(path),
     }
 }

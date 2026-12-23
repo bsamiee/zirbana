@@ -123,6 +123,8 @@ zirbana-placement.workspace = true
 zirbana-postgres.workspace = true
 zirbana-reverse-proxy.workspace = true
 zirbana-ssh.workspace = true
+zirbana-placement-tests.workspace = true
+zirbana-project-tests.workspace = true
 zirbana-ssh-tests.workspace = true
 zirbana-telemetry = { workspace = true, features = ["prometheus"] }
 zirbana-valkey.workspace = true

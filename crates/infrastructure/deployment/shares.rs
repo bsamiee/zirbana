@@ -17,7 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 use strum::VariantArray;
 use validated::Validated;
 use zirbana::app::process::Ready;
-use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::errors::{Site, Subject};
 use zirbana::names::Name;
 use zirbana::reference::Kind;
 use zirbana_docker::{Docker, DockerError, Host, Project};
@@ -272,21 +272,20 @@ pub(crate) fn credentials(record: &zirbana_state::record::Instance) -> BTreeMap<
 }
 
 pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desired: &[DatabaseRequest<'_>]) -> zirbana_placement::PlanError {
-    let within = Subject::Thing { kind: Kind::Instance, name: instance.clone() };
     let refusals = refusals.nonempty_iter().map(|refusal| {
-        let (database, field, by) = match refusal {
-            DatabaseRefusal::Connections { database, available } => (database, Field::Replicas, By::Capacity(*available)),
-            DatabaseRefusal::SchemaManagement { database } => (database, Field::Structure, By::Changed),
+        let (database, field, reason) = match refusal {
+            DatabaseRefusal::Connections { database, available } => (database, "limits", format!("`{instance}` leaves {available} connections to every replica of it")),
+            DatabaseRefusal::SchemaManagement { database } => (database, "structure", "the database already took another folder".to_owned()),
             DatabaseRefusal::SchemaFile { database, path, problem } => {
-                let by = match problem {
-                    MisplacedFile::Nested => By::Nested,
-                    MisplacedFile::ExtensionCase => By::Cased,
+                let problem = match problem {
+                    MisplacedFile::Nested => "is inside a subfolder",
+                    MisplacedFile::ExtensionCase => "writes `.sql` in another case",
                 };
-                (database, Field::StructureFile(path.clone()), by)
+                (database, "structure", format!("`{}` {problem}, which its folder's transaction never runs", path.display()))
             }
         };
-        let owner = desired.iter().find(|request| request.spelling == database).map_or_else(|| within.clone(), |request| Subject::Owner(request.owner.clone()));
-        Refusal::Unhonored { subject: owner.into(), field, by, within: within.clone().into() }
+        let owner = desired.iter().find(|request| request.spelling == database).map(|request| Subject::Owner(request.owner.clone()));
+        Site::from(owner.unwrap_or_else(|| Subject::Thing { kind: Kind::Instance, name: instance.clone() })).keys(&["postgres", field]).refuse(reason)
     });
     zirbana_placement::PlanError::Refused(refusals.collect())
 }
@@ -527,5 +526,5 @@ where DriverError: From<E> {
 }
 
 pub(crate) fn container(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, DriverError> {
-    crate::ownership::unit(project, instance, unit).map_err(|refusal| zirbana_placement::PlanError::Refused(NEVec::new(refusal)).into())
+    crate::ownership::unit(project, instance, unit).map_err(|invalid| zirbana_placement::PlanError::from(invalid).into())
 }

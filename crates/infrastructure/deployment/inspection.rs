@@ -15,7 +15,7 @@ use zirbana_state::environment::{Allocation, ClaimStore, DeploymentIdentity, Sna
 use zirbana_state::errors::StateFailure;
 use zirbana_state::journal::{Journal, OperationOutcome};
 use zirbana_state::record::Ownership;
-use zirbana_state::unit::{Holder, Revision, Scope};
+use zirbana_state::unit::{Holder, Revision};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
@@ -132,17 +132,17 @@ impl fmt::Display for History {
 
 #[derive(Debug, Serialize)]
 pub struct Unlocked {
-    pub unit: Scope,
+    pub environment: Name,
     pub removed: Option<Holder>,
 }
 
 impl fmt::Display for Unlocked {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let unit = &self.unit;
-        match &self.removed {
+        let Self { environment, removed } = self;
+        match removed {
             Some(Holder { user, host, engine, command, started }) =>
-                writeln!(out, "lock {unit}: removed\n  user: {user}\n  host: {host}\n  engine: {engine}\n  command: {command}\n  started: {started}"),
-            None => writeln!(out, "lock {unit}: absent"),
+                writeln!(out, "claim on {environment}: removed\n  user: {user}\n  host: {host}\n  engine: {engine}\n  command: {command}\n  started: {started}"),
+            None => writeln!(out, "claim on {environment}: absent"),
         }
     }
 }
@@ -199,15 +199,12 @@ async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> R
     }
 }
 
-pub async fn unlock(run: &mut Run, document: &Document, host: &Host, unit: Scope) -> Result<Unlocked, DeploymentError> {
+pub async fn unlock(run: &mut Run, document: &Document, host: &Host, environment: Name) -> Result<Unlocked, DeploymentError> {
     let state = document.state.as_ref().ok_or_else(|| DeploymentError::FileState { backend: document.backend.clone() })?;
     run.bounded(async || {
-        let names = match &unit {
-            Scope::Environment(environment) => state_inputs(document, host, environment).await?.names,
-            Scope::Account | Scope::App(_) | Scope::Machine(_) => BTreeMap::new(),
-        };
-        let removed = store(&document.backend, state, &names).await?.unlock(unit.clone()).await?;
-        Ok(Unlocked { unit, removed })
+        let names = state_inputs(document, host, &environment).await?.names;
+        let removed = store(&document.backend, state, &names).await?.unlock(environment.clone()).await?;
+        Ok(Unlocked { environment, removed })
     })
     .await
 }

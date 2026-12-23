@@ -93,7 +93,7 @@ inputs! {
     RollbackPlan { #[schemars(with = "JsonObject")] plan: rollback::Rollback }
     Repair { environment: Name, machine: Option<Name> }
     Adopt { environment: Name, machine: Name }
-    Unlock { #[schemars(with = "String")] unit: zirbana_state::unit::Scope }
+    Unlock { environment: Name }
     Backup { environment: Name, database: Option<Database> }
     Recover { #[serde(default, deserialize_with = "optional_text")] #[schemars(with = "Option<String>")] environment: Option<Target>, request: String }
     Verify { environment: Name, database: Database, archive: ArchiveId, machine: Option<Name> }
@@ -410,8 +410,8 @@ pub(crate) fn router() -> ToolRouter<Server> {
         .with_route(project!("state-adopt", "Record the identity of a declared existing machine", change(), Adopt, { environment, machine }, |run, document, host| {
             report(&Box::pin(inspection::adopt(run, document, host, &environment, &machine)).await?, None)
         }))
-        .with_route(project!("state-unlock", "Release a state claim after its previous holder has stopped", replace(), Unlock, { unit }, |run, document, host| {
-            report(&inspection::unlock(run, document, host, unit).await?, None)
+        .with_route(project!("state-unlock", "Release a state claim after its previous holder has stopped", replace(), Unlock, { environment }, |run, document, host| {
+            report(&inspection::unlock(run, document, host, environment).await?, None)
         }))
         .with_route(project!("backup-list", "Read archives retained for the named environment", inspect(), Backup, { environment, database }, |run, document, host| {
             report(&continuity::backups(run, document, &environment, host, database.map(Into::into).as_ref()).await?, None)
@@ -624,7 +624,7 @@ fn failed(error: &DeploymentError, partial: Option<Value>) -> ToolOutcome {
 
 fn next(recovery: Recovery<'_>) -> String {
     match recovery {
-        Recovery::Unlock(unit) => format!("state-unlock {unit}"),
+        Recovery::Unlock(environment) => format!("state-unlock {environment}"),
         Recovery::Replan => "plan".to_owned(),
         Recovery::ResumeRetirement => "destroy-plan".to_owned(),
         Recovery::VerifyBackup => "backup-list".to_owned(),

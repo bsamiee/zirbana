@@ -2,24 +2,18 @@
 
 mod apps;
 mod environments;
-mod fixtures;
 mod identity;
 mod local;
 mod providers;
-mod refusals;
 
 use core::assert_matches;
-use std::path::Path;
 
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::diagnostics::SourceMap;
-use zirbana::errors::{Refusal, Rule};
+use zirbana::diagnostics::{SourceMap, SourcePosition};
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError, Version};
-
-use crate::fixtures::{decode, project};
+use zirbana_project_tests::{decode, project};
 
 #[track_caller]
 fn assert_refused_at(text: &str, path: &str, reason: &str) {
@@ -47,7 +41,7 @@ fn missing_delivery_targets_and_shared_storage_retain_their_related_sites() -> R
         "environments":[{"id":"environment:archive","backup":{"s3.compatible":{"bucket":"shared","endpoint":"https://storage.example.com/","region":"west","credential":"ARCHIVE"}}}],
         "delivery":{"github.delivery":{"production":"environment:missing","preview":{"environment":"environment:missing","lifetime":"PT24H"}}}
     }"#;
-    let Err(DocumentError::Rules { diagnostics, .. }) = project(text) else { return Err("expected delivery and storage refusals".into()) };
+    let Err(DocumentError::Rules { document, refusals }) = project(text) else { return Err("expected delivery and storage refusals".into()) };
     let sites = SourceMap::read(
         br#"[
         [[],"backend.ts",1],
@@ -57,12 +51,10 @@ fn missing_delivery_targets_and_shared_storage_retain_their_related_sites() -> R
         [["delivery","github.delivery","preview","environment"],"backend.ts",5]
     ]"#,
     )?;
-    let found = diagnostics
-        .into_nonempty_iter()
-        .map(|diagnostic| sites.locate(diagnostic))
-        .map(|located| (located.position.map(|site| site.1.get()), located.related.iter().map(|site| site.1.get()).collect::<Vec<_>>()))
-        .collect::<Vec<_>>();
-    assert_eq!(found, [(Some(3), vec![2]), (Some(4), vec![5])]);
+    let line = |site: &SourcePosition| site.1.get();
+    let located = sites.locate(&document, None, refusals);
+    let found = located.iter().map(|found| (found.position.as_ref().map(line), found.related.iter().map(line).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(found, [(Some(3), vec![2]), (Some(4), vec![]), (Some(5), vec![])]);
     Ok(())
 }
 
@@ -86,46 +78,33 @@ fn backend_name_within_the_rule_is_kept_as_written(#[case] name: &str) -> Result
 }
 
 #[rstest]
-#[case::empty_name(r#"{"schema":"<version>","backend":""}"#, "backend", Rule::Name, "")]
+#[case::empty_name(r#"{"schema":"<version>","backend":""}"#, "backend", "")]
 #[case::sixty_four_characters(
     r#"{"schema":"<version>","backend":"a234567890123456789012345678901234567890123456789012345678901234"}"#,
     "backend",
-    Rule::Name,
     "a234567890123456789012345678901234567890123456789012345678901234"
 )]
-#[case::uppercase(r#"{"schema":"<version>","backend":"toOls"}"#, "backend", Rule::Name, "toOls")]
-#[case::leading_digit(r#"{"schema":"<version>","backend":"9tools"}"#, "backend", Rule::Name, "9tools")]
-#[case::trailing_hyphen(r#"{"schema":"<version>","backend":"tools-"}"#, "backend", Rule::Name, "tools-")]
-#[case::hyphens_in_a_row(r#"{"schema":"<version>","backend":"xn--tools"}"#, "backend", Rule::Name, "xn--tools")]
-#[case::underscore(r#"{"schema":"<version>","backend":"to_ols"}"#, "backend", Rule::Name, "to_ols")]
-#[case::non_ascii(r#"{"schema":"<version>","backend":"töols"}"#, "backend", Rule::Name, "töols")]
-#[case::another_release_with_the_same_prefix(r#"{"schema":"<version>.1","backend":"tools"}"#, "schema", Rule::Schema, "<version>.1")]
-#[case::another_release(r#"{"schema":"999.1.3","backend":"tools"}"#, "schema", Rule::Schema, "999.1.3")]
-#[case::empty_release(r#"{"schema":"","backend":"tools"}"#, "schema", Rule::Schema, "")]
-#[case::run_timeout_of_no_length(r#"{"schema":"<version>","backend":"tools","timeout":"0s"}"#, "timeout", Rule::Duration, "0s")]
-#[case::run_timeout_of_a_month(r#"{"schema":"<version>","backend":"tools","timeout":"1mo"}"#, "timeout", Rule::Duration, "1mo")]
-#[case::container_image_of_a_capital(
-    r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"Search:1"}]}}"#,
-    "local.containers[0].image",
-    Rule::Image,
-    "Search:1"
-)]
-#[case::app_image_by_tag(
-    r#"{"schema":"<version>","backend":"tools","apps":[{"id":"app:legacy","source":{"image":{"reference":"legacy:1.4"}}}]}"#,
-    "apps[0].source.image.reference",
-    Rule::Reference,
-    "legacy:1.4"
-)]
+#[case::uppercase(r#"{"schema":"<version>","backend":"toOls"}"#, "backend", "toOls")]
+#[case::leading_digit(r#"{"schema":"<version>","backend":"9tools"}"#, "backend", "9tools")]
+#[case::trailing_hyphen(r#"{"schema":"<version>","backend":"tools-"}"#, "backend", "tools-")]
+#[case::hyphens_in_a_row(r#"{"schema":"<version>","backend":"xn--tools"}"#, "backend", "xn--tools")]
+#[case::underscore(r#"{"schema":"<version>","backend":"to_ols"}"#, "backend", "to_ols")]
+#[case::non_ascii(r#"{"schema":"<version>","backend":"töols"}"#, "backend", "töols")]
+#[case::another_release_with_the_same_prefix(r#"{"schema":"<version>.1","backend":"tools"}"#, "schema", "<version>.1")]
+#[case::another_release(r#"{"schema":"999.1.3","backend":"tools"}"#, "schema", "999.1.3")]
+#[case::empty_release(r#"{"schema":"","backend":"tools"}"#, "schema", "")]
+#[case::run_timeout_of_no_length(r#"{"schema":"<version>","backend":"tools","timeout":"0s"}"#, "timeout", "0s")]
+#[case::run_timeout_of_a_month(r#"{"schema":"<version>","backend":"tools","timeout":"1mo"}"#, "timeout", "1mo")]
+#[case::container_image_of_a_capital(r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"Search:1"}]}}"#, "local.containers[0].image", "Search:1")]
+#[case::app_image_by_tag(r#"{"schema":"<version>","backend":"tools","apps":[{"id":"app:legacy","source":{"image":{"reference":"legacy:1.4"}}}]}"#, "apps[0].source.image.reference", "legacy:1.4")]
 #[case::app_image_that_is_no_reference(
     r#"{"schema":"<version>","backend":"tools","apps":[{"id":"app:legacy","source":{"image":{"reference":"Legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}}]}"#,
     "apps[0].source.image.reference",
-    Rule::Image,
     "Legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 )]
-fn refused_value_prints_its_path_and_its_refusal(#[case] text: &str, #[case] path: &str, #[case] rule: Rule, #[case] found: &str) {
+fn refused_value_prints_its_path_and_its_refusal(#[case] text: &str, #[case] path: &str, #[case] found: &str) {
     let found = found.replace("<version>", env!("CARGO_PKG_VERSION"));
-    let want = format!("{} at line ", Refusal::Value { rule, found });
-    assert_refused_at(text, path, &want);
+    assert_refused_at(text, path, &format!("`{found}` is not "));
 }
 
 #[rstest]
@@ -173,12 +152,7 @@ fn semantic_refusal_keeps_the_declaration_and_locates_independent_causes() -> Re
                 {"id":"app:reader","source":{"node":{"folder":"reader"}},"needs":{"portal":{"app":"app:portal","process":"worker"}}}],
         "environments":[{"id":"environment:production","apps":["app:portal","app:reader"],"machines":[{"id":"machine:edge","capacity":{"ssh":{"host":"10.0.0.7"}}}]}]}"#;
     let outcome = Document::decode(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes())?.compile();
-    let printed = outcome.as_ref().err().ok_or("Compilation accepted the refused declaration")?.to_string();
-    let (document, diagnostics) = match outcome {
-        Err(DocumentError::Rules { document, diagnostics }) => Some((document, diagnostics)),
-        _ => None,
-    }
-    .ok_or("Expected a decoded document and semantic diagnostics")?;
+    let Err(DocumentError::Rules { document, refusals }) = outcome else { return Err("the refused declaration compiled".into()) };
     let sites = SourceMap::read(
         br#"[
         [[],"backend.ts",1],
@@ -189,22 +163,13 @@ fn semantic_refusal_keeps_the_declaration_and_locates_independent_causes() -> Re
         [["local","daemons"],"local.ts",31], [["local","daemons",1,"after"],"local.ts",52]
     ]"#,
     )?;
-    let located = diagnostics.into_nonempty_iter().map(|diagnostic| sites.locate(diagnostic)).collect::<NEVec<_>>();
-    let site = |site: &zirbana::diagnostics::SourcePosition| (site.0.as_path().to_owned(), site.1.get());
-    let mut got =
-        located.iter().map(|diagnostic| (diagnostic.refusal.to_string(), diagnostic.position.as_ref().map(site), diagnostic.related.iter().map(site).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let site = |site: &SourcePosition| (site.0.display().to_string(), site.1.get());
+    let located = sites.locate(&document, None, refusals);
+    let mut got = located.iter().map(|found| (found.position.as_ref().map(site), found.related.iter().map(site).collect::<Vec<_>>())).collect::<Vec<_>>();
     got.sort_unstable();
-    let at = |file, line| Some((Path::new(file).to_owned(), line));
-    let want = [
-        ("`app:portal` is stated more than once, by the backend", at("manual.ts", 17), vec![(Path::new("public.ts").to_owned(), 29)]),
-        ("`container:proxy` is stated more than once, by `local`", at("local.ts", 13), vec![(Path::new("local.ts").to_owned(), 4)]),
-        ("`daemon:loop` starts after itself, through `after`", at("local.ts", 52), vec![]),
-        ("`daemon:sync` names `daemon:vpn`, which `local` does not hold", at("local.ts", 31), vec![]),
-    ];
-    let mut lines = printed.lines().collect::<Vec<_>>();
-    lines.sort_unstable();
-    assert_eq!(lines, want.each_ref().map(|(message, ..)| *message));
-    assert_eq!(got, want.map(|(message, primary, related)| (message.to_owned(), primary, related)));
+    let at = |file: &str, line| (file.to_owned(), line);
+    let want = [(Some(at("local.ts", 13)), vec![at("local.ts", 4)]), (Some(at("local.ts", 31)), vec![]), (Some(at("local.ts", 52)), vec![]), (Some(at("manual.ts", 17)), vec![at("public.ts", 29)])];
+    assert_eq!(got, want);
     let environment = document.environment(&Name::try_new("production")?).ok_or("production was lost")?;
     assert_eq!(environment.machines.iter().map(|machine| machine.id.name().as_ref()).collect::<Vec<_>>(), ["edge"]);
     Ok(())

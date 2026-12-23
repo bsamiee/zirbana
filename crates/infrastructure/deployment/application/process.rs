@@ -204,7 +204,7 @@ pub(super) fn wanted(
         ..ContainerCreateBody::default()
     };
     let container = Container {
-        id: Id::try_from(process.clone()).map_err(|source| PlanError::Refused(nev![source]))?,
+        id: Id::try_from(process.clone()).map_err(PlanError::from)?,
         image: (),
         lifetime: Lifetime::Stable,
         keep: Supervision { start: Start::Manual, restart: if stated.once.is_task() { Restart::Never } else { Restart::Always }, ready, stop: stated.keep.stop, .. },

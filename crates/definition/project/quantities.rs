@@ -6,7 +6,13 @@ use jiff::{SignedDuration, Span, SpanRelativeTo};
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::errors::{Refusal, Rule};
+use crate::errors::InvalidValue;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DURATION: &str = "a span of time above zero in whole microseconds, with no month or year";
+
+const DAYS: &str = "a span of whole days above zero, with no month or year";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,20 +39,20 @@ impl Duration {
 }
 
 impl FromStr for Duration {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> { length(s, Rule::Duration).map(Self) }
+    fn from_str(s: &str) -> Result<Self, Self::Err> { length(s, DURATION).map(Self) }
 }
 
 impl TryFrom<core::time::Duration> for Duration {
-    type Error = Refusal;
+    type Error = InvalidValue;
 
-    fn try_from(value: core::time::Duration) -> Result<Self, Refusal> {
+    fn try_from(value: core::time::Duration) -> Result<Self, InvalidValue> {
         SignedDuration::try_from(value)
             .ok()
             .filter(|duration| duration.is_positive() && duration.subsec_nanos() % 1_000 == 0)
             .map(Self)
-            .ok_or_else(|| Refusal::Value { rule: Rule::Duration, found: format!("{value:?}") })
+            .ok_or_else(|| InvalidValue::new(DURATION, format!("{value:?}")))
     }
 }
 
@@ -61,16 +67,16 @@ impl From<Duration> for core::time::Duration {
 pub struct Days(pub NonZero<u64>);
 
 impl FromStr for Days {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         const DAY: u64 = 86_400;
         if let Some(days) = s.strip_suffix('d').and_then(|count| count.parse().ok()) {
             return Ok(Self(days));
         }
-        let length = length(s, Rule::Days)?.unsigned_abs();
+        let length = length(s, DAYS)?.unsigned_abs();
         let whole = (length.subsec_nanos() == 0 && length.as_secs().is_multiple_of(DAY)).then_some(length.as_secs() / DAY);
-        whole.and_then(NonZero::new).map(Self).ok_or_else(|| Refusal::Value { rule: Rule::Days, found: s.to_owned() })
+        whole.and_then(NonZero::new).map(Self).ok_or_else(|| InvalidValue::new(DAYS, s))
     }
 }
 
@@ -80,10 +86,10 @@ impl FromStr for Days {
 pub struct Size(pub NonZero<u64>);
 
 impl FromStr for Size {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let refused = || Refusal::Value { rule: Rule::Size, found: s.to_owned() };
+        let refused = || InvalidValue::new("a size above zero: a count of bytes, or a number and an SI or IEC unit", s);
         let written = s.trim_matches([' ', '\t']);
         let bytes = match written.parse::<ByteSize>().map_err(|_| refused())?.0 {
             u64::MAX => unsaturated(written).ok_or_else(refused)?,
@@ -95,11 +101,11 @@ impl FromStr for Size {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn length(text: &str, rule: Rule) -> Result<SignedDuration, Refusal> {
+fn length(text: &str, expected: &'static str) -> Result<SignedDuration, InvalidValue> {
     let parsed = text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).or_else(|_| text.parse());
     match parsed {
         Ok(length) if length.is_positive() && length.subsec_nanos() % 1_000 == 0 => Ok(length),
-        Ok(_) | Err(_) => Err(Refusal::Value { rule, found: text.to_owned() }),
+        Ok(_) | Err(_) => Err(InvalidValue::new(expected, text)),
     }
 }
 

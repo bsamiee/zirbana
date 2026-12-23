@@ -1,5 +1,6 @@
 use core::fmt;
 use core::num::NonZero;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -146,25 +147,36 @@ pub enum SchemaRisk {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SettingsError {
-    #[error("PostgreSQL setting `{0}` is named more than once")]
-    Duplicate(String),
-    #[error("invalid PostgreSQL configuration entry {}", .0.iter().format_with(", ", |name, write| write(&format_args!("`{name}`"))))]
-    Invalid(NEVec<String>),
-    #[error("PostgreSQL service owns {}", .0.iter().format(", "))]
-    Owned(NEVec<String>),
+#[error("PostgreSQL setting `{name}` {reason}")]
+pub struct InvalidSetting {
+    pub name: String,
+    pub reason: Cow<'static, str>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{}", _0.iter().format(", "))]
+pub struct InvalidSettings(pub NEVec<InvalidSetting>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = SettingsError> {
+pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = InvalidSetting> {
     const OWNED: &[&str] =
         &["port", "listen_addresses", "unix_socket_directories", "data_directory", "config_file", "hba_file", "ident_file", "include", "include_if_exists", "include_dir", "zirbana.revision"];
     let is_identifier = |segment: &str| segment.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') && segment.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
-    let duplicates = settings.keys().map(|name| name.to_ascii_lowercase()).sorted().dedup_with_count().filter(|(count, _)| *count > 1).map(|(_, name)| SettingsError::Duplicate(name));
-    let malformed = settings.iter().filter(|(name, value)| matches!(value, Setting::Text(text) if text.contains('\0')) || !name.split('.').all(is_identifier)).map(|(name, _)| name.clone());
-    let owned = settings.keys().filter(|name| OWNED.contains(&name.to_ascii_lowercase().as_str())).cloned();
-    duplicates.chain(NEVec::try_from_vec(malformed.collect()).map(SettingsError::Invalid)).chain(NEVec::try_from_vec(owned.collect()).map(SettingsError::Owned))
+    let spelled = settings.keys().map(|name| name.to_ascii_lowercase()).counts();
+    settings
+        .iter()
+        .flat_map(move |(name, value)| {
+            let lowercase = name.to_ascii_lowercase();
+            [
+                (spelled.get(&lowercase).is_some_and(|&count| count > 1)).then_some("is stated more than once"),
+                (!name.split('.').all(is_identifier)).then_some("is not the name of a setting"),
+                matches!(value, Setting::Text(text) if text.contains('\0')).then_some("holds a NUL character"),
+                OWNED.contains(&lowercase.as_str()).then_some("belongs to the PostgreSQL service"),
+            ]
+            .map(|refused| refused.map(|reason| InvalidSetting { name: name.clone(), reason: reason.into() }))
+        })
+        .flatten()
 }
 
 fn extensions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<Extension>, D::Error> {

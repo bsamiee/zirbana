@@ -114,7 +114,7 @@ impl Work<'_> {
             Err(PlanError::Conflicts(conflicts)) =>
                 for conflict in conflicts {
                     let reason = match (&conflict, overlay_error) {
-                        (PlacementConflict::Unreachable { .. } | PlacementConflict::Ingress { .. }, Some(error)) => format!("{conflict}, overlay membership unavailable ({error})"),
+                        (PlacementConflict::Unreachable { .. }, Some(error)) => format!("{conflict}, overlay membership unavailable ({error})"),
                         _ => conflict.to_string(),
                     };
                     match conflict.machine() {
@@ -252,7 +252,7 @@ impl Target {
         let reconciled = async {
             let mut managed = Record::default();
             for name in &parts {
-                let mut stored = claim.state().record.instances.get(name).cloned().ok_or_else(|| PlanError::Unrecorded { instance: name.clone() })?;
+                let mut stored = claim.state().record.instances.get(name).cloned().ok_or_else(|| PlanError::unrecorded(name))?;
                 for published in stored.ports.values_mut() {
                     let tunnel = reached.forward_local((Ipv4Addr::LOCALHOST, 0).into(), SocketAddr::from((Ipv4Addr::LOCALHOST, published.get())).into()).await?;
                     *published = tunnel.port();

@@ -68,13 +68,6 @@ pub enum Routing {
     Proxied,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("port {port} of `{instance}`")]
-pub struct InstancePort {
-    pub instance: Name,
-    pub port: NonZero<u16>,
-}
-
 #[derive(Debug)]
 pub struct Interface {
     pub instance: Option<(ServiceKind, Member)>,

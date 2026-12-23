@@ -1,25 +1,22 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::nebts;
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana::app::process::{Lifecycle, Once, Process, Stop};
-use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::errors::InvalidValue;
 use zirbana::names::{Key, Name};
-use zirbana::project::Project;
+use zirbana::project::{DocumentError, Project};
 use zirbana::quantities::Duration;
-use zirbana::reference::{Id, Kind, Owner, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::connection::Encoding;
 use zirbana::resource::identity::ClientType;
 use zirbana::resource::queue::{Named, Queue, Receive};
 use zirbana::resource::stream::Stream;
+use zirbana_project_tests::{assert_refused, checked, decode, project};
 
 use crate::assert_refused_at;
-use crate::fixtures::{decode, project, thing};
-use crate::refusals::{assert_refusals, checked};
 
 fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":{apps}}}"#) }
 
@@ -37,7 +34,7 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
 )]
 #[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: seven_days(), .. })))]
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Bucket { name: None, public: false, expire: None, lock: false })))]
-fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
+fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, InvalidValue>) -> Result<(), Box<dyn core::error::Error>> {
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"needs":{{"jobs":{request}}}}}]"#));
     let document = decode(&text)?;
     let needs = document.apps.iter().flat_map(|app| app.needs.iter().map(move |(key, need)| (app.id.name().as_ref(), key.as_ref(), need))).collect::<Vec<_>>();
@@ -56,7 +53,7 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
     );
     let project = project(&text)?;
     let portfolio = Name::try_new("portfolio")?;
-    let app = project.app(&portfolio).ok_or("portfolio")?;
+    let app = project.document().app(&portfolio).ok_or("portfolio")?;
     let document = project.document();
     let mut written = Vec::new();
     document.write_json(&mut written)?;
@@ -75,7 +72,7 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
         .collect::<Vec<_>>();
     assert_eq!(states, expected, "{text}");
     let restored = Project::from_json(&written)?;
-    assert_eq!(restored.app(&portfolio), Some(app), "{text}");
+    assert_eq!(restored.document().app(&portfolio), Some(app), "{text}");
     assert_eq!(processes.iter().find(|(name, _)| name.as_ref() == "work").map(|(_, process)| *process), Some(&work));
     Ok(())
 }
@@ -109,7 +106,7 @@ fn process_wire_preserves_continuous_release_and_database_seed_execution() -> Re
 #[case::named_queue_stating_a_database(
     r#""source":{"node":{"folder":"./web"}},"needs":{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#,
     "apps[0].needs.uploads.queue",
-    "`uploads` holds a `database`, naming a queue, whose home is its receiving app's database"
+    "the queue `uploads` takes its `database` from the app receiving it"
 )]
 #[case::receive_of_a_private_queue(
     r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"receive":{"queue":{"queue":{"retention":"1d"}}}}}"#,
@@ -136,8 +133,8 @@ fn invalid_app_field_reports_what_it_rejected(#[case] fields: &str, #[case] path
 #[case::public_client("docs", Some(ClientType::PublicClient), &["CLIENT_ID", "CALLBACK"])]
 fn identity_connection_exposes_only_its_role_fields(#[case] app: &str, #[case] client: Option<ClientType>, #[case] properties: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
     let project = project(include_str!("../../../fixtures/definitions/identity/document.json"))?;
-    let stated = project.app(&Name::try_new(app)?).ok_or(app)?;
-    assert_eq!(project.app(&Name::try_new("edge")?), None);
+    let stated = project.document().app(&Name::try_new(app)?).ok_or(app)?;
+    assert_eq!(project.document().app(&Name::try_new("edge")?), None);
     let got = stated
         .connections()
         .map(|(key, connection)| {
@@ -161,9 +158,7 @@ fn identity_connection_exposes_only_its_role_fields(#[case] app: &str, #[case] c
 }
 
 #[test]
-fn name_a_bucket_and_a_queue_share_or_two_buckets_state_apart_is_refused_by_each_app() -> Result<(), Refusal> {
-    let owner = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? })) };
-    let backend = |name: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::Backend { name: Name::try_new(name)? })) };
+fn name_a_bucket_and_a_queue_share_or_two_buckets_state_apart_is_refused_by_each_app() -> Result<(), DocumentError> {
     let text = document(
         r#"[
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},
@@ -172,17 +167,13 @@ fn name_a_bucket_and_a_queue_share_or_two_buckets_state_apart_is_refused_by_each
          "needs":{"images":{"bucket":{"name":"images"}},"invoices":{"bucket":{"name":"invoices","lock":true}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}}
     ]"#,
     );
-    let want = [
-        Refusal::Duplicate { subject: backend("images")?, by: nebts![owner("portfolio", "images")?, owner("resize", "images")?] },
-        Refusal::Duplicate { subject: backend("uploads")?, by: nebts![owner("portfolio", "uploads")?, owner("resize", "uploads")?] },
-    ];
-    assert_refusals(&text, checked, &want, "`images` public in one app alone, `uploads` a bucket and a queue, and `invoices` locked alike in both");
+    let want = &["`resize.images` <- `portfolio.images`", "`resize.uploads` <- `portfolio.uploads`"];
+    assert_refused(checked(&text)?, want, "`images` public in one app alone, `uploads` a bucket and a queue, and `invoices` locked alike in both");
     Ok(())
 }
 
 #[test]
-fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> {
-    fn queue(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::Backend { name: Name::try_new(name)? })) }
+fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), DocumentError> {
     let text = document(
         r#"[
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
@@ -199,29 +190,25 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
          "needs":{"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}},"orders":{"queue":{"name":"orders"}}}}
     ]"#,
     );
-    let owner = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? })) };
-    let variable = |app: &str, name: &str| -> Result<Subject, Refusal> { Ok(Subject::Variable { app: Id::try_from(Name::try_new(app)?)?, name: name.to_owned() }) };
-    let portfolio = thing(Kind::App, "portfolio")?;
-    let seed = Subject::Process(ProcessReference { app: "app:portfolio".parse()?, process: Name::try_new("seed")? });
-    let want = [
-        Refusal::Duplicate { subject: thing(Kind::App, "docs")?, by: nebts![Subject::Backend] },
-        Refusal::Duplicate { subject: owner("portfolio", "db")?, by: nebts![portfolio.clone()] },
-        Refusal::Duplicate { subject: variable("portfolio", "ZIRBANA_EVENTS_APP")?, by: nebts![owner("portfolio", "events")?, owner("portfolio", "eventsApp")?] },
-        Refusal::Duplicate { subject: owner("portfolio", "Cache")?, by: nebts![owner("portfolio", "Cache")?, owner("portfolio", "cache")?] },
-        Refusal::Unresolved { subject: variable("portfolio", "API_URL")?, names: owner("portfolio", "apiUrl")?, within: Box::new(portfolio.clone()) },
-        Refusal::Unhonored { subject: Box::new(variable("portfolio", "STRIPE_KEY")?), field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret, within: Box::new(Subject::Backend) },
-        Refusal::Duplicate { subject: variable("portfolio", "SOURCE")?, by: nebts![Subject::Backend, owner("portfolio", "eventsApp")?] },
-        Refusal::Duplicate { subject: variable("resize", "SOURCE_DATE_EPOCH")?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
-        Refusal::Unhonored { subject: Box::new(owner("portfolio", "jobs")?), field: Field::Database, by: By::Databases, within: Box::new(Subject::Backend) },
-        Refusal::Unresolved { subject: owner("portfolio", "events")?, names: owner("portfolio", "cache")?, within: Box::new(portfolio.clone()) },
-        Refusal::Unresolved { subject: seed.clone(), names: owner("portfolio", "cache")?, within: Box::new(portfolio.clone()) },
-        Refusal::Unhonored { subject: Box::new(seed), field: Field::Ready, by: By::Task, within: Box::new(Subject::Backend) },
-        Refusal::Unresolved { subject: owner("portfolio", "imports")?, names: owner("portfolio", "warehouse")?, within: Box::new(portfolio) },
-        Refusal::Duplicate { subject: queue("uploads")?, by: nebts![owner("portfolio", "uploads")?, owner("resize", "inbox")?] },
-        Refusal::Duplicate { subject: queue("thumbs")?, by: nebts![owner("resize", "thumbs")?, owner("tiler", "thumbs")?] },
-        Refusal::Unhonored { subject: Box::new(queue("orders")?), field: Field::Name, by: By::Unreceived, within: Box::new(Subject::Backend) },
+    let want = &[
+        "the backend apps[1] <- the backend apps[0]",
+        "`app:portfolio` settings.db <- `portfolio.db`",
+        "`app:portfolio` settings.eventsApp <- `portfolio.events`",
+        "`app:portfolio` settings.Cache <- `portfolio.cache`",
+        "`app:portfolio` source.node.env.API_URL",
+        "`app:portfolio` source.node.env.STRIPE_KEY",
+        "`app:portfolio` source.node.env.SOURCE",
+        "`app:resize` source.files.from.node.env.SOURCE_DATE_EPOCH",
+        "`portfolio.jobs` queue.database",
+        "`portfolio.events` stream.from",
+        "`portfolio.imports` queue.database",
+        "process `seed` of `app:portfolio` once.seed.database",
+        "process `seed` of `app:portfolio` keep.ready",
+        "`resize.inbox` <- `portfolio.uploads`",
+        "`tiler.thumbs` <- `resize.thumbs`",
+        "`tiler.orders`",
     ];
-    assert_refusals(&text, checked, &want, "each rule broken once, in any order");
+    assert_refused(checked(&text)?, want, "each rule broken once, in any order");
     Ok(())
 }
 
@@ -246,15 +233,11 @@ fn work_declarations_keep_each_publishing_and_receiving_database() -> Result<(),
         .iter()
         .flat_map(|app| {
             app.needs.iter().filter_map(move |(key, need)| {
-                let selected = match need {
-                    Request::Queue(_) | Request::Receive(_) => app.queue_database(key, &Subject::Backend),
-                    Request::Stream(_) => app.stream_database(key),
-                    _ => return None,
-                };
-                Some(selected.map(|home| (app.id.name().as_ref(), key.as_ref(), home.map(Key::as_ref))))
+                matches!(need, Request::Queue(_) | Request::Receive(_) | Request::Stream(_))
+                    .then(|| app.publishing_database(key).map(|home| (app.id.name().as_ref(), key.as_ref(), home.map(Key::as_ref))))
             })
         })
-        .collect::<Result<Vec<_>, Refusal>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(
         assigned,
         [
@@ -275,7 +258,7 @@ fn work_declarations_keep_each_publishing_and_receiving_database() -> Result<(),
 }
 
 #[test]
-fn process_requests_distinguish_nonserving_static_and_excluded_targets() -> Result<(), Refusal> {
+fn process_requests_distinguish_nonserving_static_and_excluded_targets() -> Result<(), DocumentError> {
     let text = r#"{
         "schema":"<version>","backend":"studio",
         "apps":[
@@ -288,30 +271,20 @@ fn process_requests_distinguish_nonserving_static_and_excluded_targets() -> Resu
         ],
         "environments":[{"id":"environment:preview","apps":["app:front"]},{"id":"environment:live","apps":["app:index","app:front"]}]
     }"#;
-    let owner = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: app.parse()?, key: Key::try_new(key)? })) };
-    let target = |process: &str| -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: "app:index".parse()?, process: Name::try_new(process)? }) };
-    let want = [
-        Refusal::Unhonored { subject: Box::new(Subject::Process(target("task")?)), field: Field::Port, by: By::Task, within: Box::new(Subject::Backend) },
-        Refusal::Unresolved { subject: owner("app:front", "indexer")?, names: Subject::Process(target("api")?), within: Box::new(thing(Kind::Environment, "preview")?) },
-        Refusal::Unresolved { subject: owner("app:front", "unknownProcess")?, names: Subject::Process(target("worker")?), within: Box::new(thing(Kind::App, "index")?) },
-        Refusal::Unresolved { subject: owner("app:front", "unknownApp")?, names: thing(Kind::App, "scanner")?, within: Box::new(Subject::Backend) },
-        Refusal::Unhonored { subject: Box::new(owner("app:front", "importer")?), field: Field::Target, by: By::NonServing(target("task")?), within: Box::new(Subject::Backend) },
-        Refusal::Unhonored { subject: Box::new(owner("app:guide", "backend")?), field: Field::Target, by: By::PrivateEndpoint, within: Box::new(Subject::Backend) },
-    ];
-    assert_refusals(text, checked, &want, "the front app's live dependency succeeds, its preview dependency is absent, and a task never serves");
+    let want = &["process `task` of `app:index` port", "`front.indexer`", "`front.unknownProcess`", "`front.unknownApp`", "`front.importer`", "`guide.backend`"];
+    assert_refused(checked(text)?, want, "the front app's live dependency succeeds, its preview dependency is absent, and a task never serves");
     Ok(())
 }
 
 #[test]
-fn apps_whose_bases_name_one_folder_are_refused_naming_it() -> Result<(), Refusal> {
+fn apps_whose_bases_name_one_folder_are_refused_naming_it() -> Result<(), DocumentError> {
     let apps = r#"[
         {"id":"app:api","source":{"node":{"folder":"./apps/api"}}},
         {"id":"app:worker","source":{"python":{"folder":"apps/api"}}},
         {"id":"app:site","source":{"files":{"folder":"./apps/api"}}},
         {"id":"app:docs","source":{"node":{"folder":"./apps/docs"}}}
     ]"#;
-    let by = nebts![Subject::Thing { kind: Kind::App, name: Name::try_new("api")? }, Subject::Thing { kind: Kind::App, name: Name::try_new("worker")? }];
-    let want = [Refusal::Duplicate { subject: Subject::Folder("apps/api".into()), by }];
-    assert_refusals(&document(apps), checked, &want, "two bases on one folder, written `./apps/api` and `apps/api`, beside a folder of files and a base of its own");
+    let want = &["`app:worker` source <- `app:api` source"];
+    assert_refused(checked(&document(apps))?, want, "two bases on one folder, written `./apps/api` and `apps/api`, beside a folder of files and a base of its own");
     Ok(())
 }

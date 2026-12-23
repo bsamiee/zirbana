@@ -1,19 +1,16 @@
 use itertools::Itertools;
-use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana::errors::{By, Field, Refusal, Subject};
 use zirbana::provider::aws;
-use zirbana::reference::{Kind, Owner};
+use zirbana::reference::Owner;
 use zirbana::service::{Form, ServiceKind};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::services::Hosting;
+use zirbana_project_tests::{assert_refused, checked, decode};
 
 use super::{ONE, app, document, planned, realized};
 use crate::Failure;
-use crate::fixtures::{decode, thing};
-use crate::refusals::{assert_refusals, checked};
 
 // --- [IDENTITIES] ----------------------------------------------------------------------
 
@@ -49,13 +46,12 @@ fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(),
 fn only_a_machine_database_claims_its_pooler_name(#[case] form: &str, #[case] reserves_pooler: bool) -> Result<(), Failure> {
     let text = document(&[], &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:ledger"}},{{"part":"cache","id":"instance:ledger-pgbouncer"}}]{form}"#));
     if reserves_pooler {
-        let refusal = Refusal::Duplicate { subject: thing(Kind::Instance, "ledger-pgbouncer")?, by: nebts![thing(Kind::Instance, "ledger")?, thing(Kind::Instance, "ledger-pgbouncer")?] };
-        assert_refusals(&text, planned, &[refusal], form);
+        assert_refused(planned(&text)?, &["`instance:ledger-pgbouncer` <- `instance:ledger`"], form);
     } else {
         let placement = realized(&text)?;
         let got =
             placement.resources.instances.iter().map(|instance| (instance.name().as_ref(), instance.category, &instance.placed.form)).sorted_unstable_by_key(|(name, ..)| *name).collect::<Vec<_>>();
-        let database = Hosting::Vendor(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None }));
+        let database = Hosting::Provider(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None }));
         let cache = Hosting::Machine { member: Member::Valkey, on: "machine:web".parse()? };
         assert_eq!(got, [("ledger", ServiceKind::RelationalDatabase, &database), ("ledger-pgbouncer", ServiceKind::Cache, &cache)]);
     }
@@ -76,8 +72,7 @@ fn reserved_bucket_names_are_refused_after_case_folding(#[case] application: &st
     let owner = Owner::App { app: format!("app:{application}").parse()?, key: key.parse()? };
     match spelling {
         None => {
-            let refused = Refusal::Unhonored { subject: Subject::Owner(owner).into(), field: Field::Name, by: By::Spelling, within: Subject::Local.into() };
-            assert_refusals(&text, |text| checked(text).map(|result| result.and_then(|document| resolved(&document, Os::Linux))), &[refused], key);
+            assert_refused(checked(&text)?.and_then(|document| resolved(&document, Os::Linux)), &[&format!("`{owner}`")], key);
         }
         Some(spelling) => {
             let resources = resolved(&decode(&text)?, Os::Linux).map_err(PlanError::Refused)?;

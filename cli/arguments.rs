@@ -22,7 +22,6 @@ use zirbana_deployment::host::STARTED;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::{AlertArgument, ArchiveId, HeaderArgument, Moment, ProbeArguments};
 use zirbana_deployment::{delivery, observation, worker};
-use zirbana_state::unit::Scope;
 use zirbana_telemetry::storage::QueryKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -248,9 +247,10 @@ pub(crate) enum State {
         #[arg(help = "The declared machine to adopt")]
         machine: Name,
     },
-    #[command(about = "Release the claim on a unit of state after the previous holder has stopped")]
+    #[command(about = "Release the claim on an environment's state after the previous holder has stopped")]
     Unlock {
-        unit: Scope,
+        #[arg(help = "Environment whose state is claimed")]
+        environment: Name,
         #[arg(long, help = "Print the result as JSON")]
         json: bool,
     },

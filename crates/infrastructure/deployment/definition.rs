@@ -4,7 +4,7 @@ use std::process::ExitStatusError;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use zirbana::diagnostics::{SourceDiagnostic, SourceMap, SourcePosition};
+use zirbana::diagnostics::{Diagnostic, SourceMap, SourcePosition};
 use zirbana::project::{Document, Project};
 use zirbana::quantities::Duration;
 
@@ -54,8 +54,8 @@ impl Definition {
             DeploymentError::Observations(errors) => DeploymentError::Observations(errors.into_nonempty_iter().map(|failure| self.with_source(failure)).collect()),
             error => match error.into_refusals() {
                 Ok((environment, refusals)) => {
-                    let scope = environment.as_ref().and_then(|name| self.project.environment(name));
-                    DefinitionError::Refused(self.source.refusals(&self.project, scope, refusals)).into()
+                    let scope = environment.as_ref().and_then(|name| self.document().environment(name));
+                    DefinitionError::Refused(self.source.locate(self.document(), scope, refusals)).into()
                 }
                 Err(other) => other,
             },
@@ -92,7 +92,7 @@ pub enum DefinitionError {
     #[error("the definition printed a document this engine refuses{}", written(position.as_ref()))]
     Malformed { source: serde_path_to_error::Error<serde_json::Error>, position: Option<SourcePosition> },
     #[error("{}", _0.iter().format_with("\n", |located, line| line(&diagnostic(located))))]
-    Refused(NEVec<SourceDiagnostic>),
+    Refused(NEVec<Diagnostic>),
 }
 
 impl DefinitionError {
@@ -113,7 +113,7 @@ fn written(position: Option<&SourcePosition>) -> impl fmt::Display {
     fmt::from_fn(move |out| position.map_or(Ok(()), |SourcePosition(file, line)| write!(out, ", written at {}:{line}", file.display())))
 }
 
-fn diagnostic(located: &SourceDiagnostic) -> impl fmt::Display {
+fn diagnostic(located: &Diagnostic) -> impl fmt::Display {
     fmt::from_fn(move |out| {
         write!(out, "the definition printed a document this engine refuses{}: {}", written(located.position.as_ref()), located.refusal)?;
         located.related.iter().try_for_each(|SourcePosition(file, line)| write!(out, "\n  related: {}:{line}", file.display()))

@@ -20,5 +20,5 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 ```
 
 - `Document::decode` reads one document and reports the JSON path of a malformed value. `Document::compile` checks names, references, cycles and conflicting options together and returns every refusal
-- `diagnostics::SourceMap` turns the path of a refusal into the file and line that wrote it
+- `errors::Refusal` names the declaration it is about, the field inside it, the reason and related declarations. `diagnostics::SourceMap` turns each into the file and line that wrote it
 - `Document::schema` describes the document with the annotations [`zirbana-bindings`](../bindings) builds other languages from

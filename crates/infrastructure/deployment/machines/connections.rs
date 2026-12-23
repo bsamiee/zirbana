@@ -82,8 +82,8 @@ impl<'environment> Connections<'environment> {
     async fn connect(&self, machine: &Machine, (host, port, user): (Arc<str>, NonZero<u16>, &str), state: &Snapshot) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
         let trusted = match identity {
-            Some(HostIdentity::HostKey(key)) => HostKeyPolicy::Known(public_key(machine, key)?),
-            Some(HostIdentity::HostAuthority(key)) => HostKeyPolicy::CertificateAuthority(public_key(machine, key)?),
+            Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(public_key(machine, key)?),
+            Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(public_key(machine, key)?),
             None => state.hosts.get(machine.id.name()).map(|key| public_key(machine, key)).transpose()?.map_or(HostKeyPolicy::AcceptNew, HostKeyPolicy::Known),
         };
         let jump = match jump {

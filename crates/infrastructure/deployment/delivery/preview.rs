@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zirbana::environment::Scheduling;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::route::Visibility;
@@ -57,7 +57,7 @@ pub enum PreviewError {
     #[error("could not read the retained preview definition")]
     Declaration(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
-    Name(#[from] Refusal),
+    Name(#[from] InvalidValue),
     #[error(transparent)]
     Store(#[from] StateFailure),
     #[error(transparent)]

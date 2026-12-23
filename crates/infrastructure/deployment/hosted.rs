@@ -39,13 +39,13 @@ use crate::{DeploymentError, DriverError};
 pub(crate) fn unsupported<Machine>(instance: &Instance<Placed<Machine>>) -> Option<String> {
     match &instance.placed.form {
         Hosting::Machine { .. } => None,
-        Hosting::Vendor(Form::DigitaloceanPostgres(_)) if instance.placed.r#move.is_some() =>
+        Hosting::Provider(Form::DigitaloceanPostgres(_)) if instance.placed.r#move.is_some() =>
             Some(format!("{} needs a supported data transfer before changing its PostgreSQL placement", instance.name())),
-        Hosting::Vendor(Form::DigitaloceanPostgres(_)) => instance.shares.iter().find_map(|share| match &share.kind {
+        Hosting::Provider(Form::DigitaloceanPostgres(_)) => instance.shares.iter().find_map(|share| match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } if structure.is_none() && queues.is_empty() && streams.is_empty() => None,
             _ => Some(format!("{} cannot apply the schema, queues or streams declared for {} on managed PostgreSQL", instance.name(), share.owner)),
         }),
-        Hosting::Vendor(form) => Some(format!("{} requires hosted provisioning for {form}", instance.name())),
+        Hosting::Provider(form) => Some(format!("{} requires hosted provisioning for {form}", instance.name())),
     }
 }
 
@@ -60,10 +60,10 @@ pub(crate) async fn reconcile(
 ) -> Result<(BTreeMap<Name, HostedEndpoint>, Vec<(Name, DeploymentError)>), DeploymentError> {
     let mut endpoints = BTreeMap::new();
     let mut failures = Vec::new();
-    for instance in instances.iter().filter(|instance| matches!(instance.placed.form, Hosting::Vendor(_))) {
+    for instance in instances.iter().filter(|instance| matches!(instance.placed.form, Hosting::Provider(_))) {
         let name = instance.name();
         let apply = async {
-            let Hosting::Vendor(Form::DigitaloceanPostgres(provider)) = &instance.placed.form else {
+            let Hosting::Provider(Form::DigitaloceanPostgres(provider)) = &instance.placed.form else {
                 return Err(refuse(name, unsupported(instance).unwrap_or_default()));
             };
             unsupported(instance).map_or(Ok(()), |reason| Err(refuse(name, reason)))?;

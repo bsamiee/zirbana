@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use zirbana::app::process::{Probe, Ready};
-use zirbana::errors::{Refusal, Rule};
+use zirbana::errors::InvalidValue;
 use zirbana::names::{Folder, Key, Name, VariableName};
 use zirbana::reference::{Id, Kind};
 
@@ -15,18 +15,18 @@ use zirbana::reference::{Id, Kind};
 #[rstest]
 #[case::environment_named_local(
     || Ok(Id::<{ Kind::Environment }>::try_from(Name::try_new("local")?)?.to_string()),
-    Err(Refusal::Value { rule: Rule::Identity(Kind::Environment), found: "environment:local".to_owned() })
+    Err("environment:local")
 )]
 #[case::app_named_pg(
     || Ok(Id::<{ Kind::App }>::try_from(Name::try_new("pg")?)?.to_string()),
-    Err(Refusal::Value { rule: Rule::Identity(Kind::App), found: "app:pg".to_owned() })
+    Err("app:pg")
 )]
 #[case::machine_named_local(|| Ok(Id::<{ Kind::Machine }>::try_from(Name::try_new("local")?)?.to_string()), Ok("machine:local"))]
 #[case::machine_named_pg(|| Ok(Id::<{ Kind::Machine }>::try_from(Name::try_new("pg")?)?.to_string()), Ok("machine:pg"))]
 #[case::environment_named_production(|| Ok(Id::<{ Kind::Environment }>::try_from(Name::try_new("production")?)?.to_string()), Ok("environment:production"))]
-fn logical_name_reservations_belong_to_their_kind(#[case] built: fn() -> Result<String, Refusal>, #[case] want: Result<&str, Refusal>) {
-    let want = want.map(str::to_owned);
-    assert_eq!(built(), want, "a name `local` or `pg` refused under the kind reserving it alone");
+fn logical_name_reservations_belong_to_their_kind(#[case] built: fn() -> Result<String, InvalidValue>, #[case] want: Result<&str, &str>) {
+    let built = built().map_err(|refused| refused.found);
+    assert_eq!(built.as_deref().map_err(String::as_str), want, "a name `local` or `pg` refused under the kind reserving it alone");
 }
 
 // --- [TEXT] ----------------------------------------------------------------------------
@@ -34,7 +34,7 @@ fn logical_name_reservations_belong_to_their_kind(#[case] built: fn() -> Result<
 #[rstest]
 #[case::camel_case_words("uploadQueue", "ZIRBANA_UPLOAD_QUEUE")]
 #[case::acronym_boundary("apiURL", "ZIRBANA_API_URL")]
-fn request_key_maps_to_its_public_environment_variable(#[case] key: &str, #[case] want: &str) -> Result<(), Refusal> {
+fn request_key_maps_to_its_public_environment_variable(#[case] key: &str, #[case] want: &str) -> Result<(), InvalidValue> {
     assert_eq!(VariableName::from(&Key::try_new(key)?).as_ref(), want, "key `{key}`");
     Ok(())
 }
@@ -43,7 +43,7 @@ fn request_key_maps_to_its_public_environment_variable(#[case] key: &str, #[case
 #[case::both_written_from_their_current_folder("./apps/portfolio", "./sql", "apps/portfolio/sql")]
 #[case::outer_folder_empty("", "sql/./schema", "sql/schema")]
 #[case::inner_folder_empty("./apps/docs", "", "apps/docs")]
-fn relative_build_folders_preserve_which_path_owns_the_other(#[case] outer: &str, #[case] inner: &str, #[case] want: &str) -> Result<(), Refusal> {
+fn relative_build_folders_preserve_which_path_owns_the_other(#[case] outer: &str, #[case] inner: &str, #[case] want: &str) -> Result<(), InvalidValue> {
     let joined = Folder::try_from(PathBuf::from(outer))?.join(&Folder::try_from(PathBuf::from(inner))?);
     assert_eq!(joined.as_os_str(), OsStr::new(want), "`{inner}` inside `{outer}`");
     Ok(())
@@ -52,8 +52,7 @@ fn relative_build_folders_preserve_which_path_owns_the_other(#[case] outer: &str
 #[test]
 fn folder_that_is_no_utf8_is_refused_by_the_folder_rule() {
     let path = Path::new(OsStr::from_bytes(b"apps/\xFF"));
-    let want = Refusal::Value { rule: Rule::Folder, found: "apps/�".to_owned() };
-    assert_eq!(Folder::try_from(path.to_path_buf()), Err(want), "a folder whose name holds the byte 0xFF");
+    assert_matches!(Folder::try_from(path.to_path_buf()), Err(InvalidValue { found, .. }) if found == "apps/�", "a folder whose name holds the byte 0xFF");
 }
 
 #[test]

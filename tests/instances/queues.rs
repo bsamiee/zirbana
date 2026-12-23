@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use rstest::rstest;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Owner};
 use zirbana_deployment::services::queues::{QueueChange, QueueState, changes, queue_definitions};
@@ -50,7 +50,7 @@ fn grant_producer() -> QueueChange { QueueChange::GrantProducer { database: DATA
 
 #[test]
 fn a_fresh_database_installs_the_declared_queues_and_streams_before_granting_use() -> Result<(), Box<dyn Error>> {
-    let declared = || -> Result<_, Refusal> {
+    let declared = || -> Result<_, InvalidValue> {
         let [transcoded, uploads] = ["transcoded", "uploads"].map(Name::try_new);
         let senders = BTreeMap::from([(Owner::App { app: Id::parse_name("media")?, key: "transcodeJobs".parse()? }, 2)]);
         let queues = [

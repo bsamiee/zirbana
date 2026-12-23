@@ -1,25 +1,25 @@
+use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::{nebts, nev};
+use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use rstest::rstest;
 use zirbana::app::process::{Attempts, Probe, Ready, Restart, Signal, Start, Stop, Supervision};
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
 use zirbana::environment::Local;
-use zirbana::errors::{By, Field, Refusal, Rule, Subject};
+use zirbana::errors::InvalidValue;
 use zirbana::machine::{Docker, DockerStart};
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project};
 use zirbana::quantities::Size;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::Id;
 use zirbana::service::self_hosted::SelfHosted;
+use zirbana_project_tests::{assert_refused, checked, decode};
 
 use crate::assert_refused_at;
-use crate::fixtures::{decode, thing};
-use crate::refusals::{assert_refusals, checked};
 
 fn with_local(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"tools","local":{fields}}}"#) }
 
@@ -216,7 +216,7 @@ fn invalid_daemon_policy_reports_what_it_rejected(#[case] keep: &str, #[case] pa
 #[case::path_with_a_name_of_256_bytes(format!("/opt/{}", "a".repeat(256)))]
 #[case::path_of_1024_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(255)))]
 fn program_a_supervisor_refuses_is_refused_as_written(#[case] text: String) {
-    assert_eq!(text.parse::<Program>(), Err(Refusal::Value { rule: Rule::Program, found: text.clone() }), "program {text:?}");
+    assert_matches!(text.parse::<Program>(), Err(InvalidValue { found, .. }) if found == text, "program {text:?}");
 }
 
 #[rstest]
@@ -225,7 +225,7 @@ fn program_a_supervisor_refuses_is_refused_as_written(#[case] text: String) {
 #[case::quoted_command_metacharacters("my sync%$x-y@z", true)]
 #[case::path_of_1023_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(254)), false)]
 #[case::path_through_a_parent_to_a_name_after_a_dash("/opt/my app/../bin/-sync", false)]
-fn accepted_program_preserves_native_command_text(#[case] text: String, #[case] bare: bool) -> Result<(), Refusal> {
+fn accepted_program_preserves_native_command_text(#[case] text: String, #[case] bare: bool) -> Result<(), InvalidValue> {
     let program = text.parse::<Program>()?;
     assert_eq!((program.bare(), program.as_ref()), (bare.then_some(text.as_str()), text.as_str()), "program {text:?}");
     Ok(())
@@ -248,15 +248,15 @@ fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i
         "daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]},{"id":"daemon:sync","command":["sync"]},
                    {"id":"daemon:exporter","command":["exporter"],"binary":{"file":"./bin/export"}},
                    {"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:a"]}]}"#,
-    || Ok(vec![
-        Refusal::Duplicate { subject: thing(Kind::Container, "scratch")?, by: nebts![Subject::Local] },
-        Refusal::Unhonored { subject: Box::new(thing(Kind::Container, "scratch")?), field: Field::Restart, by: By::Ephemeral, within: Box::new(Subject::Local) },
-        Refusal::Duplicate { subject: thing(Kind::Daemon, "sync")?, by: nebts![Subject::Local] },
-        Refusal::Unresolved { subject: thing(Kind::Daemon, "sync")?, names: thing(Kind::Daemon, "vpn")?, within: Box::new(Subject::Local) },
-        Refusal::Unhonored { subject: Box::new(thing(Kind::Daemon, "exporter")?), field: Field::Program("exporter".to_owned()), by: By::Upload, within: Box::new(Subject::Local) },
-        Refusal::Cycle { daemon: Id::try_from(Name::try_new("a")?)?, within: Box::new(Subject::Local) },
-        Refusal::Cycle { daemon: Id::try_from(Name::try_new("b")?)?, within: Box::new(Subject::Local) },
-    ])
+    &[
+        "`local` containers[1] <- `local` containers[0]",
+        "`local` containers[1].keep.restart",
+        "`local` daemons[1] <- `local` daemons[0]",
+        "`local` daemons[0].after",
+        "`local` daemons[2].command[0]",
+        "`local` daemons[3].after",
+        "`local` daemons[4].after",
+    ]
 )]
 #[case::each_rule_met_at_its_nearest(
     r#"{"containers":[{"id":"container:never","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"never"}},
@@ -268,9 +268,9 @@ fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i
                    {"id":"daemon:exporter","command":["exporter","--port","9100"],"binary":{"file":"./bin/exporter"}},
                    {"id":"daemon:uploaded","command":["uploaded"],"binary":{"file":"uploaded"}},
                    {"id":"daemon:rooted","command":["/opt/sync/sync"],"binary":{"file":"./bin/exporter"}}]}"#,
-    || Ok(Vec::new())
+    &[]
 )]
-fn local_is_checked_by_each_rule_together(#[case] fields: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Refusal> {
-    assert_refusals(&with_local(fields), checked, &want()?, "local");
+fn local_is_checked_by_each_rule_together(#[case] fields: &str, #[case] want: &[&str]) -> Result<(), DocumentError> {
+    assert_refused(checked(&with_local(fields))?, want, "local");
     Ok(())
 }

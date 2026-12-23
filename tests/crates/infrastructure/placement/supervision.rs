@@ -4,16 +4,15 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana::app::process::{Attempts, Ready, Restart, Start, Stop, Supervision};
-use zirbana::daemon::{Scope, Supervisor};
-use zirbana::errors::{By, Field, Refusal, Subject};
+use zirbana::daemon::Scope;
+use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Duration;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::Id;
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Os, Resources, resolved};
-
-use crate::fixtures::{decode, thing};
+use zirbana_project_tests::{assert_refused, decode};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -22,7 +21,7 @@ enum Failure {
     #[error(transparent)]
     Document(#[from] DocumentError),
     #[error(transparent)]
-    Refused(#[from] Refusal),
+    Value(#[from] InvalidValue),
     #[error("a case meant to resolve is refused, first {}", .0.first())]
     Resolved(NEVec<Refusal>),
     #[error("a case states no environment, or more than one")]
@@ -59,22 +58,10 @@ fn placed_alone(document: &Document) -> Result<Result<Placement<Candidates, Cand
     }
 }
 
-fn refusals<T>(outcome: Result<T, NEVec<Refusal>>) -> Result<(), NEVec<Refusal>> {
-    outcome.map(|_| ()).map_err(|mut refused| {
-        refused.sort_by_key(|refusal| format!("{refusal:?}"));
-        refused
-    })
-}
+fn fields<'field>(id: &'field str, fields: &[&'field str]) -> Vec<String> { fields.iter().map(|field| format!("`{id}` {field}")).collect() }
 
-fn failing(want: Vec<Refusal>) -> Result<(), NEVec<Refusal>> { NEVec::try_from_vec(want).map_or(Ok(()), Err) }
-
-fn unhonored(kind: Kind, name: &str, fields: &[Field], supervisor: Supervisor, within: &Subject) -> Result<Vec<Refusal>, Refusal> {
-    let subject = Box::new(thing(kind, name)?);
-    let mut want =
-        fields.iter().map(|field| Refusal::Unhonored { subject: subject.clone(), field: field.clone(), by: By::Supervisor(supervisor), within: Box::new(within.clone()) }).collect::<Vec<_>>();
-    want.sort_by_cached_key(|refusal| format!("{refusal:?}"));
-    Ok(want)
-}
+#[track_caller]
+fn assert_fields<T>(outcome: Result<T, NEVec<Refusal>>, want: &[String], context: &str) { assert_refused(outcome, &want.iter().map(String::as_str).collect::<Vec<_>>(), context); }
 
 const fn kept(start: Start, restart: Restart) -> Supervision<Start, Restart, NonZero<u16>> {
     Supervision { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }
@@ -83,15 +70,14 @@ const fn kept(start: Start, restart: Restart) -> Supervision<Start, Restart, Non
 // --- [CONTAINERS]
 
 #[rstest]
-#[case::login(r#","keep":{"start":"login"}"#, &[Field::Start])]
-#[case::never_beside_the_default_boot(r#","keep":{"restart":"never"}"#, &[Field::Start])]
-#[case::count_beside_the_default_always(r#","keep":{"attempts":3}"#, &[Field::Attempts])]
-#[case::notify(r#","keep":{"ready":"notify"}"#, &[Field::Ready])]
-#[case::request_naming_no_port_of_a_container_stating_none(r#","keep":{"ready":{"http":"/health"}}"#, &[Field::Ready])]
-#[case::independent_fields(r#","keep":{"start":"login","attempts":3,"ready":"notify"}"#, &[Field::Start, Field::Attempts, Field::Ready])]
-fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[Field], #[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
-    let want = unhonored(Kind::Container, "search", faults, Supervisor::Docker, &Subject::Local)?;
-    assert_eq!(refusals(resolved(&search(fields)?, system)), failing(want), "container fields {fields} on {system:?}");
+#[case::login(r#","keep":{"start":"login"}"#, &["keep.start"])]
+#[case::never_beside_the_default_boot(r#","keep":{"restart":"never"}"#, &["keep.start"])]
+#[case::count_beside_the_default_always(r#","keep":{"attempts":3}"#, &["keep.attempts"])]
+#[case::notify(r#","keep":{"ready":"notify"}"#, &["keep.ready"])]
+#[case::request_naming_no_port_of_a_container_stating_none(r#","keep":{"ready":{"http":"/health"}}"#, &["keep.ready"])]
+#[case::independent_fields(r#","keep":{"start":"login","attempts":3,"ready":"notify"}"#, &["keep.start", "keep.attempts", "keep.ready"])]
+fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[&str], #[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
+    assert_fields(resolved(&search(fields)?, system), &self::fields("container:search", faults), &format!("container fields {fields} on {system:?}"));
     Ok(())
 }
 
@@ -154,33 +140,33 @@ fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_us
 }
 
 #[rstest]
-#[case::boot_under_the_default_user_scope(r#","keep":{"start":"boot"}"#, &[Field::Start], &[Field::Start])]
-#[case::login_under_system_scope(r#","scope":"system","keep":{"start":"login"}"#, &[Field::Start], &[Field::Start])]
-#[case::user_under_user_scope(r#","user":"backup""#, &[Field::User], &[Field::User])]
+#[case::boot_under_the_default_user_scope(r#","keep":{"start":"boot"}"#, &["keep.start"], &["keep.start"])]
+#[case::login_under_system_scope(r#","scope":"system","keep":{"start":"login"}"#, &["keep.start"], &["keep.start"])]
+#[case::user_under_user_scope(r#","user":"backup""#, &["user"], &["user"])]
 #[case::user_under_system_scope(r#","scope":"system","user":"backup""#, &[], &[])]
-#[case::request_naming_no_port(r#","keep":{"ready":{"http":"/metrics"}}"#, &[Field::Ready], &[Field::Ready])]
+#[case::request_naming_no_port(r#","keep":{"ready":{"http":"/metrics"}}"#, &["keep.ready"], &["keep.ready"])]
 #[case::request_naming_a_port(r#","keep":{"ready":{"http":":9100/metrics"}}"#, &[], &[])]
-#[case::notify(r#","keep":{"ready":"notify"}"#, &[Field::Ready], &[])]
-#[case::count(r#","keep":{"attempts":3}"#, &[Field::Attempts], &[])]
-#[case::signal_other_than_term(r#","keep":{"stop":{"signal":"INT"}}"#, &[Field::Signal], &[])]
+#[case::notify(r#","keep":{"ready":"notify"}"#, &["keep.ready"], &[])]
+#[case::count(r#","keep":{"attempts":3}"#, &["keep.attempts"], &[])]
+#[case::signal_other_than_term(r#","keep":{"stop":{"signal":"INT"}}"#, &["keep.stop.signal"], &[])]
 #[case::term(r#","keep":{"stop":{"signal":"TERM"}}"#, &[], &[])]
 #[case::command_probe_within_under_a_millisecond(r#","keep":{"ready":{"exec":["sync","--check"],"within":"999us"}}"#, &[], &[])]
-#[case::memory(r#","limits":{"memory":"1GiB"}"#, &[Field::Memory], &[])]
-#[case::processors(r#","limits":{"cpus":2}"#, &[Field::Cpus], &[])]
-#[case::open_files_under_system_scope(r#","scope":"system","limits":{"files":4096}"#, &[Field::Files], &[])]
+#[case::memory(r#","limits":{"memory":"1GiB"}"#, &["limits.memory"], &[])]
+#[case::processors(r#","limits":{"cpus":2}"#, &["limits.cpus"], &[])]
+#[case::open_files_under_system_scope(r#","scope":"system","limits":{"files":4096}"#, &["limits.files"], &[])]
 #[case::open_files_under_user_scope(r#","limits":{"files":4096}"#, &[], &[])]
-#[case::after(r#","after":["daemon:net"]"#, &[Field::After], &[])]
-#[case::dependency_from_a_different_scope(r#","scope":"system","after":["daemon:net"]"#, &[Field::After], &[Field::After])]
-#[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &[Field::Logs])]
+#[case::after(r#","after":["daemon:net"]"#, &["after"], &[])]
+#[case::dependency_from_a_different_scope(r#","scope":"system","after":["daemon:net"]"#, &["after"], &["after"])]
+#[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &["logs"])]
 #[case::every_field_launchd_refuses_at_once(
     r#","scope":"system","limits":{"memory":"1GiB","cpus":2,"files":4096},"keep":{"attempts":3,"ready":"notify","stop":{"signal":"HUP"}}"#,
-    &[Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::Files],
+    &["keep.attempts", "keep.ready", "keep.stop.signal", "limits.memory", "limits.cpus", "limits.files"],
     &[]
 )]
-fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str, #[case] launchd: &[Field], #[case] systemd: &[Field]) -> Result<(), Failure> {
+fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
     let document = sync(fields)?;
-    let want = [failing(unhonored(Kind::Daemon, "sync", launchd, Supervisor::Launchd, &Subject::Local)?), failing(unhonored(Kind::Daemon, "sync", systemd, Supervisor::Systemd, &Subject::Local)?)];
-    assert_eq!([Os::Macos, Os::Linux].map(|system| refusals(resolved(&document, system))), want, "daemon fields {fields} under launchd, then systemd");
+    assert_fields(resolved(&document, Os::Macos), &self::fields("daemon:sync", launchd), &format!("daemon fields {fields} under launchd"));
+    assert_fields(resolved(&document, Os::Linux), &self::fields("daemon:sync", systemd), &format!("daemon fields {fields} under systemd"));
     Ok(())
 }
 
@@ -190,11 +176,8 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(),
         r#","containers":[{"id":"container:search","image":"busybox:1.37.0","keep":{"start":"login"}}],"#,
         r#""daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"memory":"1GiB"},"keep":{"start":"login"}}]"#
     );
-    let production = thing(Kind::Environment, "production")?;
-    let mut want =
-        [unhonored(Kind::Container, "search", &[Field::Start], Supervisor::Docker, &production)?, unhonored(Kind::Daemon, "sync", &[Field::Start], Supervisor::Systemd, &production)?].concat();
-    want.sort_by_cached_key(|refusal| format!("{refusal:?}"));
-    assert_eq!(refusals(placed_alone(&machine(things)?)?), failing(want), "a container starting at login and a system daemon at login, its memory limit honored");
+    let want = ["`container:search` keep.start", "`daemon:sync` keep.start"];
+    assert_refused(placed_alone(&machine(things)?)?, &want, "a container starting at login and a system daemon at login, its memory limit honored");
     Ok(())
 }
 

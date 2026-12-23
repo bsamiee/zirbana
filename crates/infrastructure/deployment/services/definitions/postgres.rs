@@ -7,11 +7,11 @@ use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::process::{Probe, Ready, Signal, Stop};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
-use zirbana::resource::postgres::Setting;
+use zirbana::resource::postgres::{InvalidSettings, Setting};
 use zirbana_docker::containers::files::Upload;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::catalog::postgres::installation::Installation;
-use zirbana_placement::catalog::postgres::{InstallationError, POOLER, POOLER_PORT, PORT};
+use zirbana_placement::catalog::postgres::{POOLER, POOLER_PORT, PORT};
 
 use super::{ServiceDefinition, ServiceMode};
 
@@ -96,7 +96,7 @@ pub(super) fn ready(port: NonZero<u16>) -> Ready<NonZero<u16>> {
     Ready::Probe { probe, .. }
 }
 
-pub fn configure(server: &mut ServiceDefinition, installation: &Installation, settings: &BTreeMap<String, Setting>) -> Result<(), InstallationError> {
+pub fn configure(server: &mut ServiceDefinition, installation: &Installation, settings: &BTreeMap<String, Setting>) -> Result<(), InvalidSettings> {
     server.command.extend(installation.parameters(settings)?.into_iter().flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")]));
     Ok(())
 }

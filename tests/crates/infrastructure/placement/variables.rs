@@ -6,18 +6,18 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::errors::Refusal;
+use zirbana::errors::{InvalidValue, Subject};
 use zirbana::names::Name;
-use zirbana::reference::{Id, Owner};
+use zirbana::reference::{Id, Kind, Owner};
 use zirbana::resource::connection::Property;
 use zirbana::service::ServiceKind;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{InstancePort, Member};
+use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Access, Bindings, Connection, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls, outputs};
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_placement_tests::{observed, solved};
+use zirbana_project_tests::decode;
 
-use crate::fixtures::decode;
-use crate::solutions::{observed, solved};
 use crate::{Failure, process};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -34,6 +34,8 @@ struct Held {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|&(container, published)| Some((NonZero::new(container)?, NonZero::new(published)?))).collect() }
+
+fn named(instance: &Name) -> Subject { Subject::Thing { kind: Kind::Instance, name: instance.clone() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -221,7 +223,7 @@ fn app_connections_keep_peer_endpoints_roles_and_other_apps_credentials_separate
     let billing = bindings.connect(&document, billing, &records, Access::Loopback, &BTreeMap::new());
     assert_matches!(billing, Err(refusals) if matches!(
         refusals.as_ref().as_slice(),
-        [PlanError::Unlogged { instance: target, spelling }] if target == &sibling && spelling == "billing_db_read"
+        [PlanError::Unconnected { subject, reason }] if **subject == named(&sibling) && reason.contains("billing_db_read")
     ));
     Ok(())
 }
@@ -252,18 +254,17 @@ fn a_process_connection_prefers_its_observed_socket_and_rejects_a_zero_port() ->
     let missing_port = BTreeMap::from([(target.clone(), (observed_host, 0).into())]);
     assert_matches!(
         bindings.connect(&document, app, &BTreeMap::new(), access, &missing_port),
-        Err(faults) if matches!(faults.as_ref().as_slice(), [PlanError::ProcessPort(reference)] if reference == &target)
+        Err(faults) if matches!(faults.as_ref().as_slice(), [PlanError::Unconnected { subject, .. }] if **subject == Subject::Process(target.clone()))
     );
     Ok(())
 }
 
 #[rstest]
-#[case::both_units_missing(&[], &[const { NonZero::new(5432).unwrap() }, const { NonZero::new(6432).unwrap() }])]
-fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &[NonZero<u16>]) -> Result<(), Refusal> {
+#[case::both_units_missing(&[], "5432, 6432")]
+fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &str) -> Result<(), InvalidValue> {
     let (password, instance) = (SecretString::from("q8Lr2VxT"), Name::try_new("main")?);
     let unported = outputs(Connection::Database { spelling: "shop_db", password: &password, reader: &password }, ServiceKind::RelationalDatabase, &instance, Member::Postgres, &loopback(kept));
-    let want = missing.iter().map(|&port| InstancePort { instance: instance.clone(), port }).collect::<Vec<_>>();
-    assert_matches!(&unported, Err(PlanError::Unported { ports }) if ports.iter().eq(&want), "a database whose record keeps {kept:?}");
+    assert_matches!(&unported, Err(PlanError::Unconnected { subject, reason }) if **subject == named(&instance) && reason.ends_with(missing), "a database whose record keeps {kept:?}");
     Ok(())
 }
 

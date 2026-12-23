@@ -2,43 +2,83 @@ use core::fmt;
 use core::num::NonZero;
 
 use itertools::Itertools;
+use microlp::{Stats, TerminationReason};
 use nonempty_collections::NEVec;
+use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
-use zirbana::service::{Form, Move};
+use zirbana::reference::{Kind, Owner};
 
 use crate::scheduling::{Resource, Workload};
 
-// --- [ERRORS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlanError {
+    #[error("{}", _0.iter().format("\n"))]
+    Refused(NEVec<Refusal>),
+    #[error("no service instance satisfies `{owner}`")]
+    Unbound { owner: Owner },
+    #[error("{subject} {reason}")]
+    Unconnected { subject: Box<Subject>, reason: String },
+    #[error("{}", .0.iter().format("\n"))]
+    Conflicts(NEVec<PlacementConflict>),
+    #[error("placement ended before a feasible assignment was found ({reason:?}, {} nodes)", stats.nodes_solved)]
+    Interrupted { reason: TerminationReason, stats: Stats },
+    #[error("placement solver: {0}")]
+    Solver(#[from] microlp::Error),
+}
+
+impl From<InvalidValue> for PlanError {
+    fn from(value: InvalidValue) -> Self { Self::Refused(NEVec::new(value.into())) }
+}
+
+impl PlanError {
+    pub(crate) fn unconnected(subject: Subject, reason: impl Into<String>) -> Self { Self::Unconnected { subject: Box::new(subject), reason: reason.into() } }
+
+    #[must_use]
+    pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(service(instance), "has no endpoint record") }
+
+    #[must_use]
+    pub fn unpublished(instance: &Name, ports: &[NonZero<u16>]) -> Self { Self::unconnected(service(instance), format!("publishes no port {}", ports.iter().format(", "))) }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum PlacementConflict {
     #[display("{workload} requires {copies} copies, assigned {assigned}")]
     Count { workload: Workload, copies: usize, assigned: usize },
-    #[display("{workload} cannot use {machine}: its availability is unobserved")]
-    Unobserved { workload: Workload, machine: Name },
-    #[display("{workload} cannot use {machine}: the machine is unavailable")]
-    Unavailable { workload: Workload, machine: Name },
-    #[display("{workload} cannot use {machine}: its runtime is incompatible")]
-    Incompatible { workload: Workload, machine: Name },
-    #[display("{workload} cannot use {machine}: its retained data is on {retained}")]
-    Retained { workload: Workload, machine: Name, retained: Name },
-    #[display("{workload} cannot move from {retained} to {machine}: the declared {method} transfer is unavailable")]
-    Transfer { workload: Workload, machine: Name, retained: Name, method: Move },
-    #[display("instance:{instance} cannot move retained data from {machine} to {vendor} without a supported transfer")]
-    HostedTransfer { instance: Name, machine: Name, vendor: Box<Form> },
-    #[display("{workload} cannot reach {dependency} from {machine}")]
-    Unreachable { workload: Workload, machine: Name, dependency: Workload },
-    #[display("{workload} cannot reach ingress on {ingress} from {machine}")]
-    Ingress { workload: Workload, machine: Name, ingress: Name },
+    #[display("{workload} cannot use {machine}: {reason}")]
+    Unsuitable { workload: Workload, machine: Name, reason: String },
+    #[display("{workload} cannot reach {destination} from {machine}")]
+    Unreachable { workload: Workload, machine: Name, destination: String },
     #[display("{machine} needs {}", capacity(*resource, *required, *observed))]
     Capacity { machine: Name, resource: Resource, required: u128, observed: Option<u64> },
     #[display("{machine} cannot publish TCP port {port} for {}", workloads.iter().format(", "))]
     Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Workload> },
-    #[display("{machine} has no observed Docker filesystem capacity after bootstrap")]
-    PendingDisk { machine: Name },
     #[display("quota {name} in {scope} requires {required}, with {remaining} remaining")]
     Quota { scope: String, name: String, required: u128, remaining: u64 },
+    #[display("no joint assignment for {}", _0.iter().format(", "))]
+    Joint(NEVec<Workload>),
 }
+
+impl PlacementConflict {
+    #[must_use]
+    pub const fn machine(&self) -> Option<&Name> {
+        match self {
+            Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) => None,
+            Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } => Some(machine),
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn service(instance: &Name) -> Subject { Subject::Thing { kind: Kind::Instance, name: instance.clone() } }
+
+pub(crate) fn conflicts(faults: impl IntoIterator<Item = PlacementConflict>) -> Result<(), PlanError> {
+    NEVec::try_from_vec(faults.into_iter().collect()).map_or(Ok(()), |faults| Err(PlanError::Conflicts(faults)))
+}
+
+pub(crate) fn refused(refusals: Vec<Refusal>) -> Result<(), PlanError> { NEVec::try_from_vec(refusals).map_or(Ok(()), |refusals| Err(PlanError::Refused(refusals))) }
 
 fn capacity(resource: Resource, required: u128, observed: Option<u64>) -> impl fmt::Display {
     fmt::from_fn(move |out| {
@@ -63,24 +103,4 @@ fn capacity(resource: Resource, required: u128, observed: Option<u64>) -> impl f
             None => out.write_str("unknown"),
         }
     })
-}
-
-impl PlacementConflict {
-    #[must_use]
-    pub const fn machine(&self) -> Option<&Name> {
-        match self {
-            Self::Count { .. } | Self::Quota { .. } => None,
-            Self::Unobserved { machine, .. }
-            | Self::Unavailable { machine, .. }
-            | Self::Incompatible { machine, .. }
-            | Self::Retained { machine, .. }
-            | Self::Transfer { machine, .. }
-            | Self::HostedTransfer { machine, .. }
-            | Self::Unreachable { machine, .. }
-            | Self::Ingress { machine, .. }
-            | Self::Capacity { machine, .. }
-            | Self::Port { machine, .. }
-            | Self::PendingDisk { machine } => Some(machine),
-        }
-    }
 }

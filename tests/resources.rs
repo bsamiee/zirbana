@@ -15,7 +15,7 @@ use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
-use zirbana::errors::Refusal;
+use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project, Version};
 use zirbana::reference::ProcessReference;
@@ -133,7 +133,7 @@ enum Failure {
     #[error(transparent)]
     Document(#[from] DocumentError),
     #[error(transparent)]
-    Name(#[from] Refusal),
+    Name(#[from] InvalidValue),
     #[error("resource planning refused the fixture: {0:?}")]
     Resources(NEVec<Refusal>),
     #[error("application connections failed: {0:?}")]
@@ -217,7 +217,7 @@ except LookupError as error:
 
 fn definition(text: &str) -> Result<Project, Failure> { Ok(Project::from_json(text.replace("<version>", Version::VERSION).as_bytes())?) }
 
-fn named<'project>(project: &'project Project, app: &str) -> Result<&'project App, Failure> { project.app(&Name::try_new(app)?).ok_or_else(|| Failure::Absent { app: app.to_owned() }) }
+fn named<'project>(project: &'project Project, app: &str) -> Result<&'project App, Failure> { project.document().app(&Name::try_new(app)?).ok_or_else(|| Failure::Absent { app: app.to_owned() }) }
 
 fn stated(document: &str, app: &str) -> Result<App, Failure> { named(&definition(document)?, app).cloned() }
 

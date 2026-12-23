@@ -17,7 +17,7 @@ use zirbana::names::Name;
 use crate::environment::StateBasis;
 use crate::journal::OperationId;
 use crate::record::{Lost, OwnershipConflict};
-use crate::unit::{Holder, Revision, Scope};
+use crate::unit::{Holder, Revision};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -43,14 +43,14 @@ pub enum StateFailure {
     Misplaced { volume: String, instance: Name },
     #[error("{at} holds no record this engine reads")]
     Unread { at: StateLocation, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("`{unit}` of backend `{backend}` is held {holder}")]
-    Held { backend: Name, unit: Scope, holder: Box<Holder> },
+    #[error("`environment:{environment}` of backend `{backend}` is held {holder}")]
+    Held { backend: Name, environment: Name, holder: Box<Holder> },
     #[error("state claim {} is held{}", .at.display(), fmt::from_fn(|out| .holder.as_ref().map(|held| write!(out, " {held}")).transpose().map(|_| ())))]
     FileHeld { at: PathBuf, holder: Option<Box<Holder>> },
     #[error("existing object `{object}` in `{bucket}` has no current state record beside it")]
     Occupied { bucket: String, object: String },
-    #[error("remote state for `{unit}` of backend `{backend}` changed after this run read it")]
-    Changed { backend: Name, unit: Scope },
+    #[error("remote state for `environment:{environment}` of backend `{backend}` changed after this run read it")]
+    Changed { backend: Name, environment: Name },
     #[error("environment state changed from {expected} to {actual} after planning")]
     Stale { expected: StateBasis, actual: StateBasis },
     #[error("cannot record {id}: {issue}")]

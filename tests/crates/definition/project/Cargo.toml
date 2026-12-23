@@ -1,0 +1,31 @@
+[package]
+name = "zirbana-project-tests"
+version.workspace = true
+edition.workspace = true
+description = "Definitions and refusal assertions of the suites reading a project"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "project"
+path = "main.rs"
+
+[dependencies]
+itertools = { workspace = true, features = ["use_std"] }
+nonempty-collections.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+zirbana.workspace = true
+
+[dev-dependencies]
+jiff.workspace = true
+oci-spec.workspace = true
+rstest.workspace = true
+
+[lints]
+workspace = true

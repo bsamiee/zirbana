@@ -18,7 +18,6 @@ use zirbana::app::source::Source;
 use zirbana::container::{Container, Lifetime};
 use zirbana::daemon::Scope;
 use zirbana::environment::Environment;
-use zirbana::errors::Subject;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL};
@@ -67,7 +66,7 @@ pub enum Target {
 }
 
 impl core::str::FromStr for Target {
-    type Err = zirbana::errors::Refusal;
+    type Err = zirbana::errors::InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
@@ -219,7 +218,7 @@ pub(crate) async fn local_daemons(
     }
     let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
     let found = find_programs(&Machine::Local, &host.path, &resources.daemons, bound).await?;
-    let supervised = resolve_programs(resources.daemons.clone(), &found, &Subject::Local).map_err(refused)?;
+    let supervised = resolve_programs(resources.daemons.clone(), &found).map_err(refused)?;
     let scheduled = resources.containers.iter().any(|container| matches!(container.lifetime, Lifetime::Expiring { .. })).then_some(Scope::User);
     let scopes = supervised.iter().map(|daemon| daemon.scope).chain(scheduled).collect::<BTreeSet<_>>();
     let wanted = supervised.iter().map(|daemon| service(&prefix, daemon, &host.home)).collect::<Vec<_>>();
@@ -229,7 +228,7 @@ pub(crate) async fn local_daemons(
     });
     let installed = installed.map_or_else(Validated::Fail, Validated::Good);
     let proposed = proposed.map_or_else(Validated::Fail, Validated::Good);
-    installed.map2(proposed, |installations, plan| (installations, plan)).ok().map_err(|failures| refusals(failures, &prefix, &Subject::Local).map_or_else(DeploymentError::from, refused))
+    installed.map2(proposed, |installations, plan| (installations, plan)).ok().map_err(|failures| refusals(failures, &prefix).map_or_else(DeploymentError::from, refused))
 }
 
 async fn observe<'project>(

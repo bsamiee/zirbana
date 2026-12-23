@@ -3,7 +3,6 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::process::Stdio;
 
-use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -44,7 +43,7 @@ pub(super) async fn evaluate(folder: &Path, path: &OsStr) -> Result<Definition, 
     let source = SourceMap::read(&positions).map_err(|failure| DefinitionError::Positions { language, source: failure })?;
     let project = Project::from_json(&bytes).map_err(|error| match error {
         DocumentError::Shape(failure) => DefinitionError::Malformed { position: source.shape(&failure).cloned(), source: failure },
-        DocumentError::Rules { diagnostics, .. } => DefinitionError::Refused(diagnostics.into_nonempty_iter().map(|item| source.locate(item)).collect()),
+        DocumentError::Rules { document, refusals } => DefinitionError::Refused(source.locate(&document, None, refusals)),
     })?;
     Ok(Definition { bytes, project, source })
 }

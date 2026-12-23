@@ -192,7 +192,7 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
             empty()
         }),
         (true, None) => {
-            missing.push(format!("{} for Doppler project {project}, config {config}", DOPPLER_TOKEN));
+            missing.push(format!("{DOPPLER_TOKEN} for Doppler project {project}, config {config}"));
             empty()
         }
         (false, _) => {
@@ -208,9 +208,8 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
         missing.extend(wanted.into_iter().map(|(name, subject)| format!("{name} required by {subject} could not be read")));
         return (held, missing, false);
     }
-    let within = if managed { Subject::Config { project: project.clone(), config: config.clone() } } else { Subject::Backend };
     let present = |name: &str| held.names.contains_key(name);
-    missing.extend(unheld(wanted, present, !managed, &within).err().iter().flatten().map(ToString::to_string));
+    missing.extend(unheld(wanted, present, !managed).err().iter().flatten().map(ToString::to_string));
     (held, missing, !managed)
 }
 
@@ -238,7 +237,7 @@ pub(crate) async fn inventory<Machines, Processes>(
     let overlay = document.network.as_ref();
     let access = OptionFuture::from(overlay.map(async |network| Ok::<_, AccountError>(accounts.mesh_peers(network)?.list().await?)));
     let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
-        Hosting::Vendor(form) => Some((instance, form)),
+        Hosting::Provider(form) => Some((instance, form)),
         Hosting::Machine { .. } => None,
     });
     let relational = hosted.clone().filter(|(instance, _)| instance.category == ServiceKind::RelationalDatabase).map(|(instance, form)| ((form, instance.placed.major), [instance.name().clone()]));

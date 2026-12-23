@@ -1,3 +1,4 @@
+use core::fmt;
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -7,10 +8,9 @@ use serde_json::json;
 use serde_with::DeserializeAs;
 
 use crate::decoding::{ExternallyTagged, Tagged};
-use crate::errors::{By, Field, Refusal, Rule, Subject};
+use crate::errors::InvalidValue;
 use crate::names::{Key, Name};
 use crate::quantities::Duration;
-use crate::reference::Owner;
 use crate::resource::{RETENTION, RequestTag, database_reference, is_default_retention};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -46,8 +46,8 @@ impl<'de> Deserialize<'de> for Queue {
     where D: Deserializer<'de> {
         let Stated { name, retention, database, from } = Stated::<Name, Key>::deserialize(deserializer)?;
         match (name, retention, database, from) {
-            (None, None, None, None) => Err(D::Error::custom(Refusal::Value { rule: Rule::Queue, found: "{}".into() })),
-            (Some(name), _, Some(_), _) => Err(D::Error::custom(homed_elsewhere(name))),
+            (None, None, None, None) => Err(D::Error::custom(InvalidValue::new("a queue with a `name`, a `retention`, a private `database`, or a named sender's `from`", "{}"))),
+            (Some(name), _, Some(_), _) => Err(D::Error::custom(homed_elsewhere(&name))),
             (Some(name), retention, None, from) => Ok(Self::Named { queue: Named { name, retention: retention.unwrap_or(RETENTION) }, from }),
             (None, retention, database, None) => Ok(Self::Private { retention: retention.unwrap_or(RETENTION), database }),
             (None, _, _, Some(_)) => Err(D::Error::missing_field("name")),
@@ -114,7 +114,7 @@ impl<'de> Tagged<'de> for Named {
                 let Stated { name, retention, database, from: _ } = map.next_value::<Stated<Name, IgnoredAny>>()?;
                 match (name, database) {
                     (Some(name), None) => Ok(Self { name, retention: retention.unwrap_or(RETENTION) }),
-                    (Some(name), Some(_)) => Err(A::Error::custom(homed_elsewhere(name))),
+                    (Some(name), Some(_)) => Err(A::Error::custom(homed_elsewhere(&name))),
                     (None, _) => Err(A::Error::missing_field("name")),
                 }
             }
@@ -162,4 +162,4 @@ struct Stated<N, K> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn homed_elsewhere(name: Name) -> Refusal { Refusal::unhonored(Subject::Owner(Owner::Backend { name }), Field::Database, By::Homed, &Subject::Backend) }
+fn homed_elsewhere(name: &Name) -> impl fmt::Display { fmt::from_fn(move |out| write!(out, "the queue `{name}` takes its `database` from the app receiving it")) }

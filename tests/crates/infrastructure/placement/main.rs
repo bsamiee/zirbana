@@ -2,38 +2,29 @@
 
 mod connections;
 mod databases;
-#[path = "../../definition/project/fixtures.rs"]
-mod fixtures;
 mod local_services;
 mod names;
-#[path = "../../definition/project/refusals.rs"]
-mod refusals;
 mod routes;
 mod scheduling;
-mod solutions;
 mod supervision;
 mod variables;
 
-use core::iter;
 use core::num::NonZero;
 
 use itertools::Itertools;
-use nonempty_collections::{NEVec, nebts};
+use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana::errors::{By, Field, Refusal, Subject};
-use zirbana::names::Name;
+use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::provider::aws;
-use zirbana::reference::{Id, Kind, Owner, ProcessReference};
+use zirbana::reference::ProcessReference;
 use zirbana::service::{Form, Move, ServiceKind};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::services::Hosting;
-
-use crate::fixtures::{decode, thing};
-use crate::refusals::{assert_refusals, checked};
-use crate::solutions::{observed, solved};
+use zirbana_placement_tests::{observed, solved};
+use zirbana_project_tests::{assert_refused, checked, decode};
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -42,7 +33,7 @@ enum Failure {
     #[error(transparent)]
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
-    Refused(#[from] Refusal),
+    Value(#[from] InvalidValue),
     #[error(transparent)]
     Document(#[from] zirbana::project::DocumentError),
     #[error(transparent)]
@@ -71,7 +62,7 @@ fn document(apps: &[String], fields: &str) -> String {
 
 fn app(name: &str, fields: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}}{fields}}}"#) }
 
-fn process(app: &str, name: &str) -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: format!("app:{app}").parse()?, process: name.parse()? }) }
+fn process(app: &str, name: &str) -> Result<ProcessReference, InvalidValue> { Ok(ProcessReference { app: format!("app:{app}").parse()?, process: name.parse()? }) }
 
 fn planned(text: &str) -> Result<Result<Vec<Placement<Candidates, Candidates>>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
     checked(text).map(|checked| checked.and_then(|document| document.environments.iter().map(|environment| placed(&document, environment)).collect()))
@@ -137,23 +128,19 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
 #[rstest]
 #[case::second_stating_no_serves(
     r#"{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:spare"}"#,
-    || Ok(vec![Refusal::Unhonored { subject: Box::new(thing(Kind::Instance, "spare")?), field: Field::Serves, by: By::Second, within: Box::new(thing(Kind::Environment, "production")?) }])
+    &["`environment:production` instances[1].serves"]
 )]
 #[case::serving_a_named_queue(
     r#"{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"uploads"}}]}"#,
-    || Ok(vec![Refusal::Unhonored { subject: Box::new(thing(Kind::Instance, "jobs")?), field: Field::Serves, by: By::Homed, within: Box::new(thing(Kind::Environment, "production")?) }])
+    &["`environment:production` instances[0].serves"]
 )]
 #[case::two_serving_one_app(
     r#"{"part":"postgres","id":"instance:one","serves":["app:portfolio"]},{"part":"postgres","id":"instance:two","serves":["app:portfolio"]}"#,
-    || {
-        let db = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "db".parse()? });
-        Ok(vec![Refusal::Duplicate { subject: db, by: nebts![thing(Kind::Instance, "one")?, thing(Kind::Instance, "two")?] }])
-    }
+    &["`portfolio.db` <- `environment:production` instances[0].serves <- `environment:production` instances[1].serves"]
 )]
-fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Failure> {
+fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let needs = r#","needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
-    let text = document(&[app("portfolio", needs)], &format!(r#"{ONE},"instances":[{stated}]"#));
-    assert_refusals(&text, planned, &want()?, stated);
+    assert_refused(planned(&document(&[app("portfolio", needs)], &format!(r#"{ONE},"instances":[{stated}]"#)))?, want, stated);
     Ok(())
 }
 
@@ -162,9 +149,9 @@ fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, 
 #[case::hosted_version_and_location_of_a_database(
     16,
     r#","place":[{"thing":"instance:ledger","on":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}}]"#,
-    || Ok(Hosting::Vendor(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None })))
+    || Ok(Hosting::Provider(Form::AwsRds(aws::Rds { region: "eu-west-1".to_owned(), class: "db.t4g.medium".to_owned(), credential: None })))
 )]
-fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[case] place: &str, #[case] want: fn() -> Result<Hosting, Refusal>) -> Result<(), Failure> {
+fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[case] place: &str, #[case] want: fn() -> Result<Hosting, InvalidValue>) -> Result<(), Failure> {
     let text =
         document(&[app("portfolio", r#","needs":{"db":{"postgres":{}}}"#)], &format!(r#"{ONE},"instances":[{{"part":"postgres","id":"instance:ledger","major":{major},"move":"logical"}}]{place}"#));
     let placement = realized(&text)?;
@@ -181,30 +168,21 @@ fn instance_major_and_move_reach_the_form_that_serves_it(#[case] major: u16, #[c
 }
 
 #[rstest]
-#[case::raised_past_the_catalogs("postgres", 20, "", None)]
-#[case::the_default_members_where_members_names_another_of_no_machine_form("bucket", 4, r#","members":["rustfs"]"#, Some("rustfs"))]
-fn instance_major_the_catalog_lacks_for_its_member_is_refused(#[case] part: &str, #[case] major: u16, #[case] members: &str, #[case] formless: Option<&'static str>) -> Result<(), Failure> {
+#[case::raised_past_the_catalogs("postgres", 20, "", &["`instance:main` major"])]
+#[case::beside_a_member_with_no_machine_form("bucket", 4, r#","members":["rustfs"]"#, &["`instance:main` major", "`instance:main`"])]
+fn instance_major_the_catalog_lacks_for_its_member_is_refused(#[case] part: &str, #[case] major: u16, #[case] members: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let place = r#","place":[{"thing":"instance:main","on":"machine:web"}]"#;
     let text = document(&[], &format!(r#"{ONE}{members},"instances":[{{"part":"{part}","id":"instance:main","major":{major}}}]{place}"#));
-    let (main, within) = (Box::new(thing(Kind::Instance, "main")?), Box::new(thing(Kind::Environment, "production")?));
-    let unformed = formless.map(|member| Refusal::Unhonored { subject: main.clone(), field: Field::Forms, by: By::Unformed(member), within: within.clone() });
-    let want = iter::chain([Refusal::Unhonored { subject: main, field: Field::Major, by: By::Catalog, within }], unformed).collect::<Vec<_>>();
-    assert_refusals(&text, planned, &want, &format!("major {major} of {part}{members}"));
+    assert_refused(planned(&text)?, want, &format!("major {major} of {part}{members}"));
     Ok(())
 }
 
 #[rstest]
-#[case::its_category_requested(r#","needs":{"files":{"bucket":{}}}"#, "", &[Form::CloudflareR2], false)]
-#[case::its_category_unrequested("", "", &[Form::CloudflareR2], false)]
-#[case::a_place_row_holding_its_instance_on_a_machine_where_it_has_no_machine_form(r#","needs":{"files":{"bucket":{}}}"#, r#","place":[{"thing":"bucket","on":"machine:web"}]"#, &[], true)]
-fn member_a_vendor_form_serves_in_place_of_is_refused_by_its_environment(#[case] needs: &str, #[case] place: &str, #[case] vendors: &[Form], #[case] machined: bool) -> Result<(), Failure> {
+#[case::its_category_requested(r#","needs":{"files":{"bucket":{}}}"#, "", &["`environment:production` members[0]"])]
+#[case::its_category_unrequested("", "", &["`environment:production` members[0]"])]
+#[case::a_place_row_holding_its_instance_on_a_machine_of_no_form(r#","needs":{"files":{"bucket":{}}}"#, r#","place":[{"thing":"bucket","on":"machine:web"}]"#, &["`portfolio.files`"])]
+fn member_a_provider_form_serves_in_place_of_is_refused_by_its_environment(#[case] needs: &str, #[case] place: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let text = document(&[app("portfolio", needs)], &format!(r#"{ONE},"members":["rustfs"]{place}"#));
-    let dropped = vendors.iter().map(|vendor| {
-        Ok(Refusal::Unhonored { subject: Box::new(thing(Kind::Environment, "production")?), field: Field::Members, by: By::Form(Box::new(vendor.clone())), within: Box::new(Subject::Backend) })
-    });
-    let files = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "files".parse()? });
-    let unformed = machined.then_some(Ok(Refusal::Unhonored { subject: Box::new(files), field: Field::Forms, by: By::Unformed("rustfs"), within: Box::new(thing(Kind::Environment, "production")?) }));
-    let want = dropped.chain(unformed).collect::<Result<Vec<_>, Refusal>>()?;
-    assert_refusals(&text, planned, &want, &format!("{needs}{place}"));
+    assert_refused(planned(&text)?, want, &format!("{needs}{place}"));
     Ok(())
 }

@@ -15,19 +15,23 @@ use crate::app::{App, Setting};
 use crate::container::{Container, Lifetime};
 use crate::daemon::{Binary, Daemon};
 use crate::decoding::Text;
-use crate::errors::{By, Field, Refusal, Row, Rule, Subject, grouped, repeated};
+use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, listed, repeated};
 use crate::machine::{Capacity, Docker, Machine, Retirement, check_jumps};
 use crate::names::{Domain, Key, Name};
 use crate::network::{Subnet, Vpc};
-use crate::project::{Document, Index, Lookup, cycles, duplicates};
+use crate::project::{Document, cycles};
 use crate::provider::{DnsZone, ExistingBucket};
 use crate::quantities::Duration;
-use crate::reference::{Id, Kind, Owner, ProcessReference};
+use crate::reference::{Id, Kind, ProcessReference};
 use crate::route::{Address, Ingress, Route, Target};
 use crate::schema::Annotation;
 use crate::service::self_hosted::SelfHosted;
 use crate::service::{Form, Instance, Place};
 use crate::{literal, network, route, service};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const WINDOW: &str = "a window: at least one weekday from `mon` to `sun`, and whole UTC hours `start` and `end` from 0 to 23 that differ, `end` excluded";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -127,46 +131,39 @@ impl Environment {
 
     pub(crate) fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
 
-    pub(crate) fn app<'document>(&self, declared: &Index<'document, Id<{ Kind::App }>, App>, subject: &Subject, app: &Id<{ Kind::App }>) -> Result<Option<&'document App>, Refusal> {
-        let unresolved = |scope: Subject| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(app), within: Box::new(scope) };
+    pub(crate) fn app<'document>(&self, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&'document App>>, app: &Id<{ Kind::App }>) -> Result<Option<&'document App>, String> {
         match declared.get(app) {
-            Lookup::Missing => Err(unresolved(Subject::Backend)),
-            Lookup::Ambiguous => Ok(None),
-            Lookup::Found(found) if self.runs(app) => Ok(Some(found)),
-            Lookup::Found(_) => Err(unresolved(Subject::from(&self.id))),
+            None => Err(format!("`{app}` is not declared")),
+            Some(_) if !self.runs(app) => Err(format!("`{app}` does not run in `{}`", self.id)),
+            Some(found) => Ok(*found),
         }
     }
 
     pub(crate) fn process<'document>(
         &self,
-        declared: &Index<'document, Id<{ Kind::App }>, App>,
-        subject: Subject,
+        declared: &BTreeMap<&Id<{ Kind::App }>, Option<&'document App>>,
         reference: &ProcessReference,
-    ) -> Result<Option<(&'document App, &'document Process)>, Refusal> {
-        let unresolved = |app: &App, at| Refusal::Unresolved { subject: at, names: Subject::Process(reference.clone()), within: Box::new(Subject::from(&app.id)) };
-        self.app(declared, &subject, &reference.app)?.map(|app| app.process(&reference.process).map(|process| (app, process)).ok_or_else(|| unresolved(app, subject))).transpose()
+    ) -> Result<Option<(&'document App, &'document Process)>, String> {
+        let missing = || format!("`{}` has no process `{}`", reference.app, reference.process);
+        self.app(declared, &reference.app)?.map(|app| app.process(&reference.process).map(|process| (app, process)).ok_or_else(missing)).transpose()
     }
 
-    pub fn route_address(&self, route: &Route) -> Result<Option<Address>, Refusal> {
-        route
-            .zone
-            .as_ref()
-            .or(self.zone.as_ref())
+    #[must_use]
+    pub fn route_zone<'zone>(&'zone self, route: &'zone Route) -> Option<&'zone DnsZone> { route.zone.as_ref().or(self.zone.as_ref()) }
+
+    pub fn route_address(&self, route: &Route) -> Result<Option<Address>, InvalidValue> {
+        self.route_zone(route)
             .map(|zone| {
-                let derived = |text: String| {
-                    Domain::try_new(text.as_str())
-                        .map_err(|_| Refusal::unhonored(route.subject(zone.id(), route.subdomain.as_ref()), Field::Subdomain, By::RouteDomain(text), &Subject::from(&self.id)))
-                };
                 let subdomain = match (&self.label, &route.subdomain, matches!(route.target, Target::Identity)) {
                     (None, Some(subdomain), _) => Some(subdomain.clone()),
                     (None, None, true) => Some(literal!(Domain, "auth")),
                     (None, None, false) => None,
-                    (Some(label), Some(subdomain), _) => Some(derived(format!("{label}-{subdomain}"))?),
-                    (Some(label), None, true) => Some(derived(format!("auth-{label}"))?),
-                    (Some(label), None, false) => Some(derived(label.to_string())?),
+                    (Some(label), Some(subdomain), _) => Some(Domain::try_new(format!("{label}-{subdomain}"))?),
+                    (Some(label), None, true) => Some(Domain::try_new(format!("auth-{label}"))?),
+                    (Some(label), None, false) => Some(Domain::try_new(label.to_string())?),
                 };
                 let fqdn = match &subdomain {
-                    Some(subdomain) => derived(format!("{subdomain}.{}", zone.id().domain))?,
+                    Some(subdomain) => Domain::try_new(format!("{subdomain}.{}", zone.id().domain))?,
                     None => zone.id().domain.clone(),
                 };
                 Ok(Address { zone: zone.id().clone(), subdomain, fqdn })
@@ -238,8 +235,8 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(weekdays: NEBTreeSet<Weekday>, start: u8, end: u8) -> Result<Self, Refusal> {
-        (start != end && start < 24 && end < 24).then_some(Self { weekdays, start, end }).ok_or_else(|| Refusal::Value { rule: Rule::Window, found: format!("{start} to {end}") })
+    pub fn new(weekdays: NEBTreeSet<Weekday>, start: u8, end: u8) -> Result<Self, InvalidValue> {
+        (start != end && start < 24 && end < 24).then_some(Self { weekdays, start, end }).ok_or_else(|| InvalidValue::new(WINDOW, format!("{start} to {end}")))
     }
 
     #[must_use]
@@ -280,7 +277,7 @@ impl<'de> Deserialize<'de> for Window {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
         let Hours { weekdays, start, end } = Hours::deserialize(deserializer)?;
-        let weekdays = NEBTreeSet::try_from_set(weekdays).ok_or_else(|| D::Error::custom(Refusal::Value { rule: Rule::Window, found: "[]".to_owned() }))?;
+        let weekdays = NEBTreeSet::try_from_set(weekdays).ok_or_else(|| D::Error::custom(InvalidValue::new(WINDOW, "[]")))?;
         Self::new(weekdays, start, end).map_err(D::Error::custom)
     }
 }
@@ -327,88 +324,101 @@ pub struct BackupPolicy {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check<'document>(document: &'document Document, declared: &'document Index<'document, Id<{ Kind::App }>, App>) -> impl Iterator<Item = Refusal> {
-    let Document { apps, environments, .. } = document;
-    let (names, refused): (Vec<_>, Vec<_>) = environments
-        .iter()
-        .map(|environment| {
-            let within = Subject::from(&environment.id);
-            let route::Findings { names, refusals: route_faults, overlapping } = route::check(environment, declared);
-            let service::Findings { serving, placing, repeated: repeated_services } = service::check(environment, apps, declared);
-            let listed = environment.apps.iter().flatten().collect::<BTreeSet<_>>().into_iter().filter_map(|app| environment.app(declared, &within, app).err());
-            let scrapes = duplicates(environment.prometheus.iter().map(|scrape| Subject::Scrape(scrape.service.clone())), within.clone())
-                .chain(duplicates(environment.prometheus.iter().map(|scrape| Subject::ScrapeEndpoint(scrape.endpoint.to_string())), within.clone()));
-            let machines = environment.machines.iter().map(|machine| &machine.id).collect::<BTreeSet<_>>();
-            let ingress = environment.ingress.as_ref().filter(|ingress| !machines.contains(&ingress.machine)).map(|ingress| Refusal::Unresolved {
-                subject: within.clone(),
-                names: Subject::from(&ingress.machine),
-                within: Box::new(within.clone()),
-            });
-            let retiring = environment.retire_machines.iter();
-            let retirements = duplicates(retiring.clone().map(|retired| &retired.machine), within.clone()).chain(retiring.filter_map(|retired| {
-                let by = match (machines.contains(&retired.machine), &retired.capacity) {
-                    (true, _) => By::Retired,
-                    (false, Capacity::Ssh(_)) => By::Provider,
-                    (false, _) => return None,
-                };
-                Some(Refusal::unhonored(Subject::from(&retired.machine), Field::RetireMachine, by, &within))
-            }));
-            let repeated_settings = duplicates(environment.settings.iter().map(|row| Subject::from(Row::Override { app: row.app.clone() })), within.clone());
-            let refusals = check_workloads(&within, &environment.containers, &environment.daemons)
-                .chain(listed)
-                .chain(scrapes)
-                .chain(environment.machines.iter().flat_map(|machine| machine.check(environment)))
-                .chain(check_jumps(environment))
-                .chain(retirements)
-                .chain(ingress)
-                .chain(network::check(environment))
-                .chain(serving)
-                .chain(placing)
-                .chain(check_settings(environment, declared))
-                .chain(route_faults)
-                .chain(repeated_services)
-                .chain(repeated_settings)
-                .chain(overlapping)
-                .collect::<Vec<_>>();
-            (names, refusals)
-        })
-        .unzip();
-    let records = repeated(names.into_iter().flatten()).into_iter().map(|((visibility, host), by)| Refusal::Duplicate { subject: Subject::RouteHost { host, visibility }, by });
-    let stated = duplicates(environments.iter().map(|environment| &environment.id), Subject::Backend);
-    let machines = duplicates(environments.iter().flat_map(|environment| environment.machines.iter().map(|machine| &machine.id)), Subject::Backend);
-    stated.chain(machines).chain(records).chain(refused.into_iter().flatten())
-}
-
-fn check_settings<'document>(environment: &'document Environment, declared: &'document Index<'document, Id<{ Kind::App }>, App>) -> impl Iterator<Item = Refusal> {
-    let within = Subject::from(&environment.id);
-    let settings = environment.settings.iter().filter_map(move |Override { app, values }| {
-        let subject = Subject::from(Row::Override { app: app.clone() });
-        environment.app(declared, &subject, app).map(|stated| stated.map(|stated| values.keys().map(move |key| (app, subject.clone(), key, stated.settings.get(key))))).transpose()
+pub(crate) fn check(document: &Document, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
+    let environments = &document.environments;
+    let root = Site::from(Subject::Backend).key("environments");
+    let machines = environments.iter().flat_map(|environment| {
+        let list = Site::from(&environment.id).key("machines");
+        environment.machines.iter().enumerate().map(move |(index, machine)| (&machine.id, list.index(index)))
     });
-    settings.flatten_ok().filter_map(move |entry| match entry {
-        Err(refusal) => Some(refusal),
-        Ok((_, _, _, Some(Setting::Plain(_)))) => None,
-        Ok((_, subject, key, Some(Setting::Secret))) => Some(Refusal::unhonored(subject, Field::Value(key.clone()), By::Secret, &within)),
-        Ok((app, subject, key, None)) => Some(Refusal::Unresolved { subject, names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
-    })
+    let hosts = environments.iter().flat_map(route::hosts);
+    let hosts = repeated(hosts, |(_, host)| format!("`{host}` answers in more than one environment"));
+    listed(&root, environments.iter().map(|environment| &environment.id))
+        .into_iter()
+        .chain(repeated(machines, |machine| format!("`{machine}` is stated more than once")))
+        .chain(hosts)
+        .chain(environments.iter().flat_map(|environment| check_environment(document, environment, declared)))
+        .collect()
 }
 
-pub(crate) fn check_workloads<'environment>(within: &'environment Subject, containers: &'environment [Container], daemons: &'environment [Daemon]) -> impl Iterator<Item = Refusal> {
-    let repeats = iter::chain(duplicates(containers.iter().map(|container| &container.id), within.clone()), duplicates(daemons.iter().map(|daemon| &daemon.id), within.clone()));
-    let restarting = containers.iter().filter(|container| container.lifetime == Lifetime::Ephemeral && container.keep.restart.is_some_and(|restart| restart != Restart::Never));
-    let restarts = restarting.map(|container| Refusal::unhonored(Subject::from(&container.id), Field::Restart, By::Ephemeral, within));
-    let renamed = daemons.iter().filter_map(|daemon| match (&daemon.binary, daemon.command.program.bare()) {
+fn check_environment(document: &Document, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
+    let root = Site::from(&environment.id);
+    let has_machine = |id: &Id<{ Kind::Machine }>| environment.machines.iter().any(|machine| machine.id == *id);
+    let apps = environment.apps.iter().flatten().enumerate().filter_map(|(index, app)| environment.app(declared, app).err().map(|reason| root.key("apps").index(index).refuse(reason)));
+    let backup = (environment.backup_policy.is_some() && environment.backup.is_none()).then(|| root.key("backupPolicy").refuse("scheduled backups need a `backup` bucket"));
+    let prometheus = root.key("prometheus");
+    let endpoints = |field: &'static str, read: fn(&crate::telemetry::Scrape) -> String| {
+        let rows = environment.prometheus.iter().enumerate().map(|(index, scrape)| (read(scrape), prometheus.index(index).key(field)));
+        repeated(rows, |value| format!("`{value}` is stated more than once"))
+    };
+    let ingress = environment
+        .ingress
+        .as_ref()
+        .filter(|ingress| !has_machine(&ingress.machine))
+        .map(|ingress| root.keys(&["ingress", "machine"]).refuse(format!("`{}` holds no `{}`", environment.id, ingress.machine)));
+    let retiring = root.key("retireMachines");
+    let retirements = environment.retire_machines.iter().enumerate().filter_map(|(index, retired)| {
+        let at = retiring.index(index);
+        let declaration = environment.machines.iter().find(|machine| machine.id == retired.machine);
+        match (declaration, &retired.capacity) {
+            (Some(machine), _) => Some(Refusal { related: Box::new([Site::from(&machine.id)]), ..at.key("machine").refuse("a machine to retire is still declared") }),
+            (None, Capacity::Ssh(_)) => Some(at.key("capacity").refuse("a machine reached over SSH alone has no provider to retire it")),
+            (None, _) => None,
+        }
+    });
+    let overrides = root.key("settings");
+    check_workloads(&root, &environment.containers, &environment.daemons)
+        .into_iter()
+        .chain(apps)
+        .chain(backup)
+        .chain(endpoints("service", |scrape| scrape.service.to_string()))
+        .chain(endpoints("endpoint", |scrape| scrape.endpoint.to_string()))
+        .chain(ingress)
+        .chain(listed(&retiring, environment.retire_machines.iter().map(|retired| &retired.machine)))
+        .chain(retirements)
+        .chain(environment.machines.iter().filter_map(|machine| machine.check(environment)))
+        .chain(check_jumps(environment))
+        .chain(environment.machine_assets.check(environment))
+        .chain(network::check(environment))
+        .chain(service::check(environment, &document.apps, declared))
+        .chain(listed(&overrides, environment.settings.iter().map(|row| &row.app)))
+        .chain(environment.settings.iter().enumerate().flat_map(|(index, row)| check_override(environment, declared, &overrides.index(index), row)))
+        .chain(route::check(environment, declared))
+        .collect()
+}
+
+fn check_override(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>, at: &Site, Override { app, values }: &Override) -> Vec<Refusal> {
+    let found = match environment.app(declared, app) {
+        Ok(found) => found,
+        Err(reason) => return vec![at.key("app").refuse(reason)],
+    };
+    let refused = found.into_iter().flat_map(|stated| values.keys().map(move |key| (stated, key))).filter_map(|(stated, key)| {
+        let reason = match stated.settings.get(key) {
+            Some(Setting::Plain(_)) => return None,
+            Some(Setting::Secret) => format!("`{key}` is a secret, never written in code"),
+            None => format!("`{app}` has no setting `{key}`"),
+        };
+        Some(at.key("values").key(key).refuse(reason))
+    });
+    refused.collect()
+}
+
+pub(crate) fn check_workloads(within: &Site, containers: &[Container], daemons: &[Daemon]) -> Vec<Refusal> {
+    let (held, supervised) = (within.key("containers"), within.key("daemons"));
+    let restarts = containers.iter().enumerate().filter(|(_, container)| container.lifetime == Lifetime::Ephemeral && container.keep.restart.is_some_and(|restart| restart != Restart::Never));
+    let restarts = restarts.map(|(index, container)| held.index(index).keys(&["keep", "restart"]).refuse(format!("`{}` is ephemeral and restarts `never`", container.id)));
+    let renamed = daemons.iter().enumerate().filter_map(|(index, daemon)| match (&daemon.binary, daemon.command.program.bare()) {
         (Binary::File(file), Some(program)) if Path::new(file).file_name().is_none_or(|name| name != program) =>
-            Some(Refusal::unhonored(Subject::from(&daemon.id), Field::Program(program.to_owned()), By::Upload, within)),
+            Some(supervised.index(index).key("command").index(0).refuse(format!("`{}` runs `{program}`, where `binary` uploads a file of another name", daemon.id))),
         (_, _) => None,
     });
     let after = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| (&daemon.id, &daemon.after)));
-    let undeclared = after.iter().flat_map(|(&daemon, ids)| {
-        ids.iter().filter(|&id| !after.contains_key(id)).map(move |&id| Refusal::Unresolved { subject: Subject::from(daemon), names: Subject::from(id), within: Box::new(within.clone()) })
+    let looped = cycles(after.iter().flat_map(|(&daemon, ids)| ids.iter().map(move |&id| (daemon.name(), id.name()))));
+    let ordered = daemons.iter().enumerate().flat_map(|(index, daemon)| {
+        let at = supervised.index(index).key("after");
+        let absent = daemon.after.iter().filter(|&id| !after.contains_key(id)).map(|id| format!("`{}` starts after `{id}`, which is not declared beside it", daemon.id));
+        absent.chain(looped.contains(daemon.id.name()).then(|| format!("`{}` starts after itself", daemon.id))).map(|reason| at.clone().refuse(reason)).collect_vec()
     });
-    let edges = after.iter().flat_map(|(&daemon, ids)| ids.iter().map(move |&id| (daemon.name(), id.name())));
-    let looped = cycles(edges);
-    let ordering =
-        undeclared.chain(after.keys().filter(|daemon| looped.contains(daemon.name())).map(|&daemon| Refusal::Cycle { daemon: daemon.clone(), within: Box::new(within.clone()) })).collect::<Vec<_>>();
-    repeats.chain(ordering).chain(restarts).chain(renamed)
+    let repeats = iter::chain(listed(&held, containers.iter().map(|container| &container.id)), listed(&supervised, daemons.iter().map(|daemon| &daemon.id)));
+    repeats.chain(ordered).chain(restarts).chain(renamed).collect()
 }

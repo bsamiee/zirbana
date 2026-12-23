@@ -48,7 +48,7 @@ struct Share {
 }
 
 impl Share {
-    fn new(app: &str, spelling: &'static str) -> Result<Self, zirbana::errors::Refusal> {
+    fn new(app: &str, spelling: &'static str) -> Result<Self, zirbana::errors::InvalidValue> {
         Ok(Self {
             owner: Owner::App { app: format!("app:{app}").parse()?, key: "db".parse()? },
             spelling,

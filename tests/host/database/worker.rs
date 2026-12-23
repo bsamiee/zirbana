@@ -14,7 +14,7 @@ use tokio::time;
 use tokio::time::error::Elapsed;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana::errors::Refusal;
+use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::service::ServiceKind;
 use zirbana_deployment::containers::{pinned, readiness};
@@ -48,7 +48,7 @@ pub(super) enum Failed {
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
-    Refusal(#[from] Refusal),
+    Refusal(#[from] InvalidValue),
     #[error(transparent)]
     Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]

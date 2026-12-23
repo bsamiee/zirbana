@@ -2,12 +2,11 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
-use nonempty_collections::{nebts, nev};
+use nonempty_collections::nev;
 use rstest::rstest;
 use zirbana::app::process::{Attempts, Probe, Ready, Restart, Signal, Start, Stop, Supervision};
 use zirbana::container::{Lifetime, Renew};
 use zirbana::daemon::{Binary, Scope};
-use zirbana::errors::{Refusal, Subject};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::service::ServiceKind;
@@ -15,9 +14,9 @@ use zirbana::service::self_hosted::SelfHosted;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Member;
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_project_tests::{assert_refused, decode};
 
-use crate::fixtures::decode;
-use crate::{Failure, process};
+use crate::Failure;
 
 fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
     decode(&format!(
@@ -113,11 +112,9 @@ fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::L
 }
 
 #[rstest]
-#[case::across_apps(3000, "", [("api", "web"), ("portfolio", "web")])]
-#[case::within_an_app(3001, r#","admin":{"port":3000}"#, [("portfolio", "admin"), ("portfolio", "web")])]
-fn local_port_conflicts_identify_both_processes(#[case] api: u16, #[case] more: &str, #[case] holders: [(&str, &str); 2]) -> Result<(), Failure> {
-    let [first, second] = holders.map(|(app, name)| process(app, name).map(Subject::Process));
-    let want = nev![Refusal::Duplicate { subject: Subject::Port(const { NonZero::new(3000).unwrap() }), by: nebts![first?, second?] }];
-    assert_eq!(resolved(&ported(api, more)?, Os::Linux), Err(want), "api on {api}, portfolio's more: {more}");
+#[case::across_apps(3000, "", "process `web` of `app:api` port <- process `web` of `app:portfolio` port")]
+#[case::within_an_app(3001, r#","admin":{"port":3000}"#, "process `web` of `app:portfolio` port <- process `admin` of `app:portfolio` port")]
+fn local_port_conflicts_identify_both_processes(#[case] api: u16, #[case] more: &str, #[case] want: &str) -> Result<(), Failure> {
+    assert_refused(resolved(&ported(api, more)?, Os::Linux), &[want], more);
     Ok(())
 }

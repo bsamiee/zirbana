@@ -96,7 +96,7 @@ impl Lease {
         };
         let project = ownership::fixture(owner.clone(), scope.as_deref());
         let guarding = OptionFuture::from((!dedicated).then(|| lock(home.path(Location::FixtureLock { instance: &project.container_name(&instance) }), Access::Exclusive))).await.transpose()?;
-        let unrecorded = || PlanError::Unrecorded { instance: instance.clone() };
+        let unrecorded = || PlanError::unrecorded(&instance);
         let reader = engine_role(&database, EngineRole::Reader);
         let provisioned = async |server| {
             let owner = Owner::Backend { name: literal!(Name, "fixture") };
@@ -225,7 +225,7 @@ async fn fixture_server(
     let (daemon, observed) = tokio::join!(docker.daemon(), docker.observe_project(project, bound));
     let (daemon, observed) = Validated::from(daemon).map2(observed.map_or_else(Validated::Fail, Validated::Good), |daemon, observed| (daemon, observed)).ok()?;
     let primary = project.container_name(instance);
-    let pooler = ownership::unit(project, instance, Some(POOLER)).map_err(|source| PlanError::Refused(NEVec::new(source)))?;
+    let pooler = ownership::unit(project, instance, Some(POOLER)).map_err(PlanError::from)?;
     let found = |name: &str| observed.containers.iter().find(|held| held.name.as_deref().is_some_and(|held| held.trim_start_matches('/') == name));
     let previous = found(&primary);
     let secrets = match previous {
@@ -257,7 +257,7 @@ async fn fixture_server(
         .collect::<Result<_, DockerError>>()?;
     let fresh = Record { instances: BTreeMap::from([(instance.clone(), Instance { secrets, ports: port_map, ..Instance::default() })]) };
     let pinned = containers::pinned(&installation.image());
-    let unrecorded = || PlanError::Unrecorded { instance: instance.clone() };
+    let unrecorded = || PlanError::unrecorded(instance);
     let mut first = Some(observed);
     let mut applied = apply_with_ports((docker, &daemon, project), slice::from_ref(instance), bound, BTreeSet::new(), fresh, async |client, engine, refusing: &BTreeSet<NonZero<u16>>, prior| {
         let live = match first.take() {

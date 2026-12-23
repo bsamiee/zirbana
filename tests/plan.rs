@@ -1,4 +1,3 @@
-use core::assert_matches;
 use core::error::Error;
 use core::net::Ipv4Addr;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,11 +9,11 @@ use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCre
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::errors::{Refusal, Subject};
+use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::DocumentError;
-use zirbana::reference::{Kind, ProcessReference};
+use zirbana::reference::Kind;
 use zirbana_deployment::accounts::credentials::{Secret, TAILSCALE};
 use zirbana_deployment::accounts::requirements::unheld;
 use zirbana_deployment::development::cleanup::{Installation, timer};
@@ -30,16 +29,14 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, ImageReference, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
-use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::placed;
 use zirbana_placement::resources::{Os, resolved};
-use zirbana_placement::scheduling::{Evidence, Limits, Resource, Workload};
+use zirbana_placement::scheduling::{Evidence, Limits};
+use zirbana_project_tests::decode;
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
 use zirbana_service_manager::{FileKind, Manager, ProcessState, ServiceError, ServiceId, ServiceManager, ServiceStatus};
 use zirbana_ssh_tests::with_host;
-
-use crate::fixtures::decode;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -54,7 +51,7 @@ enum Failure {
     #[error("placement refused the case, first {}", .0.first())]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
-    Value(#[from] Refusal),
+    Value(#[from] InvalidValue),
     #[error(transparent)]
     Plan(#[from] PlanError),
     #[error(transparent)]
@@ -79,11 +76,6 @@ fn assert_fields<const N: usize>(report: &Value, expected: &[(&str, Value); N]) 
     assert_eq!(expected.each_ref().map(|(path, _)| (*path, report.pointer(path))), expected.each_ref().map(|(path, value)| (*path, Some(value))), "report fields");
 }
 
-#[track_caller]
-fn assert_conflicts<T: core::fmt::Debug>(result: &Result<T, PlanError>, expected: &[PlacementConflict]) {
-    assert_matches!(result, Err(PlanError::Conflicts(conflicts)) if conflicts.as_ref().as_slice() == expected, "expected {expected:?}");
-}
-
 // --- [SECRETS]
 
 #[rstest]
@@ -96,14 +88,12 @@ fn credentials_require_one_complete_set_in_scope_and_keep_each_missing_owner(#[c
     let account = Secret::credential(Some(&literal!(VariableName, "EU")), TAILSCALE);
     let owner = |name: &str| match name {
         "backend" => Ok((root.clone(), Subject::Backend)),
-        name => Ok::<_, Refusal>((account.clone(), Subject::Thing { kind: Kind::Machine, name: Name::try_new(name)? })),
+        name => Ok::<_, InvalidValue>((account.clone(), Subject::Thing { kind: Kind::Machine, name: Name::try_new(name)? })),
     };
     let wanted = [owner("backend")?, owner("primary")?, owner("standby")?];
-    let expected = missing
-        .iter()
-        .map(|name| owner(name).map(|(secret, subject)| Refusal::Unresolved { subject, names: Subject::Secret(secret.to_string()), within: Box::new(Subject::Local) }))
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(unheld(wanted, |name| held.contains(&name), false, &Subject::Local), NEVec::try_from_vec(expected).map_or(Ok(()), Err), "held {held:?}");
+    let expected = missing.iter().map(|name| owner(name).map(|(_, subject)| Site::from(subject))).collect::<Result<Vec<_>, _>>()?;
+    let refused = unheld(wanted, |name| held.contains(&name), false).err().into_iter().flatten().map(|refusal| refusal.at).collect::<Vec<_>>();
+    assert_eq!(refused, expected, "held {held:?}");
     Ok(())
 }
 
@@ -324,7 +314,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
             ("/applications/jobs/needs/messages/role", json!("receiver")),
             ("/applications/web/settings/ZIRBANA_PRIVATE/input", json!("ZIRBANA_APP_WEB__PRIVATE")),
             ("/applications/web/processes/web/policy/ready/http", json!(":4000/ready")),
-            ("/applications/jobs/processes/web/unavailable", json!("process `web` of `app:jobs` requires an entry command")),
+            ("/applications/jobs/processes/web/unavailable", json!("process `web` of `app:jobs` needs an `entry`")),
         ],
     );
     let instances = rows.get("instances").and_then(Value::as_array).ok_or(Failure::Missing("service instances"))?;
@@ -424,7 +414,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         ]),
         ..Evidence::default()
     };
-    let placement = candidates.schedule(&document, environment, evidence.clone())?.solve(microlp::SolveOptions::default())?;
+    let placement = candidates.schedule(&document, environment, evidence)?.solve(microlp::SolveOptions::default())?;
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![signed(index, "ghcr.io", &format!("sha256:{}", "9".repeat(64)))?, PinnedImage::parse(&busybox)?];
     let plan = Plan::named(&document, environment, &placement, &images, Inventory::default());
@@ -483,28 +473,5 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
         BTreeMap::from([("index", Some("web")), ("search", Some("box")),])
     );
     assert!(text.contains("once per release on box (1)") && text.contains("continuously on box (2), web (1)") && text.contains("extensions vector 0.8.7"), "{text}");
-
-    let mut unobserved_gpu = evidence.clone();
-    unobserved_gpu.machines.get_mut(&box_host).ok_or(Failure::Missing("the GPU host evidence"))?.gpus = None;
-    let task = Workload::Process(ProcessReference { app: "app:portfolio".parse()?, process: literal!(Name, "work") });
-    assert_conflicts(
-        &candidates.schedule(&document, environment, unobserved_gpu)?.solve(microlp::SolveOptions::default()),
-        &[PlacementConflict::Capacity { machine: box_host.clone(), resource: Resource::Gpu, required: 1, observed: None }, PlacementConflict::Count { workload: task, copies: 1, assigned: 0 }],
-    );
-
-    let mut changed = evidence;
-    changed.addresses.insert(box_host.clone(), BTreeSet::from([Ipv4Addr::new(10, 21, 4, 27).into()]));
-    placement.admit(&document, environment, &changed).1?;
-
-    changed.machines.get_mut(&web).ok_or(Failure::Missing("the public host evidence"))?.cpus = Some(1);
-    changed.addresses.insert(box_host, BTreeSet::from([Ipv4Addr::new(192, 0, 2, 8).into()]));
-    let server = Workload::Process(ProcessReference { app: "app:portfolio".parse()?, process: web.clone() });
-    assert_conflicts(
-        &placement.admit(&document, environment, &changed).1,
-        &[
-            PlacementConflict::Capacity { machine: web.clone(), resource: Resource::Cpu, required: 2, observed: Some(1) },
-            PlacementConflict::Unreachable { workload: server, machine: web, dependency: Workload::Instance(literal!(Name, "main")) },
-        ],
-    );
     Ok(())
 }

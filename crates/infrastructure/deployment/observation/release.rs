@@ -144,7 +144,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, operations: &
                 match receipt {
                     NativeReceipt::ProviderOperation { locator, .. } => locator.clone(),
                     NativeReceipt::Artifact { digest } | NativeReceipt::ReleaseGuard { digest } => digest.to_string(),
-                    NativeReceipt::Machine { identity, .. }
+                    NativeReceipt::Machine { identity }
                     | NativeReceipt::ProviderAllocation { identity, .. }
                     | NativeReceipt::Retirement { identity, .. }
                     | NativeReceipt::Process { id: identity, .. }

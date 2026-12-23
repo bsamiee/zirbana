@@ -51,7 +51,7 @@ pub(crate) async fn capture(
     deadline: Option<Instant>,
 ) -> Result<(Metadata, NamedTempFile), DeploymentError> {
     let remote_port = postgres_port(record, &database.instance, PORT)?;
-    let expected = record.system_identifier.ok_or_else(|| PlanError::Unrecorded { instance: database.instance.clone() })?;
+    let expected = record.system_identifier.ok_or_else(|| PlanError::unrecorded(&database.instance))?;
     let administrator = postgres_admin(record, &database.instance)?;
     let container = container(project, &database.instance, None)?;
     let docker_image = docker.api().inspect_container(&container, None).await.map_err(DriverError::from)?.image.ok_or(BackupError::Image(container))?;

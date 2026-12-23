@@ -11,13 +11,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SerializeDisplay, TryFromInto, serde_as};
 
 use crate::decoding::{ExternallyTagged, Tagged, Text};
-use crate::errors::{Refusal, Rule};
+use crate::errors::InvalidValue;
 use crate::names::{Folder, Key, VariableName};
 use crate::schema::Annotation;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const SOURCE: &str = "SOURCE";
+
+const IMAGE_DIGEST: &str = "an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits";
 
 pub const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
@@ -98,9 +100,10 @@ enum SourceTag {
 
 // --- [PROJECTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, strum::IntoStaticStr)]
 #[schemars(description = "A project folder on a named base, which the engine builds by its package manager's own recipe.")]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 pub enum Base {
     #[schemars(description = "A package folder of a pnpm workspace.")]
     #[schemars(transform = Annotation::Builder { name: "node", module: "zirbana", positional: vec!["folder"] })]
@@ -251,17 +254,17 @@ impl Image {
 }
 
 impl core::str::FromStr for Image {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> { text.parse().map(|pin| Self { pin }) }
 }
 
 impl TryFrom<Reference> for Image {
-    type Error = Refusal;
+    type Error = InvalidValue;
 
     fn try_from(reference: Reference) -> Result<Self, Self::Error> {
         let found = reference.whole();
-        found.parse().map_err(|_| Refusal::Value { rule: Rule::Reference, found })
+        found.parse().map_err(|_| InvalidValue::new(IMAGE_DIGEST, found))
     }
 }
 
@@ -273,19 +276,24 @@ pub struct ImageDigest {
 }
 
 impl core::str::FromStr for ImageDigest {
-    type Err = Refusal;
+    type Err = InvalidValue;
 
     fn from_str(image: &str) -> Result<Self, Self::Err> {
         let (reference, digest) = referenced(image)?;
-        let digest = digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256).ok_or_else(|| Refusal::Value { rule: Rule::Reference, found: image.to_owned() })?;
+        let digest = digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256).ok_or_else(|| InvalidValue::new(IMAGE_DIGEST, image))?;
         Ok(Self { reference, digest })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn referenced(text: &str) -> Result<(Reference, Option<Digest>), Refusal> {
-    let invalid = || Refusal::Value { rule: Rule::Image, found: text.to_owned() };
+pub(crate) fn referenced(text: &str) -> Result<(Reference, Option<Digest>), InvalidValue> {
+    let invalid = || {
+        InvalidValue::new(
+            "an image reference: an optional registry host, then a repository of lowercase components joined by `/`, then an optional `:<tag>` and an optional `@<algorithm>:<digest>`",
+            text,
+        )
+    };
     let reference = text.parse::<Reference>().ok().filter(|reference| valid_port(reference.registry()) && !reference.repository().bytes().any(|byte| byte.is_ascii_uppercase())).ok_or_else(invalid)?;
     let digest = reference.digest().map(str::parse).transpose().map_err(|_| invalid())?;
     Ok((reference, digest))
