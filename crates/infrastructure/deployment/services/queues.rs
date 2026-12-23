@@ -10,7 +10,7 @@ use zirbana_jobs::postgres::schema::{Definition, Privileges, QueueDefinition, Qu
 use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Home, Work, spelled};
 use zirbana_postgres::Server;
-use zirbana_postgres::roles::privileges::{self, SchemaGrant};
+use zirbana_postgres::roles::privileges::SchemaGrant;
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
 use zirbana_postgres::schema::comparison::SchemaObjects;
 
@@ -135,13 +135,7 @@ fn declared() -> SchemaObjects<'static> {
     SchemaObjects { name, types, tables, indexes, routines, rows }
 }
 
-const fn grant(Privileges { tables, sequences, routines }: Privileges) -> SchemaGrant<'static> {
-    let routines = match routines {
-        None => privileges::Routines::All,
-        Some(names) => privileges::Routines::Named(names),
-    };
-    SchemaGrant { schema: SCHEMA, tables, sequences, routines }
-}
+const fn grant(Privileges { tables, sequences, routines }: Privileges) -> SchemaGrant<'static> { SchemaGrant { schema: SCHEMA, tables, sequences, routines } }
 
 const WORKER: SchemaGrant<'static> = grant(Privileges::WORKER);
 const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);

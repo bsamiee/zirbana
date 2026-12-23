@@ -1,20 +1,15 @@
+use core::fmt::Display;
+use core::time::Duration;
 use std::error::Report;
+use std::io;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 
 use crate::backup::InventoryDifference;
-use crate::configuration::SettingsError;
-use crate::schema::DefinitionError;
+use crate::schema::hazards::Hazard;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "snake_case")]
-pub enum OwnedObject {
-    Role,
-    Database,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum PostgresError {
@@ -22,29 +17,27 @@ pub enum PostgresError {
     Independent(NEVec<Self>),
     #[error("`PGOPTIONS` is set, and its settings would reach every administration session")]
     SessionOptions,
-    #[error("PostgreSQL {kind} `{name}` exists without this owner's mark")]
-    Unowned { kind: OwnedObject, name: String },
-    #[error("no password is available for PostgreSQL role `{role}`")]
-    MissingPassword { role: String },
-    #[error("PostgreSQL configuration for `{database}` failed: {reason}")]
-    DatabaseConfiguration { database: String, reason: String },
+    #[error("PostgreSQL {subject} {reason}")]
+    Refused { subject: String, reason: String },
+    #[error("database `{database}` requires approval of {}", hazards.iter().format(", "))]
+    Hazards { database: String, hazards: NEVec<Hazard> },
     #[error("PostgreSQL's session of `{role}` on database `{database}` failed")]
-    Session { role: String, database: String, source: Box<Self> },
+    Session { role: String, database: String, source: Box<sqlx::Error> },
     #[error(transparent)]
     Query(Box<sqlx::Error>),
-    #[error("cannot change {object} of the declared schema without replacing it")]
-    Drift { object: String },
-    #[error("expected `create type`, `create domain` or `create table` in the declared schema, found `{statement}`")]
-    Statement { statement: String },
+    #[error("PostgreSQL did not load its configuration file within {0:?}")]
+    NotLoaded(Duration),
+    #[error("could not decode the answer of {tool}")]
+    Decode { tool: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
     #[error(transparent)]
-    Configuration(#[from] SettingsError),
-    #[error(transparent)]
-    Schema(#[from] DefinitionError),
-    #[error("{}", _0.iter().format_with("\n", |difference, out| out(&Report::new(difference))))]
+    Io(#[from] io::Error),
+    #[error("{}", _0.iter().format("\n"))]
     Restore(NEVec<InventoryDifference>),
 }
 
 impl PostgresError {
+    pub(crate) fn refused(subject: impl Display, reason: impl Display) -> Self { Self::Refused { subject: subject.to_string(), reason: reason.to_string() } }
+
     pub(crate) fn independent(failures: NEVec<Self>) -> Self {
         match failures.len().get() {
             1 => failures.into_nonempty_iter().next().0,
@@ -55,7 +48,7 @@ impl PostgresError {
     pub(crate) fn within(self, role: &str, database: &str) -> Self {
         match self {
             Self::Independent(failures) => Self::Independent(failures.into_nonempty_iter().map(|failure| failure.within(role, database)).collect()),
-            Self::Query(_) | Self::Drift { .. } => Self::Session { role: role.to_owned(), database: database.to_owned(), source: Box::new(self) },
+            Self::Query(source) => Self::Session { role: role.to_owned(), database: database.to_owned(), source },
             _ => self,
         }
     }
@@ -64,8 +57,7 @@ impl PostgresError {
     pub fn query(&self) -> Option<&sqlx::Error> {
         match self {
             Self::Independent(failures) => failures.first().query(),
-            Self::Session { source, .. } => source.query(),
-            Self::Query(source) => Some(source),
+            Self::Session { source, .. } | Self::Query(source) => Some(source),
             _ => None,
         }
     }

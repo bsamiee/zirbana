@@ -6,8 +6,8 @@ use petgraph::algo::{kosaraju_scc, toposort};
 use petgraph::graphmap::DiGraphMap;
 use serde::Deserialize;
 
-use super::DefinitionError;
 use super::hazards::{HazardKind, SchemaPlan};
+use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -63,9 +63,9 @@ impl SchemaCatalog {
         database: &str,
         mut plans: BTreeMap<&'schema str, SchemaPlan>,
         allowed: &BTreeSet<HazardKind>,
-    ) -> Result<Vec<SchemaPlan>, DefinitionError> {
+    ) -> Result<Vec<SchemaPlan>, PostgresError> {
         let denied = plans.values().flat_map(SchemaPlan::hazards).filter(|hazard| !allowed.contains(&hazard.kind)).cloned().collect();
-        NEVec::try_from_vec(denied).map_or(Ok(()), |hazards| Err(DefinitionError::Hazards { database: database.to_owned(), hazards }))?;
+        NEVec::try_from_vec(denied).map_or(Ok(()), |hazards| Err(PostgresError::Hazards { database: database.to_owned(), hazards }))?;
         plans.retain(|_, plan| plan.is_executable());
         let mut graph = DiGraphMap::<_, ()>::new();
         plans.keys().rev().for_each(|&schema| {
@@ -85,21 +85,18 @@ impl SchemaCatalog {
         let mut blocked = BTreeSet::new();
         for (edge, path) in releases {
             if !plans.contains_key(edge.dependent.as_str()) || desired.edges.iter().any(|wanted| edge.is_retained_by(path, wanted)) {
-                blocked.insert((path.to_owned(), edge.dependent.clone()));
+                blocked.insert((path, edge.dependent.as_str()));
             } else {
                 graph.add_edge(edge.dependent.as_str(), edge.prerequisite.as_str(), ());
             }
         }
-        NEVec::try_from_vec(blocked.into_iter().collect()).map_or(Ok(()), |dependents| Err(DefinitionError::Dependents { database: database.to_owned(), dependents }))?;
+        let refused = |reason: String| PostgresError::refused(format_args!("database `{database}`"), reason);
+        let dependents = blocked.iter().map(|(object, schema)| format!("{object} while schema {schema} depends on it")).join(", ");
+        dependents.is_empty().ok_or_else(|| refused(format!("cannot change {dependents}")))?;
         let order = toposort(&graph, None).map_err(|_| {
-            let schemas = kosaraju_scc(&graph)
-                .into_iter()
-                .filter(|component| component.len() > 1 || component.first().is_some_and(|&node| graph.contains_edge(node, node)))
-                .flatten()
-                .sorted()
-                .map(str::to_owned)
-                .collect();
-            DefinitionError::Cycle { database: database.to_owned(), schemas }
+            let schemas =
+                kosaraju_scc(&graph).into_iter().filter(|component| component.len() > 1 || component.first().is_some_and(|&node| graph.contains_edge(node, node))).flatten().sorted().join(", ");
+            refused(format!("changes mutually dependent schemas: {schemas}"))
         })?;
         Ok(order.into_iter().filter_map(|node| plans.remove(node)).collect())
     }

@@ -22,10 +22,8 @@ path = "../../../tests/crates/databases/valkey/main.rs"
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:zirbana-telemetry"]
 
 [dependencies]
-futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
 opentelemetry = { workspace = true, optional = true }
@@ -34,10 +32,10 @@ redis.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-validated.workspace = true
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
+futures = { workspace = true, features = ["alloc"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }

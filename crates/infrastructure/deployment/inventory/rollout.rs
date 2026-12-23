@@ -14,21 +14,20 @@ use zirbana::resource::postgres::{InvalidSettings, Setting};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Host, Project};
 use zirbana_placement::catalog::postgres::installation::Installation;
-use zirbana_placement::catalog::postgres::{POOLER, POOLER_PORT, PORT};
+use zirbana_placement::catalog::postgres::PORT;
 use zirbana_placement::catalog::{Member, requirements};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance, Placed, ShareKind};
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::{ExtensionChange, ExtensionRequest};
-use zirbana_postgres::{Endpoints, pgbouncer};
+use zirbana_postgres::Endpoints;
 use zirbana_state::environment::Snapshot;
 
 use super::{Inventory, ssh};
-use crate::containers::{pinned, read_file};
+use crate::containers::pinned;
 use crate::record::Deployed;
-use crate::services::definitions::postgres::LIMITS;
 use crate::services::postgres::{argument, changes};
-use crate::shares::{container, postgres_admin, postgres_port, postgres_server};
+use crate::shares::{postgres_admin, postgres_port, postgres_server};
 use crate::{DeploymentError, RecordError};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -47,8 +46,6 @@ pub struct Service {
     parameters: Option<SettingChanges>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extensions: Option<BTreeMap<String, Vec<ExtensionChange>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pooler_loaded: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unavailable: Vec<String>,
 }
@@ -72,9 +69,6 @@ impl fmt::Display for Service {
             } else if !parameters.loaded {
                 f.write_str(", reload pending configuration")?;
             }
-        }
-        if self.pooler_loaded == Some(false) {
-            f.write_str(", reload pending PgBouncer limits")?;
         }
         self.extensions.iter().flatten().try_for_each(|(database, changes)| {
             changes.iter().try_for_each(|change| {
@@ -156,7 +150,7 @@ impl Machine<'_> {
         let mut unavailable = Vec::new();
         let known = stored.filter(|_| answer(compatible.map(Some), &mut unavailable) == Some(true));
         let requests = databases.iter().map(|(database, _, (extensions, settings))| (*database, ExtensionRequest { extensions, settings })).collect();
-        let (parameters, proposed, pool) = tokio::join!(
+        let (parameters, proposed) = tokio::join!(
             OptionFuture::from(
                 identity
                     .zip(desired.as_ref())
@@ -164,24 +158,11 @@ impl Machine<'_> {
                     .map(async |((id, settings), record)| { Ok::<_, DeploymentError>(changes(&self.docker, id, postgres_admin(record, target)?, settings, record.system_identifier).await?) })
             ),
             OptionFuture::from(known.map(|record| self.extensions(target, record, &requests))),
-            OptionFuture::from(known.map(|record| self.pooler(target, record))),
         );
         let pull = answer(cached.map(|cached| Some(!cached)), &mut unavailable);
         let parameters = answer(parameters.transpose(), &mut unavailable);
         let extensions = answer(proposed.transpose(), &mut unavailable);
-        let pooler_loaded = answer(pool.transpose().map(Option::flatten), &mut unavailable);
-        Ok(Service { image: image.reference, pull, running_image, volume, parameters, extensions, pooler_loaded, unavailable })
-    }
-
-    async fn pooler(&self, instance: &Name, stored: &crate::record::Instance) -> Result<Option<bool>, DeploymentError> {
-        let name = container(self.project, instance, Some(POOLER))?;
-        let Some(id) = self.running(&name).and_then(|held| held.id.as_deref()) else { return Ok(None) };
-        let file = read_file(&self.docker, id, LIMITS).await?;
-        let remote = postgres_port(stored, instance, POOLER_PORT)?;
-        let admin = postgres_admin(stored, instance)?;
-        let Some(file) = file.filter(|bytes| !bytes.is_empty()) else { return Ok(Some(false)) };
-        let loaded = self.forwarded(remote, async |port| pgbouncer::active_limits(port, admin, Some(file.as_slice())).await).await?;
-        Ok(Some(loaded.is_some()))
+        Ok(Service { image: image.reference, pull, running_image, volume, parameters, extensions, unavailable })
     }
 
     async fn extensions(&self, instance: &Name, stored: &crate::record::Instance, databases: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, DeploymentError> {

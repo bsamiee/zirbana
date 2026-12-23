@@ -9,6 +9,6 @@ where not r.rolsuper and r.rolname not like 'pg\_%' escape '\'
       where c.relnamespace = $1::text::regnamespace and case when c.relkind = 'S' then not has_sequence_privilege(r.oid, c.oid, privilege) end
   ) and not exists (
       select from pg_catalog.pg_proc f
-      where f.pronamespace = $1::text::regnamespace and ($4::bool or f.proname::text = any($5)) and not has_function_privilege(r.oid, f.oid, 'EXECUTE')
+      where f.pronamespace = $1::text::regnamespace and ($4::text[] is null or f.proname::text = any($4)) and not has_function_privilege(r.oid, f.oid, 'EXECUTE')
   )
 order by 1

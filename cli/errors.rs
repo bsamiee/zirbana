@@ -21,9 +21,7 @@ use zirbana_machine::MachineError;
 use zirbana_machine::docker::PreparationError;
 use zirbana_mcp::TransportError;
 use zirbana_object_storage::StorageError;
-use zirbana_postgres::backup::InventoryDifference;
-use zirbana_postgres::configuration::SettingsError;
-use zirbana_postgres::{PostgresError, schema};
+use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
@@ -236,17 +234,12 @@ fn provider(error: &ProviderError) -> ExitCode {
 fn postgres(error: &PostgresError) -> ExitCode {
     match error {
         PostgresError::Independent(errors) => postgres(errors.first()),
-        PostgresError::Session { source, .. } => postgres(source),
-        PostgresError::Query(source) => query(source),
+        PostgresError::Session { source, .. } | PostgresError::Query(source) => query(source),
         PostgresError::SessionOptions => ExitCode::Config,
-        PostgresError::Configuration(SettingsError::NotLoaded(_)) => ExitCode::Unavailable,
-        PostgresError::Configuration(SettingsError::Decode(_)) | PostgresError::Schema(schema::DefinitionError::Decode { .. }) => ExitCode::Protocol,
-        PostgresError::Schema(schema::DefinitionError::Io(source)) => source.kind().into(),
-        PostgresError::Restore(differences) => match differences.first() {
-            InventoryDifference::Empty(_) | InventoryDifference::Decode { .. } => ExitCode::Protocol,
-            _ => ExitCode::DataErr,
-        },
-        _ => ExitCode::DataErr,
+        PostgresError::NotLoaded(_) => ExitCode::Unavailable,
+        PostgresError::Decode { .. } => ExitCode::Protocol,
+        PostgresError::Io(source) => source.kind().into(),
+        PostgresError::Refused { .. } | PostgresError::Hazards { .. } | PostgresError::Restore(_) => ExitCode::DataErr,
     }
 }
 
@@ -275,7 +268,6 @@ const fn queues(error: &JobsError) -> ExitCode {
 
 fn valkey(error: &ValkeyError) -> ExitCode {
     match error {
-        ValkeyError::Independent(errors) => valkey(errors.first()),
         ValkeyError::Connection { source, .. } | ValkeyError::Command { source, .. } => match source.kind() {
             ErrorKind::AuthenticationFailed | ErrorKind::Server(ServerErrorKind::NoPerm) => ExitCode::NoPerm,
             ErrorKind::InvalidClientConfig => ExitCode::Config,
@@ -287,12 +279,11 @@ fn valkey(error: &ValkeyError) -> ExitCode {
 
 fn object_storage(error: &StorageError) -> ExitCode {
     match error {
-        StorageError::Independent(errors) => object_storage(errors.first()),
         StorageError::Rejected { status: Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), .. } => ExitCode::NoPerm,
         StorageError::Rejected { code: Some(code), .. } if code.starts_with("ExpiredToken") => ExitCode::NoPerm,
         StorageError::Rejected { .. } | StorageError::Unconfirmed { .. } => ExitCode::Unavailable,
-        StorageError::Incomplete { .. } | StorageError::Decode { .. } => ExitCode::Protocol,
-        StorageError::Input { .. } | StorageError::Configuration { .. } | StorageError::Expiration { .. } | StorageError::PublicPolicy { .. } => ExitCode::DataErr,
+        StorageError::Unreadable { .. } => ExitCode::Protocol,
+        StorageError::Input { .. } | StorageError::Refused { .. } => ExitCode::DataErr,
     }
 }
 
@@ -300,8 +291,6 @@ fn repository(error: &RepositoryError) -> ExitCode {
     match error {
         RepositoryError::Missing { .. } => ExitCode::NoInput,
         RepositoryError::Metadata { .. } => ExitCode::DataErr,
-        RepositoryError::Encode(_) => ExitCode::Software,
-        RepositoryError::Retention(errors) => errors.first().map_or(ExitCode::Unavailable, object_storage),
         RepositoryError::Storage(source) => object_storage(source),
     }
 }

@@ -1,199 +1,42 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use futures::stream::{self, TryStreamExt};
-use itertools::Itertools;
-use sqlx::postgres::PgBindIterExt;
+use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
 use crate::connection::execute_formatted;
 use crate::errors::PostgresError;
-use crate::extensions::catalog::CONTROL_PATH;
-use crate::ownership::{Mark, set_settings_pending};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const TEMP_FILE_LIMIT: &str = "temp_file_limit";
-
-const STORED: &str = "SELECT lower(split_part(value, '=', 1)), substring(value FROM strpos(value, '=') + 1)
-    FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase, unnest(s.setconfig) value
-    WHERE d.datname = current_database() AND s.setrole = 0";
-
-const ROLE_LIMITS: &str = "SELECT r.rolname::text
-    FROM pg_catalog.pg_db_role_setting s JOIN pg_catalog.pg_roles r ON r.oid = s.setrole
-    JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase, unnest(s.setconfig) config
-    WHERE d.datname = current_database() AND r.rolname::text = ANY($1)
-    AND split_part(config, '=', 1) = $2";
-
-const SETTINGS: &str = "SELECT lower(name), context FROM pg_catalog.pg_settings WHERE lower(name) = ANY($1)";
-
-const LIBRARIES: &str = r"SELECT DISTINCT pg_catalog.format('LOAD %L',
-        pg_catalog.regexp_replace(pg_proc.probin, $pattern$^\$libdir/([^/]+)$$pattern$, $replacement$\1$replacement$))
-    FROM pg_catalog.pg_extension
-    JOIN pg_catalog.pg_depend ON refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass AND refobjid = pg_extension.oid AND deptype = 'e'
-    JOIN pg_catalog.pg_proc ON classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND objid = pg_proc.oid
-    JOIN pg_catalog.pg_language ON pg_language.oid = prolang AND lanname = 'c'
-    WHERE current_setting('is_superuser')::bool AND pg_proc.probin IS NOT NULL AND (extname::text = ANY($1)) = $2
-    ORDER BY 1";
-
-const CANONICAL: &str = "WITH original AS MATERIALIZED (
-        SELECT pg_catalog.current_setting($1) AS value
-    ), changed AS MATERIALIZED (
-        SELECT pg_catalog.set_config($1, $2, true) AS wanted, value FROM original
-    ), restored AS MATERIALIZED (
-        SELECT pg_catalog.set_config($1, value, true), wanted FROM changed
-    ) SELECT wanted FROM restored";
-
-const APPLY: &str = "SELECT pg_catalog.format('DO %L', pg_catalog.format($body$
-    DECLARE original text := pg_catalog.current_setting(%1$L);
-    BEGIN
-        PERFORM pg_catalog.set_config(%1$L, %2$L, true);
-        ALTER DATABASE %3$I SET %1$I FROM CURRENT;
-        PERFORM pg_catalog.set_config(%1$L, original, true);
-    END;
-$body$, $2::text, $3::text, $1::text))";
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-enum Scope {
-    Session,
-    Placeholder,
-}
+const LOAD_LIBRARIES: &str = r"DO $body$ DECLARE library text; BEGIN
+    FOR library IN SELECT DISTINCT regexp_replace(probin, '^\$libdir/([^/]+)$', '\1')
+        FROM pg_catalog.pg_proc JOIN pg_catalog.pg_depend ON classid = 'pg_catalog.pg_proc'::regclass AND objid = pg_proc.oid
+        WHERE refclassid = 'pg_catalog.pg_extension'::regclass AND deptype = 'e' AND probin IS NOT NULL AND current_setting('is_superuser')::bool
+    LOOP EXECUTE format('LOAD %L', library); END LOOP;
+END $body$";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn scoped<'declared>(connection: &mut PgConnection, database: &str, settings: &'declared BTreeMap<String, String>) -> Result<BTreeMap<String, (&'declared str, Scope)>, PostgresError> {
-    let invalid = |reason| PostgresError::DatabaseConfiguration { database: database.to_owned(), reason };
-    let mut declarations = BTreeMap::new();
-    for (name, value) in settings {
-        let lower = name.to_ascii_lowercase();
-        (declarations.insert(lower, value.as_str()).is_none()).then_some(()).ok_or_else(|| invalid(format!("setting `{name}` is named more than once")))?;
+pub(crate) async fn pending(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
+    if settings.keys().any(|name| name.contains('.')) {
+        sqlx::raw_sql(LOAD_LIBRARIES).execute(&mut *connection).await?;
     }
-    let known = async |session: &mut PgConnection| {
-        sqlx::query_as::<_, (String, String)>(SETTINGS).bind(declarations.keys().map(String::as_str).bind_iter()).fetch_all(session).await.map(|rows| rows.into_iter().collect::<BTreeMap<_, _>>())
-    };
-    let mut catalog = known(connection).await?;
-    let namespaces = declarations.keys().filter(|&name| !catalog.contains_key(name)).filter_map(|name| name.split_once('.').map(|(namespace, _)| namespace)).collect::<BTreeSet<_>>();
-    if !namespaces.is_empty() {
-        for matched in [true, false] {
-            let libraries = sqlx::query_scalar::<_, String>(LIBRARIES).bind(namespaces.iter().copied().bind_iter()).bind(matched).fetch_all(&mut *connection).await?;
-            let loaded = !libraries.is_empty();
-            for load in libraries {
-                sqlx::raw_sql(AssertSqlSafe(load)).execute(&mut *connection).await?;
-            }
-            if loaded {
-                catalog = known(connection).await?;
-            }
-            if !declarations.keys().any(|name| name.contains('.') && !catalog.contains_key(name)) {
-                break;
-            }
-        }
-    }
-    let (usable, unavailable): (BTreeMap<_, _>, Vec<_>) = declarations
-        .into_iter()
-        .map(|(name, value)| {
-            let scope = match (name.as_str(), catalog.get(&name).map(String::as_str)) {
-                ("role" | "session_authorization" | "transaction_deferrable" | "transaction_isolation" | "transaction_read_only", _) => None,
-                (_, Some("user" | "superuser")) => Some(Scope::Session),
-                (key, None) if key.contains('.') => Some(Scope::Placeholder),
-                _ => None,
-            };
-            match scope {
-                Some(scope) => Ok((name, (value, scope))),
-                None => Err(name),
-            }
-        })
-        .partition_result();
-    unavailable.is_empty().then_some(usable).ok_or_else(|| invalid(format!("settings have no database scope: {}", unavailable.join(", "))))
-}
-
-async fn values(connection: &mut PgConnection, settings: &BTreeMap<String, (&str, Scope)>) -> Result<BTreeMap<String, String>, sqlx::Error> {
-    stream::iter(settings.iter().map(Ok))
-        .try_fold((connection, BTreeMap::new()), async |(session, mut values), (name, &(raw, scope))| {
-            let stored = match scope {
-                Scope::Session => sqlx::query_scalar(CANONICAL).bind(name).bind(raw).fetch_one(&mut *session).await?,
-                Scope::Placeholder => raw.to_owned(),
-            };
-            values.insert(name.clone(), stored);
-            Ok((session, values))
-        })
-        .await
-        .map(|(_, values)| values)
-}
-
-pub(crate) async fn observe(connection: &mut PgConnection, database: &str, roles: &[&str], settings: &BTreeMap<String, String>) -> Result<(bool, Option<String>), PostgresError> {
-    let actual = sqlx::query_as::<_, (String, String)>(STORED).fetch_all(&mut *connection).await?.into_iter().collect::<BTreeMap<_, _>>();
-    let path = actual.get(CONTROL_PATH).cloned();
-    if settings.is_empty() {
-        return Ok((!actual.is_empty(), path));
-    }
-    let scopes = scoped(connection, database, settings).await?;
     let mut transaction = connection.begin().await?;
-    let desired = values(&mut transaction, &scopes).await?;
-    let conflicted = !limited_roles(&mut transaction, roles, &desired).await?.is_empty();
+    let (unusable, changes) = sqlx::query_as::<_, (Option<String>, Option<String>)>(include_str!("database_settings.sql")).bind(Json(settings)).fetch_one(&mut *transaction).await?;
     transaction.rollback().await?;
-    Ok((actual != desired || conflicted, path))
+    unusable.map_or(Ok(changes), |names| Err(PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot hold settings {names}"))))
 }
 
-pub(crate) async fn apply(connection: &mut PgConnection, database: &str, roles: &[String], owner: &str, settings: &BTreeMap<String, String>) -> Result<bool, PostgresError> {
-    let scopes = scoped(connection, database, settings).await?;
-    let mut transaction = connection.begin().await?;
-    let current = sqlx::query_as::<_, (String, String)>(STORED).fetch_all(&mut *transaction).await?.into_iter().collect::<BTreeMap<_, _>>();
-    let desired = values(&mut transaction, &scopes).await?;
-    let conflicting = limited_roles(&mut transaction, roles, &desired).await?;
-    if current == desired && conflicting.is_empty() {
-        let waiting = Mark::read(&mut transaction, database, owner).await?.is_some_and(|mark| mark.settings_pending);
-        transaction.rollback().await?;
-        return Ok(waiting);
+pub(crate) async fn apply(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<(), PostgresError> {
+    if let Some(changes) = pending(connection, database, settings).await? {
+        sqlx::raw_sql(AssertSqlSafe(changes)).execute(connection).await?;
     }
-    for name in current.keys().filter(|&name| !desired.contains_key(name)) {
-        let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I RESET %I', $1::text, $2::text)").bind(database).bind(name);
-        execute_formatted(&mut transaction, reset).await?;
-    }
-    for role in conflicting {
-        let reset = sqlx::query_scalar("SELECT pg_catalog.format('ALTER ROLE %I IN DATABASE %I RESET %I', $1::text, $2::text, $3::text)").bind(role).bind(database).bind(TEMP_FILE_LIMIT);
-        execute_formatted(&mut transaction, reset).await?;
-    }
-    for (name, value) in desired.into_iter().filter(|(name, value)| current.get(name) != Some(value)) {
-        let statement = match scopes.get(&name) {
-            Some((_, Scope::Session))
-                if !matches!(
-                    name.as_str(),
-                    "default_transaction_read_only" | "statement_timeout" | "lock_timeout" | "transaction_timeout" | "idle_in_transaction_session_timeout" | "idle_session_timeout"
-                ) =>
-                sqlx::query_scalar(APPLY).bind(database).bind(name).bind(value),
-            _ => sqlx::query_scalar("SELECT pg_catalog.format('ALTER DATABASE %I SET %I TO %L', $1::text, $2::text, $3::text)").bind(database).bind(name).bind(value),
-        };
-        execute_formatted(&mut transaction, statement).await?;
-    }
-    set_settings_pending(&mut transaction, database, owner, true).await?;
-    transaction.commit().await?;
-    Ok(true)
+    Ok(())
 }
 
-async fn limited_roles(connection: &mut PgConnection, roles: &[impl AsRef<str>], desired: &BTreeMap<String, String>) -> Result<Vec<String>, sqlx::Error> {
-    if desired.contains_key(TEMP_FILE_LIMIT) {
-        sqlx::query_scalar(ROLE_LIMITS).bind(roles.iter().map(AsRef::as_ref).bind_iter()).bind(TEMP_FILE_LIMIT).fetch_all(connection).await
-    } else {
-        Ok(Vec::new())
-    }
-}
-
-pub(crate) async fn set_extension_path(connection: &mut PgConnection, database: &str, owner: &str, path: Option<&str>) -> Result<(), sqlx::Error> {
-    let mut transaction = connection.begin().await?;
+pub(crate) async fn limit_temp_files(connection: &mut PgConnection, database: &str, roles: &[String], kibibytes: Option<i32>) -> Result<(), sqlx::Error> {
     let statement = sqlx::query_scalar(
-        "SELECT CASE WHEN $3::text IS NULL THEN pg_catalog.format('ALTER DATABASE %I RESET %I', $1::text, $2::text)
-                     ELSE pg_catalog.format('ALTER DATABASE %I SET %I TO %L', $1::text, $2::text, $3::text) END",
-    )
-    .bind(database)
-    .bind(CONTROL_PATH)
-    .bind(path);
-    execute_formatted(&mut transaction, statement).await?;
-    set_settings_pending(&mut transaction, database, owner, true).await?;
-    transaction.commit().await
-}
-
-pub(crate) async fn set_temp_file_limit(connection: &mut PgConnection, database: &str, roles: &[String], kibibytes: i32) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar("SELECT string_agg(format('ALTER ROLE %I IN DATABASE %I SET temp_file_limit = %s', account, $1::text, $2::int), ';') FROM unnest($3::text[]) roles(account)");
+        "SELECT string_agg(format('ALTER ROLE %I IN DATABASE %I %s', role, $1::text, coalesce('SET temp_file_limit = ' || $2::int, 'RESET temp_file_limit')), '; ') FROM unnest($3::text[]) role",
+    );
     execute_formatted(connection, statement.bind(database).bind(kibibytes).bind(roles)).await
 }

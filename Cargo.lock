@@ -9533,7 +9533,6 @@ dependencies = [
  "aws-sdk-s3",
  "futures",
  "hex",
- "itertools 0.16.0",
  "jiff 1.1.1",
  "serde",
  "serde_json",
@@ -9812,6 +9811,7 @@ dependencies = [
  "opentelemetry-semantic-conventions",
  "percent-encoding",
  "petgraph",
+ "procfs-core",
  "proptest",
  "rand 0.10.5",
  "reqwest",
@@ -10539,7 +10539,6 @@ dependencies = [
  "futures",
  "hex",
  "hmac-sha256",
- "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
  "opentelemetry",
@@ -10551,7 +10550,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "validated",
  "zirbana-telemetry",
 ]
 

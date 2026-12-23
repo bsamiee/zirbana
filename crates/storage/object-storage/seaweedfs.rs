@@ -20,9 +20,8 @@ use validated::Validated;
 use crate::buckets::ObjectLock;
 use crate::buckets::access::{PolicyChange, decode, public_read_change};
 use crate::buckets::lifecycle::{RuleChange, expiration_change};
-use crate::capabilities::Capabilities;
 use crate::client::{AccessKey, ObjectStorage, http_client};
-use crate::errors::{Request, StorageError, has_code, read_error, write_error};
+use crate::errors::{StorageError, has_code, read_error, write_error};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -111,10 +110,7 @@ pub struct Server {
 
 impl Server {
     #[must_use]
-    pub fn new(s3: aws_sdk_s3::Client, iam: aws_sdk_iam::Client) -> Self {
-        let region = s3.config().region().map(|region| region.as_ref().to_owned());
-        Self { storage: ObjectStorage::new(s3, region, Capabilities::COMPATIBLE), iam }
-    }
+    pub fn new(s3: aws_sdk_s3::Client, iam: aws_sdk_iam::Client) -> Self { Self { storage: s3.into(), iam } }
 
     #[must_use]
     pub fn connect(endpoint: &str, region: &str, administrator: AccessKey<'_>, timeout: Duration) -> Self {
@@ -201,9 +197,7 @@ impl Server {
             Err(error) => return Validated::fail(read_error("HeadBucket", name)(error)),
         }
         let (policy, lifecycle, object_lock) = Box::pin(future::join3(self.storage.policy(name), self.storage.lifecycle(name), self.storage.object_lock(name))).await;
-        Validated::from(policy).map3(Validated::from(lifecycle), Validated::from(object_lock), |policy, lifecycle, object_lock| {
-            Some(BucketConfiguration { policy, lifecycle, object_lock: object_lock.unwrap_or_default() })
-        })
+        Validated::from(policy).map3(Validated::from(lifecycle), Validated::from(object_lock), |policy, lifecycle, object_lock| Some(BucketConfiguration { policy, lifecycle, object_lock }))
     }
 
     async fn identity(&self, name: &str) -> Validated<Option<Identity>, StorageError> {
@@ -218,9 +212,12 @@ impl Server {
 
     async fn access_keys(&self, name: &str) -> Result<BTreeMap<String, StatusType>, StorageError> {
         const OPERATION: &str = "ListAccessKeys";
-        let incomplete = |field| move || StorageError::Incomplete { request: Request::new(OPERATION, name), field };
+        let incomplete = |reason: &'static str| move || StorageError::unreadable(OPERATION, name, reason);
         let listed = self.iam.list_access_keys().user_name(name).into_paginator().items().send().try_collect().await.map_err(read_error(OPERATION, name))?;
-        listed.into_iter().map(|metadata| Ok((metadata.access_key_id.ok_or_else(incomplete("AccessKeyId"))?, metadata.status.ok_or_else(incomplete("Status"))?))).collect()
+        listed
+            .into_iter()
+            .map(|metadata| Ok((metadata.access_key_id.ok_or_else(incomplete("a key with no `AccessKeyId`"))?, metadata.status.ok_or_else(incomplete("a key with no `Status`"))?)))
+            .collect()
     }
 
     async fn user_policy(&self, name: &str) -> Result<Option<Value>, StorageError> {
@@ -233,7 +230,7 @@ impl Server {
         let trimmed = document.trim_start();
         let is_encoded = !trimmed.starts_with('{') && !trimmed.contains(['&', '=']);
         let decoded = is_encoded.then(|| form_urlencoded::parse(trimmed.as_bytes()).next().map(|(body, _)| body.into_owned())).flatten();
-        decode(decoded.as_deref().unwrap_or(&document)).map(Some).map_err(|source| StorageError::Decode { request: Request::new(OPERATION, name), source })
+        decode(decoded.as_deref().unwrap_or(&document)).map(Some).map_err(|source| StorageError::unreadable(OPERATION, name, source))
     }
 }
 
@@ -266,7 +263,7 @@ impl Server {
 
     async fn apply_change<'credentials>(&self, change: &TenantChange, credential: &impl Fn(&str) -> Option<(&'credentials SecretString, &'credentials SecretString)>) -> Result<(), StorageError> {
         let (s3, iam) = (&self.storage.s3, &self.iam);
-        let key = |user: &str| credential(user).ok_or_else(|| StorageError::Configuration { subject: user.to_owned(), reason: "no access key is recorded" });
+        let key = |user: &str| credential(user).ok_or_else(|| StorageError::Refused { subject: user.to_owned(), reason: "no access key is recorded" });
         match change {
             TenantChange::CreateBucket { bucket } => {
                 let request = s3.create_bucket().bucket(bucket).customize().config_override(aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled()));
@@ -331,7 +328,7 @@ impl Server {
                 issued.user_name() == user && issued.access_key_id() == id.expose_secret() && issued.secret_access_key() == secret.expose_secret() && issued.status() == &StatusType::Active
             })
             .map(drop)
-            .ok_or_else(|| StorageError::Incomplete { request: Request::new(OPERATION, user), field: "caller-specified active access key" })
+            .ok_or_else(|| StorageError::unreadable(OPERATION, user, "no active key with the requested values"))
     }
 }
 

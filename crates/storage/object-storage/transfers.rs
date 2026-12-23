@@ -4,6 +4,7 @@ use std::path::Path;
 use aws_s3_transfer::config::RuntimeConfig;
 use aws_s3_transfer::io::InputStream;
 use aws_s3_transfer::types::{ChecksumMode, ChecksumStrategy, ChecksumValidation, NotValidatedReason};
+use aws_sdk_s3::config::{RequestChecksumCalculation, ResponseChecksumValidation};
 use aws_sdk_s3::operation::abort_multipart_upload::AbortMultipartUploadError;
 use aws_sdk_s3::types::MultipartUpload;
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -33,7 +34,7 @@ impl ObjectStorage {
         const OPERATION: &str = "upload";
         let body = InputStream::read_from().path(file).length(size).build().map_err(input_error(OPERATION, key))?;
         let request = self.transfer_client(key).await?.upload().bucket(bucket).key(key).content_type(upload.content_type);
-        let checksums = self.capabilities().additional_checksums.is_supported().then(ChecksumStrategy::default);
+        let checksums = (self.s3.config().request_checksum_calculation() != Some(&RequestChecksumCalculation::WhenRequired)).then(ChecksumStrategy::default);
         let transfer = upload
             .metadata
             .iter()
@@ -64,14 +65,14 @@ impl ObjectStorage {
             }
             let next = (found.next_key_marker, found.next_upload_id_marker);
             let advances = next.0.as_deref().is_some_and(|marker| !marker.is_empty()) && next != cursor;
-            advances.then_some(()).ok_or_else(|| StorageError::Incomplete { request: Request::new(OPERATION, key), field: "advancing NextKeyMarker" })?;
+            advances.ok_or_else(|| StorageError::unreadable(OPERATION, key, "a truncated page with no advancing `NextKeyMarker`"))?;
             cursor = next;
         }
     }
 
     pub async fn download(&self, bucket: &str, key: &str, file: std::fs::File) -> Result<Option<DownloadedObject>, StorageError> {
         const OPERATION: &str = "download";
-        let has_checksums = self.capabilities().additional_checksums.is_supported();
+        let has_checksums = self.s3.config().response_checksum_validation() != Some(&ResponseChecksumValidation::WhenRequired);
         let request = self.transfer_client(key).await?.download().bucket(bucket).key(key).set_checksum_mode(has_checksums.then_some(ChecksumMode::Enabled));
         let result = match request.write_to_file(file).map_err(input_error(OPERATION, key))?.join().await {
             Ok(result) => result,
@@ -79,7 +80,7 @@ impl ObjectStorage {
             Err(error) => return Err(transfer_error(OPERATION, key, error)),
         };
         if has_checksums && let ChecksumValidation::NotValidated { reason: NotValidatedReason::Disabled | NotValidatedReason::PartialCoverage, .. } = result.integrity_checks().checksum_validation() {
-            return Err(StorageError::Incomplete { request: Request::new(OPERATION, key), field: "checksum over the whole object" });
+            return Err(StorageError::unreadable(OPERATION, key, "no checksum over the whole object"));
         }
         let object = &result.object_meta;
         Ok(Some(DownloadedObject { content_type: object.content_type().map(str::to_owned), metadata: object.metadata().cloned().unwrap_or_default() }))

@@ -19,8 +19,8 @@ name = "object_storage"
 path = "../../../tests/crates/storage/object-storage/main.rs"
 
 [features]
-backblaze = ["dep:reqwest", "dep:zirbana-accounts"]
-seaweedfs = ["dep:aws-sdk-iam"]
+backblaze = ["dep:reqwest", "dep:url", "dep:zirbana-accounts"]
+seaweedfs = ["dep:aws-sdk-iam", "dep:nonempty-collections", "dep:url", "dep:validated"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
 [dependencies]
@@ -33,7 +33,7 @@ derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["alloc"] }
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
-nonempty-collections.workspace = true
+nonempty-collections = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["json", "rustls"], optional = true }
 secrecy.workspace = true
 serde.workspace = true
@@ -41,12 +41,13 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
-url.workspace = true
+url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde", "std"] }
-validated.workspace = true
+validated = { workspace = true, optional = true }
 zirbana-accounts = { workspace = true, optional = true }
 
 [dev-dependencies]
+nonempty-collections.workspace = true
 rstest.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

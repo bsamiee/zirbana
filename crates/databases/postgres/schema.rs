@@ -1,13 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::path::PathBuf;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 
 use self::dependencies::SchemaCatalog;
-use self::hazards::{Hazard, HazardKind, SchemaPlan};
+use self::hazards::{HazardKind, SchemaPlan};
 use crate::connection::MAINTENANCE_SETTINGS;
 use crate::errors::PostgresError;
 use crate::tools::{ToolSession, Tools, decode};
@@ -25,26 +23,6 @@ const PLANNER_SETTINGS: &str = "pgschema.toml";
 const PLAN: &str = "plan.json";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum DefinitionError {
-    #[error("database {database} requires approval of {}", hazards.iter().format(", "))]
-    Hazards { database: String, hazards: NEVec<Hazard> },
-    #[error("database {database} cannot change {}", dependents.iter().format_with(", ", |(object, schema), out| out(&format_args!("{object} while schema {schema} depends on it"))))]
-    Dependents { database: String, dependents: NEVec<(String, String)> },
-    #[error("database {database} changes mutually dependent schemas: {}", schemas.iter().format(", "))]
-    Cycle { database: String, schemas: Vec<String> },
-    #[error("database {database} declares reserved {}", schemas.iter().format(", "))]
-    Reserved { database: String, schemas: NEVec<String> },
-    #[error("database {database} declares unsupported {}", objects.iter().format(", "))]
-    Unsupported { database: String, objects: NEVec<String> },
-    #[error("SQL file `{}` is not UTF-8", file.display())]
-    Encoding { file: PathBuf, source: core::str::Utf8Error },
-    #[error("could not decode the answer of {tool}")]
-    Decode { tool: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Comparison {
@@ -80,16 +58,15 @@ pub struct PlanRequest<'request> {
 
 pub async fn plan<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_, T>, request: PlanRequest<'_>) -> Result<Vec<SchemaPlan>, T::Failure> {
     let PlanRequest { owner, files, allowed_hazards, reserved_schemas, fence } = request;
-    let failed = |source: DefinitionError| T::Failure::from(PostgresError::from(source));
     let live = catalog(target, reserved_schemas).await?;
     prepare(target, scratch, owner).await?;
     let settings = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
-    let sql = transaction(files, fence).map_err(failed)?;
+    let sql = transaction(files, fence)?;
     ToolSession { user: owner, settings: &settings, ..scratch }.psql(&sql, &[]).await?;
     let desired = catalog(scratch, reserved_schemas).await?;
-    let database = || target.database.to_owned();
-    NEVec::try_from_vec(desired.reserved.clone()).map_or(Ok(()), |schemas| Err(failed(DefinitionError::Reserved { database: database(), schemas })))?;
-    NEVec::try_from_vec(desired.unsupported.clone()).map_or(Ok(()), |objects| Err(failed(DefinitionError::Unsupported { database: database(), objects })))?;
+    let refusals = [("reserved", &desired.reserved), ("unsupported", &desired.unsupported)].into_iter().filter(|(_, objects)| !objects.is_empty());
+    let refusal = refusals.format_with(", ", |(kind, objects), out| out(&format_args!("declares {kind} {}", objects.iter().format(", ")))).to_string();
+    refusal.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{}`", target.database), refusal))?;
     write_settings(target.tools, reserved_schemas).await?;
     let port = scratch.port.to_string();
     let options = [
@@ -111,16 +88,16 @@ pub async fn plan<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_,
     let mut plans = BTreeMap::new();
     for name in live.names.union(&desired.names) {
         let native = target.pgschema("plan", name, &options, Some(scratch.password)).await?;
-        let plan = SchemaPlan::decode(name.clone(), native).map_err(|source| failed(DefinitionError::Decode { tool: "pgschema", source }))?;
+        let plan = SchemaPlan::decode(name.clone(), native).map_err(|source| PostgresError::Decode { tool: "pgschema", source })?;
         plans.extend(plan.map(|plan| (name.as_str(), plan)));
     }
-    live.order(&desired, target.database, plans, allowed_hazards).map_err(failed)
+    Ok(live.order(&desired, target.database, plans, allowed_hazards)?)
 }
 
 async fn catalog<T: Tools>(session: ToolSession<'_, T>, reserved_schemas: &[&str]) -> Result<SchemaCatalog, T::Failure> {
     let reserved = format!("reserved={}", serde_json::Value::from(reserved_schemas));
     let answer = session.psql(include_bytes!("schema/dependencies.sql"), &["-v", &reserved]).await?;
-    decode(&answer).map_err(|source| PostgresError::from(DefinitionError::Decode { tool: "psql", source }).into())
+    Ok(decode(&answer).map_err(|source| PostgresError::Decode { tool: "psql", source })?)
 }
 
 async fn prepare<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_, T>, owner: &str) -> Result<(), T::Failure> {
@@ -141,9 +118,10 @@ async fn prepare<T: Tools>(target: ToolSession<'_, T>, scratch: ToolSession<'_, 
     Ok(())
 }
 
-fn transaction(files: &[(PathBuf, Vec<u8>)], fence: &SecretString) -> Result<Vec<u8>, DefinitionError> {
+fn transaction(files: &[(PathBuf, Vec<u8>)], fence: &SecretString) -> Result<Vec<u8>, PostgresError> {
     let fence = fence.expose_secret();
-    let texts = files.iter().map(|(file, bytes)| core::str::from_utf8(bytes).map_err(|source| DefinitionError::Encoding { file: file.clone(), source })).collect::<Result<Vec<_>, _>>()?;
+    let texts =
+        files.iter().map(|(file, bytes)| core::str::from_utf8(bytes).map_err(|source| PostgresError::refused(format_args!("SQL file `{}`", file.display()), source))).collect::<Result<Vec<_>, _>>()?;
     Ok(format!("\\restrict {fence}\nBEGIN;\n{}\nCOMMIT;\n\\unrestrict {fence}\n", texts.join("\n")).into_bytes())
 }
 
@@ -160,7 +138,7 @@ where T::Failure: core::error::Error + 'static {
     for (index, plan) in executable().enumerate() {
         let applied = async {
             write_settings(target.tools, reserved_schemas).await?;
-            let native = plan.executable(target.lock_timeout).map_err(|source| PostgresError::from(DefinitionError::Decode { tool: "pgschema", source }))?;
+            let native = plan.executable(target.lock_timeout).map_err(|source| PostgresError::Decode { tool: "pgschema", source })?;
             target.tools.write(PLAN, &native).await?;
             let wait = format!("{}ms", target.lock_timeout.as_millis());
             target.pgschema("apply", &plan.schema, &["--plan", PLAN, "--auto-approve", "--lock-timeout", &wait], None).await

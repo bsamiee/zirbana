@@ -10,9 +10,9 @@ with recursive extension_members(classid, oid) as (
         or (typtype = 'c' and exists (select from pg_class r where r.oid = typrelid and r.relkind = 'c'))
 )
 select pg_get_userbyid(d.datdba)::text as owner, shobj_description(d.oid, 'pg_database') as comment,
-       (select case when count(*) = cardinality($1) and min(kibibytes) = max(kibibytes) then min(kibibytes) end
-        from pg_db_role_setting s cross join lateral unnest(s.setconfig) setting cross join lateral (values (substring(setting from '^temp_file_limit=([0-9]+)$')::int)) l(kibibytes)
-        where s.setdatabase = d.oid and s.setrole in (select oid from pg_roles where rolname::text = any($1)) and kibibytes is not null) as temp_file_limit,
+       array(select distinct (select substring(setting from '^temp_file_limit=([0-9]+)$')::int from pg_db_role_setting s, unnest(s.setconfig) setting
+                              where s.setdatabase = d.oid and s.setrole = r.oid and starts_with(setting, 'temp_file_limit='))
+             from unnest($1) name left join pg_roles r on r.rolname = name) as temp_file_limits,
        exists (select from objects o join pg_namespace s on s.oid = o.namespace
                where not starts_with(s.nspname, 'pg_') and s.nspname <> 'information_schema' and s.nspname <> all($2)
                  and not exists (select from extension_members e where e.classid = o.classid and e.oid = o.oid)) as has_objects

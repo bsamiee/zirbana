@@ -1,7 +1,6 @@
 #![feature(error_reporter)]
 
 pub mod buckets;
-pub mod capabilities;
 pub mod client;
 pub mod errors;
 pub mod objects;

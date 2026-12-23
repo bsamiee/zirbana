@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use futures::future::OptionFuture;
 use itertools::{EitherOrBoth, Itertools};
@@ -30,7 +30,8 @@ pub struct RoleNames {
 impl RoleNames {
     pub fn iter(&self) -> impl Iterator<Item = &str> { [&self.writer, &self.reader, &self.owner].into_iter().chain(&self.additional).map(String::as_str) }
 
-    pub(crate) fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
+    #[must_use]
+    pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,14 +75,6 @@ impl Account {
     pub(crate) fn is_marked(&self, owner: &str) -> bool { self.comment.as_deref() == Some(role_mark(owner).as_str()) }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct LoginProbe<'probe> {
-    pub(crate) database: &'probe str,
-    pub(crate) password: Option<&'probe SecretString>,
-    pub(crate) required: bool,
-    pub(crate) libraries_drifted: bool,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [OBSERVATION]
@@ -98,7 +91,7 @@ pub(crate) async fn accounts(connection: &mut PgConnection, names: &[&str]) -> R
 }
 
 impl Server<'_> {
-    pub(crate) async fn role(&self, account: &Account, LoginProbe { database, password, required, libraries_drifted }: LoginProbe<'_>) -> Result<Role, PostgresError> {
+    pub(crate) async fn role(&self, account: &Account, (database, password): (&str, Option<&SecretString>), required: bool, libraries_drifted: bool) -> Result<Role, PostgresError> {
         let (role, marked) = (account.name.as_str(), account.is_marked(self.owner));
         let (accepted, rejected) = match (marked, account.expiring) {
             (true, false) => (RoleState::Active, RoleState::PasswordMismatch),
@@ -182,8 +175,4 @@ impl Server<'_> {
         sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection).await?;
         Ok(())
     }
-}
-
-pub(crate) fn foreign<'role>(required: impl IntoIterator<Item = &'role str>, observed: &BTreeMap<String, Role>) -> BTreeSet<&'role str> {
-    required.into_iter().filter(|role| observed.get(*role).is_some_and(|held| held.state == RoleState::Foreign)).collect()
 }

@@ -2,22 +2,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 
 use crate::connection::execute_formatted;
+use crate::databases::SchemaState;
 use crate::tools::decode;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RecordedSchema {
-    Pending,
-    Applied(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Mark {
     pub(crate) owner: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) schema: Option<RecordedSchema>,
+    pub(crate) schema: Option<SchemaState>,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub(crate) settings_pending: bool,
 }

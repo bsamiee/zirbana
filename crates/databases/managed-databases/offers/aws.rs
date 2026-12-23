@@ -92,15 +92,4 @@ async fn hardware(config: &SdkConfig, region: &str, class: &str) -> Result<(Opti
     Ok((cpus, memory))
 }
 
-fn parse_memory(raw: &str) -> Option<u64> {
-    let raw = raw.trim();
-    let parsed = match raw.split_once(',') {
-        Some((lead, tail)) => {
-            let mut grouped = tail.split(['.', ' ', '\t']).next()?.split(',');
-            (matches!(lead.len(), 1..=3) && lead.bytes().all(|byte| byte.is_ascii_digit()) && grouped.all(|part| part.len() == 3 && part.bytes().all(|byte| byte.is_ascii_digit()))).then_some(())?;
-            raw.replace(',', "").parse::<ByteSize>()
-        }
-        None => raw.parse(),
-    };
-    NonZero::new(parsed.ok()?.as_u64()).map(NonZero::get)
-}
+fn parse_memory(raw: &str) -> Option<u64> { raw.replace(',', "").parse::<ByteSize>().ok().map(|size| size.as_u64()).filter(|&bytes| bytes > 0) }

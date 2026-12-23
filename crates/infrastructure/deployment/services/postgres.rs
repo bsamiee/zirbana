@@ -20,12 +20,11 @@ use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
 use zirbana_placement::catalog::{Member, major};
 use zirbana_postgres::configuration::{SettingChanges, SettingsFile};
 use zirbana_postgres::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
-use zirbana_postgres::extensions::Extension;
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::definition::DeclaredSchema;
 use zirbana_postgres::schema::hazards::HazardKind;
 use zirbana_postgres::tools::ToolSession;
-use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError};
+use zirbana_postgres::{DatabaseSpec, Endpoints};
 
 use self::tools::PostgresTools;
 use super::queues::QueueRequest;
@@ -60,7 +59,7 @@ pub struct DatabaseRequest<'request> {
     pub owner: &'request Owner,
     pub spelling: &'request str,
     pub roles: RoleNames,
-    pub extensions: BTreeSet<Extension>,
+    pub extensions: BTreeMap<String, Option<String>>,
     pub settings: BTreeMap<String, String>,
     pub files: Option<&'request BTreeMap<PathBuf, Vec<u8>>>,
     pub allowed_hazards: BTreeSet<HazardKind>,
@@ -170,8 +169,8 @@ pub(crate) fn role_names(database: &str) -> RoleNames {
     RoleNames { writer: database.to_owned(), reader, owner, additional: vec![relay] }
 }
 
-pub(crate) fn extensions(declared: &BTreeSet<zirbana::resource::postgres::Extension>) -> BTreeSet<Extension> {
-    declared.iter().map(|extension| Extension { name: extension.name().to_owned(), version: extension.version().map(str::to_owned) }).collect()
+pub(crate) fn extensions(declared: &BTreeSet<zirbana::resource::postgres::Extension>) -> BTreeMap<String, Option<String>> {
+    declared.iter().map(|extension| (extension.name().to_owned(), extension.version().map(str::to_owned))).collect()
 }
 
 pub(crate) fn settings(declared: &BTreeMap<String, Setting>) -> BTreeMap<String, String> { declared.iter().map(|(name, value)| (name.clone(), value.to_string())).collect() }
@@ -195,8 +194,7 @@ const fn session<'session>(tools: &'session PostgresTools<'session>, password: &
 }
 
 pub(crate) async fn changes(docker: &Docker, id: &str, password: &SecretString, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<SettingChanges, DriverError> {
-    let observed = SETTINGS_FILE.read(session(&PostgresTools::running(docker, id), password)).await?;
-    Ok(observed.plan(SETTINGS_FILE, id, desired, expected).map_err(PostgresError::from)?)
+    SETTINGS_FILE.plan(session(&PostgresTools::running(docker, id), password), desired, expected).await
 }
 
 async fn reload(docker: &Docker, id: &str, password: &SecretString) -> Result<(), DriverError> {

@@ -26,9 +26,7 @@ pub fn expiration_change(
     delete_replaced: bool,
 ) -> Result<Option<RuleChange>, StorageError> {
     const OPERATION: &str = "PutBucketLifecycleConfiguration";
-    let expiration = days
-        .map(|days| i32::try_from(days.get()).map(|count| LifecycleExpiration::builder().days(count).build()).map_err(|_| StorageError::Expiration { bucket: bucket.to_owned(), days }))
-        .transpose()?;
+    let expiration = days.map(|days| i32::try_from(days.get()).map(|count| LifecycleExpiration::builder().days(count).build()).map_err(input_error(OPERATION, bucket))).transpose()?;
     let replaced = delete_replaced.then(|| NoncurrentVersionExpiration::builder().noncurrent_days(1).build());
     let wanted = (expiration.is_some() || replaced.is_some())
         .then(|| {

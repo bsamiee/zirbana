@@ -28,6 +28,7 @@ use tokio::time::timeout;
 use zirbana::app::process::Ready;
 use zirbana::names::Name;
 use zirbana::service::ServiceKind;
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::DriverError;
 use zirbana_deployment::containers::pinned;
 use zirbana_deployment::ingress::proxies::listeners;
@@ -44,7 +45,6 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, ImageReference, Label, Project};
 use zirbana_object_storage::seaweedfs::BucketSpec;
 use zirbana_placement::catalog::{Generated, Member, REGION, Routing, instance, interface, ports, requirements};
-use zirbana_state::errors::StateFailure;
 use zirbana_state::file::update;
 use zirbana_valkey::{Server, ValkeyError};
 
@@ -275,14 +275,12 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[values(Membe
         };
         let users = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
         assert_eq!(logins_on_disk(acl_file().await?)?, users(&["default", owner, peer]));
-        let outcome = service.apply(&operations).await?;
+        let refused = service.apply(&operations).await;
         assert_matches!(
-            outcome.users.as_slice(),
-            [(name, Err(ValkeyError::Command { user, command: "ACL SETUSER", source })), (completed, Ok(()))]
-                if *name == invalid && user == invalid && *completed == owner
-                    && source.code() == Some("ERR") && source.detail() == Some("Usernames can't contain spaces or null characters")
+            refused.as_ref().err().map(|failures| failures.split_first()),
+            Some((ValkeyError::Command { user, command: "ACL SETUSER", source }, []))
+                if user == invalid && source.code() == Some("ERR") && source.detail() == Some("Usernames can't contain spaces or null characters")
         );
-        outcome.saved?;
         assert_eq!(logins_on_disk(acl_file().await?)?, users(&["default", peer]), "a refused sibling operation leaves the successful retirement on disk");
         assert!(!logged(port, owner, password).await?);
         case.grant_users(&held, &both).await?;

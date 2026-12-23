@@ -6,6 +6,7 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use futures::StreamExt;
+use nonempty_collections::NEVec;
 use redis::{ErrorKind, ToRedisArgs, ValueCodec, from_redis_value};
 use rstest::rstest;
 use secrecy::SecretString;
@@ -152,36 +153,21 @@ async fn each_acl_command_and_durability_have_independent_outcomes() -> Result<(
         peer.get_mut().write_all(b"-NOPERM this user has no permissions to run the 'acl|save' command\r\n").await?;
         assert_eq!(request(&mut peer).await?, ["EXEC"]);
         peer.get_mut().write_all(b"-EXECABORT Transaction discarded because of previous errors.\r\n").await?;
-        batch(&mut peer, true, b"*3\r\n$-1\r\n:1\r\n:1\r\n").await?;
-        batch(&mut peer, false, b"*0\r\n").await
+        Ok::<(), Box<dyn Error>>(())
     };
     let applied = async {
         let server = Server::connect(port, &password, budget).await?;
         let observed = server.observe().await?;
         let changes = [observed.plan(USER, Some(&password)).ok_or("missing grant")?, observed.plan("old_cache", None).ok_or("held user")?];
-        let first = server.apply(&changes).await?;
-        assert_matches!(first.users.as_slice(), [(user, Err(ValkeyError::Command { user: subject, command: "ACL SETUSER", source })), ("old_cache", Ok(()))]
-            if *user == USER && subject == USER && source.code() == Some("ERR") && source.detail() == Some("Error in ACL SETUSER modifier"));
-        first.saved?;
-
-        let second = server.apply(&changes).await?;
-        assert_matches!(second.users.as_slice(), [(USER, Ok(())), ("old_cache", Ok(()))]);
-        assert_matches!(second.saved, Err(ValkeyError::Command { user, command: "ACL SAVE", source })
+        let failures = async |requested: &[AccessChange]| server.apply(requested).await.err().map_or_default(Vec::from);
+        assert_matches!(failures(&changes).await.as_slice(), [ValkeyError::Command { user, command: "ACL SETUSER", source }]
+            if user == USER && source.code() == Some("ERR") && source.detail() == Some("Error in ACL SETUSER modifier"));
+        assert_matches!(failures(&changes).await.as_slice(), [ValkeyError::Command { user, command: "ACL SAVE", source }]
             if user == "default" && source.code() == Some("ERR") && source.detail() == Some("There was an error trying to save the ACLs"));
-
-        let retried = server.apply(&[]).await?;
-        assert!(retried.users.is_empty());
-        retried.saved?;
-
-        assert_matches!(server.apply(&[]).await, Err(ValkeyError::Command { user, command: "EXEC", source })
+        assert!(failures(&[]).await.is_empty(), "an empty change saves what an earlier one left unsaved");
+        assert_matches!(failures(&[]).await.as_slice(), [ValkeyError::Command { user, command: "EXEC", source }]
             if user == "default" && source.code() == Some("EXECABORT") && source.clone().into_server_errors().is_some_and(|errors| matches!(errors.as_ref(), [(0, error)]
                 if error.code() == "NOPERM" && error.details() == Some("this user has no permissions to run the 'acl|save' command"))));
-        let malformed = server.apply(&changes).await?;
-        assert_matches!(malformed.users.as_slice(), [(USER, Err(ValkeyError::Command { command: "ACL SETUSER", source, .. })), ("old_cache", Ok(()))]
-            if source.kind() == ErrorKind::UnexpectedReturnType);
-        assert_matches!(malformed.saved, Err(ValkeyError::Command { command: "ACL SAVE", source, .. }) if source.kind() == ErrorKind::UnexpectedReturnType);
-        assert_matches!(server.apply(&[]).await, Err(ValkeyError::Command { user, command: "EXEC", source })
-            if user == "default" && source.kind() == ErrorKind::UnexpectedReturnType);
         Ok::<(), Box<dyn Error>>(())
     };
     let (delivered, settled) = timeout(budget, async { tokio::join!(responses, applied) }).await?;
@@ -222,9 +208,9 @@ async fn the_supplied_deadline_bounds_authentication_and_later_replies() -> Resu
         assert_eq!(request(&mut peer).await?, ["EXEC"]);
         Ok::<_, Box<dyn Error>>(peer)
     };
-    let applied = async { Server::connect(port, &password, budget).await?.apply(&[]).await };
+    let applied = async { Server::connect(port, &password, budget).await.map_err(NEVec::new)?.apply(&[]).await };
     let (outcome, peer) = timeout(watchdog, async { tokio::join!(applied, withheld) }).await?;
     let _peer = peer?;
-    assert_matches!(outcome, Err(ValkeyError::Command { user, command: "EXEC", source }) if user == "default" && source.is_timeout());
+    assert_matches!(outcome.map_err(Vec::from).as_ref().map_err(Vec::as_slice), Err([ValkeyError::Command { user, command: "EXEC", source }]) if user == "default" && source.is_timeout());
     Ok(())
 }

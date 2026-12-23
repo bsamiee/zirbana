@@ -9,7 +9,7 @@ Each provider is a feature: `aws` (RDS), `azure` (Database for PostgreSQL Flexib
 |  [01]   | Read an offer                                                |   ●   |    ●    |       ●        |    ●     |
 |  [02]   | Read a server                                                |   ●   |    ●    |       ●        |    ●     |
 |  [03]   | List, find, create, update, delete, read its connection      |       |         |       ●        |          |
-|  [04]   | Apply a connection pool                                      |       |         |       ●        |          |
+|  [04]   | Apply and remove a connection pool                           |       |         |       ●        |          |
 
 ## Create a server
 

@@ -11,6 +11,7 @@ use sqlx::{Connection, PgConnection};
 use zirbana::names::Name;
 use zirbana::resource::postgres::Extension;
 use zirbana::service::ServiceKind;
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::RecordError;
 use zirbana_deployment::containers::pinned;
 use zirbana_deployment::ingress::proxies::listeners;
@@ -27,7 +28,6 @@ use zirbana_placement::catalog::postgres::installation::Installation;
 use zirbana_placement::catalog::postgres::{POOLER_PORT, PORT};
 use zirbana_placement::catalog::{Generated, Member, requirements};
 use zirbana_postgres::Endpoints;
-use zirbana_state::errors::StateFailure;
 use zirbana_state::file::update;
 
 use crate::support::cleanup::Cleanup;

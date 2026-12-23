@@ -1,19 +1,14 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use backon::{BackoffBuilder, ExponentialBuilder};
+use backon::{ExponentialBuilder, Retryable};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
-use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::errors::PostgresError;
 use crate::tools::{ToolSession, Tools, decode};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const RESTART_ONLY: &[&str] = &["session_preload_libraries", "local_preload_libraries", "pg_net.database_name", "pg_net.username"];
 
 const RELOAD: &str = "
 DO $reload$
@@ -32,50 +27,12 @@ FROM pg_file_settings WHERE sourcefile = current_setting('config_file') AND name
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-pub enum SettingsError {
-    #[error("cluster {found} differs from recorded cluster {expected} for PostgreSQL server `{server}`")]
-    ClusterMismatch { server: String, expected: u64, found: u64 },
-    #[error("postgresql.auto.conf on `{server}` overrides {}", settings.iter().format(", "))]
-    Overridden { server: String, settings: NEVec<String> },
-    #[error("PostgreSQL server `{server}` cannot configure {}", settings.iter().format(", "))]
-    Unavailable { server: String, settings: NEVec<String> },
-    #[error("PostgreSQL did not load its configuration file within {0:?}")]
-    NotLoaded(Duration),
-    #[error("could not decode the settings PostgreSQL reported")]
-    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsFile<'file> {
     pub revision_setting: &'file str,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ServerSettings {
-    system: u64,
-    declared: BTreeMap<String, String>,
-    contexts: BTreeMap<String, SettingContext>,
-    overrides: BTreeSet<String>,
-    pending: BTreeSet<String>,
-    loaded: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum SettingContext {
-    Internal,
-    Postmaster,
-    Sighup,
-    SuperuserBackend,
-    Backend,
-    Superuser,
-    User,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SettingChanges {
     pub reload: BTreeSet<String>,
     pub restart: BTreeSet<String>,
@@ -97,63 +54,38 @@ impl SettingsFile<'_> {
         format!("{body}{} = '{revision}'\n", self.revision_setting).into_bytes()
     }
 
-    fn statement(&self, sql: &str) -> String { sql.replace(":'revision'", &format!("'{}'", self.revision_setting.replace('\'', "''"))) }
-
-    pub async fn observe(&self, connection: &mut PgConnection) -> Result<ServerSettings, sqlx::Error> {
-        sqlx::query_scalar::<_, Json<ServerSettings>>(AssertSqlSafe(self.statement(include_str!("configuration.sql")))).fetch_one(connection).await.map(|Json(settings)| settings)
+    pub async fn plan<T: Tools>(&self, session: ToolSession<'_, T>, desired: &BTreeMap<String, String>, system: Option<u64>) -> Result<SettingChanges, T::Failure> {
+        #[derive(Deserialize)]
+        struct Answer {
+            system: u64,
+            overridden: Vec<String>,
+            unavailable: Vec<String>,
+            #[serde(flatten)]
+            changes: SettingChanges,
+        }
+        let answer = self.query(session, include_str!("configuration.sql"), &["-v", &format!("desired={}", serde_json::json!(desired))]).await?;
+        let Answer { system: found, overridden, unavailable, changes } = decode(&answer).map_err(|source| PostgresError::Decode { tool: "psql", source })?;
+        let refusals = [
+            system.filter(|expected| *expected != found).map(|expected| format!("is cluster {found} in place of the recorded cluster {expected}")),
+            (!overridden.is_empty()).then(|| format!("overrides {} in postgresql.auto.conf", overridden.iter().format(", "))),
+            (!unavailable.is_empty()).then(|| format!("cannot configure {}", unavailable.iter().format(", "))),
+        ];
+        let refusal = refusals.into_iter().flatten().join(", ");
+        refusal.is_empty().then_some(changes).ok_or_else(|| PostgresError::refused("server", refusal).into())
     }
 
-    pub async fn read<T: Tools>(&self, session: ToolSession<'_, T>) -> Result<ServerSettings, T::Failure> {
-        let answer = session.psql(self.statement(include_str!("configuration.sql")).as_bytes(), &[]).await?;
-        ServerSettings::decode(&answer).map_err(|error| PostgresError::from(error).into())
+    async fn query<T: Tools>(&self, session: ToolSession<'_, T>, sql: &str, options: &[&str]) -> Result<Vec<u8>, T::Failure> {
+        let revision = format!("revision={}", self.revision_setting);
+        session.psql(sql.as_bytes(), &[&["-v", &revision], options].concat()).await
     }
 
-    pub async fn is_loaded<T: Tools>(&self, session: ToolSession<'_, T>) -> Result<bool, T::Failure> { Ok(session.psql(self.statement(LOADED).as_bytes(), &[]).await?.trim_ascii() == b"t") }
+    pub async fn is_loaded<T: Tools>(&self, session: ToolSession<'_, T>) -> Result<bool, T::Failure> { Ok(self.query(session, LOADED, &[]).await?.trim_ascii() == b"t") }
 
     pub async fn reload<T: Tools>(&self, session: ToolSession<'_, T>, within: Duration) -> Result<(), T::Failure> {
         session.psql(RELOAD.as_bytes(), &[]).await?;
-        let mut delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times().build();
-        let loaded = tokio::time::timeout(within, async {
-            while !self.is_loaded(session).await? {
-                tokio::time::sleep(delays.next().unwrap_or(within)).await;
-            }
-            Ok(())
-        });
-        loaded.await.unwrap_or_else(|_| Err(PostgresError::from(SettingsError::NotLoaded(within)).into()))
-    }
-}
-
-impl ServerSettings {
-    pub fn decode(answer: &[u8]) -> Result<Self, SettingsError> { Ok(decode(answer)?) }
-
-    pub fn plan(self, file: SettingsFile<'_>, server: &str, desired: &BTreeMap<String, String>, expected: Option<u64>) -> Result<SettingChanges, SettingsError> {
-        let Self { system, declared, contexts, overrides, mut pending, loaded } = self;
-        match expected {
-            Some(expected) if expected != system => return Err(SettingsError::ClusterMismatch { server: server.to_owned(), expected, found: system }),
-            _ => (),
-        }
-        let replaced = overrides.into_iter().filter(|name| name == file.revision_setting || desired.contains_key(name)).collect();
-        NEVec::try_from_vec(replaced).map_or(Ok(()), |settings| Err(SettingsError::Overridden { server: server.to_owned(), settings }))?;
-        let changed = desired.keys().merge(declared.keys()).dedup().filter(|key| declared.get(*key) != desired.get(*key));
-        let unsupported = changed
-            .clone()
-            .filter(|name| match contexts.get(*name) {
-                Some(SettingContext::Internal | SettingContext::Unknown) => desired.contains_key(*name),
-                None => desired.contains_key(*name) && !name.contains('.'),
-                Some(_) => false,
-            })
-            .cloned()
-            .collect();
-        NEVec::try_from_vec(unsupported).map_or(Ok(()), |settings| Err(SettingsError::Unavailable { server: server.to_owned(), settings }))?;
-        let (reload, mut restart): (BTreeSet<_>, _) = changed.cloned().partition(|name| {
-            let reloadable = match contexts.get(name) {
-                Some(context) => *context != SettingContext::Postmaster,
-                None => name.contains('.'),
-            };
-            reloadable && !RESTART_ONLY.contains(&name.as_str())
-        });
-        let reconnect = reload.iter().filter(|name| matches!(contexts.get(*name), Some(SettingContext::Backend | SettingContext::SuperuserBackend))).cloned().collect();
-        pending.append(&mut restart);
-        Ok(SettingChanges { reload, restart: pending, reconnect, loaded })
+        let loaded = async || self.is_loaded(session).await.map_err(Some)?.then_some(()).ok_or(None);
+        let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times();
+        let settled = tokio::time::timeout(within, loaded.retry(delays).when(Option::is_none)).await;
+        settled.unwrap_or(Err(None)).map_err(|failure| failure.unwrap_or_else(|| PostgresError::NotLoaded(within).into()))
     }
 }

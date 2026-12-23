@@ -36,7 +36,7 @@ impl ObjectStorage {
         let mut objects = Vec::new();
         while let Some(page) = pages.try_next().await.map_err(read_error(OPERATION, prefix))? {
             let continues = page.is_truncated() != Some(true) || page.next_continuation_token().is_some_and(|token| !token.is_empty());
-            continues.then_some(()).ok_or_else(|| StorageError::Incomplete { request: Request::new(OPERATION, prefix), field: "NextContinuationToken" })?;
+            continues.ok_or_else(|| StorageError::unreadable(OPERATION, prefix, "a truncated page with no `NextContinuationToken`"))?;
             objects.extend(page.contents.into_iter().flatten());
         }
         Ok(objects)
@@ -51,15 +51,15 @@ impl ObjectStorage {
     }
 
     pub async fn delete_objects(&self, bucket: &str, objects: &[ObjectVersion], concurrency: NonZero<usize>) -> Vec<StorageError> {
-        if self.capabilities().batch_delete.is_supported() {
-            let batches = stream::iter(objects.chunks(DELETE_LIMIT)).map(async |batch| self.delete_batch(bucket, batch).await.unwrap_or_else(|error| vec![error]));
-            batches.buffered(concurrency.get()).flat_map(stream::iter).collect().await
-        } else {
-            let deletions = stream::iter(objects).map(async |ObjectVersion { key, version }| {
-                self.s3.delete_object().bucket(bucket).key(key).set_version_id(version.clone()).send().await.map_err(write_error("DeleteObject", key)).err()
-            });
-            deletions.buffered(concurrency.get()).filter_map(core::future::ready).collect().await
-        }
+        let batches = stream::iter(objects.chunks(DELETE_LIMIT)).map(async |batch| match self.delete_batch(bucket, batch).await {
+            Err(error) if error.is_unsupported() => stream::iter(batch).filter_map(|object| self.delete_object(bucket, object)).collect().await,
+            outcome => outcome.unwrap_or_else(|error| vec![error]),
+        });
+        batches.buffered(concurrency.get()).flat_map(stream::iter).collect().await
+    }
+
+    async fn delete_object(&self, bucket: &str, ObjectVersion { key, version }: &ObjectVersion) -> Option<StorageError> {
+        self.s3.delete_object().bucket(bucket).key(key).set_version_id(version.clone()).send().await.map_err(write_error("DeleteObject", key)).err()
     }
 
     async fn delete_batch(&self, bucket: &str, objects: &[ObjectVersion]) -> Result<Vec<StorageError>, StorageError> {

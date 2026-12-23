@@ -49,6 +49,7 @@ petgraph = { workspace = true, features = ["std"] }
 opentelemetry.workspace = true
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
+procfs-core.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 russh.workspace = true

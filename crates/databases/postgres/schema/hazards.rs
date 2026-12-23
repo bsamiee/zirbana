@@ -7,8 +7,9 @@ use super::dependencies::{Dependency, ObjectKind};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
+#[display(rename_all = "kebab-case")]
 pub enum HazardKind {
     DropSchema,
     DropTable,
@@ -17,25 +18,6 @@ pub enum HazardKind {
     DropType,
     AlterColumnType,
     RestartSequence,
-}
-
-impl HazardKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DropSchema => "drop-schema",
-            Self::DropTable => "drop-table",
-            Self::DropColumn => "drop-column",
-            Self::DropSequence => "drop-sequence",
-            Self::DropType => "drop-type",
-            Self::AlterColumnType => "alter-column-type",
-            Self::RestartSequence => "restart-sequence",
-        }
-    }
-}
-
-impl core::fmt::Display for HazardKind {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { f.write_str(self.as_str()) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]

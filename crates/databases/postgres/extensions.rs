@@ -1,29 +1,24 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Serialize;
-use sqlx::{Connection, PgConnection};
-use validated::Validated;
+use sqlx::types::Json;
+use sqlx::{Connection, FromRow, PgConnection};
 
-use self::catalog::{CONTROL_PATH, Catalog, ExtensionCatalogs, control_path, installed};
 use crate::connection::{execute_formatted, existing_databases};
 use crate::errors::PostgresError;
 use crate::server::Server;
 
-// --- [MODULES] -------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) mod catalog;
+pub(crate) const PATHS: [&str; 2] = ["extension_control_path", "dynamic_library_path"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Extension {
-    pub name: String,
-    pub version: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
 pub struct ExtensionChange {
     pub name: String,
     pub installed: Option<String>,
@@ -31,21 +26,10 @@ pub struct ExtensionChange {
     pub dependency: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ExtensionRequest<'request> {
-    pub extensions: &'request BTreeSet<Extension>,
+    pub extensions: &'request BTreeMap<String, Option<String>>,
     pub settings: &'request BTreeMap<String, String>,
-}
-
-impl ExtensionRequest<'_> {
-    pub(crate) fn path(self) -> Option<String> { self.settings.iter().find(|(name, _)| name.eq_ignore_ascii_case(CONTROL_PATH)).map(|(_, path)| path.clone()) }
-}
-
-struct NewDatabaseSource {
-    inherited: BTreeMap<String, String>,
-    has_baseline: bool,
-    session: String,
-    role_path: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -54,115 +38,82 @@ struct NewDatabaseSource {
 
 impl Server<'_> {
     pub async fn extension_changes(&self, requested: &BTreeMap<&str, ExtensionRequest<'_>>) -> Result<BTreeMap<String, Vec<ExtensionChange>>, NEVec<PostgresError>> {
-        let wanted = requested.iter().filter(|(_, request)| !request.extensions.is_empty()).map(|(&name, &request)| (name, request)).collect::<Vec<_>>();
+        let wanted = requested.iter().filter(|(_, request)| !request.extensions.is_empty()).collect::<Vec<_>>();
         if wanted.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let (existing, catalogs) = self
-            .endpoints
-            .with_session(self.endpoints.database, async |connection| {
-                let names = wanted.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-                let existing = existing_databases(&mut *connection, &names).await?;
-                let catalogs = ExtensionCatalogs::read(&mut *connection).await?;
-                Ok((existing, catalogs))
-            })
-            .await?;
-        let (live, fresh): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|(name, _)| existing.contains(*name));
-        let installed = stream::iter(live)
-            .map(async |(name, request)| {
-                let changes = self.endpoints.with_session(name, async |connection| catalogs.installed_changes(connection, name, request).await).await;
-                changes.map(|changes| (name.to_owned(), changes))
+        let names = wanted.iter().map(|(name, _)| **name).collect::<Vec<_>>();
+        let existing = self.endpoints.with_session(self.endpoints.database, async |connection| Ok(existing_databases(connection, &names).await?)).await?;
+        let installed = stream::iter(wanted)
+            .map(async |(&name, &ExtensionRequest { extensions, settings })| {
+                let held = OptionFuture::from(existing.contains(name).then(|| self.endpoints.with_session(name, async |connection| Ok(installed(connection).await?)))).await.transpose()?;
+                Ok::<_, PostgresError>((name, extensions, paths(settings), held.unwrap_or_default()))
             })
             .buffered(self.concurrency.get())
             .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Validated<BTreeMap<_, _>, _>>();
-        let proposed = self.changes_for_new_databases(&catalogs, fresh).await;
-        installed.map2(proposed, |present, missing| present.into_iter().chain(missing).filter(|(_, changes)| !changes.is_empty()).collect()).ok()
-    }
-
-    pub(crate) async fn changes_for_new_databases(
-        &self,
-        catalogs: &ExtensionCatalogs,
-        requested: Vec<(&str, ExtensionRequest<'_>)>,
-    ) -> Validated<BTreeMap<String, Vec<ExtensionChange>>, PostgresError> {
-        if requested.is_empty() {
-            return Validated::Good(BTreeMap::new());
-        }
-        let source = match self.new_database_source().await {
-            Ok(Some(source)) => source,
-            Ok(None) => return Validated::Good(BTreeMap::new()),
-            Err(error) => return Validated::fail(error),
-        };
-        let NewDatabaseSource { session, inherited, has_baseline, role_path } = source;
-        let proposed = self.endpoints.with_session(&session, async |connection| {
-            let (_, current) = control_path(connection).await?;
-            let mut outcomes = Vec::with_capacity(requested.len());
-            for (name, request) in requested {
-                let declared = request.path();
-                let path = role_path.as_deref().or(declared.as_deref());
-                if has_baseline || path.is_some() {
-                    outcomes.push(catalogs.changes(&mut *connection, name, request.extensions, &inherited, &current, path).await.map(|changes| (name.to_owned(), changes)));
-                }
+            .await;
+        let changes = self.endpoints.with_session(self.endpoints.database, async |connection| {
+            let mut outcomes = Vec::with_capacity(installed.len());
+            for database in installed {
+                outcomes.push(match database {
+                    Ok((name, extensions, paths, held)) => changes(&mut *connection, name, extensions, &paths, &held).await.map(|changes| (name.to_owned(), changes)),
+                    Err(error) => Err(error),
+                });
             }
             Ok(outcomes)
         });
-        match proposed.await {
-            Ok(outcomes) => outcomes.into_iter().collect(),
-            Err(error) => Validated::fail(error),
-        }
+        let (changes, failures): (_, Vec<_>) = changes.await?.into_iter().partition_result();
+        NEVec::try_from_vec(failures).map_or(Ok(changes), Err)
     }
+}
 
-    async fn new_database_source(&self) -> Result<Option<NewDatabaseSource>, PostgresError> {
-        const TEMPLATE: &str = "template1";
-        let (accepting, role_path, regular): (Option<bool>, Option<String>, Option<String>) = self
-            .endpoints
-            .with_session(self.endpoints.database, async |connection| {
-                let source = sqlx::query_as(
-                    "WITH account AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user),
-                          paths AS (SELECT s.setdatabase, s.setrole, substring(config FROM strpos(config, '=') + 1) AS path
-                                    FROM pg_catalog.pg_db_role_setting s CROSS JOIN LATERAL unnest(s.setconfig) AS configs(config)
-                                    WHERE pg_catalog.split_part(config, '=', 1) = $1)
-                     SELECT (SELECT datallowconn FROM pg_catalog.pg_database WHERE datname = $2),
-                            (SELECT path FROM paths p JOIN account a ON p.setrole = a.oid WHERE p.setdatabase = 0),
-                            (SELECT d.datname::text FROM pg_catalog.pg_database d WHERE d.datallowconn AND NOT EXISTS (
-                               SELECT FROM paths p WHERE p.setdatabase = d.oid AND p.setrole IN (0, (SELECT oid FROM account))
-                             ) ORDER BY (d.datname = current_database()) DESC, d.datname LIMIT 1)",
-                )
-                .bind(CONTROL_PATH)
-                .bind(TEMPLATE)
-                .fetch_one(connection);
-                Ok(source.await?)
-            })
-            .await?;
-        if accepting == Some(false) {
-            return Ok(None);
-        }
-        let inherited = self.endpoints.with_session(TEMPLATE, async |connection| Ok(installed(connection).await?)).await?;
-        Ok(Some(NewDatabaseSource { inherited, has_baseline: regular.is_some(), session: regular.unwrap_or_else(|| self.endpoints.database.to_owned()), role_path }))
+fn paths(settings: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).filter(|(name, _)| PATHS.contains(&name.as_str())).collect()
+}
+
+async fn installed(connection: &mut PgConnection) -> Result<BTreeMap<String, String>, sqlx::Error> {
+    sqlx::query_as("SELECT extname::text, extversion FROM pg_catalog.pg_extension").fetch_all(connection).await.map(|rows| rows.into_iter().collect())
+}
+
+async fn changes(
+    connection: &mut PgConnection,
+    database: &str,
+    requested: &BTreeMap<String, Option<String>>,
+    paths: &BTreeMap<String, String>,
+    held: &BTreeMap<String, String>,
+) -> Result<Vec<ExtensionChange>, PostgresError> {
+    #[derive(FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        change: ExtensionChange,
+        refusal: Option<String>,
     }
+    let mut transaction = connection.begin().await?;
+    select_paths(&mut transaction, paths).await?;
+    let rows = sqlx::query_as::<_, Row>(include_str!("extensions.sql")).bind(Json(requested)).bind(Json(held)).fetch_all(&mut *transaction).await?;
+    transaction.rollback().await?;
+    let (changes, refused): (Vec<_>, Vec<_>) =
+        rows.into_iter().map(|Row { change, refusal }| refusal.map_or(Ok(change.clone()), |reason| Err(format!("extension {} {reason}", change.name)))).partition_result();
+    refused.is_empty().then_some(changes).ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), refused.iter().format(", ")))
+}
+
+async fn select_paths(connection: &mut PgConnection, paths: &BTreeMap<String, String>) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_catalog.set_config(key, value, true) FROM jsonb_each_text($1) WHERE pg_catalog.current_setting(key) <> value").bind(Json(paths)).execute(connection).await.map(drop)
 }
 
 // --- [EXECUTION]
 
-pub(crate) async fn apply(connection: &mut PgConnection, database: &str, requested: &BTreeSet<Extension>) -> Result<(), PostgresError> {
+pub(crate) async fn apply(connection: &mut PgConnection, database: &str, requested: &BTreeMap<String, Option<String>>, paths: &BTreeMap<String, String>) -> Result<(), PostgresError> {
     let mut transaction = connection.begin().await?;
-    let catalog = Catalog::read(&mut transaction).await?;
     let held = installed(&mut transaction).await?;
-    for change in catalog.changes(&mut transaction, database, requested, &held).await? {
-        install(&mut transaction, &change).await?;
+    let changes = changes(&mut transaction, database, requested, paths, &held).await?;
+    select_paths(&mut transaction, paths).await?;
+    for ExtensionChange { name, installed, version, .. } in changes {
+        let statement = match installed {
+            None => "SELECT pg_catalog.format('CREATE EXTENSION %I VERSION %L', $1::text, $2::text)",
+            Some(_) => "SELECT pg_catalog.format('ALTER EXTENSION %I UPDATE TO %L', $1::text, $2::text)",
+        };
+        execute_formatted(&mut transaction, sqlx::query_scalar(statement).bind(name).bind(version)).await?;
     }
     Ok(transaction.commit().await?)
-}
-
-async fn install(connection: &mut PgConnection, change: &ExtensionChange) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar(
-        "SELECT CASE WHEN e.oid IS NULL THEN pg_catalog.format('CREATE EXTENSION %I VERSION %L CASCADE', $1::text, $2::text)
-                     ELSE pg_catalog.format('ALTER EXTENSION %I UPDATE TO %L', $1::text, $2::text) END
-         FROM (VALUES (1)) present(slot)
-         LEFT JOIN pg_catalog.pg_extension e ON e.extname::text = $1
-         WHERE e.extversion IS DISTINCT FROM $2",
-    );
-    execute_formatted(connection, statement.bind(&change.name).bind(&change.version)).await
 }

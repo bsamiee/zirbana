@@ -16,7 +16,6 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::catalog::postgres::PORT;
 use zirbana_postgres::backup::{self, DIRECTORY, Snapshot};
-use zirbana_postgres::configuration::SettingsError;
 use zirbana_postgres::{Endpoints, PostgresError};
 use zirbana_ssh::forwarding::Forward;
 
@@ -67,8 +66,10 @@ pub(crate) async fn capture(
         let name = database.name.as_str();
         let session = helper.administrator("127.0.0.1", name, administrator);
         let captured = Snapshot::hold(Endpoints { server: port, password: administrator, .. }, name, async |snapshot| {
-            let mismatch = || SettingsError::ClusterMismatch { server: database.instance.to_string(), expected, found: snapshot.system };
-            (snapshot.system == expected).then_some(()).ok_or_else(|| PostgresError::from(mismatch()))?;
+            (snapshot.system == expected).ok_or_else(|| PostgresError::Refused {
+                subject: format!("server `{}`", database.instance),
+                reason: format!("is cluster {} in place of the recorded cluster {expected}", snapshot.system),
+            })?;
             snapshot.dump(session).await?;
             Ok::<_, DriverError>(snapshot.captured)
         })

@@ -5,21 +5,29 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
 
-use super::{Pool, PoolSpec};
-use crate::servers::Role;
-use crate::servers::digitalocean::{Access, Servers, refused};
+use super::{Access, Servers, refused};
+use crate::servers::{Endpoint, Role};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct ConnectionPools {
-    pub servers: Servers,
+#[derive(Debug, Clone, Copy)]
+pub struct PoolSpec<'input> {
+    pub database: &'input str,
+    pub user: &'input str,
+    pub size: NonZero<u32>,
+    pub private: bool,
 }
 
-impl ConnectionPools {
-    pub async fn apply(&self, server: &str, request: Uuid, spec: &PoolSpec<'_>) -> Result<Pool, ProviderError> {
-        let client = &self.servers.client;
-        let cluster = self.servers.owned(server, request).await?.ok_or_else(|| refused(server, "the recorded cluster is absent"))?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pool {
+    pub endpoint: Endpoint,
+    pub database: String,
+}
+
+impl Servers {
+    pub async fn apply_pool(&self, server: &str, request: Uuid, spec: &PoolSpec<'_>) -> Result<Pool, ProviderError> {
+        let client = &self.client;
+        let cluster = self.owned(server, request).await?.ok_or_else(|| refused(server, "the recorded cluster is absent"))?;
         cluster.has_pools().ok_or_else(|| refused(server, "connection pools require a PostgreSQL cluster"))?;
         let name = pool_name(request, spec.database, spec.user);
         let settings = Settings { mode: "transaction", db: spec.database, user: spec.user, size: spec.size };
@@ -44,10 +52,10 @@ impl ConnectionPools {
             .ok_or_else(|| refused(server, "the pool has no connection on the selected network"))
     }
 
-    pub async fn remove(&self, server: &str, request: Uuid, database: &str, user: &str) -> Result<(), ProviderError> {
-        match self.servers.owned(server, request).await? {
+    pub async fn remove_pool(&self, server: &str, request: Uuid, database: &str, user: &str) -> Result<(), ProviderError> {
+        match self.owned(server, request).await? {
             None => Ok(()),
-            Some(_) => self.servers.client.delete(["databases", server, "pools", &pool_name(request, database, user)]).await,
+            Some(_) => self.client.delete(["databases", server, "pools", &pool_name(request, database, user)]).await,
         }
     }
 }

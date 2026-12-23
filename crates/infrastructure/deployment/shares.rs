@@ -11,11 +11,12 @@ use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use procfs_core::FromBufRead;
+use procfs_core::process::{LimitValue, Limits};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use strum::VariantArray;
-use validated::Validated;
 use zirbana::app::process::Ready;
 use zirbana::errors::{Site, Subject};
 use zirbana::names::Name;
@@ -27,7 +28,6 @@ use zirbana_placement::catalog::postgres::{EngineRole, POOLER, POOLER_PORT, PORT
 use zirbana_placement::catalog::{Generated, Member, ports};
 use zirbana_postgres::databases::{ApplyError, ChangeTarget, DatabaseChange, DatabaseRefusal, ServerPlan, ServerSpec};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::schema::definition::MisplacedFile;
 use zirbana_postgres::schema::hazards::{HazardKind, SchemaPlan};
 use zirbana_postgres::schema::{self, Comparison, InterruptedApply, PlanRequest};
 use zirbana_postgres::server::LiveState;
@@ -186,20 +186,21 @@ esac
 done
 printf '%s\n' 'PgBouncer is not running' >&2
 exit 1"#;
-    let (limits, process, free) = tokio::join!(
-        read_file(docker, &pooler, LIMITS),
+    let (process, free_bytes) = tokio::join!(
         docker.output(&pooler, ExecConfig { cmd: Some(["sh", "-c", command].map(str::to_owned).into()), ..ExecConfig::default() }),
         postgres_space(docker, &target),
     );
-    let open_files = process.map_err(DriverError::from).and_then(|limits| pgbouncer::open_file_limit(&limits).map_err(DriverError::from));
-    let (limits, open_files) = Validated::from(limits.map_err(DriverError::from)).map2(Validated::from(open_files), |limits, open_files| (limits, open_files)).ok()?;
+    let limits = Limits::from_buf_read(process.map_err(DriverError::from)?.as_slice()).map_err(|error| DriverError::from(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+    let open_files = match limits.max_open_files.soft_limit {
+        LimitValue::Value(limit) => limit,
+        LimitValue::Unlimited => u64::MAX,
+    };
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let logins = queues::logins(desired);
     let recorded = recorded_roles(desired, record);
-    let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded };
-    let observed = server.observe(&spec, &credentials(record), Some(open_files), free).await.map_err(raised)?;
-    let active = pgbouncer::active_limits(postgres_port(record, instance, POOLER_PORT)?, server.endpoints.password, limits.as_deref()).await.map_err(DriverError::from)?;
-    let mut planned = spec.plan(&observed, active, bound).map_err(|refusals| DriverError::from(refused(&refusals, instance, desired)))?;
+    let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded, open_files: Some(open_files), free_bytes };
+    let observed = server.observe(&spec, &credentials(record)).await.map_err(raised)?;
+    let mut planned = spec.plan(&observed, bound).map_err(|refusals| DriverError::from(refused(&refusals, instance, desired)))?;
     let changing = planned
         .changes
         .iter()
@@ -207,7 +208,6 @@ exit 1"#;
             DatabaseChange::GrantPrivileges { database, .. }
             | DatabaseChange::AlterOwner { database, .. }
             | DatabaseChange::UpdateExtensions { database, .. }
-            | DatabaseChange::SetExtensionPath { database, .. }
             | DatabaseChange::Configure { database, .. } => Some(database.clone()),
             _ => None,
         })
@@ -254,13 +254,7 @@ pub(crate) fn refused(refusals: &NEVec<DatabaseRefusal>, instance: &Name, desire
         let (database, field, reason) = match refusal {
             DatabaseRefusal::Connections { database, available } => (database, "limits", format!("`{instance}` leaves {available} connections to every replica of it")),
             DatabaseRefusal::SchemaManagement { database } => (database, "structure", "the database already took another folder".to_owned()),
-            DatabaseRefusal::SchemaFile { database, path, problem } => {
-                let problem = match problem {
-                    MisplacedFile::Nested => "is inside a subfolder",
-                    MisplacedFile::ExtensionCase => "writes `.sql` in another case",
-                };
-                (database, "structure", format!("`{}` {problem}, which its folder's transaction never runs", path.display()))
-            }
+            DatabaseRefusal::SchemaFile { database, path } => (database, "structure", format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())),
         };
         let owner = desired.iter().find(|request| request.spelling == database).map(|request| Subject::Owner(request.owner.clone()));
         Site::from(owner.unwrap_or_else(|| Subject::Thing { kind: Kind::Instance, name: instance.clone() })).keys(&["postgres", field]).refuse(reason)
@@ -344,9 +338,8 @@ pub(crate) async fn reconcile(
         SharePlan::Databases(plan) => reconcile_databases(docker, project, instance, record, plan, bound).await,
         SharePlan::Users(users) => {
             let connection = input.valkey().await?;
-            let outcome = connection.apply(users).await.map_err(DriverError::from)?;
-            let errors = outcome.users.into_iter().map(|(_, result)| result).chain([outcome.saved]).filter_map(Result::err);
-            Ok((BTreeSet::new(), errors.map(DriverError::from).collect()))
+            connection.apply(users).await.map_err(raised)?;
+            Ok((BTreeSet::new(), Vec::new()))
         }
         SharePlan::Buckets(buckets) => {
             let server = object_server(&input)?;
@@ -427,10 +420,10 @@ pub(crate) async fn reconcile_databases(
         .buffered(bound.get())
         .collect::<Vec<_>>()
         .await;
-    let pool = OptionFuture::from(pooler_limits.as_ref().map(async |file| {
+    let pool = OptionFuture::from(pooler_limits.as_ref().map(async |limits| {
         let pooler = container(project, instance, Some(POOLER))?;
-        write_file(docker, &pooler, LIMITS, crate::services::definitions::postgres::USER, file).await?;
-        Ok(pgbouncer::reload(input.port(POOLER_PORT)?, server.endpoints.password, file).await?)
+        write_file(docker, &pooler, LIMITS, crate::services::definitions::postgres::USER, limits.to_string().as_bytes()).await?;
+        Ok(pgbouncer::reload(input.port(POOLER_PORT)?, server.endpoints.password, limits).await?)
     }))
     .await;
     let created = applied
@@ -442,7 +435,7 @@ pub(crate) async fn reconcile_databases(
         })
         .collect();
     let failures = applied.into_values().filter_map(|outcome| match outcome.failure {
-        Some(ApplyError::Failed { error, .. }) => Some(DriverError::from(error)),
+        Some(ApplyError::Failed(error)) => Some(DriverError::from(error)),
         Some(ApplyError::Blocked { .. }) | None => None,
     });
     let errors = failures.chain(queued).chain(outcomes.into_iter().chain(pool).filter_map(Result::err)).collect();

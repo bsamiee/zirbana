@@ -1,12 +1,8 @@
 use core::error::Error;
 use core::fmt;
-use core::num::NonZero;
-use std::error::Report;
 
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use http::StatusCode;
-use itertools::Itertools;
-use nonempty_collections::NEVec;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,24 +15,16 @@ pub struct Request {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
-    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Independent(NEVec<Self>),
     #[error("{request} failed{}", fmt::from_fn(|out| code.iter().try_for_each(|code| write!(out, " with {code}"))))]
     Rejected { request: Request, status: Option<StatusCode>, code: Option<String>, source: Box<dyn Error + Send + Sync> },
     #[error("{request} has no confirmed outcome")]
     Unconfirmed { request: Request, status: Option<StatusCode>, code: Option<String>, source: Box<dyn Error + Send + Sync> },
     #[error("could not construct {request}")]
     Input { request: Request, source: Box<dyn Error + Send + Sync> },
-    #[error("{request} answered no `{field}`")]
-    Incomplete { request: Request, field: &'static str },
-    #[error("{request} answered unreadable JSON")]
-    Decode { request: Request, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("could not read the answer to {request}")]
+    Unreadable { request: Request, source: Box<dyn Error + Send + Sync> },
     #[error("cannot use `{subject}`: {reason}")]
-    Configuration { subject: String, reason: &'static str },
-    #[error("no store can represent the expiry of bucket `{bucket}` after {days} days")]
-    Expiration { bucket: String, days: NonZero<u32> },
-    #[error("bucket `{bucket}` has a separate anonymous-access policy")]
-    PublicPolicy { bucket: String },
+    Refused { subject: String, reason: &'static str },
 }
 
 impl Request {
@@ -44,11 +32,18 @@ impl Request {
 }
 
 impl StorageError {
+    pub(crate) fn unreadable(operation: &'static str, subject: &str, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self::Unreadable { request: Request::new(operation, subject), source: source.into() }
+    }
+
+    pub(crate) fn is_unsupported(&self) -> bool {
+        matches!(self.status(), Some(StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED)) || matches!(self.code(), Some("NotImplemented" | "MethodNotAllowed"))
+    }
+
     #[must_use]
-    pub fn status(&self) -> Option<StatusCode> {
+    pub const fn status(&self) -> Option<StatusCode> {
         match self {
             Self::Rejected { status, .. } | Self::Unconfirmed { status, .. } => *status,
-            Self::Independent(failures) => failures.first().status(),
             _ => None,
         }
     }

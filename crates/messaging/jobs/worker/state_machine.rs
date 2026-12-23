@@ -295,8 +295,7 @@ impl WorkerState {
                 commands.push(Command::Respond { reply, result });
             }
             Input::Changed => {
-                self.next_lease = Some(self.now);
-                self.in_flight.lease = self.in_flight.lease.map(|(asked, _)| (asked, true));
+                self.lease_again();
             }
             Input::StoreResponded { request, result } => self.answered(request, result, commands),
             Input::ShutdownRequested(shutdown) => {
@@ -430,6 +429,11 @@ impl WorkerState {
         Some(Request::EnqueueScheduled { slot, first: self.missed == MissedTimes::All && last.is_none() })
     }
 
+    fn lease_again(&mut self) {
+        self.next_lease = Some(self.now);
+        self.in_flight.lease = self.in_flight.lease.map(|(asked, _)| (asked, true));
+    }
+
     fn acquisition(&mut self) -> Option<Request> {
         let free = self.poll?.saturating_sub(u16::try_from(self.buffered.len()).unwrap_or(u16::MAX));
         let count = NonZero::new(free).filter(|_| self.next_lease.is_some_and(|at| at <= self.now))?;
@@ -472,7 +476,7 @@ impl WorkerState {
                 }
             }),
             Ok(Response::Settled(statuses)) => {
-                self.next_lease = Some(self.now);
+                self.lease_again();
                 statuses.into_iter().for_each(|(Settlement { lease, .. }, status)| {
                     let Some(settlement) = sent.remove(&lease.delivery) else { return };
                     match status {
@@ -487,7 +491,7 @@ impl WorkerState {
                 });
             }
             Ok(Response::Scheduled { last }) => {
-                self.next_lease = Some(self.now);
+                self.lease_again();
                 self.schedule.iter_mut().for_each(|(_, known)| *known = Some(last).max(*known));
             }
             Err(failure) => {

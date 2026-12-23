@@ -15,7 +15,7 @@ impl Accounts {
             Form::AwsObjectStorage(spec) => ObjectStorage::aws(&accounts.aws(&spec.region, form).await?),
             Form::DigitaloceanSpaces(spec) => {
                 let [id, secret] = accounts.keys(SPACES, form)?;
-                ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })?
+                ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })
             }
             Form::CloudflareR2 => accounts.r2(form)?,
             Form::AwsRds(_) | Form::AzurePostgres(_) | Form::GoogleCloudSql(_) | Form::DigitaloceanPostgres(_) | Form::DopplerProject => return Ok(None),
@@ -43,6 +43,6 @@ impl Accounts {
 
     fn r2(&self, target: impl core::fmt::Display) -> Result<ObjectStorage, DeploymentError> {
         let [id, secret, endpoint] = self.keys(R2, target)?;
-        Ok(ObjectStorage::cloudflare(endpoint, AccessKey { id, secret, session_token: self.value(R2_SESSION_TOKEN) })?)
+        Ok(ObjectStorage::cloudflare(endpoint, AccessKey { id, secret, session_token: self.value(R2_SESSION_TOKEN) }))
     }
 }

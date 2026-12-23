@@ -270,13 +270,13 @@ fn unowned_anonymous_access_and_unrepresentable_expiry_are_reported_together() {
         observed.plan(BUCKET, Some((CURRENT, request)), RULES),
         Err(errors) if matches!(
             errors.split_first(),
-            (StorageError::PublicPolicy { bucket }, [StorageError::Expiration { bucket: expiry, days: held }])
-                if bucket == BUCKET && expiry == BUCKET && *held == days
+            (StorageError::Refused { subject, .. }, [StorageError::Input { request: expiry, .. }])
+                if subject == BUCKET && expiry.subject == BUCKET
         )
     );
     let malformed = Tenant { bucket: Some(BucketConfiguration { policy: Some(json!({ "Version": "2012-10-17" })), lifecycle: None, ..BucketConfiguration::default() }), user: None };
     assert_matches!(
         malformed.plan(BUCKET, Some((CURRENT, BucketSpec::default())), RULES),
-        Err(errors) if matches!(errors.split_first(), (StorageError::Incomplete { request: read, field: "Statement" }, []) if (read.operation, read.subject.as_str()) == ("GetBucketPolicy", BUCKET))
+        Err(errors) if matches!(errors.split_first(), (StorageError::Unreadable { request: read, .. }, []) if (read.operation, read.subject.as_str()) == ("GetBucketPolicy", BUCKET))
     );
 }

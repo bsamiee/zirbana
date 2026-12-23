@@ -11,6 +11,10 @@ use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Connection, Endpoint, Engine, Role, Server, ServerSpec, mismatch};
 
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub mod connection_pools;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -81,7 +85,7 @@ impl Servers {
             .ok_or_else(|| refused(id, "the selected connection is not available"))
     }
 
-    pub(crate) async fn owned(&self, id: &str, request: Uuid) -> Result<Option<Cluster>, ProviderError> {
+    async fn owned(&self, id: &str, request: Uuid) -> Result<Option<Cluster>, ProviderError> {
         self.cluster(id).await?.map(|cluster| cluster.is_owned(request).then_some(cluster).ok_or_else(|| refused(id, "the cluster belongs to another request"))).transpose()
     }
 
@@ -152,7 +156,7 @@ struct Answer {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Cluster {
+struct Cluster {
     id: Uuid,
     name: String,
     engine: String,
@@ -171,23 +175,23 @@ pub(crate) struct Cluster {
 }
 
 impl Cluster {
-    pub(crate) fn has_pools(&self) -> bool { self.engine == slug(Engine::Postgres) }
+    fn has_pools(&self) -> bool { self.engine == slug(Engine::Postgres) }
 
     fn is_owned(&self, request: Uuid) -> bool { self.tags.iter().flatten().any(|tag| *tag == owner_tag(request)) }
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Access {
+struct Access {
     host: Option<String>,
     port: Option<u16>,
     ssl: Option<bool>,
     user: Option<String>,
     password: Option<SecretString>,
-    pub(crate) database: Option<String>,
+    database: Option<String>,
 }
 
 impl Access {
-    pub(crate) fn endpoint(&self, role: Role, private: bool) -> Option<Endpoint> {
+    fn endpoint(&self, role: Role, private: bool) -> Option<Endpoint> {
         let host = self.host.clone().filter(|host| !host.is_empty())?;
         let port = self.port.filter(|&port| port != 0)?;
         Some(Endpoint { host, port, role, private: Some(private), tls: self.ssl })
@@ -234,4 +238,4 @@ const fn slug(engine: Engine) -> &'static str {
 
 fn owner_tag(request: Uuid) -> String { format!("database-{}", request.simple()) }
 
-pub(crate) fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::Configuration { provider: Provider::Digitalocean, resource: resource.to_owned(), reason } }
+fn refused(resource: &str, reason: &'static str) -> ProviderError { ProviderError::Configuration { provider: Provider::Digitalocean, resource: resource.to_owned(), reason } }

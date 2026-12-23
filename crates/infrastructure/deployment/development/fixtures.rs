@@ -30,7 +30,6 @@ use zirbana_placement::catalog::postgres::installation::Installation;
 use zirbana_placement::catalog::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::catalog::{Generated, Member, Requirements, instance, ports, requirements};
 use zirbana_placement::connection::{Connection, outputs};
-use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::definition::read;
 use zirbana_postgres::template_databases::{CloneSpec, TemplateState, template_name};
 
@@ -81,7 +80,7 @@ impl Lease {
         let (instance, machine) = (instance(category), requirements(category, member).ok_or(DeploymentError::Formless { category, member })?);
         let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| {
             let folder = root.join(&*structure.folder);
-            read(&folder).await.map_err(|error| DeploymentError::from(PostgresError::from(error)))
+            read(&folder).await.map_err(DeploymentError::from)
         }))
         .await
         .transpose()?;

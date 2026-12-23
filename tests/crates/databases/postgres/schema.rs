@@ -9,14 +9,14 @@ use rstest::rstest;
 use serde_json::json;
 use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::schema::definition::{DeclaredSchema, MisplacedFile, read};
+use zirbana_postgres::schema::Comparison;
+use zirbana_postgres::schema::definition::{DeclaredSchema, read};
 use zirbana_postgres::schema::dependencies::SchemaCatalog;
 use zirbana_postgres::schema::hazards::{Hazard, HazardKind, SchemaPlan};
-use zirbana_postgres::schema::{Comparison, DefinitionError};
-use zirbana_postgres::server::{Capacity, LiveState};
-use zirbana_postgres::{DatabaseChange, DatabaseSpec};
+use zirbana_postgres::server::LiveState;
+use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError};
 
-use super::fixtures::{CAPACITY, files, requested, roles, server, spec};
+use super::fixtures::{files, requested, roles, server, spec};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -55,14 +55,14 @@ async fn a_schema_directory_supplies_only_sql_to_the_database_and_keeps_its_rece
     let allow = BTreeSet::from([HazardKind::DropColumn]);
     let names = roles(PORTFOLIO);
     let desired = DatabaseSpec { schema: Some(DeclaredSchema { files: &schema, allowed_hazards: &allow }), ..requested(&names) };
-    let observed = server(Capacity { max_connections: 14, ..CAPACITY });
+    let observed = server(14);
     let expected = DatabaseChange::ApplySchema {
         database: PORTFOLIO.to_owned(),
         roles: roles(PORTFOLIO),
         schema: Comparison::Deferred { files: applied.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect(), allowed_hazards: allow.clone() },
         digest: digest.to_owned(),
     };
-    let got = spec(&[desired]).plan(&observed, None, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
+    let got = spec(&[desired]).plan(&observed, NonZero::<usize>::MIN).map_err(|refusals| refusals.first().clone())?;
     assert_eq!(got.changes.last(), Some(&expected), "{entries:?}");
     Ok(())
 }
@@ -83,11 +83,11 @@ async fn sql_folders_distinguish_invalid_roots_and_broken_declarations_from_unre
     let root = directory.path();
     let file = root.join("init.sql");
     fs_err::write(&file, "create table x(id int);")?;
-    assert_matches!(read(&file).await, Err(DefinitionError::Io(source)) if source.kind() == io::ErrorKind::NotADirectory);
+    assert_matches!(read(&file).await, Err(PostgresError::Io(source)) if source.kind() == io::ErrorKind::NotADirectory);
     fs_err::os::unix::fs::symlink("missing", root.join("notes"))?;
     assert_eq!(read(root).await?, files(&[("init.sql", "create table x(id int);")]));
     fs_err::os::unix::fs::symlink("missing", root.join("views.sql"))?;
-    assert_matches!(read(root).await, Err(DefinitionError::Io(source)) if source.kind() == io::ErrorKind::NotFound && source.to_string().contains("views.sql"));
+    assert_matches!(read(root).await, Err(PostgresError::Io(source)) if source.kind() == io::ErrorKind::NotFound && source.to_string().contains("views.sql"));
     Ok(())
 }
 
@@ -115,10 +115,10 @@ fn the_catalog_releases_consumers_before_drops_and_distinguishes_overloaded_rout
     };
     let apply = |data| live.order(&desired, PORTFOLIO, [("api", release.clone()), ("data", data)].into(), &BTreeSet::new());
     assert_eq!(apply(drop("integer")?)?.into_iter().map(|step| step.schema).collect::<Vec<_>>(), ["api", "data"]);
-    assert_matches!(apply(drop("text")?), Err(DefinitionError::Dependents { dependents, .. }) if dependents.first() == &("data.f".to_owned(), "web".to_owned()));
+    assert_matches!(apply(drop("text")?), Err(PostgresError::Refused { reason, .. }) if reason == "cannot change data.f while schema web depends on it");
     let reconnected = catalog(json!([{"dependent":"api","prerequisite":"data","kind":"relation","object":"data.new_table"}]))?;
     let plans = [("api", release), ("data", drop("integer")?)].into();
-    assert_matches!(live.order(&reconnected, PORTFOLIO, plans, &BTreeSet::new()), Err(DefinitionError::Cycle { schemas, .. }) if schemas == ["api","data"]);
+    assert_matches!(live.order(&reconnected, PORTFOLIO, plans, &BTreeSet::new()), Err(PostgresError::Refused { reason, .. }) if reason.ends_with("api, data"));
     Ok(())
 }
 
@@ -163,7 +163,7 @@ fn schema_plans_name_each_hazard_and_refuse_the_ones_not_allowed() -> Result<(),
         let queue = BTreeMap::from([(schema, risk)]);
         assert_matches!(
             catalog.order(&catalog, PORTFOLIO, queue.clone(), &BTreeSet::new()),
-            Err(DefinitionError::Hazards { hazards: denied, .. }) if denied.first().kind == HazardKind::DropType && denied.first().path == "accounting.status"
+            Err(PostgresError::Hazards { hazards: denied, .. }) if denied.first().kind == HazardKind::DropType && denied.first().path == "accounting.status"
         );
         assert_eq!(catalog.order(&catalog, PORTFOLIO, queue, &[HazardKind::DropType].into())?, []);
     }
@@ -188,18 +188,15 @@ async fn schema_refusals_preserve_each_databases_cause_and_relative_path() -> Re
     let [legacy_files, nested_files, upper_files, mixed_files] = [files(&SAMPLE), read(&directory.path().join("nested")).await?, read(&cased_path).await?, read(&directory.path().join("both")).await?];
     let wanted = [structured(&legacy, &legacy_files), requested(&leaving), structured(&nested, &nested_files), structured(&cased, &upper_files), structured(&both, &mixed_files), requested(&ready)];
     let held = |name: &str, schema| (name.to_owned(), Database { owner: name.to_owned(), schema, ..Database::default() });
-    let observed = LiveState {
-        databases: BTreeMap::from([held("legacy_db", SchemaState::Unmanaged), held("leaving_db", SchemaState::Applied(DIGEST.to_owned()))]),
-        ..server(Capacity { max_connections: 100, ..CAPACITY })
-    };
-    let misplaced = |database: &str, path: &str, problem| DatabaseRefusal::SchemaFile { database: database.to_owned(), path: path.into(), problem };
+    let observed = LiveState { databases: BTreeMap::from([held("legacy_db", SchemaState::Unmanaged), held("leaving_db", SchemaState::Applied(DIGEST.to_owned()))]), ..server(100) };
+    let misplaced = |database: &str, path: &str| DatabaseRefusal::SchemaFile { database: database.to_owned(), path: path.into() };
     let expected = [
         DatabaseRefusal::SchemaManagement { database: "legacy_db".to_owned() },
         DatabaseRefusal::SchemaManagement { database: "leaving_db".to_owned() },
-        misplaced("nested_db", "archive/2026/schema.sql", MisplacedFile::Nested),
-        misplaced("extension_case_db", "indexes.SQL", MisplacedFile::ExtensionCase),
-        misplaced("both_db", "hidden/relations.sQl", MisplacedFile::ExtensionCase),
+        misplaced("nested_db", "archive/2026/schema.sql"),
+        misplaced("extension_case_db", "indexes.SQL"),
+        misplaced("both_db", "hidden/relations.sQl"),
     ];
-    assert_matches!(spec(&wanted).plan(&observed, None, NonZero::<usize>::MIN), Err(errors) if errors.iter().eq(&expected));
+    assert_matches!(spec(&wanted).plan(&observed, NonZero::<usize>::MIN), Err(errors) if errors.iter().eq(&expected));
     Ok(())
 }

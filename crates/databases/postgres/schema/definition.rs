@@ -6,18 +6,10 @@ use std::path::{Path, PathBuf};
 use hmac_sha256::Hash;
 use walkdir::WalkDir;
 
-use super::DefinitionError;
 use super::hazards::HazardKind;
+use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum MisplacedFile {
-    #[display("inside a subfolder, which a schema's transaction never runs")]
-    Nested,
-    #[display("whose `.sql` is written in another case, which a schema's transaction never runs")]
-    ExtensionCase,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DeclaredSchema<'files> {
@@ -26,21 +18,17 @@ pub struct DeclaredSchema<'files> {
 }
 
 impl<'files> DeclaredSchema<'files> {
-    pub fn ordered(self) -> impl Iterator<Item = Result<(&'files PathBuf, &'files Vec<u8>), (&'files PathBuf, MisplacedFile)>> {
-        self.sql().map(|(path, bytes)| match (path.extension(), path.parent()) {
-            (Some(extension), Some(parent)) if extension == OsStr::new("sql") && parent == Path::new("") => Ok((path, bytes)),
-            (Some(extension), _) if extension == OsStr::new("sql") => Err((path, MisplacedFile::Nested)),
-            _ => Err((path, MisplacedFile::ExtensionCase)),
-        })
+    pub fn ordered(self) -> impl Iterator<Item = Result<(&'files PathBuf, &'files Vec<u8>), &'files PathBuf>> {
+        self.sql().map(|(path, bytes)| (path.extension() == Some(OsStr::new("sql")) && path.parent() == Some(Path::new(""))).then_some((path, bytes)).ok_or(path))
     }
 
     #[must_use]
-    pub fn digest(self) -> String { digest(self.sql().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()])) }
+    pub fn digest(self) -> String { digest(self.sql().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes])) }
 
     #[must_use]
     pub fn approval_digest(self) -> String {
         let content = self.digest();
-        digest(core::iter::once(content.as_bytes()).chain(self.allowed_hazards.iter().map(|hazard| hazard.as_str().as_bytes())))
+        digest(core::iter::once(content).chain(self.allowed_hazards.iter().map(ToString::to_string)))
     }
 
     fn sql(self) -> impl Iterator<Item = (&'files PathBuf, &'files Vec<u8>)> { self.files.iter().filter(|(path, _)| is_sql(path)) }
@@ -48,7 +36,7 @@ impl<'files> DeclaredSchema<'files> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, DefinitionError> {
+pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PostgresError> {
     let root = folder.to_owned();
     tokio::task::spawn_blocking(move || {
         fs_err::read_dir(&root)?;
@@ -76,9 +64,9 @@ pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, Definitio
 
 fn is_sql(path: &Path) -> bool { path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")) }
 
-pub(crate) fn digest<'piece>(pieces: impl IntoIterator<Item = &'piece [u8]>) -> String {
+pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> String {
     let digest = pieces.into_iter().fold(Hash::new(), |mut digest, piece| {
-        digest.update((piece.len() as u64).to_be_bytes());
+        digest.update((piece.as_ref().len() as u64).to_be_bytes());
         digest.update(piece);
         digest
     });

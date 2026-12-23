@@ -83,7 +83,9 @@ impl<'sql> SchemaObjects<'sql> {
                     _ => None,
                 };
                 let name = words.next().and_then(|path| path.split_once('.')).filter(|(namespace, _)| namespace.trim_matches('"') == schema).map(|(_, name)| name.trim_end_matches('('));
-                kind.zip(name).map(|(kind, name)| Statement { kind, name, sql }).ok_or_else(|| PostgresError::Statement { statement: sql.to_owned() })
+                kind.zip(name)
+                    .map(|(kind, name)| Statement { kind, name, sql })
+                    .ok_or_else(|| PostgresError::refused("schema declaration", format_args!("holds `{sql}` in place of `create type`, `create domain` or `create table`")))
             })
             .collect()
     }
@@ -91,8 +93,7 @@ impl<'sql> SchemaObjects<'sql> {
     fn signature(&self, live: &BTreeMap<Object, Definition>) -> String {
         let declared = [self.types, self.tables, self.indexes, self.routines].map(str::to_owned);
         let observed = live.iter().flat_map(|(Object { kind, parent, name }, held)| [kind.to_string(), parent.clone(), name.clone(), held.text.clone()]);
-        let pieces = declared.into_iter().chain(observed).collect::<Vec<_>>();
-        digest(pieces.iter().map(String::as_bytes))
+        digest(declared.into_iter().chain(observed))
     }
 
     async fn create(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
@@ -154,7 +155,7 @@ async fn repair(connection: &mut PgConnection, declared: &SchemaObjects<'_>, sta
         execute(connection, statement.sql).await?;
     }
     let found = if missing.is_empty() { previous } else { live_objects(connection, declared.name, statements).await? };
-    let drift = |object: &Object| PostgresError::Drift { object: object.to_string() };
+    let drift = |object: &Object| PostgresError::refused(object, "cannot change to its declaration without being replaced");
     let mut removed = found
         .iter()
         .filter(|(object, _)| object.kind == ObjectKind::ForeignKey && !wanted.contains_key(*object))

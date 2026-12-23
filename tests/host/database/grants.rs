@@ -25,7 +25,7 @@ use zirbana_postgres::databases::{ApplyError, ChangeOutcome, ChangeTarget, Serve
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::definition::read;
 use zirbana_postgres::schema::hazards::HazardKind;
-use zirbana_postgres::schema::{Comparison, DefinitionError};
+use zirbana_postgres::schema::Comparison;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};
 
 use super::server::{Started, begun, login, sqlstate};
@@ -269,7 +269,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     let declined = proposal(&case, &[&portfolio, &shop]).await;
     assert_matches!(
         declined.as_ref().err().map(NEVec::split_first),
-        Some((DriverError::Postgres(PostgresError::Schema(DefinitionError::Hazards { database, hazards })), []))
+        Some((DriverError::Postgres(PostgresError::Hazards { database, hazards }), []))
             if database == PORTFOLIO && hazards.iter().any(|hazard| hazard.kind == HazardKind::DropColumn) && hazards.iter().any(|hazard| hazard.kind == HazardKind::DropSchema)
     );
     assert_eq!(sqlx::query_as::<_, (String, String, bool)>(saved).fetch_one(&mut schema).await?, data);
@@ -347,20 +347,19 @@ async fn an_unavailable_login_blocks_its_database_and_retry_keeps_the_other_data
     let case = begun("host-share-resume", [], claims.map(|name| (name.to_owned(), CredentialKind::Login)).into()).await?;
     let address = case.address()?;
     let names = [SHOP, BLOG].map(|name| RoleNames { writer: name.to_owned(), reader: format!("{name}_read"), owner: format!("{name}_owner"), additional: Vec::new() });
-    let wanted = names.each_ref().map(|roles| DatabaseSpec { name: &roles.writer, roles, extensions: const { &BTreeSet::new() }, settings: const { &BTreeMap::new() }, schema: None, replicas: 1, .. });
-    let spec = ServerSpec { databases: &wanted, logins: &[], recorded: const { &BTreeMap::new() } };
+    let wanted = names.each_ref().map(|roles| DatabaseSpec { name: &roles.writer, roles, extensions: const { &BTreeMap::new() }, settings: const { &BTreeMap::new() }, schema: None, replicas: 1, .. });
+    let spec = ServerSpec { databases: &wanted, logins: &[], recorded: const { &BTreeMap::new() }, open_files: Some(1024), .. };
     let bound = NonZero::<usize>::new(wanted.len()).unwrap_or(NonZero::<usize>::MIN);
     let server = Server { endpoints: address, owner: "zirbana", reserved_schemas: &["jobs"], concurrency: bound };
     let credentials = claims.into_iter().map(|role| Ok::<_, RecordError>((role.to_owned(), case.credential(role)?))).collect::<Result<_, _>>()?;
-    let observe = async || server.observe(&spec, &credentials, Some(1024), None).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
+    let observe = async || server.observe(&spec, &credentials).await.map_err(|errors| io::Error::other(format!("{errors:?}")));
     let initial = observe().await?;
-    let first = spec.plan(&initial, None, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+    let first = spec.plan(&initial, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let missing = "blog_db_read";
     let receipts = server.apply(&first.changes, &|role| (role != missing).then(|| case.credential(role).ok()).flatten()).await;
     assert_matches!(
         receipts.get(&ChangeTarget::Role(missing)),
-        Some(ChangeOutcome { completed, failure: Some(ApplyError::Failed { change: Some(DatabaseChange::CreateRole { role }), error: PostgresError::MissingPassword { role: subject } }) })
-            if completed.is_empty() && role == missing && subject == missing
+        Some(ChangeOutcome { completed, failure: Some(ApplyError::Failed(PostgresError::Refused { subject, .. })) }) if completed.is_empty() && subject.contains(missing)
     );
     assert_matches!(
         receipts.get(&ChangeTarget::Database(BLOG)),
@@ -379,7 +378,7 @@ async fn an_unavailable_login_blocks_its_database_and_retry_keeps_the_other_data
     let original = sqlx::query_scalar::<_, String>(identity).fetch_one(&mut shop).await?;
     let retry_basis = observe().await?;
     assert_eq!(retry_basis.databases.keys().collect::<Vec<_>>(), [SHOP]);
-    let retry = spec.plan(&retry_basis, None, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+    let retry = spec.plan(&retry_basis, bound).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     assert!(retry.changes.iter().all(|change| matches!(change.target(), ChangeTarget::Role("blog_db_read") | ChangeTarget::Database(BLOG))), "{retry:?}");
     let applied = server.apply(&retry.changes, &|role| case.credential(role).ok()).await;
     assert_matches!(applied.get(&ChangeTarget::Role(missing)), Some(outcome) if outcome.failure.is_none()

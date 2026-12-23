@@ -27,7 +27,8 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-- `OtlpExporter::new` takes endpoint and protocol from `Destinations`, else from `OTEL_EXPORTER_OTLP_*`. Headers, compression, timeout and certificates always come from those variables where they are set
+- `OtlpExporter::new` takes endpoint and protocol from `Destinations`, else from `OTEL_EXPORTER_OTLP_*`
+- Headers, compression, timeout and certificates come from those variables where they are set
 - Invalid settings are refused before anything is sent
 - Exports retry what the receiver marks as retryable until their timeout
 - `Destinations` holds the largest request, 64 MiB unless stated, and the largest reply, 4 MiB unless stated
@@ -53,5 +54,5 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 
 - `TelemetryStore::search` answers any `QueryKind`. `batches`, `errors`, `latencies` and `compare` return one kind each
 - `latencies` gives request counts, failures and percentiles for each route, within 1% of the exact duration
-- `compare` sets the routes of two deployments side by side
+- `compare` sets the routes of one deployment beside those of another
 - `errors` gives the newest exception groups, failed spans and error logs

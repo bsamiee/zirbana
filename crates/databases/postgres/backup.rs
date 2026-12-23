@@ -7,7 +7,6 @@ use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::Connection;
-use validated::Validated;
 
 use crate::connection::Endpoints;
 use crate::errors::PostgresError;
@@ -34,21 +33,12 @@ pub struct Snapshot<'transaction> {
 
 // --- [INVENTORY]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum Side {
-    Source,
-    Restored,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum InventoryDifference {
-    #[error("PostgreSQL returned no {0} inventory")]
-    Empty(Side),
-    #[error("could not decode the {side} inventory")]
-    Decode { side: Side, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("restored {object} holds {}, and its source {}", value(actual.as_ref()), value(expected.as_ref()))]
-    Object { object: String, expected: Option<Value>, actual: Option<Value> },
+#[derive(Debug, derive_more::Display)]
+#[display("restored {object} holds {}, and its source {}", value(actual.as_ref()), value(expected.as_ref()))]
+pub struct InventoryDifference {
+    pub object: String,
+    pub expected: Option<Value>,
+    pub actual: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -97,13 +87,13 @@ impl Snapshot<'_> {
 }
 
 pub async fn restore<T: Tools>(administrator: ToolSession<'_, T>, database: &str) -> Result<VerifiedRestore, T::Failure> {
-    let expected = administrator.tools.read(INVENTORY_FILE).await?.ok_or_else(|| PostgresError::Restore(NEVec::new(InventoryDifference::Empty(Side::Source))))?;
+    let expected = administrator.tools.read(INVENTORY_FILE).await?.ok_or_else(|| PostgresError::refused("backup", format_args!("holds no `{INVENTORY_FILE}`")))?;
     administrator.psql(&[], &["-f", ROLES]).await?;
     let target = format!("--dbname={}", administrator.database);
     administrator.run("pg_restore", &[&target, "--create", "--no-owner", "--no-privileges", "--no-tablespaces", "--exit-on-error", DATABASE]).await?;
     let restored = ToolSession { database, ..administrator };
     let actual = restored.psql(INVENTORY.as_bytes(), &[]).await?;
-    let verified = VerifiedRestore::compare(&expected, &actual).map_err(PostgresError::Restore)?;
+    let verified = VerifiedRestore::compare(&expected, &actual)?;
     restored.run("pg_amcheck", &["--install-missing", "--heapallindexed", "--checkunique"]).await?;
     Ok(verified)
 }
@@ -111,31 +101,32 @@ pub async fn restore<T: Tools>(administrator: ToolSession<'_, T>, database: &str
 // --- [VERIFICATION]
 
 impl VerifiedRestore {
-    pub fn compare(source: &[u8], restored: &[u8]) -> Result<Self, NEVec<InventoryDifference>> {
-        let [dumped, loaded] = [(source, Side::Source), (restored, Side::Restored)].map(|(answer, side)| Validated::from(Inventory::read(answer, side)));
-        let (dumped, loaded) = dumped.map2(loaded, |dumped, loaded| (dumped, loaded)).ok()?;
-        let differences = dumped.objects.into_iter().merge_join_by(loaded.objects, |(left, _), (right, _)| left.cmp(right)).filter_map(|entry| match entry {
-            EitherOrBoth::Both((_, expected), (_, actual)) if expected == actual => None,
-            EitherOrBoth::Both((object, expected), (_, actual)) => Some(InventoryDifference::Object { object, expected: Some(expected), actual: Some(actual) }),
-            EitherOrBoth::Left((object, expected)) => Some(InventoryDifference::Object { object, expected: Some(expected), actual: None }),
-            EitherOrBoth::Right((object, actual)) => Some(InventoryDifference::Object { object, expected: None, actual: Some(actual) }),
+    pub fn compare(source: &[u8], restored: &[u8]) -> Result<Self, PostgresError> {
+        let read = |tool, answer| Inventory::read(answer).map_err(|failure| PostgresError::Decode { tool, source: failure });
+        let (dumped, loaded) = (read("the source inventory", source)?, read("the restored inventory", restored)?);
+        let differences = dumped.objects.into_iter().merge_join_by(loaded.objects, |(left, _), (right, _)| left.cmp(right)).filter_map(|entry| {
+            let (object, expected, actual) = match entry {
+                EitherOrBoth::Both((object, expected), (_, actual)) => (object, Some(expected), Some(actual)),
+                EitherOrBoth::Left((object, expected)) => (object, Some(expected), None),
+                EitherOrBoth::Right((object, actual)) => (object, None, Some(actual)),
+            };
+            (expected != actual).then_some(InventoryDifference { object, expected, actual })
         });
-        NEVec::try_from_vec(differences.collect()).map_or(Ok(loaded.totals), Err)
+        NEVec::try_from_vec(differences.collect()).map_or(Ok(loaded.totals), |differences| Err(PostgresError::Restore(differences)))
     }
 }
 
 impl Inventory {
-    fn read(answer: &[u8], side: Side) -> Result<Self, InventoryDifference> {
+    fn read(answer: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> {
         #[derive(Deserialize)]
         struct Catalog {
             large_objects: [u64; 2],
             extensions: BTreeMap<String, String>,
             database: BTreeMap<String, Value>,
         }
-        let undecoded = |source| InventoryDifference::Decode { side, source };
         let mut lines = answer.trim_ascii_end().split(|&byte| byte == b'\n');
-        let Catalog { large_objects, extensions, database } = decode(lines.next().filter(|line| !line.is_empty()).ok_or(InventoryDifference::Empty(side))?).map_err(undecoded)?;
-        let relations = lines.map(decode::<(String, String, Option<u64>)>).collect::<Result<Vec<_>, _>>().map_err(undecoded)?;
+        let Catalog { large_objects, extensions, database } = decode(lines.next().unwrap_or_default())?;
+        let relations = lines.map(decode::<(String, String, Option<u64>)>).collect::<Result<Vec<_>, _>>()?;
         let totals = VerifiedRestore { relations: relations.len(), rows: relations.iter().filter_map(|(.., rows)| rows.map(u128::from)).sum(), large_objects: large_objects[0] };
         let objects = iter::once(("large objects".to_owned(), Value::from(large_objects.to_vec())))
             .chain(extensions.into_iter().map(|(name, version)| (format!("extension {name}"), version.into())))

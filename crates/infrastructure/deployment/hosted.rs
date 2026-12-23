@@ -15,9 +15,8 @@ use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
 use zirbana::service::Form;
-use zirbana_managed_databases::connection_pools::PoolSpec;
-use zirbana_managed_databases::connection_pools::digitalocean::ConnectionPools;
 use zirbana_managed_databases::servers::digitalocean::Servers;
+use zirbana_managed_databases::servers::digitalocean::connection_pools::PoolSpec;
 use zirbana_managed_databases::servers::{Connection, Endpoint, Engine, Server, ServerSpec};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::catalog::postgres::{EngineRole, IDLE_IN_TRANSACTION, engine_role};
@@ -183,7 +182,7 @@ pub(crate) async fn reconcile(
             }
             let access = servers.connection(&cluster.id, attempt, false).await?;
             let (host, port) = endpoint(name, &access.endpoint)?;
-            let pools = share_databases(instance, &ConnectionPools { servers }, (&cluster.id, attempt), &access, claim, bound).await?;
+            let pools = share_databases(instance, &servers, (&cluster.id, attempt), &access, claim, bound).await?;
             Ok::<_, DeploymentError>(HostedEndpoint { host, port, pool: Some(PostgresPool::Named(pools)), reader: None, region: Some(cluster.region), tls: Tls::Require })
         };
         let outcome = timeout_at(deadline, apply).await.map_err(|_| refuse(name, "the hosted database did not converge before the deadline")).and_then(core::convert::identity);
@@ -200,7 +199,7 @@ pub(crate) async fn reconcile(
 
 async fn share_databases(
     instance: &Instance<Placed>,
-    pools: &ConnectionPools,
+    servers: &Servers,
     (cluster, request): (&str, Uuid),
     access: &Connection,
     claim: &mut Claim<'_, Deployed>,
@@ -229,7 +228,7 @@ async fn share_databases(
         .collect::<Vec<_>>();
     let databases = requests.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let recorded = recorded_roles(&requests, record);
-    let spec = zirbana_postgres::ServerSpec { databases: &databases, logins: &[], recorded: &recorded };
+    let spec = zirbana_postgres::ServerSpec { databases: &databases, logins: &[], recorded: &recorded, .. };
     let (_, port) = endpoint(name, &access.endpoint)?;
     let endpoints = Endpoints {
         host: &access.endpoint.host,
@@ -242,21 +241,21 @@ async fn share_databases(
         ..
     };
     let server = postgres_server(endpoints, bound);
-    let observed = server.observe(&spec, &credentials(record), None, None).await.map_err(raised)?;
-    let planned = spec.plan(&observed, None, bound).map_err(|refusals| refused(&refusals, name, &requests))?;
+    let observed = server.observe(&spec, &credentials(record)).await.map_err(raised)?;
+    let planned = spec.plan(&observed, bound).map_err(|refusals| refused(&refusals, name, &requests))?;
     let applied = server.apply(&planned.changes, &|role| record.share_secret(role, Generated::Password)).await;
     let failures = applied.into_values().filter_map(|outcome| match outcome.failure {
-        Some(ApplyError::Failed { error, .. }) => Some(DriverError::from(error)),
+        Some(ApplyError::Failed(error)) => Some(DriverError::from(error)),
         Some(ApplyError::Blocked { .. }) | None => None,
     });
     NEVec::try_from_vec(failures.collect()).map_or(Ok(()), Err)?;
     for database in recorded.keys().filter(|database| !databases.iter().any(|kept| kept.name == *database)) {
-        pools.remove(cluster, request, database, database).await?;
+        servers.remove_pool(cluster, request, database, database).await?;
     }
     let sizes = spec.pooled_connections(&observed, bound);
     let shared = databases.iter().map(async |&DatabaseSpec { name: database, .. }| {
         let size = sizes.get(database).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| refuse(name, "invalid pool size"))?;
-        let pool = pools.apply(cluster, request, &PoolSpec { database, user: database, size, private: false }).await?;
+        let pool = servers.apply_pool(cluster, request, &PoolSpec { database, user: database, size, private: false }).await?;
         let (host, pooled) = endpoint(name, &pool.endpoint)?;
         let password = record.share_secret(database, Generated::Password).ok_or_else(|| refuse(name, format!("database role {database} is unrecorded")))?;
         Endpoints { host: &pool.endpoint.host, server: pooled, ..endpoints }.verify_login(database, password, &pool.database).await?;

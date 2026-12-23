@@ -1,6 +1,7 @@
 use core::assert_matches;
 
-use zirbana_postgres::backup::{InventoryDifference, Side, VerifiedRestore};
+use zirbana_postgres::PostgresError;
+use zirbana_postgres::backup::VerifiedRestore;
 
 const CURRENT: &[u8] = br#"{"large_objects":[7,11],"extensions":{"citext":"1.6","plpgsql":"1.0"},"database":{"collation":"en_US","collation_version":null}}
 ["audit","changes",41]
@@ -24,9 +25,9 @@ fn restore_reports_each_different_catalog_identity_and_row_count() {
 ["audit","changes",40]
 ["public","events",24]
 "#;
-    let differences = VerifiedRestore::compare(CURRENT, changed).err().map(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>());
+    let differences = VerifiedRestore::compare(CURRENT, changed).err().map(|error| error.to_string());
     assert_eq!(
-        differences.unwrap_or_default(),
+        differences.unwrap_or_default().lines().collect::<Vec<_>>(),
         [
             "restored database setting collation_version holds nothing, and its source null",
             "restored extension citext holds \"1.7\", and its source \"1.6\"",
@@ -39,11 +40,6 @@ fn restore_reports_each_different_catalog_identity_and_row_count() {
     let malformed = br#"{"large_objects":[7,11],"extensions":{},"database":{}}
 ["audit","changes",-1]
 "#;
-    assert_matches!(
-        VerifiedRestore::compare(b"\n", malformed),
-        Err(errors) if matches!(errors.split_first(), (
-            InventoryDifference::Empty(Side::Source),
-            [InventoryDifference::Decode { side: Side::Restored, source }],
-        ) if source.inner().is_data())
-    );
+    assert_matches!(VerifiedRestore::compare(b"\n", CURRENT), Err(PostgresError::Decode { source, .. }) if source.inner().is_eof());
+    assert_matches!(VerifiedRestore::compare(CURRENT, malformed), Err(PostgresError::Decode { source, .. }) if source.inner().is_data());
 }

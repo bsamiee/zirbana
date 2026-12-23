@@ -29,7 +29,6 @@ use zirbana_placement::catalog::postgres::{EngineRole, engine_role};
 use zirbana_placement::catalog::{Member, Requirements, Routing, interface, ports, requirements};
 use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Serving};
 use zirbana_placement::services::{Instance, Share, ShareKind};
-use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::definition::{DeclaredSchema, read};
 use zirbana_registry::PinnedImage;
 
@@ -72,7 +71,7 @@ impl SchemaInputs {
             .collect::<Vec<_>>();
         let folders = requested.iter().map(|&(_, _, sql)| sql.folder.as_path()).collect::<BTreeSet<_>>();
         let (files, failed): (BTreeMap<_, _>, Vec<_>) = stream::iter(folders)
-            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(|error| DriverError::from(PostgresError::from(error))))
+            .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(DriverError::from))
             .buffered(bound.get())
             .collect::<Vec<_>>()
             .await

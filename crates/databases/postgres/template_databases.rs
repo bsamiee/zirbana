@@ -12,9 +12,7 @@ use validated::Validated;
 use crate::connection::execute_formatted;
 use crate::database_settings;
 use crate::errors::PostgresError;
-use crate::ownership::set_settings_pending;
 use crate::roles::RoleNames;
-use crate::roles::privileges::{self, PrivilegeScope};
 use crate::schema::definition::digest;
 use crate::server::Server;
 
@@ -114,13 +112,9 @@ impl Server<'_> {
         self.endpoints
             .with_session(database, async |connection| {
                 let mut transaction = connection.begin().await?;
-                privileges::reconcile(&mut transaction, database, roles, PrivilegeScope { transferred_from: &transferred, ..self.privilege_scope() }).await?;
-                transaction.commit().await?;
-                let runtime = roles.runtime().map(str::to_owned);
-                if !settings.is_empty() && database_settings::apply(connection, database, &runtime, self.owner, settings).await? {
-                    set_settings_pending(connection, database, self.owner, false).await?;
-                }
-                Ok(())
+                self.reconcile_privileges(&mut transaction, database, roles, &transferred).await?;
+                database_settings::apply(&mut transaction, database, settings).await?;
+                Ok(transaction.commit().await?)
             })
             .await
     }

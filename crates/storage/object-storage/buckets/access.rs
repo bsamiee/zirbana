@@ -2,7 +2,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::client::ObjectStorage;
-use crate::errors::{Request, StorageError, has_code, read_error, write_error};
+use crate::errors::{StorageError, has_code, read_error, write_error};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,8 +32,8 @@ impl ObjectStorage {
         const OPERATION: &str = "GetBucketPolicy";
         match self.s3.get_bucket_policy().bucket(bucket).send().await {
             Ok(output) => {
-                let text = output.policy.ok_or_else(|| StorageError::Incomplete { request: Request::new(OPERATION, bucket), field: "Policy" })?;
-                decode(&text).map(Some).map_err(|source| StorageError::Decode { request: Request::new(OPERATION, bucket), source })
+                let text = output.policy.ok_or_else(|| StorageError::unreadable(OPERATION, bucket, "no policy"))?;
+                decode(&text).map(Some).map_err(|source| StorageError::unreadable(OPERATION, bucket, source))
             }
             Err(error) if has_code(&error, "NoSuchBucketPolicy") => Ok(None),
             Err(error) => Err(read_error(OPERATION, bucket)(error)),
@@ -51,7 +51,7 @@ impl ObjectStorage {
 
 pub fn public_read_change(current: Option<&Value>, bucket: &str, statement_id: &str, public: Option<bool>) -> Result<Option<PolicyChange>, StorageError> {
     let mut document = current.cloned().unwrap_or_else(|| json!({ "Version": "2012-10-17", "Statement": [] }));
-    let unreported = || StorageError::Incomplete { request: Request::new("GetBucketPolicy", bucket), field: "Statement" };
+    let unreported = || StorageError::unreadable("GetBucketPolicy", bucket, "a policy with no `Statement`");
     let field = document.get_mut("Statement").ok_or_else(unreported)?;
     let statements = match field.take() {
         Value::Array(statements) => Ok(statements),
@@ -61,7 +61,7 @@ pub fn public_read_change(current: Option<&Value>, bucket: &str, statement_id: &
     let is_owned = |statement: &Value| statement.get("Sid").and_then(Value::as_str) == Some(statement_id);
     let conflicts = |opens: bool| statements.iter().any(|statement| !is_owned(statement) && is_anonymous(statement) && (opens || statement.get("Effect").and_then(Value::as_str) != Some("Deny")));
     if public.is_some_and(conflicts) {
-        return Err(StorageError::PublicPolicy { bucket: bucket.to_owned() });
+        return Err(StorageError::Refused { subject: bucket.to_owned(), reason: "another statement of its policy already decides anonymous access" });
     }
     let wanted = (public == Some(true)).then(|| json!({ "Sid": statement_id, "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::{bucket}/*") }));
     if statements.iter().filter(|statement| is_owned(statement)).eq(wanted.iter()) {

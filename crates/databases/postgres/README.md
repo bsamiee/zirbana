@@ -7,7 +7,7 @@ Servers a provider runs take the same plan. `Endpoints` states their host, TLS, 
 ```rust
 #![feature(default_field_values)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZero;
 
 use secrecy::SecretString;
@@ -19,18 +19,21 @@ async fn declare_orders(password: &SecretString, logins: &BTreeMap<String, &Secr
     let endpoints = Endpoints { server: NonZero::new(5432).unwrap(), pooler: NonZero::new(6432), password, .. };
     let server = Server { endpoints, owner: "platform", reserved_schemas: &[], concurrency: NonZero::<usize>::MIN };
     let roles = RoleNames { writer: "orders".into(), reader: "orders_read".into(), owner: "orders_owner".into(), additional: Vec::new() };
-    let database = DatabaseSpec { name: "orders", roles: &roles, extensions: &BTreeSet::new(), settings: &BTreeMap::new(), schema: None, replicas: 2, .. };
-    let spec = ServerSpec { databases: &[database], logins: &[], recorded: &BTreeMap::new() };
+    let database = DatabaseSpec { name: "orders", roles: &roles, extensions: &BTreeMap::new(), settings: &BTreeMap::new(), schema: None, replicas: 2, .. };
+    let spec = ServerSpec { databases: &[database], logins: &[], recorded: &BTreeMap::new(), open_files: Some(1024), .. };
 
     let failed = |errors| PostgresError::Independent(errors);
-    let observed = server.observe(&spec, logins, Some(1024), None).await.map_err(failed)?;
-    let plan = spec.plan(&observed, None, server.concurrency).map_err(|refusals| refusals.first().clone())?;
+    let observed = server.observe(&spec, logins).await.map_err(failed)?;
+    let plan = spec.plan(&observed, server.concurrency).map_err(|refusals| refusals.first().clone())?;
     let outcomes = server.apply(&plan.changes, &|role| logins.get(role).copied()).await;
     assert!(outcomes.values().all(|outcome| outcome.failure.is_none()));
     Ok(())
 }
 ```
 
+- `extensions` map a name to a version, or to none for the server's default. Plans list their dependencies
+- `ServerSpec::open_files` is PgBouncer's descriptor limit. With it a plan holds the limits the running pooler lacks
+- `PoolerLimits` prints PgBouncer's include file, and `pgbouncer::reload` loads and confirms it
 - `schema` compares a folder of SQL with a live database through `psql` and `pgschema`, orders changes across schemas and refuses each data loss that is not allowed
 - `tools::Tools` says where those programs run. Statements wait for a lock up to `ToolSession::lock_timeout`, 3 seconds unless set, and retry
 - Concurrent index builds run without a limit

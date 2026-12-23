@@ -70,7 +70,7 @@ pub(super) enum Failed {
     Deadline(#[from] Elapsed),
 }
 
-const PASSWORD: &str = "zirbana-trial";
+pub(super) const PASSWORD: &str = "zirbana-trial";
 
 #[derive(serde::Deserialize)]
 struct Numbered {
@@ -87,7 +87,8 @@ pub(super) struct Local<'name> {
 }
 
 pub(super) struct Served {
-    port: u16,
+    pub(super) container: String,
+    pub(super) port: u16,
 }
 
 impl Served {
@@ -166,7 +167,7 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
         .and_then(|bindings| bindings.into_iter().find_map(|binding| binding.host_port))
         .ok_or_else(|| io::Error::other(format!("Docker published no port for {binding}")))?
         .parse()?;
-    let server = Served { port };
+    let server = Served { container: name, port };
     let outcome = time::timeout(Duration::from_secs(120), run(&server)).await;
     let cleaned = cleanup.closed().await;
     cleaned?;
